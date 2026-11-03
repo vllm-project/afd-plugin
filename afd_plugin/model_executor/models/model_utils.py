@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
+    _MINIMAX_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -105,6 +106,11 @@ def get_afd_model_config(
         if native_arch in _MODEL_REGISTRATIONS:
             if native_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
+            if native_arch in _MINIMAX_MODEL_REGISTRATIONS and device_type != "npu":
+                raise ValueError(
+                    "AFD MiniMax-M3 supports Ascend NPU execution only; "
+                    f"got device_type={device_type!r}",
+                )
             # deepcopy preserves aliasing within the copied object graph, so
             # the pure-text identity hf_text_config is hf_config is retained
             # automatically. vLLM Ascend uses that identity to distinguish
