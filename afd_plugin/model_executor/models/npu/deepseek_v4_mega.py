@@ -21,14 +21,15 @@ if TYPE_CHECKING:
     )
 
 FLASH_GEOMETRY = (4096, 2048, 256, 6)
+V41_FLASH_GEOMETRY = (5120, 2304, 384, 6)
 
 
 def get_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
     # Extend model admission here when another adapter is validated. Connector
     # and FFN execution consume the same explicit dimensions/weights contract.
-    if config.model_config.hf_config.model_type == "deepseek_v4":
+    if config.model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41"):
         return flash_mega_model_spec(config)
-    raise ValueError("Mega currently supports the DeepSeek-V4-Flash model adapter")
+    raise ValueError("Mega supports the DeepSeek-V4-Flash and DeepSeek-V4.1-Flash model adapters")
 
 
 def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
@@ -41,11 +42,10 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
         hf.num_experts_per_tok,
     )
     if (
-        hf.model_type != "deepseek_v4"
-        or geometry != FLASH_GEOMETRY
+        geometry != {"deepseek_v4": FLASH_GEOMETRY, "deepseek_v41": V41_FLASH_GEOMETRY}.get(hf.model_type)
         or hf.expert_dtype != "fp4"
     ):
-        raise ValueError("Mega model adapter requires native FP4 DeepSeek-V4-Flash")
+        raise ValueError("Mega model adapter requires native FP4 DeepSeek-V4-Flash or DeepSeek-V4.1-Flash")
     if config.additional_config.get("enable_fused_mc2", 0):
         raise ValueError(
             "Mega split requires enable_fused_mc2=0 for packed layer weights"
