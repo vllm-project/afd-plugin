@@ -43,6 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 HUAWEI_MIT_TESTS = frozenset(
     {
         REPO_ROOT / "tests/npu/test_afd_async_host_tiling.py",
+        REPO_ROOT / "tests/unit/connectors/npu/test_mega_sequence_ring.py",
         REPO_ROOT / "tests/unit/package/test_mega_build_files.py",
     }
 )

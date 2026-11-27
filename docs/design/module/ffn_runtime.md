@@ -40,6 +40,9 @@ validation_paths:
   - "tests/unit/v1/worker/test_ffn_routed_experts_model_runner.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
+  - "tests/unit/v1/worker/npu/test_async_mega_ffn_model_runner.py"
+  - "tests/unit/v1/worker/npu/test_mega_ffn_worker.py"
+  - "tests/unit/connectors/npu/async_mega/test_startup_wiring.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
   - "tests/unit/connectors/npu/test_async_cam_startup_wiring.py"
   - "tests/unit/connectors/npu/test_async_cam_startup.py"
@@ -207,14 +210,14 @@ completes its release when Attention shuts down too. See the
 | CUDA | `afd_plugin.v1.worker.AFDFFNWorker` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` (any `AFDRoutedExpertsConnector`) |
 | CUDA standalone (`ffn_faas`, no Worker) | `DeepEPM2NFFNBackend` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` |
 | NPU standalone (`ffn_faas`, no Worker) | `CAMFFNBackend` | `AsyncNPUFFNModelRunner` | `CAMAsyncAFDConnector` |
-| NPU | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | `AFDNPUFFNModelRunner` (sync) or `AsyncNPUFFNModelRunner` | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector` |
+| NPU | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | `AFDNPUFFNModelRunner` (sync), `AsyncNPUFFNModelRunner` or `MegaNPUFFNModelRunner` | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
 GPU and NPU FFN runners are independent, connector-driven owners. The CUDA
 FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the connector class
 is an `AFDRoutedExpertsConnector`, and pins vLLM's MoE backend (`auto` becomes
 `triton`; other backends are rejected) before the model is built. Ascend
-selects the synchronous or Async runner in the FFN worker from the connector, with no MRV1
-inheritance or fallback. Native model loading owns weight materialization and
+selects the synchronous, Async or Mega runner in the FFN worker from the connector, with no
+MRV1 inheritance or fallback. Native model loading owns weight materialization and
 quantization postprocessing. The runner explicitly initializes Ascend MC2
 capacity/masks before construction, accounts for loaded memory, executes FFN
 work, and owns its graphs, profiler and cleanup. Request/KV/sampling state
@@ -277,6 +280,9 @@ does not adopt native V2 request state or scheduler-driven execution:
 - Ascend constructs `AFDNPUFFNModelRunner` for CAMP2P or
   `AsyncNPUFFNModelRunner` for Async CAM. Both use the native MRV2
   forward-context shape and install Ascend state in `additional_kwargs`.
+  Mega obtains `MegaNPUFFNModelRunner`, which submits fused FFN calls through
+  the connector. The device operator selects a ready DP and layer; the host
+  checks completion of the preceding call before submitting another.
 - Both roles admit V2 topology and features in their Workers before device
   initialization. Runner constructors consume that admission without repeating it;
   communication resources are initialized after model loading.
@@ -300,11 +306,12 @@ describe the pair even though only Attention inherits a native V2 runner.
 
 ## Daemon step selection
 
-The worker selects one of two FFN step paths from the optional
-`connector.control_plane` interface:
+The worker selects the FFN step path from the runner chosen at construction and
+the optional `connector.control_plane` interface:
 
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
+| Mega runner | `CAMAsyncMegaAFDConnector` | Poll the completion event and submit a fused receive/compute/send call when the previous call has completed. The device operator selects a ready DP/layer. All ubatches share one FFN lane, stream and completion event, with at most one fused call in flight. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
 | `control_plane is not None` | `P2pNcclAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
 | `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
 
@@ -364,6 +371,14 @@ loop. For each layer, the runner:
    to `AsyncCAMLayeredExecutor`;
 3. returns the routed output and original context with
    `connector.send_ffn_output()`.
+
+The Mega connector uses neither path: the worker calls
+`MegaNPUFFNModelRunner.execute_connector_driven_step()`, which calls
+`connector.execute_next_experts()`. If the previous completion event is ready,
+the connector submits one fused receive/compute/send call. Otherwise it briefly
+backs off before the next poll. The device operator scans DP publication flags
+and selects the layer; returning from the host step only records submission.
+The next submission waits for the completion event.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer
