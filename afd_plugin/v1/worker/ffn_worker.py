@@ -109,13 +109,19 @@ class AFDFFNWorker(Worker):
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the connector-driven runner via the native factory hook."""
         afd_config = parse_afd_config(self.vllm_config, expected_role="ffn")
-        if _uses_routed_experts_connector(afd_config):
+        connector_cls = AFDConnectorFactory.get_connector_class(afd_config.connector)
+        if issubclass(connector_cls, AFDRoutedExpertsConnector):
             from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
                 GPUFFNRoutedExpertsModelRunner,
                 select_routed_moe_backend,
             )
 
-            select_routed_moe_backend(self.vllm_config)
+            select_routed_moe_backend(
+                self.vllm_config,
+                token_rows=connector_cls.delivers_token_rows(
+                    afd_config.connector_extra_config
+                ),
+            )
             return GPUFFNRoutedExpertsModelRunner(
                 self.vllm_config,
                 self.device,

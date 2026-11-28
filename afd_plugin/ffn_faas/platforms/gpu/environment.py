@@ -105,13 +105,19 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         all2all backend), then
         re-asserts the ``external_launcher`` executor, swaps in the
         FFN-only routed-experts architecture that ``AFDFFNWorker.init_device``
-        selects for this connector, and pins vLLM's MoE backend to Triton as
-        ``AFDFFNWorker._make_model_runner`` does. The pin must happen before
-        any FusedMoE is constructed: FusedMoE picks its weight layout at
-        construction, and a reordered layout would be read silently wrong.
+        selects for this connector, and selects vLLM's MoE backend as
+        ``AFDFFNWorker._make_model_runner`` does: ``auto`` becomes Triton, and
+        with the expert-major receive layout any other backend is rejected.
+        Both must happen before any FusedMoE is constructed: FusedMoE picks its
+        weight layout at construction, and the connector's executor would read
+        a reordered layout silently wrong. With the token-major layout the FFN
+        runs the selected backend's own kernel, so an explicit backend stays.
         """
         from vllm.engine.arg_utils import EngineArgs
 
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import (
+            DeepEPM2NAFDConnector,
+        )
         from afd_plugin.model_executor.models.model_utils import get_afd_model_config
         from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
             select_routed_moe_backend,
@@ -126,7 +132,12 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
             device_type="cuda",
             routed_experts_connector=True,
         )
-        select_routed_moe_backend(config)
+        select_routed_moe_backend(
+            config,
+            token_rows=DeepEPM2NAFDConnector.delivers_token_rows(
+                self.settings.connector_extra_config
+            ),
+        )
         return config
 
     def initialize_compute(self, config: VllmConfig) -> None:

@@ -977,6 +977,10 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def parse_extra_config(cls, raw: Mapping[str, Any] | None) -> DeepEPM2NConfig:
         return DeepEPM2NConfig.from_mapping(raw)
 
+    @classmethod
+    def delivers_token_rows(cls, raw: Mapping[str, Any] | None) -> bool:
+        return cls.parse_extra_config(raw).receive_layout == TOKEN_LAYOUT
+
     @property
     def receives_token_rows(self) -> bool:
         return self._token_major

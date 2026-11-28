@@ -43,19 +43,27 @@ ROUTED_MOE_BACKEND = "triton"
 _LAYOUT_PRESERVING_BACKENDS = frozenset({"TRITON"})
 
 
-def select_routed_moe_backend(vllm_config: VllmConfig) -> None:
+def select_routed_moe_backend(vllm_config: VllmConfig, *, token_rows: bool) -> None:
     """Turn the FFN's ``auto`` MoE backend into one that keeps the expert layout.
 
     With the connector's executor vLLM's MoE forward never runs; its backend
     only decides how the expert weights are processed at load. ``auto`` picks
     FlashInfer CUTLASS on Hopper with EP > 1 for block FP8, which reorders
-    w13, so ``auto`` becomes ``triton``. An explicit backend stays: a
-    connector that delivers token rows runs it, and ``local_experts_from_vllm``
-    refuses it for the executor.
+    w13, so ``auto`` becomes ``triton``. An explicit backend stays only when
+    the connector delivers token rows (``token_rows``) and the FFN runs that
+    backend's kernel; for the executor it is rejected here, before any weight
+    is read.
     """
     kernel_config = vllm_config.kernel_config
-    if str(kernel_config.moe_backend) == "auto":
+    backend = str(kernel_config.moe_backend)
+    if backend == "auto":
         kernel_config.moe_backend = ROUTED_MOE_BACKEND
+    elif backend != ROUTED_MOE_BACKEND and not token_rows:
+        raise RuntimeError(
+            f"routed-experts AFD FFN needs --moe-backend {ROUTED_MOE_BACKEND} (or "
+            f"auto) unless the connector delivers token rows; moe_backend="
+            f"{backend!r} reorders the expert weights the connector reads"
+        )
 
 
 def _check_expert_layout(routed_experts: RoutedExperts) -> None:

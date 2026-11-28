@@ -321,6 +321,12 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
     FFN worker selects the routed-experts runner for these connectors.
     """
 
+    @classmethod
+    def delivers_token_rows(cls, raw: Mapping[str, Any] | None) -> bool:
+        """``receives_token_rows`` as the connector's extra config ``raw``
+        selects it, known before the connector exists."""
+        return False
+
     @property
     def receives_token_rows(self) -> bool:
         """Whether the FFN receives one row per token, with its expert ids and

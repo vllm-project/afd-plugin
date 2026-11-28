@@ -232,19 +232,22 @@ def test_routed_ffn_pins_auto_moe_backend_to_triton():
     """
     for configured in ("auto", "triton"):
         vllm_config = _kernel_config(configured)
-        select_routed_moe_backend(vllm_config)
+        select_routed_moe_backend(vllm_config, token_rows=False)
         assert vllm_config.kernel_config.moe_backend == "triton"
 
 
-def test_routed_ffn_keeps_an_explicit_moe_backend():
-    """An explicit backend stays as configured.
+def test_routed_ffn_keeps_an_explicit_moe_backend_only_for_token_rows():
+    """An explicit backend stays with token rows and is rejected without them.
 
-    Why: with token rows the FFN runs that backend's kernel; for the
-    connector's executor ``local_experts_from_vllm`` refuses it after load.
+    Why: with token rows the FFN runs that backend's kernel; the connector's
+    executor would read reordered weights, and failing here costs no weight
+    load.
     """
     vllm_config = _kernel_config("marlin")
-    select_routed_moe_backend(vllm_config)
+    select_routed_moe_backend(vllm_config, token_rows=True)
     assert vllm_config.kernel_config.moe_backend == "marlin"
+    with pytest.raises(RuntimeError, match="--moe-backend triton"):
+        select_routed_moe_backend(vllm_config, token_rows=False)
 
 
 def test_token_experts_reject_a_kernel_that_needs_vllm_prepare_finalize():

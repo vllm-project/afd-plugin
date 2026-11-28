@@ -1167,6 +1167,13 @@ def test_handshake_accepts_fp8_block_weights_for_fp8_payload():
     validate_handshake(infos, layout, NetworkConfig())
 
 
+def test_token_rows_are_known_from_the_extra_config():
+    """Why: the FFN worker selects the MoE backend before the connector exists."""
+    connector = connector_module.DeepEPM2NAFDConnector
+    assert connector.delivers_token_rows({"receive_layout": "token-major"})
+    assert not connector.delivers_token_rows(None)
+
+
 def test_token_major_layout_leaves_the_weight_format_to_vllm():
     """With ``receive_layout="token-major"`` FFN ranks that loaded FP8 experts pass
     the handshake with the BF16 payload, and the model check needs only the

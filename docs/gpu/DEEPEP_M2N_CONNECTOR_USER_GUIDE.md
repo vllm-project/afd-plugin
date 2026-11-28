@@ -208,7 +208,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | `triton` or `auto` with the default `receive_layout`. `auto` is pinned to `triton`; any other backend is rejected after the weights load because it reorders the expert weights that the connector reads. With `receive_layout: token-major` the FFN runs the selected backend's kernel, for example `marlin`. |
+| `--moe-backend` | FFN | `triton` or `auto` with the default `receive_layout`. `auto` is pinned to `triton`; any other backend is rejected at startup, before the weights load, because it reorders the expert weights that the connector reads. With `receive_layout: token-major` the FFN runs the selected backend's kernel, for example `marlin`. |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
