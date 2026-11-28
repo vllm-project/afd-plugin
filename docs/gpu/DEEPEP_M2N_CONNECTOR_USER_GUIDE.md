@@ -27,8 +27,10 @@ Supported models:
   Attention runs the dense layers and the shared experts; the shared experts
   overlap the dispatch and the FFN. With Attention TP > 1 each TP rank runs
   them, with replicated weights, on the token slice it dispatches.
+- Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
+  `--language-model-only` and without DBO. Attention runs the shared expert.
 
-DeepSeek-V3, GLM-DSA and Qwen3.5/Qwen3.6 MoE are rejected with this connector.
+DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
 ## How it works
 
@@ -102,21 +104,35 @@ The connector needs three components in addition to the plugin and vLLM:
    python -m pip uninstall -y afdep
    python -m pip install --no-deps \
      "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@<tag pinned in pyproject.toml>"
-   python -m afdep doctor --build
    ```
 
-   afdEP-comm builds against NCCL with device headers. When NCCL comes from the
-   `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at it and add its `lib`
-   directory to `LD_LIBRARY_PATH` on both roles:
+   afdEP-comm 1.1.0 requires NCCL 2.30.7 or newer with device headers. When
+   NCCL comes from the `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at it and
+   add its `lib` directory to `LD_LIBRARY_PATH` on both roles.
+   See the [NCCL build check](https://github.com/afdEP/afdEP-comm/blob/741b9aa5364687ac84c5049f5c6239b8cae6a7eb/afdep/_build.py#L101-L125).
 
    ```bash
    NCCL=$(python -c "import nvidia.nccl; print(nvidia.nccl.__path__[0])")
    export AFDEP_NCCL_ROOT=$NCCL LD_LIBRARY_PATH=$NCCL/lib:${LD_LIBRARY_PATH:-}
    ```
 
+   The H20 PyTorch 2.14 build selected GCC 13.4 and compiled the host source
+   with `-std=c++20`. If the linker reports `cannot find -lcuda` on a host
+   with the versioned driver library, scope the toolkit's stub directory to
+   the build's `LIBRARY_PATH`. Keep the real driver library on the runtime
+   library path. The following uses the tested CUDA 13 directory layout.
+
+   ```bash
+   export CUDA_HOME=/usr/local/cuda-13.0
+   export CXX=/path/to/g++-13
+   export CUDAHOSTCXX="$CXX"
+   LIBRARY_PATH="$CUDA_HOME/targets/x86_64-linux/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+     python -m afdep doctor --build
+   ```
+
 2. **DeepGEMM**, required by the default `deepgemm` expert backend. The
    connector uses the copy bundled in the vLLM wheel
-   (`vllm.third_party.deep_gemm`). Every vLLM `v0.32.0` CUDA build ships it,
+   (`vllm.third_party.deep_gemm`). Every vLLM `v0.34.0` CUDA build ships it,
    including the `vllm/vllm-openai` image, so no extra step is needed.
    A separately installed upstream `deep_gemm` package is not used by the
    connector (vLLM's own kernels prefer it when present).
@@ -159,7 +175,7 @@ AFD configuration is supplied through vLLM's `--additional-config` under the
 | `num_attention_ranks` | Attention DP x TP. |
 | `num_ffn_ranks` | FFN DP (FFN TP is 1). |
 | `compute_gate_on_attention` | Must be `true` on both roles. |
-| `afd_process_group_timeout_s` | AFD world join timeout, default 120 s. Raise it when one role loads weights much more slowly than the other. |
+| `afd_process_group_timeout_s` | AFD process-group timeout, default 120 s. Increase it when Attention cold startup and warmup take longer. The H20 Qwen3 validation used 600 s. |
 | `async` / `async_dp` | Must remain `false`. |
 
 ### `connector_extra_config`
@@ -321,9 +337,10 @@ Send API traffic only to the Attention server. For eager, DBO, Attention TP
 and FP8 examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B, the FFN side can instead run as the standalone FFN
-service (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`),
-which loads only the routed experts and constructs no vLLM Worker; see the
+For BF16 Qwen3-30B-A3B and text-only Qwen3.6-35B-A3B, the FFN side can
+instead run as the standalone FFN service
+(`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
+constructs no vLLM Worker; see the
 [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
 
 ## Validation
@@ -337,14 +354,15 @@ which loads only the routed experts and constructs no vLLM Worker; see the
   dispatch, DeepGEMM experts and combine against references on one node.
 - Model E2E: the Qwen3 MoE cases `afd-deepep-m2n-*-2a2f` in
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
-  graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases and
-  the two-pod cases in
-  `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
+  graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the
+  Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
+  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
 
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, or DeepSeek-V2.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
+  text-only Qwen3.5/Qwen3.6 MoE without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

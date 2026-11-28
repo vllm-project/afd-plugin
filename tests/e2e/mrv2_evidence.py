@@ -10,8 +10,8 @@ probe there and polls ``flush_ffn_service_evidence``. CUDA V4 also records a
 bounded set of successful live transactions, pairing native A input IDs with
 the actual first local Hash-layer F input IDs. Capture retains references
 without D2H.
-CUDA target: 5df63a7203cdb9328d824a27b682e77c7b9928be (0.32.0).
-Ascend retains the existing 0.30 call without CUDA's randomize_inputs argument.
+Shared vLLM target: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (0.34.0).
+Ascend target: 7dcdb690caf879a17ab07382880d5773f5202e20.
 Remove these wrappers when upstream exposes equivalent live Attention/FFN
 replay and microbatch counters.
 """
@@ -27,7 +27,6 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
@@ -59,6 +58,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.ubatch_utils import UBatchState
@@ -321,23 +321,27 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
         def afd_log_execution_evidence(self) -> None:
             log_execution_evidence(self.vllm_config)
 
-    @wraps(native_prepare)
-    # Patch reason: native DBO has no AFD metadata to prove real child work.
-    # Patch functionality: observe native slices without device synchronization;
-    # count only after their parent execute_model completes successfully.
-    # Signature/source: UBatchRunner.prepare, vLLM 5df63a7,
-    # vllm/v1/worker/gpu/ubatch_utils.py. Native-baseline observation only;
-    # remove when upstream exposes completed live microbatch counters.
+    # Patch reason: observe native DBO and CUDA V4 hash slices in live execution.
+    # Signature/source: UBatchRunner.prepare, vLLM 62d4bc3c,
+    # vllm/v1/worker/gpu/ubatch_utils.py. The delegated preparation owns slicing
+    # and DP alignment. Remove when upstream exposes equivalent live counters.
     def prepare(
         self,
         input_batch: InputBatch,
         block_tables: tuple[torch.Tensor, ...],
         slot_mappings: torch.Tensor,
-        cg_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        batch_desc: BatchExecutionDescriptor,
+        dp_sync_state: DPSyncState | None = None,
         for_capture: bool = False,
     ) -> UBatchState:
         result = native_prepare(
-            self, input_batch, block_tables, slot_mappings, cg_mode, for_capture
+            self,
+            input_batch,
+            block_tables,
+            slot_mappings,
+            batch_desc,
+            dp_sync_state,
+            for_capture,
         )
         # ### PATCH START: retain nonempty native request-stage coordinates.
         nonlocal native_layout
@@ -363,7 +367,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_prepare_inputs)
     # Patch reason: transported IDs must match native request inputs, including
     # FULL replay. Observe the actual InputBatch before it enters the model.
-    # Signature/source: GPUModelRunner.prepare_inputs at vLLM 5df63a7.
+    # Signature/source: GPUModelRunner.prepare_inputs at vLLM 62d4bc3c.
     # Observation-only delegation; remove with the Hash input acceptance probe.
     def prepare_inputs(
         self,
@@ -384,8 +388,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_replay)
     # Patch reason: configured graph mode does not prove replay occurred.
     # Patch functionality: observe completed native FULL replay unchanged.
-    # Signature/source: ModelCudaGraphManager.run_fullgraph, CUDA 5df63a7
-    # and Ascend's ced6857 baseline,
+    # Signature/source: ModelCudaGraphManager.run_fullgraph at vLLM 62d4bc3c,
     # vllm/v1/worker/gpu/cudagraph_utils.py. Delegation is observation-only.
     def replay(
         self, desc: BatchExecutionDescriptor
@@ -400,9 +403,8 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_execute)
     # Patch reason: graph/DBO configuration alone can pass accuracy via eager.
     # Patch functionality: count completed live replay and nonempty microbatches.
-    # Signature/source: GPUModelRunner.execute_model, CUDA vLLM 5df63a7,
+    # Signature/source: GPUModelRunner.execute_model at vLLM 62d4bc3c,
     # vllm/v1/worker/gpu/model_runner.py. Delegation is observation-only.
-    # Ascend retains its 0.30 native call; randomize_inputs is CUDA-only.
     def execute(
         self,
         scheduler_output: SchedulerOutput,
@@ -423,7 +425,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
             hash_probe.input_batch = None
             hash_probe.slices = None
         # ### PATCH END: reset replay observation for this step.
-        execute_args = (
+        result = native_execute(
             self,
             scheduler_output,
             intermediate_tensors,
@@ -432,11 +434,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
             is_profile,
             context_len,
             valid_dummy_state_slots,
-        )
-        result = (
-            native_execute(*execute_args)
-            if current_platform.device_type == "npu"
-            else native_execute(*execute_args, randomize_inputs=randomize_inputs)
+            randomize_inputs=randomize_inputs,
         )
         # D2H is bounded and runs outside the publication lock.
         hash_samples = (
@@ -725,9 +723,10 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
                 self, hidden_states, layer_idx, input_ids=input_ids
             )
             # ### PATCH START: retain the actual first local Hash-layer input.
-            if (
-                layer_idx == self.start_layer
-                and layer_idx < self.config.num_hash_layers
+            # vLLM 0.34 reads the Hash-MoE layer count off the layer schedule;
+            # transformers' DeepseekV4Config has no num_hash_layers field.
+            if layer_idx == self.start_layer and layer_idx < (
+                self.config.mlp_layer_types.count("hash_moe")
             ):
                 assert input_ids is not None
                 stage = (

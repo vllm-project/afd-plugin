@@ -9,12 +9,8 @@ import warnings
 from importlib.metadata import PackageNotFoundError, version
 from typing import Final
 
-TARGET_VLLM_VERSION: Final[str] = "0.32.0"
-
-
-def get_target_vllm_version() -> str:
-    """Return the common vLLM pin for both backends."""
-    return TARGET_VLLM_VERSION
+TARGET_VLLM_VERSION: Final[str] = "0.34.0"
+SUPPORTED_VLLM_VERSIONS: Final[tuple[str, ...]] = (TARGET_VLLM_VERSION,)
 
 
 def _parse_release(value: str) -> tuple[int, int, int]:
@@ -37,9 +33,7 @@ def is_vllm_version_supported(installed_version: str | None = None) -> bool:
     if installed_version is None:
         return False
 
-    return _parse_release(installed_version) == _parse_release(
-        get_target_vllm_version()
-    )
+    return _parse_release(installed_version) == _parse_release(TARGET_VLLM_VERSION)
 
 
 def assert_vllm_version_supported(*, strict: bool = True) -> None:
@@ -49,7 +43,7 @@ def assert_vllm_version_supported(*, strict: bool = True) -> None:
 
     message = (
         "AFD plugin currently supports exactly vLLM "
-        f"{get_target_vllm_version()}; installed vLLM version is "
+        f"{TARGET_VLLM_VERSION}; installed vLLM version is "
         f"{installed_version or 'not installed'}"
     )
     if strict:
@@ -57,29 +51,30 @@ def assert_vllm_version_supported(*, strict: bool = True) -> None:
     warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
-def is_target_vllm_compatible() -> bool:
+def is_target_vllm_compatible(*, allow_missing: bool = True) -> bool:
     """Return whether compatibility patches may install.
 
-    Tolerates development builds of the target release and missing vLLM so
-    CPU-safe imports keep working.
+    Both backends accept development builds of the shared pin. Shared patches
+    allow a missing version for CPU-only imports by default.
     """
     try:
         import vllm
 
         version_value = vllm.__version__
     except (AttributeError, ImportError):
-        return True
+        return allow_missing
     try:
-        return is_vllm_version_supported(str(version_value))
+        installed = _parse_release(str(version_value))
     except ValueError:
         return False
+    return installed == _parse_release(TARGET_VLLM_VERSION)
 
 
 __all__ = [
+    "SUPPORTED_VLLM_VERSIONS",
     "TARGET_VLLM_VERSION",
     "assert_vllm_version_supported",
     "get_installed_vllm_version",
-    "get_target_vllm_version",
     "is_target_vllm_compatible",
     "is_vllm_version_supported",
 ]

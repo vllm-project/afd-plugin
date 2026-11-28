@@ -13,15 +13,10 @@ from vllm_ascend.ascend_config import (
     SchedulerConfig,
     SparseKVOffloadConfig,
     _is_ascend_config_initialized,
+    is_draft_config_context,
     logger,
     validate_additional_config_bool,
 )
-
-from afd_plugin.compat.npu.runtime_config import (
-    DEEPSEEK_V2_MODEL_TYPES,
-    npu_model_uses_sequence_parallel_moe,
-)
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_optional_afd_config
 
 # Module-level aliases in the pinned target; later lazy imports use the factory.
 _ASCEND_CONFIG_ALIAS_MODULES = (
@@ -38,15 +33,12 @@ _ASCEND_CONFIG_ALIAS_MODULES = (
 
 
 # Upstream: vllm_ascend/ascend_config.py at
-# bd42eea01d8312c4df469fabaed45f77a12df4d3.
+# 7dcdb690caf879a17ab07382880d5773f5202e20.
 # Patch reason: strict AscendConfig construction rejects AFD's shared settings.
 # Patch functionality: exclude the AFD namespace from constructor kwargs,
 # preserving the source mapping, config identity and native singleton/cache.
-# NPU Async CAM DSV2/V3 Attention with model SP uses Ascend shared-expert DP
-# so local token shards run against complete shared weights without shared TP.
 # Signature: matches upstream; no added parameters.
-# Removal plan: remove namespace filtering when upstream supports plugin config;
-# remove shared-DP selection when Ascend supports this AFD layout natively.
+# Removal plan: remove namespace filtering when upstream supports plugin config.
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = (
         vllm_config.additional_config
@@ -88,9 +80,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Do not reuse a cached config: let AscendConfig's normal nested
         # pydantic validation report the invalid sub-config input below.
         refresh = True
+    is_draft = is_draft_config_context()
     # ### PATCH START: native singleton ownership
     if (
-        ascend_config._ASCEND_CONFIG is not None
+        not is_draft
+        and ascend_config._ASCEND_CONFIG is not None
         and not refresh
         and _is_ascend_config_initialized(ascend_config._ASCEND_CONFIG)
         and ascend_config._INIT_VLLM_CONFIG is vllm_config
@@ -167,7 +161,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "enable_balance_scheduling",
         "recompute_scheduler_enable",
         "short_request_first_config",
-        "profiling_chunk_config",
         "batch_job_sched_config",
     }
     kwargs = {
@@ -201,29 +194,17 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
-    # ### PATCH START: Async CAM shared weights
-    afd_config = parse_optional_afd_config(vllm_config, validate=False)
-    if (
-        afd_config is not None
-        and afd_config.is_attention_server
-        and afd_config.connector == AFD_ASYNC_CONNECTOR
-        and afd_config.compute_gate_on_attention
-        and vllm_config.model_config.hf_text_config.model_type
-        in DEEPSEEK_V2_MODEL_TYPES
-        and npu_model_uses_sequence_parallel_moe(vllm_config)
-    ):
-        # Native derivation has resolved FlashComm/SP. SP requires TP>1 and EP,
-        # satisfying shared-DP prerequisites; preserve its placement validation.
-        new_config.enable_shared_expert_dp = True
-        new_config._check_mix_placement()
-    # ### PATCH END: Async CAM shared weights
+    new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
+    if is_draft:
+        return new_config
     if _is_ascend_config_initialized(new_config):
         # ### PATCH START: native singleton publication
         ascend_config._ASCEND_CONFIG = new_config
         ascend_config._INIT_VLLM_CONFIG = vllm_config
+        ascend_config._MEGA_MOE_SUPPORTED = new_config._megamoe_supported
         # ### PATCH END: native singleton publication
         # Publish the fully validated singleton before invalidating derived
         # process caches. The next runtime read rebuilds them from new_config;
@@ -248,7 +229,7 @@ def apply_afd_ascend_config_patch() -> None:
 
 
 # Upstream: vllm_ascend/patch/platform/patch_engine_core.py at
-# bd42eea01d8312c4df469fabaed45f77a12df4d3.
+# 19c063b5471f90e158e163d27c2e0cc54af1700e.
 # Patch reason: DP EngineCore initializes AscendConfig before vLLM loads
 # general plugins in the spawned process, so AFD's config namespace fails
 # strict validation before register_afd can install the namespace factory.

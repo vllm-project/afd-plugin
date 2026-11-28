@@ -7,8 +7,8 @@ draft expert set, sharded by EP, and serves target and draft from the same loop.
 
 Use a DSV4-Flash W4A8 or W8A8 checkpoint with three draft layers and a five-token
 draft block. The runtime baseline is vLLM
-`5df63a7203cdb9328d824a27b682e77c7b9928be` and vLLM-Ascend
-`bd42eea01d8312c4df469fabaed45f77a12df4d3` on Ascend 910C/A3.
+`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` and vLLM-Ascend
+`7dcdb690caf879a17ab07382880d5773f5202e20` on Ascend 910C/A3.
 Install AFD using the repository NPU installation guide and initialize CANN.
 
 ```text
@@ -68,8 +68,8 @@ A_DSPARK_CONFIG="$DSPARK_CONFIG"
 ```
 
 For DP2/TP1 set `A_DP=2`, recompute `NUM_A`, and use `A_DEVICES=0,1`. The W4A8 example uses F EP4.
-For a W8A8 checkpoint, size F for its larger weights; the validated W8A8
-configuration uses `NUM_F=8` and `F_DEVICES=8,9,10,11,12,13,14,15`.
+For a W8A8 checkpoint, size F for its larger weights. The earlier W8A8 eager
+configuration used `NUM_F=8` and `F_DEVICES=8,9,10,11,12,13,14,15`.
 Target and draft use matching Attention TP widths; F remains TP1 with EP.
 Target Attention may use eager execution or the native decode graph.
 `A_DSPARK_CONFIG` selects native draft eager/Graph execution on A; F's
@@ -84,9 +84,11 @@ A_DSPARK_CONFIG="{\"method\":\"dspark\",\"model\":\"$MODEL\",\"num_speculative_t
 
 Attention-local FlashComm1/SP and native PD may remain enabled with both graphs.
 For PD, keep the native full-draft P and KV-transfer configuration described
-below. The W4A8 graph comparison covers A DP1/TP4, F EP4, and native P TP4 when
-using `MooncakeHybridConnector`. Compilation mode 0 is the qualified example;
-other compilation modes have not been validated here.
+below. The earlier W4A8 graph comparison used A DP1/TP4, F EP4, and native P TP4
+with `MooncakeHybridConnector`. The
+[0.34 A3 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
+covers W4A8 PD with target and draft graph replay. See that record for the tested
+configuration and its limits. The commands here use compilation mode 0.
 
 Native capture buckets are normalized separately for target verification and
 draft queries; choose buckets covering both query widths and `max-num-seqs`.
@@ -125,7 +127,7 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${FFN_EXEC_ARGS[@]}" \
   --all2all-backend flashinfer_all2allv --speculative-config "$DSPARK_CONFIG" \
   --additional-config "{
     \"enable_cpu_binding\":false,\"enable_force_eplb\":false,
-    \"enable_dsa_cp\":false,\"multistream_dsv4_dsa_overlap\":false,
+    \"multistream_dsv4_dsa_overlap\":false,
     \"afd\":{
       \"role\":\"ffn\",\"connector\":\"CAMAsyncAFDConnector\",\"async_dp\":true,
       \"host\":\"$LOCAL_IP\",\"port\":12499,
@@ -144,7 +146,7 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${A_EXEC_ARGS[@]}" \
   --all2all-backend allgather_reducescatter --speculative-config "$A_DSPARK_CONFIG" \
   --additional-config "{
     \"enable_cpu_binding\":false,\"enable_force_eplb\":false,
-    \"enable_dsa_cp\":false,\"multistream_dsv4_dsa_overlap\":false,
+    \"multistream_dsv4_dsa_overlap\":false,
     \"afd\":{
       \"role\":\"attention\",\"connector\":\"CAMAsyncAFDConnector\",\"async_dp\":true,
       \"host\":\"$LOCAL_IP\",\"port\":12499,

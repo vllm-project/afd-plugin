@@ -13,6 +13,8 @@ from typing import cast
 
 import pytest
 
+from tests.unit.fakes.vllm_config import attention_moe_vllm_config, npu_dspark_config
+
 
 @pytest.fixture
 def torch() -> ModuleType:
@@ -23,22 +25,13 @@ class _OtherImpl:
     """A different implementation has no DSA reservation protocol."""
 
 
-@pytest.fixture
-def construct_model(torch):
-    layers = importlib.import_module("tests.unit.fakes.model_layers")
-    nn = torch.nn
-
+def _compile_constructors(*names: str):
     # Execute the real constructors with CPU collaborators instead of importing
     # the NPU package and replacing its complete runtime module graph.
     path = (
         Path(__file__).resolve().parents[5]
         / "afd_plugin/model_executor/models/npu/deepseek_v4.py"
     )
-    names = {
-        "AFDDeepseekV4DecoderLayer",
-        "AFDDeepseekV4Model",
-        "AFDDeepseekV4ForCausalLM",
-    }
     constructors = []
     for node in ast.parse(path.read_text()).body:
         if isinstance(node, ast.ClassDef) and node.name in names:
@@ -51,7 +44,7 @@ def construct_model(torch):
                 and member.name == "__init__"
             ]
             constructors.append(node)
-    assert {node.name for node in constructors} == names
+    assert {node.name for node in constructors} == set(names)
     source = ast.Module(
         body=[
             ast.ImportFrom(
@@ -60,6 +53,18 @@ def construct_model(torch):
             *constructors,
         ],
         type_ignores=[],
+    )
+    return compile(ast.fix_missing_locations(source), str(path), "exec")
+
+
+@pytest.fixture
+def construct_model(torch):
+    layers = importlib.import_module("tests.unit.fakes.model_layers")
+    nn = torch.nn
+    constructors = _compile_constructors(
+        "AFDDeepseekV4DecoderLayer",
+        "AFDDeepseekV4Model",
+        "AFDDeepseekV4ForCausalLM",
     )
 
     def construct(
@@ -112,6 +117,23 @@ def construct_model(torch):
                 nn.ModuleList(factory(f"{prefix}.{i}") for i in range(count)),
             )
 
+        # Ascend 0.34 chooses DSA context parallelism from the topology. Its
+        # native Attention constructor rejects legacy DSA-specific keywords.
+        def make_attention(
+            vllm_config,
+            config,
+            max_position_embeddings=0,
+            cache_config=None,
+            quant_config=None,
+            prefix="",
+            topk_indices_buffer=None,
+            reduce_results=True,
+        ):
+            return layers.DSAAttention(
+                implementation=implementation,
+                max_position_embeddings=max_position_embeddings,
+            )
+
         native = SimpleNamespace(
             DeepseekV4DecoderLayer=layers.DeepseekV4Decoder,
             DeepseekV4Model=nn.Module,
@@ -120,10 +142,7 @@ def construct_model(torch):
             get_pp_group=lambda: SimpleNamespace(
                 is_first_rank=True, is_last_rank=last_rank
             ),
-            enable_dsa_cp=lambda: False,
-            DeepseekV4Attention=lambda **kwargs: layers.DSAAttention(
-                implementation=implementation, **kwargs
-            ),
+            DeepseekV4Attention=make_attention,
             DeepseekV4MoE=layers.DeepseekV4MoE,
             PPMissingLayer=nn.Identity,
             RMSNorm=lambda *args, **kwargs: nn.Identity(),
@@ -141,12 +160,100 @@ def construct_model(torch):
             "AFD_ASYNC_CONNECTOR": "CAMAsyncAFDConnector",
             "parse_afd_config": lambda config, **kwargs: config.afd,
             "_refresh_ascend_fused_moe": lambda: None,
-            "AFDDeepseekV4RemoteMoE": lambda **kwargs: nn.Identity(),
+            "AFDDeepseekV4MoE": lambda **kwargs: nn.Identity(),
         }
-        exec(compile(ast.fix_missing_locations(source), str(path), "exec"), namespace)
+        exec(constructors, namespace)
         return namespace["AFDDeepseekV4ForCausalLM"](vllm_config=vllm_config)
 
     return construct
+
+
+@pytest.mark.parametrize(
+    "routing_config, layer_idx, is_draft_layer, uses_hash",
+    [
+        ({"mlp_layer_types": ["moe", "hash_moe", "moe", "hash_moe"]}, 0, False, False),
+        ({"mlp_layer_types": ["moe", "hash_moe", "moe", "hash_moe"]}, 3, False, True),
+        ({"mlp_layer_types": ["hash_moe"], "num_hash_layers": 2}, 1, False, False),
+        ({"num_hash_layers": 2}, 1, False, True),
+        ({"mlp_layer_types": ["hash_moe"]}, 0, True, False),
+        ({}, 0, False, False),
+    ],
+)
+def test_gate_allocates_the_checkpoint_parameters_for_its_moe_type(
+    cam_moe, torch, routing_config, layer_idx, is_draft_layer, uses_hash
+):
+    state = cam_moe(
+        gate=True,
+        routing_config=routing_config,
+        layer_idx=layer_idx,
+        is_draft_layer=is_draft_layer,
+    ).state_dict()
+    if uses_hash:
+        assert state["gate.tid2eid"].dtype == torch.int32
+        assert state["gate.tid2eid"].tolist() == [[0, 1], [1, 2], [2, 0], [0, 1]]
+        assert "gate.e_score_correction_bias" not in state
+    else:
+        assert "gate.tid2eid" not in state
+        correction_bias = state["gate.e_score_correction_bias"]
+        assert correction_bias.dtype == torch.float32
+        assert correction_bias.shape == (3,)
+
+
+@pytest.fixture
+def dspark_cam_decoder(ascend_v4_model, prefix):
+    from transformers import DeepseekV4Config
+    from vllm.config import set_current_vllm_config
+
+    hf_config = DeepseekV4Config(
+        num_hidden_layers=43,
+        hidden_size=4,
+        moe_intermediate_size=8,
+        n_routed_experts=3,
+        num_experts_per_tok=2,
+        n_shared_experts=0,
+    )
+    dspark = npu_dspark_config()
+    config = attention_moe_vllm_config(hf_config=hf_config, enforce_eager=True)
+    config.additional_config = dspark.additional_config
+    config.speculative_config = dspark.speculative_config
+    config.parallel_config.enable_expert_parallel = True
+    with set_current_vllm_config(config):
+        decoder = ascend_v4_model.AFDDeepseekV4DecoderLayer(
+            config, prefix=prefix, is_draft_layer=True
+        )
+    return decoder, config.compilation_config.static_all_moe_layers
+
+
+@pytest.mark.parametrize("prefix, wire_layer", [("mtp.0", 43), ("mtp.1", 44)])
+def test_dspark_draft_sends_global_cam_layer_without_dbo(
+    dspark_cam_decoder,
+    torch,
+    monkeypatch,
+    prefix,
+    wire_layer,
+):
+    from afd_plugin.model_executor.ffn.npu import remote as npu_remote
+    from tests.unit.fakes.connector import install_proxy_context
+
+    decoder, registered_layers = dspark_cam_decoder
+    events: list[tuple] = []
+    metadata = install_proxy_context(monkeypatch, events, stage_idx=0)
+    metadata.stage_idx = 0
+    monkeypatch.setattr(
+        npu_remote, "maybe_apply_dbo_yield", lambda states, *, role: states
+    )
+    hidden = torch.ones(2, 4)
+    ids = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
+    weights = torch.full((2, 2), 0.5)
+    monkeypatch.setattr(npu_remote, "_cam_gate_topk", lambda *a, **kw: (weights, ids))
+
+    output = decoder.mlp(hidden)
+
+    assert registered_layers == [f"{prefix}.mlp.experts"]
+    send, recv = events
+    assert send[0] == "send" and send[2].metadata.layer_idx == wire_layer
+    assert recv[0] == "recv" and recv[2] == send[2].metadata.stage_idx == 0
+    torch.testing.assert_close(output, hidden * 0.25)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
