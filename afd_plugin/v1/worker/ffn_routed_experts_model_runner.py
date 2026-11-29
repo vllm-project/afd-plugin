@@ -135,7 +135,7 @@ def token_experts_from_vllm(routed_experts: RoutedExperts) -> FFNLocalExperts:
             "it must take unquantized rows in token order and reduce over "
             "top-k itself (for example --moe-backend marlin)"
         )
-    local_ids = tuple(routed_experts.expert_map_manager.get_local_expert_ids())
+    local_ids = _local_expert_ids(routed_experts.expert_map_manager)
     num_local = len(local_ids)
     w13, w2 = routed_experts.w13_weight, routed_experts.w2_weight
     # Rows carry local ids, -1 where the expert is on another rank. The kernel
