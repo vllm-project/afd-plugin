@@ -43,7 +43,7 @@ def _attention_layer(monkeypatch, layer_idx: int):
         topk_method="noaux_tc",
         swiglu_limit=10.0,
         norm_topk_prob=True,
-        num_hash_layers=1,
+        mlp_layer_types=["hash_moe", "moe"],
         rms_norm_eps=1e-6,
         hc_mult=2,
         hc_sinkhorn_iters=3,
@@ -100,6 +100,14 @@ def test_v4_attention_restores_factory_after_failed_construction(monkeypatch):
     assert adapter.native.FusedMoEFactory is native_factory
 
 
+def test_v4_attention_refuses_a_replaced_experts_factory(monkeypatch):
+    """Why: a nested swap, or someone else's, would stack with this one."""
+    monkeypatch.setattr(adapter.native, "FusedMoEFactory", lambda **kwargs: None)
+
+    with pytest.raises(RuntimeError, match="already replaced"):
+        _attention_layer(monkeypatch, HASH_LAYER)
+
+
 @pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
 def test_v4_attention_moe_block_sends_token_ids(monkeypatch, layer_idx):
     events: list[tuple] = []
@@ -116,7 +124,24 @@ def test_v4_attention_moe_block_sends_token_ids(monkeypatch, layer_idx):
     assert events[0][2].metadata.layer_idx == layer_idx
     assert set(events[0][3]) == {"input_ids"}
     assert events[0][3]["input_ids"] is input_ids
+    # The DBO yield switches the microbatch; the receive keeps the sent stage.
+    assert events[2][2] == events[0][2].metadata.stage_idx
     assert torch.equal(output, hidden_states * 0.25)
+
+
+@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
+def test_v4_attention_moe_block_requires_input_ids_before_sending(
+    monkeypatch, layer_idx
+):
+    """Why: the FFN role waits for the token IDs of every V4 layer."""
+    events: list[tuple] = []
+    install_proxy_context(monkeypatch, events)
+    layer = _attention_layer(monkeypatch, layer_idx)
+
+    with pytest.raises(ValueError, match="requires input_ids"):
+        layer.ffn(torch.ones((2, HIDDEN_SIZE)), None, None)
+
+    assert events == []
 
 
 def test_v4_ffn_compute_rejects_attention_role_before_input_ids(monkeypatch):

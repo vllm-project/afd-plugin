@@ -8,12 +8,14 @@ and token-aligned input IDs cross the Attention-to-FFN boundary. The returned
 FFN activation is the sole FFN-to-Attention tensor.
 """
 
+import threading
 from collections.abc import Iterable
 from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
+from vllm.model_executor.layers import fused_moe
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
@@ -62,14 +64,18 @@ _FFN_OWNED_FACTORY_ARGS = (
     "num_redundant_experts",
     "is_sequence_parallel",
 )
+# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
+_FACTORY_SWAP_LOCK = threading.RLock()
 
 
 class _FFNOwnedGate(nn.Module):
     """Stands in for the gate, which the FFN role owns: vLLM's
     ``DeepseekV4MoE.forward`` reads these two attributes before it calls the
-    experts."""
+    experts. The FFN role waits for the token IDs of every layer, so a set
+    ``tid2eid`` keeps vLLM's own check: a call without ``input_ids`` raises
+    before anything is sent."""
 
-    tid2eid = None
+    tid2eid = True
     bias_vl = None
 
 
@@ -117,24 +123,31 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
             )
             # vLLM's MoE block always builds local experts. For this one
             # constructor call its FusedMoEFactory name reaches build_expert()
-            # (RFC #630, option B).
-            native_factory = native.FusedMoEFactory
+            # (RFC #630, option B). This constructor owns the swap from reading
+            # vLLM's factory until restoring it; other Attention constructors
+            # wait.
+            with _FACTORY_SWAP_LOCK:
+                native_factory = native.FusedMoEFactory
+                if native_factory is not fused_moe.FusedMoEFactory:
+                    raise RuntimeError(
+                        "deepseek_v4.FusedMoEFactory is already replaced"
+                    )
 
-            def remote_experts(**kwargs: Any) -> nn.Module:
-                for name in _FFN_OWNED_FACTORY_ARGS:
-                    kwargs.pop(name, None)
-                return build_expert(vllm_config, gate=None, **kwargs)
+                def remote_experts(**kwargs: Any) -> nn.Module:
+                    for name in _FFN_OWNED_FACTORY_ARGS:
+                        kwargs.pop(name, None)
+                    return build_expert(vllm_config, gate=None, **kwargs)
 
-            native.FusedMoEFactory = remote_experts
-            try:
-                self.ffn = native.DeepseekV4MoE(
-                    vllm_config,
-                    prefix=f"{prefix}.ffn",
-                    use_sequence_parallel=self.use_sequence_parallel,
-                    num_hash_layers=config.num_hash_layers,
-                )
-            finally:
-                native.FusedMoEFactory = native_factory
+                native.FusedMoEFactory = remote_experts
+                try:
+                    self.ffn = native.DeepseekV4MoE(
+                        vllm_config,
+                        prefix=f"{prefix}.ffn",
+                        use_sequence_parallel=self.use_sequence_parallel,
+                        num_hash_layers=config.mlp_layer_types.count("hash_moe"),
+                    )
+                finally:
+                    native.FusedMoEFactory = native_factory
             # The FFN role runs the gate and the shared experts.
             self.ffn.gate = _FFNOwnedGate()
             self.ffn.shared_experts = None
