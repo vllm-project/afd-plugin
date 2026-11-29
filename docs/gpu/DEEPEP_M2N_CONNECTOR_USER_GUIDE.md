@@ -193,6 +193,7 @@ Unknown keys are rejected. All keys are optional.
 | `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
 | `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
 | `expert_num_sms` | `int` | `0` | SMs used by the FFN's DeepGEMM expert kernels; must be even. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
+| `combine_sm_handoff` | `bool` | `false` | FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass starts only once every block of the other lane's preceding combine is running, so the combine gets its SMs before the DeepGEMM grid takes them all; the expert pass uses the rest and takes the combine's SMs when it exits. Helps when the combine waits behind the GEMMs; can cost throughput when the FFN is weight-bound, so measure per deployment. Elsewhere (one lane, several NVLink domains) it stays off with a warning. |
 | `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
 | `network` | `object` | see below | Fabric settings. |

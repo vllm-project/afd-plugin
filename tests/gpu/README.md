@@ -8,6 +8,7 @@ server. Weekly CI runs the full suite on four H100 GPUs
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `test_deepep_m2n_gpu.py` | pytest, up to 4 GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
+| `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
 | `deepep_m2n_harness.py` | - | Multi-process harness: rank spawning, deterministic inputs, references, checks, scenarios, and benchmark scenarios |
 | `__init__.py` | - | Package marker |
 
@@ -20,7 +21,7 @@ server. Weekly CI runs the full suite on four H100 GPUs
   DeepGEMM is the copy bundled in the vLLM wheel. See
   [Installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
   in the connector guide.
-- The full suite has 23 cases (two of them need no GPU). DeepEP and DeepGEMM
+- The full suite has 28 cases (two of them need no GPU). DeepEP and DeepGEMM
   compile kernels on first use, once per topology, payload format and
   transport configuration, so a run with cold JIT caches is much slower than
   a rerun with warm ones.
@@ -77,12 +78,13 @@ BF16 model.
 | `test_hot_ffn_rank_routing` | Every top-k choice on FFN rank 0's experts (the worst-case receive size) |
 | `test_two_lanes_dbo_order` | Two lanes with different token counts per lane, including an empty lane |
 | `test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other` | vLLM's DBO order, eager: one lane's combine does not wait for the other lane's experts |
-| `test_dbo_graph_capture_reuses_sent_rows` | vLLM's DBO order captured and replayed, and the FFN capture memory does not grow with the layer count |
+| `test_dbo_graph_capture_reuses_sent_rows` | vLLM's DBO order captured and replayed, and the FFN capture memory does not grow with the layer count; repeated with `combine_sm_handoff` (every later expert pass gated on the other lane's combine kernel) |
 | `test_cuda_graph_capture_and_replay` | One graph per bucket (1, 8, 64, 256), several MoE layers per graph |
 | `test_torch_compile_attention_side` | Dispatch and combine as custom ops under `torch.compile` |
 | `test_failed_init_reports_and_closes` | Mismatched payload formats fail the handshake, and every rank reports and closes |
 | `test_peer_exit_fails_within_timeout` | A rank exiting mid-step makes the others fail through the transport timeouts |
 | `test_close_cancels_a_blocked_control_receive` | Closing the control plane cancels an FFN receive blocked on it and leaves the lanes' bootstrap group usable |
+| `test_capture_edges.py` (3 tests) | The launch-started edge between two streams in one capture, the gate kernel that lets the stream allocate after it, and an empty capture tail outside capture |
 | `test_non_finite_output_fails_the_numerical_checks` | The harness itself rejects NaN and infinite errors (no GPU needed) |
 
 ## How these tests differ from E2E
