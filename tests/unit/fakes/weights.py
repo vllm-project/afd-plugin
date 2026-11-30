@@ -29,6 +29,28 @@ def quantize_fp8_block128(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return w_q.view(num_experts, n, k), scale
 
 
+def dequantize_fp8_block128(w_q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Inverse of ``quantize_fp8_block128``, in fp32."""
+    num_experts, n, k = w_q.shape
+    blocks = w_q.float().view(
+        num_experts,
+        n // FP8_WEIGHT_BLOCK_SIZE,
+        FP8_WEIGHT_BLOCK_SIZE,
+        k // FP8_WEIGHT_BLOCK_SIZE,
+        FP8_WEIGHT_BLOCK_SIZE,
+    )
+    return (blocks * scale[:, :, None, :, None]).view(num_experts, n, k)
+
+
+def dequantize_fp8_rows(x_q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Per-row, per-128-channel FP8 activations -> fp32 (any scale strides)."""
+    num_rows, hidden = x_q.shape
+    groups = x_q.float().view(
+        num_rows, hidden // FP8_WEIGHT_BLOCK_SIZE, FP8_WEIGHT_BLOCK_SIZE
+    )
+    return (groups * scale[:, :, None]).view(num_rows, hidden)
+
+
 class OneShotWeights:
     """Checkpoint iterator that fails if a loader consumes it twice."""
 

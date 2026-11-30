@@ -4,8 +4,9 @@
 
 Each test spawns one process per AFD rank on one node (FFN ranks first). FFN
 ranks check the received rows exactly (per-expert counts, then every row and
-top-k weight matched bit-exactly) and the MoE FFN output against an fp32
-reference and vLLM ``fused_experts``; Attention ranks check the combined
+top-k weight matched bit-exactly) and the MoE FFN output (vLLM's Triton
+experts kernel, run through ``FFNRoutedExperts``) against an fp32 reference;
+Attention ranks check the combined
 output against a dense MoE reference. The same checks run in eager mode, with
 two lanes (DBO order), under ``torch.compile`` and after CUDA-graph replay.
 
@@ -127,9 +128,9 @@ def test_non_finite_output_fails_the_numerical_checks(bad_value):
     [(2, 2, BF16), (2, 2, FP8), (1, 3, FP8)],
     ids=["2F2A-bf16", "2F2A-fp8", "1F3A-fp8"],
 )
-def test_transport_and_deepgemm_experts(ffn_size, attn_size, payload_format, tmp_path):
+def test_transport_and_vllm_experts(ffn_size, attn_size, payload_format, tmp_path):
     """Standard cases (even, uneven, decode, empty, mixed; with and without
-    host sync) through dispatch, DeepGEMM experts and combine.
+    host sync) through dispatch, vLLM's Triton experts and combine.
 
     Why: the core claim, for several rank ratios and both payload formats.
     Pairwise: both formats on 2F2A, and FP8 on 1F3A (one FFN rank owning

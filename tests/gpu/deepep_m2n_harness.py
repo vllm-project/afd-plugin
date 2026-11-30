@@ -42,31 +42,35 @@ from tests.unit.fakes.vllm_config import (
     M2NTopology,
     m2n_vllm_config,
 )
-from tests.unit.fakes.weights import quantize_fp8_block128
+from tests.unit.fakes.weights import (
+    dequantize_fp8_block128,
+    dequantize_fp8_rows,
+    quantize_fp8_block128,
+)
 
 INPUT_SEED_STRIDE = 1_000_003
 WEIGHT_SEED_OFFSET = 7_777
-# Limits are about 1.3x the worst value seen on H100 (2026-10-15), so a real
-# regression fails. Rows are matched exactly; the per-expert sums only differ
-# by fp32 summation order.
+# Limits are about 1.3x the worst value seen on H100 (2026-10-15, AFD's own
+# DeepGEMM experts), so a real regression fails; the experts are now vLLM's
+# Triton kernel, re-check the margins on the first GPU run. Rows are matched
+# exactly; the per-expert sums only differ by fp32 summation order.
 CHECKSUM_REL_TOL = 1e-5
 BF16_TOLERANCES = {
     "dispatch_rows_rel_err": CHECKSUM_REL_TOL,
     "dispatch_weights_rel_err": CHECKSUM_REL_TOL,
     "experts_rel_err": 9e-3,  # worst seen 6.5e-3
-    "experts_vs_fused_rel_err": 7e-3,  # worst seen 4.8e-3
     "combine_rel_err": 8e-3,  # worst seen 5.9e-3
 }
-# FP8: the experts' references use the same FP8 inputs and weights, so they
-# only see the requantized intermediate; combine is checked end to end against
+# FP8: the experts' reference uses the same FP8 inputs and weights, so it
+# only sees the requantized intermediate; combine is checked end to end against
 # the BF16 model and also sees activation and weight quantization.
 FP8_TOLERANCES = {
     "dispatch_rows_rel_err": CHECKSUM_REL_TOL,
     "dispatch_weights_rel_err": CHECKSUM_REL_TOL,
     "experts_rel_err": 4e-2,  # worst seen 2.84e-2
-    "experts_vs_fused_rel_err": 4e-2,  # worst seen 2.87e-2
     "combine_rel_err": 9e-2,  # worst seen 6.87e-2
 }
+FP8_BLOCK_SHAPE = [128, 128]
 RANK_TIMEOUT_S = 900
 # Rendezvous ports come from [PORT_RANGE_LOW, ephemeral range start).
 PORT_RANGE_LOW = 20_000
@@ -547,27 +551,115 @@ def run_ranks(
 # ---------------------------------------------------------------------------
 
 
-def local_weights(experts: range, payload_format: str) -> tuple[Any, Any, Any]:
+@dataclass(frozen=True)
+class ExpertWeights:
+    """Experts in vLLM ``FusedMoE`` layout: BF16, or FP8 with block-128 scales."""
+
+    w13: torch.Tensor
+    w2: torch.Tensor
+    w13_scale: torch.Tensor | None = None
+    w2_scale: torch.Tensor | None = None
+
+    @property
+    def is_fp8(self) -> bool:
+        return self.w13_scale is not None
+
+
+def local_weights(
+    experts: range, payload_format: str
+) -> tuple[ExpertWeights, torch.Tensor, torch.Tensor]:
     """Expert weights for ``experts`` plus fp32 references ``(w13, w2)``.
 
     FP8 payloads use FP8 block-128 weights; the references are then the
     dequantized weights, so kernel checks isolate the kernels' own error.
     """
-    from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import (
-        dequantize_fp8_block128,
-    )
-    from afd_plugin.connectors.metadata import LocalExpertWeights
-
     w13, w2 = make_expert_weights(experts)
     if payload_format == "bf16":
-        return LocalExpertWeights(w13=w13, w2=w2), w13.float(), w2.float()
+        return ExpertWeights(w13=w13, w2=w2), w13.float(), w2.float()
     w13_q, w13_s = quantize_fp8_block128(w13)
     w2_q, w2_s = quantize_fp8_block128(w2)
     return (
-        LocalExpertWeights(w13=w13_q, w2=w2_q, w13_scale=w13_s, w2_scale=w2_s),
+        ExpertWeights(w13=w13_q, w2=w2_q, w13_scale=w13_s, w2_scale=w2_s),
         dequantize_fp8_block128(w13_q, w13_s),
         dequantize_fp8_block128(w2_q, w2_s),
     )
+
+
+def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """This FFN rank's experts as the routed runner runs them, plus references.
+
+    vLLM's ``TritonExperts`` (validated for ``--moe-backend triton``, BF16 and
+    block FP8) on hand-built weights, bound through ``FFNRoutedExperts`` and
+    reserved for the connector's largest receive. Every MoE layer of the
+    harness reuses the same experts.
+    """
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        FusedMoEQuantConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+
+    from afd_plugin.model_executor.ffn.gpu.routed_experts import FFNRoutedExperts
+
+    experts = connector.layout.expert_range(connector.role_rank)
+    weights, w13_ref, w2_ref = local_weights(experts, connector.config.payload_format)
+    quant_config = FusedMoEQuantConfig.make(
+        torch.float8_e4m3fn if weights.is_fp8 else None,
+        block_shape=FP8_BLOCK_SHAPE if weights.is_fp8 else None,
+        w1_scale=weights.w13_scale,
+        w2_scale=weights.w2_scale,
+    )
+    moe_config = FusedMoEConfig(
+        num_experts=M2N_NUM_EXPERTS,
+        experts_per_token=M2N_TOP_K,
+        hidden_dim=M2N_HIDDEN_SIZE,
+        intermediate_size=M2N_INTERMEDIATE_SIZE,
+        num_local_experts=len(experts),
+        num_logical_experts=M2N_NUM_EXPERTS,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+    )
+    expert_map = torch.full((M2N_NUM_EXPERTS,), -1, dtype=torch.int32, device="cuda")
+    expert_map[experts.start : experts.stop] = torch.arange(
+        len(experts), dtype=torch.int32, device="cuda"
+    )
+    layer = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            moe_kernel=SimpleNamespace(
+                is_monolithic=False,
+                fused_experts=TritonExperts(moe_config, quant_config),
+            )
+        ),
+        apply_router_weight_on_input=False,
+        moe_config=moe_config,
+        local_num_experts=len(experts),
+        global_num_experts=M2N_NUM_EXPERTS,
+        expert_map_manager=SimpleNamespace(expert_map=expert_map),
+        activation=MoEActivation.SILU,
+        w13_weight=weights.w13,
+        w2_weight=weights.w2,
+    )
+    model = SimpleNamespace(
+        get_experts_layer_indices=lambda: (0,),
+        get_routed_experts=lambda layer_idx: layer,
+    )
+    routed = FFNRoutedExperts(model)
+    routed.reserve(*connector.max_received_rows)
+    return routed.layer(0), w13_ref, w2_ref
+
+
+def expert_row_ranges(group_ends: torch.Tensor) -> list[tuple[int, int]]:
+    """Host-side ``[start, end)`` rows of each local expert's packed group."""
+    ends = [int(end) for end in group_ends.tolist()]
+    return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
 def as_sent(x: torch.Tensor, payload_format: str) -> torch.Tensor:
@@ -575,8 +667,6 @@ def as_sent(x: torch.Tensor, payload_format: str) -> torch.Tensor:
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         per_token_group_quant_fp8,
     )
-
-    from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import dequantize_fp8_rows
 
     if payload_format == "bf16" or x.shape[0] == 0:
         return x.float()
@@ -592,8 +682,6 @@ class Checker:
     """Per-rank verification state: references and worst observed errors."""
 
     def __init__(self, connector: Any) -> None:
-        from afd_plugin.connectors.gpu.deepep_m2n.experts import DeepEPM2NExperts
-
         self.connector = connector
         self.payload_format = connector.config.payload_format
         self.tolerances = (
@@ -602,12 +690,7 @@ class Checker:
         self.worst: dict[str, float] = {}
         if connector.is_ffn:
             self.experts = connector.layout.expert_range(connector.role_rank)
-            self.weights, self.w13_ref, self.w2_ref = local_weights(
-                self.experts, self.payload_format
-            )
-            self.reference_executor = DeepEPM2NExperts(
-                "fused_experts", connector.expert_alignment
-            )
+            self.layer_experts, self.w13_ref, self.w2_ref = ffn_layer_experts(connector)
         else:
             # End to end, the Attention side compares against the BF16 model.
             self.w13_ref, self.w2_ref = make_expert_weights(range(M2N_NUM_EXPERTS))
@@ -632,19 +715,9 @@ class Checker:
         ``tokens_per_attn_rank`` holds one count per Attention DP rank; with
         Attention TP every TP peer's slice is expected once.
         """
-        from afd_plugin.connectors.gpu.deepep_m2n.experts import (
-            align_up,
-            expert_row_ranges,
-        )
-        from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import (
-            dequantize_fp8_rows,
-        )
-
         connector, experts = self.connector, self.experts
         state = payload.context.states
-        ranges = expert_row_ranges(
-            state.recv_count_psum.to(torch.int64), connector.expert_alignment
-        )
+        ranges = expert_row_ranges(state.recv_count_psum)
         received = (
             payload.hidden_states.float()
             if state.recv_scale is None
@@ -698,10 +771,9 @@ class Checker:
                 if not torch.equal(got_part, want_part):
                     raise AssertionError(f"{label}: received {name} differ from sent")
         plan = connector.stage_plans[state.lane]
-        padded = [align_up(count, connector.expert_alignment) for count in got_counts]
-        if plan.do_cpu_sync and state.recv_counts_host != padded:
+        if plan.do_cpu_sync and state.recv_counts_host != got_counts:
             raise AssertionError(
-                f"{label}: host counts {state.recv_counts_host} != padded {padded}"
+                f"{label}: host counts {state.recv_counts_host} != {got_counts}"
             )
         got_xsum = torch.stack([received[s:e].sum(0) for s, e in ranges])
         got_wsum = torch.stack([state.recv_topk_weights[s:e].sum() for s, e in ranges])
@@ -709,27 +781,13 @@ class Checker:
         self.record("dispatch_weights_rel_err", rel_err(got_wsum, expected_wsum))
 
     def check_ffn_experts(self, payload: Any, out: torch.Tensor) -> None:
-        """Experts output vs fp32 math and vLLM ``fused_experts`` on the same rows."""
-        from afd_plugin.connectors.gpu.deepep_m2n.experts import expert_row_ranges
-        from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import (
-            dequantize_fp8_rows,
-        )
-
+        """Experts output (vLLM's kernel via ``FFNRoutedExperts``) vs fp32 math."""
         state = payload.context.states
-        ranges = expert_row_ranges(
-            state.recv_count_psum.to(torch.int64), self.connector.expert_alignment
-        )
+        ranges = expert_row_ranges(state.recv_count_psum)
         received = (
             payload.hidden_states.float()
             if state.recv_scale is None
             else dequantize_fp8_rows(payload.hidden_states, state.recv_scale)
-        )
-        reference = self.reference_executor(
-            payload.hidden_states,
-            state.recv_scale,
-            state.recv_topk_weights,
-            state.recv_count_psum,
-            self.weights,
         )
         for expert, (start, end) in enumerate(ranges):
             if end == start:
@@ -741,10 +799,6 @@ class Checker:
                 * state.recv_topk_weights[start:end, None]
             )
             self.record("experts_rel_err", rel_err(out[start:end], exact))
-            self.record(
-                "experts_vs_fused_rel_err",
-                rel_err(out[start:end], reference[start:end]),
-            )
 
     def check_combined(
         self,
@@ -764,7 +818,6 @@ class Checker:
                 raise AssertionError(f"{key}={self.worst[key]:.3e} exceeds {limit:.0e}")
         return {
             **self.worst,
-            "expert_alignment": self.connector.expert_alignment,
             "domain": list(self.connector.domain),
             "network_plan": self.network_plan_summary(),
         }
@@ -800,13 +853,13 @@ def run_attention_step(
 
 
 def run_ffn_step(
-    connector: Any, weights: Any, num_stages: int
+    connector: Any, experts: Any, num_stages: int
 ) -> tuple[list[Any], list[torch.Tensor]]:
     """Receive every stage, then experts + combine per stage, then join lanes."""
     payloads = [connector.recv_attn_output(stage) for stage in range(num_stages)]
     outs = []
     for payload in payloads:
-        out = connector.run_experts(payload, weights)
+        out = connector.run_experts(payload, experts)
         connector.send_ffn_output(out, payload.context)
         outs.append(out)
     connector.synchronize_lanes()
@@ -830,7 +883,9 @@ def correctness_scenario(
         for layer in range(case.num_layers):
             step += 1
             if connector.is_ffn:
-                payloads, outs = run_ffn_step(connector, checker.weights, len(stages))
+                payloads, outs = run_ffn_step(
+                    connector, checker.layer_experts, len(stages)
+                )
                 for stage, (payload, out) in enumerate(
                     zip(payloads, outs, strict=True)
                 ):
@@ -881,7 +936,7 @@ def compile_scenario(
         for _ in range(case.num_layers):
             step += 1
             if connector.is_ffn:
-                run_ffn_step(connector, checker.weights, 1)
+                run_ffn_step(connector, checker.layer_experts, 1)
             else:
                 rank = connector.role_rank
                 x, ids, w = make_inputs(stage_seed(step, 0), rank, stages[0][rank])
@@ -911,7 +966,7 @@ def capture_step(
     connector: Any,
     topology: M2NTopology,
     bucket: int,
-    weights: Any,
+    experts: Any,
     num_layers: int = 1,
     limit: int = M2N_NUM_EXPERTS,
 ) -> CapturedStep:
@@ -945,7 +1000,7 @@ def capture_step(
                 payloads, outs = [], []
                 for _ in range(num_layers):
                     layer_payloads, layer_outs = run_ffn_step(
-                        connector, weights, num_stages
+                        connector, experts, num_stages
                     )
                     payloads.append(layer_payloads)
                     outs.append(layer_outs)
@@ -973,13 +1028,13 @@ def graph_scenario(
     default 1) and ``hot_ffn_rank`` (route everything to FFN rank 0).
     """
     checker = Checker(connector)
-    weights = checker.weights if connector.is_ffn else None
+    experts = checker.layer_experts if connector.is_ffn else None
     buckets = args["buckets"]
     num_layers = args.get("num_layers", 1)
     case = Case("graph", (), hot_ffn_rank=args.get("hot_ffn_rank", False))
     limit = routing_limit(case, connector.layout)
     captured = {
-        bucket: capture_step(connector, topology, bucket, weights, num_layers, limit)
+        bucket: capture_step(connector, topology, bucket, experts, num_layers, limit)
         for bucket in buckets
     }
     step = 0
@@ -1063,7 +1118,7 @@ class FFNPipelineStep:
 
 def run_ffn_dbo_layers(
     connector: Any,
-    weights: Any,
+    experts: Any,
     num_layers: int,
     sleep_cycles: int = 0,
     *,
@@ -1098,7 +1153,7 @@ def run_ffn_dbo_layers(
                     c1_end = torch.cuda.Event(enable_timing=True)
                     c1_end.record(connector.lane_streams[1])
             payload = connector.recv_attn_output(stage)
-            out = connector.run_experts(payload, weights)
+            out = connector.run_experts(payload, experts)
             if stretch_cycles:
                 torch.cuda._sleep(stretch_cycles)
             if stage == 0 and sleep_cycles:
@@ -1142,7 +1197,7 @@ def dbo_pipeline_scenario(
     if connector.num_lanes != 2:
         raise RuntimeError("dbo_pipeline_scenario needs two lanes")
     checker = Checker(connector)
-    weights = checker.weights if connector.is_ffn else None
+    experts = checker.layer_experts if connector.is_ffn else None
     num_layers = args["num_layers"]
     tokens = (args["tokens"],) * topology.attn_size
     stages = [tokens, tokens]
@@ -1193,7 +1248,7 @@ def dbo_pipeline_scenario(
             ffn_step = None
             if connector.is_ffn:
                 ffn_step = run_ffn_dbo_layers(
-                    connector, weights, num_layers, sleep_cycles
+                    connector, experts, num_layers, sleep_cycles
                 )
             else:
                 inputs = fresh_inputs(first_step)
@@ -1229,7 +1284,7 @@ def dbo_pipeline_scenario(
         torch.cuda.synchronize()
         with torch.cuda.graph(cuda_graph) if capture else nullcontext():
             if connector.is_ffn:
-                ffn_step = run_ffn_dbo_layers(connector, weights, num_layers)
+                ffn_step = run_ffn_dbo_layers(connector, experts, num_layers)
             else:
                 assert inputs is not None and outs is not None
                 run_attention_dbo_layers(connector, inputs, outs)
@@ -1252,7 +1307,7 @@ def dbo_pipeline_scenario(
     result = checker.finish()
     if args.get("growth_layers"):
         result["capture_pool_mib"] = _dbo_capture_growth(
-            connector, stages, weights, fresh_inputs, args
+            connector, stages, experts, fresh_inputs, args
         )
     return result
 
@@ -1266,7 +1321,7 @@ GRAPH_GROWTH_LIMIT = 1.5
 def _dbo_capture_growth(
     connector: Any,
     stages: list[tuple[int, ...]],
-    weights: Any,
+    experts: Any,
     fresh_inputs: Any,
     args: dict[str, Any],
 ) -> dict[int, float]:
@@ -1291,7 +1346,7 @@ def _dbo_capture_growth(
             if connector.is_ffn:
                 run_ffn_dbo_layers(
                     connector,
-                    weights,
+                    experts,
                     layers,
                     retain=False,
                     stretch_cycles=args.get("stretch_cycles", 0),
@@ -1344,11 +1399,8 @@ def peer_exit_scenario(
         os._exit(PEER_EXIT_CODE)
     start = time.monotonic()
     if connector.is_ffn:
-        weights, _, _ = local_weights(
-            connector.layout.expert_range(connector.role_rank),
-            connector.config.payload_format,
-        )
-        run_ffn_step(connector, weights, 1)
+        layer_experts, _, _ = ffn_layer_experts(connector)
+        run_ffn_step(connector, layer_experts, 1)
     else:
         x, ids, w = make_inputs(0, connector.role_rank, args["tokens"])
         run_attention_step(connector, [(x, ids, w)], [torch.empty_like(x)])
@@ -1418,14 +1470,14 @@ def _timed(fn: Any, iters: int) -> float:
 def eager_step(
     connector: Any,
     stages: list[tuple[int, ...]],
-    weights: Any,
+    experts: Any,
     inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     outs: list[torch.Tensor],
 ) -> None:
     """One eager step over every stage (control payload included)."""
     control_step(connector, stages)
     if connector.is_ffn:
-        run_ffn_step(connector, weights, len(stages))
+        run_ffn_step(connector, experts, len(stages))
     else:
         run_attention_step(connector, inputs, outs)
 
@@ -1436,8 +1488,7 @@ def benchmark_scenario(
     """Eager per-layer time. One lane: dispatch/experts/combine breakdown."""
     num_stages = connector.num_lanes
     if connector.is_ffn:
-        experts = connector.layout.expert_range(connector.role_rank)
-        weights, _, _ = local_weights(experts, connector.config.payload_format)
+        experts, _, _ = ffn_layer_experts(connector)
     timings: dict[str, Any] = {}
     for tokens in args["tokens_per_attn_rank"]:
         stages = [(tokens,) * topology.attn_size] * num_stages
@@ -1452,7 +1503,7 @@ def benchmark_scenario(
                 eager_step,
                 connector,
                 stages,
-                weights if connector.is_ffn else None,
+                experts if connector.is_ffn else None,
                 [] if connector.is_ffn else inputs,
                 [] if connector.is_ffn else outs,
             )
@@ -1468,7 +1519,7 @@ def benchmark_scenario(
                 payload = connector.recv_attn_output(0)
                 torch.cuda.synchronize()
                 t1 = time.perf_counter()
-                out = connector.run_experts(payload, weights)
+                out = connector.run_experts(payload, experts)
                 torch.cuda.synchronize()
                 t2 = time.perf_counter()
                 connector.send_ffn_output(out, payload.context)
@@ -1510,13 +1561,12 @@ def graph_benchmark_scenario(
     The control payload is delivered outside the timed region, as a real
     runtime sends it once per step rather than once per layer.
     """
-    weights = None
+    experts = None
     if connector.is_ffn:
-        experts = connector.layout.expert_range(connector.role_rank)
-        weights, _, _ = local_weights(experts, connector.config.payload_format)
+        experts, _, _ = ffn_layer_experts(connector)
     timings: dict[str, Any] = {}
     for tokens in args["tokens_per_attn_rank"]:
-        captured = capture_step(connector, topology, tokens, weights)
+        captured = capture_step(connector, topology, tokens, experts)
         stages = [(tokens,) * topology.attn_size] * connector.num_lanes
         total = 0.0
         for iteration in range(BENCH_WARMUP_ITERS + args["iters"]):
@@ -1549,7 +1599,7 @@ def local_moe_baseline(
         fp8_w8a8_moe_quant_config(
             w1_scale=weights.w13_scale,
             w2_scale=weights.w2_scale,
-            block_shape=[128, 128],
+            block_shape=FP8_BLOCK_SHAPE,
         )
         if weights.is_fp8
         else None

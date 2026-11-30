@@ -349,6 +349,9 @@ class AFDForwardContextMetadata:
 class LocalExpertWeights:
     """This FFN rank's experts, in vLLM ``FusedMoE`` layout.
 
+    Deprecated: routed-experts connectors take ``ExpertsSpec`` and
+    ``LayerExperts`` instead; to be removed in the next release.
+
     Attributes:
         w13: ``[E_local, 2 * I, H]`` gate and up projections (gate first),
             BF16 or FP8.
@@ -383,6 +386,8 @@ class LocalExpertWeights:
 @dataclass(frozen=True)
 class FFNLocalExperts:
     """One MoE layer's experts on this FFN rank, as vLLM loaded them.
+
+    Deprecated with ``LocalExpertWeights``.
 
     Attributes:
         expert_ids: Global ids of the experts in ``weights``, in slot order.

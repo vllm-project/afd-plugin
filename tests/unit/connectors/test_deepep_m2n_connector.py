@@ -57,12 +57,6 @@ try:
     )
 finally:
     uninstall_fake_afdep()
-from afd_plugin.connectors.gpu.deepep_m2n.experts import (  # noqa: E402
-    expert_row_ranges,
-)
-from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import (  # noqa: E402
-    dequantize_fp8_block128,
-)
 from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     DeepEPM2NLayout,
     RankPlacement,
@@ -285,62 +279,6 @@ def test_expert_num_sms_above_the_device_fails_before_communicating(monkeypatch)
     assert connector.bootstrap_group is None
 
 
-UPSTREAM_DG = "deep_gemm"
-VLLM_DG = "vllm.third_party.deep_gemm"
-
-
-@pytest.mark.parametrize(
-    ("missing_name", "expected"),
-    [
-        # An upstream deep_gemm is importable too; the bundled copy still wins.
-        (None, VLLM_DG),
-        # vLLM builds without DeepGEMM have no vllm.third_party package at all.
-        ("vllm.third_party", "bundled with vLLM"),
-        # The bundled copy is present but cannot load its own dependency.
-        ("deep_gemm_cpp", "deep_gemm_cpp"),
-    ],
-    ids=["vllm-copy-over-upstream", "not-bundled", "broken-bundled-copy"],
-)
-def test_deepgemm_uses_only_the_copy_bundled_with_vllm(
-    monkeypatch, missing_name, expected
-):
-    """The connector loads ``vllm.third_party.deep_gemm`` and never an upstream
-    ``deep_gemm``. Without the bundled copy the error points to the
-    ``fused_experts`` backend; any other import failure surfaces unchanged.
-
-    Why: the experts must run the DeepGEMM the pinned vLLM ships, whatever else
-    is installed, and a broken install must not be reported as a missing one.
-    """
-    from afd_plugin.connectors.gpu.deepep_m2n import deepgemm as deepgemm_module
-
-    natives = {
-        package: SimpleNamespace(source=package) for package in (UPSTREAM_DG, VLLM_DG)
-    }
-
-    def import_module(name: str):
-        if missing_name is not None:
-            raise ModuleNotFoundError(
-                f"No module named {missing_name!r}", name=missing_name
-            )
-        return natives[name.removesuffix("._C")]
-
-    monkeypatch.setattr(
-        deepgemm_module, "importlib", SimpleNamespace(import_module=import_module)
-    )
-    deepgemm_module.load_deepgemm.cache_clear()
-    try:
-        if missing_name is None:
-            assert deepgemm_module.load_deepgemm().source == expected
-        else:
-            with pytest.raises(ModuleNotFoundError, match=expected) as raised:
-                deepgemm_module.load_deepgemm()
-            assert ("fused_experts" in str(raised.value)) == (
-                missing_name == "vllm.third_party"
-            )
-    finally:
-        deepgemm_module.load_deepgemm.cache_clear()
-
-
 def test_plan_stage_skips_host_sync_below_threshold():
     """With a threshold of 256, an eager 255-token step skips the host sync
     and a 256-token step keeps it.
@@ -362,18 +300,6 @@ def test_plan_stage_skips_host_sync_below_threshold():
 
     assert not plan(255).do_cpu_sync
     assert plan(256).do_cpu_sync
-
-
-def test_fp8_block128_dequantization_recovers_weights():
-    """Production dequantization recovers block-FP8 test weights within 5%."""
-    w = torch.randn(2, 256, 384)
-
-    w_q, scale = quantize_fp8_block128(w)
-
-    assert w_q.dtype == torch.float8_e4m3fn
-    assert scale.shape == (2, 2, 3)
-    error = (dequantize_fp8_block128(w_q, scale) - w).norm() / w.norm()
-    assert error < 5e-2
 
 
 def test_expert_weights_require_matching_fp8_scales():
@@ -779,18 +705,6 @@ def test_config_parses_network_section_and_tunables():
     assert config.network.rdma_traffic_class == 5
     assert (config.num_qps, config.gpu_timeout_s) == (33, 60)
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
-
-
-def test_expert_row_ranges_follow_alignment():
-    """Per-expert row ranges from the prefix sum: contiguous with alignment 1,
-    each group starting on a multiple of 128 with alignment 128.
-
-    Why: every receive check reads DeepEP's padded per-expert layout.
-    """
-    psum = torch.tensor([3, 128 + 5, 256])
-
-    assert expert_row_ranges(psum, 1) == [(0, 3), (3, 133), (133, 256)]
-    assert expert_row_ranges(psum, 128) == [(0, 3), (128, 133), (256, 256)]
 
 
 def test_connector_constructs_without_initialization():
