@@ -124,8 +124,8 @@ The handshake fails on both roles when they disagree:
 | `capacity_tokens_per_rank` | derived or explicit | adopted, or explicit and equal |
 | Hidden size, experts, top-k, BF16 | checkpoint | the same checkpoint files |
 
-`expert_backend`, `expert_num_sms`, `num_sms`, `num_qps` and the DeepEP
-timeouts are F-local tuning knobs.
+`--moe-backend` (the FFN's experts kernel), `expert_num_sms`, `num_sms`,
+`num_qps` and the DeepEP timeouts are F-local tuning knobs.
 
 ### Startup ordering
 

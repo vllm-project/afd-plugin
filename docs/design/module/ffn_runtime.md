@@ -556,17 +556,31 @@ then aggregated for each FFN rank.
 
 ### Routed-experts forward
 
-`GPUFFNRoutedExpertsModelRunner` serves connectors that deliver routed
-(token, local expert) rows (DeepEP M2N). Routing runs on Attention, so the
-runner skips the forward-context and DP metadata setup above. After the native
-loader runs, it reads each MoE layer's local experts from vLLM's
-`RoutedExperts` (`FFNLocalExperts`, `FusedMoE` layout) and passes them, with the
-MoE layer indices, to the connector's collective `init_afd_connector()`. For
-each MoE layer and stage, in Attention's order, it receives the routed rows,
-runs `connector.run_experts()`, and sends the weighted rows back; at the end
-of the step it calls `connector.synchronize_lanes()`. vLLM's MoE forward never
-runs on this runner. Dense (non-MoE) layers and shared experts have no owner
-on this path, so the model adapters reject them.
+`GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
+routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
+runner skips the forward-context and DP metadata setup above.
+
+Before the load, the worker (or the standalone FFN service) calls
+`select_ffn_moe_backend`, which sets `--moe-backend` to a backend whose kernel
+the runner has validated: `auto` resolves to `triton` for BF16, `deep_gemm`
+for block FP8 (`triton` without DeepGEMM) and `marlin` for weight-only 4-bit
+experts; other backends fail before any weight loads. The connector's
+deprecated `expert_backend` key maps to a backend while the flag is `auto`.
+
+After the native loader runs, the runner binds every MoE layer's experts
+kernel (`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`):
+the modular `FusedMoEExpertsModular` vLLM built and processed the weights
+for, failing closed on monolithic or unvalidated kernels. It passes the
+experts' `ExpertsSpec` and the MoE layer indices to the connector's collective
+`init_afd_connector()`, then reserves the kernels' workspaces for the
+connector's `max_received_rows`, once, shared by every layer and micro-batch,
+so CUDA-graph capture never allocates them. For each MoE layer and stage, in
+Attention's order, it receives the routed rows, runs
+`connector.run_experts(payload, experts.layer(i))`, which calls vLLM's kernel
+on the rows, and sends the weighted rows back; at the end of the step it calls
+`connector.synchronize_lanes()`. vLLM's MoE layer forward (router,
+all-to-all) never runs on this runner. Dense (non-MoE) layers and shared
+experts have no owner on this path, so the model adapters reject them.
 
 ## Role-aware model loading
 

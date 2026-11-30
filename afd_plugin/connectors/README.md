@@ -11,12 +11,12 @@ AFD connector implementations are grouped by backend:
         - `layout.py`: rank ordering and expert ownership over the AFD world.
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
-        - `experts.py`: FFN expert execution with the `deepgemm` or
-          `fused_experts` backend.
-        - `deepgemm.py`: the DeepGEMM grouped GEMMs, imported from the copy
-          bundled in vLLM (`vllm.third_party.deep_gemm`).
-        - `fp8_quant.py`: the fused SiLU, top-k weight and FP8 block-128
-          requantization step between the two FP8 expert GEMMs.
+        - `transport.py` and `afdep_comm.py`: the dispatch/combine transport
+          contract and its afdEP-comm implementation.
+
+      The connector does not run the experts: it hands the received rows
+      to the FFN's experts (`model_executor/ffn/gpu/routed_experts.py`,
+      vLLM's own experts kernels) as `RoutedRows`.
 - `npu/`: NPU-only connector implementations. `CAMP2pAFDConnector` is implemented
   by `afd_plugin.connectors.npu.camp2p`, and `CAMAsyncAFDConnector` is implemented
   by `afd_plugin.connectors.npu.async_cam`.
@@ -31,10 +31,11 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
 
 - `base.py`: `AFDConnectorBase`, `AFDControlPlane`, and
   `AFDRoutedExpertsConnector`, the abstract subclass for connectors whose FFN
-  receives routed (token, local expert) rows and runs only its local experts.
+  receives rows already routed to its local experts.
 - `metadata.py`: payloads, transfer metadata and context, the control-plane
-  codec, and the routed-experts weight types `LocalExpertWeights` and
-  `FFNLocalExperts`.
+  codec, and the routed-experts contract types `RoutedRows`, `LayerExperts`
+  and `ExpertsSpec` (plus the deprecated `LocalExpertWeights` and
+  `FFNLocalExperts`).
 - `factory.py`: connector registration and construction.
 
 User guides:
