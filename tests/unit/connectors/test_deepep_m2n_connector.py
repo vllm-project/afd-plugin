@@ -30,7 +30,6 @@ from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     DeepEPM2NConfig,
     bucket_ladder,
-    expert_weight_format,
     local_handshake_info,
     local_model_info,
     plan_stage,
@@ -77,12 +76,14 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
     load_transport,
 )
 from afd_plugin.connectors.metadata import (  # noqa: E402
-    FFNLocalExperts,
+    ExpertsSpec,
     LocalExpertWeights,
 )
 from tests.unit.fakes.platform import cuda_like_platform  # noqa: E402
 from tests.unit.fakes.vllm_config import (  # noqa: E402
     M2N_HIDDEN_SIZE,
+    M2N_NUM_EXPERTS,
+    M2N_TOP_K,
     M2NTopology,
     m2n_vllm_config,
 )
@@ -108,7 +109,7 @@ def _connector(
     return AFDConnectorFactory.create_connector(0, local_rank, vllm_config, afd_config)
 
 
-def _ffn_deployment(layout: DeepEPM2NLayout, weight_format: str = "bf16") -> dict:
+def _ffn_deployment(layout: DeepEPM2NLayout) -> dict:
     """A valid FFN deployment: linear EP over the FFN ranks, idle all2all."""
     return {
         "expert_parallel": True,
@@ -117,7 +118,6 @@ def _ffn_deployment(layout: DeepEPM2NLayout, weight_format: str = "bf16") -> dic
         "expert_placement_strategy": "linear",
         "eplb": False,
         "all2all_backend": "allgather_reducescatter",
-        "weight_format": weight_format,
     }
 
 
@@ -151,7 +151,6 @@ def _handshake(
             bucket_ladder=None if is_ffn else (8, 16, 64),
             attn_tp_size=None if is_ffn else attn_tp_size,
             compute_gate_on_attention=True,
-            expert_alignment=128 if is_ffn else None,
             ffn_deployment=_ffn_deployment(layout) if is_ffn else None,
             sm=HOPPER,
             topology=RankTopology(
@@ -167,8 +166,8 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives DeepGEMM experts and a BF16 payload, and the config
-    survives to_mapping/from_mapping unchanged.
+    """An empty config gives the afdEP-comm transport, a BF16 payload and no
+    deprecated expert backend, and survives to_mapping/from_mapping unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -176,7 +175,7 @@ def test_config_defaults_and_round_trip():
     config = DeepEPM2NConfig.from_mapping(None)
 
     assert config.transport == "afdep"
-    assert config.expert_backend == "deepgemm"
+    assert config.expert_backend is None
     assert config.payload_format == "bf16"
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
@@ -231,35 +230,59 @@ def test_config_accepts_fp8_payload_and_sync_threshold():
     assert config.cpu_sync_min_tokens == 512
 
 
-def test_expert_num_sms_sizes_the_deepgemm_grid(monkeypatch):
-    """``expert_num_sms`` defaults to all SMs and, when set, sizes DeepGEMM's
-    persistent grid once, at expert construction; above the device's SM count
-    it is rejected.
+class _TransportLoadedError(Exception):
+    """Stops init_afd_connector once it reaches the transport import."""
+
+
+def _stop_at_transport(name):
+    raise _TransportLoadedError
+
+
+@pytest.mark.parametrize(
+    ("role", "expert_num_sms", "expected"),
+    [("ffn", 0, []), ("ffn", 130, [130]), ("attention", 130, [])],
+)
+def test_expert_num_sms_sizes_vllm_deepgemm_grid_on_ffn(
+    monkeypatch, role, expert_num_sms, expected
+):
+    """``expert_num_sms`` defaults to all SMs and, when set, sizes vLLM's
+    DeepGEMM persistent grid once on FFN ranks, before any collective.
 
     Why: under DBO a grid that needs every SM straggles behind the other
     lane's waiting transport kernel.
     """
-    from afd_plugin.connectors.gpu.deepep_m2n import experts as experts_module
-
     calls: list[int] = []
-    monkeypatch.setattr(
-        experts_module.deepgemm, "set_contiguous_m_alignment", lambda a: None
-    )
-    monkeypatch.setattr(experts_module.deepgemm, "set_num_sms", calls.append)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(connector_module, "set_num_sms", calls.append)
+    monkeypatch.setattr(connector_module, "load_transport", _stop_at_transport)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
         lambda device: SimpleNamespace(multi_processor_count=132),
     )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    extra = {"expert_num_sms": expert_num_sms}
+    connector = _connector(role, 0, M2NTopology(ffn_size=1, attn_size=1), extra)
 
-    assert DeepEPM2NConfig.from_mapping({}).expert_num_sms == 0
-    experts_module.DeepEPM2NExperts("deepgemm", 128)
-    assert calls == []
-    experts_module.DeepEPM2NExperts("deepgemm", 128, 130)
-    assert calls == [130]
+    with pytest.raises(_TransportLoadedError):
+        connector.init_afd_connector()
+
+    assert calls == expected
+
+
+def test_expert_num_sms_above_the_device_fails_before_communicating(monkeypatch):
+    monkeypatch.setattr(connector_module, "set_num_sms", lambda num_sms: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=132),
+    )
+    connector = _connector(
+        "ffn", 0, M2NTopology(ffn_size=1, attn_size=1), {"expert_num_sms": 134}
+    )
+
     with pytest.raises(ValueError, match="exceeds the device"):
-        experts_module.DeepEPM2NExperts("deepgemm", 128, 134)
+        connector.init_afd_connector()
+    assert connector.bootstrap_group is None
 
 
 UPSTREAM_DG = "deep_gemm"
@@ -551,7 +574,6 @@ def test_precompile_runs_the_same_empty_steps_on_attention_and_ffn(monkeypatch):
         connector.device = torch.device("cpu")
         connector.capacity_tokens_per_rank = 64
         connector.bucket_ladder = (8, 16, 64)
-        connector.expert_alignment = DEEPGEMM_ALIGNMENT
         connector.lanes = [_RecordingLane(), _RecordingLane()]
         connector._precompile_dispatch_kernels()
         calls[role] = [lane.calls for lane in connector.lanes]
@@ -601,8 +623,6 @@ def test_handshake_resolves_attention_transport_settings(attn_size, tp_size):
         result.capacity_tokens_per_rank,
         result.bucket_ladder,
     ) == (tp_size, 256, (8, 16, 64))
-
-    assert result.expert_alignment == 128
     assert not result.network_plan.use_gin
 
 
@@ -638,7 +658,6 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
         ({(2, "transport"): "other"}, "disagree on transport"),
         ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
-        ({(1, "expert_alignment"): 64}, "expert_alignment"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
         ({(2, "sm"): [8, 0]}, "SM90 or newer"),
         # Protocol 1 ranks may still build a gloo control group.
@@ -647,8 +666,8 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
 )
 def test_handshake_rejects_mismatches(overrides, message):
     """One rank's record differs (hidden size, transport, payload format,
-    expert alignment, role order, a pre-Hopper GPU, or the handshake
-    protocol): the handshake raises.
+    role order, a pre-Hopper GPU, or the handshake protocol): the handshake
+    raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1110,23 +1129,6 @@ def test_num_lanes_rejects_more_micro_batches_than_lanes():
         resolve_num_lanes(DeepEPM2NConfig(), vllm_config)
 
 
-def test_expert_weight_format_names_what_vllm_loads():
-    """BF16 checkpoints, block-128 FP8 checkpoints, and anything else.
-
-    Why: the handshake compares this with the payload format before loading.
-    """
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-
-    block_fp8 = Fp8Config(
-        is_checkpoint_fp8_serialized=True, weight_block_size=[FP8_BLOCK, FP8_BLOCK]
-    )
-    per_tensor_fp8 = Fp8Config(is_checkpoint_fp8_serialized=True)
-
-    assert expert_weight_format(None) == "bf16"
-    assert expert_weight_format(block_fp8) == "fp8_block128"
-    assert expert_weight_format(per_tensor_fp8) == "unsupported (fp8)"
-
-
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -1136,13 +1138,11 @@ def test_expert_weight_format_names_what_vllm_loads():
         ("expert_placement_strategy", "round_robin"),
         ("eplb", True),
         ("all2all_backend", "deepep_low_latency"),
-        ("weight_format", "fp8_block128"),
     ],
 )
 def test_handshake_rejects_ffn_deployments_that_misplace_experts(key, value):
-    """An FFN rank whose vLLM deployment would hold other experts, run
-    vLLM's own all-to-all, or load weights in another format fails the
-    handshake on every rank.
+    """An FFN rank whose vLLM deployment would hold other experts or run
+    vLLM's own all-to-all fails the handshake on every rank.
 
     Why: rows would reach the wrong experts with no error later.
     """
@@ -1154,18 +1154,6 @@ def test_handshake_rejects_ffn_deployments_that_misplace_experts(key, value):
         RuntimeError, match=f"FFN world rank 1 is deployed with .*{key}"
     ):
         validate_handshake(infos, layout, NetworkConfig())
-
-
-def test_handshake_accepts_fp8_block_weights_for_fp8_payload():
-    layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
-    infos = _handshake(
-        layout,
-        {(rank, "payload_format"): "fp8_block128_fp32" for rank in range(4)},
-    )
-    for rank in range(layout.ffn_size):
-        infos[rank]["ffn_deployment"] = _ffn_deployment(layout, "fp8_block128")
-
-    validate_handshake(infos, layout, NetworkConfig())
 
 
 def test_handshake_requires_gate_on_attention():
@@ -1186,80 +1174,71 @@ def test_handshake_requires_gate_on_attention():
         validate_handshake(neither, layout, NetworkConfig())
 
 
-def _local_experts(
-    expert_ids: range, *, fp8: bool = False, w2_scale_blocks: int | None = None
-) -> FFNLocalExperts:
-    num_experts = len(expert_ids)
-    w13_shape = (num_experts, 2 * SMALL_INTERMEDIATE, SMALL_HIDDEN)
-    w2_shape = (num_experts, SMALL_HIDDEN, SMALL_INTERMEDIATE)
-    if fp8:
-        weights = LocalExpertWeights(
-            w13=torch.zeros(w13_shape, dtype=torch.float8_e4m3fn),
-            w2=torch.zeros(w2_shape, dtype=torch.float8_e4m3fn),
-            w13_scale=torch.ones(
-                num_experts,
-                2 * SMALL_INTERMEDIATE // FP8_BLOCK,
-                SMALL_HIDDEN // FP8_BLOCK,
-            ),
-            w2_scale=torch.ones(
-                num_experts,
-                SMALL_HIDDEN // FP8_BLOCK,
-                w2_scale_blocks or SMALL_INTERMEDIATE // FP8_BLOCK,
-            ),
-        )
-    else:
-        weights = LocalExpertWeights(
-            w13=torch.zeros(w13_shape, dtype=torch.bfloat16),
-            w2=torch.zeros(w2_shape, dtype=torch.bfloat16),
-        )
-    return FFNLocalExperts(expert_ids=tuple(expert_ids), weights=weights)
+TRITON_EXPERTS = {"experts": "TritonExperts"}
+
+
+def _experts_spec(
+    expert_ids: range,
+    *,
+    payload_formats: tuple[str, ...] = ("bf16",),
+    fp8_scale_pow2: bool = False,
+    descriptor: dict | None = None,
+) -> ExpertsSpec:
+    return ExpertsSpec(
+        expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
+        payload_formats=frozenset(payload_formats),
+        fp8_scale_pow2=fp8_scale_pow2,
+        descriptor=descriptor or TRITON_EXPERTS,
+    )
 
 
 def _model_infos(
     *,
     ffn_ranges: tuple[range, range] = (range(0, 4), range(4, 8)),
     attention_layers: list[int] = MOE_LAYERS,
-    fp8: bool = False,
-    w2_scale_blocks: int | None = None,
+    descriptors: tuple[dict, dict] = (TRITON_EXPERTS, TRITON_EXPERTS),
+    **spec_kwargs,
 ) -> list:
     infos = [
         local_model_info(
-            MOE_LAYERS,
-            {
-                layer: _local_experts(experts, fp8=fp8, w2_scale_blocks=w2_scale_blocks)
-                for layer in MOE_LAYERS
-            },
+            MOE_LAYERS, _experts_spec(experts, descriptor=descriptor, **spec_kwargs)
         )
-        for experts in ffn_ranges
+        for experts, descriptor in zip(ffn_ranges, descriptors, strict=True)
     ]
     infos.append(local_model_info(attention_layers, None))
     return infos
 
 
-def test_model_check_accepts_matching_layers_and_expert_placement():
-    """Two FFN ranks hold experts [0, 4) and [4, 8) of layers 1 and 3, and
-    Attention dispatches the same layers: the check passes, BF16 and FP8.
+@pytest.mark.parametrize(
+    ("payload_format", "fp8_scale_pow2"),
+    [("bf16", False), ("fp8_block128_fp32", False), ("fp8_block128_fp32", True)],
+)
+def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
+    payload_format, fp8_scale_pow2
+):
+    """Two FFN ranks hold experts [0, 4) and [4, 8) of layers 1 and 3 on
+    kernels that accept the payload, and Attention dispatches the same
+    layers: the check passes and returns whether the FP8 payload's scales
+    must be powers of two.
 
-    Why: this is the deployment DeepEP M2N routes for.
+    Why: this is the deployment DeepEP M2N routes for, and DeepGEMM in E8M0
+    mode misreads FP8 rows whose scales are not powers of two.
     """
-    validate_model_infos(
-        _model_infos(), SMALL_LAYOUT, hidden_size=SMALL_HIDDEN, payload_format="bf16"
+    infos = _model_infos(
+        payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
     )
-    validate_model_infos(
-        _model_infos(fp8=True),
-        SMALL_LAYOUT,
-        hidden_size=SMALL_HIDDEN,
-        payload_format="fp8_block128_fp32",
+
+    assert (
+        validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
+        is fp8_scale_pow2
     )
 
 
 def test_model_check_skips_when_no_rank_reports():
     """Ranks that report nothing (the connector harness) skip the check."""
-    validate_model_infos(
-        [None, None, None],
-        SMALL_LAYOUT,
-        hidden_size=SMALL_HIDDEN,
-        payload_format="bf16",
+    assert (
+        validate_model_infos([None, None, None], SMALL_LAYOUT, payload_format="bf16")
+        is False
     )
 
 
@@ -1272,26 +1251,27 @@ def test_model_check_skips_when_no_rank_reports():
             "bf16",
             r"routes experts \[4, 8\) to it",
         ),
-        ({}, "fp8_block128_fp32", "do not match payload_format"),
-        ({"fp8": True, "w2_scale_blocks": 2}, "fp8_block128_fp32", "w2_scale"),
+        ({}, "fp8_block128_fp32", "not payload_format='fp8_block128_fp32'"),
+        (
+            {"descriptors": (TRITON_EXPERTS, {"experts": "DeepGemmExperts"})},
+            "bf16",
+            "FFN ranks run different experts",
+        ),
     ],
-    ids=["layers", "placement", "format", "scale-shape"],
+    ids=["layers", "placement", "format", "kernels"],
 )
 def test_model_check_rejects_what_would_compute_wrong_rows(
     infos_kwargs, payload_format, message
 ):
     """Ranks running different MoE layers, an FFN rank holding experts DeepEP
-    does not route to it, weights in another format, or scales of the wrong
-    shape fail on every rank after loading.
+    does not route to it, experts that cannot read the payload format, or
+    FFN ranks running different kernels fail on every rank after loading.
 
     Why: each of these hangs the collectives or silently corrupts outputs.
     """
     with pytest.raises(RuntimeError, match=message):
         validate_model_infos(
-            _model_infos(**infos_kwargs),
-            SMALL_LAYOUT,
-            hidden_size=SMALL_HIDDEN,
-            payload_format=payload_format,
+            _model_infos(**infos_kwargs), SMALL_LAYOUT, payload_format=payload_format
         )
 
 
@@ -1300,9 +1280,7 @@ def test_model_check_requires_ffn_experts_once_anyone_reports():
     infos[1] = None
 
     with pytest.raises(RuntimeError, match="FFN world rank 1 reported no local"):
-        validate_model_infos(
-            infos, SMALL_LAYOUT, hidden_size=SMALL_HIDDEN, payload_format="bf16"
-        )
+        validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
 
 
 def test_attention_init_rejects_local_experts_before_communicating():
@@ -1313,7 +1291,7 @@ def test_attention_init_rejects_local_experts_before_communicating():
     connector = _connector("attention", 0, M2NTopology(ffn_size=1, attn_size=1))
 
     with pytest.raises(ValueError, match="only FFN ranks hold local experts"):
-        connector.init_afd_connector(local_experts={})
+        connector.init_afd_connector(experts_spec=_experts_spec(range(4)))
 
     assert connector.bootstrap_group is None
 
@@ -1354,7 +1332,6 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     )
     connector.network_plan = SimpleNamespace(hybrid=True, rdma_traffic_class=0)
     connector.capacity_tokens_per_rank = 64
-    connector.expert_alignment = DEEPGEMM_ALIGNMENT
 
     transport = load_transport(connector.config.transport)
     lanes = transport.build_lanes(connector._lane_build_context())
@@ -1367,7 +1344,8 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     assert (config["ffn_ranks"], config["attention_ranks"]) == (2, 4)
     assert config["ffn_ranks_per_domain"] == ffn_ranks_per_domain
     assert config["capacity_tokens_per_rank"] == 64
-    assert config["expert_alignment"] == DEEPGEMM_ALIGNMENT
+    # The FFN's experts read groups packed back to back.
+    assert config["expert_alignment"] == 1
     assert config["payload"] == "bf16"
     assert config["allow_hybrid_mode"] is True
 
@@ -1448,8 +1426,6 @@ def test_attention_ops_take_the_stage_from_the_live_dbo_micro_batch(monkeypatch)
 # ---------------------------------------------------------------------------
 # Attention-side combine zeros: sized for the largest receive
 # ---------------------------------------------------------------------------
-
-DEEPGEMM_ALIGNMENT = 128
 
 
 class _LoggedEvent:
@@ -1541,15 +1517,13 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int):
         lane: SimpleNamespace(bucket=8, do_cpu_sync=False) for lane in range(num_lanes)
     }
 
-    def experts(x, scale, weights, psum, local, out=None):
+    def experts(rows, out):
         log.append(("experts", "main", None))
-        return out
 
-    connector.experts = experts
-    return connector, log
+    return connector, log, experts
 
 
-def _ffn_dbo_step(connector, num_layers: int, num_stages: int) -> None:
+def _ffn_dbo_step(connector, experts, num_layers: int, num_stages: int) -> None:
     """The routed FFN runner's order: deferred sends, then join lanes."""
     pending: dict[int, tuple] = {}
     for _layer in range(num_layers):
@@ -1557,7 +1531,7 @@ def _ffn_dbo_step(connector, num_layers: int, num_stages: int) -> None:
             if stage in pending:
                 connector.send_ffn_output(*pending.pop(stage))
             payload = connector.recv_attn_output(stage)
-            out = connector.run_experts(payload, None)
+            out = connector.run_experts(payload, experts)
             pending[stage] = (out, payload.context)
     for stage in range(num_stages):
         connector.send_ffn_output(*pending.pop(stage))
@@ -1571,9 +1545,9 @@ def test_ffn_lane_combine_waits_only_for_its_own_experts(monkeypatch):
     Why: waiting on the whole stream also waited for the other micro-batch's
     experts, which serialized Attention and FFN compute (no DBO overlap).
     """
-    connector, log = _logged_ffn_connector(monkeypatch, num_lanes=2)
+    connector, log, experts = _logged_ffn_connector(monkeypatch, num_lanes=2)
 
-    _ffn_dbo_step(connector, num_layers=3, num_stages=2)
+    _ffn_dbo_step(connector, experts, num_layers=3, num_stages=2)
 
     assert not [e for e in log if e[0] == "wait_stream"]
     # The event each experts launch is followed by on the caller stream.
@@ -1604,11 +1578,11 @@ def test_ffn_lanes_join_each_step_once(monkeypatch):
     Why: the per-step join orders a lane after the previous step and, while
     capturing a CUDA graph, joins the lane to the capture.
     """
-    connector, log = _logged_ffn_connector(monkeypatch, num_lanes=2)
+    connector, log, experts = _logged_ffn_connector(monkeypatch, num_lanes=2)
 
-    _ffn_dbo_step(connector, num_layers=1, num_stages=2)
+    _ffn_dbo_step(connector, experts, num_layers=1, num_stages=2)
     first = len(log)
-    _ffn_dbo_step(connector, num_layers=1, num_stages=2)
+    _ffn_dbo_step(connector, experts, num_layers=1, num_stages=2)
 
     def forks(entries):
         return [
@@ -1636,9 +1610,9 @@ def test_ffn_rows_and_expert_output_stay_in_the_lane_pool(monkeypatch):
     reused within one CUDA-graph capture; every MoE layer's rows stayed
     allocated, and Qwen3-235B graph+DBO ran out of FFN memory at startup.
     """
-    connector, log = _logged_ffn_connector(monkeypatch, num_lanes=2)
+    connector, log, experts = _logged_ffn_connector(monkeypatch, num_lanes=2)
 
-    _ffn_dbo_step(connector, num_layers=3, num_stages=2)
+    _ffn_dbo_step(connector, experts, num_layers=3, num_stages=2)
 
     assert {e[1] for e in log if e[0] == "keep_alive"} <= {"lane0", "lane1"}
     assert {e[1] for e in log if e[0] == "alloc"} == {"lane0", "lane1"}
@@ -1655,14 +1629,72 @@ def test_single_lane_ffn_has_no_cross_stream_waits(monkeypatch):
 
     Why: the single-lane path must keep its zero fork/join cost.
     """
-    connector, log = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector, log, experts = _logged_ffn_connector(monkeypatch, num_lanes=1)
 
-    _ffn_dbo_step(connector, num_layers=2, num_stages=1)
+    _ffn_dbo_step(connector, experts, num_layers=2, num_stages=1)
 
     assert not [e for e in log if e[0] == "wait_stream"]
     assert not [e for e in log if e[0] == "wait_event" and e[1] != "main"]
     # One ready event per receive and one done event per send; no experts event.
     assert len([e for e in log if e[0] == "record"]) == 2 + 2
+
+
+class _GroupedRowsLane(_FFNLane):
+    """Six received rows: slot 0 holds two, slot 1 none, slot 2 three, and
+    the last row is receive-buffer tail."""
+
+    def worker_receive(self, *, bucket, read_host_counts):
+        return SimpleNamespace(
+            recv_x=torch.randn(6, 4),
+            recv_scale=None,
+            recv_topk_weights=torch.tensor([0.5, 0.25, 1.0, 0.75, 0.125, 9.0]),
+            recv_count_psum=torch.tensor([2, 2, 5], dtype=torch.int32),
+            recv_counts_host=[],
+            handle=SimpleNamespace(recv_shape=(6, 4)),
+        )
+
+
+def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypatch):
+    """The experts get every received row once with its local slot, its
+    routing weight and the per-slot counts; rows past the last group are
+    inactive.
+
+    Why: the transport groups rows per local expert and reports only the
+    prefix sum; a wrong slot or weight changes every token's MoE output.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector.lanes = [_GroupedRowsLane()]
+    seen = []
+    payload = connector.recv_attn_output(0)
+
+    out = connector.run_experts(payload, lambda rows, out: seen.append(rows))
+
+    (rows,) = seen
+    assert rows.x is payload.hidden_states
+    assert rows.x_scale is None
+    assert rows.topk_ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1]
+    assert rows.topk_weights.view(-1).tolist() == [0.5, 0.25, 1.0, 0.75, 0.125, 9.0]
+    assert rows.expert_counts.tolist() == [2, 0, 3]
+    assert tuple(out.shape) == (6, 4)
+
+
+def test_ffn_reports_the_largest_receive_as_one_route_per_row():
+    """Each Attention rank sends at most its capacity of tokens, each to at
+    most min(top_k, experts per FFN rank) of this rank's experts.
+
+    Why: the experts reserve their workspaces for this bound once; a replay
+    that received more rows would have no workspace.
+    """
+    topology = M2NTopology(ffn_size=2, attn_size=3)
+    connector = _connector("ffn", 0, topology)
+    connector._initialized = True
+    connector.capacity_tokens_per_rank = 64
+    experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
+
+    assert connector.max_received_rows == (
+        3 * 64 * min(M2N_TOP_K, experts_per_rank),
+        1,
+    )
 
 
 def test_keep_alive_records_stream_uses_while_capturing(monkeypatch):

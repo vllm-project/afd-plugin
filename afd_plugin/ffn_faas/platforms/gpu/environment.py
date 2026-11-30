@@ -22,10 +22,10 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
 
-# The connector imports its transport's library and vLLM's bundled DeepGEMM
-# lazily, so a missing package would otherwise fail only after 27 GiB of
-# experts were read. The preflight checks both before loading weights.
-FUSED_EXPERTS_BACKEND = "fused_experts"
+# The connector imports its transport's library lazily, so a missing package
+# would otherwise fail only after 27 GiB of experts were read; the preflight
+# imports it before loading weights. ``select_ffn_moe_backend`` (build_config)
+# does the same for DeepGEMM when the experts run on it.
 # Set by torchrun: rendezvous in its workers join the agent's TCP store.
 TORCHELASTIC_AGENT_STORE_ENV = "TORCHELASTIC_USE_AGENT_STORE"
 # vLLM's GPU Worker gives DBO two workspace slots.
@@ -38,7 +38,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
     ``FFNEnvironmentBase`` owns the state, launcher checks, ownership flags,
     the EP-group check and close-state handling. This class adds the GPU
     device, the F-only ``VllmConfig`` (AFD routed-experts architecture and
-    pinned MoE backend) and vLLM's GPU Worker distributed initializer.
+    validated MoE backend) and vLLM's GPU Worker distributed initializer.
     """
 
     def __init__(self, settings: GPUFFNConfig) -> None:
@@ -52,10 +52,9 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         no pre-initialized ``torch.distributed`` or vLLM model-parallel state,
         so this process never adopts groups it does not own. Parses the
         connector options as the connector will and imports the selected
-        transport (``transport``, afdEP-comm by default) and, for the
-        DeepGEMM expert backend, the DeepGEMM bundled with vLLM, both through
-        the connector's own loaders, so an invalid option or a missing
-        package fails before any weight is read. Maps ``LOCAL_RANK``
+        transport (``transport``, afdEP-comm by default) through the
+        connector's own loader, so an invalid option or a missing package
+        fails before any weight is read. Maps ``LOCAL_RANK``
         to the visible GPU the way vLLM's GPU Worker does: first registers the
         ``--device-ids`` assignment that ``config`` resolved, then maps through
         it (and ``CUDA_VISIBLE_DEVICES``). Requires SM90 or newer.
@@ -76,10 +75,6 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
 
         connector_config = DeepEPM2NConfig.from_mapping(settings.connector_extra_config)
         load_transport(connector_config.transport)
-        if connector_config.expert_backend != FUSED_EXPERTS_BACKEND:
-            from afd_plugin.connectors.gpu.deepep_m2n.deepgemm import load_deepgemm
-
-            load_deepgemm()
 
         # Same step as vLLM's GPU Worker.init_device: register --device-ids
         # before mapping the local rank to a device.
@@ -109,16 +104,16 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         all2all backend), then
         re-asserts the ``external_launcher`` executor, swaps in the
         FFN-only routed-experts architecture that ``AFDFFNWorker.init_device``
-        selects for this connector, and pins vLLM's MoE backend to Triton as
-        ``AFDFFNWorker._make_model_runner`` does. The pin must happen before
-        any FusedMoE is constructed: FusedMoE picks its weight layout at
-        construction, and a reordered layout would be read silently wrong.
+        selects for this connector, and selects vLLM's MoE backend as
+        ``AFDFFNWorker._make_model_runner`` does. The selection must happen
+        before any FusedMoE is constructed: FusedMoE picks its experts kernel
+        and weight layout at construction, and the FFN runs that kernel.
         """
         from vllm.engine.arg_utils import EngineArgs
 
         from afd_plugin.model_executor.models.model_utils import get_afd_model_config
-        from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
-            select_routed_moe_backend,
+        from afd_plugin.model_executor.ffn.gpu.routed_experts import (
+            select_ffn_moe_backend,
         )
 
         config = EngineArgs.from_cli_args(args).create_engine_config()
@@ -130,7 +125,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
             device_type="cuda",
             routed_experts_connector=True,
         )
-        select_routed_moe_backend(config)
+        select_ffn_moe_backend(config, self.settings.connector_extra_config)
         return config
 
     def initialize_compute(self, config: VllmConfig) -> None:

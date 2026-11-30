@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -15,103 +15,13 @@ from afd_plugin.connectors import (
     AFDDPMetadata,
     AFDRoutedExpertsConnector,
     AFDTransferContext,
-    FFNLocalExperts,
-    LocalExpertWeights,
 )
-from afd_plugin.connectors.metadata import FP8_DTYPE
+from afd_plugin.model_executor.ffn.gpu.routed_experts import (
+    FFNRoutedExperts,
+    RoutedExpertsModel,
+)
 from afd_plugin.v1.worker.cuda_graph import AFDCUDAGraphPolicy
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-
-# vLLM MoE backends whose ``process_weights_after_loading`` keeps the FusedMoE
-# layout the connector's executor reads: w13 as [gate; up] with block-128
-# scales. Others reorder in place without changing dtype or shape (FlashInfer
-# swaps w13 to [up; gate]; TRT-LLM and Marlin also shuffle), which yields wrong
-# outputs with no error.
-ROUTED_MOE_BACKEND = "triton"
-_LAYOUT_PRESERVING_BACKENDS = frozenset({"TRITON"})
-
-
-def select_routed_moe_backend(vllm_config: VllmConfig) -> None:
-    """Pin the FFN's vLLM MoE backend to one that keeps the expert layout.
-
-    vLLM's MoE forward never runs on a routed-experts FFN; its backend only
-    decides how the expert weights are processed at load. ``auto`` picks
-    FlashInfer CUTLASS on Hopper with EP > 1 for block FP8, which reorders
-    w13, so ``auto`` becomes ``triton`` and any other explicit choice fails.
-    """
-    kernel_config = vllm_config.kernel_config
-    backend = str(kernel_config.moe_backend)
-    if backend == "auto":
-        kernel_config.moe_backend = ROUTED_MOE_BACKEND
-    elif backend != ROUTED_MOE_BACKEND:
-        raise RuntimeError(
-            f"routed-experts AFD FFN needs --moe-backend {ROUTED_MOE_BACKEND} (or "
-            f"auto); moe_backend={backend!r} reorders the expert weights the "
-            "connector reads"
-        )
-
-
-def _check_expert_layout(routed_experts: RoutedExperts) -> None:
-    quant_method = routed_experts.quant_method
-    backend = getattr(quant_method, "fp8_backend", None) or getattr(
-        quant_method, "unquantized_backend", None
-    )
-    name = getattr(backend, "name", None)
-    if name not in _LAYOUT_PRESERVING_BACKENDS:
-        raise RuntimeError(
-            f"vLLM processed the FFN experts for MoE backend {name or backend!r}, "
-            f"which may reorder them; the routed-experts connector reads them "
-            f"as [gate; up] FusedMoE weights (supported: "
-            f"{sorted(_LAYOUT_PRESERVING_BACKENDS)}; set --moe-backend "
-            f"{ROUTED_MOE_BACKEND})"
-        )
-
-
-def _local_expert_ids(expert_map_manager: ExpertMapManager) -> tuple[int, ...]:
-    """Return global IDs in the connector's required linear placement."""
-    expert_map = expert_map_manager.expert_map
-    if expert_map is None:
-        return tuple(range(expert_map_manager.global_num_experts))
-    return tuple(torch.where(expert_map != -1)[0].tolist())
-
-
-def local_experts_from_vllm(routed_experts: RoutedExperts) -> FFNLocalExperts:
-    """This rank's experts of one vLLM MoE layer, as views of its parameters.
-
-    Read after ``process_weights_after_loading``, which must have kept the
-    FusedMoE layout (``select_routed_moe_backend``); checked here because a
-    reordered layout keeps dtypes and shapes.
-    """
-    _check_expert_layout(routed_experts)
-    w13 = routed_experts.w13_weight.data
-    w2 = routed_experts.w2_weight.data
-    w13_scale = w2_scale = None
-    if w13.dtype == FP8_DTYPE:
-        w13_scale = routed_experts.w13_weight_scale_inv.data
-        w2_scale = routed_experts.w2_weight_scale_inv.data
-    return FFNLocalExperts(
-        expert_ids=_local_expert_ids(routed_experts.expert_map_manager),
-        weights=LocalExpertWeights(
-            w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale
-        ),
-    )
-
-
-class RoutedExpertsModel(Protocol):
-    """What the routed runner reads from a model: MoE layers and their experts.
-
-    Implemented by the AFD CausalLM models the Worker path loads and by the
-    standalone FFN service's FFN-only model shells.
-    """
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]: ...
-
-    def get_routed_experts(self, layer_idx: int) -> RoutedExperts: ...
 
 
 def _require_routed(connector: AFDConnectorBase) -> AFDRoutedExpertsConnector:
@@ -128,11 +38,11 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
 
     Routing (gate and top-k) runs on Attention. For each MoE layer and stage,
     in the same order as Attention, the FFN receives the rows routed to its
-    local experts, runs those experts with the connector's executor and sends
-    the weighted rows back just before that stage's next receive. vLLM still
-    builds the model and loads and places the expert weights; its MoE forward
-    never runs, so the P2P path's forward-context and DP metadata setup is
-    skipped.
+    local experts, runs those experts on vLLM's experts kernel
+    (``FFNRoutedExperts``) and sends the weighted rows back just before that
+    stage's next receive. vLLM still builds the model and loads and places
+    the expert weights; its MoE layer forward (router, all-to-all) never
+    runs, so the P2P path's forward-context and DP metadata setup is skipped.
 
     The worker selects this runner for an ``AFDRoutedExpertsConnector``
     (DeepEP M2N).
@@ -148,7 +58,9 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         super().__init__(vllm_config, device, afd_cudagraph_policy=afd_cudagraph_policy)
         _require_routed(self.connector)
         self.moe_layer_indices: tuple[int, ...] = ()
-        self.local_experts: dict[int, FFNLocalExperts] = {}
+        self.experts: FFNRoutedExperts | None = None
+        # The connector's receive bound, once known; a reload reserves again.
+        self._experts_rows: tuple[int, int] | None = None
         self._receiver_exited = False
 
     @property
@@ -162,20 +74,24 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         return self._receiver_exited
 
     def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
-        """Load with the native loader, then take each MoE layer's experts.
+        """Load with the native loader, then bind each MoE layer's experts.
 
         Runs again on ``reload_weights``, whose parameters replace the old ones.
         """
         super().load_model(load_dummy_weights=load_dummy_weights, **kwargs)
-        self._take_local_experts(self.get_model())
+        self._bind_experts(self.get_model())
 
-    def _take_local_experts(self, model: RoutedExpertsModel) -> None:
-        """Record the model's MoE layers and this rank's expert views per layer."""
-        self.moe_layer_indices = tuple(model.get_experts_layer_indices())
-        self.local_experts = {
-            layer_idx: local_experts_from_vllm(model.get_routed_experts(layer_idx))
-            for layer_idx in self.moe_layer_indices
-        }
+    def _bind_experts(self, model: RoutedExpertsModel) -> None:
+        """Bind the model's MoE layers to vLLM's experts kernels."""
+        self.experts = FFNRoutedExperts(model)
+        self.moe_layer_indices = self.experts.moe_layer_indices
+        if self._experts_rows is not None:
+            self.experts.reserve(*self._experts_rows)
+
+    def _require_experts(self) -> FFNRoutedExperts:
+        if self.experts is None:
+            raise RuntimeError("load the model before running the FFN experts")
+        return self.experts
 
     def mark_receiver_exited(self) -> None:
         """Record that the receive loop ended cleanly and its device work is done.
@@ -191,10 +107,15 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         self._receiver_exited = True
 
     def initialize_afd_connector(self) -> None:
-        self.routed_connector.init_afd_connector(
+        """Check the experts across ranks, then size their workspaces."""
+        experts = self._require_experts()
+        connector = self.routed_connector
+        connector.init_afd_connector(
             moe_layer_indices=self.moe_layer_indices,
-            local_experts=self.local_experts,
+            experts_spec=experts.spec,
         )
+        self._experts_rows = connector.max_received_rows
+        experts.reserve(*self._experts_rows)
 
     def _ffn_forward(
         self,
@@ -213,6 +134,7 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
                 is_graph_replaying=is_graph_replaying,
             )
         connector = self.routed_connector
+        experts = self._require_experts()
         stage_ids = sorted(int(stage_idx) for stage_idx in dp_metadata_list) or [0]
         ffn_output = None
         # Each stage's combine waits until just before that stage's next
@@ -223,12 +145,12 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         # On the first layer no stage has a result to send back yet.
         pending_outputs: dict[int, tuple[torch.Tensor, AFDTransferContext]] = {}
         for layer_idx in self.moe_layer_indices:
-            weights = self.local_experts[layer_idx].weights
+            layer_experts = experts.layer(layer_idx)
             for stage_idx in stage_ids:
                 if stage_idx in pending_outputs:
                     connector.send_ffn_output(*pending_outputs.pop(stage_idx))
                 payload = connector.recv_attn_output(ubatch_idx=stage_idx)
-                ffn_output = connector.run_experts(payload, weights)
+                ffn_output = connector.run_experts(payload, layer_experts)
                 pending_outputs[stage_idx] = (ffn_output, payload.context)
         for stage_idx in stage_ids:
             if stage_idx in pending_outputs:
@@ -241,6 +163,4 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
 
 __all__ = [
     "GPUFFNRoutedExpertsModelRunner",
-    "RoutedExpertsModel",
-    "local_experts_from_vllm",
 ]

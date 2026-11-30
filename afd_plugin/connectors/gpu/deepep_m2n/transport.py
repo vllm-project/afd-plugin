@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The DeepEP M2N connector's transport contract and registry.
 
-The connector plans the stages, owns the lane streams and runs the experts;
-a transport only moves rows. Each transport builds ``M2NLanes``, one
-``M2NLane`` per in-flight micro-batch, from a ``LaneBuildContext`` the
-connector fills after the handshake. A lane exposes the role API the
-connector calls: Attention ranks ``source_dispatch`` and ``source_collect``,
-FFN ranks ``worker_receive`` and ``worker_reply``.
+The connector plans the stages, owns the lane streams and hands the received
+rows to the FFN's experts; a transport only moves rows. Each transport builds
+``M2NLanes``, one ``M2NLane`` per in-flight micro-batch, from a
+``LaneBuildContext`` the connector fills after the handshake. A lane exposes
+the role API the connector calls: Attention ranks ``source_dispatch`` and
+``source_collect``, FFN ranks ``worker_receive`` and ``worker_reply``.
 
 ``connector_extra_config.transport`` names the transport. The registry maps
 the name to the module that implements it, imported only when the connector
