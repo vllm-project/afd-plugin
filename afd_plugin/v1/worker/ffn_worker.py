@@ -118,9 +118,7 @@ class AFDFFNWorker(Worker):
                 GPUFFNRoutedExpertsModelRunner,
             )
 
-            select_ffn_moe_backend(
-                self.vllm_config, afd_config.connector_extra_config
-            )
+            select_ffn_moe_backend(self.vllm_config, afd_config.connector_extra_config)
             return GPUFFNRoutedExpertsModelRunner(
                 self.vllm_config,
                 self.device,

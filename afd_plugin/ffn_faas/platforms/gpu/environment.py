@@ -111,10 +111,10 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         """
         from vllm.engine.arg_utils import EngineArgs
 
-        from afd_plugin.model_executor.models.model_utils import get_afd_model_config
         from afd_plugin.model_executor.ffn.gpu.routed_experts import (
             select_ffn_moe_backend,
         )
+        from afd_plugin.model_executor.models.model_utils import get_afd_model_config
 
         config = EngineArgs.from_cli_args(args).create_engine_config()
         # The F world is the already launched torchrun world, whatever executor
