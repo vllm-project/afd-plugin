@@ -24,8 +24,9 @@ uv sync --group dev --extra vllm
 
 The optional GPU extra pins `vllm==0.34.0`.
 
-`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm). Its
-DeepGEMM experts use the DeepGEMM bundled in vLLM CUDA builds; see
+`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm). Its FFN
+runs vLLM's own experts kernels; block-FP8 checkpoints use the DeepGEMM that
+vLLM CUDA builds ship; see
 [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation) in
 the connector guide.
 

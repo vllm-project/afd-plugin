@@ -4,8 +4,9 @@
 side and sends each token only to the FFN ranks that own its selected experts
 (an M:N, expert-routed exchange). Dispatch and combine run on
 [afdEP-comm](https://github.com/afdEP/afdEP-comm)'s DeepEP-derived
-transport, one `Buffer` per lane; the FFN runs its local experts with
-[DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) grouped GEMMs by default.
+transport, one `Buffer` per lane; the FFN runs its local experts on the
+experts kernel vLLM builds for the checkpoint (`--moe-backend`: Triton for
+BF16, [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) for block FP8).
 This guide documents installation, the configuration contract, the required
 vLLM settings, supported layouts, and operational limits.
 
@@ -365,7 +366,8 @@ constructs no vLLM Worker; see the
   [`test_deepep_m2n_layout.py`](../../tests/unit/connectors/test_deepep_m2n_layout.py)
   checks the placement table above.
 - GPU connector tests: [`tests/gpu`](../../tests/gpu/README.md) checks
-  dispatch, DeepGEMM experts and combine against references on one node.
+  dispatch, the FFN's experts (vLLM's Triton kernel) and combine against
+  references on one node.
 - Model E2E: the Qwen3 MoE cases `afd-deepep-m2n-*-2a2f` in
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
   graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the

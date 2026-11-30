@@ -34,7 +34,8 @@ every setting, and how to run a recipe directly or in a pod.
 - SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
   the model README for memory needs.
 - vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. DeepGEMM is the copy bundled in the vLLM wheel. See
+  one environment. The FFN runs vLLM's own experts kernels (DeepGEMM only
+  for block-FP8 checkpoints, from the vLLM wheel). See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:
@@ -74,7 +75,7 @@ bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a
 
 Send traffic to the Attention server on port `18000` once `attn.log` prints
 `Application startup complete`. The first start on a host compiles transport
-and DeepGEMM kernels, so it is slower than later starts. Raise
+and experts kernels, so it is slower than later starts. Raise
 `CUDAGRAPH_CAPTURE_SIZES` together with `--max-num-seqs`, so decode batches
 stay in a captured size. Across pods, pass the fabric's NCCL settings (for
 example `NCCL_IB_HCA`) through the environment; see
@@ -86,7 +87,8 @@ Kubernetes.
 The **`deploy-afd-k8s`** skill (`.agents/skills/deploy-afd-k8s/SKILL.md`)
 deploys a recipe as one pod per `LAYOUT` entry; see
 [Running in a pod](../common/README.md#running-in-a-pod). The image must
-contain afdEP-comm; the `vllm/vllm-openai` image already bundles DeepGEMM.
+contain afdEP-comm; the `vllm/vllm-openai` image already bundles the experts
+kernels (Triton, DeepGEMM).
 
 ## Checking a deployment
 

@@ -175,11 +175,12 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   the FULL_DECODE_ONLY or eager mode, the BF16 payload and lane parity with
   `--enable-dbo`. The adapter resolves the model path but does not parse or
   name a model family.
-- `GPUFFNEnvironment` selects the GPU, preflights afdEP and DeepGEMM, builds
+- `GPUFFNEnvironment` selects the GPU, preflights the transport, builds
   the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
   DP = F ranks, TP 1, EP), selects
-  the FFN-only routed-experts architecture, pins vLLM's MoE backend to Triton
-  before any FusedMoE is built, and creates the F-only world through vLLM's
+  the FFN-only routed-experts architecture, selects a validated vLLM MoE
+  backend (`select_ffn_moe_backend`, which also fails early when `deep_gemm`
+  is not supported) before any FusedMoE is built, and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path: the
   FFN-only shell when the architecture has one, otherwise its role-aware AFD
@@ -214,8 +215,9 @@ completes its release when Attention shuts down too. See the
 
 GPU and NPU FFN runners are independent, connector-driven owners. The CUDA
 FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the connector class
-is an `AFDRoutedExpertsConnector`, and pins vLLM's MoE backend (`auto` becomes
-`triton`; other backends are rejected) before the model is built. Ascend
+is an `AFDRoutedExpertsConnector`, and selects a validated vLLM MoE backend
+(`select_ffn_moe_backend`; `auto` resolves per checkpoint, unvalidated
+backends are rejected) before the model is built. Ascend
 selects the synchronous, Async or Mega runner in the FFN worker from the connector, with no
 MRV1 inheritance or fallback. Native model loading owns weight materialization and
 quantization postprocessing. The runner explicitly initializes Ascend MC2
