@@ -19,7 +19,7 @@ produces: FFN prefix (``ffn_ranks_per_domain=0``) and per-domain mode.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from afdep import Config, Lanes
 
@@ -29,15 +29,19 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     M2NTransport,
 )
 
+if TYPE_CHECKING:
+    from afdep import DispatchHandle
+
 # afdEP-comm's names for the two payloads (``afdep.Config.payload``).
-AFDEP_BF16_PAYLOAD: Final[str] = "bf16"
-AFDEP_FP8_PAYLOAD: Final[str] = "fp8"
+AfdepPayload: TypeAlias = Literal["bf16", "fp8"]
+AFDEP_BF16_PAYLOAD: Final[AfdepPayload] = "bf16"
+AFDEP_FP8_PAYLOAD: Final[AfdepPayload] = "fp8"
 
 
 class AfdepCommTransport(M2NTransport):
     """One afdEP-comm ``Buffer`` per lane on the transport group."""
 
-    def build_lanes(self, context: LaneBuildContext) -> M2NLanes:
+    def build_lanes(self, context: LaneBuildContext) -> M2NLanes[DispatchHandle]:
         config = Config(
             capacity_tokens_per_rank=context.capacity_tokens_per_rank,
             hidden_size=context.hidden_size,
@@ -60,7 +64,9 @@ class AfdepCommTransport(M2NTransport):
             cpu_timeout_s=context.cpu_timeout_s,
             gpu_timeout_s=context.gpu_timeout_s,
         )
-        lanes: M2NLanes = Lanes(
+        # Checks ``Lanes``/``Buffer`` against the protocols wherever the type
+        # checker sees afdEP-comm; with ``DispatchHandle`` as the receipt type.
+        lanes: M2NLanes[DispatchHandle] = Lanes(
             group=context.group, config=config, lanes=context.num_lanes
         )
         return lanes

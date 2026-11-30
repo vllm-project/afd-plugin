@@ -1021,7 +1021,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.transport_group: dist.ProcessGroup | None = None
         self.transport: TransportLayout | None = None
         self.network_plan: NetworkPlan | None = None
-        self.lanes: M2NLanes | None = None
+        self.lanes: M2NLanes[Any] | None = None
         self.lane_streams: list[torch.cuda.Stream] = []
         self.experts: DeepEPM2NExperts | None = None
         self.expert_alignment = 1
@@ -1496,7 +1496,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             )
         return plan
 
-    def _lanes(self, stage_idx: int) -> M2NLane:
+    def _lanes(self, stage_idx: int) -> M2NLane[Any]:
         num_lanes = 0 if self.lanes is None else len(self.lanes)
         if self.lanes is None or not 0 <= stage_idx < num_lanes:
             raise RuntimeError(f"stage {stage_idx} has no lane ({num_lanes})")
@@ -1587,7 +1587,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         )
 
     def _empty_source_tensors(
-        self, lane: M2NLane
+        self, lane: M2NLane[Any]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """``source_dispatch`` inputs for an Attention rank that sends no tokens."""
         x = torch.empty(

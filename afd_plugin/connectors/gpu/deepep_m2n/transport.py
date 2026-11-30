@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 if TYPE_CHECKING:
     import torch
@@ -51,7 +51,14 @@ class M2NDispatchHandle(Protocol):
     def recv_shape(self) -> tuple[int, int]: ...
 
 
-class M2NReceiveResult(Protocol):
+# A transport's own receipt type. A lane takes back only the receipts it
+# handed out, so the lane protocols carry the concrete type instead of
+# accepting any ``M2NDispatchHandle`` (which no concrete lane can promise).
+HandleT = TypeVar("HandleT", bound=M2NDispatchHandle)
+HandleT_co = TypeVar("HandleT_co", bound=M2NDispatchHandle, covariant=True)
+
+
+class M2NReceiveResult(Protocol[HandleT_co]):
     """Rows an FFN rank received, grouped per local expert.
 
     Attributes:
@@ -82,10 +89,10 @@ class M2NReceiveResult(Protocol):
     def recv_counts_host(self) -> list[int]: ...
 
     @property
-    def handle(self) -> M2NDispatchHandle: ...
+    def handle(self) -> HandleT_co: ...
 
 
-class M2NLane(Protocol):
+class M2NLane(Protocol[HandleT]):
     """One in-flight exchange (micro-batch) of a transport.
 
     Every rank issues the same calls in the same order: they are collectives
@@ -130,23 +137,23 @@ class M2NLane(Protocol):
 
     def worker_receive(
         self, *, bucket: int, read_host_counts: bool = False
-    ) -> M2NReceiveResult:
+    ) -> M2NReceiveResult[HandleT]:
         """FFN: the rows routed to this rank's experts."""
         ...
 
-    def worker_reply(self, rows: torch.Tensor, receipt: M2NDispatchHandle) -> None:
+    def worker_reply(self, rows: torch.Tensor, receipt: HandleT) -> None:
         """FFN: send each weighted output row back to its token's rank."""
         ...
 
 
-class M2NLanes(Protocol):
+class M2NLanes(Protocol[HandleT]):
     """A transport's lanes, built and closed together (both collective)."""
 
     def __len__(self) -> int: ...
 
-    def __getitem__(self, lane: int) -> M2NLane: ...
+    def __getitem__(self, lane: int) -> M2NLane[HandleT]: ...
 
-    def __iter__(self) -> Iterator[M2NLane]: ...
+    def __iter__(self) -> Iterator[M2NLane[HandleT]]: ...
 
     def close(self) -> None: ...
 
@@ -194,8 +201,14 @@ class M2NTransport(ABC):
     """A dispatch/combine backend of the DeepEP M2N connector."""
 
     @abstractmethod
-    def build_lanes(self, context: LaneBuildContext) -> M2NLanes:
-        """Collective: build ``context.num_lanes`` lanes on ``context.group``."""
+    def build_lanes(self, context: LaneBuildContext) -> M2NLanes[Any]:
+        """Collective: build ``context.num_lanes`` lanes on ``context.group``.
+
+        An implementation returns its concrete ``M2NLanes[Handle]``, which is
+        where its lanes are checked against the protocol. The connector never
+        looks inside a receipt beyond ``recv_shape`` and gives each lane back
+        its own, so it holds the lanes as ``M2NLanes[Any]``.
+        """
 
 
 def load_transport(name: str) -> M2NTransport:

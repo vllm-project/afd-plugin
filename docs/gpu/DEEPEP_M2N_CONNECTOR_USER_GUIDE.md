@@ -101,6 +101,13 @@ weight format), and the placement of the ranks over NVLink domains. The FFN
 adopts the Attention TP size, dispatch capacity and bucket ladder reported by
 the Attention ranks.
 
+The handshake also compares a protocol version, which changes whenever the
+handshake or wire contract does (`deepep_m2n/3` added `transport`). Ranks
+whose plugin versions use different protocols fail with `ranks disagree on
+protocol`, even when their options are identical. Upgrade and restart every
+Attention and FFN rank of a deployment together, including standalone FFN
+services; upgrading one role at a time is not supported.
+
 ## Installation
 
 The connector needs three components in addition to the plugin and vLLM:
