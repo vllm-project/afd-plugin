@@ -83,3 +83,25 @@ def test_dspark_loader_streams_only_role_owned_weights(
         assert [key for key, _ in loaded] == ([name] if should_load else [])
         if loaded:
             assert loaded[0][1] is weight
+
+
+def test_dspark_mxfp_export_uses_loaded_layer_ids(eager_role_model, monkeypatch):
+    class MoE(torch.nn.Module):
+        pass
+
+    class Decoder(torch.nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.layer_idx = index
+            self.mlp = MoE()
+
+    monkeypatch.setattr(deepseek_v4_dspark, "AFDDeepseekV4DecoderLayer", Decoder)
+    monkeypatch.setattr(deepseek_v4_dspark.native, "DeepseekV4MoE", MoE)
+    eager_role_model.model.layers = torch.nn.ModuleDict(
+        {str(i): Decoder(i) for i in (43, 44, 45)}
+    )
+    exported = eager_role_model.get_mxfp_expert_layers()
+    assert tuple(exported) == eager_role_model.get_experts_layer_indices()
+    assert all(
+        exported[i] is eager_role_model.model.layers[str(i)].mlp for i in exported
+    )

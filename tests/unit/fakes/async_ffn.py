@@ -81,6 +81,8 @@ def fake_megaffn_service(monkeypatch, events):
         service.model = SimpleNamespace(config=config, weights=weights)
 
     def pack(args, matrices, rank_idx):
+        service.loaded_matrices = matrices
+        service.rank_idx = rank_idx
         return SimpleNamespace(
             hidden=args.hidden_size, intermediate=args.moe_intermediate_size
         )

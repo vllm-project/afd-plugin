@@ -1255,6 +1255,13 @@ def test_service_worker_avoids_device_wide_fence_and_closes_after_join(service_w
         assert events == ["fence", "fence", "drain", "finished", "close", "join"]
 
 
+def service_config(layer_ids, local_experts=2):
+    from dataclasses import make_dataclass
+
+    config_type = make_dataclass("ServiceConfig", ["layer_ids", "local_experts", "groups", ("swiglu_limit", float, 0.0)], frozen=True)
+    return config_type(layer_ids, local_experts, len(layer_ids) * local_experts)
+
+
 @pytest.fixture
 def service_runner(monkeypatch):
     _, _, module = load_async_modules(monkeypatch)
@@ -1291,7 +1298,7 @@ def service_runner(monkeypatch):
     service = fake_megaffn_service(monkeypatch, events)
     runner.build_megaffn_service(
         SimpleNamespace(cfg={"num_topk": 2, "recv_rank": 0}),
-        SimpleNamespace(layer_ids=(0, 1, 2), local_experts=2, groups=6),
+        service_config((0, 1, 2)),
         "test-local",
     )
     return runner, connector, service, events
@@ -1354,3 +1361,69 @@ def test_service_rejects_unbound_pull_retirement(service_runner):
     runner.session.requires_drain = True
     with pytest.raises(ValueError, match="Pull"):
         runner.build_megaffn_service(None, None, "test")
+
+
+@pytest.mark.parametrize("draft_ids", [(), (43, 44, 45)])
+def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids):
+    runner, _, service, _ = service_runner
+    original = runner.model.get_mxfp_expert_layers()[0]
+    target = {i: SimpleNamespace(experts=original.experts) for i in range(43)}
+    draft = {i: SimpleNamespace(experts=original.experts) for i in draft_ids}
+    runner.model = SimpleNamespace(
+        get_experts_layer_indices=lambda: tuple(target),
+        get_mxfp_expert_layers=lambda: target,
+    )
+    runner.draft_model = None if not draft else SimpleNamespace(
+        get_experts_layer_indices=lambda: tuple(draft),
+        get_mxfp_expert_layers=lambda: draft,
+    )
+    merged = runner._get_mxfp_expert_layers()
+    expected = {**target, **draft}
+    assert merged == expected
+    assert all(merged[i] is layer for i, layer in expected.items())
+    runner._service_runner = None
+    runner.build_megaffn_service(
+        SimpleNamespace(cfg={"num_topk": 2, "recv_rank": 0}),
+        service_config(tuple(expected)),
+        "test-local",
+    )
+    assert runner._service_runner is service
+    assert tuple(service.loaded_matrices) == tuple(expected)
+    runner.initialize_afd_connector()
+    assert runner.layer_ids == tuple(expected)
+
+
+@pytest.mark.parametrize(
+    "exported,declared,message",
+    [
+        ((0,), (0,), "duplicate"),
+        ((43,), (43, 44), "layer IDs"),
+        ((43, 44), (43,), "layer IDs"),
+    ],
+)
+def test_mxfp_merge_rejects_collisions_and_incomplete_exports(
+    service_runner, exported, declared, message
+):
+    runner, _, _, _ = service_runner
+    runner.draft_model = SimpleNamespace(
+        get_experts_layer_indices=lambda: declared,
+        get_mxfp_expert_layers=lambda: {i: object() for i in exported},
+    )
+    with pytest.raises(ValueError, match=message):
+        runner._get_mxfp_expert_layers()
+
+
+@pytest.mark.parametrize("limits", [(10., 10., 10.), (0., 10., 10.)])
+def test_service_passes_shared_limit_or_rejects_mixed_limits(service_runner, limits):
+    runner, _, service, _ = service_runner
+    runner._service_runner = None
+    for layer, limit in zip(runner.model.get_mxfp_expert_layers().values(), limits):
+        layer.experts.moe_config.swiglu_limit = limit
+    owner = SimpleNamespace(cfg={"num_topk": 2, "recv_rank": 0})
+    if len(set(limits)) != 1:
+        with pytest.raises(ValueError, match="shared swiglu_limit"):
+            runner.build_megaffn_service(owner, service_config((0, 1, 2)), "test-local")
+    else:
+        runner.build_megaffn_service(owner, service_config((0, 1, 2)), "test-local")
+        assert service is runner._service_runner
+        assert service.model.config.swiglu_limit == 10.0

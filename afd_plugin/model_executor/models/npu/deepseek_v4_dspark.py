@@ -270,6 +270,14 @@ class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(int(index) for index in self.model.layers)
 
+    def get_mxfp_expert_layers(self) -> dict[int, native.DeepseekV4MoE]:
+        return {
+            layer.layer_idx: layer.mlp
+            for layer in self.model.layers.values()
+            if isinstance(layer, AFDDeepseekV4DecoderLayer)
+            and isinstance(layer.mlp, native.DeepseekV4MoE)
+        }
+
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
         return _extract_quantized_expert_weights(self.model.layers.values())
 

@@ -128,16 +128,18 @@ class AsyncNPUFFNModelRunner:
             raise RuntimeError(
                 "Build one MegaFFN service after model load and before CAM startup"
             )
-        if self.requested_mode != "eager" or self.draft_model is not None:
-            raise ValueError("MegaFFN service requires eager AFD without a draft model")
+        if self.requested_mode != "eager":
+            raise ValueError("MegaFFN service requires eager AFD")
         if self.session.requires_drain:
             raise ValueError(
                 "MegaFFN service needs a CAM Pull retirement binding before use"
             )
-        layers = self.model.get_mxfp_expert_layers()
+        layers = self._get_mxfp_expert_layers()
         if tuple(sorted(layers)) != config.layer_ids:
             raise ValueError("MegaFFN layer directory differs from loaded model layers")
         matrices = {}
+        scales = {}
+        limits = set()
         for layer in config.layer_ids:
             experts = layers[layer].experts
             routed, moe = experts.routed_experts, experts.moe_config
@@ -145,7 +147,6 @@ class AsyncNPUFFNModelRunner:
                 routed.dynamic_eplb
                 or experts._shared_experts is not None
                 or routed.activation.value != "silu"
-                or moe.swiglu_limit not in (None, 0)
                 or moe.swiglu_alpha not in (None, 1)
                 or moe.swiglu_beta not in (None, 0)
                 or moe.activation_situ_beta is not None
@@ -158,16 +159,25 @@ class AsyncNPUFFNModelRunner:
                 raise ValueError(
                     "Loaded experts and MegaFFN worker must share one device"
                 )
+            limits.add(0.0 if moe.swiglu_limit is None else moe.swiglu_limit)
             matrices[layer] = (routed.w13_weight, routed.w2_weight)
+            if getattr(routed.w13_weight, "dtype", None) in (torch.int8, torch.uint8):
+                scales[layer] = (routed.w13_weight_scale, routed.w2_weight_scale)
+        if len(limits) != 1:
+            raise ValueError("MegaFFN Target/Draft layers require one shared swiglu_limit")
+        config = replace(config, swiglu_limit=limits.pop())
         w13, w2 = next(iter(matrices.values()))
         args = MegaFfnArgs(
-            hidden_size=w13.shape[1],
-            moe_intermediate_size=w2.shape[1],
+            hidden_size=(routed.hidden_size if scales else w13.shape[1]),
+            moe_intermediate_size=(routed.intermediate_size_per_partition if scales else w2.shape[1]),
             n_routed_experts=config.local_experts,
             num_experts_per_tok=owner.cfg["num_topk"],
             routed_scaling_factor=1.0,
         )
-        weights = build_service_weights(args, matrices, rank_idx=owner.cfg["recv_rank"])
+        weights = build_service_weights(
+            args, matrices, rank_idx=owner.cfg["recv_rank"],
+            **({"scales": scales} if scales else {}),
+        )
         args.n_routed_experts = config.groups
         service = MegaFfnRunner(args, device_id=self.device.index)
         self._service_runner = service
@@ -404,6 +414,23 @@ class AsyncNPUFFNModelRunner:
         del self._graph_payload, self._graph_output
         del self._graph_pool, self._graph_stream
         self._graph_closed = True
+
+    def _get_mxfp_expert_layers(self) -> dict[int, torch.nn.Module]:
+        assert self.model is not None
+        models = (self.model,) + (
+            (self.draft_model,) if self.draft_model is not None else ()
+        )
+        layers = {}
+        for model in models:
+            exported = model.get_mxfp_expert_layers()
+            if tuple(sorted(exported)) != tuple(
+                sorted(model.get_experts_layer_indices())
+            ):
+                raise ValueError("MXFP weights do not cover the model MoE layer IDs")
+            if layers.keys() & exported.keys():
+                raise ValueError("MXFP target and draft have duplicate MoE layer IDs")
+            layers.update(exported)
+        return layers
 
     def _initialize_ffn_executor(self) -> str:
         assert self.model is not None
