@@ -152,7 +152,7 @@ and an AFD extension built with all four operators. Select the SoC at build time
 
 ```bash
 SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
-  pip install -e . -v --no-build-isolation
+  python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 Launch one process per NPU, with Attention ranks first and MoE ranks second.
