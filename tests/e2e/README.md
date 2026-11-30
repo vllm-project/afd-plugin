@@ -12,8 +12,8 @@ The V2 DP2 cases replace the duplicate GPU `afd-eager-2a2f`,
 baseline and AFD eager, graph, and graph+DBO on 2A1F. Qwen3.6 MoE retains
 three: baseline and AFD eager and graph on 2A1F. GDN DBO is unsupported.
 
-The single-deployment inventory contains 60 definitions: 48 CUDA cases
-(18 DeepSeek-V2-Lite, 13 Qwen3 MoE, nine Qwen3.6 MoE and eight DSV4
+The single-deployment inventory contains 64 definitions: 52 CUDA cases
+(22 DeepSeek-V2-Lite, 13 Qwen3 MoE, nine Qwen3.6 MoE and eight DSV4
 Flash) and 12 NPU cases (seven DeepSeek-V2-Lite, two DSV4 Flash Async CAM,
 and three DSV4 Flash Sync CAMP2P).
 The CUDA counts include the DeepEP M2N and standalone FFN service entries.
@@ -64,7 +64,7 @@ adding a model or case.
 
 ## Case migration and maintenance
 
-All 60 single-deployment entries now use model-local Python Cases through
+All 64 single-deployment entries now use model-local Python Cases through
 their existing pytest node IDs. This changes the harness, not their accepted
 workloads or coverage. It does not by itself establish device qualification:
 report actual CUDA/NPU results, host integration, skips and unexecuted cases
@@ -248,9 +248,10 @@ Success means seven GPU DeepSeek gate cases, four NPU DeepSeek gate cases,
 four GPU Qwen3 MoE P2P cases, five GPU Qwen3 MoE DeepEP M2N cases, or three
 GPU Qwen3.6 MoE P2P cases, passed with zero skips.
 The DeepSeek `test_deepseek_v2_lite` entry collects 13 cases on GPU and seven
-on NPU, including local-only cases. The separate DeepEP M2N entry adds five
-GPU-only cases. An unfiltered module collection includes those five IDs even
-on NPU; select the P2P entry or the required node IDs for an NPU run.
+on NPU, including local-only cases. The separate DeepEP M2N and FFN service
+entries add nine GPU-only cases (five and four). An unfiltered module
+collection includes those nine IDs even on NPU; select the P2P entry or the
+required node IDs for an NPU run.
 
 The Qwen3.5/3.6 adapter-family suite uses `Qwen/Qwen3.6-35B-A3B` and
 `P2pNcclAFDConnector` on CUDA. The runner now selects native ModelRunnerV2
@@ -324,6 +325,11 @@ not run by CI.
 python -m pytest -q -s \
   tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
 ```
+
+`test_deepseek_v2_lite_deepep_m2n_ffn_service` in
+`tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py` runs
+DeepSeek-V2-Lite through the same four deployments. DeepSeek-V2 has no
+FFN-only shell yet, so the service loads its role-aware AFD model.
 
 `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py` runs the eager,
 graph and graph + DBO cases on two pods in two layouts: one role per pod
