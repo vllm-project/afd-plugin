@@ -1138,7 +1138,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         torch.cuda.set_device(self.device)
         # Import the transport's library before any collective, so a missing
         # install fails here rather than after the peers built their groups.
-        transport = load_transport(self.config.transport)
+        backend = load_transport(self.config.transport)
         self._handshake()
         _register_custom_ops()
         assert self.bootstrap_group is not None and self.network_plan is not None
@@ -1166,7 +1166,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             timeout=self._timeout,
         )
         try:
-            self.lanes = transport.build_lanes(self._lane_build_context())
+            self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
             # One lane runs on the caller's stream: no fork/join cost.
             if self.num_lanes > 1:

@@ -21,7 +21,8 @@ import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Protocol
 
 if TYPE_CHECKING:
     import torch
@@ -33,12 +34,14 @@ if TYPE_CHECKING:
 AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
 DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
 # Transport name -> (module, class). Imported lazily by ``load_transport``.
-TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = {
-    AFDEP_COMM_TRANSPORT: (
-        "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
-        "AfdepCommTransport",
-    ),
-}
+TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {
+        AFDEP_COMM_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
+            "AfdepCommTransport",
+        ),
+    }
+)
 
 
 class M2NDispatchHandle(Protocol):
@@ -89,6 +92,8 @@ class M2NLane(Protocol):
     over all ranks, also for ranks with no tokens. ``bucket`` is the dispatch
     size every rank derives from the same stage plan; ``read_host_counts``
     syncs the receive counts to the host (never while capturing a graph).
+    The ``source_dispatch`` tensors are positional, so a transport may name
+    them as it likes (afdEP-comm calls them ``ids`` and ``weights``).
     """
 
     @property
@@ -111,6 +116,7 @@ class M2NLane(Protocol):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         x_scale: torch.Tensor | None = None,
+        /,
         *,
         bucket: int,
         read_host_counts: bool = False,
@@ -187,8 +193,6 @@ class LaneBuildContext:
 class M2NTransport(ABC):
     """A dispatch/combine backend of the DeepEP M2N connector."""
 
-    name: ClassVar[str]
-
     @abstractmethod
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes:
         """Collective: build ``context.num_lanes`` lanes on ``context.group``."""
@@ -199,7 +203,7 @@ def load_transport(name: str) -> M2NTransport:
     if name not in TRANSPORTS:
         raise ValueError(f"transport must be one of {tuple(TRANSPORTS)}, got {name!r}")
     module_name, class_name = TRANSPORTS[name]
-    transport_class = getattr(importlib.import_module(module_name), class_name)
-    if not issubclass(transport_class, M2NTransport):
-        raise TypeError(f"{module_name}.{class_name} is not an M2NTransport")
+    transport_class: type[M2NTransport] = getattr(
+        importlib.import_module(module_name), class_name
+    )
     return transport_class()
