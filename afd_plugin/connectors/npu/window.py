@@ -273,6 +273,7 @@ class WindowAFDConnector(AFDConnectorBase):
         self.attention_micro_batch_ids: torch.Tensor | None = None
         self.attention_layer_ids: torch.Tensor | None = None
         self.attention_sync_layer_id: torch.Tensor | None = None
+        self.attention_active_masks: torch.Tensor | None = None
         self._initialized = False
 
         hf_config = vllm_config.model_config.hf_config
@@ -475,6 +476,7 @@ class WindowAFDConnector(AFDConnectorBase):
         self.attention_micro_batch_ids = None
         self.attention_layer_ids = None
         self.attention_sync_layer_id = None
+        self.attention_active_masks = None
         self.a2f_send_stream = None
         self.f2a_recv_stream = None
         self.attention_graph_compute_stream = None
@@ -530,6 +532,19 @@ class WindowAFDConnector(AFDConnectorBase):
             1,
             dtype=torch.int32,
             device=device,
+        )
+        token_indices = torch.arange(
+            self.micro_batch_size,
+            dtype=torch.int32,
+            device=device,
+        )
+        batch_sizes = torch.arange(
+            self.micro_batch_size + 1,
+            dtype=torch.int32,
+            device=device,
+        )
+        self.attention_active_masks = (
+            token_indices.unsqueeze(0) < batch_sizes.unsqueeze(1)
         )
 
     def _initialize_attention_stream_pipeline(self) -> None:
@@ -821,30 +836,28 @@ class WindowAFDConnector(AFDConnectorBase):
                 f"got {expert_scales.shape[1]}, expected {routed_topk}",
             )
         # Window buffers keep the configured capacity shape, while active_mask
-        # marks only the rows belonging to this request as valid.
-        x = hidden_states.new_zeros(
+        # marks only the rows belonging to this request as valid. A2F consumes
+        # the valid prefix only, so the fixed-capacity tail need not be zeroed.
+        x = hidden_states.new_empty(
             (1, self.micro_batch_size, self.hidden_size),
         )
         x[0, :batch_size].copy_(
             hidden_states.reshape(batch_size, self.hidden_size),
         )
-        padded_expert_ids = torch.zeros(
+        padded_expert_ids = torch.empty(
             (1, self.micro_batch_size, routed_topk),
             dtype=torch.int32,
             device=hidden_states.device,
         )
         padded_expert_ids[0, :batch_size].copy_(expert_ids)
-        active_mask = torch.zeros(
-            (1, self.micro_batch_size),
-            dtype=torch.bool,
-            device=hidden_states.device,
-        )
-        active_mask[0, :batch_size] = True
+        assert self.attention_active_masks is not None
+        active_mask = self.attention_active_masks[batch_size : batch_size + 1]
         # The Window token/data buffers use the configured capacity as the
         # stride between microbatch slots. Keep the combine input at that
         # capacity and snapshot the current scales; the operator uses its
-        # first dimension for both tiling and the microbatch offset.
-        combine_scales = expert_scales.new_zeros(
+        # first dimension for both tiling and the microbatch offset. Combine
+        # results for the inactive tail are discarded below.
+        combine_scales = expert_scales.new_empty(
             (self.micro_batch_size, routed_topk),
         )
         combine_scales[:batch_size].copy_(expert_scales)
@@ -890,56 +903,21 @@ class WindowAFDConnector(AFDConnectorBase):
                 active_mask=active_mask,
             )
 
-        if self.attention_graph_compute_pipeline_active():
+        if (
+            self.attention_graph_compute_pipeline_active()
+            or self._attention_stream_pipeline_active()
+        ):
             if stage_idx in self.attention_receive_dependencies:
                 raise RuntimeError(
                     "Window Attention stage has an unconsumed Combine result: "
                     f"stage={stage_idx}"
             )
             events = self._attention_events(model_layer_idx, stage_idx)
-            parent_stream = torch.npu.current_stream()
-            # Gate/top-k and fixed-capacity A2F inputs are produced on the
-            # parent capture stream after Attention compute has joined it.
-            # A distinct event prevents the send stream from reading them
-            # as soon as the earlier compute_done event fires.
-            events.send_ready.record(parent_stream)
-            assert self.a2f_send_stream is not None
-            with torch.npu.stream(self.a2f_send_stream):
-                events.send_ready.wait(self.a2f_send_stream)
-                for tensor in (
-                    x,
-                    session_id,
-                    micro_batch_id,
-                    layer_id,
-                    padded_expert_ids,
-                    active_mask,
-                ):
-                    _record_npu_stream(tensor, self.a2f_send_stream)
-                enqueue_a2f()
-                events.send_done.record(self.a2f_send_stream)
-        elif self._attention_stream_pipeline_active():
-            if stage_idx in self.attention_receive_dependencies:
-                raise RuntimeError(
-                    "Window Attention stage has an unconsumed Combine result: "
-                    f"stage={stage_idx}"
-                )
-            events = self._attention_events(model_layer_idx, stage_idx)
-            compute_stream = torch.npu.current_stream()
-            events.compute_done.record(compute_stream)
-            assert self.a2f_send_stream is not None
-            with torch.npu.stream(self.a2f_send_stream):
-                events.compute_done.wait(self.a2f_send_stream)
-                for tensor in (
-                    x,
-                    session_id,
-                    micro_batch_id,
-                    layer_id,
-                    padded_expert_ids,
-                    active_mask,
-                ):
-                    _record_npu_stream(tensor, self.a2f_send_stream)
-                enqueue_a2f()
-                events.send_done.record(self.a2f_send_stream)
+            # Submit A2F immediately after its Attention computation on the
+            # same stream. The model-level interleaved schedule delays Combine
+            # until this stage needs to advance to its next layer.
+            enqueue_a2f()
+            events.send_done.record(torch.npu.current_stream())
         else:
             enqueue_a2f()
         logger.debug(
@@ -992,18 +970,18 @@ class WindowAFDConnector(AFDConnectorBase):
             return enqueue_combine(layer_id)
 
         events = self._attention_events(key[1], key[0])
-        assert self.f2a_recv_stream is not None
         assert self.attention_layer_ids is not None
         layer_id = self.attention_layer_ids[key[1] : key[1] + 1]
-        with torch.npu.stream(self.f2a_recv_stream):
-            events.send_done.wait(self.f2a_recv_stream)
+        combine_stream = torch.npu.current_stream()
+        with torch.npu.stream(combine_stream):
+            events.send_done.wait(combine_stream)
             _record_npu_stream(
                 context.states.expert_scales,
-                self.f2a_recv_stream,
+                combine_stream,
             )
             output = enqueue_combine(layer_id)
-            _record_npu_stream(output, self.f2a_recv_stream)
-            events.recv_done.record(self.f2a_recv_stream)
+            _record_npu_stream(output, combine_stream)
+            events.recv_done.record(combine_stream)
         if key[0] in self.attention_receive_dependencies:
             raise RuntimeError(
                 "Window Attention stage already has a deferred Combine result: "
