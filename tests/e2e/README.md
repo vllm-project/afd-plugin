@@ -19,7 +19,7 @@ The CUDA counts include the DeepEP M2N and standalone FFN service entries.
 CI selects 16 unique node IDs across ready/merge and weekly gates. Definitions,
 collected nodes and device acceptance results are different counts.
 
-The ten existing GPU multi-pod entries also use model-local Cases and the
+The 16 GPU multi-pod entries also use model-local Cases and the
 shared local deployment executor. Their existing workload/liveness/cleanup
 acceptance is retained; cross-pod execution evidence is not added. The two NPU
 multi-pod entries and dedicated FFN/DSpark checks retain their existing path.
@@ -70,7 +70,7 @@ report actual CUDA/NPU results, host integration, skips and unexecuted cases
 separately. No existing case is removed in this migration.
 
 The extension rules below apply to the migrated Case paths: all single-deployment
-entries, including NPU, and the ten GPU multi-pod entries. NPU multi-pod and
+entries, including NPU, and the 16 GPU multi-pod entries. NPU multi-pod and
 dedicated FFN/DSpark executors still use their retained legacy paths; they do not
 yet have the same extension contract.
 
@@ -113,11 +113,14 @@ Deployment owns connector order (sync FFN then Attention; async CAM Attention
 then FFN), readiness, pre/post-workload liveness and cleanup. Its explicit
 `cleanup_profile` retains the scoped NPU async CAM exception; ordinary cases
 use strict cleanup. `Deployment.ffn_service` runs the FFN role as the
-standalone FFN service (`torchrun -m afd_plugin.ffn_faas serve`) on one host:
-the runner waits for every rank's `/ready`, ends the case with `/stop` on
-every rank followed by Attention shutdown, requires the launcher to exit 0 and
-every rank's status file to report released resources, and sweeps the
-torchrun workers by environment on cleanup. Per-role options, connector configuration, pinned Attention
+standalone FFN service (`torchrun -m afd_plugin.ffn_faas serve`), one
+`torchrun` node per host or pod holding FFN ranks: the runner waits for every
+rank's `/ready`, ends the case with `/stop` on every rank followed by Attention
+shutdown, requires the launcher to exit 0 and every rank's status file to
+report released resources, and sweeps the torchrun workers by environment on
+cleanup. A multi-pod Case stops the service the same way on every pod, with a
+barrier between the `/stop` requests and Attention shutdown, and relies on the
+Attention leader's `/health` instead of `/ready`. Per-role options, connector configuration, pinned Attention
 address and exact compilation settings preserve the existing NPU profiles.
 `Deployment.dbo` is the default for its roles. An explicit `Role.dbo` replaces
 that default; `Role.dbo=None` inherits it. `DboConfig()` enables DBO with native
@@ -325,7 +328,9 @@ python -m pytest -q -s \
 ```
 
 `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py` runs the eager,
-graph and graph + DBO cases on two pods in two layouts: one role per pod
+graph and graph + DBO cases, with the FFN role on `vllm serve` and on the
+standalone FFN service (`afd-deepep-m2n-faas-*-2a2f`), on two pods in two
+layouts: one role per pod
 (`2A0F,0A2F`) and one Attention and one FFN rank per pod (`1A1F,1A1F`, which
 runs afdEP-comm's per-domain mode). Dispatch and combine cross nodes over NCCL
 GIN. The pods must be

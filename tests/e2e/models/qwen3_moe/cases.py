@@ -46,6 +46,9 @@ MULTI_POD_IDS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
     "afd-deepep-m2n-graph-dbo-2a2f",
+    "afd-deepep-m2n-faas-eager-2a2f",
+    "afd-deepep-m2n-faas-graph-2a2f",
+    "afd-deepep-m2n-faas-graph-dbo-2a2f",
 )
 MULTI_POD_GSM8K_SAMPLES = 100
 

@@ -33,6 +33,7 @@ from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
+from tests.e2e.multi_pod.layout import PodLayout, Topology, plan
 
 CONCURRENT_REQUESTS = 10
 
@@ -862,6 +863,7 @@ def test_ffn_service_status_ports_are_apart_from_the_prefill_and_proxy_ports(
     def port(command):
         return int(command[command.index("--port") + 1])
 
+    assert case.deployment.ffn is not None
     ports = [
         port(resolved.command("attention")),
         port(resolved.command("prefill")),
@@ -890,11 +892,58 @@ def test_ffn_service_status_ports_miss_the_afd_and_torchrun_ports(tmp_path, afd_
         next(a for a in service if a.startswith("--master-port=")).split("=")[1]
     )
     first = int(service[service.index("--status-port") + 1])
+    assert case.deployment.ffn is not None
     status_ports = [first + rank for rank in range(case.deployment.ffn.rank_count)]
     assert status_ports == [
         resolved.ffn_service_status_port(rank) for rank in range(len(status_ports))
     ]
     assert not {afd_port, master_port, *range(8000, 8004)} & set(status_ports)
+
+
+@pytest.mark.parametrize(
+    "layout,ffn_pods",
+    [
+        # pod index: (--nproc-per-node, --nnodes, --node-rank, global FFN ranks)
+        ("2A0F,0A2F", {1: ("2", "1", "0", [0, 1])}),
+        ("1A1F,1A1F", {0: ("1", "2", "0", [0]), 1: ("1", "2", "1", [1])}),
+    ],
+)
+def test_ffn_service_runs_one_torchrun_node_per_pod_with_ffn_ranks(
+    tmp_path, layout, ffn_pods
+):
+    environment = CaseEnvironment(
+        model="/models/qwen3",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=("0", "1"),
+        output_path=tmp_path,
+    )
+    case = qwen3_cases.build_multi_pod_case(
+        "afd-deepep-m2n-faas-graph-2a2f", environment
+    )
+    addresses = ["pod-0.afd", "pod-1.afd"]
+    # The first pod holding FFN ranks is torchrun node 0 and the M2N
+    # rendezvous host, which every Attention rank must name too.
+    first_ffn_pod = addresses[min(ffn_pods)]
+    for pod in plan(Topology.from_case(case), PodLayout.parse(layout), addresses):
+        effective, record = runner.prepare_case(case, environment, slots=pod.slots)
+        commands = record["commands"]
+        assert ("ffn" in commands) is (pod.index in ffn_pods)
+        for command in commands.values():
+            afd = json.loads(command[command.index("--additional-config") + 1])
+            assert afd["afd"]["host"] == first_ffn_pod
+        if "ffn" not in commands:
+            continue
+        ffn = commands["ffn"]
+        launcher = ffn[: ffn.index("-m", ffn.index("torch.distributed.run"))]
+        placement = dict(arg[2:].split("=", 1) for arg in launcher if "=" in arg)
+        nproc, nnodes, node_rank, ranks = ffn_pods[pod.index]
+        assert placement["nproc-per-node"] == nproc
+        assert placement["nnodes"] == nnodes
+        assert placement["node-rank"] == node_rank
+        assert placement["master-addr"] == first_ffn_pod
+        resolved = runner.deployment.resolve(effective, environment, slots=pod.slots)
+        assert list(resolved.ffn_service_ranks) == ranks
 
 
 @pytest.mark.parametrize(

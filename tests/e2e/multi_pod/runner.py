@@ -78,6 +78,7 @@ LAUNCHED_BARRIER = "launched"
 SERVING_BARRIER = "serving"
 VERDICT_BARRIER = "verdict"
 TEARDOWN_BARRIER = "teardown"
+FFN_SERVICE_STOP_BARRIER = "ffn-service-stop"
 
 HEALTH_POLL_INTERVAL_S = 2.0
 HEALTH_REQUEST_TIMEOUT_S = 5
@@ -506,6 +507,9 @@ def run_case(
             "role_devices": dict(resolved.role_devices),
         }
         record["coverage"] = ["task_result", "local_liveness", "local_cleanup"]
+        ffn_service = effective.deployment.ffn_service is not None
+        if ffn_service:
+            record["coverage"].append("ffn_service_stop")
         services = deployment.ServiceDeployment(
             resolved,
             run_id=record["run_id"],
@@ -584,6 +588,16 @@ def run_case(
                         )
                     )
                     record.update(evaluation)
+                    if ffn_service:
+                        # The single-host stop order across pods: every pod
+                        # sends /stop to its idle service ranks before any pod
+                        # stops Attention, since releasing the DeepEP buffers
+                        # is a barrier over every M2N rank.
+                        services.request_ffn_service_stop()
+                        rendezvous.barrier(
+                            FFN_SERVICE_STOP_BARRIER, args.verdict_timeout
+                        )
+                        services.complete_ffn_service_stop()
                 except BaseException as exc:
                     rendezvous.publish_abort(f"pod {pod_index}: {exc}")
                     raise
@@ -610,8 +624,14 @@ def run_case(
         rendezvous.publish_abort(f"pod {pod_index}: {exc}")
         raise
     finally:
+        # After the stop barrier, a peer may still wait up to the FFN service's
+        # stop timeout before its last store call.
+        service = case.deployment.ffn_service
         leave_rendezvous(
-            rendezvous, case.deployment.termination_timeout_s + DEPARTURE_GRACE_S
+            rendezvous,
+            case.deployment.termination_timeout_s
+            + (service.stop_timeout_s if service is not None else 0)
+            + DEPARTURE_GRACE_S,
         )
 
 
