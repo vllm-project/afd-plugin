@@ -43,7 +43,7 @@ MXFP8; the FFN fused operator receives, computes the MXFP4 experts and sends res
 conversion and E8M0 scale preparation after loading. Native checkpoint loading
 remains in the DSV4 model wrapper.
 
-The path requires eager ModelRunnerV2, `afd.async=true`,
+The path requires eager ModelRunnerV2, `afd.async_dp=true`,
 `afd.compute_gate_on_attention=true` and `enable_fused_mc2=0`. FFN selects the DP and layer on device as described in [MEGA_EAGER.md](MEGA_EAGER.md).
 
 All ubatches share one HCCL group and one registered window per rank.
@@ -70,7 +70,7 @@ establish NPU accuracy, long-run communication progress or performance.
 
 - The Mega build requires CANN 9.2+; the current target above uses CANN 9.3.0.
   Mega is bundled in AFD: build the extension and private Ascend950 OPP
-  together with `AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=950 pip install --no-build-isolation .`.
+  together with `AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=950 python -m pip install -v --no-build-isolation --no-deps -e .`.
   No external `umdk_cam_mega` wheel is required. Import the three wrappers
   from `afd_plugin.connectors.npu.async_mega.mega_runtime`; they use `afd_plugin._C_afd_async_mega`,
   `torch.ops.afd_ascend.afd_async_*`, and A5's private `libafd_cust_opapi.so`.
@@ -85,7 +85,7 @@ establish NPU accuracy, long-run communication progress or performance.
 ## Configuration contract
 
 Supply role, rendezvous and rank counts as usual. Select
-`CAMAsyncMegaAFDConnector`, set `afd.async=true` and
+`CAMAsyncMegaAFDConnector`, set `afd.async_dp=true` and
 `afd.compute_gate_on_attention=true`, and use `enable_fused_mc2=0`.
 Set identical A/F counts on both roles and optionally set
 `connector_extra_config.attn_ranks_per_dp` to the Attention TP width. Each role's

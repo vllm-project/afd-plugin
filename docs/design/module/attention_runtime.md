@@ -84,8 +84,8 @@ worker for the active platform when `worker_cls="auto"`.
 
 | Platform | Worker | Model runner | Current connectors |
 | --- | --- | --- | --- |
-| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector` |
-| NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `AFDNPUAttentionModelRunnerV2` (native V2 only) | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector` |
+| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector` |
+| NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `AFDNPUAttentionModelRunnerV2` (native V2 only) | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
 CUDA launch shape:
 
@@ -103,8 +103,10 @@ VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/model \
 
 Operational connector options and complete launch recipes remain in the
 [NCCL P2P](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
-[CAM P2P](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md), and
-[CAM async](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md) guides. Requests are
+[DeepEP M2N](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
+[CAM P2P](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
+[CAM async](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and
+[CAM async Mega (A5)](../../npu/MEGA_EAGER.md) guides. Requests are
 sent only to the Attention API process.
 
 ## Initialization and ownership
@@ -166,13 +168,13 @@ Both platforms require V2. The paired deployment constraints are:
 | Constraint | CUDA V2 | Ascend V2 synchronous | Ascend V2 Async CAM |
 | --- | --- | --- | --- |
 | Connector | Synchronous `P2pNcclAFDConnector` or `DeepEPM2NAFDConnector` | Synchronous `CAMP2pAFDConnector` | `CAMAsyncAFDConnector`; `async_dp=true` |
-| Gate placement | P2P: model-specific, Qwen requires `false`; DeepEP M2N: `true` | `compute_gate_on_attention=false` | `compute_gate_on_attention=true` |
+| Gate placement | P2P: model-specific, Qwen requires `false`; DeepEP M2N: `true` | `false`, or `true` for DeepSeek-V4 at TP=1 | `compute_gate_on_attention=true` |
 | Parallelism | PP=PCP=DCP=1; configured role ranks equal DP x TP; static EP enabled | Same | Same; `attn_ranks_per_dp` equals Attention TP |
-| Excluded features | Elastic EP, EPLB, sequence-parallel MoE, and compile SP | Elastic EP and EPLB; model-specific SP restrictions | Elastic EP, EPLB, native draft models/MTP except DSV4 DSpark, finegrained TP, and explicit shared-expert DP |
+| Excluded features | Elastic EP, EPLB, sequence-parallel MoE, and compile SP | Elastic EP and EPLB; model-specific SP restrictions | Elastic EP, EPLB, native draft models/MTP except DSV4 DSpark, and finegrained TP (Attention supports `enable_shared_expert_dp=true` with EP and TP > 1) |
 | Sequence parallelism | Unsupported | Model-specific; synchronous DeepSeek-V2/V3 SP is rejected | Attention-local FlashComm1/SP supported; disabled on FFN; no PCP/DCP |
 | Native DBO | Exactly two microbatches, Attention DP1 or DP > 1 | Eager or graph; exactly two microbatches, Attention DP > 1 | Eager only; exactly two microbatches at Attention DP1 or DP > 1 |
 | Graph execution | Eager or `FULL_DECODE_ONLY` | Eager, `FULL`, or `FULL_DECODE_ONLY`; plain MLA graph DBO requires `FULL_DECODE_ONLY` | Eager Attention or DSV4 target native graph without DBO; native `FULL`/`FULL_DECODE_ONLY` resolution; Attention-local SP and native PD may remain enabled; DSpark draft may be eager or native Graph; independent FFN supports the narrow W4A8/W8A8 FULL contract |
-| Model | Registered AFD architecture; DeepEP M2N is limited to Qwen3 MoE or DeepSeek-V2 | Registered AFD architecture | DeepSeek-V4 with layered W4A8/W8A8 FFN experts and `dynamicQuant=1` |
+| Model | Registered AFD architecture; DeepEP M2N is limited to Qwen3 MoE, DeepSeek-V2, or text-only Qwen3.5/3.6 MoE without DBO | Registered AFD architecture | DeepSeek-V4 with layered W4A8/W8A8 FFN experts and `dynamicQuant=1` |
 
 Both roles validate the paired V2 topology, but only Attention uses the native
 V2 model runner. FFN remains connector-driven and uses its existing AFD runner
@@ -284,9 +286,11 @@ transfer. The payload contains a stage-indexed DP metadata map plus
 - The control plane updates its owning connector's local state before sending
   the payload.
 
-`P2pNcclAFDConnector` and `CAMP2pAFDConnector` install
-`P2pNcclAFDControlPlane` and `CAMP2pAFDControlPlane`, respectively.
-`CAMAsyncAFDConnector.control_plane` remains `None`, so the Attention runner
+`P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, and `CAMP2pAFDConnector`
+install `P2pNcclAFDControlPlane`, `DeepEPM2NAFDControlPlane`, and
+`CAMP2pAFDControlPlane`, respectively.
+`CAMAsyncAFDConnector.control_plane` and
+`CAMAsyncMegaAFDConnector.control_plane` remain `None`, so the Attention runner
 skips DP metadata coordination; CAM dispatch payloads carry the routing and
 token metadata required to drive FFN work.
 
@@ -327,7 +331,8 @@ continues its receive loop.
 FFN topology validation is independent. See the CAM async user guide for the
 supported topology and environment matrix.
 
-CAM async requires eager Attention; FFN can use eager or FULL execution.
+CAM async runs eager Attention (required for DBO) or the DeepSeek-V4 target
+native decode graph without DBO; FFN can use eager or FULL execution.
 Feature limits are recorded in the
 [platform matrix](../../support.md#tested-runtime-matrix).
 
@@ -397,6 +402,6 @@ Platform/connector limits and hardware evidence are centralized in
 
 This document does not decide the runtime refactor, connector metadata
 ownership, or transfer metadata/state shape. See
-[#86](https://github.com/JiusiServe/afd-plugin/issues/86),
-[#88](https://github.com/JiusiServe/afd-plugin/issues/88), and
-[#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+[#86](https://github.com/vllm-project/afd-plugin/issues/86),
+[#88](https://github.com/vllm-project/afd-plugin/issues/88), and
+[#105](https://github.com/vllm-project/afd-plugin/issues/105).

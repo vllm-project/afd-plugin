@@ -13,6 +13,7 @@ primary_code_paths:
   - "afd_plugin/v1/worker/ffn_worker.py"
   - "afd_plugin/v1/worker/npu/ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/async_mega_ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/ffn_worker.py"
 related_code_paths:
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_layered.py"
@@ -43,7 +44,6 @@ validation_paths:
   - "tests/unit/v1/worker/npu/test_async_mega_ffn_model_runner.py"
   - "tests/unit/v1/worker/npu/test_mega_ffn_worker.py"
   - "tests/unit/connectors/npu/async_mega/test_startup_wiring.py"
-  - "tests/unit/v1/worker/test_async_ffn_runtime.py"
   - "tests/unit/connectors/npu/test_async_cam_startup_wiring.py"
   - "tests/unit/connectors/npu/test_async_cam_startup.py"
   - "tests/unit/connectors/test_base.py"
@@ -382,8 +382,10 @@ configurations and known DeepSeek-V2-Lite DBO shutdown failures.
 CUDA `DeepEPM2NAFDConnector` requires Attention-side gating, FFN TP 1, and
 the same DBO setting on both roles; see the
 [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md).
-Ascend supports synchronous CAMP2P with FFN-side gating, or eager Async CAM
-with Attention-side gating. CAMP2P supports eager and graph DBO with
+Ascend supports synchronous CAMP2P (FFN-side gating, or Attention-side gating
+for DeepSeek-V4 at TP=1), Async CAM (eager Attention or DSV4 target decode graph
+without DBO, Attention-side gating), or experimental A5 Async Mega (eager,
+Attention-side gating). CAMP2P supports eager and graph DBO with
 Attention DP > 1 and matching two-stage FFN control metadata. Async CAM
 supports eager Attention DBO at DP1 or DP > 1, and rejects native DBO flags on
 FFN. Async FFN FULL accepts eager Attention DBO and continues to receive work
@@ -398,7 +400,7 @@ the optional `connector.control_plane` interface:
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
 | Mega runner | `CAMAsyncMegaAFDConnector` | Poll the completion event and submit a fused receive/compute/send call when the previous call has completed. The device operator selects a ready DP/layer. All ubatches share one FFN lane, stream and completion event, with at most one fused call in flight. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
-| `control_plane is not None` | `P2pNcclAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
+| `control_plane is not None` | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
 | `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
 
 The connector-driven path exists only on Ascend. GPU FFN supports
@@ -565,8 +567,10 @@ MoE layer indices, to the connector's collective `init_afd_connector()`. For
 each MoE layer and stage, in Attention's order, it receives the routed rows,
 runs `connector.run_experts()`, and sends the weighted rows back; at the end
 of the step it calls `connector.synchronize_lanes()`. vLLM's MoE forward never
-runs on this runner. Dense (non-MoE) layers and shared experts have no owner
-on this path, so the model adapters reject them.
+runs on this runner. FFN runs only routed experts: models that support dense
+layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6) execute them
+on Attention, while Qwen3 MoE rejects models with dense layers or shared
+experts.
 
 ## Role-aware model loading
 
@@ -649,8 +653,8 @@ async model E2E coverage.
 Platform-specific execution limits and validation evidence are centralized in
 [support matrix](../../support.md#tested-runtime-matrix).
 
-Issue [#107](https://github.com/JiusiServe/afd-plugin/issues/107) completed the
+Issue [#107](https://github.com/vllm-project/afd-plugin/issues/107) completed the
 optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
-open in [#88](https://github.com/JiusiServe/afd-plugin/issues/88) and
-[#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
+[#105](https://github.com/vllm-project/afd-plugin/issues/105).

@@ -1,7 +1,7 @@
 # DeepSeek-V4-Flash on A5 with asynchronous Mega
 
 The connector is now named `CAMAsyncMegaAFDConnector` and requires
-`afd.async=true`. The work branch is
+`afd.async_dp=true`. The work branch is
 `feature/a5-async-megamoe`, rebased onto `main@0ec9ce6d` after
 [PR #660](https://github.com/vllm-project/afd-plugin/pull/660) merged.
 The history groups native operator integration and framework integration into

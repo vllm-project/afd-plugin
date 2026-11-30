@@ -20,7 +20,6 @@ depends_on:
   - "execution_platforms.md"
 validation_paths:
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py"
-  - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layout.py"
   - "tests/unit/model_executor/**"
   - "tests/unit/test_forward_context.py"
   - "tests/gpu/test_attention_routing.py"
@@ -366,8 +365,8 @@ Async CAM reuses native DBO child slices, attention metadata and execution. The 
 installs `afd_metadata` on the native child context; CAM transfer metadata and
 TP/SP layout conversion and the single-window receive hook share the
 model-side communication boundary in `connectors/npu/async_cam_runtime/async_cam_layout.py`. Metadata ownership and the live connector reference
-remain **draft** under [#88](https://github.com/JiusiServe/afd-plugin/issues/88)
-and [#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+remain **draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88)
+and [#105](https://github.com/vllm-project/afd-plugin/issues/105).
 
 ## Model execution flow
 
@@ -489,8 +488,8 @@ The common metadata and transfer-state contracts remain DeepSeek-oriented.
 Qwen3 MoE reuses only their existing remote-experts boundary and does not expand
 them into a generic model API. Metadata ownership and transfer state decisions
 remain linked to
-[#88](https://github.com/JiusiServe/afd-plugin/issues/88) and
-[#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+[#88](https://github.com/vllm-project/afd-plugin/issues/88) and
+[#105](https://github.com/vllm-project/afd-plugin/issues/105).
 
 The current `AFDForwardContextMetadata` shape, connector reference, native
 child-context adapters, and architecture aliases remain **draft**. They describe the working
