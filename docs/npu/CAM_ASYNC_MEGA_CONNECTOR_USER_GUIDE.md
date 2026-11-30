@@ -1,0 +1,115 @@
+# CAM Async Mega Connector User Guide (Ascend A5)
+
+`CAMAsyncMegaAFDConnector` is an experimental asynchronous Ascend A5 connector
+for DeepSeek-V4-Flash (MXFP4 routed experts). It separates Attention dispatch
+and combine from a fused FFN operator that receives, computes routed experts,
+and sends results back within one shared communication window.
+
+> [!WARNING]
+> Experimental on vLLM `0.34.0`: only host unit tests have run on the current
+> target; A5 build, accuracy, long-run communication progress, and E2E
+> qualification remain pending. See the [pinned stack](../installation.md#ascend-npu-installation)
+> and [support matrix](../support.md#tested-runtime-matrix).
+
+## Build and operator dependencies
+
+The three Mega operators are bundled in AFD (no external `umdk_cam_mega` wheel
+is needed) and require CANN 9.2+ (tested target: CANN 9.3.0). Build the
+extension and private Ascend 950 OPP together from the repository root:
+
+```bash
+AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=950 \
+  python -m pip install -v --no-build-isolation --no-deps -e .
+```
+
+The runtime wrappers in `afd_plugin.connectors.npu.async_mega.mega_runtime`
+load `afd_plugin._C_afd_async_mega`, `torch.ops.afd_ascend.afd_async_*`, and
+A5's private `libafd_cust_opapi.so` (`AFD_CUST_OPAPI_LIB_PATH` is configured
+automatically, with `libcust_opapi.so` retained as fallback). Always rebuild
+both the extension and OPP after protocol changes.
+
+## Configuration contract
+
+Pass settings through `--additional-config` under `afd` (see the
+[common configuration reference](../configuration.md)):
+
+- `connector`: `"CAMAsyncMegaAFDConnector"`
+- `async_dp`: `true`
+- `compute_gate_on_attention`: `true`
+- `num_attention_ranks`, `num_ffn_ranks`: equal on both roles; each role's
+  `DP x TP` must match its configured rank count.
+- `connector_extra_config.attn_ranks_per_dp` (optional `int`): Attention TP
+  width per DP replica.
+
+Required vLLM / Ascend settings:
+
+- `VLLM_USE_V2_MODEL_RUNNER=1` and `--enforce-eager` on both roles (no graphs,
+  MTP, or EPLB).
+- `enable_fused_mc2=0`, static EP (contiguous FFN EP in one MTE supernode),
+  BF16 activations, and native MXFP4 DeepSeek-V4-Flash checkpoint.
+- Plain TP partitions replicated token rows and gathers combined outputs;
+  Attention `--max-num-batched-tokens` must be divisible by Attention TP.
+  Attention-local SP is supported; disable SP on FFN. FFN TP may differ from
+  Attention TP when static EP assigns complete local experts per rank.
+
+### Native DBO
+
+Enable `--enable-dbo` on **Attention only**, with two ubatches and native
+prefill/decode thresholds of at least two tokens (for example
+`--dbo-prefill-token-threshold 8 --dbo-decode-token-threshold 2`). Both
+ubatches share the same HCCL group, window, and single FFN lane; the native
+DBO receive hook submits the previous receive before the next send so ubatch 0's
+FFN work overlaps ubatch 1's Attention work.
+
+## Architecture and protocol
+
+- **Model boundary**: `get_mega_model_spec()` in
+  `afd_plugin/model_executor/models/npu/deepseek_v4_mega.py` handles V4-Flash
+  admission and weight extraction. `AFDAsyncMegaMoERunner` in
+  `afd_plugin/model_executor/ffn/npu/remote.py` runs Attention-side routing,
+  shared experts, and send/yield/receive orchestration;
+  `afd_plugin/connectors/npu/async_mega/dispatch.py` computes TP slicing and
+  zero-weight padding.
+- **Weights**: `mega_weights.py` performs one-time output-major FP4 (`C0=32`)
+  NZ conversion and E8M0 scale preparation after load, replacing native storage
+  in place. FFN exposes the converted tensors via `get_mega_expert_weights(rank)`
+  as four static TensorLists (`W1`, `W2`, `scale1`, `scale2`) ordered by model
+  layer ID.
+- **Device layer selection and sequence ring**: FFN ranks publish sorted model
+  layer IDs through the startup Store before HCCL/window creation; Attention
+  maps `layer_idx` to its bank slot and passes it in `atten_send`. Each
+  Attention DP advances a sequence ring `1..SPLIT_SEQUENCE_MAX` (currently 32)
+  with half-ring ordering and `PUBLISHED`/`TAKEN`/`READY`/`CONSUMED`
+  handshakes. The single FFN lane scans DPs round-robin and claims a task once
+  all TP peers publish the next generation.
+- **Startup failure propagation**: FFN weight conversion runs before transport
+  setup. Caught failures are published to the Store (30-minute startup
+  allowance, 30-second acknowledgement timeout) so all A/F ranks raise the same
+  cause instead of hanging.
+- **Bounded shutdown**: After the FFN loop stops, `close()` waits up to 5 s for
+  local device drain, publishes `drained/<world_rank>` to the shutdown Store
+  prefix, and waits up to 5 s for peer acknowledgements before releasing
+  windows, groups, and weights. Missing peers or drain failures retain
+  resources and raise; idle fused kernels waiting for work may still require
+  external worker termination.
+
+## Host regression checks
+
+Run the CPU/host tests (with Torch and vLLM installed, no vLLM-Ascend needed):
+
+```bash
+python -m pytest -q \
+  tests/unit/connectors/npu/async_mega \
+  tests/unit/connectors/npu/test_mega_layers.py \
+  tests/unit/connectors/npu/test_mega_topology.py \
+  tests/unit/connectors/npu/test_mega_sequence_ring.py \
+  tests/unit/model_executor/npu/test_mega_weights.py \
+  tests/unit/model_executor/models/npu/test_deepseek_v4.py \
+  tests/unit/model_executor/models/test_mega_moe_runner.py \
+  tests/unit/v1/worker/npu/test_async_mega_ffn_model_runner.py \
+  tests/unit/package/test_mega_build_files.py
+```
+
+The retained `afd-dsv4-flash-mega-eager-2a2f` E2E profile generates a 2A2F
+eager configuration for A5 hardware validation; host tests do not validate NPU
+kernels, FP4 format-cast numerics, or HCCL teardown.

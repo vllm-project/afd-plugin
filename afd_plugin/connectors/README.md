@@ -26,8 +26,8 @@ AFD connector implementations are grouped by backend:
   by `afd_plugin.connectors.npu.async_cam`, and `CAMAsyncMegaAFDConnector` (A5)
   is implemented by `afd_plugin.connectors.npu.async_mega`.
 
-Both backends target vLLM `0.34.0` (`62d4bc3c`). Ascend also targets
-vLLM-Ascend `7dcdb690`. See the
+See [installation](../../docs/installation.md) for the pinned vLLM /
+vLLM-Ascend stack and the
 [runtime matrix](../../docs/support.md#tested-runtime-matrix)
 for tested configurations and backend-specific validation limits.
 
@@ -47,6 +47,6 @@ User guides:
 [DeepEP M2N](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P](../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async](../../docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and
-[CAM async Mega (A5)](../../docs/npu/MEGA_EAGER.md). Contracts are
+[CAM async Mega (A5)](../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md). Contracts are
 described in
 [connector contracts](../../docs/design/module/connector_contracts.md).
