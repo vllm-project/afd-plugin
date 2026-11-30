@@ -3,24 +3,29 @@
 # SPDX-FileCopyrightText: Copyright contributors to the afd-plugin project
 set -e
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-export ASCEND_RT_VISIBLE_DEVICES="${F_DEVICE:?Set F_DEVICE to an available physical NPU}"
-exec vllm serve "$RECIPE_DIR/model" \
+# Container-visible logical device ID; choose an available device.
+export ASCEND_RT_VISIBLE_DEVICES="${F_DEVICE:?Set F_DEVICE}"
+# compute_gate_on_attention: A computes TopK IDs/weights.
+# dynamicQuant=1 satisfies CAM config validation; mock wire data is BF16.
+# ffn_mega_moe=false: this recipe installs the MegaFFN Service Graph explicitly.
+exec python3 -m vllm.entrypoints.cli.main serve "$MODEL" \
     --tokenizer "$TOKENIZER" \
-    --load-format dummy --served-model-name afd-service-mock-3layer \
+    --served-model-name afd-service-mock-3layer \
     --shutdown-timeout 30 \
-    --host 127.0.0.1 --port 59062 \
+    --host 127.0.0.1 --port "${F_PORT:-59312}" \
     --dtype bfloat16 --block-size 128 \
     --tensor-parallel-size 1 --max-model-len 128 \
-    --max-num-batched-tokens 32 --max-num-seqs 1 \
-    --gpu-memory-utilization 0.10 --enable-expert-parallel \
+    --max-num-batched-tokens 32 --max-num-seqs 2 \
+    --gpu-memory-utilization "${F_MEMORY_FRACTION:-0.70}" --enable-expert-parallel \
     --enforce-eager --no-enable-prefix-caching --seed 42 \
+    "${SPEC_ARGS[@]}" \
     --additional-config '{
     "afd": {
         "role": "ffn",
         "connector": "CAMAsyncAFDConnector",
         "async_dp": true,
         "host": "127.0.0.1",
-        "port": 39061,
+        "port": 39311,
         "num_attention_ranks": 1,
         "num_ffn_ranks": 1,
         "compute_gate_on_attention": true,

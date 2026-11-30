@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
 from vllm.logger import init_logger
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 from afd_plugin.compat.npu.profiler import (
     create_afd_npu_profiler,
@@ -445,6 +446,8 @@ class AsyncNPUFFNModelRunner:
                 f"megaffn_service:{self.layer_ids}:{weights.hidden}:"
                 f"{weights.intermediate}:{service.args.n_routed_experts}"
             )
+        if get_ascend_device_type() != AscendDeviceType.A3:
+            raise ValueError("layered GMM requires Ascend 910C/A3")
         layers, reason = self.model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")

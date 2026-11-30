@@ -20,11 +20,7 @@ from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.cpu_binding import bind_cpus
-from vllm_ascend.utils import (
-    AscendDeviceType,
-    get_ascend_device_type,
-    register_ascend_fla_customop,
-)
+from vllm_ascend.utils import register_ascend_fla_customop
 from vllm_ascend.worker.worker import NPUWorker
 
 from afd_plugin.compat.npu import (
@@ -111,8 +107,6 @@ class AFDNPUFFNWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            if get_ascend_device_type() != AscendDeviceType.A3:
-                raise ValueError("layered GMM requires Ascend 910C/A3")
             ensure_afd_async_ops_available()
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.

@@ -678,7 +678,6 @@ def npu_worker(request, ffn_owners, monkeypatch):
         monkeypatch.setattr(
             module, "create_npu_ffn_model_runner", lambda *args: events.append("runner")
         )
-        module.get_ascend_device_type.return_value = module.AscendDeviceType.A3
     config = npu_vllm_config(
         role=role,
         connector="CAMAsyncAFDConnector",
@@ -794,11 +793,21 @@ def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_work
 
 
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)
-def test_ffn_device_capability_fails_before_workspace_or_runner(npu_worker):
-    npu_worker.module.get_ascend_device_type.return_value = object()
+def test_ffn_device_initialization_defers_compute_backend_admission(npu_worker):
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    npu_worker.worker.init_device()
+    assert npu_worker.events == ["ops", "device", "workspace", "runner"]
+
+
+@pytest.mark.parametrize("mode,invalid", [("eager", None)])
+def test_native_ffn_rejects_non_a3_before_communication_startup(
+    layered_startup_runner, mode, invalid
+):
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    runner, connector = layered_startup_runner
     with pytest.raises(ValueError, match="requires Ascend 910C/A3"):
-        npu_worker.worker.init_device()
-    assert npu_worker.events == []
+        runner.initialize_afd_connector()
+    assert "requires Ascend 910C/A3" in connector.graph_startup.plan.executor_error
 
 
 @pytest.fixture
@@ -1306,6 +1315,7 @@ def service_runner(monkeypatch):
 
 def test_service_submits_one_epoch_per_step_without_external_dr_cs(service_runner):
     runner, connector, _, events = service_runner
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
     runner.initialize_afd_connector()
     for _ in range(4):
         assert runner.execute_connector_driven_step()

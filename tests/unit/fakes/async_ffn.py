@@ -54,6 +54,9 @@ def load_async_modules(monkeypatch):
         "afd_plugin.v1.worker.ffn_metadata",
     ):
         stub(name)
+    utils = sys.modules["vllm_ascend.utils"]
+    utils.AscendDeviceType = SimpleNamespace(A3="A3", A5="A5")
+    utils.get_ascend_device_type = MagicMock(return_value="A3")
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
