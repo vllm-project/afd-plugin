@@ -50,6 +50,27 @@ class CPUExperts(FusedMoEExpertsModular):
     def activation_format() -> FusedMoEActivationFormat:
         return FusedMoEActivationFormat.PaddedStandard
 
+    # vLLM's backend oracle asks these; the executor never does.
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_quant_scheme(weight_key, activation_key) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_parallel_config(moe_parallel_config) -> bool:
+        return True
+
     def finalize_weight_and_reduce_impl(self):
         return TopKWeightAndReduceNoOP()
 
