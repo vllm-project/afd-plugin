@@ -69,10 +69,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
     load_transport,
 )
-from afd_plugin.connectors.metadata import (  # noqa: E402
-    ExpertsSpec,
-    LocalExpertWeights,
-)
+from afd_plugin.connectors.metadata import ExpertsSpec  # noqa: E402
 from tests.unit.fakes.platform import cuda_like_platform  # noqa: E402
 from tests.unit.fakes.vllm_config import (  # noqa: E402
     M2N_HIDDEN_SIZE,
@@ -81,7 +78,6 @@ from tests.unit.fakes.vllm_config import (  # noqa: E402
     M2NTopology,
     m2n_vllm_config,
 )
-from tests.unit.fakes.weights import quantize_fp8_block128  # noqa: E402
 
 CONNECTOR = "DeepEPM2NAFDConnector"
 HOPPER = (9, 0)
@@ -300,22 +296,6 @@ def test_plan_stage_skips_host_sync_below_threshold():
 
     assert not plan(255).do_cpu_sync
     assert plan(256).do_cpu_sync
-
-
-def test_expert_weights_require_matching_fp8_scales():
-    """FP8 weights with scales are FP8, BF16 weights without scales are not,
-    and FP8 weights without scales are rejected.
-
-    Why: a half-configured FP8 layer must fail loudly, not compute garbage.
-    """
-    w13, w2 = torch.zeros(1, 256, 128), torch.zeros(1, 128, 128)
-    w13_q, w13_s = quantize_fp8_block128(w13)
-    w2_q, w2_s = quantize_fp8_block128(w2)
-
-    assert LocalExpertWeights(w13_q, w2_q, w13_s, w2_s).is_fp8
-    assert not LocalExpertWeights(w13, w2).is_fp8
-    with pytest.raises(ValueError, match="block scales"):
-        LocalExpertWeights(w13_q, w2_q)
 
 
 def test_layout_is_ffn_first_with_identity_expert_ids():

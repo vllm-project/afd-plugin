@@ -234,7 +234,6 @@ The current plugin-owned objects are:
 | `RoutedRows` | The rows one routed receive delivered, as `[R, K]` local slot ids (`-1` inactive), optional fp32 routing weights, FP8 scales and per-slot device counts. A view over the connector's receive state. | **Draft**; used only by routed-experts connectors. |
 | `LayerExperts` | One MoE layer's experts, `experts(rows, out)`: writes each row's routing-weighted sum over its active local experts in BF16, on the caller's stream, graph capturable. | **Draft**; used only by routed-experts connectors. |
 | `ExpertsSpec` | What an FFN rank's experts are, for the handshake: expert ids per layer, accepted payload formats, whether FP8 scales must be powers of two, and a kernel descriptor. | **Draft**; used only by routed-experts connectors. |
-| `LocalExpertWeights`, `FFNLocalExperts` | Former routed-experts weight types. | **Deprecated**; unused, removed next release. |
 | `AFDForwardContextMetadata` | Stage/slice information and a live connector reference used by model execution. | **Draft**; model-facing ownership is unresolved. |
 
 The control-plane codec serializes only plugin-owned primitive data: integer

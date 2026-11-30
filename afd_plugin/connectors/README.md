@@ -34,8 +34,7 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
   receives rows already routed to its local experts.
 - `metadata.py`: payloads, transfer metadata and context, the control-plane
   codec, and the routed-experts contract types `RoutedRows`, `LayerExperts`
-  and `ExpertsSpec` (plus the deprecated `LocalExpertWeights` and
-  `FFNLocalExperts`).
+  and `ExpertsSpec`.
 - `factory.py`: connector registration and construction.
 
 User guides:

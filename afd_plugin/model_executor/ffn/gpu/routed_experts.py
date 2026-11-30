@@ -57,6 +57,7 @@ from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_DTYPE,
+    LEGACY_EXPERT_BACKENDS,
     ExpertsSpec,
     LayerExperts,
     RoutedRows,
@@ -86,11 +87,6 @@ _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
 # Checkpoints whose experts vLLM serves with Marlin (weight-only 4-bit).
 _MARLIN_QUANT_METHODS: Final = frozenset({"mxfp4", "gptq_marlin", "awq_marlin"})
 FP8_BLOCK_SIZE: Final = 128
-# Deprecated DeepEP M2N ``expert_backend`` values -> ``--moe-backend``.
-_LEGACY_EXPERT_BACKENDS: Final[Mapping[str, str]] = {
-    "deepgemm": DEEP_GEMM_MOE_BACKEND,
-    "fused_experts": TRITON_MOE_BACKEND,
-}
 LEGACY_EXPERT_BACKEND_KEY: Final = "expert_backend"
 
 
@@ -141,13 +137,13 @@ def select_ffn_moe_backend(
     backend = str(kernel_config.moe_backend)
     legacy = (connector_extra_config or {}).get(LEGACY_EXPERT_BACKEND_KEY)
     if legacy is not None:
-        if legacy not in _LEGACY_EXPERT_BACKENDS:
+        if legacy not in LEGACY_EXPERT_BACKENDS:
             raise ValueError(
                 f"{LEGACY_EXPERT_BACKEND_KEY} must be one of "
-                f"{sorted(_LEGACY_EXPERT_BACKENDS)}, got {legacy!r}"
+                f"{sorted(LEGACY_EXPERT_BACKENDS)}, got {legacy!r}"
             )
         if backend == AUTO_MOE_BACKEND:
-            backend = _LEGACY_EXPERT_BACKENDS[legacy]
+            backend = LEGACY_EXPERT_BACKENDS[legacy]
             logger.warning(
                 "connector_extra_config.%s is deprecated; use --moe-backend %s",
                 LEGACY_EXPERT_BACKEND_KEY,

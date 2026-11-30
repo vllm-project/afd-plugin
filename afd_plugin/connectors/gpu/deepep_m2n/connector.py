@@ -124,6 +124,7 @@ from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_DTYPE,
+    LEGACY_EXPERT_BACKENDS,
     AFDA2FTransferPayload,
     AFDControlPayload,
     AFDDPMetadata,
@@ -154,9 +155,6 @@ FP8_GROUP_SIZE = 128
 # The FFN's experts read each local expert's rows from wherever the previous
 # group ends, so the transport packs the groups without padding.
 EXPERT_ALIGNMENT = 1
-# Deprecated ``expert_backend`` values; ``select_ffn_moe_backend`` maps them
-# to ``--moe-backend``.
-LEGACY_EXPERT_BACKENDS = ("deepgemm", "fused_experts")
 # vLLM's all2all backend on the FFN. The connector already moved the rows, so
 # vLLM's own MoE all-to-all never runs; this backend allocates no buffers and
 # keeps vLLM's DeepEP out of the process.
@@ -262,7 +260,9 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             self.expert_backend is not None
             and self.expert_backend not in LEGACY_EXPERT_BACKENDS
         ):
-            raise ValueError(f"expert_backend must be one of {LEGACY_EXPERT_BACKENDS}")
+            raise ValueError(
+                f"expert_backend must be one of {sorted(LEGACY_EXPERT_BACKENDS)}"
+            )
         if self.bucket_granularity <= 0:
             raise ValueError("bucket_granularity must be positive")
         if self.num_sms < 0:

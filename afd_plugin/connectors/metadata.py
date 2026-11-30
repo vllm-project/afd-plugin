@@ -9,6 +9,7 @@ import json
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
@@ -345,59 +346,6 @@ class AFDForwardContextMetadata:
         return cloned
 
 
-@dataclass(frozen=True)
-class LocalExpertWeights:
-    """This FFN rank's experts, in vLLM ``FusedMoE`` layout.
-
-    Deprecated: routed-experts connectors take ``ExpertsSpec`` and
-    ``LayerExperts`` instead; to be removed in the next release.
-
-    Attributes:
-        w13: ``[E_local, 2 * I, H]`` gate and up projections (gate first),
-            BF16 or FP8.
-        w2: ``[E_local, H, I]`` down projection, same dtype as ``w13``.
-        w13_scale: FP8 only: ``[E_local, 2 * I / 128, H / 128]`` fp32 block
-            scales (vLLM ``w13_weight_scale_inv``).
-        w2_scale: FP8 only: ``[E_local, H / 128, I / 128]`` fp32 block scales.
-    """
-
-    w13: torch.Tensor
-    w2: torch.Tensor
-    w13_scale: torch.Tensor | None = None
-    w2_scale: torch.Tensor | None = None
-
-    def __post_init__(self) -> None:
-        if self.w13.dtype != self.w2.dtype:
-            raise ValueError("w13 and w2 must have the same dtype")
-        if self.is_fp8 != (self.w13_scale is not None and self.w2_scale is not None):
-            raise ValueError(
-                "FP8 expert weights need both block scales (and BF16 none)"
-            )
-
-    @property
-    def num_experts(self) -> int:
-        return int(self.w13.shape[0])
-
-    @property
-    def is_fp8(self) -> bool:
-        return self.w13.dtype == FP8_DTYPE
-
-
-@dataclass(frozen=True)
-class FFNLocalExperts:
-    """One MoE layer's experts on this FFN rank, as vLLM loaded them.
-
-    Deprecated with ``LocalExpertWeights``.
-
-    Attributes:
-        expert_ids: Global ids of the experts in ``weights``, in slot order.
-        weights: The same experts in the executor's layout.
-    """
-
-    expert_ids: tuple[int, ...]
-    weights: LocalExpertWeights
-
-
 @dataclass(frozen=True, slots=True)
 class RoutedRows:
     """Rows one ``recv_attn_output`` delivered to this FFN rank, as experts see them.
@@ -452,6 +400,11 @@ is CUDA-graph capturable once its workspaces are reserved.
 BF16_PAYLOAD_FORMAT = "bf16"
 # FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
+# Deprecated DeepEP M2N ``expert_backend`` values -> the ``--moe-backend``
+# the FFN's experts run on, while that flag is ``auto``.
+LEGACY_EXPERT_BACKENDS: Mapping[str, str] = MappingProxyType(
+    {"deepgemm": "deep_gemm", "fused_experts": "triton"}
+)
 
 
 @dataclass(frozen=True)
@@ -661,11 +614,10 @@ __all__ = [
     "AFDSingleDPMetadata",
     "BF16_PAYLOAD_FORMAT",
     "ExpertsSpec",
-    "FFNLocalExperts",
     "FP8_BLOCK128_PAYLOAD_FORMAT",
     "FP8_DTYPE",
+    "LEGACY_EXPERT_BACKENDS",
     "LayerExperts",
-    "LocalExpertWeights",
     "RoutedRows",
     "decode_control_payload",
     "encode_control_payload",
