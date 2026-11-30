@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""CPU tests for the routed-experts FFN executor on vLLM's modular kernels.
+
+vLLM's GPU kernels are replaced by a CPU kernel that implements the same
+``FusedMoEExpertsModular`` contract; GPU parity with the real kernels is in
+``tests/gpu``.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+
+from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
+    MoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
+    FusedMoEActivationFormat,
+    FusedMoEExpertsModular,
+)
+from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (  # noqa: E402
+    TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config  # noqa: E402
+
+from afd_plugin.connectors.metadata import RoutedRows  # noqa: E402
+from afd_plugin.model_executor.ffn.gpu import routed_experts  # noqa: E402
+from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
+    FFNRoutedExperts,
+    select_ffn_moe_backend,
+)
+
+HIDDEN = 8
+INTERMEDIATE = 4
+NUM_LOCAL_EXPERTS = 3
+# This rank holds global experts 3, 4, 5 of 6.
+EXPERT_MAP = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
+MOE_LAYER = 1
+
+
+class CPUExperts(FusedMoEExpertsModular):
+    """A CPU kernel with the modular contract: weights and reduces into output."""
+
+    @staticmethod
+    def activation_format() -> FusedMoEActivationFormat:
+        return FusedMoEActivationFormat.PaddedStandard
+
+    def finalize_weight_and_reduce_impl(self):
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_shapes(self, m, n, k, topk, global_e, local_e, meta, activation):
+        return (m, topk, n), (m, topk, n), (m, k)
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        output.zero_()
+        for row in range(hidden_states.shape[0]):
+            for k in range(topk_ids.shape[1]):
+                expert = int(expert_map[topk_ids[row, k]])
+                if expert >= 0:
+                    output[row] += topk_weights[row, k] * _expert(
+                        hidden_states[row], w1[expert], w2[expert]
+                    )
+
+
+def _expert(x, w13, w2):
+    gate, up = (x @ w13.T).chunk(2)
+    return (torch.nn.functional.silu(gate) * up) @ w2.T
+
+
+def _cpu_experts():
+    kernel = object.__new__(CPUExperts)
+    kernel.quant_config = SimpleNamespace(
+        quant_dtype=None,
+        weight_quant_dtype=None,
+        block_shape=None,
+        per_act_token_quant=False,
+        a1_scale=None,
+        a2_scale=None,
+        use_nvfp4_w4a4=False,
+        is_scale_swizzled=False,
+        is_scale_transposed=False,
+        mx_alignment=0,
+    )
+    return kernel
+
+
+def _routed_experts(fused_experts, *, monolithic=False):
+    generator = torch.Generator().manual_seed(0)
+    return SimpleNamespace(
+        quant_method=SimpleNamespace(
+            moe_kernel=SimpleNamespace(
+                is_monolithic=monolithic, fused_experts=fused_experts
+            )
+        ),
+        apply_router_weight_on_input=False,
+        moe_config=SimpleNamespace(hidden_dim=HIDDEN, hidden_dim_unpadded=None),
+        local_num_experts=NUM_LOCAL_EXPERTS,
+        global_num_experts=len(EXPERT_MAP),
+        expert_map_manager=SimpleNamespace(expert_map=EXPERT_MAP),
+        activation=MoEActivation.SILU,
+        w13_weight=torch.randn(
+            NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN, generator=generator
+        ),
+        w2_weight=torch.randn(
+            NUM_LOCAL_EXPERTS, HIDDEN, INTERMEDIATE, generator=generator
+        ),
+    )
+
+
+def _model(layer):
+    return SimpleNamespace(
+        get_experts_layer_indices=lambda: (MOE_LAYER,),
+        get_routed_experts=lambda layer_idx: layer,
+    )
+
+
+@pytest.fixture
+def cpu_experts(monkeypatch):
+    monkeypatch.setattr(routed_experts, "VALIDATED_EXPERTS", {"triton": (CPUExperts,)})
+    layer = _routed_experts(_cpu_experts())
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=2)
+    return experts, layer
+
+
+def _reference(rows, layer):
+    weights = rows.topk_weights
+    if weights is None:
+        weights = torch.ones(rows.topk_ids.shape)
+    out = torch.zeros(rows.num_rows, HIDDEN)
+    for row in range(rows.num_rows):
+        for k in range(rows.top_k):
+            slot = int(rows.topk_ids[row, k])
+            if slot >= 0:
+                out[row] += weights[row, k] * _expert(
+                    rows.x[row], layer.w13_weight[slot], layer.w2_weight[slot]
+                )
+    return out
+
+
+@pytest.mark.parametrize(
+    ("topk_ids", "weighted"),
+    [
+        # Grouped (token, expert) rows: one route per row, a tail row inactive.
+        ([[0], [0], [2], [-1]], True),
+        # The same rows unweighted: the caller weights them later.
+        ([[0], [0], [2], [-1]], False),
+        # Token rows: top-2 routes per row, some on other ranks.
+        ([[0, 2], [-1, 1], [1, -1], [-1, -1]], True),
+    ],
+    ids=["grouped", "grouped-unweighted", "token-top2"],
+)
+def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
+    cpu_experts, topk_ids, weighted
+):
+    """``experts(rows, out)`` writes each row's routing-weighted sum over its
+    active local experts; ``-1`` routes contribute nothing.
+
+    Why: this is the result the connector's combine sends back to Attention;
+    a wrong slot remap or a lost weight changes every token's MoE output.
+    """
+    experts, layer = cpu_experts
+    ids = torch.tensor(topk_ids, dtype=torch.int32)
+    rows = RoutedRows(
+        x=torch.randn(ids.shape[0], HIDDEN),
+        x_scale=None,
+        topk_ids=ids,
+        topk_weights=torch.rand(ids.shape) if weighted else None,
+    )
+    out = torch.full((ids.shape[0], HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    active = (ids >= 0).any(dim=1)
+    torch.testing.assert_close(out[active], _reference(rows, layer)[active])
+
+
+def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
+    """Why: a graph replay must never allocate a kernel workspace."""
+    experts, _ = cpu_experts
+    rows = RoutedRows(
+        x=torch.randn(9, HIDDEN),
+        x_scale=None,
+        topk_ids=torch.zeros(9, 1, dtype=torch.int32),
+        topk_weights=None,
+    )
+
+    with pytest.raises(RuntimeError, match="reserve"):
+        experts.layer(MOE_LAYER)(rows, torch.empty(9, HIDDEN))
+
+
+def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
+    """Why: the connector's handshake checks the placement against DeepEP's
+    routing and the wire format against what the kernels accept."""
+    experts, _ = cpu_experts
+
+    assert experts.spec.expert_ids == {MOE_LAYER: (3, 4, 5)}
+    assert experts.spec.payload_formats == frozenset({"bf16"})
+    assert experts.spec.fp8_scale_pow2 is False
+    assert experts.spec.descriptor[str(MOE_LAYER)]["experts"].endswith("CPUExperts")
+
+
+@pytest.mark.parametrize("monolithic", [False, True])
+def test_binding_rejects_kernels_that_are_not_validated(monkeypatch, monolithic):
+    """An unvalidated or monolithic kernel fails at startup, naming the
+    validated --moe-backend values.
+
+    Why: an unvalidated kernel may read the received rows wrongly and serve
+    wrong tokens without an error.
+    """
+    monkeypatch.setattr(
+        routed_experts,
+        "VALIDATED_EXPERTS",
+        {"triton": () if not monolithic else (CPUExperts,)},
+    )
+    layer = _routed_experts(_cpu_experts(), monolithic=monolithic)
+
+    with pytest.raises(RuntimeError, match="moe-backend"):
+        FFNRoutedExperts(_model(layer))
+
+
+def _vllm_config(moe_backend, quant_config=None):
+    return SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend=moe_backend),
+        quant_config=quant_config,
+    )
+
+
+def _block_fp8():
+    return Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+
+
+@pytest.mark.parametrize(
+    ("quant_config", "deep_gemm", "expected"),
+    [
+        (None, True, "triton"),
+        (_block_fp8, True, "deep_gemm"),
+        (_block_fp8, False, "triton"),
+    ],
+    ids=["bf16", "block-fp8", "block-fp8-without-deepgemm"],
+)
+def test_auto_moe_backend_resolves_to_a_validated_backend(
+    monkeypatch, quant_config, deep_gemm, expected
+):
+    """Why: vLLM's own ``auto`` can pick a monolithic FlashInfer kernel the
+    FFN rejects only after a full weight load."""
+    monkeypatch.setattr(routed_experts, "is_deep_gemm_supported", lambda: deep_gemm)
+    vllm_config = _vllm_config(
+        "auto", quant_config() if quant_config is not None else None
+    )
+
+    assert select_ffn_moe_backend(vllm_config) == expected
+    assert vllm_config.kernel_config.moe_backend == expected
+
+
+def test_explicit_unvalidated_moe_backend_fails_before_load():
+    with pytest.raises(RuntimeError, match="not validated"):
+        select_ffn_moe_backend(_vllm_config("flashinfer_cutlass"))
+
+
+@pytest.mark.parametrize(
+    ("configured", "legacy", "expected"),
+    [
+        ("auto", "fused_experts", "triton"),
+        ("auto", "deepgemm", "deep_gemm"),
+        ("triton", "deepgemm", "triton"),
+    ],
+)
+def test_deprecated_expert_backend_maps_only_while_moe_backend_is_auto(
+    monkeypatch, configured, legacy, expected
+):
+    """Why: existing recipes set ``expert_backend``; an explicit
+    ``--moe-backend`` is the newer, engine-wide choice and wins."""
+    monkeypatch.setattr(routed_experts, "is_deep_gemm_supported", lambda: True)
+    vllm_config = _vllm_config(configured)
+
+    selected = select_ffn_moe_backend(vllm_config, {"expert_backend": legacy})
+
+    assert selected == expected
