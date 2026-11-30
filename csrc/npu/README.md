@@ -221,7 +221,29 @@ and library paths from the activated environment. The
 [standalone guide](../../docs/npu/STANDALONE_FFN_SERVICE.md#launch) shows the
 paired vendor setup.
 
+## Mega source notices
+
+Mega keeps original CANN notices on imported code and uses separate MIT
+blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
+forwarders and module registration use MIT; framework Python remains Apache-2.0.
+See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
+for the file categories, UMDK reference revision and packaged license texts.
+
 ## Current Scope
+
+The three A5 async Mega operators keep five shared protocol/host headers
+in `ascend_kernels/mega_utils`: layer selection, sequence limit, sequence ring,
+MTE window and host compatibility. Build them against a CANN 9.2+
+installation that includes the ops-transformer source headers under
+`opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common`:
+Blaze, Tensor API (both `include` and `impl`), and the MC2/OpBase kernel
+headers in `op_kernel`. Host tiling also requires
+`op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
+directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
+the required entry headers and reports missing components before OPC runs.
+The split operators and `_C_afd_async_mega` extension share the same flat utility
+directory. SDK header/interface compatibility still requires an A5 build and
+runtime check; header discovery alone does not establish compatibility.
 
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
 compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).

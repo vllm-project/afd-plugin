@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""The DeepEP M2N connector's transport contract and registry.
+
+The connector plans the stages, owns the lane streams and runs the experts;
+a transport only moves rows. Each transport builds ``M2NLanes``, one
+``M2NLane`` per in-flight micro-batch, from a ``LaneBuildContext`` the
+connector fills after the handshake. A lane exposes the role API the
+connector calls: Attention ranks ``source_dispatch`` and ``source_collect``,
+FFN ranks ``worker_receive`` and ``worker_reply``.
+
+``connector_extra_config.transport`` names the transport. The registry maps
+the name to the module that implements it, imported only when the connector
+initializes, so a transport's library is needed only where that transport is
+selected.
+"""
+
+from __future__ import annotations
+
+import importlib
+from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    import torch
+    import torch.distributed as dist
+
+    from afd_plugin.connectors.gpu.deepep_m2n.layout import TransportLayout
+    from afd_plugin.connectors.gpu.deepep_m2n.network import NetworkPlan
+
+AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
+DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
+# Transport name -> (module, class). Imported lazily by ``load_transport``.
+TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {
+        AFDEP_COMM_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
+            "AfdepCommTransport",
+        ),
+    }
+)
+
+
+class M2NDispatchHandle(Protocol):
+    """FFN-side receipt of one dispatch, handed back to ``worker_reply``."""
+
+    @property
+    def recv_shape(self) -> tuple[int, int]: ...
+
+
+# A transport's own receipt type. A lane takes back only the receipts it
+# handed out, so the lane protocols carry the concrete type instead of
+# accepting any ``M2NDispatchHandle`` (which no concrete lane can promise).
+HandleT = TypeVar("HandleT", bound=M2NDispatchHandle)
+HandleT_co = TypeVar("HandleT_co", bound=M2NDispatchHandle, covariant=True)
+
+
+class M2NReceiveResult(Protocol[HandleT_co]):
+    """Rows an FFN rank received, grouped per local expert.
+
+    Attributes:
+        recv_x: ``[rows, hidden]`` payload rows (BF16, or FP8 with
+            ``recv_scale``).
+        recv_scale: ``[rows, hidden / 128]`` fp32 scales of an FP8 payload.
+        recv_topk_weights: ``[rows]`` routing weight of each row.
+        recv_count_psum: ``[local experts]`` prefix sum of the rows per
+            expert, each group padded to the expert alignment.
+        recv_counts_host: Rows per local expert, read on the host when the
+            dispatch synced counts; otherwise not meaningful.
+        handle: The receipt ``worker_reply`` combines with.
+    """
+
+    @property
+    def recv_x(self) -> torch.Tensor: ...
+
+    @property
+    def recv_scale(self) -> torch.Tensor | None: ...
+
+    @property
+    def recv_topk_weights(self) -> torch.Tensor: ...
+
+    @property
+    def recv_count_psum(self) -> torch.Tensor: ...
+
+    @property
+    def recv_counts_host(self) -> list[int]: ...
+
+    @property
+    def handle(self) -> HandleT_co: ...
+
+
+class M2NLane(Protocol[HandleT]):
+    """One in-flight exchange (micro-batch) of a transport.
+
+    Every rank issues the same calls in the same order: they are collectives
+    over all ranks, also for ranks with no tokens. ``bucket`` is the dispatch
+    size every rank derives from the same stage plan; ``read_host_counts``
+    syncs the receive counts to the host (never while capturing a graph).
+    The ``source_dispatch`` tensors are positional, so a transport may name
+    them as it likes (afdEP-comm calls them ``ids`` and ``weights``).
+    """
+
+    @property
+    def role(self) -> str: ...
+
+    @property
+    def role_rank(self) -> int: ...
+
+    @property
+    def topk_idx_dtype(self) -> torch.dtype: ...
+
+    @property
+    def logical_domain(self) -> tuple[int, int]:
+        """``(scale-out ranks, scale-up ranks)`` the transport runs over."""
+        ...
+
+    def source_dispatch(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        x_scale: torch.Tensor | None = None,
+        /,
+        *,
+        bucket: int,
+        read_host_counts: bool = False,
+    ) -> None:
+        """Attention: send each token to the FFN ranks of its top-k experts."""
+        ...
+
+    def source_collect(self) -> torch.Tensor:
+        """Attention: ``[tokens, hidden]`` sum of the weighted expert outputs."""
+        ...
+
+    def worker_receive(
+        self, *, bucket: int, read_host_counts: bool = False
+    ) -> M2NReceiveResult[HandleT]:
+        """FFN: the rows routed to this rank's experts."""
+        ...
+
+    def worker_reply(self, rows: torch.Tensor, receipt: HandleT) -> None:
+        """FFN: send each weighted output row back to its token's rank."""
+        ...
+
+
+class M2NLanes(Protocol[HandleT]):
+    """A transport's lanes, built and closed together (both collective)."""
+
+    def __len__(self) -> int: ...
+
+    def __getitem__(self, lane: int) -> M2NLane[HandleT]: ...
+
+    def __iter__(self) -> Iterator[M2NLane[HandleT]]: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class LaneBuildContext:
+    """What the connector knows after the handshake, for building the lanes.
+
+    Attributes:
+        group: CPU group of all ranks in transport order.
+        num_lanes: Lanes to build (in-flight micro-batches).
+        transport_layout: Physical rank order and NVLink domains.
+        network_plan: Fabric plan from the handshake.
+        ffn_ranks / attention_ranks: Rank count of each role.
+        num_experts: Real (routed) experts of the model.
+        hidden_size: Row width.
+        top_k: Experts per token.
+        capacity_tokens_per_rank: Largest dispatch of one Attention rank.
+        expert_alignment: Row alignment of each expert group on the FFN.
+        use_fp8_payload: Dispatch FP8 rows with block-128 fp32 scales.
+        num_sms / num_qps: Transport kernel SMs and RDMA queue pairs; ``0``
+            leaves the choice to the transport.
+        cpu_timeout_s / gpu_timeout_s: Host-wait and kernel-spin timeouts.
+    """
+
+    group: dist.ProcessGroup
+    num_lanes: int
+    transport_layout: TransportLayout
+    network_plan: NetworkPlan
+    ffn_ranks: int
+    attention_ranks: int
+    num_experts: int
+    hidden_size: int
+    top_k: int
+    capacity_tokens_per_rank: int
+    expert_alignment: int
+    use_fp8_payload: bool
+    num_sms: int
+    num_qps: int
+    cpu_timeout_s: int
+    gpu_timeout_s: int
+
+
+class M2NTransport(ABC):
+    """A dispatch/combine backend of the DeepEP M2N connector."""
+
+    @abstractmethod
+    def build_lanes(self, context: LaneBuildContext) -> M2NLanes[Any]:
+        """Collective: build ``context.num_lanes`` lanes on ``context.group``.
+
+        An implementation returns its concrete ``M2NLanes[Handle]``, which is
+        where its lanes are checked against the protocol. The connector never
+        looks inside a receipt beyond ``recv_shape`` and gives each lane back
+        its own, so it holds the lanes as ``M2NLanes[Any]``.
+        """
+
+
+def load_transport(name: str) -> M2NTransport:
+    """Import the registered transport ``name`` and return an instance."""
+    if name not in TRANSPORTS:
+        raise ValueError(f"transport must be one of {tuple(TRANSPORTS)}, got {name!r}")
+    module_name, class_name = TRANSPORTS[name]
+    transport_class: type[M2NTransport] = getattr(
+        importlib.import_module(module_name), class_name
+    )
+    return transport_class()

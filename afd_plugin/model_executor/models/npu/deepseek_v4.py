@@ -28,6 +28,7 @@ from vllm.sequence import IntermediateTensors
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
+    MEGA_CONNECTOR,
     parse_afd_config,
 )
 from afd_plugin.connectors import AFDExpertRoutingSpec
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
         AscendW4A8DynamicFusedMoEMethod,
     )
 
+    from afd_plugin.connectors.npu.async_mega.mega_layers import LayerWeights
     from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
 
 
@@ -269,6 +271,19 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
 
         if config is None:
             config = vllm_config.model_config.hf_config
+        # vLLM #61392 folded `compress_ratios` into `layer_types`; the
+        # Ascend helpers and the KV-store metadata still index the legacy
+        # field, so restore it.
+        if getattr(config, "compress_ratios", None) is None:
+            # `vllm.transformers_utils.deepseek_v4_utils` only exists on
+            # main (added by #61392), so keep the import lazy.
+            from vllm.transformers_utils.deepseek_v4_utils import (
+                get_compress_ratios,
+            )
+
+            compress_ratios = get_compress_ratios(config)
+            if compress_ratios:
+                config.compress_ratios = list(compress_ratios)
         # ### PATCH START: AFD decoder metadata
         self.vllm_config = vllm_config
         self.config = config
@@ -497,7 +512,7 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
         # ### PATCH START: initialize role-local model
         afd_config = parse_afd_config(vllm_config, validate=False)
         if (
-            afd_config.connector == AFD_ASYNC_CONNECTOR
+            afd_config.connector in (AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR)
             and not afd_config.compute_gate_on_attention
         ):
             raise ValueError(
@@ -719,6 +734,18 @@ class AFDDeepseekV4ForCausalLM(
                 torch.Tensor, owner.w13_weight_scale
             ).data.to(torch.float32)
         # ### PATCH END: retain FFN gate-on-A W8A8 scales after quant finalize
+
+    def get_mega_expert_weights(self, rank: int) -> dict[int, "LayerWeights"]:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            extract_mega_expert_weights,
+        )
+
+        return extract_mega_expert_weights(
+            self.model.layers,
+            rank,
+            self.config.hidden_size,
+            self.config.moe_intermediate_size,
+        )
 
     def get_quantized_expert_weights(
         self,
