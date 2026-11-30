@@ -24,8 +24,11 @@ if TYPE_CHECKING:
         AFDTransferContext,
         AFDTransferMetadata,
         AFDTransferState,
+        ExpertsSpec,
         FFNLocalExperts,
+        LayerExperts,
         LocalExpertWeights,
+        RoutedRows,
     )
 
 
@@ -62,6 +65,9 @@ __all__ = [
     "AFDForwardContextMetadata",
     "AFDA2FTransferPayload",
     "AFDSingleDPMetadata",
+    "ExpertsSpec",
     "FFNLocalExperts",
+    "LayerExperts",
     "LocalExpertWeights",
+    "RoutedRows",
 ]
