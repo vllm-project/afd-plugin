@@ -437,7 +437,11 @@ class FFNRoutedExperts:
                 raise ValueError(
                     f"{type(fused_experts).__name__} takes no FP8 block-128 input"
                 )
-            x, x_scale = rows.x, rows.x_scale
+            # The transport may return the scales MN-major (DeepEP lays them out
+            # for DeepGEMM's own GEMM), but vLLM's kernels take them as vLLM's
+            # prepare step makes them, row-major: DeepGEMM's permute reads each
+            # row's scales as contiguous and would otherwise mix up groups.
+            x, x_scale = rows.x.contiguous(), rows.x_scale.contiguous()
         else:
             x, x_scale, _, _, _ = self._prepare.prepare(
                 rows.x,

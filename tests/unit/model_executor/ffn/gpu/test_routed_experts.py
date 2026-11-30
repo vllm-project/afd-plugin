@@ -127,7 +127,7 @@ def _cpu_experts():
     return kernel
 
 
-def _routed_experts(fused_experts, *, monolithic=False):
+def _routed_experts(fused_experts, *, monolithic=False, hidden=HIDDEN):
     generator = torch.Generator().manual_seed(0)
     return SimpleNamespace(
         quant_method=SimpleNamespace(
@@ -136,16 +136,16 @@ def _routed_experts(fused_experts, *, monolithic=False):
             )
         ),
         apply_router_weight_on_input=False,
-        moe_config=SimpleNamespace(hidden_dim=HIDDEN, hidden_dim_unpadded=None),
+        moe_config=SimpleNamespace(hidden_dim=hidden, hidden_dim_unpadded=None),
         local_num_experts=NUM_LOCAL_EXPERTS,
         global_num_experts=len(EXPERT_MAP),
         expert_map_manager=SimpleNamespace(expert_map=EXPERT_MAP),
         activation=MoEActivation.SILU,
         w13_weight=torch.randn(
-            NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN, generator=generator
+            NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, hidden, generator=generator
         ),
         w2_weight=torch.randn(
-            NUM_LOCAL_EXPERTS, HIDDEN, INTERMEDIATE, generator=generator
+            NUM_LOCAL_EXPERTS, hidden, INTERMEDIATE, generator=generator
         ),
     )
 
@@ -216,6 +216,57 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
 
     active = (ids >= 0).any(dim=1)
     torch.testing.assert_close(out[active], _reference(rows, layer)[active])
+
+
+FP8_HIDDEN = 256
+
+
+class RecordingFP8Experts(CPUExperts):
+    """An FP8 block-128 input kernel that records the input it is handed."""
+
+    def apply(self, *, output, hidden_states, a1q_scale, **kwargs):
+        self.inputs.append((hidden_states, a1q_scale))
+        output.zero_()
+
+
+def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
+    """FP8 rows whose scales arrive MN-major (as DeepEP returns them) reach
+    the kernel with the same scales laid out row-major.
+
+    Why: vLLM's DeepGEMM permute reads each row's scales as contiguous; fed
+    the transport's MN-major scales it mixed up the groups and every FP8
+    token came out garbage (GSM8K 0.0 on Qwen3-30B-A3B-FP8 over DeepEP M2N).
+    """
+    monkeypatch.setattr(
+        routed_experts, "VALIDATED_EXPERTS", {"deep_gemm": (RecordingFP8Experts,)}
+    )
+    kernel = object.__new__(RecordingFP8Experts)
+    kernel.quant_config = SimpleNamespace(
+        quant_dtype=torch.float8_e4m3fn,
+        weight_quant_dtype=torch.float8_e4m3fn,
+        block_shape=[128, 128],
+        per_act_token_quant=False,
+        a1_scale=None,
+        a2_scale=None,
+    )
+    kernel.inputs = []
+    experts = FFNRoutedExperts(_model(_routed_experts(kernel, hidden=FP8_HIDDEN)))
+    experts.reserve(max_rows=8, top_k=1)
+    num_rows, groups = 4, FP8_HIDDEN // 128
+    mn_major_scale = torch.rand(groups, num_rows).t()
+    rows = RoutedRows(
+        x=torch.zeros(num_rows, FP8_HIDDEN).to(torch.float8_e4m3fn),
+        x_scale=mn_major_scale,
+        topk_ids=torch.tensor([[0], [1], [2], [-1]], dtype=torch.int32),
+        topk_weights=None,
+    )
+
+    experts.layer(MOE_LAYER)(rows, torch.empty(num_rows, FP8_HIDDEN))
+
+    ((hidden_states, scale),) = kernel.inputs
+    assert hidden_states.is_contiguous()
+    assert scale.is_contiguous()
+    torch.testing.assert_close(scale, mn_major_scale)
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
