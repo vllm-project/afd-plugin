@@ -62,7 +62,6 @@ upstream_refs:
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner construction seam"
   - "vLLM vllm.v1.engine.core.EngineCore"
   - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
-  - "vLLM-Ascend vllm_ascend.worker.model_runner_v1.NPUModelRunner (tested environment evidence only)"
 verified_platform_refs:
   - "CUDA paths marked gpu in tests/e2e"
   - "Ascend E2E environment recorded in the installation and NPU guides"

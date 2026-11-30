@@ -44,7 +44,6 @@ upstream_refs:
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner"
   - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
-  - "vLLM-Ascend vllm_ascend.worker.model_runner_v1.NPUModelRunner (tested environment evidence only)"
   - "vLLM-Ascend vllm_ascend.worker.v2.model_runner.NPUModelRunner at 7dcdb690"
 verified_platform_refs:
   - "CUDA paths marked gpu in tests/e2e"
