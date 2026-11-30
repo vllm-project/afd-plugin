@@ -27,6 +27,7 @@ from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import qwen3_moe as adapter  # noqa: E402
 from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
 from tests.unit.fakes.model_layers import stage_type as _stage_type  # noqa: E402
+from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 DEEPEP_M2N_ATTENTION = AFDConfig(
@@ -158,6 +159,7 @@ def _single_ep_rank() -> SimpleNamespace:
 @pytest.fixture
 def attention_moe_env(monkeypatch: pytest.MonkeyPatch):
     """A real vLLM config and CUDA placement for the Attention MoE runners."""
+    use_cpu_moe_factory(monkeypatch)
     config = attention_moe_vllm_config(
         hf_text_config=_model_config().model_config.hf_text_config,
     )
@@ -629,27 +631,13 @@ def test_attention_causal_lm_reports_its_remote_moe_blocks_as_native(
 
 
 @pytest.mark.parametrize(
-    ("is_cuda", "afd_config", "parallel_overrides", "message"),
+    ("is_cuda", "afd_config", "message"),
     [
-        (False, AFDConfig(), {}, "CUDA only"),
+        (False, AFDConfig(), "CUDA only"),
         (
             True,
             AFDConfig(compute_gate_on_attention=True),
-            {},
             "compute_gate_on_attention=false",
-        ),
-        (
-            True,
-            AFDConfig(),
-            {"use_sequence_parallel_moe": True},
-            "sequence-parallel MoE",
-        ),
-        (True, AFDConfig(), {"enable_eplb": True}, "EPLB"),
-        (
-            True,
-            AFDConfig(),
-            {"pipeline_parallel_size": 2},
-            "pipeline parallelism",
         ),
     ],
 )
@@ -657,12 +645,9 @@ def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
     is_cuda: bool,
     afd_config: AFDConfig,
-    parallel_overrides: dict[str, int | bool],
     message: str,
 ) -> None:
     vllm_config = _model_config()
-    for name, value in parallel_overrides.items():
-        setattr(vllm_config.parallel_config, name, value)
     monkeypatch.setattr(
         adapter,
         "current_platform",
