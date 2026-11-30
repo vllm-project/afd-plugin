@@ -59,7 +59,7 @@ Use a matching Ascend development environment and the normal package build:
 
 ```bash
 SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
-  pip install -e . -v --no-build-isolation
+  python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 Both builds select A2E/E2A and all four routed-only operators. For Atlas A5

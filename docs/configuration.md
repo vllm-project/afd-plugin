@@ -30,8 +30,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the four connectors linked below. |
-| `async_dp` | `false` | Must be `true` for CAM async and `false` for synchronous connectors. |
+| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
@@ -61,9 +61,13 @@ Each guide owns its extra fields, topology rules and launch examples:
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   Attention-side routing and FFN TP1.
 - [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#afd-configuration): synchronous NPU;
-  both common and connector-local gate settings must be `false`.
+  `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
+  (omit the legacy connector-local `compute_gate_on_attention` key).
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
   requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
+- [CAM async Mega (A5)](npu/A5_DSV4_ASYNC.md#configuration-contract): experimental
+  Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
+  `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.

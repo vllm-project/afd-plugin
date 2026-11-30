@@ -129,8 +129,8 @@ environment; pip's isolated build environment may not include CANN-provided
 Python modules or packages such as `numpy`, `cmake`, and `tbe`.
 
 ```bash
-SOC_VERSION=910c \
-pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
+python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 Common environment variables:

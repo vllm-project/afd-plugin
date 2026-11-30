@@ -263,6 +263,6 @@ The inventory covers current production patch files, but the document remains
 - owners have not approved the candidate invariants as normative contracts.
 
 Runtime refactor decisions in
-[#86](https://github.com/JiusiServe/afd-plugin/issues/86) may remove or relocate
+[#86](https://github.com/vllm-project/afd-plugin/issues/86) may remove or relocate
 patches. The documentation RFC remains tracked by
-[#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+[#129](https://github.com/vllm-project/afd-plugin/issues/129).

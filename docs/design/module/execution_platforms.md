@@ -83,7 +83,7 @@ runtime. FFN runners independently own connector-driven execution:
 | Attention worker | `AFDAttentionWorker(Worker)` | `AFDNPUAttentionWorker(NPUWorker)` |
 | Attention runner V2 | `AFDAttentionModelRunnerV2(GPUModelRunnerV2)` | `AFDNPUAttentionModelRunnerV2(NPUModelRunnerV2)` |
 | FFN worker | `AFDFFNWorker(Worker)` | `AFDNPUFFNWorker(NPUWorker)` |
-| FFN runner | Independent `GPUFFNModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P) or `AsyncNPUFFNModelRunner` (Async CAM) |
+| FFN runner | Independent `GPUFFNModelRunner` or `GPUFFNRoutedExpertsModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P), `AsyncNPUFFNModelRunner` (Async CAM), or `MegaNPUFFNModelRunner` (A5 Async Mega) |
 
 The NPU classes do not inherit CUDA AFD classes. Shared behavior is carried
 by configuration, connector payloads, forward-context metadata, graph-policy
@@ -130,8 +130,8 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime used by NCCL P2P | plugin CANN A2E/E2A and routed-only async CAM ops |
-| Build/packaging | no plugin CUDA extension | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
+| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, routed-only async CAM, layered GMM, and A5 async Mega ops |
+| Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid
 flowchart TB
@@ -411,4 +411,4 @@ The canonical CUDA/Ascend versus GPU/NPU terminology remains unresolved.
 This document uses CUDA/Ascend for backend
 mechanisms and preserves GPU/NPU where it appears in public names, environment
 variables, or test markers. See
-[#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+[#129](https://github.com/vllm-project/afd-plugin/issues/129).

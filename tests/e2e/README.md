@@ -12,9 +12,10 @@ The V2 DP2 cases replace the duplicate GPU `afd-eager-2a2f`,
 baseline and AFD eager, graph, and graph+DBO on 2A1F. Qwen3.6 MoE retains
 three: baseline and AFD eager and graph on 2A1F. GDN DBO is unsupported.
 
-The single-deployment inventory contains 58 definitions: 48 CUDA cases
+The single-deployment inventory contains 60 definitions: 48 CUDA cases
 (18 DeepSeek-V2-Lite, 13 Qwen3 MoE, nine Qwen3.6 MoE and eight DSV4
-Flash) and ten NPU cases (seven DeepSeek-V2-Lite and three DSV4 Flash).
+Flash) and 12 NPU cases (seven DeepSeek-V2-Lite, two DSV4 Flash Async CAM,
+and three DSV4 Flash Sync CAMP2P).
 The CUDA counts include the DeepEP M2N and standalone FFN service entries.
 CI selects 16 unique node IDs across ready/merge and weekly gates. Definitions,
 collected nodes and device acceptance results are different counts.
@@ -63,7 +64,7 @@ adding a model or case.
 
 ## Case migration and maintenance
 
-All 48 single-deployment entries now use model-local Python Cases through
+All 60 single-deployment entries now use model-local Python Cases through
 their existing pytest node IDs. This changes the harness, not their accepted
 workloads or coverage. It does not by itself establish device qualification:
 report actual CUDA/NPU results, host integration, skips and unexecuted cases
@@ -590,9 +591,9 @@ Defaults: API ports 19280/19281, AFD rendezvous port 6455, startup timeout
 `AFD_NPU_E2E_VLLM_BIN` selects the executable. Build the plugin-owned 910C
 operators before running. Model and all sixteen device IDs must be supplied explicitly; missing setup fails rather than skips.
 
-## DSV4 Flash sync CAMP2P concurrent requests (local, 4 or 16 NPUs)
+## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
 
-Two local-only scenarios run DeepSeek V4 Flash over the synchronous
+Three local-only scenarios run DeepSeek V4 Flash over the synchronous
 `CAMP2pAFDConnector` — no CAM vendor package, since the plugin's own a2e/e2a
 operators carry the activations and the Hash-layer token ids — each at its host's
 recorded launch shape:
@@ -631,12 +632,12 @@ Keep `run.json`, both role logs, the answer samples and the Graph artifacts with
 the run so a failure can be assigned to startup, answer checking or Graph
 execution.
 
-Both profiles are **smoke cases**: the async case's ten concurrent chat requests
+The two FFN-gated profiles (`2a2f` and `8a8f`) are **smoke cases**: the async case's ten concurrent chat requests
 (`12 + 7` … `21 + 7`, temperature=0, thinking=false, max_tokens=256) must be served
 together, each returning a nonempty answer that finished. Neither compares the
 answer with the expected sum — A5 corrupts part of a concurrent batch (below) and
 A3 has not been validated against the oracle — and `check_answer` on a profile
-turns the exact check back on once its host is validated.
+turns the exact check back on once its host is validated (as enabled in `mxfp8-4a4f` above).
 
 Deployment differences worth knowing:
 
@@ -647,8 +648,9 @@ Deployment differences worth knowing:
   `connector_extra_config`, and requires `HCCL_IF_IP` and `HCCL_SOCKET_IFNAME`.
 - `--quantization` is resolved from the checkpoint: A5's FP8/W4A8 checkpoint
   decides, A3's int8 W8A8 loads through `ascend`.
-- Both disable `multistream_dsv4_dsa_overlap` and KV transfer and leave the
-  gate on FFN. Shutdown allows 60 seconds, and the async FFN cleanup exception
+- All three disable `multistream_dsv4_dsa_overlap` and KV transfer; `2a2f` and
+  `8a8f` leave the gate on FFN, while `mxfp8-4a4f` computes the gate on Attention.
+  Shutdown allows 60 seconds, and the async FFN cleanup exception
   does not apply because no CAM receive is pending.
 
 **Known limitation: A5 produces incorrect answers under concurrent load even

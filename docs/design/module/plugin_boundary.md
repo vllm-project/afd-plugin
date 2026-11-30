@@ -307,11 +307,11 @@ evidence.
 
 ## Limitations and open issues
 
-RFC [#89](https://github.com/JiusiServe/afd-plugin/issues/89) established the
+RFC [#89](https://github.com/vllm-project/afd-plugin/issues/89) established the
 current namespace-presence activation rule and connector-owned typed extra
 configuration. The hard-coded connector allow-list, factory extension surface,
 and optional registration failures are still not declared public extension
-contracts; see [#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+contracts; see [#129](https://github.com/vllm-project/afd-plugin/issues/129).
 
 The factory name allow-list and best-effort patch policy remain explicitly
 **draft** even though their current behavior is test-backed. Making this

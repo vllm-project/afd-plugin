@@ -281,7 +281,7 @@ and plugin-owned source-built operators on every node.
 Build the AFD operators from the repository root inside the container:
 
 ```bash
-SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 python -m pip install -v --no-build-isolation --no-deps -e .
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 ```
 
