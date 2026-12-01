@@ -57,23 +57,26 @@ THE SOFTWARE.
 
 
 @pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
-@pytest.mark.parametrize("soc", ["ascend910_93", "ascend950"])
-def test_afd_async_operator_selection_uses_soc_implementation(operator: str, soc: str):
-    result = _run_select_ops("--soc", soc, "--shmem", "0", "--ops", operator)
+def test_910c_selects_compact_cam_operator(operator: str):
+    result = _run_select_ops("--soc", "ascend910_93", "--shmem", "0", "--ops", operator)
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
-        f"{operator}_arch35" if soc == "ascend950" else operator
-    ]
+    assert result.stdout.splitlines() == [operator]
+    arch35 = _run_select_ops(
+        "--soc", "ascend910_93", "--shmem", "0", "--ops", operator + "_arch35"
+    )
+    assert arch35.returncode != 0
+    assert "not in SOC support list" in arch35.stderr
 
 
-def test_afd_async_arch35_selector_is_specific_to_950():
-    directory = "afd_async_dispatch_send_arch35"
-    args = ("--shmem", "0", "--ops", directory)
-    result = _run_select_ops("--soc", "ascend950", *args)
+@pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
+@pytest.mark.parametrize("suffix", ["", "_arch35"])
+def test_950_selects_registered_buffer_implementation(operator: str, suffix: str):
+    selection = operator + suffix
+    result = _run_select_ops("--soc", "ascend950", "--shmem", "0", "--ops", selection)
+
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [directory]
-    assert _run_select_ops("--soc", "ascend910_93", *args).returncode != 0
+    assert result.stdout.splitlines() == [operator + "_arch35"]
 
 
 def test_950_native_sources_match_pinned_afd_async_git_blobs_and_plugin_fixes():

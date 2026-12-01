@@ -203,16 +203,12 @@
 Third-party software notice: Routed-only asynchronous CAM operators
 =================================================================
 
-The imported compact operator sources in csrc/npu/ascend_kernels/afd_async_*/
-(including the *_arch35 variants) and csrc/npu/pybind/afd_async_bindings.cpp
-carry the MIT permission notice below. In utils/op_host and utils/op_kernel,
-this notice applies to headers explicitly marked MIT, including the six A5
-helpers that credit both Huawei Technologies Co., Ltd. and the AFD plugin
-project contributors. The same notice covers the original Python tests
-tests/npu/test_afd_async_host_tiling.py and
+The four Ascend 910C compact dispatch and combine operators under
+csrc/npu/ascend_kernels/, their shared headers marked MIT, and
+csrc/npu/pybind/afd_async_bindings.cpp carry the MIT permission notice
+below. The same MIT notice applies to the original Python test
 tests/unit/connectors/npu/async_cam_runtime/test_afd_async_mxfp.py.
-
-The 2026 Ascend 950 variants incorporate sources with this original notice:
+The original sources include the following copyright notice.
 
 Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 
