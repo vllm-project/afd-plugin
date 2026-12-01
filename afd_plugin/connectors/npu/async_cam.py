@@ -45,6 +45,9 @@ from afd_plugin.connectors.metadata import (
     AFDTransferMetadata,
     AFDTransferState,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
+    AfdAsyncSession,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAM_COMM_ID,
     PullCAMSession,
@@ -54,9 +57,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
     AsyncCAMGraphStartup,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
-    AfdAsyncSession,
 )
 from afd_plugin.distributed import (
     create_hccl_process_group_options,

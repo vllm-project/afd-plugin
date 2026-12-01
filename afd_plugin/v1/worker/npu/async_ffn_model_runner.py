@@ -22,6 +22,13 @@ from afd_plugin.connectors.npu.async_cam import (
     AFDAsyncTransferState,
     CAMAsyncAFDConnector,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_experts import (
+    AfdAsyncExpertExecutor,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
+    AfdAsyncSession,
+    AfdAsyncSlice,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
     AsyncCAMLayeredExecutor,
 )
@@ -32,13 +39,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
     FFNGraphPlan,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.afd_async_experts import (
-    AfdAsyncExpertExecutor,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
-    AfdAsyncSession,
-    AfdAsyncSlice,
 )
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     QuantizedExpertWeights,

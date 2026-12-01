@@ -56,7 +56,6 @@ Run it after changing the vendored sources or updating the pin.
 python -m pytest -q tests/unit/package/test_afd_async_build.py -k pinned_afd_async_git_blobs
 ```
 
-
 ## Build and run
 
 Build the A5 package in a CANN 9.3 development environment with matching

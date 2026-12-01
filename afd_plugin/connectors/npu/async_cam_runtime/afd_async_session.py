@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from struct import Struct
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -30,6 +30,8 @@ from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import (
 )
 
 if TYPE_CHECKING:
+    from deep_ep import AFDBuffer
+
     from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
@@ -99,11 +101,17 @@ class AfdAsyncSession(FFNExecutionSession):
         if self.window < 1:
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.backend_rows = backend_rows
-        self.owner = None
+        self.owner: AFDBuffer | None = None
         self.pending: SourceRound | None = None
         self.current_slice: AFDTransferContext | None = None
         self.continuation = False
         self.sequence = 0
+
+    @property
+    def _registered_owner(self) -> AFDBuffer:
+        if self.owner is None:
+            raise RuntimeError("AFD async buffers have not been initialized")
+        return self.owner
 
     @property
     def has_pending_attention(self) -> bool:
@@ -145,7 +153,7 @@ class AfdAsyncSession(FFNExecutionSession):
             torch.npu.mem_get_info(self.device)[0],
             _TRANSPORT_RESERVE,
         )
-        o = self.owner
+        o = self._registered_owner
         o.enable_local_rounds()
         if t.world_rank < t.attn_size:
             o.prepare_combine_recv(round_step=False, fair_round_robin=False)
@@ -192,7 +200,7 @@ class AfdAsyncSession(FFNExecutionSession):
             raise ValueError(
                 "AFD_ASYNC needs BF16 activations and a negotiated FFN layer"
             )
-        o, c = self.owner, self.cfg
+        o, c = self._registered_owner, self.cfg
         rounds = max(1, (valid_rows + self.window - 1) // self.window)
         header = _TASK.pack(
             _ABI_VERSION,
@@ -263,7 +271,7 @@ class AfdAsyncSession(FFNExecutionSession):
             raise RuntimeError(
                 "AFD_ASYNC return does not match the outstanding source slot"
             )
-        o, c = self.owner, self.cfg
+        o, c = self._registered_owner, self.cfg
         # A single round publishes its ledger and returns independently. If it
         # rejects the task, there is no ledger for a blocking receive to consume.
         # A multi-round send can need credit from this receive to reuse its slot.
@@ -313,7 +321,7 @@ class AfdAsyncSession(FFNExecutionSession):
         layer = pending.context.metadata.layer_idx
         try:
             pending.sent.synchronize()
-            status = self.owner.send_status.view(torch.int32)[:3].tolist()
+            status = self._registered_owner.send_status.view(torch.int32)[:3].tolist()
         except RuntimeError as exc:
             raise RuntimeError(
                 f"AFD_ASYNC DispatchSend synchronization failed on rank {rank}, "
@@ -327,13 +335,13 @@ class AfdAsyncSession(FFNExecutionSession):
 
     def _transaction(self) -> list[int]:
         return (
-            self.owner.active.narrow(0, self.layout.transaction_offset, 32)
+            self._registered_owner.active.narrow(0, self.layout.transaction_offset, 32)
             .view(torch.int32)
             .tolist()
         )
 
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
-        o, c = self.owner, self.cfg
+        o, c = self._registered_owner, self.cfg
         if self.current_slice is not None:
             raise RuntimeError("Previous AFD_ASYNC slice has not been returned")
         if not self.continuation:
@@ -427,11 +435,13 @@ class AfdAsyncSession(FFNExecutionSession):
             raise RuntimeError(
                 "AFD_ASYNC CombineSend requires the outstanding FFN slice"
             )
-        return self.owner.combine_x[: context.metadata.total_tokens]
+        return self._registered_owner.combine_x[: context.metadata.total_tokens]
 
     def send_ffn(self, result: torch.Tensor, context: AFDTransferContext) -> None:
         target = self.result_buffer(context)
-        o, c = self.owner, self.cfg
+        # result_buffer validates the type and identity of the outstanding slice.
+        state = cast(AfdAsyncSlice, context.states)
+        o, c = self._registered_owner, self.cfg
         if (
             result.shape != target.shape
             or result.dtype != target.dtype
@@ -469,8 +479,8 @@ class AfdAsyncSession(FFNExecutionSession):
         )
         tx = self._transaction()
         if tx[0] not in (SELECTED, COMPLETE) or (tx[1], tx[7]) != (
-            context.states.transaction,
-            context.states.index + 1,
+            state.transaction,
+            state.index + 1,
         ):
             raise RuntimeError(
                 f"AFD_ASYNC CombineSend did not commit the expected slice: {tx}"
