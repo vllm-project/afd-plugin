@@ -123,7 +123,12 @@ class MXFP4CheckpointDescription:
         ):
             raise ValueError("invalid V4 safetensors weight index")
         for shard in set(mapping.values()):
-            if not (root / shard).resolve(strict=True).is_relative_to(root):
+            # Lexical containment, not physical: the qualified export may keep
+            # its shards as symlinks into the original weights tree (the vLLM
+            # serve loader follows them). Traversal, subdirectory and absolute
+            # shard names stay rejected before any device allocation.
+            shard_path = root / shard
+            if shard_path.parent != root or not shard_path.exists():
                 raise ValueError("V4 checkpoint shard is outside its root")
         routed = {}
         for name, shard in mapping.items():
