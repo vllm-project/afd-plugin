@@ -153,6 +153,8 @@ Both platforms require V2 on Attention while FFN remains connector-driven.
 The experimental GPU async path skips native Attention DP coordination and
 uses the native MRV2 stage index to select a transport slot for each arrival.
 Its FFN runs independent arrivals rather than matching the Attention schedule.
+See the [H20 validation record](../async_gpu_cross_node_research.md) for its
+eager, graph and two-stage scope.
 
 Deployment admission rules (parallelism, gate placement, DBO, graph modes, and
 excluded features) are owned by
