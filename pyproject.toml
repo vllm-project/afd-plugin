@@ -35,7 +35,7 @@ dependencies = []
 [project.optional-dependencies]
 vllm = ["vllm==0.34.0"]
 afdep = [
-    "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@b9aa1d74e2b654d53174c067a3ca38809fe4f4f8",
+    "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@v1.3.0",
 ]
 
 [project.urls]
