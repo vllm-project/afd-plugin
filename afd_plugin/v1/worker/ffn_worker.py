@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = logging.getLogger(__name__)
-FFN_LOOP_JOIN_TIMEOUT_S = 5
 
 
 def _uses_routed_experts_connector(afd_config: AFDConfig) -> bool:
@@ -109,6 +108,7 @@ class AFDFFNWorker(Worker):
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the connector-driven runner via the native factory hook."""
         afd_config = parse_afd_config(self.vllm_config, expected_role="ffn")
+        runner_cls = AFDConnectorFactory.get_ffn_model_runner(afd_config.connector)
         if _uses_routed_experts_connector(afd_config):
             from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
                 GPUFFNRoutedExpertsModelRunner,
@@ -116,12 +116,9 @@ class AFDFFNWorker(Worker):
             )
 
             select_routed_moe_backend(self.vllm_config)
-            return GPUFFNRoutedExpertsModelRunner(
-                self.vllm_config,
-                self.device,
-                afd_cudagraph_policy=self.afd_cudagraph_policy,
-            )  # type: ignore[return-value]
-        return GPUFFNModelRunner(
+            runner_cls = runner_cls or GPUFFNRoutedExpertsModelRunner
+        runner_cls = runner_cls or GPUFFNModelRunner
+        return runner_cls(
             self.vllm_config,
             self.device,
             afd_cudagraph_policy=self.afd_cudagraph_policy,
@@ -137,7 +134,6 @@ class AFDFFNWorker(Worker):
 
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         self.model_runner.initialize_kv_cache(kv_cache_config)
-        self.model_runner.initialize_afd_connector()
         self.start_ffn_server_loop()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -166,6 +162,7 @@ class AFDFFNWorker(Worker):
         self.raise_ffn_loop_error_if_any()
         connector = self.model_runner.connector
         if not connector.is_initialized:
+            self.model_runner.prepare_for_serving()
             self.model_runner.initialize_afd_connector()
 
         self._ffn_shutdown_event = threading.Event()
@@ -205,6 +202,9 @@ class AFDFFNWorker(Worker):
                 cancel_requested=event.is_set
             ):
                 break
+        if self.model_runner.session.requires_drain:
+            self.model_runner.drain()
+            self.model_runner.session.finish_receiver()
 
     def raise_ffn_loop_error_if_any(self) -> None:
         error = self._ffn_loop_error
@@ -221,12 +221,13 @@ class AFDFFNWorker(Worker):
             control_plane.close()
         thread = self._ffn_thread
         if thread is not None:
-            thread.join(timeout=FFN_LOOP_JOIN_TIMEOUT_S)
+            thread.join(timeout=self.model_runner.session.stop_timeout_s)
             if thread.is_alive():
                 raise RuntimeError("AFD FFN worker loop did not stop before shutdown")
         self._ffn_thread = None
         self._ffn_shutdown_event = None
         self.raise_ffn_loop_error_if_any()
+        self.model_runner.session.validate_shutdown()
 
     # Upstream source: vLLM v0.34.0, vllm/v1/worker/gpu_worker.py,
     # Worker.shutdown; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
@@ -242,7 +243,14 @@ class AFDFFNWorker(Worker):
             self.stop_ffn_server_loop()
         finally:
             if self._ffn_thread is None:
-                super().shutdown()
+                try:
+                    super().shutdown()
+                except Exception:
+                    if self._ffn_loop_error is None:
+                        raise
+                    # The async runner can reject releasing buffers with live
+                    # producers. Preserve the failure that stopped the loop.
+                    logger.exception("Native cleanup after FFN loop failure failed")
         # ### PATCH END: release native state only after the receiver exits.
 
 

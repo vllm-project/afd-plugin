@@ -34,6 +34,7 @@ from afd_plugin.v1.worker.ffn_model_runner import (  # noqa: E402
     _set_moe_layer_index,
 )
 from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
+from tests.unit.fakes.connector import FakeFFNSession  # noqa: E402
 from tests.unit.fakes.dp_metadata import (  # noqa: E402
     DPMetadataValues as _FakeDPMetadata,
 )
@@ -54,6 +55,7 @@ def loop_worker():
         runner.connector = SimpleNamespace(
             control_plane=control_plane, is_initialized=True
         )
+        runner.session = FakeFFNSession(requires_drain=control_plane is None)
         runner.use_cuda_graph = False
         runner.model = "owned weights"
         runner.device = SimpleNamespace(type="cpu")
@@ -144,10 +146,14 @@ def test_ffn_worker_only_consumes_explicit_receive_cancellation(
         assert caught.value is error
 
 
+@pytest.mark.parametrize("control_plane", [None, SimpleNamespace(close=lambda: None)])
 def test_ffn_worker_releases_native_resources_while_reporting_loop_failure(
-    monkeypatch, loop_worker
+    monkeypatch, loop_worker, control_plane
 ):
-    worker = loop_worker(SimpleNamespace(close=lambda: None))
+    worker = loop_worker(control_plane)
+    worker._ffn_thread = SimpleNamespace(
+        join=lambda timeout: None, is_alive=lambda: False
+    )
     original = RuntimeError("recorded FFN failure")
     worker._ffn_loop_error = original
 
@@ -161,6 +167,26 @@ def test_ffn_worker_releases_native_resources_while_reporting_loop_failure(
             worker.shutdown()
         assert caught.value.__cause__ is original
         assert worker.model_runner.model is None
+
+
+def test_async_receiver_can_finish_within_its_configured_stop_budget(loop_worker):
+    class LongDrainSession(FakeFFNSession):
+        stop_timeout_s = 240
+
+    session = LongDrainSession(requires_drain=True)
+    worker = loop_worker(None)
+    worker.model_runner.session = session
+
+    def join(timeout):
+        if timeout >= session.stop_timeout_s:
+            session.finish_receiver()
+
+    worker._ffn_thread = SimpleNamespace(
+        join=join, is_alive=lambda: not session.receiver_finished
+    )
+
+    worker.stop_ffn_server_loop()
+    assert session.receiver_finished
 
 
 def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
@@ -826,6 +852,23 @@ def test_ffn_worker_loop_rejects_connector_without_control_plane():
 
     with pytest.raises(NotImplementedError, match="control-plane-driven"):
         worker._run_ffn_server_loop()
+
+
+def test_ffn_worker_loop_drains_before_finishing_async_receiver(loop_worker):
+    events = []
+    worker = loop_worker(None)
+    worker.model_runner.execute_connector_driven_step = lambda *, cancel_requested: (
+        False
+    )
+    worker.model_runner.drain = lambda: events.append("drain")
+    worker.model_runner.session = SimpleNamespace(
+        requires_drain=True,
+        finish_receiver=lambda: events.append("receiver_finished"),
+    )
+
+    worker._run_ffn_server_loop()
+
+    assert events == ["drain", "receiver_finished"]
 
 
 def test_ffn_worker_loop_logs_unexpected_thread_errors(caplog):
