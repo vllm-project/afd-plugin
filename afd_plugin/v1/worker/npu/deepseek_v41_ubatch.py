@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Eager V4.1 DBO. Slice scheduler requests before applying the PCP layout."""
+
+from copy import copy
+from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from vllm.forward_context import get_forward_context
+from vllm.v1.utils import CpuGpuBuffer
+from vllm.v1.worker.gpu import ubatch_utils
+from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+from vllm.v1.worker.ubatch_utils import UBatchSlice
+from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.worker.v2.attn_utils import (
+    build_attn_state,
+    initialize_kernel_block_table_buffers,
+)
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
+
+from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
+from afd_plugin.model_executor.models.npu.deepseek_v41_state import (
+    AFDDeepseekV41ReplayState,
+)
+from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
+
+
+class _StagePCP(AscendPCPManager):
+    def build_attention_context(self, *args, **kwargs):
+        ctx = super().build_attention_context(*args, **kwargs)
+        # BlockTables.gather_block_tables reuses its global destination on the
+        # next call. Local tables and slot mappings already belong to this PCP manager.
+        return replace(
+            ctx, global_block_tables=tuple(t.clone() for t in ctx.global_block_tables)
+        )
+
+
+def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
+    if layers.write_batch_kv is not None:
+        layers.write_batch_kv(hidden, pre_mix, positions, ids)
+    # Every stage must reach every Mega handoff, including an empty stage.
+    empty = hidden.new_empty((0, hidden.shape[-1]))
+    for i in range(model.decoder_replay_start, model.end_layer):
+        model.layers[i].mlp(empty, input_ids=None if ids is None else ids[:0])
+    return (
+        torch.zeros_like(hidden),
+        torch.zeros_like(pre_mix),
+        *(
+            hidden.new_zeros((positions.shape[0], hidden.shape[-1]))
+            for i in model.aux_hidden_state_layers
+            if model.decoder_replay_start <= i < model.end_layer
+        ),
+    )
+
+
+class DeepseekV41UBatchRunner(NPUUBatchRunner):
+    def _init_stages(self):
+        parent = self.model_state
+        model = parent.model.model
+        self.stages = []
+        self.layer_maps = []
+        for idx, groups in enumerate(self.stage_attn_groups):
+            # Cache binding finalizes the stride after the stage groups are cloned.
+            for cache_group, source_group in zip(groups, self.attn_groups, strict=True):
+                for group, source in zip(cache_group, source_group, strict=True):
+                    group.kernel_block_stride = source.kernel_block_stride
+            prepare_v41_source_rope(SimpleNamespace(attn_groups=groups))
+            stage = copy(parent)
+            # Complete metadata preparation before launching either stage.
+            stage.device_metadata = None
+            for name in ("_replay_start", "_global_replay_start"):
+                buffer = getattr(parent, name)
+                setattr(
+                    stage,
+                    name,
+                    CpuGpuBuffer(
+                        buffer.gpu.shape[0],
+                        dtype=torch.int32,
+                        device=self.device,
+                        pin_memory=False,
+                    ),
+                )
+            pcp = parent.pcp_manager
+            if pcp is not None:
+                initialize_kernel_block_table_buffers(
+                    (group for cache_group in groups for group in cache_group),
+                    pcp.max_num_local_reqs + 1,
+                    [table.gpu.shape[1] for table in pcp._block_tables.block_tables],
+                )
+                stage.pcp_manager = _StagePCP(
+                    pcp.pcp_world_size,
+                    pcp.pcp_rank,
+                    self.device,
+                    pcp.shard_decode_requests,
+                    parent.max_num_reqs,
+                    parent.max_num_tokens,
+                    pcp._block_tables,
+                )
+                stage.pcp_manager.set_runner_state(
+                    self.vllm_config, self.kv_cache_config, pcp.global_input_buffers
+                )
+
+            mapping = {}
+            replacements = {}
+            if idx:
+                shared = copy(model.shared_attention_state)
+                for name, buffer in vars(shared).items():
+                    if isinstance(buffer, torch.Tensor):
+                        replacements[id(buffer)] = torch.empty_like(buffer)
+                        setattr(shared, name, replacements[id(buffer)])
+                for layer in model.layers:
+                    attn = copy(layer.self_attn)
+                    attn.shared_state = shared
+                    mapping[attn.v41_layer_name] = attn
+            if parent.decoder_replay_state is not None:
+                layers = copy(model.decoder_replay_layers)
+                layers.row_buffers = [
+                    replacements.get(id(buf), buf) for buf in layers.row_buffers
+                ]
+                stage.decoder_replay_state = AFDDeepseekV41ReplayState(
+                    self.vllm_config, layers, self.device
+                )
+                stage.decoder_replay_state.keeps_rows = (
+                    parent.decoder_replay_state.keeps_rows
+                )
+                mapping[model.decoder_replay_layer_name] = layers
+            self.layer_maps.append(mapping)
+            self.stages.append(stage)
+
+    def prepare(
+        self,
+        input_batch,
+        block_tables,
+        slot_mappings,
+        batch_desc,
+        dp_sync_state=None,
+        for_capture=False,
+    ):
+        if not hasattr(self, "stages"):
+            self._init_stages()
+        parent = self.model_state
+        pcp = parent.pcp_manager
+        has_layout = pcp is not None and not input_batch.is_dummy
+        global_batch = pcp.global_batch if has_layout else input_batch
+        slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
+        parent._cg_mode = batch_desc.cg_mode
+        parent.pcp_context = (
+            pcp.build_attention_context(input_batch, block_tables, slot_mappings)
+            if pcp
+            else None
+        )
+        starts = None
+        if parent.decoder_replay_state is not None and not input_batch.is_dummy:
+            starts = parent.decoder_replay_state.stage_replay_starts(global_batch)
+
+        local_batches, packed, metadata, mappings, restore = [], [], [], [], []
+        self.engram_indices = []
+        offset = 0
+        for i, (part, stage) in enumerate(zip(slices, self.stages, strict=True)):
+            with use_npu_input_batch_slicing():
+                batch = ubatch_utils._slice_input_batch(
+                    global_batch,
+                    part,
+                    self.ubatch_query_start_loc[i],
+                    self.ubatch_seq_lens[i],
+                )
+            n = batch.num_reqs
+            batch.max_query_len = int(batch.num_scheduled_tokens.max(initial=0))
+            batch.num_computed_tokens_np = (
+                batch.seq_lens_np[:n] - batch.num_scheduled_tokens[:n]
+            )
+            batch.num_computed_prefill_tokens_np = np.minimum(
+                batch.num_computed_tokens_np, batch.prefill_len_np[:n]
+            )
+            batch.attn_state = build_attn_state(
+                self.vllm_config,
+                batch.seq_lens_np,
+                n,
+                batch.num_scheduled_tokens,
+                batch.num_scheduled_tokens,
+                self.kv_cache_config,
+            )
+            if has_layout:
+                batch = stage.pcp_manager.partition_batch(batch, batch_desc)
+                tables, slots = stage.pcp_manager.prepare_attn(batch)
+                self.engram_indices.append(
+                    stage.pcp_manager._local_gather_idx + part.token_slice.start
+                )
+                restore.append(stage.pcp_manager._hidden_restore_idx)
+            else:
+                tables = tuple(t[part.request_slice].clone() for t in block_tables)
+                if pcp is None:
+                    slots = slot_mappings[:, part.token_slice]
+                else:
+                    slots = slot_mappings.reshape(len(tables), pcp.pcp_world_size, -1)[
+                        :, :, part.token_slice
+                    ].reshape(len(tables), -1)
+            if stage.decoder_replay_state is not None:
+                stage.decoder_replay_state.parent_starts = starts
+            meta = stage.prepare_attn(
+                batch,
+                batch_desc.cg_mode,
+                tables,
+                slots,
+                self.stage_attn_groups[i],
+                self.kv_cache_config,
+            )
+            # CP builders own separate RoPE buffers. Native PCP1 decode otherwise
+            # points both stages at the last stage's process-wide RoPE workspace.
+            if pcp is None:
+                rope = None
+                for entry in meta.values():
+                    if entry.cos is not None and entry.num_prefills == 0:
+                        if rope is None:
+                            rope = get_cos_and_sin_dsa(batch.positions, use_cache=False)
+                        entry.cos, entry.sin = rope
+            width = batch.num_tokens_after_padding
+            packed.append(
+                UBatchSlice(part.request_slice, slice(offset, offset + width))
+            )
+            offset += width
+            local_batches.append(batch)
+            metadata.append(meta)
+            mappings.append(build_slot_mappings_by_layer(slots, self.kv_cache_config))
+
+        contexts = self._make_forward_contexts(
+            packed, metadata, mappings, [b.is_padding for b in local_batches]
+        )
+        for i, (ctx, batch, stage) in enumerate(
+            zip(contexts, local_batches, self.stages, strict=True)
+        ):
+            ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
+            ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
+            replay = stage.decoder_replay_state
+            if replay is not None and replay.empty_tail:
+                model = parent.model.model
+                ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
+                    _empty_replay, model, replay.layers
+                )
+
+        self.local_batches = local_batches
+        self.sampling_restore = None
+        if has_layout:
+            # Sampling gathers rank-major [stage0, stage1] once. Translate each
+            # stage's native restore indices to that stride, preserving global order.
+            self.sampling_restore = torch.cat(
+                [
+                    idx // part.num_tokens * offset
+                    + part.token_slice.start
+                    + idx % part.num_tokens
+                    for part, idx in zip(packed, restore, strict=True)
+                ]
+            )
+        return ubatch_utils.UBatchState(packed, contexts)
+
+    def begin_capturable_run(
+        self, model, model_inputs, ubatch_state, for_capture=False
+    ):
+        parent = self.model_state
+        inputs = dict(model_inputs)
+        if self.engram_indices:
+            indices = torch.cat(self.engram_indices)
+            if parent._engram_inputs is not None:
+                parent._engram_inputs.update(
+                    token_indices=indices, padded_tokens=indices.numel()
+                )
+            inputs["input_ids"] = torch.cat([b.input_ids for b in self.local_batches])
+            inputs["positions"] = torch.cat([b.positions for b in self.local_batches])
+            if inputs.get("inputs_embeds") is not None:
+                embeds = parent.pcp_manager.restore_hidden_states(
+                    inputs["inputs_embeds"]
+                )
+                inputs["inputs_embeds"] = embeds.index_select(0, indices)
+            parent.pcp_manager._hidden_restore_idx = self.sampling_restore
+        # Hash against contiguous parent requests and their lookback once. Slice
+        # the published buffers as views, retaining the producer's per-layer events.
+        inputs.update(parent.prepare_engram())
+
+        def forward(**kwargs):
+            part = ubatch_state.slices[get_forward_context().ubatch_idx].token_slice
+            if "engram_lookups" in kwargs:
+                kwargs["engram_lookups"] = {
+                    k: v[part] for k, v in kwargs["engram_lookups"].items()
+                }
+                kwargs["engram_mask"] = kwargs["engram_mask"][part]
+            return model(**kwargs)
+
+        return super().begin_capturable_run(forward, inputs, ubatch_state, for_capture)

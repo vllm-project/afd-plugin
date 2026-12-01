@@ -17,6 +17,7 @@ from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm_ascend.models.deepseek_v41 import model as native
 
+from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 from afd_plugin.config import MEGA_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.remote import build_expert
 from afd_plugin.model_executor.models.npu.deepseek_v41_weights import (
@@ -35,6 +36,9 @@ class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
         self, *, config, layer_idx: int, prefix: str, vllm_config: VllmConfig
     ) -> None:
         super().__init__()
+        self.has_pcp_padding = (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.shared_experts = (
             native.DeepseekV41MLP(
                 hidden_size=config.hidden_size,
@@ -105,7 +109,21 @@ class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
         hidden_states_fp32: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        return self.experts(
+        physical = hidden_states.shape[0]
+        valid = physical
+        if self.has_pcp_padding:
+            valid = min(
+                physical,
+                native.get_forward_context().additional_kwargs.get(
+                    "afd_valid_rows", physical
+                ),
+            )
+            hidden_states = hidden_states[:valid]
+            if hidden_states_fp32 is not None:
+                hidden_states_fp32 = hidden_states_fp32[:valid]
+            if input_ids is not None:
+                input_ids = input_ids[:valid]
+        output = self.experts(
             hidden_states,
             router_logits=hidden_states
             if hidden_states_fp32 is None
@@ -114,6 +132,9 @@ class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
             attention_gate=self.gate,
             shared_experts=self.shared_experts,
         )
+        if valid < physical:
+            output = torch.nn.functional.pad(output, (0, 0, 0, physical - valid))
+        return output
 
 
 class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
@@ -236,6 +257,20 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             # Native construction binds shared KV/index state, Engram tables,
             # OProj pools and bounded replay to our injected decoder layers.
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+            if (
+                vllm_config.parallel_config.use_ubatching
+                and vllm_config.cache_config.swa_bounded_replay
+            ):
+                self.decoder_replay_layers = native.make_decoder_replay(
+                    self, v41_single_batch_config(vllm_config)
+                )
+                if self.decoder_replay_layers is not None:
+                    self.decoder_replay_layer_name = (
+                        f"{prefix}.decoder_replay" if prefix else "decoder_replay"
+                    )
+                    vllm_config.compilation_config.static_forward_context[
+                        self.decoder_replay_layer_name
+                    ] = self.decoder_replay_layers
             return
         # No native Attention constructor or temporary full-model allocation.
         nn.Module.__init__(self)
@@ -291,14 +326,19 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
         if (
             parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or parallel.use_sequence_parallel_moe
-            or parallel.enable_dbo
-            or parallel.use_ubatching
+            or (
+                afd.role == "ffn"
+                and (
+                    parallel.prefill_context_parallel_size != 1
+                    or parallel.use_ubatching
+                    or parallel.enable_dbo
+                )
+            )
         ):
             raise ValueError(
-                "DSV4.1 initial AFD path uses TP1, PP1, PCP1, DCP1 and no DBO"
+                "DSV4.1 Mega requires TP1, PP1 and DCP1; FFN requires PCP1 and no DBO"
             )
         if vllm_config.speculative_config is not None:
             raise ValueError(

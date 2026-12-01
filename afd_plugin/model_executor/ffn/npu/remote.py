@@ -298,7 +298,11 @@ class AFDAsyncMegaMoERunner(AFDRemoteMoERunner):
             topk_weights=payload.topk_weights,
             topk_ids=payload.topk_ids,
         )
-        shared = shared_experts(hidden_states) if shared_experts is not None else None
+        shared = (
+            shared_experts(hidden_states)
+            if shared_experts is not None and hidden_states.shape[0]
+            else None
+        )
         maybe_apply_dbo_yield(hidden_states, role="attention")
         output = receive()
         output = restore_cam_dispatch_output(output, payload.layout)
@@ -340,7 +344,7 @@ class AFDAsyncMegaMoERunner(AFDRemoteMoERunner):
             hidden_states, gate_input, input_ids = slice_mega_routing_inputs(
                 hidden_states, gate_input, input_ids, layout
             )
-        if local_routing and hidden_states.shape[0] == 0:
+        if hidden_states.shape[0] == 0:
             shape = (0, self.routed_experts.top_k)
             weights = hidden_states.new_empty(shape, dtype=torch.float32)
             ids = hidden_states.new_empty(shape, dtype=torch.int32)

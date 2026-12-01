@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 pytest.importorskip("torch")
@@ -61,3 +62,45 @@ def test_model_state_constructs_local_replay_once_and_keeps_native_request_state
     state = module.AFDDeepseekV41ModelState(config_for_role(), model, None, "cpu")
     state.decoder_replay_state.prepare(replay_inputs([512]), GraphMode.NONE)
     assert list(layers.rows) == list(range(384, 512))
+
+
+def test_split_request_replays_parent_suffix_and_preserves_full_output_requests(replay):
+    _, state, _ = replay
+    state.keeps_rows = np.array([False, False, True])
+
+    def batch(slots, ends, counts):
+        value = replay_inputs(counts).batch
+        value.num_reqs = len(slots)
+        value.idx_mapping_np = np.array(slots)
+        value.seq_lens_np = np.array(ends)
+        value.num_scheduled_tokens = np.array(counts)
+        value.num_tokens_after_padding = sum(counts)
+        return value
+
+    parent = batch([2, 0], [256, 768], [256, 768])
+    state.parent_starts = state.stage_replay_starts(parent)
+    np.testing.assert_array_equal(state.parent_starts, [640, 0, 0])
+    for child, retained in [
+        (batch([2, 0], [256, 256], [256, 256]), [256, 0]),
+        (batch([0], [768], [512]), [128]),
+    ]:
+        plan = state._build_replay_plan(SimpleNamespace(batch=child, pcp_context=None))
+        np.testing.assert_array_equal(plan.kept_lens, retained)
+        assert plan.num_tokens == sum(retained)
+
+    # An entire stage can precede the suffix. Both ranks skip compact metadata.
+    prefix = batch([0], [384], [384])
+    state.prepare(SimpleNamespace(batch=prefix, pcp_context=None), GraphMode.NONE)
+    assert state.empty_tail and state.num_tokens == 0
+
+    # CP2 zigzag ownership of the final 512 tokens. Only rank 0 owns the tail.
+    suffix = batch([0], [768], [512])
+    for ends, retained in [([384, 768], [0, 128]), ([512, 640], [0, 0])]:
+        local = batch([0, 0], ends, [128, 128])
+        plan = state._build_replay_plan(
+            SimpleNamespace(
+                batch=local, pcp_context=SimpleNamespace(global_batch=suffix)
+            )
+        )
+        np.testing.assert_array_equal(plan.kept_lens, retained)
+        assert plan.uses_pcp_replay and plan.num_tokens == 128

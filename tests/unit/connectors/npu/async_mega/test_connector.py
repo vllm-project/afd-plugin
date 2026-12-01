@@ -173,7 +173,7 @@ def _attention_connector(num_ubatches=2):
     connector.ubatch_outputs = [None] * num_ubatches
     connector._recv_locks = [threading.Lock() for _ in range(num_ubatches)]
     connector._send_lock = threading.Lock()
-    connector.attn_tp = 1
+    connector.attn_ranks_per_dp = 1
     connector.role_rank = 0
     connector.ops = _FakeOps()
     return connector
