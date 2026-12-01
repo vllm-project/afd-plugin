@@ -1,3 +1,5 @@
+# NCCL P2P Connector User Guide
+
 ## Background
 
 P2pNcclAFDConnector (implemented with vLLM's PyNcclCommunicator) is a GPU-backed point-to-point connector for CUDA deployments. This guide documents its usage, configuration contract, rank mapping, and operational limits to help users and maintainers configure it correctly.
@@ -6,7 +8,7 @@ P2pNcclAFDConnector (implemented with vLLM's PyNcclCommunicator) is a GPU-backed
 
 Use this connector for CUDA deployments that disaggregate Attention and FFN
 workers and exchange hidden states synchronously through NCCL point-to-point
-communication. On the GPU target vLLM 0.32, DeepSeek MoE layers keep the native MoE forward
+communication. On the GPU target vLLM 0.34.0, DeepSeek MoE layers keep the native MoE forward
 contract and build their experts through vLLM's `FusedMoEFactory` with an AFD
 runner that sends them to the FFN role and allocates no expert weights.
 The MoE gate may run on Attention or FFN.
