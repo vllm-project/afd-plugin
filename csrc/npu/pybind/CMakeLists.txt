@@ -51,8 +51,7 @@ pybind11_add_module(afd_plugin_ascend_C
   "${CMAKE_CURRENT_LIST_DIR}/pytorch_extension/NPUBridge.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/pytorch_extension/NPUStorageImpl.cpp")
 
-# Keep registration aligned with the run package selected by setup.py. The
-# compact CAM operators share a PyTorch/ACLNN ABI across the two SoCs.
+# Keep registration aligned with the operator package built for each SoC.
 if(NOT DEFINED AFD_SOC_VERSION OR AFD_SOC_VERSION STREQUAL "")
   set(AFD_SOC_VERSION "$ENV{SOC_VERSION}")
 endif()
@@ -64,10 +63,7 @@ if(AFD_SOC_VERSION STREQUAL "910c" OR AFD_SOC_VERSION MATCHES "^ascend910_93")
     "${CMAKE_CURRENT_LIST_DIR}/afd_async_bindings.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/torch_binding_mega_moe_pull.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/torch_binding_mega_moe_comm.cpp")
-elseif(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
-  target_sources(afd_plugin_ascend_C PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/afd_async_bindings.cpp")
-else()
+elseif(NOT AFD_SOC_VERSION STREQUAL "950" AND NOT AFD_SOC_VERSION MATCHES "^[Aa]scend950")
   message(FATAL_ERROR "Unsupported AFD_SOC_VERSION: ${AFD_SOC_VERSION}")
 endif()
 
