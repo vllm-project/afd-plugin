@@ -61,8 +61,8 @@ Transport:
     names (``transport``; see ``transport.py``), which builds one lane per
     in-flight micro-batch. Attention ranks call ``source_dispatch`` and
     ``source_collect``, FFN ranks ``worker_receive`` and ``worker_reply``.
-    The default and only registered transport is afdEP-comm
-    (``afdep_comm.py``). The connector module itself does not import any
+    The default transport is afdEP-comm (``afdep_comm.py``); ``nixl_ep`` is
+    NIXL EP (``nixl_ep.py``). The connector module itself does not import any
     transport library.
 
 Scope: BF16 or FP8 (block-128, fp32 scales, rounded to powers of two when
@@ -197,7 +197,7 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             ``None`` uses the larger of vLLM's ``max_num_batched_tokens`` and
             its largest CUDA-graph capture size, divided by the Attention TP
             size (``resolve_capacity_tokens_per_rank``).
-        num_lanes: In-flight micro-batches (one DeepEP buffer each). ``None``
+        num_lanes: In-flight micro-batches (one transport lane each). ``None``
             uses vLLM's micro-batch count: two under DBO, otherwise one
             (``resolve_num_lanes``).
         payload_format: Dispatch wire format. The FFN's experts kernel must
