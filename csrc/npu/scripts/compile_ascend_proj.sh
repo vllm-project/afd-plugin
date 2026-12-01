@@ -58,9 +58,13 @@ copy_ops_include() {
         if [ -d "$subdir/op_kernel" ]; then
             cp -rf "$subdir/op_kernel/"* "$dst_dir/op_kernel/"
         fi
-        # SoC variants with a shared ACLNN ABI use the common op_api.
         local api_dir="$subdir/op_api"
-        if [[ ! -d "$api_dir" && "$name" == *_arch35 ]]; then
+        if [[ "$name" == *_arch35 && ! -d "$api_dir" ]]; then
+            case "$name" in
+                afd_async_dispatch_*_arch35|afd_async_combine_*_arch35)
+                    echo "ERROR: missing UMDK registered-buffer ACLNN sources: $api_dir" >&2
+                    return 1 ;;
+            esac
             api_dir="$src_dir/${name%_arch35}/op_api"
             if [[ ! -d "$api_dir" ]]; then
                 echo "ERROR: shared ACLNN sources missing: $api_dir" >&2
