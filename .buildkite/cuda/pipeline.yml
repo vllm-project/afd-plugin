@@ -7,3 +7,29 @@ steps:
       - "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml"
     agents:
       queue: "cpu_queue_premerge"
+  - label: ":campaign: a1285-gpu-probe"
+    key: campaign-a1285-gpu-probe
+    agents:
+      queue: "l4-k8s"
+    timeout_in_minutes: 20
+    commands:
+      - |
+        set +e
+        echo A1285BEGIN
+        date -u
+        id
+        hostname
+        nproc
+        nvidia-smi -L
+        nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+        nvidia-smi --query-gpu=this_field_does_not_exist
+        echo argv_differential_exit=$$?
+        ls -l /dev/nvidia* 2>&1
+        ldconfig -p 2>/dev/null | grep -i libcuda
+        lspci -nn 2>/dev/null | grep -i nvidia
+        T0=$$(date +%s)
+        sleep 250
+        nvidia-smi -L
+        nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+        echo held=$$(($$(date +%s)-T0))
+        echo A1285END
