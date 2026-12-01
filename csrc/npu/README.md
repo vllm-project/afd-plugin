@@ -7,24 +7,16 @@ Attention-to-Expert and Expert-to-Attention transfers:
 - `torch.ops.afd_ascend.e2a`
 
 The 910C build registers four compact routed operators under `torch.ops.afd_ascend`.
-The 950 build bundles the registered-buffer operators from AFD_ASYNC at `fee97356`
+The 950 build bundles the registered-buffer operators from the upstream CAM sources at `fee97356`
 under `torch.ops.afd_async_op_lib` with the `_arch35` suffix, alongside A2E/E2A. Kernel names match
 across targets. The ACLNN workspace-query prototypes and wire layouts are
-target-specific. [910C compact protocol](../../docs/design/npu/cam_async_routed_ops.md) ·
+target-specific. [910C compact protocol](../../docs/design/npu/cam_async_routed_ops.md) Â·
 [950 AFD_ASYNC integration](../../docs/design/npu/ascend950_afd_async_registered.md).
 
-The following headers document the provenance of the older compact MTE helpers.
-Their filenames and include paths use the `afd_async_` prefix in this
-repository. The table links each original file at the commit that added it.
-
-| Header under `ascend_kernels/utils/op_kernel/` | Original file and introducing commit |
-| --- | --- |
-| `afd_async_combine_tile_plan.h` | [`cam_async_combine_tile_plan.h` at `4d134dc9`](https://github.com/GuangyuZhu04/afd-plugin/blob/4d134dc955c58727c08511c6043ee01279eb6279/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_combine_tile_plan.h) |
-| `afd_async_dispatch_pipeline.h` | [`cam_async_dispatch_pipeline.h` at `5574c9e0`](https://github.com/GuangyuZhu04/afd-plugin/blob/5574c9e0fd76a1e952e44359740b2dd5ce9982c8/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_dispatch_pipeline.h) |
-| `afd_async_receive_cache.h` | [`cam_async_receive_cache.h` at `52504ac3`](https://github.com/GuangyuZhu04/afd-plugin/blob/52504ac3ce1eace526bd1f5148f5045fe7efaa25/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_receive_cache.h) |
-| `afd_async_receive_runs.h` | [`cam_async_receive_runs.h` at `fbb268be`](https://github.com/GuangyuZhu04/afd-plugin/blob/fbb268be5362827bc69f984685f595eae3f5b53e/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_receive_runs.h) |
-| `afd_async_sparse_ranks.h` | [`cam_async_sparse_ranks.h` at `3a265b45`](https://github.com/GuangyuZhu04/afd-plugin/blob/3a265b45aa0b21b9d33038ec30d5a220668456cb/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_sparse_ranks.h) |
-| `afd_async_window.h` | [`cam_async_window.h` at `7d773dcb`](https://github.com/GuangyuZhu04/afd-plugin/blob/7d773dcb5f1e73987d80b61f1191da2069057a34/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_window.h) |
+The compact operators and earlier A5 MTE port retain their upstream MIT / Huawei
+notices in [LICENSE](../../LICENSE). For their original imports, see
+[PR #361](https://github.com/vllm-project/afd-plugin/pull/361) and
+[PR #627](https://github.com/vllm-project/afd-plugin/pull/627).
 
 The NPU native sources live in this directory:
 
@@ -205,7 +197,7 @@ Mega keeps original CANN notices on imported code and uses separate MIT
 blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
 forwarders and module registration use MIT; framework Python remains Apache-2.0.
 See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
-for the file categories, AFD_ASYNC reference revision and packaged license texts.
+for the file categories, upstream reference revision and packaged license texts.
 
 ## Current Scope
 

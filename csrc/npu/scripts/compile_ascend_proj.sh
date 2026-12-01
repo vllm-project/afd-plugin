@@ -171,7 +171,7 @@ build_ascend_proj() {
     fi
     cmake -S . -B build_out --preset=default "${generator_args[@]}" -DCMAKE_BUILD_TYPE="$build_type"
 
-    # ### PATCH START: build-local SDK format/OPC adaptation from AFD_ASYNC 7d25107
+    # ### PATCH START: build-local SDK format/OPC adaptation from upstream commit 7d25107
     # Preserve SDK validation: only add the FP4 weight format to a local copy.
     if [ -d mega_utils ]; then
         python3 - <<'PYBUILD'
@@ -211,7 +211,7 @@ for make in Path("build_out/op_kernel/CMakeFiles").rglob("build.make"):
         make.write_text(updated)
 PYBUILD
     fi
-    # ### PATCH END: build-local SDK format/OPC adaptation from AFD_ASYNC 7d25107
+    # ### PATCH END: build-local SDK format/OPC adaptation from upstream commit 7d25107
 
 
     # Build parallelism: configurable through AFD_BUILD_JOBS, default 8

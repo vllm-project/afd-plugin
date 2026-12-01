@@ -114,9 +114,8 @@ Unknown fields fail in the selected connector parser.
 
 The common `afd_process_group_timeout_s` defaults to 120 seconds and controls
 AFD rendezvous. `hccl_buffer_size` sizes connector-owned HCCL domains in MB;
-it does not resize unrelated vLLM groups. For Async CAM, also set
-`HCCL_BUFFSIZE` to the same size because native host tiling reads the process
-environment rather than querying the allocated domain.
+for Async CAM window alignment with `HCCL_BUFFSIZE`, see
+[communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
 The common `compute_gate_on_attention` field remains on `AFDConfig` and is the
 model-routing selector. CUDA P2P supports both values; DeepEP M2N requires
@@ -340,16 +339,12 @@ stages, native publish/combine, status/idle/source state and quiet/drain/stopped
 Mega's fused FFN operation owns its receive/compute/send transaction; the public
 FFN receive/send methods reject Pull use.
 
-Worker admission owns role DP x TP and static expert divisibility. The
-connector maps actual role/world ranks after that admission; the factory
-validates explicitly supplied `AFDConfig` before construction. Feature admission
-owns Attention TP matching and Push/Pull dispatch envelopes. FULL transport
-agreement supplies the common envelope/TP, so Startup adds only the uint16
-source-row bound and retains its existing validated barrier. Local MRV2 and
-static capacity checks are not repeated during negotiation. Payloads, FIFO
-order and Pull status still need their own changing-state checks.
-Follow the [validation placement rules](plugin_boundary.md#adding-or-moving-a-check)
-when changing checks at these boundaries.
+Worker/feature admission follows
+[validation ownership](plugin_boundary.md#adding-or-moving-a-check): the
+factory validates explicitly supplied `AFDConfig`, connectors map role/world
+ranks after admission, FULL Startup adds only the uint16 source-row bound on
+top of negotiated envelopes, and payloads, FIFO order, and Pull status keep
+their per-step changing-state checks.
 
 The four public transfer methods still enter through the connector. The existing
 `AFDAsyncTransferState` definition stays at its original import path;
@@ -454,5 +449,5 @@ Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.m
 [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P guide](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md),
-[CAM async Mega (A5) notes](../../npu/MEGA_EAGER.md), and
+[CAM async Mega (A5) guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md), and
 [connector overview](../../../afd_plugin/connectors/README.md).
