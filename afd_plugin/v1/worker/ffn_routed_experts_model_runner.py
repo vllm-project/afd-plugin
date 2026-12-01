@@ -87,7 +87,6 @@ def local_experts_from_vllm(routed_experts: RoutedExperts) -> FFNLocalExperts:
     FusedMoE layout (``select_routed_moe_backend``); checked here because a
     reordered layout keeps dtypes and shapes.
     """
-    # The connector's executor runs SiLU-and-mul without a clamp.
     if routed_experts.swiglu_limit is not None:
         raise RuntimeError(
             "the routed-experts connector runs SiLU without a clamp; these "

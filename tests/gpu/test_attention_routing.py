@@ -348,13 +348,6 @@ def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
         )
 
 
-class _NoAttention(nn.Module):
-    """Stands in for V4's SM90-only attention, which the MoE parity skips."""
-
-    def __init__(self, *_args, **_kwargs) -> None:
-        super().__init__()
-
-
 def _with_hash_table(moe: nn.Module) -> nn.Module:
     """Route token ``t`` of a hash layer to experts ``t, t + 1`` (mod E)."""
     table = moe.gate.tid2eid
@@ -369,7 +362,7 @@ def _with_hash_table(moe: nn.Module) -> nn.Module:
 def _check_deepseek_v4_attention_moe_parity(vllm_config: VllmConfig) -> None:
     hf_config = vllm_config.model_config.hf_config
     # V4's FlashMLA attention needs SM90; the parity covers the MoE block.
-    deepseek_v4_native._select_dsv4_attn_cls = lambda _config: _NoAttention
+    deepseek_v4_native._select_dsv4_attn_cls = lambda _config: nn.Identity
     deepseek_v4_adapter.afd_v4_attention_cls = lambda attn_cls: attn_cls
     vllm_config.additional_config["afd"] = {
         "role": "attention",

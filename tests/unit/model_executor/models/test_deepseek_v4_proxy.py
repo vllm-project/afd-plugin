@@ -20,10 +20,7 @@ from vllm.model_executor.layers.fused_moe.runner import (  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
-from tests.unit.fakes.connector import (  # noqa: E402
-    ProxyConnector,
-    install_proxy_context,
-)
+from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 HIDDEN_SIZE = 8
@@ -34,26 +31,6 @@ ROUTED_SCALING_FACTOR = 1.5
 class _FakeAttention(nn.Module):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__()
-
-
-class _RecordingSharedExperts(nn.Module):
-    """vLLM's shared-expert MLP, recording its inputs and contributing nothing."""
-
-    def __init__(self, *_args, **_kwargs) -> None:
-        super().__init__()
-        self.inputs: list = []
-
-    def forward(self, hidden_states):
-        self.inputs.append(hidden_states)
-        return torch.zeros_like(hidden_states)
-
-
-class _CombineConnector(ProxyConnector):
-    """Combine fills the buffer it is given, as DeepEP M2N does."""
-
-    def recv_ffn_output(self, *, ref_tensor, ubatch_idx, context=None):
-        self.events.append(("recv", ref_tensor, ubatch_idx))
-        return ref_tensor.fill_(1.0)
 
 
 def _attention_layer(
@@ -218,10 +195,16 @@ def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
     token ids; it runs only the routed experts.
     """
     events: list[tuple] = []
-    install_proxy_context(monkeypatch, events).connector = _CombineConnector(events)
-    monkeypatch.setattr(adapter.native, "DeepseekV4MLP", _RecordingSharedExperts)
+    install_proxy_context(monkeypatch, events)
     moe = _attention_layer(monkeypatch, layer_idx, connector=DEEPEP_M2N_CONNECTOR).ffn
     runner = moe.experts
+    shared_inputs: list = []
+
+    def shared_experts(states):
+        shared_inputs.append(states)
+        return torch.zeros_like(states)
+
+    monkeypatch.setattr(moe.shared_experts, "forward", shared_experts)
     # vLLM's MoE custom op, gate GEMM and top-k kernel run only on CUDA: call
     # the runner's _forward_impl directly, without DP metadata, skip the gate
     # GEMM and route by fixed routes.
@@ -261,26 +244,21 @@ def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
     assert send_kwargs.keys() == {"topk_ids", "topk_weights"}
     assert send_kwargs["topk_ids"] is topk_ids
     assert send_kwargs["topk_weights"] is topk_weights
-    (shared_input,) = moe.shared_experts.inputs
+    (shared_input,) = shared_inputs
     assert torch.equal(shared_input, hidden_states)
 
 
 def test_v4_ffn_model_hands_each_layer_routed_experts_to_the_runner():
     """Why: under DeepEP M2N the FFN runs only these experts, from the native
     block vLLM loaded."""
-    routed = [object(), object()]
+    routed = object()
     model = object.__new__(adapter.AFDDeepseekV4Model)
     nn.Module.__init__(model)
-    model.layers = [
-        SimpleNamespace(ffn=SimpleNamespace(experts=SimpleNamespace(routed_experts=r)))
-        for r in routed
-    ]
+    experts = SimpleNamespace(routed_experts=routed)
+    model.layers = [None, SimpleNamespace(ffn=SimpleNamespace(experts=experts))]
     causal_lm = SimpleNamespace(model=model)
 
-    assert [
-        adapter.AFDDeepseekV4ForCausalLM.get_routed_experts(causal_lm, layer_idx)
-        for layer_idx in range(len(routed))
-    ] == routed
+    assert adapter.AFDDeepseekV4ForCausalLM.get_routed_experts(causal_lm, 1) is routed
 
 
 def test_v4_ffn_compute_rejects_attention_role_before_input_ids(monkeypatch):

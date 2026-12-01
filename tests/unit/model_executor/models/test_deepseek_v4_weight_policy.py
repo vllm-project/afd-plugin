@@ -12,6 +12,7 @@ pytest.importorskip("vllm")
 
 from vllm.models.deepseek_v4.nvidia import model as native  # noqa: E402
 
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.models.deepseek_v4 import (  # noqa: E402
     AFDDeepseekV4ForCausalLM,
     _checkpoint_weight_roles,
@@ -81,10 +82,11 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
 
 
 @pytest.mark.parametrize(
-    ("role", "expected_names"),
+    ("role", "connector", "expected_names"),
     [
         (
             "attention",
+            "P2pNcclAFDConnector",
             [
                 "layers.0.attn.fused_wqa_wkv.weight",
                 "layers.0.hc_ffn_fn",
@@ -94,8 +96,21 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
         ),
         (
             "ffn",
+            "P2pNcclAFDConnector",
             [
                 "layers.0.ffn.gate.weight",
+                "embed.weight",
+            ],
+        ),
+        # DeepEP M2N routes on Attention, so Attention loads the gate too.
+        (
+            "attention",
+            DEEPEP_M2N_CONNECTOR,
+            [
+                "layers.0.attn.fused_wqa_wkv.weight",
+                "layers.0.hc_ffn_fn",
+                "layers.0.ffn.gate.weight",
+                "model.hc_head_fn",
                 "embed.weight",
             ],
         ),
@@ -104,6 +119,7 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
 def test_v4_load_weights_filters_raw_checkpoint_names_once(
     monkeypatch,
     role,
+    connector,
     expected_names,
 ):
     names = [
@@ -129,9 +145,7 @@ def test_v4_load_weights_filters_raw_checkpoint_names_once(
     )
     model = object.__new__(AFDDeepseekV4ForCausalLM)
     object.__setattr__(model, "afd_role", role)
-    object.__setattr__(
-        model, "afd_config", SimpleNamespace(connector="P2pNcclAFDConnector")
-    )
+    object.__setattr__(model, "afd_config", SimpleNamespace(connector=connector))
 
     result = model.load_weights(weights)
 

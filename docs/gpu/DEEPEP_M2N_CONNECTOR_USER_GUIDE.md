@@ -32,9 +32,8 @@ Supported models:
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
 - DeepSeek-V4 (`DeepseekV4ForCausalLM`), Attention side only, at Attention
-  TP 1. Attention runs the gate, routing the hash layers by token ID, and the
-  shared experts. The FFN rejects V4's experts at startup, because the
-  executor runs neither their MXFP4 weights nor their SwiGLU clamp yet.
+  TP 1. Attention runs the gate and the shared experts; the FFN rejects V4's
+  MXFP4 experts and SwiGLU clamp at startup.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -384,8 +383,7 @@ constructs no vLLM Worker; see the
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO. DeepSeek-V4's FFN side is not
-  supported yet.
+  text-only Qwen3.5/Qwen3.6 MoE without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

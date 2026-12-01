@@ -237,15 +237,12 @@ send/yield/receive
 ordering. mHC broadcast-weight finalization delegates to the native model on
 Attention; the FFN role skips it because it owns no mHC parameters.
 
-Over DeepEP M2N, Attention keeps the gate, with the hash table of the hash
-layers, and the shared experts. vLLM's runner routes on Attention, by token
-ID on the hash layers, and its router scales the top-k weights, as native.
-The weightless routed experts send the top-k IDs and weights, without the
-token IDs, and the shared experts run while the routes are in flight. FFN
-keeps the full native block, whose gate and shared experts load on both roles
-but stay unused there. Attention TP must be 1, because AFD keeps V4's sequence
-parallelism off. The M2N FFN executor runs neither V4's MXFP4 experts nor its
-SwiGLU clamp yet, so the FFN rejects V4's experts at startup.
+Over DeepEP M2N, Attention keeps the gate, including the hash table, and the
+shared experts: vLLM's runner routes the hash layers by token ID, its router
+scales the top-k weights as native, and the routes replace the token IDs in
+the send. Attention TP must be 1, because AFD keeps V4's sequence parallelism
+off. The M2N FFN executor runs neither V4's MXFP4 experts nor its SwiGLU
+clamp yet, so the FFN rejects them at startup.
 
 Role-aware weight filtering keeps layer `.ffn` parameters on FFN (over DeepEP
 M2N, the gate and the shared experts on both roles) and all other layer-local

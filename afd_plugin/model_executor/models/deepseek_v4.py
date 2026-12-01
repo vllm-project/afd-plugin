@@ -48,9 +48,8 @@ def _checkpoint_weight_roles(
 ) -> frozenset[str]:
     """Classify a native DeepSeek-V4 checkpoint path by execution owner.
 
-    With ``routes_on_attention`` the gate and the shared experts go to both
-    roles: Attention runs them; FFN's native block needs them but never runs
-    them.
+    With ``routes_on_attention`` the gate and the shared experts load on both
+    roles: FFN's native block holds them, but only Attention runs them.
     """
     if name in {
         "hc_head_fn",
