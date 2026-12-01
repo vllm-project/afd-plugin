@@ -406,9 +406,15 @@ own native operator handles,
 workspace, zero bias and layer maps. There is no execution layer beneath the
 ModelRunner and no access to private model parameters from compute.
 
-Mega consumes the exported tensors independently of Layered. It prepares its
+The native Mega executor (`AsyncCAMMegaExecutor`, the `native_mc2:`
+negotiation path inside `NativeCAMComputeBackend`) consumes the exported
+`QuantizedExpertWeights` independently of Layered. It prepares its
 workspace before startup negotiation and binds live `comm_args` and the group
-name after connector initialization, before warmup/capture. Binding failures
+name after connector initialization, before warmup/capture
+(`bind_communication()`); this is the native MC2 communication surface, not
+the MegaFFN service binding described in
+[Optional MegaFFN Service Graph binding](#optional-megaffn-service-graph-binding).
+Binding failures
 are published through Startup and retain resources. Negotiation preserves the
 existing signature format, including `native_mc2:` and the W8A8 zero-bias layout;
 W8A8 Mega does not allocate Layered's unused zero bias. Eager/FULL transaction,
@@ -560,10 +566,19 @@ open in [#88](https://github.com/JiusiServe/afd-plugin/issues/88) and
 The MegaFFN compute backend lives behind the `FFNComputeBackend` factory
 (`afd_plugin/v1/worker/npu/ffn_compute_backend.py`), selected with
 `ffn_compute_backend=mega_ffn` next to the unchanged `native` backend. Both
-backends consume the model's standardized `ExpertWeightBundle` export and
-convert it with their own kernels; the runner holds no per-backend branches.
+backends implement the same `FFNComputeBackend` interface — build, signed
+admission, transaction execution and lifecycle — but their weight inputs
+are deliberately not unified: `NativeCAMComputeBackend` consumes
+`QuantizedExpertWeights` (dynamic-quant W4A8/W8A8, exported through
+`FFNModel.get_quantized_expert_weights()`), while `MegaFFNServiceBackend`
+consumes `ExpertWeightBundle` exports (BF16 or MXFP4_E8M0, exported through
+`FFNModel.get_expert_weight_bundles()`). Each backend converts its own
+weight format with its own kernels; the runner holds no per-backend
+branches.
 
-The MegaFFN backend builds inside the graph-startup negotiation try of
+The MegaFFN call chain is `Connector.prepare_megaffn_service()` →
+`MegaFFNServiceBinding` → `MegaFFNServiceBackend` → `MegaFfnRunner`. The
+backend builds inside the graph-startup negotiation try of
 `initialize_afd_connector()`, before formal connector initialization: the
 connector supplies a `MegaFFNServiceBinding` (communication windows, layer
 directory, group name, TopK and receive rank) through its
@@ -574,6 +589,17 @@ retains its resources for shutdown diagnostics. A programmatic harness or the
 FaaS attach path may instead pre-build explicitly via
 `AsyncNPUFFNModelRunner._initialize_compute_backend()` before CAM startup;
 re-entry then only revalidates the layer directory.
+
+This service binding is a different mechanism from the native Mega
+executor's `comm_args`, and the two must not be conflated. The native
+`AsyncCAMMegaExecutor` (the `native_mc2:` negotiation path inside
+`NativeCAMComputeBackend`) binds the connector's live `comm_args` tensor
+and group name after connector initialization, before warmup/capture
+(`bind_communication()`), and runs MC2 communication operators inside the
+runner's transaction. The MegaFFN `MegaFFNServiceBinding` is instead
+prepared before formal connector initialization and stays opaque to AFD:
+its service graph owns DispatchRecv/CombineSend internally, so the F-side
+transaction only calls `submit_service()`.
 
 The build passes loaded BF16 W13/W2 matrices (or MXFP4 matrices with E8M0
 scales) to MegaKernel's `build_service_weights`, which constructs its

@@ -5,10 +5,13 @@
 The runner owns model loading, connector startup and graph capture; which
 FFN implementation computes routed experts is a separate, explicit choice
 (``ffn_compute_backend``): the native CAM layered/MC2 executors or the
-MegaFFN persistent service graph. Backends receive standardized
-:class:`ExpertWeightBundle` exports from the loaded models and convert them
-with their own kernels, so no backend understands DeepSeek/DSpark model
-internals and the runner holds no per-backend branches.
+MegaFFN persistent service graph. Backends share one interface but keep
+their own weight contracts: the native executors receive standardized
+:class:`QuantizedExpertWeights` (dynamic-quant W4A8/W8A8), the MegaFFN
+service receives :class:`ExpertWeightBundle` exports (BF16 or MXFP4_E8M0).
+Each converts them with its own kernels, so no backend understands
+DeepSeek/DSpark model internals and the runner holds no per-backend
+branches.
 """
 
 from __future__ import annotations

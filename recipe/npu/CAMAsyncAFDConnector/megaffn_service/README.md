@@ -8,7 +8,8 @@ Attention、Router、权重加载、Quant、GMM 和 Persistent 执行均为真�
 
 ## 系统架构与接入位置
 
-装配链：**Loaded Model → ExpertWeightBundle → FFNComputeBackend 工厂 →
+装配链：**Loaded Model → 权重导出（Native: QuantizedExpertWeights /
+MegaFFN: ExpertWeightBundle）→ FFNComputeBackend 工厂 →
 Native / MegaFFN 后端 → MegaFfnRunner → WeightBank → Persistent**。
 
 ```mermaid
@@ -21,7 +22,7 @@ flowchart TB
   end
   subgraph FH[F Host]
     Load[Loaded Model: vLLM target / optional draft 权重加载]
-    Load --> Bundle[ExpertWeightBundle 统一导出 / 校验]
+    Load --> Bundle["权重导出 / 校验 (Native: QuantizedExpertWeights / MegaFFN: ExpertWeightBundle)"]
     Bundle --> Factory["FFNComputeBackend 工厂 (ffn_compute_backend=native / mega_ffn)"]
     Factory --> Native[Native 后端: Layered/MC2 GMM]
     Factory --> Mega[MegaFFNServiceBackend: 绑定 / build_service_weights]
@@ -47,7 +48,10 @@ flowchart TB
 ```
 
 - `afd_plugin/v1/worker/npu/ffn_compute_backend.py`：`FFNComputeBackend` 工厂。
-  两个后端都只消费模型侧导出的 `ExpertWeightBundle`，各自用自己的算子换算，
+  两个后端共享同一 Backend 接口（构建 / 事务执行 / 生命周期），但权重格式不强行
+  统一：Native 后端消费 `QuantizedExpertWeights`（动态量化 W4A8/W8A8，
+  `get_quantized_expert_weights()`），MegaFFN 后端消费 `ExpertWeightBundle`
+  （BF16 / MXFP4_E8M0，`get_expert_weight_bundles()`），各自用自己的算子换算，
   Runner 不持有按后端分支的代码。
 - `afd_plugin/v1/worker/npu/async_ffn_model_runner.py`：MegaFFN 后端构建发生在
   `initialize_afd_connector()` 的启动协商 try 内、正式 Connector 初始化之前；

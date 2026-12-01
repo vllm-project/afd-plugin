@@ -210,13 +210,29 @@ ExpertWeightFormat = Literal["BF16", "MXFP4_E8M0"]
 """Routed-expert export formats understood by FFN compute backends.
 
 ``BF16`` stores unpacked matrices ``w13=[E, H, 2I]`` / ``w2=[E, I, H]`` with
-no scales. ``MXFP4_E8M0`` stores nibble-packed uint8 weights
-``w13=[E, 2I, H/2]`` / ``w2=[E, H, I/2]`` with E8M0 group-32 uint8 scales
-``w13_scale=[E, 2I, H/32]`` / ``w2_scale=[E, H, I/32]``. Dynamic-quant GMM
-layouts (W4A8 INT32-packed, W8A8 INT8 weights with FP32 scales) are
-native-executor inputs and must never be exported as bundles; their dtypes
-are rejected explicitly so an INT8 W8A8 tensor cannot be misread as packed
-MXFP4.
+no scales. ``MXFP4_E8M0`` stores nibble-packed uint8 weights with E8M0
+group-32 scales, and reaches the bundle in either of two layouts the
+MegaKernel packer accepts (verified against
+``blockrt/models/mega_ffn/weight_loader.py: _expand_mxfp4``):
+
+- ND canonical: ``w13=[E, 2I, H/2]`` / ``w2=[E, H, I/2]`` with 3-D scales
+  ``w13_scale=[E, 2I, H/32]`` / ``w2_scale=[E, H, I/32]``.
+- Ascend post-load: vLLM-Ascend's ``process_weights_after_loading`` casts
+  the experts to FRACTAL_NZ and transposes, so ``w13=[E, H/2, 2I]`` /
+  ``w2=[E, I/2, H]`` arrive with paired 4-D scales
+  ``w13_scale=[E, H/64, 2I, 2]`` / ``w2_scale=[E, I/64, H, 2]``. The packer
+  transposes and format-casts this form itself before the exact
+  MXFP4→MXFP8 expansion; no scale value is re-encoded.
+
+The E8M0 scale byte arrives either as raw uint8 or as torch's
+``float8_e8m0fnu`` (the same exponent byte); the producer exports the
+zero-copy ``view(torch.uint8)``. Bundle validation therefore checks
+dtypes, the expert axis and rank — never the dimension order, because the
+load pipeline is free to choose between the layouts above and the packer
+owns that layout contract. Dynamic-quant GMM layouts (W4A8 INT32-packed,
+W8A8 INT8 weights with FP32 scales) are native-executor inputs and must
+never be exported as bundles; their dtypes are rejected explicitly so an
+INT8 W8A8 tensor cannot be misread as packed MXFP4.
 """
 
 
