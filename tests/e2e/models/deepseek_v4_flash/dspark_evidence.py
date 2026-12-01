@@ -21,6 +21,10 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
     CAM_LAYER_INDEX,
 )
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
+from afd_plugin.v1.worker.npu.ffn_compute_backend import (
+    MegaFFNServiceBackend,
+    NativeCAMComputeBackend,
+)
 from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
 
 if TYPE_CHECKING:
@@ -34,9 +38,17 @@ def snapshot(runner) -> dict:
     executor = None
     execution = "uninitialized"
     if is_ffn:
-        executor = runner._mega_executor or runner._layered_executor
-        if executor is not None:
-            execution = "mega" if runner._mega_executor is not None else "layered"
+        backend = runner.compute_backend
+        if isinstance(backend, MegaFFNServiceBackend):
+            # The persistent service backend exposes the layer set directly.
+            execution = "mega_ffn"
+            executor = backend
+        elif isinstance(backend, NativeCAMComputeBackend):
+            executor = backend._mega_executor or backend._layered_executor
+            if executor is not None:
+                execution = (
+                    "mega" if backend._mega_executor is not None else "layered"
+                )
     draft = runner.draft_model if is_ffn else runner.speculator.model
     if draft is None:
         return {

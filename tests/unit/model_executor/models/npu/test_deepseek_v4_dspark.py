@@ -9,6 +9,7 @@ pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
 import torch  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from vllm.config.compilation import CompilationMode  # noqa: E402
 
 from afd_plugin.model_executor.models.npu import deepseek_v4_dspark  # noqa: E402
@@ -85,23 +86,55 @@ def test_dspark_loader_streams_only_role_owned_weights(
             assert loaded[0][1] is weight
 
 
-def test_dspark_mxfp_export_uses_loaded_layer_ids(eager_role_model, monkeypatch):
+def test_dspark_expert_bundle_export_uses_loaded_layer_ids(
+    eager_role_model, monkeypatch
+):
+    E, H, I = 2, 8, 4
+
     class MoE(torch.nn.Module):
-        pass
+        def __init__(self):
+            super().__init__()
+            self.experts = SimpleNamespace(
+                routed_experts=SimpleNamespace(
+                    w13_weight=torch.zeros(E, H, 2 * I, dtype=torch.bfloat16),
+                    w2_weight=torch.zeros(E, I, H, dtype=torch.bfloat16),
+                    dynamic_eplb=False,
+                    activation=SimpleNamespace(value="silu"),
+                ),
+                _shared_experts=None,
+                moe_config=SimpleNamespace(
+                    swiglu_limit=None,
+                    swiglu_alpha=1,
+                    swiglu_beta=0,
+                    activation_situ_beta=None,
+                    activation_situ_linear_beta=None,
+                ),
+            )
 
     class Decoder(torch.nn.Module):
-        def __init__(self, index):
+        def __init__(self, index, scaling):
             super().__init__()
             self.layer_idx = index
+            self.routed_scaling_factor = scaling
             self.mlp = MoE()
 
     monkeypatch.setattr(deepseek_v4_dspark, "AFDDeepseekV4DecoderLayer", Decoder)
     monkeypatch.setattr(deepseek_v4_dspark.native, "DeepseekV4MoE", MoE)
     eager_role_model.model.layers = torch.nn.ModuleDict(
-        {str(i): Decoder(i) for i in (43, 44, 45)}
+        {str(i): Decoder(i, 2.5) for i in (43, 44, 45)}
     )
-    exported = eager_role_model.get_mxfp_expert_layers()
-    assert tuple(exported) == eager_role_model.get_experts_layer_indices()
-    assert all(
-        exported[i] is eager_role_model.model.layers[str(i)].mlp for i in exported
+    bundles = eager_role_model.get_expert_weight_bundles()
+    assert tuple(bundles) == eager_role_model.get_experts_layer_indices()
+    for layer, bundle in bundles.items():
+        assert bundle.layer_idx == layer
+        assert bundle.quant_format == "BF16"
+        assert bundle.geometry() == (E, H, I)
+        assert bundle.activation == "silu"
+        assert bundle.routed_scaling_factor == 2.5
+        assert not bundle.shared_experts and not bundle.dynamic_eplb
+    # The exported directory stays backend-consumable as one homogeneous set.
+    from afd_plugin.model_executor.ffn.npu.expert_weights import (
+        validate_expert_weight_bundles,
     )
+
+    assert tuple(validate_expert_weight_bundles(bundles)) == tuple(bundles)

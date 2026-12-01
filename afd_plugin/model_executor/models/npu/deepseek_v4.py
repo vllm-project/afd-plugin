@@ -58,7 +58,10 @@ if TYPE_CHECKING:
         AscendW4A8DynamicFusedMoEMethod,
     )
 
-    from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
+    from afd_plugin.model_executor.ffn.npu.expert_weights import (
+        ExpertWeightBundle,
+        QuantizedExpertWeights,
+    )
 
 
 def _refresh_ascend_fused_moe() -> None:
@@ -742,10 +745,26 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
     ) -> "tuple[list[QuantizedExpertWeights], str]":
         return _extract_quantized_expert_weights(self.model.layers)
 
-    def get_mxfp_expert_layers(self) -> dict[int, native.DeepseekV4MoE]:
-        """Return the native expert MLPs loaded by this FFN rank."""
+    def get_expert_weight_bundles(self) -> "dict[int, ExpertWeightBundle]":
+        """Export loaded routed experts as backend-agnostic bundles.
+
+        AFD owns this export: the bundle carries tensors plus MoE semantics
+        (activation, SwiGLU limits, routing scale, expert count) so compute
+        backends never need to understand DeepSeek model internals. Per-layer
+        export raises on unsupported weight formats; cross-layer homogeneity
+        is validated by the consuming backend, which sees Target and Draft
+        layers together.
+        """
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            expert_weight_bundle,
+        )
+
         return {
-            layer.layer_idx: layer.mlp
+            layer.layer_idx: expert_weight_bundle(
+                layer.layer_idx,
+                layer.mlp,
+                routed_scaling_factor=layer.routed_scaling_factor,
+            )
             for layer in self.model.layers
             if isinstance(layer, AFDDeepseekV4DecoderLayer)
             and isinstance(layer.mlp, native.DeepseekV4MoE)

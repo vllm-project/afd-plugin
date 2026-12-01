@@ -17,6 +17,9 @@ from afd_plugin.connectors.base import FFNExecutionSession  # noqa: E402
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import (  # noqa: E402
     AsyncNPUFFNModelRunner,
 )
+from afd_plugin.v1.worker.npu.ffn_compute_backend import (  # noqa: E402
+    NativeCAMComputeBackend,
+)
 
 
 @pytest.fixture
@@ -81,10 +84,16 @@ def session_harness(monkeypatch):
     connector.recv_attn_output = receive
     connector.send_ffn_output = send
     connector.ffn_session = FFNExecutionSession
+    backend = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
+    backend._layered_executor = execute
+    backend._mega_executor = None
+    backend._signature = "test-layered"
+    backend._connector = connector
+    backend._layer_ids = (0,)
     session = AsyncNPUFFNModelRunner.__new__(AsyncNPUFFNModelRunner)
     session.model = torch.nn.Linear(1, 1)
-    session._layered_executor = execute
-    session._mega_executor = None
+    session._compute_backend = backend
+    session._startup_error = None
     session.connector = connector
     session.session = connector.ffn_session()
     session._graph = None

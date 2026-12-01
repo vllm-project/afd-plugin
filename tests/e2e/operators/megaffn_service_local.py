@@ -28,10 +28,14 @@ from ffn_test_support.service_local import (
 )
 
 from afd_plugin.config import parse_afd_config
-from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
+from afd_plugin.connectors.npu.async_cam import (
+    CAMAsyncAFDConnector,
+    MegaFFNServiceBinding,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     resolve_ffn_mode,
 )
+from afd_plugin.model_executor.ffn.npu.expert_weights import expert_weight_bundle
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
@@ -42,6 +46,19 @@ class LocalServiceConnector(CAMAsyncAFDConnector):
     def init_afd_connector(self):
         self.graph_startup.mode = resolve_ffn_mode([self.graph_startup.plan])
         self._initialized = True
+
+    def prepare_megaffn_service(self, *, layer_ids, local_experts, device):
+        if self.topk != TOPK or self.num_routed_experts != local_experts:
+            raise ValueError("test fixture expert count / TopK mismatch")
+        self.owner = local.windows(torch, self.geometry, device)
+        return MegaFFNServiceBinding(
+            owner=self.owner,
+            config=self.service_config,
+            group_name="",
+            num_topk=TOPK,
+            recv_rank=0,
+            device=device,
+        )
 
     def recv_attn_output(self, *args, **kwargs):
         raise AssertionError("Service Graph must own DispatchRecv")
@@ -90,7 +107,7 @@ class LocalServiceConnector(CAMAsyncAFDConnector):
 
 def loaded_model(layer_ids, hidden, intermediate, device):
     """Deterministic BF16 post-load matrices, distinct for every layer/expert."""
-    layers = {}
+    bundles = {}
     for layer in layer_ids:
         w13 = (
             torch.stack(
@@ -116,7 +133,7 @@ def loaded_model(layer_ids, hidden, intermediate, device):
             .contiguous()
             .to(device)
         )
-        layers[layer] = SimpleNamespace(
+        moe = SimpleNamespace(
             experts=SimpleNamespace(
                 routed_experts=SimpleNamespace(
                     w13_weight=w13,
@@ -134,9 +151,10 @@ def loaded_model(layer_ids, hidden, intermediate, device):
                 ),
             )
         )
+        bundles[layer] = expert_weight_bundle(layer, moe, routed_scaling_factor=2.5)
     return SimpleNamespace(
         get_experts_layer_indices=lambda: layer_ids,
-        get_mxfp_expert_layers=lambda: layers,
+        get_expert_weight_bundles=lambda: bundles,
     )
 
 
@@ -184,15 +202,9 @@ def main():
         config.cache_config = SimpleNamespace(num_gpu_blocks=None)
         config.compilation_config.static_forward_context = {}
         connector = LocalServiceConnector(0, 0, config, parse_afd_config(config), 0)
-        connector.owner = local.windows(torch, geometry, device)
         connector.pending = None
-        runner = AsyncNPUFFNModelRunner(config, device, connector)
-        model = loaded_model(layer_ids, hidden, intermediate, device)
-        runner.attach_model(
-            model,
-            parameter_bytes=args.layers * LOCAL_EXPERTS * hidden * intermediate * 6,
-        )
-        service_config = CamServiceConfig(
+        connector.geometry = geometry
+        connector.service_config = CamServiceConfig(
             layer_ids=layer_ids,
             local_experts=LOCAL_EXPERTS,
             max_tokens=geometry.max_tokens,
@@ -205,18 +217,27 @@ def main():
             aicpu_core_counts=(2, 13, 13),
             batch_wait_ns=0,
         )
-        runner.build_megaffn_service(connector.owner, service_config, "")
-        service = runner._service_runner
-        bank = service.model.weights
+        runner = AsyncNPUFFNModelRunner(config, device, connector)
+        model = loaded_model(layer_ids, hidden, intermediate, device)
+        runner.attach_model(
+            model,
+            parameter_bytes=args.layers * LOCAL_EXPERTS * hidden * intermediate * 6,
+        )
+        # The shared assembly entry builds (and retains) the persistent service;
+        # the communication binding comes from connector.prepare_megaffn_service.
+        runner._initialize_compute_backend()
+        backend = runner.compute_backend
+        service = backend.service
+        bank = backend.service_weights
         local.validate_private_windows(connector.owner, bank)
         # Golden reads the original logical layer/expert, not Device-selected IDs.
         # Verify packing against original BF16 matrices separately from GMM.
         for slot, layer in enumerate(layer_ids):
-            routed = model.get_mxfp_expert_layers()[layer].experts.routed_experts
+            routed = model.get_expert_weight_bundles()[layer]
             for e in range(LOCAL_EXPERTS):
                 for packed, scales, source in (
-                    (bank.w13, bank.w13_scale, routed.w13_weight),
-                    (bank.w2, bank.w2_scale, routed.w2_weight),
+                    (bank.w13, bank.w13_scale, routed.w13),
+                    (bank.w2, bank.w2_scale, routed.w2),
                 ):
                     decoded = reference.dequantize_mx(
                         reference.unpack_nz(packed[slot * LOCAL_EXPERTS + e]),

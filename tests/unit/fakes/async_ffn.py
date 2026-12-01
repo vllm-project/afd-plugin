@@ -36,6 +36,16 @@ def load_async_modules(monkeypatch):
     npu = MagicMock()
     npu.get_stream_limit.return_value = {"cube_core_num": 24, "vector_core_num": 48}
     stub("torch", inference_mode=lambda: lambda function: function, npu=npu)
+    # Stable dtype tokens: the real expert_weights module compares tensor
+    # dtypes, and a fresh MagicMock per attribute access would never compare
+    # equal to itself across accesses on fake tensors.
+    torch = sys.modules["torch"]
+    torch.bfloat16 = "bfloat16"
+    torch.float32 = "float32"
+    torch.int8 = "int8"
+    torch.int32 = "int32"
+    torch.int64 = "int64"
+    torch.uint8 = "uint8"
     for name in (
         "torch.distributed",
         "torch.distributed.distributed_c10d",
@@ -50,7 +60,6 @@ def load_async_modules(monkeypatch):
         "afd_plugin.compat.npu.profiler",
         "afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered",
         "afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega",
-        "afd_plugin.model_executor.ffn.npu.expert_weights",
         "afd_plugin.v1.worker.ffn_metadata",
     ):
         stub(name)
@@ -61,9 +70,17 @@ def load_async_modules(monkeypatch):
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
     load_host_module(monkeypatch, "tests.unit.fakes.connector")
+    # The real weight contracts load under the stubbed torch so bundle
+    # validation runs for real; a stub would silently accept anything.
+    load_host_module(
+        monkeypatch, "afd_plugin.model_executor.ffn.npu.expert_weights"
+    )
     group = load_host_module(monkeypatch, "afd_plugin.distributed.afd_process_group")
     stub("afd_plugin.distributed", init_afd_process_group=group.init_afd_process_group)
     connector = load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam")
+    load_host_module(
+        monkeypatch, "afd_plugin.v1.worker.npu.ffn_compute_backend"
+    )
     runtime = load_host_module(
         monkeypatch, "afd_plugin.v1.worker.npu.async_ffn_model_runner"
     )
@@ -83,8 +100,9 @@ def fake_megaffn_service(monkeypatch, events):
         service.graph = object()
         service.model = SimpleNamespace(config=config, weights=weights)
 
-    def pack(args, matrices, rank_idx):
+    def pack(args, matrices, rank_idx=0, scales=None, **kwargs):
         service.loaded_matrices = matrices
+        service.loaded_scales = scales
         service.rank_idx = rank_idx
         return SimpleNamespace(
             hidden=args.hidden_size, intermediate=args.moe_intermediate_size
@@ -107,13 +125,26 @@ def fake_megaffn_service(monkeypatch, events):
 
 
 def service_model(device):
-    """Three BF16 expert layers at the loaded-model boundary."""
+    """Three BF16 expert layers exporting backend-standardized bundles.
+
+    Shapes follow the BF16 bundle contract: w13=[E, H, 2I], w2=[E, I, H]
+    with E=2, H=64, I=64. ``layers`` stays exposed so tests can mutate the
+    underlying MoE semantics (for example SwiGLU limits) before export.
+    """
+    from afd_plugin.model_executor.ffn.npu.expert_weights import (
+        expert_weight_bundle,
+    )
+
     layers = {
         layer: SimpleNamespace(
             experts=SimpleNamespace(
                 routed_experts=SimpleNamespace(
-                    w13_weight=SimpleNamespace(shape=(2, 64, 128), device=device),
-                    w2_weight=SimpleNamespace(shape=(2, 64, 64)),
+                    w13_weight=SimpleNamespace(
+                        shape=(2, 64, 128), device=device, dtype="bfloat16"
+                    ),
+                    w2_weight=SimpleNamespace(
+                        shape=(2, 64, 64), device=device, dtype="bfloat16"
+                    ),
                     dynamic_eplb=False,
                     activation=SimpleNamespace(value="silu"),
                 ),
@@ -129,7 +160,19 @@ def service_model(device):
         )
         for layer in (0, 1, 2)
     }
+
+    def bundles():
+        return {
+            layer: expert_weight_bundle(
+                layer,
+                experts,
+                routed_scaling_factor=2.5,
+            )
+            for layer, experts in layers.items()
+        }
+
     return SimpleNamespace(
+        layers=layers,
         get_experts_layer_indices=lambda: (0, 1, 2),
-        get_mxfp_expert_layers=lambda: layers,
+        get_expert_weight_bundles=bundles,
     )

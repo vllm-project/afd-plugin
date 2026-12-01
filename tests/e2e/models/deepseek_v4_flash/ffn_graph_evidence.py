@@ -22,7 +22,19 @@ from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunn
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
     AFDNPUAttentionModelRunnerV2,
 )
+from afd_plugin.v1.worker.npu.ffn_compute_backend import (
+    MegaFFNServiceBackend,
+    NativeCAMComputeBackend,
+)
 from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
+
+
+def runner_mega_executor(runner):
+    """Native mega executor selected by the runner's compute backend, if any."""
+    backend = runner.compute_backend
+    if isinstance(backend, NativeCAMComputeBackend):
+        return backend._mega_executor
+    return None
 
 
 def snapshot(runner) -> dict:
@@ -34,11 +46,12 @@ def snapshot(runner) -> dict:
         "transport_live": connector.is_initialized,
     }
     if isinstance(runner, AsyncNPUFFNModelRunner):
+        backend = runner.compute_backend
         execution = "uninitialized"
-        if runner._mega_executor is not None:
-            execution = "mega"
-        elif runner._layered_executor is not None:
-            execution = "layered"
+        if isinstance(backend, MegaFFNServiceBackend):
+            execution = "mega_ffn"
+        elif isinstance(backend, NativeCAMComputeBackend):
+            execution = "mega" if backend._mega_executor is not None else "layered"
         result.update(
             execution=execution,
             mode=runner.effective_mode,
@@ -126,9 +139,10 @@ def install_observers() -> None:
     def completed(self):
         result = complete(self)
         if result:
+            mega = runner_mega_executor(self)
             context = (
-                mega_context(self._mega_executor)
-                if self._mega_executor is not None
+                mega_context(mega)
+                if mega is not None
                 else self._graph_payload.context
             )
             observe(self.connector, context)
@@ -137,8 +151,9 @@ def install_observers() -> None:
     @wraps(initialize)
     def initialized(self):
         result = initialize(self)
-        if self._mega_executor is not None:
-            owners[self._mega_executor] = self.connector
+        mega = runner_mega_executor(self)
+        if mega is not None:
+            owners[mega] = self.connector
         return result
 
     @wraps(execute_mega)

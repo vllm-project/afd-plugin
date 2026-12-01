@@ -287,11 +287,19 @@ def test_runner_preserves_raw_context_and_chunk_capacity(monkeypatch):
         return torch.empty(8, 32, dtype=torch.bfloat16)
 
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    backend = sys.modules[
+        "afd_plugin.v1.worker.npu.ffn_compute_backend"
+    ]
+    native = backend.NativeCAMComputeBackend.__new__(backend.NativeCAMComputeBackend)
+    native._layered_executor = compute
+    native._mega_executor = None
+    native._signature = "layered"
+    native._connector = connector
+    native._layer_ids = (2, 5)
     runner.__dict__.update(
         model=object(),
         connector=connector,
-        _mega_executor=None,
-        _layered_executor=compute,
+        _compute_backend=native,
         layer_ids=(2, 5),
     )
     runner._ffn_forward_connector_driven()

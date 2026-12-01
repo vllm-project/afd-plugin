@@ -23,7 +23,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-    from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
+    from afd_plugin.model_executor.ffn.npu.expert_weights import (
+        ExpertWeightBundle,
+        QuantizedExpertWeights,
+    )
 
 
 class RoutedWeightOwner(Protocol):
@@ -46,6 +49,8 @@ class RoutedModelAdapter(Protocol):
     def layer_indices(self) -> tuple[int, ...]: ...
     @property
     def num_experts(self) -> int: ...
+    @property
+    def routed_scaling_factor(self) -> float: ...
     def estimated_parameter_bytes(self, local_experts: int) -> int: ...
     def local_sources(
         self, layer_index: int, owned: frozenset[int]
@@ -175,6 +180,36 @@ class CAMRoutedModel:
 
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
         return list(self.native_view), ""
+
+    def get_expert_weight_bundles(self) -> dict[int, "ExpertWeightBundle"]:
+        """Export loaded routed experts as backend-agnostic bundles.
+
+        The FaaS adapter shares the model-side bundle producer so vllm serve
+        and FaaS export identical contracts. This ModelSlim V4 checkpoint is
+        W4A8: the producer rejects that dynamic-quant layout, so the native
+        layered executor remains this adapter's only compute backend and a
+        MegaFFN selection fails fast with the producer's format error.
+        """
+        from types import SimpleNamespace
+
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            expert_weight_bundle,
+        )
+
+        owner = self.native_owner
+        return {
+            layer_index: expert_weight_bundle(
+                layer_index,
+                SimpleNamespace(
+                    routed_experts=owner.routed_experts(layer_index),
+                    moe_config=owner.routed_experts(layer_index).moe_config,
+                    # FaaS constructs no shared experts; they are rejected.
+                    _shared_experts=None,
+                ),
+                routed_scaling_factor=self.adapter.routed_scaling_factor,
+            )
+            for layer_index in self.adapter.layer_indices
+        }
 
     def compute_ffn_output(
         self,
