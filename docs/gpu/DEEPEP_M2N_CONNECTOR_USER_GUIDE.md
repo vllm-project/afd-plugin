@@ -83,8 +83,9 @@ role API in
 [`transport.py`](../../afd_plugin/connectors/gpu/deepep_m2n/transport.py);
 the connector keeps the stage plans, lane streams and experts. afdEP-comm
 ([`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py))
-is the default and only transport, and is imported only when the connector
-initializes.
+is the default; NIXL EP
+([`nixl_ep.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nixl_ep.py)) is the
+other. A transport is imported only when the connector initializes.
 
 ### Control plane
 
@@ -148,6 +149,10 @@ The connector needs three components in addition to the plugin and vLLM:
      python -m afdep doctor --build
    ```
 
+   With `transport: nixl_ep`, NIXL EP takes afdEP-comm's place: a NIXL
+   build whose `nixl.runtime.ep` has AFD mode (AFD roles and slots). Tested
+   within one NVLink domain.
+
 2. **DeepGEMM**, required by the default `deepgemm` expert backend. The
    connector uses the copy bundled in the vLLM wheel
    (`vllm.third_party.deep_gemm`). Every vLLM `v0.34.0` CUDA build ships it,
@@ -202,11 +207,11 @@ Unknown keys are rejected. All keys are optional.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm) or `"nixl_ep"` (NIXL EP; `num_sms`, `num_qps` and the `network` settings are validated but not passed to NIXL). Must match on both roles; the handshake rejects ranks that disagree. |
 | `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). The FFN must load matching expert weights: BF16 weights for `bf16`, block-128 FP8 weights (for example an FP8 checkpoint with `weight_block_size=[128, 128]`) for `fp8_block128_fp32`. |
 | `expert_backend` | `str` | `"deepgemm"` | `"deepgemm"` (DeepGEMM grouped GEMMs) or `"fused_experts"` (vLLM `fused_experts`, a reference path). |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
-| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
+| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport lane each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
 | `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
 | `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
@@ -367,7 +372,9 @@ constructs no vLLM Worker; see the
   [`tests/unit/connectors/test_deepep_m2n_connector.py`](../../tests/unit/connectors/test_deepep_m2n_connector.py)
   runs against a fake afdEP module when afdEP-comm is not installed;
   [`test_deepep_m2n_layout.py`](../../tests/unit/connectors/test_deepep_m2n_layout.py)
-  checks the placement table above.
+  checks the placement table above;
+  [`test_deepep_m2n_nixl_ep.py`](../../tests/unit/connectors/test_deepep_m2n_nixl_ep.py)
+  checks how the NIXL EP transport builds its buffer.
 - GPU connector tests: [`tests/gpu`](../../tests/gpu/README.md) checks
   dispatch, DeepGEMM experts and combine against references on one node.
 - Model E2E: the Qwen3 MoE cases `afd-deepep-m2n-*-2a2f` in

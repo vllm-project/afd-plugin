@@ -491,8 +491,12 @@ def run_ranks(
     and reported failed with ``hung=True`` in the error, even if they already
     wrote a result: a rank that reports and then hangs in teardown still hung.
     """
+    from afd_plugin.connectors.gpu.deepep_m2n.transport import DEFAULT_TRANSPORT
+
     placement = placement or Placement()
     rank_extra_config = rank_extra_config or {}
+    # The transport under test, unless a case sets one.
+    transport = os.environ.get("AFD_DEEPEP_M2N_TRANSPORT", DEFAULT_TRANSPORT)
     ctx = mp.get_context("spawn")
     ports = placement.ports or free_ports(2)
     local_ranks = placement.local_ranks or tuple(range(topology.world_size))
@@ -505,7 +509,11 @@ def run_ranks(
                 topology,
                 scenario,
                 scenario_args,
-                {**extra_config, **rank_extra_config.get(rank, {})},
+                {
+                    "transport": transport,
+                    **extra_config,
+                    **rank_extra_config.get(rank, {}),
+                },
                 placement.master_addr,
                 ports,
                 str(out_dir),
