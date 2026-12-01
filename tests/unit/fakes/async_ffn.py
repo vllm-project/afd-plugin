@@ -53,7 +53,7 @@ def load_async_modules(monkeypatch):
         "afd_plugin.v1.worker.ffn_metadata",
     ):
         stub(name)
-    stub("afd_plugin.compat.npu.ops", uses_umdk_async=lambda: False)
+    stub("afd_plugin.compat.npu.ops", uses_afd_async_registered_buffers=lambda: False)
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")

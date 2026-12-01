@@ -228,7 +228,7 @@ at::Tensor AfdAsyncDispatchSendArch35Impl(
     const int64_t numVecCores)
 {
     static auto op = torch::Dispatcher::singleton()
-                         .findSchemaOrThrow("umdk_cam_op_lib::afd_async_dispatch_send_arch35", "")
+                         .findSchemaOrThrow("afd_async_op_lib::afd_async_dispatch_send_arch35", "")
                          .typed<decltype(AfdAsyncDispatchSendArch35Impl)>();
     return op.call(x, sf, topkIdx, topkWeights, tokenMask, taskInfo, context,
         controlBuffer, roundLedger, afdWorkspace, jettyPtrs, sendStatus, groupEp,
@@ -312,17 +312,17 @@ at::Tensor AfdAsyncDispatchSendArch35ImplAutograd(
         numVecCores);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, PrivateUse1, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, PrivateUse1, m)
 {
     m.impl("afd_async_dispatch_send_arch35", &AfdAsyncDispatchSendArch35ImplNpu);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, AutogradPrivateUse1, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, AutogradPrivateUse1, m)
 {
     m.impl("afd_async_dispatch_send_arch35", &AfdAsyncDispatchSendArch35ImplAutograd);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, Meta, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, Meta, m)
 {
     m.impl("afd_async_dispatch_send_arch35", &AfdAsyncDispatchSendArch35ImplMeta);
 }

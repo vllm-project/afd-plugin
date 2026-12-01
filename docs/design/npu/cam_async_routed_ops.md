@@ -62,8 +62,8 @@ SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
   python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
-Ascend 950 uses the UMDK registered-buffer protocol and dispatcher namespace.
-See the [950 integration](ascend950_umdk_async.md) for its build and checks.
+Ascend 950 uses the AFD_ASYNC registered-buffer protocol and dispatcher namespace.
+See the [950 integration](ascend950_afd_async_registered.md) for its build and checks.
 
 `AFD_SKIP_ACLNN_BUILD=1` requires an existing, matching AFD vendor package
 with all four async ACLNN symbols. Rebuild the complete operator package after

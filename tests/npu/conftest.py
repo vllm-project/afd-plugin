@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Optional runtime setup shared by the compiled Ascend dispatcher tests.
 # Create: 2026-11-05
-# Note: Compact CAM belongs to 910C. Ascend 950 has separate UMDK Meta tests.
+# Note: Compact CAM belongs to 910C. Ascend 950 has separate AFD_ASYNC Meta tests.
 # History: 2026-11-05 create
 """Optional runtime setup shared by the compiled Ascend dispatcher tests."""
 
@@ -15,7 +15,10 @@ from types import ModuleType
 
 import pytest
 
-from afd_plugin.compat.npu.ops import ensure_afd_ascend_ops_loaded, uses_umdk_async
+from afd_plugin.compat.npu.ops import (
+    ensure_afd_ascend_ops_loaded,
+    uses_afd_async_registered_buffers,
+)
 
 
 def _load_compiled_ops() -> ModuleType:
@@ -31,12 +34,12 @@ def _load_compiled_ops() -> ModuleType:
 
 
 @pytest.fixture(scope="module")
-def umdk_meta_runtime() -> None:
+def afd_async_meta_runtime() -> None:
     # A 950 Meta run needs the packaged dispatcher, but no DeepEP owner or NPU.
     # Fail a requested 950 build if the installed wheel supplies another backend.
     importlib.import_module("torch_npu")
     ensure_afd_ascend_ops_loaded()
-    if not uses_umdk_async():
+    if not uses_afd_async_registered_buffers():
         pytest.fail("SOC_VERSION=950 requires the plugin's registered-buffer extension")
 
 
@@ -52,5 +55,5 @@ def ascend_ops_runtime() -> ModuleType:
 def afd_async_ops_runtime() -> ModuleType:
     soc = os.environ.get("SOC_VERSION", "").lower()
     if soc != "910c" and not soc.startswith("ascend910_93"):
-        pytest.skip("Compact CAM is built for 910C; 950 uses the UMDK Meta suites")
+        pytest.skip("Compact CAM is built for 910C; 950 uses the AFD_ASYNC Meta suites")
     return _load_compiled_ops()

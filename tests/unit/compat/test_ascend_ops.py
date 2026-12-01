@@ -46,12 +46,12 @@ def test_ascend_ops_paths_are_plugin_owned():
     assert cust_opapi_path.name in {
         "libcust_opapi.so",
         "libafd_cust_opapi.so",
-        "libafd_umdk_opapi.so",
+        "libafd_async_opapi.so",
     }
 
 
 @pytest.mark.parametrize(
-    "private_a5_library", [None, "libafd_cust_opapi.so", "libafd_umdk_opapi.so"]
+    "private_a5_library", [None, "libafd_cust_opapi.so", "libafd_async_opapi.so"]
 )
 def test_ascend_ops_loader_sets_explicit_cust_opapi_path(
     tmp_path, monkeypatch, private_a5_library

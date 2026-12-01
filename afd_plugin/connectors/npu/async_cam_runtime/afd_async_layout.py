@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Eager view of the UMDK v2 FFN transaction trailer (all offsets in bytes)."""
+"""Eager view of the AFD_ASYNC v2 FFN transaction trailer (all offsets in bytes)."""
 
 from dataclasses import dataclass
 
@@ -53,9 +53,9 @@ class TransactionLayout:
             not 0 <= first <= end <= self.experts * len(self.layers)
             or len(counts) != end - first
         ):
-            raise ValueError("Invalid UMDK slice interval")
+            raise ValueError("Invalid AFD_ASYNC slice interval")
         if any(n < 0 for n in counts) or sum(counts) != valid:
-            raise ValueError("UMDK group counts disagree with valid rows")
+            raise ValueError("AFD_ASYNC group counts disagree with valid rows")
         groups = []
         offset = 0
         for slot in range(
@@ -74,5 +74,5 @@ class TransactionLayout:
                 groups.append(layer)
                 offset = layer.end
         if offset != physical:
-            raise ValueError("UMDK group counts disagree with physical rows")
+            raise ValueError("AFD_ASYNC group counts disagree with physical rows")
         return tuple(groups)

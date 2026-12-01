@@ -1,10 +1,10 @@
 # Ascend 950 registered-buffer AFD transport
 
 The Ascend 950 plugin selects the four operators in
-`torch.ops.umdk_cam_op_lib.afd_async_*_arch35`. The plugin builds and ships the four
-operator directories, ACLNN headers and implementations from UMDK
+`torch.ops.afd_async_op_lib.afd_async_*_arch35`. The plugin builds and ships the four
+operator directories, ACLNN headers and implementations from AFD_ASYNC
 `cam_feature@fee97356`, alongside synchronous A2E/E2A. Install this same
-plugin build on all A/F ranks. A separate UMDK wheel would register the same
+plugin build on all A/F ranks. A separate AFD_ASYNC wheel would register the same
 operator definitions twice. Ascend 910C keeps the
 compact `torch.ops.afd_ascend` operators, HCCL windows and existing connector
 configuration. The build target selects the 950 backend before communicator
@@ -21,59 +21,58 @@ initialization.
 The implementation baseline for the owner and the FFN poll/scheduler/compute-ready
 JIT is [DeepEP-Ascend at 25b5153e](https://github.com/puxiaokun3721/DeepEP-Ascend/tree/25b5153eb2549107c13c8d462e325ac28cea8dea).
 Use its matching DeepJIT submodule and CANN environment. The independent
-[UMDK caller](https://gitcode.com/openeuler/umdk/blob/fee97356e28f9945b44ceb3372bac89f9332a515/test/cam/afd_async_benchmark_runtime.py#L277)
+[AFD_ASYNC caller](https://gitcode.com/openeuler/umdk/blob/fee97356e28f9945b44ceb3372bac89f9332a515/test/cam/afd_async_benchmark_runtime.py#L277)
 shows the four native calls and registered-buffer lifetimes. The legacy FFN
-batch descriptor carries one layer ID. UMDK groups carry an explicit layer
+batch descriptor carries one layer ID. AFD_ASYNC groups carry an explicit layer
 slot and independent valid and physical row counts. Reusing the legacy third
 receive output as routing metadata would return expert results to incorrect
 tokens.
 
-## UMDK implementation baseline
+## AFD_ASYNC implementation baseline
 
 The four Ascend 950 operators are mirrored from
-[`openeuler/umdk@fee97356`](https://gitcode.com/openeuler/umdk/commit/fee97356e28f9945b44ceb3372bac89f9332a515).
-Of the 47 pinned files, 43 retain their upstream Git blob IDs. The shared
+[`upstream CAM@fee97356`](https://gitcode.com/openeuler/umdk/commit/fee97356e28f9945b44ceb3372bac89f9332a515).
+Of the 47 pinned files, 39 retain their upstream Git blob IDs. The shared
 runtime header and the two sender bodies explicitly align the 950 scalar
 workers on their local stacks. DispatchSend uses natural alignment for its
 private parameter object and independently aligns its UB allocation to 32 bytes.
 CombineRecv uses physical UB offset zero for its preallocated reduction buffer.
-All four PyTorch schemas, ACLNN signatures, tiling and registered wire layouts
-use the upstream contract. The plugin supplies the upstream
+The four dispatcher bindings use the plugin namespace. Their argument and return schemas, ACLNN signatures, tiling and registered wire layouts follow the pinned contract. The plugin supplies the upstream
 include name `pytorch_npu_helper.hpp` through a local header that resolves
 the packaged ACLNN library and retains workspace during queued submission.
 
-UMDK !3969 assigned separate PyTorch names to each architecture. For example,
-the 950 caller uses `torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35`
+AFD_ASYNC !3969 assigned separate PyTorch names to each architecture. For example,
+the 950 caller uses `torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35`
 and the device API is `aclnnAfdAsyncDispatchSend`. The 910C plugin caller
 continues to use `torch.ops.afd_ascend.afd_async_dispatch_send`. The November
 26 hardware report predates this binding rename.
 
 The CPU package test reads the working files and checks their paths and blobs
-against a [manifest from the pinned UMDK tree](../../../tests/unit/package/fixtures/umdk_afd_sources.json).
-Each of the four locally changed files records both its upstream and its shipped blob.
+against a [manifest from the pinned AFD_ASYNC tree](../../../tests/unit/package/fixtures/afd_async_sources.json).
+Each locally changed file records both its upstream and its shipped blob.
 Run it after changing the vendored sources or updating the pin.
 
 ```bash
-python -m pytest -q tests/unit/package/test_afd_async_build.py -k pinned_umdk_git_blobs
+python -m pytest -q tests/unit/package/test_afd_async_build.py -k pinned_afd_async_git_blobs
 ```
 
 
 ## Build and run
 
 Build the A5 package in a CANN 9.3 development environment with matching
-PyTorch and torch-npu. The UMDK code is already in the source distribution.
+PyTorch and torch-npu. The AFD_ASYNC code is already in the source distribution.
 
 ```bash
 SOC_VERSION=950 AFD_BUILD_ASCEND_OPS=1 python -m pip wheel --no-build-isolation --no-deps . -w dist
 python -m pip install --no-deps dist/vllm_afd_plugin-*.whl
-SOC_VERSION=950 python -m pytest -q tests/npu/test_umdk_meta_dispatch.py tests/npu/test_umdk_meta_combine.py tests/npu/test_umdk_experts.py
+SOC_VERSION=950 python -m pytest -q tests/npu/test_afd_async_meta_dispatch.py tests/npu/test_afd_async_meta_combine.py tests/npu/test_afd_async_experts.py
 ```
 
-The 950 wheel exposes both `import umdk_cam_op_lib` and the upstream
-`torch.ops.umdk_cam_op_lib` schemas. Its private `libafd_umdk_opapi.so`
-contains the UMDK workspace-query and execution functions. The compact 910C
+The 950 wheel exposes both `import afd_async_op_lib` and the plugin-owned
+`torch.ops.afd_async_op_lib` schemas. Its private `libafd_async_opapi.so`
+contains the AFD_ASYNC workspace-query and execution functions. The compact 910C
 build retains its original namespace and ACLNN prototypes. Load only one
-provider of the four UMDK schemas per process.
+provider of the four AFD_ASYNC schemas per process.
 
 For serving, install the pinned DeepEP owner and its matching DeepJIT build
 on each rank. Select `CAMAsyncAFDConnector`, eager execution and BF16 routed
@@ -87,13 +86,13 @@ transaction headers on the host in eager mode. The owner admits capacity for
 a whole expert group and its aligned rows. It enforces its own rank, shape,
 memory and AIV limits.
 
-Use the [Ascend 950 hardware procedure](../../npu/ascend950_umdk_bringup.md)
+Use the [Ascend 950 hardware procedure](../../npu/ascend950_afd_async_bringup.md)
 for the container prerequisites, persistent rank logs, eight-device Flash
 geometry and the pinned DeepEP CAM reference. From a tests-only directory
 with this revision's installed wheel, the four-device control is
 
 ```bash
-torchrun --standalone --nproc-per-node=4 tests/npu/umdk_roundtrip.py
+torchrun --standalone --nproc-per-node=4 tests/npu/afd_async_roundtrip.py
 ```
 
 The fixture uses nonuniform top-k weights, two layer IDs, different source

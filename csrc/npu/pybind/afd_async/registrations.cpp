@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
  * SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
- * Four registered-buffer schemas from UMDK cam_feature@fee97356.
+ * Four registered-buffer schemas from AFD_ASYNC cam_feature@fee97356.
  */
 #include <torch/library.h>
 
-TORCH_LIBRARY_FRAGMENT(umdk_cam_op_lib, m) {
+TORCH_LIBRARY_FRAGMENT(afd_async_op_lib, m) {
     // The kernel writes caller-owned control buffers in place: round_ledger,
     // afd_workspace (send state and scratch) and send_status are mutable. The
     // jetty inbox writes target the peer control_base, which is the local

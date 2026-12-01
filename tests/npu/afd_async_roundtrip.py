@@ -15,16 +15,19 @@ import torch_npu  # noqa: F401 -- register the NPU and HCCL backends
 from deep_ep.utils.envs import get_hccl_group_name
 from torch.distributed.elastic.multiprocessing.errors import record
 
-from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available, uses_umdk_async
+from afd_plugin.compat.npu.ops import (
+    ensure_afd_async_ops_available,
+    uses_afd_async_registered_buffers,
+)
 from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetadata
 from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     AsyncCAMGraphStartup,
     FFNGraphPlan,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.umdk_session import (
-    UmdkSession,
-    UmdkSlice,
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
+    AfdAsyncSession,
+    AfdAsyncSlice,
 )
 
 
@@ -125,7 +128,7 @@ def serve_round(session, store, keys, rank, step, local_experts):
         if payload is None:
             continue
         state = payload.context.states
-        assert isinstance(state, UmdkSlice)
+        assert isinstance(state, AfdAsyncSlice)
         out = session.result_buffer(payload.context)
         print(
             f"ffn={rank} step={step} tx={state.transaction} slice={state.index} "
@@ -158,7 +161,7 @@ def main():
     local = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local)
     ensure_afd_async_ops_available()
-    if not uses_umdk_async():
+    if not uses_afd_async_registered_buffers():
         raise RuntimeError(
             "Build the Ascend 950 registered-buffer plugin for this test"
         )
@@ -184,8 +187,8 @@ def main():
         signature="identity-by-expert", layer_ids=profile.layers
     )
     store = dist.distributed_c10d._get_default_store()
-    startup.initialize(store, f"umdk_v2:{args.profile}:{rows}:bf16")
-    session = UmdkSession(
+    startup.initialize(store, f"afd_async_v2:{args.profile}:{rows}:bf16")
+    session = AfdAsyncSession(
         startup,
         topology,
         profile.hidden,
@@ -202,7 +205,7 @@ def main():
         dist.barrier()
         for step in range(3):
             keys = [
-                f"umdk-roundtrip/{startup.session_epoch}/{step}/{a}"
+                f"afd_async-roundtrip/{startup.session_epoch}/{step}/{a}"
                 for a in range(profile.sources)
             ]
             if is_source:
@@ -220,7 +223,10 @@ def main():
         raise
     dist.destroy_process_group()
     if rank == 0:
-        print(f"UMDK Ascend 950 {args.profile} numerical roundtrip passed", flush=True)
+        print(
+            f"AFD_ASYNC Ascend 950 {args.profile} numerical roundtrip passed",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

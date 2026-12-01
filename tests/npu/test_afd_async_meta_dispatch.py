@@ -17,13 +17,13 @@ import pytest
 
 if not os.environ.get("SOC_VERSION", "").lower().startswith(("950", "ascend950")):
     pytest.skip(
-        "UMDK registered-buffer Meta tests run on the 950 build",
+        "AFD_ASYNC registered-buffer Meta tests run on the 950 build",
         allow_module_level=True,
     )
 
 torch = importlib.import_module("torch")
 
-pytestmark = [pytest.mark.npu, pytest.mark.usefixtures("umdk_meta_runtime")]
+pytestmark = [pytest.mark.npu, pytest.mark.usefixtures("afd_async_meta_runtime")]
 
 # Legacy AFDActive: 64-byte header and one entry, member and segment per lane
 # for these two-lane, one-local-expert receive cases.
@@ -44,7 +44,7 @@ def assert_aliases(out, ref):
 def schema_of(op):
     # _get_schema wants the fully qualified name; the second argument is the
     # overload name, not the namespace.
-    return str(torch._C._get_schema("umdk_cam_op_lib::" + op, ""))
+    return str(torch._C._get_schema("afd_async_op_lib::" + op, ""))
 
 
 class TestAfdAsyncDispatchMeta:
@@ -82,7 +82,7 @@ class TestAfdAsyncDispatchMeta:
         jetty_ptrs = meta_tensor([8], torch.int64)
         send_status = meta_tensor([16], torch.int32)
 
-        out = torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+        out = torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
             x,
             sf,
             topk_idx,
@@ -115,7 +115,7 @@ class TestAfdAsyncDispatchMeta:
         x = meta_tensor([4, 128], torch.bfloat16)
         sf = meta_tensor([1], torch.int16)
         send_status = meta_tensor([8], torch.int32)
-        out = torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+        out = torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
             x,
             sf,
             meta_tensor([4, 2], torch.int64),
@@ -153,7 +153,7 @@ class TestAfdAsyncDispatchMeta:
         recv_sf = meta_tensor([8, 1], torch.int16)
         recv_src_metadata = meta_tensor([8, 4], torch.int32)
 
-        outs = torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+        outs = torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
             payload,
             context,
             active,
@@ -192,7 +192,7 @@ class TestAfdAsyncDispatchMeta:
         recv_x = meta_tensor([8, 128], torch.bfloat16)
         recv_sf = meta_tensor([8, 0], torch.int16)
         recv_src_metadata = meta_tensor([8, 4], torch.int32)
-        outs = torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+        outs = torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
             meta_tensor([1024], torch.uint8),
             meta_tensor([256], torch.uint8),
             meta_tensor([RECV_ACTIVE_BYTES], torch.uint8),
@@ -264,7 +264,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_send_rejects_topk_idx_dtype(self):
         with pytest.raises(RuntimeError, match="topk_idx must have dtype"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
                 *self.send_args(topk_idx=meta_tensor([4, 2], torch.int32)),
                 2,
                 2,
@@ -280,7 +280,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_send_rejects_experts_not_divisible_by_ranks(self):
         with pytest.raises(RuntimeError, match="num_experts must divide by num_ranks"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
                 *self.send_args(),
                 2,
                 3,
@@ -296,7 +296,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_send_rejects_zero_timeout(self):
         with pytest.raises(RuntimeError, match="timeout_cycles must be positive"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
                 *self.send_args(),
                 2,
                 2,
@@ -312,7 +312,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_send_rejects_negative_sf_stride(self):
         with pytest.raises(RuntimeError, match="sf strides must be nonnegative"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
                 *self.send_args(),
                 2,
                 2,
@@ -328,7 +328,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_send_rejects_status_len_mismatch(self):
         with pytest.raises(RuntimeError, match="send_status must be"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_send_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35(
                 *self.send_args(send_status=meta_tensor([8], torch.int32)),
                 2,
                 2,
@@ -380,7 +380,7 @@ class TestAfdAsyncDispatchMetaRejects:
     )
     def test_recv_rejects_invalid_expert_partition(self, ranks, experts, error):
         with pytest.raises(RuntimeError, match=error):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(),
                 ranks,
                 experts,
@@ -404,7 +404,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_recv_rejects_wrong_output_dtype(self):
         with pytest.raises(RuntimeError, match="recv_sf must have dtype"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(recv_sf=meta_tensor([8, 1], torch.uint8)),
                 2,
                 2,
@@ -428,7 +428,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_recv_rejects_wrong_output_shape(self):
         with pytest.raises(RuntimeError, match="recv_sf must be"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(recv_sf=meta_tensor([8, 8], torch.int16)),
                 2,
                 2,
@@ -452,7 +452,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_recv_rejects_bad_stage_count(self):
         with pytest.raises(RuntimeError, match="num_tokens_per_stage out of range"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(),
                 2,
                 2,
@@ -476,7 +476,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_recv_rejects_padding_below_alignment(self):
         with pytest.raises(RuntimeError, match="one expert_alignment"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(),
                 2,
                 2,
@@ -500,7 +500,7 @@ class TestAfdAsyncDispatchMetaRejects:
 
     def test_recv_rejects_rank_index_out_of_range(self):
         with pytest.raises(RuntimeError, match="rank_idx out of range"):
-            torch.ops.umdk_cam_op_lib.afd_async_dispatch_recv_arch35(
+            torch.ops.afd_async_op_lib.afd_async_dispatch_recv_arch35(
                 *self.recv_args(),
                 2,
                 2,

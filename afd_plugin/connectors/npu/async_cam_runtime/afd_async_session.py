@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Eager Ascend 950 Attention/FFN communication using registered UMDK storage."""
+"""Eager Ascend 950 Attention/FFN communication using registered AFD_ASYNC storage."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from afd_plugin.connectors.metadata import (
     AFDTransferMetadata,
     AFDTransferState,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.umdk_layout import (
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import (
     COMPLETE,
     IDLE,
     SELECTED,
@@ -47,7 +47,7 @@ _TRANSFER_DONE = [2, 0]
 
 
 @dataclass(slots=True)
-class UmdkSlice(AFDTransferState):
+class AfdAsyncSlice(AFDTransferState):
     transaction: int
     index: int
     groups: tuple[LayerRows, ...]
@@ -68,8 +68,8 @@ class SourceRound:
     rounds: int
 
 
-class UmdkSession(FFNExecutionSession):
-    signature_prefix = "umdk_v2:"
+class AfdAsyncSession(FFNExecutionSession):
+    signature_prefix = "afd_async_v2:"
     comm_id = 0
     comm_args = None
     allow_row_slicing = False
@@ -87,7 +87,9 @@ class UmdkSession(FFNExecutionSession):
         self.startup, self.topology = startup, topology
         self.hidden, self.topk, self.capacity, self.tp = hidden, topk, capacity, tp
         if not 0 < capacity <= _MAX_LANE_ROWS:
-            raise ValueError("UMDK CombineRecv admits 1..32768 rows per Attention rank")
+            raise ValueError(
+                "AFD_ASYNC CombineRecv admits 1..32768 rows per Attention rank"
+            )
         self.window = min(
             capacity,
             _MAX_LANE_ROWS,
@@ -95,7 +97,7 @@ class UmdkSession(FFNExecutionSession):
             // topology.attn_size,
         )
         if self.window < 1:
-            raise ValueError("UMDK receive capacity cannot fit one row per source")
+            raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.backend_rows = backend_rows
         self.owner = None
         self.pending: SourceRound | None = None
@@ -115,9 +117,9 @@ class UmdkSession(FFNExecutionSession):
 
         t = self.topology
         if self.startup.mode != "eager":
-            raise ValueError("UMDK transaction selection requires eager execution")
+            raise ValueError("AFD_ASYNC transaction selection requires eager execution")
         self.device, self.group = torch.device(device), group_name
-        self.ops = torch.ops.umdk_cam_op_lib
+        self.ops = torch.ops.afd_async_op_lib
         sources = list(range(t.attn_size))
         receivers = list(range(t.attn_size, t.world_size))
         lanes = [[a, 0, a // self.tp, a % self.tp, 0, self.window] for a in sources]
@@ -176,18 +178,20 @@ class UmdkSession(FFNExecutionSession):
         valid_rows: int,
     ) -> None:
         if self.pending is not None:
-            raise RuntimeError("UMDK source slot still owns a pending return")
+            raise RuntimeError("AFD_ASYNC source slot still owns a pending return")
         rows = x.size(0)
         if not 0 <= valid_rows <= rows <= self.capacity or x.shape != (
             rows,
             self.hidden,
         ):
-            raise ValueError("UMDK source rows exceed the admitted geometry")
+            raise ValueError("AFD_ASYNC source rows exceed the admitted geometry")
         if (
             x.dtype != torch.bfloat16
             or context.metadata.layer_idx not in self.layout.layers
         ):
-            raise ValueError("UMDK needs BF16 activations and a negotiated FFN layer")
+            raise ValueError(
+                "AFD_ASYNC needs BF16 activations and a negotiated FFN layer"
+            )
         o, c = self.owner, self.cfg
         rounds = max(1, (valid_rows + self.window - 1) // self.window)
         header = _TASK.pack(
@@ -256,7 +260,9 @@ class UmdkSession(FFNExecutionSession):
             or p.context.metadata.stage_idx != stage
             or (context is not None and p.context is not context)
         ):
-            raise RuntimeError("UMDK return does not match the outstanding source slot")
+            raise RuntimeError(
+                "AFD_ASYNC return does not match the outstanding source slot"
+            )
         o, c = self.owner, self.cfg
         # A single round publishes its ledger and returns independently. If it
         # rejects the task, there is no ledger for a blocking receive to consume.
@@ -296,7 +302,7 @@ class UmdkSession(FFNExecutionSession):
             self._check_dispatch_status(p)
         if recv_status != _TRANSFER_DONE:
             raise RuntimeError(
-                f"UMDK CombineRecv failed on rank {self.topology.world_rank}, "
+                f"AFD_ASYNC CombineRecv failed on rank {self.topology.world_rank}, "
                 f"layer {p.context.metadata.layer_idx}: {recv_status}"
             )
         self.pending = None
@@ -310,12 +316,12 @@ class UmdkSession(FFNExecutionSession):
             status = self.owner.send_status.view(torch.int32)[:3].tolist()
         except RuntimeError as exc:
             raise RuntimeError(
-                f"UMDK DispatchSend synchronization failed on rank {rank}, "
+                f"AFD_ASYNC DispatchSend synchronization failed on rank {rank}, "
                 f"layer {layer}, rounds={pending.rounds}: {exc}"
             ) from exc
         if status[:2] != _TRANSFER_DONE:
             raise RuntimeError(
-                f"UMDK DispatchSend failed on rank {rank}, layer {layer}: "
+                f"AFD_ASYNC DispatchSend failed on rank {rank}, layer {layer}: "
                 f"state={status[0]}, error={status[1]}, round={status[2]}"
             )
 
@@ -329,7 +335,7 @@ class UmdkSession(FFNExecutionSession):
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
         o, c = self.owner, self.cfg
         if self.current_slice is not None:
-            raise RuntimeError("Previous UMDK slice has not been returned")
+            raise RuntimeError("Previous AFD_ASYNC slice has not been returned")
         if not self.continuation:
             deadline = monotonic() + _TIMEOUT_SECONDS
             while True:
@@ -350,12 +356,14 @@ class UmdkSession(FFNExecutionSession):
                     break
                 if state != IDLE:
                     raise RuntimeError(
-                        f"UMDK scheduler returned transaction state {state}"
+                        f"AFD_ASYNC scheduler returned transaction state {state}"
                     )
                 if not wait:
                     return None
                 if monotonic() >= deadline:
-                    raise TimeoutError("UMDK timed out waiting for an FFN transaction")
+                    raise TimeoutError(
+                        "AFD_ASYNC timed out waiting for an FFN transaction"
+                    )
         self.ops.afd_async_dispatch_recv_arch35(
             o.payload,
             o.context,
@@ -391,11 +399,11 @@ class UmdkSession(FFNExecutionSession):
         header = o.active[:40].view(torch.int32).tolist()
         if tx[0] != SLICE or (stage, error) != (2, 0) or header[9] != TRANSACTION_MAGIC:
             raise RuntimeError(
-                f"UMDK DispatchRecv failed: tx={tx}, execution={(stage, error)}"
+                f"AFD_ASYNC DispatchRecv failed: tx={tx}, execution={(stage, error)}"
             )
         first, end = tx[2:4]
         if not 0 <= first <= end <= len(self.layout.layers) * self.layout.experts:
-            raise ValueError("UMDK returned an invalid group interval")
+            raise ValueError("AFD_ASYNC returned an invalid group interval")
         counts = (
             o.active.narrow(0, self.layout.group_offset + first * 4, (end - first) * 4)
             .view(torch.int32)
@@ -403,20 +411,22 @@ class UmdkSession(FFNExecutionSession):
         )
         groups = self.layout.layer_rows(first, end, counts, header[7], header[8])
         if not 0 <= header[8] <= c["recv_q_alloc"]:
-            raise ValueError("UMDK physical slice exceeds registered FFN storage")
+            raise ValueError("AFD_ASYNC physical slice exceeds registered FFN storage")
         metadata = AFDTransferMetadata(
             groups[0].layer_id if len(groups) == 1 else -1, tx[7], [header[8]]
         )
         self.current_slice = AFDTransferContext(
-            metadata, UmdkSlice(tx[1], tx[7], groups)
+            metadata, AfdAsyncSlice(tx[1], tx[7], groups)
         )
         return AFDA2FTransferPayload(o.recv_x[: header[8]], self.current_slice)
 
     def result_buffer(self, context: AFDTransferContext) -> torch.Tensor:
         if context is not self.current_slice or not isinstance(
-            context.states, UmdkSlice
+            context.states, AfdAsyncSlice
         ):
-            raise RuntimeError("UMDK CombineSend requires the outstanding FFN slice")
+            raise RuntimeError(
+                "AFD_ASYNC CombineSend requires the outstanding FFN slice"
+            )
         return self.owner.combine_x[: context.metadata.total_tokens]
 
     def send_ffn(self, result: torch.Tensor, context: AFDTransferContext) -> None:
@@ -427,7 +437,9 @@ class UmdkSession(FFNExecutionSession):
             or result.dtype != target.dtype
             or result.device != target.device
         ):
-            raise ValueError("UMDK FFN output must match the registered BF16 slice")
+            raise ValueError(
+                "AFD_ASYNC FFN output must match the registered BF16 slice"
+            )
         if not result.is_set_to(target):
             target.copy_(result)
         o.computeReady()
@@ -461,7 +473,7 @@ class UmdkSession(FFNExecutionSession):
             context.states.index + 1,
         ):
             raise RuntimeError(
-                f"UMDK CombineSend did not commit the expected slice: {tx}"
+                f"AFD_ASYNC CombineSend did not commit the expected slice: {tx}"
             )
         self.continuation = tx[0] == SELECTED
         self.current_slice = None
@@ -472,7 +484,7 @@ class UmdkSession(FFNExecutionSession):
             or self.current_slice is not None
             or self.continuation
         ):
-            raise RuntimeError("Outstanding UMDK transaction during shutdown")
+            raise RuntimeError("Outstanding AFD_ASYNC transaction during shutdown")
         if self.owner is not None:
             self.owner.destroy()
             self.owner = None

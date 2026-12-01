@@ -26,11 +26,11 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
     )
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     runtime = load_host_module(
-        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.umdk_session"
+        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.afd_async_session"
     )
 
     topology = SimpleNamespace(world_rank=3, attn_size=4)
-    session = runtime.UmdkSession(None, topology, 4096, 6, 4096, 2, 16384)
+    session = runtime.AfdAsyncSession(None, topology, 4096, 6, 4096, 2, 16384)
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=7))
     session.pending = SimpleNamespace(
         rounds=1,

@@ -23,13 +23,13 @@ AFD_ASCEND_OPS_NAMESPACE = "afd_ascend"
 AFD_ASCEND_VENDOR_NAME = "afd-plugin"
 AFD_CUST_OPAPI_ENV = "AFD_CUST_OPAPI_LIB_PATH"
 _A5_CUST_OPAPI_NAME = "libafd_cust_opapi.so"
-_UMDK_OPAPI_NAME = "libafd_umdk_opapi.so"
+_AFD_ASYNC_OPAPI_NAME = "libafd_async_opapi.so"
 AFD_ASYNC_OP_NAMESPACE = AFD_ASCEND_OPS_NAMESPACE
 AFD_ASYNC_DISPATCH_SEND = "afd_async_dispatch_send"
 AFD_ASYNC_DISPATCH_RECV = "afd_async_dispatch_recv"
 AFD_ASYNC_COMBINE_SEND = "afd_async_combine_send"
 AFD_ASYNC_COMBINE_RECV = "afd_async_combine_recv"
-_UMDK_ASYNC_SCHEMAS = (
+_AFD_ASYNC_REGISTERED_SCHEMAS = (
     ("afd_async_dispatch_send_arch35", 23, 1, "send_status"),
     ("afd_async_dispatch_recv_arch35", 28, 3, "recv_src_metadata"),
     ("afd_async_combine_send_arch35", 22, 1, "completion"),
@@ -48,7 +48,7 @@ def get_afd_cann_vendor_path() -> Path:
 
 def get_afd_cust_opapi_path() -> Path:
     lib_dir = get_afd_cann_vendor_path() / "op_api" / "lib"
-    for name in (_UMDK_OPAPI_NAME, _A5_CUST_OPAPI_NAME):
+    for name in (_AFD_ASYNC_OPAPI_NAME, _A5_CUST_OPAPI_NAME):
         if (lib_dir / name).is_file():
             return lib_dir / name
     return lib_dir / "libcust_opapi.so"
@@ -57,7 +57,7 @@ def get_afd_cust_opapi_path() -> Path:
 def prepare_afd_ascend950_vendor() -> bool:
     """Publish the A5 wheel's private API before Ascend loads custom operators."""
     library = get_afd_cust_opapi_path()
-    if library.name not in (_UMDK_OPAPI_NAME, _A5_CUST_OPAPI_NAME):
+    if library.name not in (_AFD_ASYNC_OPAPI_NAME, _A5_CUST_OPAPI_NAME):
         return False
     vendor = str(get_afd_cann_vendor_path())
     # Native vendors provide operators such as SwigluGroupQuant and must keep
@@ -179,23 +179,23 @@ def _assert_afd_async_namespace_registered(torch: object) -> None:
             )
 
 
-def uses_umdk_async() -> bool:
+def uses_afd_async_registered_buffers() -> bool:
     """Identify the 950 package during admission and its extension after loading."""
     extension = sys.modules.get("afd_plugin._C_ascend")
     if extension is None:
-        return get_afd_cust_opapi_path().name == _UMDK_OPAPI_NAME
-    return bool(getattr(extension, "uses_umdk_async", False))
+        return get_afd_cust_opapi_path().name == _AFD_ASYNC_OPAPI_NAME
+    return bool(getattr(extension, "uses_afd_async_registered_buffers", False))
 
 
-def _check_umdk_async(torch: object) -> None:
+def _check_afd_async_registered(torch: object) -> None:
     try:
         import deep_ep
     except ImportError as exc:
         raise RuntimeError("Ascend 950 requires the matching AFD DeepEP owner") from exc
     if not hasattr(deep_ep, "AFDBuffer"):
         raise RuntimeError("Ascend 950 requires a DeepEP build exporting AFDBuffer")
-    namespace = vars(torch)["ops"].umdk_cam_op_lib
-    for name, arity, outputs, marker in _UMDK_ASYNC_SCHEMAS:
+    namespace = vars(torch)["ops"].afd_async_op_lib
+    for name, arity, outputs, marker in _AFD_ASYNC_REGISTERED_SCHEMAS:
         schema = getattr(namespace, name).default._schema
         args = {a.name for a in schema.arguments}
         if (
@@ -203,7 +203,9 @@ def _check_umdk_async(torch: object) -> None:
             or len(schema.returns) != outputs
             or not {"context", "group_ep", marker} <= args
         ):
-            raise RuntimeError(f"Incompatible UMDK registered-buffer ABI: {schema}")
+            raise RuntimeError(
+                f"Incompatible AFD_ASYNC registered-buffer ABI: {schema}"
+            )
 
 
 @lru_cache(maxsize=1)
@@ -219,18 +221,18 @@ def ensure_cam_p2p_ops_available() -> None:
         import torch
 
         if (
-            get_afd_cust_opapi_path().name == _UMDK_OPAPI_NAME
+            get_afd_cust_opapi_path().name == _AFD_ASYNC_OPAPI_NAME
             and "afd_plugin._C_ascend" not in sys.modules
             and (
-                hasattr(torch.ops.umdk_cam_op_lib, AFD_ASYNC_DISPATCH_SEND)
+                hasattr(torch.ops.afd_async_op_lib, AFD_ASYNC_DISPATCH_SEND)
                 or any(
-                    hasattr(torch.ops.umdk_cam_op_lib, op[0])
-                    for op in _UMDK_ASYNC_SCHEMAS
+                    hasattr(torch.ops.afd_async_op_lib, op[0])
+                    for op in _AFD_ASYNC_REGISTERED_SCHEMAS
                 )
             )
         ):
             raise RuntimeError(
-                "An external UMDK dispatcher already owns the AFD schemas"
+                "An external AFD_ASYNC dispatcher already owns the AFD schemas"
             )
         import afd_plugin._C_ascend  # noqa: F401
     except ImportError as exc:
@@ -262,22 +264,22 @@ def ensure_afd_async_ops_available() -> None:
     import torch
 
     try:
-        if uses_umdk_async():
-            _check_umdk_async(torch)
+        if uses_afd_async_registered_buffers():
+            _check_afd_async_registered(torch)
         else:
             _assert_afd_async_namespace_registered(torch)
     except AttributeError as exc:
         raise RuntimeError(
             "Async CAM requires the four target-specific afd_async operators "
-            "(umdk_cam_op_lib with _arch35 on 950, afd_ascend on 910C). "
+            "(afd_async_op_lib with _arch35 on 950, afd_ascend on 910C). "
             "Rebuild the AFD extension."
         ) from exc
 
     # The bindings open the configured vendor by path, or libopapi.so when
     # none is configured. A rebuilt extension alone cannot verify its vendor.
     path = os.environ.get(AFD_CUST_OPAPI_ENV) or "libopapi.so"
-    if uses_umdk_async() and Path(path).name != _UMDK_OPAPI_NAME:
-        raise RuntimeError(f"Ascend 950 requires {_UMDK_OPAPI_NAME}, got {path}")
+    if uses_afd_async_registered_buffers() and Path(path).name != _AFD_ASYNC_OPAPI_NAME:
+        raise RuntimeError(f"Ascend 950 requires {_AFD_ASYNC_OPAPI_NAME}, got {path}")
     try:
         library = ctypes.CDLL(path)
     except OSError as exc:

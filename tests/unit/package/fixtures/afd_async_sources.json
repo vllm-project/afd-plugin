@@ -16,6 +16,22 @@
     "ascend_kernels/utils/op_kernel/afd_async_rt_common.h": {
       "upstream_blob": "44f089e5c823fa7e771cf21becada26a80d577b3",
       "plugin_blob": "f9d41229c6d4fc9d833c658093c2872ab723fc41"
+    },
+    "pybind/afd_async_combine_recv_arch35.cpp": {
+      "upstream_blob": "35cc580d709dbda6b61c6c3ed30a79a268d1c90f",
+      "plugin_blob": "88e028fc821b7192433c9007f3e2e3e5242e742b"
+    },
+    "pybind/afd_async_combine_send_arch35.cpp": {
+      "upstream_blob": "9062b81a6844c4024d0d4813306d5bb047810a14",
+      "plugin_blob": "9621cefcb2a4c17db3326d86319aa7d35cc38aef"
+    },
+    "pybind/afd_async_dispatch_recv_arch35.cpp": {
+      "upstream_blob": "7dbfbf9dc2cacede237595c1f28701289fbbb74b",
+      "plugin_blob": "fb5538323496e26ddd853aad4e270a576b329415"
+    },
+    "pybind/afd_async_dispatch_send_arch35.cpp": {
+      "upstream_blob": "be6662351d6a40a9899022b5f840b2ac6b945b43",
+      "plugin_blob": "2886c78846bcf4e63a71639e33f84c69f38d9098"
     }
   },
   "blobs": {

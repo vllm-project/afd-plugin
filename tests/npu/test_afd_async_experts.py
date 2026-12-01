@@ -8,7 +8,7 @@ import os
 import pytest
 
 if not os.environ.get("SOC_VERSION", "").lower().startswith(("950", "ascend950")):
-    pytest.skip("UMDK FFN is built for Ascend 950", allow_module_level=True)
+    pytest.skip("AFD_ASYNC FFN is built for Ascend 950", allow_module_level=True)
 
 torch = importlib.import_module("torch")
 importlib.import_module("torch_npu")
@@ -16,10 +16,10 @@ importlib.import_module("torch_npu")
 
 @pytest.mark.parametrize("quantization", ["W8A8", "W4A8"])
 def test_mixed_layer_result_keeps_the_caller_output(quantization):
-    from afd_plugin.connectors.npu.async_cam_runtime.umdk_experts import (
-        UmdkExpertExecutor,
+    from afd_plugin.connectors.npu.async_cam_runtime.afd_async_experts import (
+        AfdAsyncExpertExecutor,
     )
-    from afd_plugin.connectors.npu.async_cam_runtime.umdk_layout import LayerRows
+    from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import LayerRows
     from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
 
     def tensor(shape, dtype):
@@ -58,7 +58,7 @@ def test_mixed_layer_result_keeps_the_caller_output(quantization):
                 quantization=quantization,
             )
         )
-    executor = UmdkExpertExecutor(weights)
+    executor = AfdAsyncExpertExecutor(weights)
     hidden = tensor((64, width), torch.bfloat16)
     out = torch.empty_like(hidden)
     result = executor(

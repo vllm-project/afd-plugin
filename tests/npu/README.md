@@ -16,7 +16,7 @@ device, a multi-rank launch, or only a host Python environment.
 | `test_afd_async_ops.py` | 910C extension, no device | Routed async CAM dispatcher and Meta contracts |
 | `test_gmm_layered.py`, `test_gmm_swiglu_quant_v2_layered.py` | 910C extension; device cases opt-in | Layered dispatcher contracts and runtime smoke checks |
 | `test_a2e_e2a_ops.py` | Ascend extension; runtime needs 2 ranks | A2E/E2A Meta contracts and opt-in HCCL execution |
-| `test_umdk_meta_dispatch.py`, `test_umdk_meta_combine.py` | 950 extension, no device | UMDK signatures, validation and output aliases |
+| `test_afd_async_meta_dispatch.py`, `test_afd_async_meta_combine.py` | 950 extension, no device | AFD_ASYNC signatures, validation and output aliases |
 | `a2e_e2a_a5.py` | A5, 2 devices | Standalone 1A1F hardware sample |
 | `test_async_cam_connector.py` | pytest, 1 device, vLLM-Ascend | Fused expert selection and routing weights |
 | `test_gmm_swiglu_quant_v2_layered_precision.py` | pytest, 1 device | Layered W13 numerics, both quantization scenarios |
@@ -343,7 +343,7 @@ without it, whichever op runs first changes what the second sees.
 ## Performance
 
 For the 950 registered-buffer transport, use the
-[UMDK build and verification instructions](../../docs/design/npu/ascend950_umdk_async.md).
+[AFD_ASYNC build and verification instructions](../../docs/design/npu/ascend950_afd_async_registered.md).
 The compact precision and performance examples below target 910C.
 
 The precision run compares the four-stage round against the CPU oracle. The

@@ -7,11 +7,11 @@ Attention-to-Expert and Expert-to-Attention transfers:
 - `torch.ops.afd_ascend.e2a`
 
 The 910C build registers four compact routed operators under `torch.ops.afd_ascend`.
-The 950 build bundles the registered-buffer operators from UMDK at `fee97356`
-under `torch.ops.umdk_cam_op_lib` with the `_arch35` suffix, alongside A2E/E2A. Kernel names match
+The 950 build bundles the registered-buffer operators from AFD_ASYNC at `fee97356`
+under `torch.ops.afd_async_op_lib` with the `_arch35` suffix, alongside A2E/E2A. Kernel names match
 across targets. The ACLNN workspace-query prototypes and wire layouts are
 target-specific. [910C compact protocol](../../docs/design/npu/cam_async_routed_ops.md) ·
-[950 UMDK integration](../../docs/design/npu/ascend950_umdk_async.md).
+[950 AFD_ASYNC integration](../../docs/design/npu/ascend950_afd_async_registered.md).
 
 The following headers document the provenance of the older compact MTE helpers.
 Their filenames and include paths use the `afd_async_` prefix in this
@@ -46,7 +46,7 @@ ascend_kernels/
   a2e/{op_api,op_host,op_kernel}
   e2a/{op_api,op_host,op_kernel}
   afd_async_*/{op_api,op_host,op_kernel}  # 910C compact ACLNN and kernels
-  afd_async_*_arch35/{op_host,op_kernel}  # 950 UMDK implementations with their own op_api
+  afd_async_*_arch35/{op_host,op_kernel}  # 950 AFD_ASYNC implementations with their own op_api
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
   grouped_matmul_layered/{op_api,op_host,op_kernel}
   utils/op_host/           # CAM host logging/check/tiling-base headers
@@ -119,7 +119,7 @@ Common environment variables:
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
-  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the four UMDK
+  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the four AFD_ASYNC
   registered-buffer operators for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
@@ -177,7 +177,7 @@ AFD custom ops must coexist with vLLM-Ascend in the same process:
 - The CANN custom-op package is installed under the AFD vendor path,
   `afd_plugin/_cann_ops_custom/vendors/afd-plugin/...`.
 - The loader opens the package-local API through `AFD_CUST_OPAPI_LIB_PATH`.
-  The 950 wheel installs it as `libafd_umdk_opapi.so` and appends the AFD vendor
+  The 950 wheel installs it as `libafd_async_opapi.so` and appends the AFD vendor
   after existing vendors in `ASCEND_CUSTOM_OPP_PATH` during plugin registration.
   Native Ascend operators retain their own API lookup, including the
   DeepSeek-V4 sparse-attention metadata implementation. The 910C package
@@ -205,7 +205,7 @@ Mega keeps original CANN notices on imported code and uses separate MIT
 blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
 forwarders and module registration use MIT; framework Python remains Apache-2.0.
 See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
-for the file categories, UMDK reference revision and packaged license texts.
+for the file categories, AFD_ASYNC reference revision and packaged license texts.
 
 ## Current Scope
 

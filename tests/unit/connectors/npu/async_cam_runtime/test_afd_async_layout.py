@@ -4,7 +4,7 @@
 
 import pytest
 
-from afd_plugin.connectors.npu.async_cam_runtime.umdk_layout import (
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import (
     LayerRows,
     TransactionLayout,
 )

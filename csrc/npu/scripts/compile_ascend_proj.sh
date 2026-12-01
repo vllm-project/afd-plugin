@@ -62,7 +62,7 @@ copy_ops_include() {
         if [[ "$name" == *_arch35 && ! -d "$api_dir" ]]; then
             case "$name" in
                 afd_async_dispatch_*_arch35|afd_async_combine_*_arch35)
-                    echo "ERROR: missing UMDK registered-buffer ACLNN sources: $api_dir" >&2
+                    echo "ERROR: missing AFD_ASYNC registered-buffer ACLNN sources: $api_dir" >&2
                     return 1 ;;
             esac
             api_dir="$src_dir/${name%_arch35}/op_api"
@@ -171,7 +171,7 @@ build_ascend_proj() {
     fi
     cmake -S . -B build_out --preset=default "${generator_args[@]}" -DCMAKE_BUILD_TYPE="$build_type"
 
-    # ### PATCH START: build-local SDK format/OPC adaptation from UMDK 7d25107
+    # ### PATCH START: build-local SDK format/OPC adaptation from AFD_ASYNC 7d25107
     # Preserve SDK validation: only add the FP4 weight format to a local copy.
     if [ -d mega_utils ]; then
         python3 - <<'PYBUILD'
@@ -211,7 +211,7 @@ for make in Path("build_out/op_kernel/CMakeFiles").rglob("build.make"):
         make.write_text(updated)
 PYBUILD
     fi
-    # ### PATCH END: build-local SDK format/OPC adaptation from UMDK 7d25107
+    # ### PATCH END: build-local SDK format/OPC adaptation from AFD_ASYNC 7d25107
 
 
     # Build parallelism: configurable through AFD_BUILD_JOBS, default 8

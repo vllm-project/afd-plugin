@@ -76,10 +76,10 @@ def test_afd_async_arch35_selector_is_specific_to_950():
     assert _run_select_ops("--soc", "ascend910_93", *args).returncode != 0
 
 
-def test_950_native_sources_match_pinned_umdk_git_blobs_and_plugin_fixes():
+def test_950_native_sources_match_pinned_afd_async_git_blobs_and_plugin_fixes():
     """Pin the source and result of each local fix as well as all other files."""
     reference = json.loads(
-        (Path(__file__).parent / "fixtures/umdk_afd_sources.json").read_text("utf-8")
+        (Path(__file__).parent / "fixtures/afd_async_sources.json").read_text("utf-8")
     )
     root = Path(__file__).resolve().parents[3] / "csrc/npu"
     patterns = [
@@ -88,7 +88,7 @@ def test_950_native_sources_match_pinned_umdk_git_blobs_and_plugin_fixes():
         "ascend_kernels/utils/op_kernel/afd_async_rt_common.h",
         "ascend_kernels/utils/op_host/afd_async_opdef.h",
         "ascend_kernels/utils/op_host/error_log.h",
-        "pybind/umdk/afd_async_*.cpp",
+        "pybind/afd_async/afd_async_*.cpp",
     ]
     blobs = {}
     for pattern in patterns:
@@ -108,7 +108,11 @@ def test_950_native_sources_match_pinned_umdk_git_blobs_and_plugin_fixes():
             # Git stores LF in the upstream text blobs, also on CRLF checkouts.
             content = path.read_bytes().replace(b"\r\n", b"\n")
             header = f"blob {len(content)}\0".encode("ascii")
-            name = path.relative_to(root).as_posix().replace("pybind/umdk/", "pybind/")
+            name = (
+                path.relative_to(root)
+                .as_posix()
+                .replace("pybind/afd_async/", "pybind/")
+            )
             blobs[name] = hashlib.sha1(
                 header + content, usedforsecurity=False
             ).hexdigest()
@@ -117,7 +121,7 @@ def test_950_native_sources_match_pinned_umdk_git_blobs_and_plugin_fixes():
         assert expected[name] == fix["upstream_blob"]
         expected[name] = fix["plugin_blob"]
     assert blobs == expected, (
-        f"Sources differ from the recorded UMDK {reference['commit']} port"
+        f"Sources differ from the recorded AFD_ASYNC {reference['commit']} port"
     )
 
 

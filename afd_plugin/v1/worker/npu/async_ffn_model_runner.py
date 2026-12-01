@@ -33,10 +33,12 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     POLL_SECONDS,
     FFNGraphPlan,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.umdk_experts import UmdkExpertExecutor
-from afd_plugin.connectors.npu.async_cam_runtime.umdk_session import (
-    UmdkSession,
-    UmdkSlice,
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_experts import (
+    AfdAsyncExpertExecutor,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
+    AfdAsyncSession,
+    AfdAsyncSlice,
 )
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     QuantizedExpertWeights,
@@ -79,7 +81,7 @@ class AsyncNPUFFNModelRunner:
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
-        self._umdk_executor: UmdkExpertExecutor | None = None
+        self._afd_async_executor: AfdAsyncExpertExecutor | None = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
@@ -348,9 +350,9 @@ class AsyncNPUFFNModelRunner:
                 capacity=capacity,
             )
             return "native_mc2:" + expert_weight_signature(layers, capacity)
-        if isinstance(self.session, UmdkSession):
-            self._umdk_executor = UmdkExpertExecutor(layers)
-            return "umdk:" + expert_weight_signature(layers, capacity)
+        if isinstance(self.session, AfdAsyncSession):
+            self._afd_async_executor = AfdAsyncExpertExecutor(layers)
+            return "afd_async:" + expert_weight_signature(layers, capacity)
         self._layered_executor = AsyncCAMLayeredExecutor(layers)
         logger.info(
             "Async CAM layered GMM quant=%s layers=%d mode=%s layer_mapping=%s "
@@ -415,14 +417,14 @@ class AsyncNPUFFNModelRunner:
     ) -> torch.Tensor | None:
         if self._mega_executor is not None:
             return self._mega_executor()
-        if isinstance(self.session, UmdkSession):
-            assert self._umdk_executor is not None
+        if isinstance(self.session, AfdAsyncSession):
+            assert self._afd_async_executor is not None
             payload = self.session.receive(wait=False)
             if payload is None:
                 return None
             state = payload.context.states
-            assert isinstance(state, UmdkSlice)
-            output = self._umdk_executor(
+            assert isinstance(state, AfdAsyncSlice)
+            output = self._afd_async_executor(
                 payload.hidden_states,
                 state.groups,
                 self.session.result_buffer(payload.context),
@@ -487,7 +489,7 @@ class AsyncNPUFFNModelRunner:
         self.connector.close()
         self._mega_executor = None
         self._layered_executor = None
-        self._umdk_executor = None
+        self._afd_async_executor = None
         free_before_shutdown(self.vllm_config)
         self.model = None
         self.draft_model = None

@@ -355,10 +355,10 @@ the connector initializes. The package can therefore be imported without the
 NPU extension, but the CAMP2P data path cannot run without it.
 
 On 910C, `CAMAsyncAFDConnector` uses the compact routed-only AFD dispatcher.
-On 950, the connector uses the four UMDK registered-buffer operators bundled
+On 950, the connector uses the four AFD_ASYNC registered-buffer operators bundled
 in the plugin and a paired DeepEP transaction scheduler. Attention owns shared
 experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops.md) ·
-[950 integration](../npu/ascend950_umdk_async.md).
+[950 integration](../npu/ascend950_afd_async_registered.md).
 
 The routed-only operator host tiling reads `HCCL_BUFFSIZE` in MiB, sharing
 the HCCL runtime's environment setting. When a domain overrides allocation

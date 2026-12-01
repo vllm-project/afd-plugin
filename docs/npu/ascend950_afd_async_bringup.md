@@ -22,7 +22,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export HCCL_OP_EXPANSION_MODE=AIV
 export SOC_VERSION=950
 # A directory on a persistent host volume, outside the source checkout.
-run=$(mktemp -d "${AFD_RESULTS:?set AFD_RESULTS to the mounted results directory}/umdk.XXXXXX")
+run=$(mktemp -d "${AFD_RESULTS:?set AFD_RESULTS to the mounted results directory}/afd_async.XXXXXX")
 export ASCEND_PROCESS_LOG_PATH="$run/plog"
 export ASCEND_WORK_PATH="$run"
 export ASCEND_DUMP_PATH="$run/extra-info"
@@ -30,15 +30,15 @@ mkdir -p "$ASCEND_PROCESS_LOG_PATH" "$ASCEND_DUMP_PATH"
 # Copy the current branch's tests into the run directory; import the installed plugin.
 git archive HEAD tests | tar -x -C "$run"
 cd "$run"
-python -m pytest -q tests/npu/test_umdk_meta_dispatch.py tests/npu/test_umdk_meta_combine.py
+python -m pytest -q tests/npu/test_afd_async_meta_dispatch.py tests/npu/test_afd_async_meta_combine.py
 ```
 
 The four 950 PyTorch calls are `afd_async_dispatch_send_arch35`,
 `afd_async_dispatch_recv_arch35`, `afd_async_combine_send_arch35` and
-`afd_async_combine_recv_arch35`, under `torch.ops.umdk_cam_op_lib`.
+`afd_async_combine_recv_arch35`, under `torch.ops.afd_async_op_lib`.
 The Meta fixtures explicitly load `afd_plugin._C_ascend` through the plugin
 loader and require the 950 registered-buffer provider. They exercise the
-schemas without a device or a separate UMDK Python package.
+schemas without a device or a separate AFD_ASYNC Python package.
 
 ## Communication before the first model forward
 
@@ -57,12 +57,12 @@ offset for INT64 expert IDs, FP32 weights, the relative token index and the mask
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 for rows in 1 65; do
   torchrun --standalone --nproc-per-node=4 --log-dir "$run/small-$rows" --tee 3 \
-    tests/npu/umdk_roundtrip.py --profile small --rows "$rows" || exit 1
+    tests/npu/afd_async_roundtrip.py --profile small --rows "$rows" || exit 1
 done
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 for rows in 1 64 4096; do
   torchrun --standalone --nproc-per-node=8 --log-dir "$run/flash-$rows" --tee 3 \
-    tests/npu/umdk_roundtrip.py --profile dsv4-flash --rows "$rows" || exit 1
+    tests/npu/afd_async_roundtrip.py --profile dsv4-flash --rows "$rows" || exit 1
 done
 ```
 
@@ -75,21 +75,21 @@ comparison of fault PCs.
 
 ### DeepEP reference pipeline
 
-To run the pinned independent CAM pipeline against the plugin, apply the
-test-only patch to a temporary copy. It selects the plugin extension and
+To run the pinned independent CAM pipeline against the plugin, adapt the
+entry points in a temporary copy. It selects the plugin extension and
 translates its four call names. DeepEP still owns the buffers and scheduler.
 
 ```bash
 ref=$(mktemp -d "$run/reference.XXXXXX")
 git -C "$DEEPEP_SOURCE" archive 25b5153eb2549107c13c8d462e325ac28cea8dea tests/afd | tar -x -C "$ref"
-(cd "$ref" && git apply "$run/tests/npu/deepep_pipeline_cam.patch")
+sed -E -i -f "$run/tests/npu/afd_async_reference.sed" "$ref/tests/afd/run_pipeline_cam.py"
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 \
   --log-dir "$run/reference-ranks" --tee 3 "$ref/tests/afd/run_pipeline_cam.py" \
   --ffn-transaction --local-comm-rounds --hidden 7168 --topk 2 --experts 8 \
   --batch 64 --window 64 --backend-max-rows 4096 --routes balanced --weights nonunit
 ```
 
-The reference script pins H=7168 for local rounds. Use `umdk_roundtrip.py`
+The reference script pins H=7168 for local rounds. Use `afd_async_roundtrip.py`
 for the model's H=4096 geometry.
 
 ## Recorded transport coverage

@@ -279,7 +279,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AfdAsyncDispatchRecvArch35Impl(
     const int64_t numVecCores)
 {
     static auto op = torch::Dispatcher::singleton()
-                         .findSchemaOrThrow("umdk_cam_op_lib::afd_async_dispatch_recv_arch35", "")
+                         .findSchemaOrThrow("afd_async_op_lib::afd_async_dispatch_recv_arch35", "")
                          .typed<decltype(AfdAsyncDispatchRecvArch35Impl)>();
     return op.call(payload, context, active, executionState, afdWorkspace,
         controlBuffer, recvX, recvSf, recvSrcMetadata, groupEp, numRanks,
@@ -384,17 +384,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AfdAsyncDispatchRecvArch35ImplAut
     return std::make_tuple(outs[kOutRecvX], outs[kOutRecvSf], outs[kOutSrcMetadata]);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, PrivateUse1, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, PrivateUse1, m)
 {
     m.impl("afd_async_dispatch_recv_arch35", &AfdAsyncDispatchRecvArch35ImplNpu);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, AutogradPrivateUse1, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, AutogradPrivateUse1, m)
 {
     m.impl("afd_async_dispatch_recv_arch35", &AfdAsyncDispatchRecvArch35ImplAutograd);
 }
 
-TORCH_LIBRARY_IMPL(umdk_cam_op_lib, Meta, m)
+TORCH_LIBRARY_IMPL(afd_async_op_lib, Meta, m)
 {
     m.impl("afd_async_dispatch_recv_arch35", &AfdAsyncDispatchRecvArch35ImplMeta);
 }

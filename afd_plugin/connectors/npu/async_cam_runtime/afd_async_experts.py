@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Run loaded quantized expert weights on the physical rows of a UMDK slice."""
+"""Run loaded quantized expert weights on the physical rows of a AFD_ASYNC slice."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ from afd_plugin.model_executor.ffn.npu.expert_weights import (
 )
 
 if TYPE_CHECKING:
-    from afd_plugin.connectors.npu.async_cam_runtime.umdk_layout import LayerRows
+    from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import LayerRows
 
 
-class UmdkExpertExecutor:
+class AfdAsyncExpertExecutor:
     def __init__(self, layers: list[QuantizedExpertWeights]):
         self.layers = {
             layer.layer_idx: layer for layer in validate_expert_weights(layers)
