@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from afd_plugin.config import AFDConfig, parse_afd_config
 
+DEFAULT_RECEIVER_SHUTDOWN_TIMEOUT = 5.0
 EXTERNAL_LAUNCHER = "external_launcher"
 
 if TYPE_CHECKING:
@@ -71,7 +72,10 @@ def create_ffn_engine_parser() -> ArgumentParser:
     load_general_plugins()
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     # This process is already launched by torchrun, not a vLLM executor.
-    parser.set_defaults(distributed_executor_backend=EXTERNAL_LAUNCHER)
+    parser.set_defaults(
+        distributed_executor_backend=EXTERNAL_LAUNCHER,
+        receiver_shutdown_timeout=DEFAULT_RECEIVER_SHUTDOWN_TIMEOUT,
+    )
     return parser
 
 
