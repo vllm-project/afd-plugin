@@ -2,10 +2,10 @@
 
 Run a registered CUDA routed-experts model in independent F-only processes
 with `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`. The
-service loads only FFN-side weights (see [Models](#models)), reuses vLLM's
-native loader and the existing DeepEP M2N FFN runtime, and constructs no vLLM
-Worker, upstream ModelRunner, EngineCore, scheduler, KV cache or complete
-CausalLM. Attention keeps its existing `vllm serve` launch, model, connector
+service loads the FFN model (see [Models](#models)), reuses vLLM's native
+loader and the existing DeepEP M2N FFN runtime, and constructs no vLLM
+Worker, upstream ModelRunner, EngineCore, scheduler, KV cache or Attention
+layers. Attention keeps its existing `vllm serve` launch, model, connector
 and DBO path.
 
 ## Supported configuration
@@ -30,6 +30,7 @@ Routing, shared experts and dense layers run on Attention.
 | --- | --- | --- |
 | `Qwen3MoeForCausalLM` (every layer MoE, no shared experts) | `AFDQwen3MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only: gate and routed experts |
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
+| `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2ForCausalLM`, the role-aware model | each MoE layer's gate and routed experts, plus the embedding, norms and LM head |
 
 Qwen3.5/3.6 F holds the gate and shared expert of vLLM's native block but never
 runs them (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
@@ -53,15 +54,16 @@ method the Worker-path `AFDFFNWorker` loop calls, so the data path, buckets,
 lanes, graphs and DBO order are identical to a `vllm serve` FFN. See the
 [FFN runtime design](../design/module/ffn_runtime.md#runtime-selection).
 
-Compared with a `vllm serve` FFN, F does not allocate the embedding, final
-norm and LM head (about 1.16 GiB per rank for Qwen3-30B-A3B).
+The Qwen3 shell does not allocate the embedding, final norm and LM head (about
+1.16 GiB per rank for Qwen3-30B-A3B). DeepSeek-V2 has no shell yet, so F
+allocates them (about 0.78 GiB per rank for DeepSeek-V2-Lite).
 
 ## Launch
 
 Keep the Attention half of an existing recipe under
-`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` unchanged and replace only
-the FFN half. Example: 2A2F, graph and DBO on one node, Attention on GPUs 0
-and 1, F on GPUs 2 and 3:
+`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` or `deepseek_v2_lite/`
+unchanged and replace only the FFN half. Example: 2A2F, graph and DBO on one
+node, Attention on GPUs 0 and 1, F on GPUs 2 and 3:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
