@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class AFDDeepseekV41ReplayState(DecoderReplayState):
-    # Upstream source: vllm-ascend f9c8e0bdb263d7a8c0270536f1ea00fa7373a84e,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # models/deepseek_v41/decoder_replay_state.py::DecoderReplayState.prepare.
     # Patch reason: native replay skips async DP or performs a DP all-reduce;
     # independent AFD DPs must plan their retained rows without other replicas.
@@ -62,7 +62,7 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
 
 
 class AFDDeepseekV41ModelState(EngramModelState):
-    # Upstream source: vllm-ascend f9c8e0bdb263d7a8c0270536f1ea00fa7373a84e,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # models/deepseek_v41/engram/model_state.py::EngramModelState.__init__.
     # Patch reason: EngramModelState hardcodes DecoderReplayState construction.
     # Patch functionality: select the local-DP replay class at construction,

@@ -34,6 +34,7 @@ _FORWARD_CONTEXT_IMPORT_MODULES = (
     "vllm.v1.worker.gpu.kv_connector",
     "vllm.v1.worker.gpu.model_runner",
     "vllm_ascend.ascend_forward_context",
+    "vllm_ascend.models.deepseek_v41.decoder_replay_state",
     "vllm_ascend.worker.v2.aclgraph_utils",
 )
 

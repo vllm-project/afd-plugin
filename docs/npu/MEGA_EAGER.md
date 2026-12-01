@@ -18,7 +18,8 @@ configuration for later device verification; it has not been run on A5.
 
 The model admission entry is `get_mega_model_spec()` in
 `model_executor/models/npu/deepseek_v4_mega.py`.
-The admitted model target remains native FP4 DeepSeek-V4-Flash. Its adapter,
+The admitted native FP4 checkpoints are DeepSeek-V4-Flash and
+[DeepSeek-V4.1-Flash](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md). The adapter,
 `deepseek_v4_mega.py`, supplies explicit dimensions and activation parameters,
 and extracts native expert parameters. The connector registration selects
 `model_executor/ffn/npu/remote.py::AFDAsyncMegaMoERunner` for NPU execution.

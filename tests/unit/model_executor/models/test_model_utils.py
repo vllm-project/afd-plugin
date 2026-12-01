@@ -167,13 +167,15 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     model_utils.reject_unsupported_features(vllm_config, "Example")
 
 
-
 @pytest.mark.parametrize("device_type", ["npu", "cuda"])
-def test_v41_alias_is_local_to_npu_afd_config(monkeypatch, device_type):
+@pytest.mark.parametrize(
+    "architecture", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
+)
+def test_v41_alias_is_local_to_npu_afd_config(monkeypatch, device_type, architecture):
     module = load_host_module(
         monkeypatch, "afd_plugin.model_executor.models.model_utils"
     )
-    text = SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+    text = SimpleNamespace(architectures=[architecture])
     original = SimpleNamespace(hf_config=text, hf_text_config=text)
     if device_type == "cuda":
         with pytest.raises(ValueError, match="NPU backend"):
@@ -182,4 +184,4 @@ def test_v41_alias_is_local_to_npu_afd_config(monkeypatch, device_type):
         selected = module.get_afd_model_config(original, device_type=device_type)
         assert selected.hf_config.architectures == ["AFDDeepseekV41ForCausalLM"]
         assert selected.hf_config is selected.hf_text_config
-    assert original.hf_config.architectures == ["DeepseekV41ForCausalLM"]
+    assert original.hf_config.architectures == [architecture]
