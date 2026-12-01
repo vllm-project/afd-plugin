@@ -124,6 +124,9 @@ The connector needs three components in addition to the plugin and vLLM:
      "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@<tag pinned in pyproject.toml>"
    ```
 
+   The connector requires afdEP-comm 1.3.0 or newer for either receive layout:
+   it always passes `do_expand`, which older releases reject.
+
    afdEP-comm 1.1.0 requires NCCL 2.30.7 or newer with device headers. When
    NCCL comes from the `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at it and
    add its `lib` directory to `LD_LIBRARY_PATH` on both roles.
