@@ -27,7 +27,7 @@ echo "=== B2 2A2F start $(date -Is) devices=$ASCEND_RT_VISIBLE_DEVICES run=$run 
 echo "$(date -Is) AGENT-B claim 2A2F devices [$ASCEND_RT_VISIBLE_DEVICES] run=$run" >> "$COORD"
 status=0
 for rows in 1 65; do
-  torchrun --standalone --nproc-per-node=4 --log-dir "$run/small-$rows" --tee 3 \
+  "$VIRTUAL_ENV/bin/python" -m torch.distributed.run --standalone --nproc-per-node=4 --log-dir "$run/small-$rows" --tee 3 \
     tests/npu/afd_async_roundtrip.py --profile small --rows "$rows" || { status=1; break; }
 done
 echo "$(date -Is) AGENT-B release 2A2F devices [$ASCEND_RT_VISIBLE_DEVICES] run=$run status=$status" >> "$COORD"

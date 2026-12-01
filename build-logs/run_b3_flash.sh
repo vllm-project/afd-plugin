@@ -23,7 +23,7 @@ echo "=== B3 flash start $(date -Is) devices=$ASCEND_RT_VISIBLE_DEVICES run=$run
 echo "$(date -Is) AGENT-B claim 4A4F devices [$ASCEND_RT_VISIBLE_DEVICES] run=$run" >> "$COORD"
 status=0
 for rows in 1 64 4096; do
-  torchrun --standalone --nproc-per-node=8 --log-dir "$run/flash-$rows" --tee 3 \
+  "$VIRTUAL_ENV/bin/python" -m torch.distributed.run --standalone --nproc-per-node=8 --log-dir "$run/flash-$rows" --tee 3 \
     tests/npu/afd_async_roundtrip.py --profile dsv4-flash --rows "$rows" || { status=1; break; }
 done
 echo "$(date -Is) AGENT-B release 4A4F devices [$ASCEND_RT_VISIBLE_DEVICES] run=$run status=$status" >> "$COORD"
