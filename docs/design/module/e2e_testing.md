@@ -75,7 +75,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-60 existing definitions: 48 CUDA and 12 NPU. Stable node IDs and the 16
+65 definitions (52 CUDA and 13 NPU). Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -189,19 +189,19 @@ callers have a validated replacement.
 
 ```text
 tests/e2e/
-├── models/<model>/test_*.py  # Stable pytest entries; launch a child
-├── models/<model>/cases.py  # Model-local declarations for migrated entries
-├── case.py                  # Immutable scenario and deployment types
-├── presets.py               # Shared execution configuration; no scenario selection
-├── runner.py                # Case phase execution; remaining legacy entries
-├── deployment.py            # Case commands, service startup and cleanup
-├── checks/mrv2.py           # Host probe preparation and phase windows
-├── mrv2_evidence.py         # Worker-side probe
-├── ffn_service_evidence.py  # Same probe for the standalone FFN service
-├── accuracy/<task>.py       # Shared workload and result validation
-├── environment.py          # Resource bindings and CLI environment
-├── multi_pod/              # Peer coordination and placement; NPU legacy entry
-└── process_utils.py        # Process-group termination and reaping
+â”œâ”€â”€ models/<model>/test_*.py  # Stable pytest entries; launch a child
+â”œâ”€â”€ models/<model>/cases.py  # Model-local declarations for migrated entries
+â”œâ”€â”€ case.py                  # Immutable scenario and deployment types
+â”œâ”€â”€ presets.py               # Shared execution configuration; no scenario selection
+â”œâ”€â”€ runner.py                # Case phase execution; remaining legacy entries
+â”œâ”€â”€ deployment.py            # Case commands, service startup and cleanup
+â”œâ”€â”€ checks/mrv2.py           # Host probe preparation and phase windows
+â”œâ”€â”€ mrv2_evidence.py         # Worker-side probe
+â”œâ”€â”€ ffn_service_evidence.py  # Same probe for the standalone FFN service
+â”œâ”€â”€ accuracy/<task>.py       # Shared workload and result validation
+â”œâ”€â”€ environment.py          # Resource bindings and CLI environment
+â”œâ”€â”€ multi_pod/              # Peer coordination and placement; NPU legacy entry
+â””â”€â”€ process_utils.py        # Process-group termination and reaping
 ```
 
 New model files do not copy service startup, lm-eval, signal handling, or
@@ -209,28 +209,28 @@ cleanup. Production code does not depend on the E2E harness.
 
 ## Normative invariants
 
-- `E2E-INV-001` — A case **MUST** have a stable lower-kebab-case ID and cover
+- `E2E-INV-001` â€” A case **MUST** have a stable lower-kebab-case ID and cover
   behavior not already covered by an existing case.
-- `E2E-INV-002` — A PR case **MUST NOT** use more than four unique devices.
+- `E2E-INV-002` â€” A PR case **MUST NOT** use more than four unique devices.
   AFD gate topology **MUST** match the selected suite: DeepSeek-V2-Lite
   defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F. Weekly CI also
   selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case and the Qwen3
   MoE DeepEP M2N 2A2F Graph + DBO case.
-- `E2E-INV-003` — Cases sharing devices or ports **MUST** run sequentially,
+- `E2E-INV-003` â€” Cases sharing devices or ports **MUST** run sequentially,
   remain order-independent, and release owned process groups before the next
   case.
-- `E2E-INV-004` — Gate cases **MUST** fail on missing setup, service failure,
+- `E2E-INV-004` â€” Gate cases **MUST** fail on missing setup, service failure,
   incomplete results, failed validation, or failed cleanup. They **MUST NOT**
   use `skip`, `xfail`, or success-on-empty behavior.
-- `E2E-INV-005` — The harness **MUST** check service liveness before and after
+- `E2E-INV-005` â€” The harness **MUST** check service liveness before and after
   evaluation. Accuracy cases **MUST** also check evaluator exit status, sample
   count, `NaN`, and accuracy.
-- `E2E-INV-006` — Child processes **MUST** use owned process groups.
+- `E2E-INV-006` â€” Child processes **MUST** use owned process groups.
   Cancellation **MUST** send `SIGTERM`, use a bounded grace period, then reap
   every leader. A harness `SIGKILL` escalation **MUST** fail the case.
-- `E2E-INV-007` — CI **MUST NOT** lower the sample count, accuracy threshold,
+- `E2E-INV-007` â€” CI **MUST NOT** lower the sample count, accuracy threshold,
   or required case set. It **MUST** select cases by pytest node ID.
-- `E2E-INV-008` — A shared case **MUST** pass without skips on every platform
+- `E2E-INV-008` â€” A shared case **MUST** pass without skips on every platform
   where CI selects it. New harness behavior **MUST** have affected integration
   and real hardware evidence.
 
@@ -257,9 +257,9 @@ for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 1A1F, 2A1F and the local-only `afd-v2-graph-dbo-tp2`; its NPU selection
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
-cases each for DeepSeek and Qwen3 MoE, and a Qwen3 MoE standalone FFN service
-entry adds four. Unfiltered DeepSeek module collection
-includes its five DeepEP IDs even on NPU; NPU runs select the P2P entry or
+cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
+four each. Unfiltered DeepSeek module collection includes its nine DeepEP and
+FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each.
