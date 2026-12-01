@@ -426,6 +426,18 @@ def departure_timeout(args: argparse.Namespace) -> float:
     return process_termination_timeout(args) + DEPARTURE_GRACE_S
 
 
+def case_departure_timeout(case: Case) -> float:
+    """Return how long pod 0 keeps the store up for a Case's peers to finish.
+
+    After the stop barrier, a peer may still wait up to the FFN service's stop
+    timeout, then clean up, before its last store call.
+    """
+    profile = case.deployment
+    service = profile.ffn_service
+    stop_timeout_s = service.stop_timeout_s if service is not None else 0
+    return profile.termination_timeout_s + stop_timeout_s + DEPARTURE_GRACE_S
+
+
 def leave_rendezvous(rendezvous: Rendezvous, timeout_s: float) -> None:
     """Release the store: a peer departs, pod 0 waits for every peer first.
 
@@ -624,15 +636,7 @@ def run_case(
         rendezvous.publish_abort(f"pod {pod_index}: {exc}")
         raise
     finally:
-        # After the stop barrier, a peer may still wait up to the FFN service's
-        # stop timeout before its last store call.
-        service = case.deployment.ffn_service
-        leave_rendezvous(
-            rendezvous,
-            case.deployment.termination_timeout_s
-            + (service.stop_timeout_s if service is not None else 0)
-            + DEPARTURE_GRACE_S,
-        )
+        leave_rendezvous(rendezvous, case_departure_timeout(case))
 
 
 def case_main(

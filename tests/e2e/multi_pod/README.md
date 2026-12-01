@@ -109,7 +109,8 @@ for its isolated pod environment; it does not clean up another run's resources.
    0, with every local rank's status file reporting released resources.
 9. Clean up this pod's owned process groups, reap leaders and join log readers.
 10. Non-master pods publish departure after their last store access. Pod 0 waits
-    for departures with a bounded grace period, then releases the store.
+    for departures with a bounded grace period, which also covers an FFN
+    service's stop timeout, then releases the store.
 
 Barrier and verdict waits poll peer aborts and local liveness. A local failure
 publishes an abort so peers waiting on coordination can unwind. Cleanup uses
