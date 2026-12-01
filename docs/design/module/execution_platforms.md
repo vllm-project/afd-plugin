@@ -125,7 +125,7 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, routed-only async CAM, layered GMM, and A5 async Mega ops |
+| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
 | Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid
@@ -350,9 +350,8 @@ the connector initializes. The package can therefore be imported without the
 NPU extension, but the CAMP2P data path cannot run without it.
 
 `CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
-all four `torch.ops.afd_ascend.afd_async_*` operators. Both 910C and 950
-use compact routed-only metadata. Attention owns shared experts and FFN owns
-routed experts. The 950 build selects the A5 MTE kernels at build time.
+the four compact dispatch and combine operators built for Ascend 910C.
+Attention owns shared experts and FFN owns routed experts.
 See [the routed-only guide](../npu/cam_async_routed_ops.md) for metadata
 and window lifetime contracts. Device validation remains necessary for each
 target topology.
