@@ -27,6 +27,7 @@ case "$work" in /|"$repo"|"$repo"/*) echo "AFD_WORK must be a dedicated director
 mkdir -p -- "$work"
 cann=${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}
 [[ -r $cann ]] || { echo "Missing CANN environment: $cann" >&2; exit 1; }
+# shellcheck source=/dev/null
 source "$cann"
 set -u
 python_bin=${AFD_PYTHON:-python3}
@@ -35,6 +36,7 @@ python_bin=${AFD_PYTHON:-python3}
 build=$(mktemp -d "$work/build.XXXXXXXX")
 exec > >(tee "$build/setup.log") 2>&1
 "$python_bin" -m venv --system-site-packages "$build/venv"
+# shellcheck source=/dev/null
 source "$build/venv/bin/activate"
 cd "$build"
 mkdir -p wheels
@@ -85,14 +87,16 @@ case "$mode" in
 source)
     checkout "${VLLM_SOURCE:-https://github.com/vllm-project/vllm.git}" "$vllm_sha" vllm-src
     VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.34.0 build_wheel vllm vllm-src
-    export AFD_ASYNC_VLLM_WHEEL_SHA256=$(sha256sum "$built_wheel" | cut -d' ' -f1)
+    AFD_ASYNC_VLLM_WHEEL_SHA256=$(sha256sum "$built_wheel" | cut -d' ' -f1)
+    export AFD_ASYNC_VLLM_WHEEL_SHA256
     install_checked "$built_wheel" "$AFD_ASYNC_VLLM_WHEEL_SHA256"
     checkout "${VLLM_ASCEND_SOURCE:-https://github.com/vllm-project/vllm-ascend.git}" "$ascend_sha" ascend-src
     # Apply the board-tested dependency fix only to this build's private source copy.
     git -C ascend-src apply "$repo/recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/sas_metadata_size.patch"
     git -C ascend-src submodule update --init --recursive
     SOC_VERSION="${AFD_ASCEND_SOC:-ascend950dt_9582}" COMPILE_CUSTOM_KERNELS=1 build_wheel ascend ascend-src
-    export AFD_ASYNC_VLLM_ASCEND_WHEEL_SHA256=$(sha256sum "$built_wheel" | cut -d' ' -f1)
+    AFD_ASYNC_VLLM_ASCEND_WHEEL_SHA256=$(sha256sum "$built_wheel" | cut -d' ' -f1)
+    export AFD_ASYNC_VLLM_ASCEND_WHEEL_SHA256
     install_checked "$built_wheel" "$AFD_ASYNC_VLLM_ASCEND_WHEEL_SHA256"
     ;;
 wheels)
@@ -113,11 +117,11 @@ elif [[ $mode == source || -n ${DEEPEP_SOURCE:-} ]] || ! python -c 'from deep_ep
         stdlib=$("$CXX" -print-file-name=libstdc++.so.6)
         export LD_LIBRARY_PATH="${stdlib%/*}:${LD_LIBRARY_PATH:-}"
     fi
-    printf '#include <format>\n#include <libelf.h>\n#include <elfutils/libdwfl.h>\nint main(){return std::format("{}", 1).empty();}\n' |
-        "${CXX:-c++}" -std=c++20 -x c++ - -o "$build/check-compiler" && "$build/check-compiler" || {
+    if ! printf '#include <format>\n#include <libelf.h>\n#include <elfutils/libdwfl.h>\nint main(){return std::format("{}", 1).empty();}\n' |
+        "${CXX:-c++}" -std=c++20 -x c++ - -o "$build/check-compiler" || ! "$build/check-compiler"; then
         echo 'DeepEP needs a working C++20 compile/link environment and elfutils headers. In the openEuler container set AFD_INSTALL_BUILD_DEPS=1.' >&2
         exit 1
-    }
+    fi
     checkout "${DEEPEP_SOURCE:-https://github.com/puxiaokun3721/DeepEP-Ascend.git}" "$deep_sha" deepep-src
     if [[ -n ${DEEPJIT_SOURCE:-} ]]; then
         git -C deepep-src config submodule.third-party/deep_jit.url "$DEEPJIT_SOURCE"
@@ -179,6 +183,7 @@ for key, value in afd_async_worker_environment().items():
 PY
 } > "$env_file"
 set +u
+# shellcheck source=/dev/null
 source "$env_file"
 set -u
 python - "$wheel_rev" <<'PY'
