@@ -407,9 +407,11 @@ def build_expert(
     ):
         raise ValueError("routed_scaling_factor must be finite")
     # A parameter-free container: no local quantized weights, transforms or
-    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. vLLM's runner
-    # scales the combined routed output, as native; the P2P runner returns the
-    # FFN output, which the FFN role has already scaled.
+    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. By default vLLM's
+    # runner scales the combined routed output, as native DeepSeek-V2 does; a
+    # model whose native block scales the top-k weights in the router passes
+    # apply_routed_scale_to_output=False. The P2P runner returns the FFN
+    # output, which the FFN role has already scaled.
     factory_kwargs: dict[str, Any] = {
         "gate": gate,
         "quant_config": None,
@@ -419,7 +421,9 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": True,
+        "apply_routed_scale_to_output": moe_kwargs.pop(
+            "apply_routed_scale_to_output", True
+        ),
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,
