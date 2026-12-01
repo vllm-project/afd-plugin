@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU doubles for f9c8e0bdb V4.1 model seams; no NPU arithmetic is simulated."""
+"""CPU doubles for 7dcdb690 V4.1 model seams; no NPU arithmetic is simulated."""
 
 from __future__ import annotations
 
-import ast
 import sys
 from enum import Enum
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -17,18 +15,10 @@ from torch import nn
 from tests.unit.fakes.async_ffn import load_host_module
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
-ROOT = Path(__file__).resolve().parents[3]
-
 
 class GraphMode(Enum):
     NONE = 0
     FULL = 1
-
-
-class RemoteProxy(nn.Module):
-    def __init__(self, *, layer_idx):
-        super().__init__()
-        self.layer_idx = layer_idx
 
 
 class Linear(nn.Linear):
@@ -82,7 +72,7 @@ class Engram(nn.Module):
 class NativeLayer(nn.Module):
     attention_cls = Attention
 
-    # Signature and delayed-HC handoff from f9c8e0bdb. The native mathematical
+    # Signature and delayed-HC handoff from 7dcdb690. The native mathematical
     # implementation is exercised only on the server; this is an API sentinel.
     def forward(
         self, positions, hidden_states, pre_mix, llama_4_scaling=None, input_ids=None
@@ -90,7 +80,6 @@ class NativeLayer(nn.Module):
         result = self.mlp(
             hidden_states,
             input_ids=input_ids,
-            hidden_states_fp32=hidden_states.float(),
             already_sequence_parallel=self.use_sequence_parallel,
         )
         return result, pre_mix
@@ -107,6 +96,11 @@ class NativeModel(nn.Module):
         )
         self.decoder_replay_layers = SimpleNamespace(window=self.config.sliding_window)
         self.shared_attention_state = object()
+        self._init_routing_input_ids_cache(vllm_config)
+
+    def _init_routing_input_ids_cache(self, vllm_config):
+        for layer in self.layers:
+            assert layer.mlp.experts.router is not None
 
     def forward(self, input_ids, positions, intermediate_tensors, **kwargs):
         raise AssertionError("native forward is a server-side numerical control")
@@ -125,6 +119,7 @@ class NativeCausalLM(nn.Module):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
         self.model = self.model_cls(vllm_config=vllm_config, prefix=f"{prefix}model")
+        self.config = self.model.config
         self.loaded_weights = []
 
     def load_weights(self, weights):
@@ -192,11 +187,12 @@ def config_for_role(role="attention", *, small=False, engram=False):
         compute_gate_on_attention=True,
         num_attention_ranks=2,
         num_ffn_ranks=2,
-        extra_config={"dynamicQuant": 1},
+        extra_config={"attn_ranks_per_dp": 1},
         data_parallel_size=2,
     )
     text = SimpleNamespace(
         model_type="deepseek_v41",
+        expert_dtype="fp4",
         architectures=["DeepseekV41ForCausalLM"],
         num_hidden_layers=3 if small else 40,
         hidden_size=8 if small else 5120,
@@ -253,7 +249,7 @@ def load_adapter(monkeypatch):
         return module
 
     stub("vllm.config", VllmConfig=SimpleNamespace, CUDAGraphMode=GraphMode)
-    layers = stub(
+    stub(
         "vllm.model_executor.layers", fused_moe=SimpleNamespace(FusedMoEFactory=object)
     )
     stub("vllm.model_executor.layers.linear", ReplicatedLinear=Linear)
@@ -281,45 +277,9 @@ def load_adapter(monkeypatch):
         get_engram_dp_size=lambda: 1,
     )
     stub("vllm_ascend.models.deepseek_v41", model=native)
-    stub("afd_plugin.connectors", AFDF2ATransferPayload=SimpleNamespace)
-    stub("afd_plugin.model_executor.models.deepseek_v2", RemoteFFNProxy=RemoteProxy)
-    # Execute V4's real proxy forward to test the retained transaction protocol.
-    source = ast.parse(
-        (ROOT / "afd_plugin/model_executor/models/npu/deepseek_v4.py").read_text()
-    )
-    cls = next(
-        n
-        for n in source.body
-        if isinstance(n, ast.ClassDef)
-        and n.name == "AFDDeepseekV4AttentionGateRemoteMoE"
-    )
-    cls.body = [
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward"
-    ]
-    namespace = {"RemoteFFNProxy": RemoteProxy, "torch": torch}
-    exec(
-        compile(
-            ast.fix_missing_locations(
-                ast.Module(
-                    body=[
-                        ast.ImportFrom(
-                            module="__future__",
-                            names=[ast.alias(name="annotations")],
-                            level=0,
-                        ),
-                        cls,
-                    ],
-                    type_ignores=[],
-                )
-            ),
-            "<v4-proxy>",
-            "exec",
-        ),
-        namespace,
-    )
     stub(
-        "afd_plugin.model_executor.models.npu.deepseek_v4",
-        AFDDeepseekV4AttentionGateRemoteMoE=namespace[cls.name],
+        "afd_plugin.model_executor.ffn.remote",
+        build_expert=lambda *a, **kw: nn.Identity(),
     )
     load_host_module(
         monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_weights"
@@ -327,9 +287,7 @@ def load_adapter(monkeypatch):
     adapter = load_host_module(
         monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41"
     )
-    return SimpleNamespace(
-        adapter=adapter, native=native, proxy_namespace=namespace, layers=layers
-    )
+    return SimpleNamespace(adapter=adapter, native=native)
 
 
 def load_replay(monkeypatch):
@@ -356,56 +314,23 @@ def load_replay(monkeypatch):
     )
 
 
-def prepare_proxy_protocol(monkeypatch, contract):
-    """Use real CAM layout/metadata and V4 proxy, with a CPU transport peer."""
-
-    def stub(name, **attributes):
-        module = ModuleType(name)
-        module.__dict__.update(attributes)
-        monkeypatch.setitem(sys.modules, name, module)
-        return module
-
-    stub("vllm.forward_context", DPMetadata=SimpleNamespace)
-    metadata = load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
-    stub(
-        "vllm.distributed", tensor_model_parallel_all_gather=lambda tensor, dim: tensor
+def install_fp4_experts(monkeypatch, model, *, rank):
+    quant = SimpleNamespace(W4A8MXFP="mxfp4")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.quantization.quant_type",
+        SimpleNamespace(QuantType=quant),
     )
-    stub(
-        "vllm.distributed.parallel_state",
-        get_tp_group=lambda: SimpleNamespace(world_size=1, rank_in_group=0),
-    )
-    stub("vllm.logger", init_logger=lambda name: __import__("logging").getLogger(name))
-    layout = load_host_module(
-        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout"
-    )
-    gate = stub(
-        "afd_plugin.model_executor.models.npu.deepseek_v4_attention_gate",
-        compute_attention_gate_topk=lambda moe, hidden, **kw: (
-            torch.full((len(hidden), 6), 1 / 6),
-            torch.zeros((len(hidden), 6), dtype=torch.int32),
-        ),
-    )
-    stub("afd_plugin.model_executor.models.npu", deepseek_v4_attention_gate=gate)
-    messages = []
-
-    def send(connector, hidden, context, **routing):
-        messages.append(("dispatch", context))
-
-        def receive():
-            messages.append(("combine", context))
-            return hidden * (context.metadata.layer_idx + 1)
-
-        return receive
-
-    contract.proxy_namespace.update(
-        prepare_cam_dispatch_payload=layout.prepare_cam_dispatch_payload,
-        restore_cam_dispatch_output=layout.restore_cam_dispatch_output,
-        get_afd_metadata_from_forward_context=lambda: SimpleNamespace(
-            stage_idx=0, connector=object()
-        ),
-        AFDTransferContext=metadata.AFDTransferContext,
-        AFDTransferMetadata=metadata.AFDTransferMetadata,
-        send_async_cam_remote_call=send,
-        maybe_apply_dbo_yield=lambda *args, **kw: None,
-    )
-    return messages
+    for layer in model.model.layers:
+        moe = layer.mlp
+        moe.ep_rank = moe.physical_expert_start = rank
+        moe.n_local_physical_experts = 1
+        tensor = torch.full((1, 2, 4), layer.layer_idx, dtype=torch.uint8)
+        moe.experts.quant_type = quant.W4A8MXFP
+        moe.experts.routed_experts = SimpleNamespace(
+            dynamic_eplb=False,
+            w13_weight=tensor.clone(),
+            w2_weight=tensor.clone(),
+            w13_weight_scale=tensor.clone(),
+            w2_weight_scale=tensor.clone(),
+        )

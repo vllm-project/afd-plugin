@@ -10,8 +10,8 @@ from tests.unit.fakes.deepseek_v41 import (  # noqa: E402
     NativeLayer,
     NativeModel,
     config_for_role,
+    install_fp4_experts,
     load_adapter,
-    prepare_proxy_protocol,
 )
 
 
@@ -37,13 +37,32 @@ def test_forty_layer_role_has_only_its_execution_weights(contract, role):
         assert not any(".mlp.experts." in name for name in parameters)
         assert model.model.decoder_replay_layers.window == 128
     else:
-        assert model.get_experts_layer_indices() == tuple(range(40))
+        assert [layer.layer_idx for layer in model.model.layers] == list(range(40))
         assert "model.layers.0.mlp.experts.weight" in parameters
         assert not any(
             ".self_attn." in n or ".engram." in n or ".hc_" in n for n in parameters
         )
         assert not any(".shared_experts." in n for n in parameters)
         assert model.model.decoder_replay_layers is None
+
+
+def test_mega_admits_v41_flash_with_its_own_geometry():
+    from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+        get_mega_model_spec,
+    )
+
+    config = config_for_role()
+    spec = get_mega_model_spec(config)
+    assert (spec.hidden_size, spec.intermediate_size, spec.num_experts, spec.top_k) == (
+        5120,
+        2304,
+        384,
+        6,
+    )
+    assert spec.activation_parameters == (10.0, 1.702, 1.0)
+    config.model_config.hf_config.model_type = "deepseek_v4"
+    with pytest.raises(ValueError, match="native FP4"):
+        get_mega_model_spec(config)
 
 
 def test_native_forward_inheritance_keeps_hc_and_replay_contract(contract):
@@ -131,20 +150,26 @@ def test_initial_execution_scope_is_explicit(contract, field, value, match):
         contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
 
 
-def test_ffn_is_selected_by_transmitted_layer_index(contract):
+def test_ffn_exports_rank_local_weights_by_checkpoint_layer(contract, monkeypatch):
+    from afd_plugin.model_executor.models.npu import deepseek_v4_mega
+
     config = config_for_role("ffn", small=True)
     model = contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
-    for layer in model.model.layers:
-        layer.compute_ffn_output = lambda hidden, layer_id=layer.layer_idx, **kw: (
-            layer_id,
-            hidden,
-        )
-    hidden = torch.ones(2, 8)
-    assert [model.compute_ffn_output(hidden, layer_idx=n)[0] for n in (2, 0, 1)] == [
-        2,
-        0,
-        1,
-    ]
+    install_fp4_experts(monkeypatch, model, rank=1)
+    # Isolate only the NPU format cast. Distinct source bytes identify each layer.
+    monkeypatch.setattr(
+        deepseek_v4_mega,
+        "convert_expert_weights",
+        lambda w1, w2, s1, s2, **kw: ([w1], [w2], [s1], [s2]),
+    )
+    weights = model.get_mega_expert_weights(1)
+    assert {layer: int(bank[0][0].flatten()[0]) for layer, bank in weights.items()} == {
+        0: 0,
+        1: 1,
+        2: 2,
+    }
+    with pytest.raises(ValueError, match="contiguous experts"):
+        model.get_mega_expert_weights(0)
 
 
 def test_engram_async_dp_requires_local_or_shared_table(contract):
@@ -153,32 +178,6 @@ def test_engram_async_dp_requires_local_or_shared_table(contract):
     contract.native.get_engram_dp_size = lambda: 2
     with pytest.raises(ValueError, match="Engram dp_shared_memory"):
         contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
-
-
-def test_native_decoder_accepts_v41_extra_moe_argument(contract, monkeypatch):
-    config = config_for_role(small=True)
-    proxy = contract.adapter.AFDDeepseekV41AttentionGateRemoteMoE(
-        config=config.model_config.hf_config,
-        layer_idx=2,
-        prefix="model.layers.2.mlp",
-        vllm_config=config,
-    )
-    # The external parent-forward seam is shared with V4. Its transaction itself
-    # is already covered there; this test targets the V4.1 keyword extension.
-    parent = contract.adapter.AFDDeepseekV4AttentionGateRemoteMoE
-
-    def forward(self, hidden_states, input_ids=None, hidden_states_fp32=None):
-        return hidden_states + hidden_states_fp32.to(hidden_states.dtype)
-
-    monkeypatch.setattr(parent, "forward", forward)
-    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
-    result = proxy(
-        hidden,
-        input_ids=torch.ones(2),
-        hidden_states_fp32=hidden.float(),
-        already_sequence_parallel=False,
-    )
-    torch.testing.assert_close(result, hidden * 2)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
@@ -194,22 +193,31 @@ def test_opposite_role_is_never_constructed(contract, monkeypatch, role):
     contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
 
 
-def test_existing_cam_proxy_sends_v41_layer_and_fp32_routing_input(
-    contract, monkeypatch
-):
-    protocol = prepare_proxy_protocol(monkeypatch, contract)
+def test_v41_decoder_passes_token_ids_and_router_input_to_mega(contract, monkeypatch):
     config = config_for_role(small=True)
+
+    class Experts(torch.nn.Module):
+        def forward(
+            self, hidden, *, router_logits, input_ids, attention_gate, shared_experts
+        ):
+            return (
+                router_logits.to(hidden.dtype) * self.layer_idx
+                + input_ids[:, None]
+                + shared_experts(hidden)
+            )
+
+    monkeypatch.setattr(
+        contract.adapter, "build_expert", lambda *args, **kwargs: Experts()
+    )
     layer = contract.adapter.AFDDeepseekV41DecoderLayer(
         vllm_config=config, prefix="model.layers.2"
     )
     hidden = torch.ones(3, 8, dtype=torch.bfloat16)
-    pre_mix = torch.ones(3, 4)
-    output, result_mix = layer(
-        torch.arange(3), hidden, pre_mix, input_ids=torch.arange(3)
-    )
-    assert [message[0] for message in protocol] == ["dispatch", "combine"]
-    dispatch = protocol[0][1]
-    assert dispatch.metadata.layer_idx == 2
-    assert dispatch.metadata.total_tokens == 3
-    assert result_mix is pre_mix
-    torch.testing.assert_close(output, hidden * 3)
+    ids = torch.arange(3)
+    mix = torch.ones(3, 4)
+    output, next_mix = layer(ids, hidden, mix, input_ids=ids)
+    torch.testing.assert_close(output, hidden * 2 + ids[:, None])
+    assert next_mix is mix
+    gate_input = hidden.float() + 3
+    output = layer.mlp(hidden, input_ids=ids, hidden_states_fp32=gate_input)
+    torch.testing.assert_close(output, gate_input.to(hidden.dtype) * 2 + ids[:, None])

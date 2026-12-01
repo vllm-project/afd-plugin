@@ -2,18 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Copyright contributors to the vLLM project
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""DSV4.1 text AFD adapter for the A5 container's f9c8e0bdb Ascend source.
-
-Attention retains native delayed-HC, shared-KV, Engram and bounded replay.
-Only the MoE boundary uses the existing A3 Async CAM protocol. Operator/SOC
-and MXFP8/MXFP4 communication compatibility remain device integration work.
-"""
+"""Role-local DeepSeek V4.1 Flash models for A5 async Mega."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import copy
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -23,42 +18,23 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm_ascend.models.deepseek_v41 import model as native
 
 from afd_plugin.config import MEGA_CONNECTOR, parse_afd_config
-from afd_plugin.connectors import AFDF2ATransferPayload
-from afd_plugin.model_executor.models.deepseek_v2 import RemoteFFNProxy
-from afd_plugin.model_executor.models.npu.deepseek_v4 import (
-    AFDDeepseekV4AttentionGateRemoteMoE,
-)
+from afd_plugin.model_executor.ffn.remote import build_expert
 from afd_plugin.model_executor.models.npu.deepseek_v41_weights import (
     AFDRole,
     iter_role_weights,
 )
 
 if TYPE_CHECKING:
-    from afd_plugin.model_executor.npu.async_cam_layered import LayeredFFNWeights
+    from afd_plugin.connectors.npu.async_mega.mega_layers import LayerWeights
 
 
-class AFDDeepseekV41AttentionGateRemoteMoE(AFDDeepseekV4AttentionGateRemoteMoE):
-    """Reuse V4's CAM transaction with V4.1's native router/shared weights."""
+class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
+    """Own the V4.1 gate and shared experts and send routed work through Mega."""
 
     def __init__(
         self, *, config, layer_idx: int, prefix: str, vllm_config: VllmConfig
     ) -> None:
-        RemoteFFNProxy.__init__(self, layer_idx=layer_idx)
-        # The V4 proxy selects the MegaMoE transfer path from this flag. This
-        # class bypasses V4's __init__, so resolve it here before the inherited
-        # forward reads it.
-        self.mega = (
-            parse_afd_config(vllm_config, validate=False).connector
-            == MEGA_CONNECTOR
-        )
-        self.use_sequence_parallel_moe = False
-        self.top_k = config.num_experts_per_tok
-        self.n_routed_experts = config.n_routed_experts
-        self.renormalize = config.norm_topk_prob
-        self.scoring_func = getattr(config, "scoring_func", "softmax")
-        self.num_expert_group = getattr(config, "n_group", 1)
-        self.topk_group = getattr(config, "topk_group", 1)
-        self.routed_scaling_factor = config.routed_scaling_factor
+        super().__init__()
         self.shared_experts = (
             native.DeepseekV41MLP(
                 hidden_size=config.hidden_size,
@@ -104,6 +80,22 @@ class AFDDeepseekV41AttentionGateRemoteMoE(AFDDeepseekV4AttentionGateRemoteMoE):
                 torch.empty(config.n_routed_experts, dtype=torch.float32)
             )
 
+        self.experts = build_expert(
+            vllm_config,
+            gate=self.gate,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=config.norm_topk_prob,
+            routed_scaling_factor=config.routed_scaling_factor,
+            scoring_func=getattr(config, "scoring_func", "softmax"),
+            num_expert_group=getattr(config, "n_group", 1),
+            topk_group=getattr(config, "topk_group", 1),
+            prefix=f"{prefix}.experts",
+        )
+        self.experts.layer_idx = layer_idx
+
     # Native V4.1 adds already_sequence_parallel to the V4 MoE call contract.
     # TP1 is the first implementation slice, so native model sharding is off.
     def forward(
@@ -113,15 +105,21 @@ class AFDDeepseekV41AttentionGateRemoteMoE(AFDDeepseekV4AttentionGateRemoteMoE):
         hidden_states_fp32: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        return super().forward(
-            hidden_states, input_ids=input_ids, hidden_states_fp32=hidden_states_fp32
+        return self.experts(
+            hidden_states,
+            router_logits=hidden_states
+            if hidden_states_fp32 is None
+            else hidden_states_fp32,
+            input_ids=input_ids,
+            attention_gate=self.gate,
+            shared_experts=self.shared_experts,
         )
 
 
 class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     """Inherit native forward and its (hidden_states, pre_mix) contract."""
 
-    # Upstream source: vllm-ascend f9c8e0bdb263d7a8c0270536f1ea00fa7373a84e,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # models/deepseek_v41/model.py::DeepseekV41DecoderLayer.__init__.
     # Patch reason: the native layer has no MoE factory hook and always allocates
     # Attention and routed experts. Construct only the selected AFD role.
@@ -147,7 +145,9 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.config = config
         self.afd_role = afd.role
         self.layer_idx = int(prefix.split(".")[-1])
-        self.compute_gate_on_attention = True
+        self.prefill_context_parallel_size = (
+            vllm_config.parallel_config.prefill_context_parallel_size
+        )
         self.is_moe_layer = True
         self.engram = None
         if afd.role == "ffn":
@@ -155,6 +155,8 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             moe_config = copy(config)
             # The native constructor omits shared experts only for None.
             object.__setattr__(moe_config, "n_shared_experts", None)
+            # Only the Attention router loads the optional vision bias.
+            object.__setattr__(moe_config, "vision_n_layers", 0)
             # Match the V4 adapter: Ascend replaces the factory during platform
             # setup, after the native model imported its own factory binding.
             native.FusedMoEFactory = fused_moe.FusedMoEFactory
@@ -221,31 +223,6 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         ):
             self.engram = native.AscendEngram(config, quant_config, f"{prefix}.engram")
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        group_list: torch.Tensor,
-        dynamic_scales: torch.Tensor | None = None,
-        group_list_type: int = 1,
-        **_: Any,
-    ) -> AFDF2ATransferPayload:
-        from afd_plugin.model_executor.models.npu.deepseek_v2_attention_gate import (
-            compute_attention_gate_moe_ffn,
-        )
-
-        return compute_attention_gate_moe_ffn(
-            self,
-            hidden_states=hidden_states,
-            group_list=group_list,
-            dynamic_scales=dynamic_scales,
-            expand_x_shared=None,
-            dynamic_scales_shared=None,
-            topk_scales=None,
-            group_list_type=group_list_type,
-            routed_scale_applied_in_topk=True,
-        )
-
 
 class AFDDeepseekV41Model(native.DeepseekV41Model):
     """Use the native Attention backbone and a separate lightweight FFN shell."""
@@ -292,17 +269,10 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
         self.register_buffer("engram_rotation", torch.eye(32), persistent=False)
         self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
 
-    def compute_ffn_output(
-        self, hidden_states: torch.Tensor, layer_idx: int, **kwargs: Any
-    ) -> AFDF2ATransferPayload:
-        return self.layers[layer_idx].compute_ffn_output(hidden_states, **kwargs)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return tuple(
-            layer.layer_idx
-            for layer in self.layers
-            if isinstance(layer.mlp, native.DeepseekV41MoE)
-        )
+    # Native ALLGATHER caches routing IDs on local expert routers. Mega routes
+    # from the Attention batch's token IDs and owns no such local router.
+    def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
+        return
 
 
 class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
@@ -314,13 +284,9 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd = parse_afd_config(vllm_config, validate=False)
         parallel = vllm_config.parallel_config
-        if (
-            afd.connector != MEGA_CONNECTOR
-            or not afd.compute_gate_on_attention
-        ):
+        if afd.connector != MEGA_CONNECTOR or not afd.compute_gate_on_attention:
             raise ValueError(
-                "DSV4.1 uses CAMAsyncMegaAFDConnector with "
-                "Attention-side routing"
+                "DSV4.1 uses CAMAsyncMegaAFDConnector with Attention-side routing"
             )
         if (
             parallel.tensor_parallel_size != 1
@@ -328,6 +294,7 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
             or parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or parallel.use_sequence_parallel_moe
+            or parallel.enable_dbo
             or parallel.use_ubatching
         ):
             raise ValueError(
@@ -362,14 +329,6 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
         # quantization, expert sharding and loaded-parameter bookkeeping.
         return super().load_weights(iter_role_weights(weights, role=self.afd_role))
 
-    def process_weights_after_loading(self) -> None:
-        if self.afd_role == "ffn":
-            from afd_plugin.model_executor.models.npu import deepseek_v2_attention_gate
-
-            deepseek_v2_attention_gate.prepare_attention_gate_w8a8_scales(
-                self.model.layers
-            )
-
     def get_model_state_cls(self):
         from afd_plugin.model_executor.models.npu.deepseek_v41_state import (
             AFDDeepseekV41ModelState,
@@ -377,18 +336,17 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
 
         return AFDDeepseekV41ModelState
 
-    def compute_ffn_output(
-        self, hidden_states: torch.Tensor, layer_idx: int, **kwargs: Any
-    ) -> AFDF2ATransferPayload:
-        return self.model.compute_ffn_output(hidden_states, layer_idx, **kwargs)
+    def get_mega_expert_weights(self, rank: int) -> dict[int, LayerWeights]:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            extract_mega_expert_weights,
+        )
 
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_async_cam_layered_weights(self) -> tuple[list[LayeredFFNWeights], str]:
-        # Retain the release's ordinary DR -> native GMM -> CS execution. Its
-        # INT8 layered tables do not describe this checkpoint's MXFP4 bank.
-        return [], "DSV4.1 currently uses the ordinary Async CAM FFN path"
+        return extract_mega_expert_weights(
+            self.model.layers,
+            rank,
+            self.config.hidden_size,
+            self.config.moe_intermediate_size,
+        )
 
 
 __all__ = ["AFDDeepseekV41ForCausalLM"]

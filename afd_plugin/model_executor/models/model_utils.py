@@ -62,9 +62,12 @@ def get_afd_model_config(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
                 f"got device_type={device_type!r}",
             )
+        if (
+            model_arch.removeprefix("AFD") == "DeepseekV41ForCausalLM"
+            and device_type != "npu"
+        ):
+            raise ValueError("AFD DeepSeek V4.1 currently uses the NPU backend")
         if model_arch in _MODEL_REGISTRATIONS:
-            if model_arch == "DeepseekV41ForCausalLM" and device_type != "npu":
-                raise ValueError("AFD DeepSeek V4.1 currently uses the NPU backend")
             if model_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
             # deepcopy preserves aliasing within the copied object graph, so

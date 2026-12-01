@@ -166,15 +166,13 @@ checkpoint architecture and resolve to vLLM's native model class.
 For CUDA FFN workers using a routed-experts connector, Qwen3 MoE selects the
 internal FFN-only shell alias instead of the CausalLM wrapper.
 
-The V4.1 NPU adapter targets vLLM-Ascend
-`f9c8e0bdb263d7a8c0270536f1ea00fa7373a84e`. Attention inherits its native
-decoder/model forward, including delayed HC (`pre_mix`), shared KV, Engram and
-bounded replay. It replaces routed MoE with the existing V4 Async CAM proxy;
-FFN constructs native routed experts and serves the connector's layer IDs.
-Replay plans are local to each asynchronous Attention DP. Engram uses the
-native shared host tables when its DP group has multiple ranks. See the
-[development recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md)
-for the retained A3 operator path and the remaining A5/FP4 integration work.
+The V4.1 NPU adapter targets vLLM-Ascend `7dcdb690`. Attention retains the
+native delayed HC, shared KV and Engram. Each AFD DP plans its own bounded
+replay. The model supplies the text gate, Hash IDs and shared experts to the
+Mega runner. FFN loads the local routed experts and exports their layer-indexed
+MXFP4 weights through `get_mega_expert_weights(rank)`.
+See the [V4.1 Flash recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md)
+for the eager TP1/CP1 configuration.
 
 The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
 V2-derived implementation. DeepSeek V4, Qwen3 MoE, and Qwen3.5/3.6 each have a
