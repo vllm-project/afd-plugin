@@ -11,11 +11,15 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from afd_plugin.v1.worker import (  # noqa: E402
+    ffn_routed_experts_model_runner as runner_module,
+)
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner  # noqa: E402
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (  # noqa: E402
     GPUFFNRoutedExpertsModelRunner,
     local_experts_from_vllm,
     select_routed_moe_backend,
+    token_experts_from_vllm,
 )
 from tests.unit.fakes.connector import (  # noqa: E402
     FakeRoutedConnector,
@@ -238,15 +242,135 @@ def test_routed_ffn_pins_auto_moe_backend_to_triton():
     """
     for configured in ("auto", "triton"):
         vllm_config = _kernel_config(configured)
-        select_routed_moe_backend(vllm_config)
+        select_routed_moe_backend(vllm_config, token_rows=False)
         assert vllm_config.kernel_config.moe_backend == "triton"
 
 
-@pytest.mark.parametrize("configured", ["flashinfer_cutlass", "deep_gemm", "marlin"])
-def test_routed_ffn_rejects_other_explicit_moe_backends(configured):
-    """An explicit backend other than triton fails before the weights load.
+def test_routed_ffn_keeps_an_explicit_moe_backend_only_for_token_rows():
+    """An explicit backend stays with token rows and is rejected without them.
 
-    Why: the failure must be loud at startup, not wrong tokens at serving.
+    Why: with token rows the FFN runs that backend's kernel; the connector's
+    executor would read reordered weights, and failing here costs no weight
+    load.
     """
-    with pytest.raises(RuntimeError, match="moe-backend triton"):
-        select_routed_moe_backend(_kernel_config(configured))
+    vllm_config = _kernel_config("marlin")
+    select_routed_moe_backend(vllm_config, token_rows=True)
+    assert vllm_config.kernel_config.moe_backend == "marlin"
+    with pytest.raises(RuntimeError, match="--moe-backend triton"):
+        select_routed_moe_backend(vllm_config, token_rows=False)
+
+
+def test_token_experts_reject_a_kernel_that_needs_vllm_prepare_finalize():
+    """A kernel that is not a modular one reducing over top-k itself is refused.
+
+    Why: the FFN skips vLLM's prepare/finalize, so such a kernel would return
+    rows in another order or unreduced, with no error.
+    """
+    experts = _routed_experts(fp8=True)
+    experts.quant_method.moe_kernel = SimpleNamespace(fused_experts=SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="moe-backend marlin"):
+        token_experts_from_vllm(experts)
+
+
+class _RecordingKernel:
+    """Stands in for vLLM's modular experts kernel and records ``apply``."""
+
+    quant_dtype = None
+    a2_scale = "a2-scale"
+
+    def __init__(self):
+        self.applied = []
+        self.workspace_args = None
+
+    def finalize_weight_and_reduce_impl(self):
+        return runner_module.TopKWeightAndReduceNoOP()
+
+    @staticmethod
+    def activation_format():
+        return runner_module.FusedMoEActivationFormat.Standard
+
+    def moe_problem_size(self, rows, w13, w2, ids):
+        return w13.shape[0], rows.shape[0], INTERMEDIATE, HIDDEN, ids.shape[1]
+
+    def workspace_shapes(self, *args):
+        self.workspace_args = args
+        return (args[0], 3), (args[0], 5), None
+
+    def workspace_dtype(self, dtype):
+        return dtype
+
+    def apply(self, **kwargs):
+        self.applied.append(kwargs)
+
+
+def _token_experts(monkeypatch):
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(runner_module, "FusedMoEExpertsModular", _RecordingKernel)
+    experts = _routed_experts(fp8=True)
+    experts.quant_method.moe_kernel = SimpleNamespace(fused_experts=kernel)
+    experts.activation = "silu"
+    return kernel, experts, token_experts_from_vllm(experts)
+
+
+def test_token_experts_accept_a_kernel_that_skips_padding_rows(monkeypatch):
+    """A ``PaddedStandard`` kernel is accepted like a ``Standard`` one.
+
+    Why: vLLM 0.34's Triton experts declare ``PaddedStandard``; an equality
+    check against ``Standard`` rejected the default BF16 backend at startup.
+    """
+    monkeypatch.setattr(
+        _RecordingKernel,
+        "activation_format",
+        staticmethod(lambda: runner_module.FusedMoEActivationFormat.PaddedStandard),
+    )
+
+    _, _, local = _token_experts(monkeypatch)
+
+    assert local.expert_ids == (4, 5)
+
+
+def test_token_experts_send_rows_of_other_ranks_to_an_unmapped_expert(monkeypatch):
+    """``-1`` ids become one extra expert id that the kernel's map sends to -1.
+
+    Why: the kernel indexes by expert id, so a raw -1 would read another
+    expert's weights; an id mapped to -1 is skipped.
+    """
+    kernel, experts, local = _token_experts(monkeypatch)
+    rows = torch.zeros(3, HIDDEN)
+    ids = torch.tensor([[0, -1], [1, 0], [-1, -1]])
+    weights = torch.ones(3, 2)
+    out = torch.zeros(3, HIDDEN)
+
+    local.weights.run(rows, ids, weights, out)
+
+    assert local.expert_ids == (4, 5)
+    (call,) = kernel.applied
+    assert call["topk_ids"].tolist() == [[0, 2], [1, 0], [2, 2]]
+    assert call["expert_map"].tolist() == [0, 1, -1]
+    assert call["global_num_experts"] == NUM_LOCAL_EXPERTS + 1
+    assert kernel.workspace_args[4:6] == (NUM_LOCAL_EXPERTS + 1, NUM_LOCAL_EXPERTS)
+    assert call["output"] is out
+    assert call["hidden_states"] is rows
+    assert call["w1"] is experts.w13_weight
+    assert call["w2"] is experts.w2_weight
+    assert call["a2_scale"] == "a2-scale"
+    assert call["workspace13"].shape == (3, 3)
+    assert call["workspace2"].shape == (3, 5)
+
+
+def test_token_experts_skip_the_kernel_without_rows(monkeypatch):
+    """A rank that received no rows does not call the kernel.
+
+    Why: Marlin rejects a GEMM with zero rows.
+    """
+    kernel, _, local = _token_experts(monkeypatch)
+
+    local.weights.run(
+        torch.zeros(0, HIDDEN),
+        torch.zeros(0, 2, dtype=torch.long),
+        torch.zeros(0, 2),
+        torch.zeros(0, HIDDEN),
+    )
+
+    assert kernel.applied == []

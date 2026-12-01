@@ -63,6 +63,7 @@ class AfdepCommTransport(M2NTransport):
             rdma_traffic_class=context.network_plan.rdma_traffic_class,
             cpu_timeout_s=context.cpu_timeout_s,
             gpu_timeout_s=context.gpu_timeout_s,
+            do_expand=context.do_expand,
         )
         # Checks ``Lanes``/``Buffer`` against the protocols wherever the type
         # checker sees afdEP-comm; with ``DispatchHandle`` as the receipt type.

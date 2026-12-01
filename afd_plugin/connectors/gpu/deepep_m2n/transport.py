@@ -59,13 +59,17 @@ HandleT_co = TypeVar("HandleT_co", bound=M2NDispatchHandle, covariant=True)
 
 
 class M2NReceiveResult(Protocol[HandleT_co]):
-    """Rows an FFN rank received, grouped per local expert.
+    """Rows an FFN rank received: grouped per local expert, or one per token
+    when the lanes were built with ``do_expand=False``.
 
     Attributes:
         recv_x: ``[rows, hidden]`` payload rows (BF16, or FP8 with
             ``recv_scale``).
         recv_scale: ``[rows, hidden / 128]`` fp32 scales of an FP8 payload.
-        recv_topk_weights: ``[rows]`` routing weight of each row.
+        recv_topk_weights: ``[rows]`` routing weight of each row; per token,
+            ``[rows, top_k]``.
+        recv_topk_idx: Per token only: ``[rows, top_k]`` local expert ids,
+            ``-1`` where another rank holds the expert. Otherwise ``None``.
         recv_count_psum: ``[local experts]`` prefix sum of the rows per
             expert, each group padded to the expert alignment.
         recv_counts_host: Rows per local expert, read on the host when the
@@ -81,6 +85,9 @@ class M2NReceiveResult(Protocol[HandleT_co]):
 
     @property
     def recv_topk_weights(self) -> torch.Tensor: ...
+
+    @property
+    def recv_topk_idx(self) -> torch.Tensor | None: ...
 
     @property
     def recv_count_psum(self) -> torch.Tensor: ...
@@ -177,6 +184,8 @@ class LaneBuildContext:
         num_sms / num_qps: Transport kernel SMs and RDMA queue pairs; ``0``
             leaves the choice to the transport.
         cpu_timeout_s / gpu_timeout_s: Host-wait and kernel-spin timeouts.
+        do_expand: FFN ranks receive one row per (token, local expert);
+            ``False`` delivers one row per token with its expert ids.
     """
 
     group: dist.ProcessGroup
@@ -195,6 +204,7 @@ class LaneBuildContext:
     num_qps: int
     cpu_timeout_s: int
     gpu_timeout_s: int
+    do_expand: bool
 
 
 class M2NTransport(ABC):

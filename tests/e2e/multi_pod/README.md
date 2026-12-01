@@ -9,8 +9,9 @@ for provisioning, resources and completion handling.
 
 ## Entry and ownership
 
-The ten existing GPU entries are unchanged: four DeepSeek-V2-Lite
-scenario/layout pairs and six Qwen3 MoE DeepEP M2N pairs. Their pytest
+The sixteen existing GPU entries are unchanged: four DeepSeek-V2-Lite
+scenario/layout pairs and twelve Qwen3 MoE DeepEP M2N pairs (six of them with
+the token-major receive layout). Their pytest
 entrypoints call `model_multi_pod_command()` and `run_case_entry()`:
 
 ```text

@@ -101,6 +101,9 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 
 - **Qwen3-30B-A3B** (`test_qwen3_moe_deepep_m2n`) and **DeepSeek-V2-Lite**
   (`test_deepseek_v2_lite_deepep_m2n`) cover all five scenarios;
+  `test_qwen3_moe_deepep_m2n_token_major_layout` runs the eager, graph and
+  graph+DBO scenarios with `receive_layout: token-major`
+  (`afd-deepep-m2n-token-major-*-2a2f`);
   `test_qwen3_moe_deepep_m2n_ffn_service` and
   `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the eager, graph,
   graph+DBO, and graph-tp2 twins (`afd-deepep-m2n-faas-*-2a2f`) on the

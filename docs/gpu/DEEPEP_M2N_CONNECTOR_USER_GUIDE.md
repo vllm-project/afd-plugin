@@ -124,6 +124,9 @@ The connector needs three components in addition to the plugin and vLLM:
      "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@<tag pinned in pyproject.toml>"
    ```
 
+   The connector requires afdEP-comm 1.3.0 or newer for either receive layout:
+   it always passes `do_expand`, which older releases reject.
+
    afdEP-comm 1.1.0 requires NCCL 2.30.7 or newer with device headers. When
    NCCL comes from the `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at it and
    add its `lib` directory to `LD_LIBRARY_PATH` on both roles.
@@ -204,11 +207,12 @@ Unknown keys are rejected. All keys are optional.
 | --- | --- | --- | --- |
 | `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
 | `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). The FFN must load matching expert weights: BF16 weights for `bf16`, block-128 FP8 weights (for example an FP8 checkpoint with `weight_block_size=[128, 128]`) for `fp8_block128_fp32`. |
+| `receive_layout` | `str` | `"expert-major"` | `"expert-major"` delivers one row per (token, local expert) and runs `expert_backend`. `"token-major"` delivers one row per token with its expert ids and weights and runs the MoE kernel vLLM selected on the FFN (`--moe-backend`, for example `marlin`), so the expert weights may be in any format that kernel takes. `"token-major"` needs `payload_format: "bf16"` and a kernel that takes unquantized rows and reduces over top-k itself; it ignores `expert_backend` and `expert_num_sms`. Both roles must set the same value. |
 | `expert_backend` | `str` | `"deepgemm"` | `"deepgemm"` (DeepGEMM grouped GEMMs) or `"fused_experts"` (vLLM `fused_experts`, a reference path). |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
 | `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
-| `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
+| `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. The sync blocks the host once per layer, so under DBO the two micro-batches of an eager prefill step mostly run one after the other; a value above `capacity_tokens_per_rank` removes it. An unsynced step runs the experts over the whole padded bucket, so this suits prefill batches that fill the capacity and costs extra FFN compute on small eager steps. |
 | `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
 | `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
 | `expert_num_sms` | `int` | `0` | SMs used by the FFN's DeepGEMM expert kernels; must be even. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
@@ -242,7 +246,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | `triton` or `auto`. `auto` is pinned to `triton`; any other backend is rejected because it reorders the expert weights that the connector reads. |
+| `--moe-backend` | FFN | `triton` or `auto` with the default `receive_layout`. `auto` is pinned to `triton`; any other backend is rejected at startup, before the weights load, because it reorders the expert weights that the connector reads. With `receive_layout: token-major` the FFN runs the selected backend's kernel, for example `marlin`. |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
