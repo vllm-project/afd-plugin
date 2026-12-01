@@ -113,3 +113,17 @@ python -m pytest -q \
 The retained `afd-dsv4-flash-mega-eager-2a2f` E2E profile generates a 2A2F
 eager configuration for A5 hardware validation; host tests do not validate NPU
 kernels, FP4 format-cast numerics, or HCCL teardown.
+
+### A5 device acceptance checks
+
+After rebuilding both the extension and private Ascend 950 OPP on A5, validate
+the following device behaviors beyond the host suite and 2A2F configuration:
+
+- Run more than 96 dispatch/combine calls per active DP (at least three full
+  `SPLIT_SEQUENCE_MAX=32` sequence-ring laps), including empty routes and uneven
+  TP publication.
+- Verify output accuracy against the reference and continued progress with DBO
+  both disabled and enabled, across TP1/TP2 and FlashComm1 off/on where
+  supported.
+- With DBO enabled, send work only to stage 0, then only to stage 1, and verify
+  that the active stage returns results while the other stage has no work.

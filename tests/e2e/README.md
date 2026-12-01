@@ -49,13 +49,17 @@ python -m pytest tests/e2e/test_runner.py
 
 ## PR and merge gates
 
+DeepSeek-V2-Lite selects scenario IDs from `AFD_E2E_BACKEND` at pytest
+collection time, so export the matching backend before running each block.
+
+GPU ready/merge gate (7 cases):
+
 ```bash
 export HF_HOME=/path/to/huggingface
-export AFD_E2E_BACKEND=gpu   # or npu
+export AFD_E2E_BACKEND=gpu
 # Optional: export AFD_E2E_DEVICES=0,1,2,3
-# Optional: export AFD_GPU_E2E_MODEL=/path/to/model (or AFD_NPU_E2E_MODEL)
+# Optional: export AFD_GPU_E2E_MODEL=/path/to/model
 
-# DeepSeek-V2-Lite GPU gate (7 cases)
 python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dp2]" \
@@ -64,8 +68,16 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]"
+```
 
-# DeepSeek-V2-Lite NPU gate (4 cases; select P2P entry or node IDs on NPU)
+NPU manual validation (4 cases; select the P2P entry or explicit node IDs):
+
+```bash
+export HF_HOME=/path/to/huggingface
+export AFD_E2E_BACKEND=npu
+# Optional: export AFD_E2E_DEVICES=0,1,2,3
+# Optional: export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V2-Lite
+
 python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-eager-2a2f]" \
