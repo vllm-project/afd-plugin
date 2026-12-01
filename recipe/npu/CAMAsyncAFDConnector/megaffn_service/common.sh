@@ -15,8 +15,6 @@ if [ -n "${AFD_ENV_SH:-}" ]; then source "$AFD_ENV_SH"; fi
 source "$MK_TEST_OUTPUT/activate.sh"
 export ENABLE_PLATFORM_A5=ON
 export AFD_SERVICE_MOCK_DIR
-# Test helpers default to 48; this recipe uses every real expert in each layer.
-export MEGAFFN_TEST_LOCAL_EXPERTS=256
 export TOKENIZER="${TOKENIZER:-$MODEL}"
 mkdir -p "$AFD_SERVICE_MOCK_DIR/afd_service_mock-0.0.dist-info"
 printf 'Metadata-Version: 2.1\nName: afd-service-mock\nVersion: 0.0\n' > "$AFD_SERVICE_MOCK_DIR/afd_service_mock-0.0.dist-info/METADATA"

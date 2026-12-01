@@ -41,7 +41,7 @@ def register():
     from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
     from blockrt.models.mega_ffn.cam_service import CamServiceConfig
     from ffn_test_support import windows, dma_staging
-    from ffn_test_support.fixture import Geometry, source_fixture, TOPK, LOCAL_EXPERTS
+    from ffn_test_support.fixture import Geometry, source_fixture, TOPK
     from ffn_test_support.service_local import Epoch
 
     if ffn_worker.AsyncNPUFFNModelRunner.__module__ == __name__:
@@ -133,13 +133,19 @@ def register():
             if rc:
                 raise RuntimeError(f"test-only execute timeout setup failed: {rc}")
             record('test_execute_timeout', seconds=1800)
-            layers = tuple(sorted(self._get_mxfp_expert_layers()))
+            expert_layers = self._get_mxfp_expert_layers()
+            layers = tuple(sorted(expert_layers))
+            expert_counts = {layer.experts.routed_experts.w13_weight.shape[0]
+                             for layer in expert_layers.values()}
+            if len(expert_counts) != 1:
+                raise ValueError('service fixture requires equal local expert counts across layers')
+            local_experts = expert_counts.pop()
             self.geometry = Geometry(lanes=1, hidden=self.connector.hidden_size, capacity=32,
-                                     block_dim=28, layer_ids=layers)
-            if self.connector.topk != TOPK or self.connector.num_routed_experts != LOCAL_EXPERTS:
+                                     block_dim=28, layer_ids=layers, local_experts=local_experts)
+            if self.connector.topk != TOPK or self.connector.num_routed_experts != local_experts:
                 raise ValueError('test fixture expert count / TopK mismatch')
             self.owner = windows.windows(torch, self.geometry, self.device)
-            cfg = CamServiceConfig(lanes=1, layer_ids=layers, local_experts=LOCAL_EXPERTS,
+            cfg = CamServiceConfig(lanes=1, layer_ids=layers, local_experts=local_experts,
                                    max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,
                                    p_budget=16, d_budget=16, task_slots=192, block_dim=28,
                                    batch_strategy='budget', aicpu_core_counts=(2, 13, 13))
