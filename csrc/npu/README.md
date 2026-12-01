@@ -16,36 +16,10 @@ The 950 implementations use the HCCL MC2 input windows and MTE transfers. They
 share the compact `comm_args` / `group_name` schema, int32 expert IDs and four
 dispatch-receive outputs with the 910C implementation. Callers select the chip
 at build time and use the same unsuffixed torch, ACLNN and kernel names.
-
-The 950 sources come from the default MTE line in
-[GuangyuZhu04/afd-plugin at 4d134dc](https://github.com/GuangyuZhu04/afd-plugin/tree/4d134dc955c58727c08511c6043ee01279eb6279/csrc/npu/ascend_kernels),
-an ancestor of the [0.32 donor](https://github.com/GuangyuZhu04/afd-plugin/commit/d43535c92fdfe26334c0abb54bfa6d33e9616e34).
-Each 950 source directory registers its own SoC and reuses the common
-compact ACLNN interface. The 2026-11-23 creation and history entries in the
-new native files record their addition to this Ascend 950 port. The packaged
-LICENSE includes the 2025 Huawei notice for the original operator sources.
-The four vector-only kernel entries carry the donor's
-[AIV-only task declaration](https://github.com/GuangyuZhu04/afd-plugin/commit/cb303bbbd18b055919f86b194f2b754fa4e794e5).
-The plugin builds the compact transport without a CCU runtime or custom
-session class. The compact kernels and binding retain the Huawei MIT notice
-from the original import. The source distribution, wheel and native vendor
-install carry the repository license and third-party notice.
-[Original import](https://github.com/vllm-project/afd-plugin/pull/361)
-· [LICENSE](../../LICENSE)
-
-The native files added for the A5 port use the same MIT, Huawei 2026 and
-AFD plugin contributor notices. This includes the six helpers below.
-Their filenames and include paths use the `afd_async_` prefix in this
-repository. The table links each original file at the commit that added it.
-
-| Header under `ascend_kernels/utils/op_kernel/` | Original file and introducing commit |
-| --- | --- |
-| `afd_async_combine_tile_plan.h` | [`cam_async_combine_tile_plan.h` at `4d134dc9`](https://github.com/GuangyuZhu04/afd-plugin/blob/4d134dc955c58727c08511c6043ee01279eb6279/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_combine_tile_plan.h) |
-| `afd_async_dispatch_pipeline.h` | [`cam_async_dispatch_pipeline.h` at `5574c9e0`](https://github.com/GuangyuZhu04/afd-plugin/blob/5574c9e0fd76a1e952e44359740b2dd5ce9982c8/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_dispatch_pipeline.h) |
-| `afd_async_receive_cache.h` | [`cam_async_receive_cache.h` at `52504ac3`](https://github.com/GuangyuZhu04/afd-plugin/blob/52504ac3ce1eace526bd1f5148f5045fe7efaa25/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_receive_cache.h) |
-| `afd_async_receive_runs.h` | [`cam_async_receive_runs.h` at `fbb268be`](https://github.com/GuangyuZhu04/afd-plugin/blob/fbb268be5362827bc69f984685f595eae3f5b53e/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_receive_runs.h) |
-| `afd_async_sparse_ranks.h` | [`cam_async_sparse_ranks.h` at `3a265b45`](https://github.com/GuangyuZhu04/afd-plugin/blob/3a265b45aa0b21b9d33038ec30d5a220668456cb/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_sparse_ranks.h) |
-| `afd_async_window.h` | [`cam_async_window.h` at `7d773dcb`](https://github.com/GuangyuZhu04/afd-plugin/blob/7d773dcb5f1e73987d80b61f1191da2069057a34/csrc/npu/ascend_kernels/utils/op_kernel/cam_async_window.h) |
+The compact operators and A5 MTE port retain their upstream MIT / Huawei
+notices in [LICENSE](../../LICENSE) (originally imported in
+[PR #361](https://github.com/vllm-project/afd-plugin/pull/361) and ported to
+950 in [PR #627](https://github.com/vllm-project/afd-plugin/pull/627)).
 
 The NPU native sources live in this directory:
 
@@ -129,8 +103,8 @@ environment; pip's isolated build environment may not include CANN-provided
 Python modules or packages such as `numpy`, `cmake`, and `tbe`.
 
 ```bash
-SOC_VERSION=910c \
-pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
+python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 Common environment variables:
@@ -221,7 +195,29 @@ and library paths from the activated environment. The
 [standalone guide](../../docs/npu/STANDALONE_FFN_SERVICE.md#launch) shows the
 paired vendor setup.
 
+## Mega source notices
+
+Mega keeps original CANN notices on imported code and uses separate MIT
+blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
+forwarders and module registration use MIT; framework Python remains Apache-2.0.
+See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
+for the file categories, UMDK reference revision and packaged license texts.
+
 ## Current Scope
+
+The three A5 async Mega operators keep five shared protocol/host headers
+in `ascend_kernels/mega_utils`: layer selection, sequence limit, sequence ring,
+MTE window and host compatibility. Build them against a CANN 9.2+
+installation that includes the ops-transformer source headers under
+`opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common`:
+Blaze, Tensor API (both `include` and `impl`), and the MC2/OpBase kernel
+headers in `op_kernel`. Host tiling also requires
+`op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
+directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
+the required entry headers and reports missing components before OPC runs.
+The split operators and `_C_afd_async_mega` extension share the same flat utility
+directory. SDK header/interface compatibility still requires an A5 build and
+runtime check; header discovery alone does not establish compatibility.
 
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
 compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).

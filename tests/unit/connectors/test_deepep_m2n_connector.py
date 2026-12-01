@@ -24,6 +24,23 @@ from afd_plugin.connectors import (  # noqa: E402
     AFDTransferMetadata,
 )
 from afd_plugin.connectors.base import AFDControlPlaneClosedError  # noqa: E402
+from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
+    connector as connector_module,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
+    DeepEPM2NConfig,
+    bucket_ladder,
+    expert_weight_format,
+    local_handshake_info,
+    local_model_info,
+    plan_stage,
+    precompile_buckets,
+    resolve_capacity_tokens_per_rank,
+    resolve_num_lanes,
+    tokens_per_attention_rank,
+    validate_handshake,
+    validate_model_infos,
+)
 from tests.unit.fakes.afdep import (  # noqa: E402
     FakeConfig,
     FakeLanes,
@@ -31,27 +48,13 @@ from tests.unit.fakes.afdep import (  # noqa: E402
     uninstall_fake_afdep,
 )
 
-# The connector module imports afdEP's transport when it loads, so the stand-in has to
-# exist for that import only. It is removed again on both paths: the bound names keep
-# working, and the rest of the session sees the package as absent.
+# Only the afdEP-comm transport module imports afdEP, so the stand-in has to exist for
+# that import only. It is removed again on both paths: the bound names keep working,
+# and the rest of the session sees the package as absent.
 install_fake_afdep()
 try:
     from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
-        connector as connector_module,
-    )
-    from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
-        DeepEPM2NConfig,
-        bucket_ladder,
-        expert_weight_format,
-        local_handshake_info,
-        local_model_info,
-        plan_stage,
-        precompile_buckets,
-        resolve_capacity_tokens_per_rank,
-        resolve_num_lanes,
-        tokens_per_attention_rank,
-        validate_handshake,
-        validate_model_infos,
+        afdep_comm as afdep_comm_module,
     )
 finally:
     uninstall_fake_afdep()
@@ -69,6 +72,9 @@ from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     NetworkConfig,
     RankTopology,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    load_transport,
 )
 from afd_plugin.connectors.metadata import (  # noqa: E402
     FFNLocalExperts,
@@ -170,6 +176,7 @@ def test_config_defaults_and_round_trip():
     """
     config = DeepEPM2NConfig.from_mapping(None)
 
+    assert config.transport == "afdep"
     assert config.expert_backend == "deepgemm"
     assert config.payload_format == "bf16"
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
@@ -179,6 +186,7 @@ def test_config_defaults_and_round_trip():
     ("raw", "message"),
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
+        ({"transport": "nccl"}, "transport must be one of"),
         ({"expert_backend": "cutlass"}, "expert_backend"),
         ({"payload_format": "fp4"}, "payload_format"),
         ({"receive_layout": "row"}, "receive_layout"),
@@ -635,6 +643,7 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ("overrides", "message"),
     [
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
+        ({(2, "transport"): "other"}, "disagree on transport"),
         ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
         ({(0, "receive_layout"): "token-major"}, "disagree on receive_layout"),
         ({(1, "expert_alignment"): 64}, "expert_alignment"),
@@ -645,9 +654,9 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ],
 )
 def test_handshake_rejects_mismatches(overrides, message):
-    """One rank's record differs (hidden size, payload format, expert
-    alignment, role order, a pre-Hopper GPU, or the handshake protocol): the
-    handshake raises.
+    """One rank's record differs (hidden size, transport, payload format,
+    expert alignment, role order, a pre-Hopper GPU, or the handshake
+    protocol): the handshake raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1368,17 +1377,17 @@ def test_attention_init_rejects_local_experts_before_communicating():
 def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     monkeypatch, role, role_rank, hosts, ffn_ranks_per_domain
 ):
-    """The transport is afdEP-comm's ``Lanes`` on the transport group, one lane
-    per micro-batch, configured with the real expert count, both role sizes
-    and the transport's ``ffn_ranks_per_domain``.
+    """The default transport is afdEP-comm's ``Lanes`` on the transport group,
+    one lane per micro-batch, configured with the real expert count, both role
+    sizes and the transport's ``ffn_ranks_per_domain``.
 
     Why: afdEP-comm adds DeepEP's empty Attention expert blocks itself, so it
     takes the real expert count; ``ffn_ranks_per_domain`` tells it where the
     FFN ranks sit; and the stand-in fails on any field the real ``Config``
     would refuse.
     """
-    monkeypatch.setattr(connector_module, "Config", FakeConfig)
-    monkeypatch.setattr(connector_module, "Lanes", FakeLanes)
+    monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
+    monkeypatch.setattr(afdep_comm_module, "Lanes", FakeLanes)
     topology = M2NTopology(ffn_size=2, attn_size=4)
     connector = _connector(role, role_rank, topology, {"num_lanes": 2})
     connector.transport_group = SimpleNamespace()
@@ -1393,7 +1402,8 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     connector.capacity_tokens_per_rank = 64
     connector.expert_alignment = DEEPGEMM_ALIGNMENT
 
-    lanes = connector._new_lanes()
+    transport = load_transport(connector.config.transport)
+    lanes = transport.build_lanes(connector._lane_build_context())
 
     assert isinstance(lanes, FakeLanes)
     assert lanes.group is connector.transport_group
@@ -1406,6 +1416,7 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     assert config["expert_alignment"] == DEEPGEMM_ALIGNMENT
     assert config["payload"] == "bf16"
     assert config["allow_hybrid_mode"] is True
+    assert config["do_expand"] is True
 
 
 @pytest.mark.parametrize(
@@ -1432,7 +1443,7 @@ def test_lane_roles_must_match_the_layout(
         assert group is connector.bootstrap_group
         errors[connector.world_rank] = local_error
         if peer_error:
-            errors[0] = "afdEP-comm placed world rank 0 as attention 0"
+            errors[0] = "transport 'afdep' placed world rank 0 as attention 0"
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     if error_rank is None:

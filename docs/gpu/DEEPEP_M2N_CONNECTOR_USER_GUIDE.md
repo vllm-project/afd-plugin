@@ -1,3 +1,5 @@
+# DeepEP M2N Connector User Guide
+
 ## Background
 
 `DeepEPM2NAFDConnector` is a CUDA connector that routes tokens on the Attention
@@ -75,6 +77,15 @@ Dispatch and combine are collectives over the whole AFD world: every rank
 takes part in every MoE layer and stage, including ranks with no tokens. An
 FFN rank can therefore receive zero rows for a layer.
 
+They run on the transport named by `connector_extra_config.transport`. A
+transport builds one lane per in-flight micro-batch and implements the lane
+role API in
+[`transport.py`](../../afd_plugin/connectors/gpu/deepep_m2n/transport.py);
+the connector keeps the stage plans, lane streams and experts. afdEP-comm
+([`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py))
+is the default and only transport, and is imported only when the connector
+initializes.
+
 ### Control plane
 
 Attention rank 0 sends each step's `AFDControlPayload` to every FFN rank.
@@ -84,13 +95,20 @@ sync, graph mode), so there is no per-layer control traffic.
 ### Startup handshake
 
 Before allocating transport buffers, all ranks exchange a handshake and fail
-together if they disagree. The handshake checks the payload format, model
+together if they disagree. The handshake checks the transport, payload format, model
 shapes, lane count (DBO), `network`, bucket settings, GPU
 architecture (SM90 or newer), and the FFN deployment (expert parallel, EP
 size, FFN TP=1, linear expert placement, no EPLB, all2all backend and expert
 weight format), and the placement of the ranks over NVLink domains. The FFN
 adopts the Attention TP size, dispatch capacity and bucket ladder reported by
 the Attention ranks.
+
+The handshake also compares a protocol version, which changes whenever the
+handshake or wire contract does (`deepep_m2n/3` added `transport`). Ranks
+whose plugin versions use different protocols fail with `ranks disagree on
+protocol`, even when their options are identical. Upgrade and restart every
+Attention and FFN rank of a deployment together, including standalone FFN
+services; upgrading one role at a time is not supported.
 
 ## Installation
 
@@ -184,6 +202,7 @@ Unknown keys are rejected. All keys are optional.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
 | `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). The FFN must load matching expert weights: BF16 weights for `bf16`, block-128 FP8 weights (for example an FP8 checkpoint with `weight_block_size=[128, 128]`) for `fp8_block128_fp32`. |
 | `receive_layout` | `str` | `"expert-major"` | `"expert-major"` delivers one row per (token, local expert) and runs `expert_backend`. `"token-major"` delivers one row per token with its expert ids and weights and runs the MoE kernel vLLM selected on the FFN (`--moe-backend`, for example `marlin`), so the expert weights may be in any format that kernel takes. `"token-major"` needs `payload_format: "bf16"` and a kernel that takes unquantized rows and reduces over top-k itself; it ignores `expert_backend` and `expert_num_sms`. Both roles must set the same value. |
 | `expert_backend` | `str` | `"deepgemm"` | `"deepgemm"` (DeepGEMM grouped GEMMs) or `"fused_experts"` (vLLM `fused_experts`, a reference path). |

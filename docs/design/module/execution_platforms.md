@@ -83,7 +83,7 @@ runtime. FFN runners independently own connector-driven execution:
 | Attention worker | `AFDAttentionWorker(Worker)` | `AFDNPUAttentionWorker(NPUWorker)` |
 | Attention runner V2 | `AFDAttentionModelRunnerV2(GPUModelRunnerV2)` | `AFDNPUAttentionModelRunnerV2(NPUModelRunnerV2)` |
 | FFN worker | `AFDFFNWorker(Worker)` | `AFDNPUFFNWorker(NPUWorker)` |
-| FFN runner | Independent `GPUFFNModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P) or `AsyncNPUFFNModelRunner` (Async CAM) |
+| FFN runner | Independent `GPUFFNModelRunner` or `GPUFFNRoutedExpertsModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P), `AsyncNPUFFNModelRunner` (Async CAM), or `MegaNPUFFNModelRunner` (A5 Async Mega) |
 
 The NPU classes do not inherit CUDA AFD classes. Shared behavior is carried
 by configuration, connector payloads, forward-context metadata, graph-policy
@@ -98,15 +98,10 @@ the corresponding runtime stack.
 
 ## Backend execution session
 
-CUDA and NPU Workers admit their effective deployment before native device
-initialization. NPU normalizes DBO/backend first, then checks common deployment
-rules and additional Ascend feature constraints. Runner constructors and the
-NPU selection factory consume this admission. CUDA FFN receives the existing
-`AFDCUDAGraphPolicy` through its Worker factory instead of resolving it again.
-CUDA and NPU share PP/CP and role-world rules; connector, DBO and graph policies
-remain scoped to their backend.
-Changes to validation placement follow the
-[ownership and coverage rules](plugin_boundary.md#adding-or-moving-a-check).
+Worker admission and validation placement follow
+[plugin boundary](plugin_boundary.md#adding-or-moving-a-check); CUDA FFN
+receives its resolved `AFDCUDAGraphPolicy` from the Worker factory instead of
+recomputing it.
 
 Connectors expose `attention_step()` and a backend-owned `FFNExecutionSession`.
 The Async FFN runner and worker use its service predicate, first-step hook,
@@ -130,8 +125,8 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime used by NCCL P2P | plugin CANN A2E/E2A and routed-only async CAM ops |
-| Build/packaging | no plugin CUDA extension | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
+| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, routed-only async CAM, layered GMM, and A5 async Mega ops |
+| Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid
 flowchart TB
@@ -362,11 +357,8 @@ See [the routed-only guide](../npu/cam_async_routed_ops.md) for metadata
 and window lifetime contracts. Device validation remains necessary for each
 target topology.
 
-The routed-only operator host tiling reads `HCCL_BUFFSIZE` in MiB, sharing
-the HCCL runtime's environment setting. When a domain overrides allocation
-with `hccl_buffer_size`, set `HCCL_BUFFSIZE` to the same effective size.
-The standalone harness sets both consistently. The host helper retains its
-own default and cap; it does not query the domain's actual window size.
+For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
+[communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
 ### NPU profiling
 
@@ -411,4 +403,4 @@ The canonical CUDA/Ascend versus GPU/NPU terminology remains unresolved.
 This document uses CUDA/Ascend for backend
 mechanisms and preserves GPU/NPU where it appears in public names, environment
 variables, or test markers. See
-[#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+[#129](https://github.com/vllm-project/afd-plugin/issues/129).

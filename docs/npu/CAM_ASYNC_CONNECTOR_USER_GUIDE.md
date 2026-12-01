@@ -281,7 +281,7 @@ and plugin-owned source-built operators on every node.
 Build the AFD operators from the repository root inside the container:
 
 ```bash
-SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 python -m pip install -v --no-build-isolation --no-deps -e .
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 ```
 
@@ -294,13 +294,9 @@ all-gather/reduce-scatter for TP-sharded weights with SP and all-reduce without
 SP. Replicated weights use local SP tokens or split/gather full tokens. Shared
 weights and intermediates are included in Attention memory profiling.
 
-Set `connector_extra_config.hccl_buffer_size` when the CAM domain needs a
-larger buffer. Also set `HCCL_BUFFSIZE` to that same effective size on every
-rank: Async CAM host tiling reads the environment, whereas HCCL allocation
-can use the domain override. For the JSON example above, export
-`HCCL_BUFFSIZE=4096`. Changing only `hccl_buffer_size` can misalign the window
-capacity and tail-state address. `HCCL_BUFFSIZE` also affects unrelated groups
-without explicit overrides; see the [operator window contract](../design/npu/cam_async_routed_ops.md#communication-window-configuration).
+When setting `connector_extra_config.hccl_buffer_size`, export `HCCL_BUFFSIZE`
+to the same value on every rank (for example `HCCL_BUFFSIZE=4096` above); see
+the [operator window contract](../design/npu/cam_async_routed_ops.md#communication-window-configuration).
 
 For the experimental FlashComm1/SP cases, set
 `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` only on Attention. Set it to `0` for plain TP
@@ -354,13 +350,10 @@ per-group weights.
 Shared experts remain on Attention. DSV4 applies routed scaling in top-k, so
 FFN does not apply it again.
 
-Layered W4A8 W13 applies the model's `swiglu_limit` in both eager and FULL execution.
-For positive `L`, it computes `SiLU(min(gate, L)) * clamp(up, -L, L)` before
-quantization; zero keeps clipping disabled. This restores DeepSeek-V4's configured
-limit of `10.0`. Layered W8A8 retains its unclipped computation. FULL reuses the
-existing native DR and CS operators. See
-[resource lifetime](../design/npu/async_ffn_runtime.md#resource-lifetime) for completion and
-process-cleanup requirements.
+Layered W4A8 applies the model's `swiglu_limit` (10.0 for DeepSeek-V4) in both
+eager and FULL; layered W8A8 remains unclipped. See
+[computation semantics](../design/npu/async_ffn_runtime.md#computation-semantics)
+and [resource lifetime](../design/npu/async_ffn_runtime.md#resource-lifetime).
 Missing W4A8 `w13_scale_bias` or `w2_scale_bias`, dynamic EPLB, non-SiLU
 activation, incompatible parameters, other quantizations, mixed quantization,
 and heterogeneous layers fail startup with a reason. Do not synthesize missing
