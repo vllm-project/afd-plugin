@@ -65,7 +65,7 @@ Each guide owns its extra fields, topology rules and launch examples:
   (omit the legacy connector-local `compute_gate_on_attention` key).
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
   requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
-- [CAM async Mega (A5)](npu/A5_DSV4_ASYNC.md#configuration-contract): experimental
+- [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 

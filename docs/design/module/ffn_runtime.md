@@ -224,21 +224,9 @@ quantization postprocessing. The runner explicitly initializes Ascend MC2
 capacity/masks before construction, accounts for loaded memory, executes FFN
 work, and owns its graphs, profiler and cleanup. Request/KV/sampling state
 remains on Attention. Shared semantics live in configuration, metadata,
-validation and small helpers.
-
-CUDA launch shape:
-
-```bash
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/model \
-  --additional-config '{"afd":{"role":"ffn","connector":"P2pNcclAFDConnector","host":"127.0.0.1","port":1239,"num_attention_ranks":1,"num_ffn_ranks":1}}'
-```
-
-Ascend launch shape:
-
-```bash
-VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/model \
-  --additional-config '{"afd":{"role":"ffn","connector":"CAMP2pAFDConnector","host":"127.0.0.1","port":1239,"num_attention_ranks":1,"num_ffn_ranks":1}}'
-```
+validation and small helpers. See the
+[configuration reference](../../configuration.md) and connector guides for
+launch examples.
 
 ## GPU support matrix
 
@@ -375,24 +363,12 @@ does not adopt native V2 request state or scheduler-driven execution:
   initialization. Runner constructors consume that admission without repeating it;
   communication resources are initialized after model loading.
 
-The V2 pair requires PP/PCP/DCP size 1, configured role ranks equal to DP x TP,
-static EP, and a registered AFD model. CUDA uses `P2pNcclAFDConnector` with
-model-specific gate placement and supports two native microbatches with
-Attention DP1 or DP > 1. See the
-[runtime matrix](../../support.md#tested-runtime-matrix) for tested
-configurations and known DeepSeek-V2-Lite DBO shutdown failures.
-CUDA `DeepEPM2NAFDConnector` requires Attention-side gating, FFN TP 1, and
-the same DBO setting on both roles; see the
-[DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md).
-Ascend supports synchronous CAMP2P (FFN-side gating, or Attention-side gating
-for DeepSeek-V4 at TP=1), Async CAM (eager Attention or DSV4 target decode graph
-without DBO, Attention-side gating), or experimental A5 Async Mega (eager,
-Attention-side gating). CAMP2P supports eager and graph DBO with
-Attention DP > 1 and matching two-stage FFN control metadata. Async CAM
-supports eager Attention DBO at DP1 or DP > 1, and rejects native DBO flags on
-FFN. Async FFN FULL accepts eager Attention DBO and continues to receive work
-items independently of Attention's threads. These limits
-describe the pair even though only Attention inherits a native V2 runner.
+Paired deployment constraints (parallelism, gate placement, DBO, and graph
+modes) are owned by
+[plugin boundary](plugin_boundary.md#validation-and-worker-selection) and
+summarized in the [runtime matrix](../../support.md#tested-runtime-matrix).
+For Async CAM, native DBO flags are rejected on FFN, and Async FFN FULL
+receives work items independently of Attention's DBO threads.
 
 ## Daemon step selection
 
