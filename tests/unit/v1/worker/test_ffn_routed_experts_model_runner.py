@@ -313,6 +313,23 @@ def _token_experts(monkeypatch):
     return kernel, experts, token_experts_from_vllm(experts)
 
 
+def test_token_experts_accept_a_kernel_that_skips_padding_rows(monkeypatch):
+    """A ``PaddedStandard`` kernel is accepted like a ``Standard`` one.
+
+    Why: vLLM 0.34's Triton experts declare ``PaddedStandard``; an equality
+    check against ``Standard`` rejected the default BF16 backend at startup.
+    """
+    monkeypatch.setattr(
+        _RecordingKernel,
+        "activation_format",
+        staticmethod(lambda: runner_module.FusedMoEActivationFormat.PaddedStandard),
+    )
+
+    _, _, local = _token_experts(monkeypatch)
+
+    assert local.expert_ids == (4, 5)
+
+
 def test_token_experts_send_rows_of_other_ranks_to_an_unmapped_expert(monkeypatch):
     """``-1`` ids become one extra expert id that the kernel's map sends to -1.
 

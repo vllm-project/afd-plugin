@@ -127,7 +127,9 @@ def token_experts_from_vllm(routed_experts: RoutedExperts) -> FFNLocalExperts:
         and isinstance(
             kernel.finalize_weight_and_reduce_impl(), TopKWeightAndReduceNoOP
         )
-        and kernel.activation_format() == FusedMoEActivationFormat.Standard
+        # PaddedStandard kernels (Triton since vLLM 0.34) skip rows whose ids
+        # are all -1, which is how afdEP-comm marks unused receive rows.
+        and kernel.activation_format().is_superset(FusedMoEActivationFormat.Standard)
         and kernel.quant_dtype is None
     ):
         raise RuntimeError(
