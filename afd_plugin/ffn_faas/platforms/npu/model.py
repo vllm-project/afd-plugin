@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Routed parameter lifetime for the existing Ascend CAM/W4A8 model seam.
+"""Routed parameter lifetime for the existing Ascend CAM model seam.
 
 Model adapters supply checkpoint names and native construction at load time.
-The mature runtime borrows cached weight views, without per-step adaptation.
+The mature runtime borrows cached weight views, without per-step adaptation:
+ModelSlim W4A8 exports native dynamic-quant views for the layered executor;
+MXFP4-E8M0 exports none and serves through the bundle producer.
 This module is CPU-importable; native dependencies are loaded inside load().
 """
 
@@ -169,8 +171,12 @@ class CAMRoutedModel:
                 if progress is not None:
                     progress(completed, total)
             views = owner.weight_views()
-            if tuple(view.layer_idx for view in views) != adapter.layer_indices:
-                raise ValueError("native views do not match the routed model layers")
+            if views:
+                # Dynamic-quant formats (ModelSlim W4A8) expose native executor
+                # views; they must cover every routed layer. MXFP4-E8M0 exports
+                # no such views and serves through the bundle producer instead.
+                if tuple(view.layer_idx for view in views) != adapter.layer_indices:
+                    raise ValueError("native views do not match the routed model layers")
             self._views = views
             self._parameter_bytes = parameter_storage_bytes(owner)
         self._loaded = True
@@ -179,16 +185,26 @@ class CAMRoutedModel:
         return self.adapter.layer_indices
 
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
-        return list(self.native_view), ""
+        views = list(self.native_view)
+        if views:
+            return views, ""
+        # An empty view directory is a format statement, not a loading failure:
+        # MXFP4-E8M0 experts serve through the bundle producer, and the native
+        # backend fails fast on this reason instead of misreading the format.
+        return [], getattr(
+            self.adapter,
+            "quantized_view_note",
+            "loaded checkpoint exports no native dynamic-quant expert views",
+        )
 
     def get_expert_weight_bundles(self) -> dict[int, "ExpertWeightBundle"]:
         """Export loaded routed experts as backend-agnostic bundles.
 
         The FaaS adapter shares the model-side bundle producer so vllm serve
-        and FaaS export identical contracts. This ModelSlim V4 checkpoint is
-        W4A8: the producer rejects that dynamic-quant layout, so the native
-        layered executor remains this adapter's only compute backend and a
-        MegaFFN selection fails fast with the producer's format error.
+        and FaaS export identical contracts. The ModelSlim W4A8 checkpoint is
+        rejected by that producer, so the native layered executor remains its
+        only compute backend; the MXFP4-E8M0 checkpoint exports bundles the
+        MegaFFN service consumes, matching the vLLM serve loading chain.
         """
         from types import SimpleNamespace
 

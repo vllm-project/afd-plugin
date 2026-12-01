@@ -17,6 +17,7 @@ import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
+from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.ffn_faas.platforms.environment import FFNEnvironmentBase
 from afd_plugin.ffn_faas.platforms.npu.settings import (
     FFNConfig,
@@ -27,6 +28,25 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 COMPUTE_GROUP_TIMEOUT_SECONDS = 180
+
+
+def validate_standalone_device_type(
+    afd_config: AFDConfig, device_type: object
+) -> None:
+    """Admit the selected FFN compute backend's device requirement on CPU.
+
+    The native layered GMM executor keeps its Ascend 910C/A3 admission at
+    device selection (its backend build re-checks after model load); the
+    MegaFFN service graph also runs on A5 (Ascend 950), where the vLLM serve
+    deployment of the same service is already qualified.
+    """
+    from vllm_ascend.utils import AscendDeviceType
+
+    if (
+        afd_config.ffn_compute_backend == "native"
+        and device_type != AscendDeviceType.A3
+    ):
+        raise ValueError("layered GMM requires Ascend 910C/A3")
 
 
 class AscendFFNEnvironment(FFNEnvironmentBase[FFNConfig]):
@@ -52,7 +72,6 @@ class AscendFFNEnvironment(FFNEnvironmentBase[FFNConfig]):
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
         from vllm_ascend.utils import (
-            AscendDeviceType,
             enable_custom_op,
             get_ascend_device_type,
         )
@@ -72,8 +91,9 @@ class AscendFFNEnvironment(FFNEnvironmentBase[FFNConfig]):
         )
         self._device = torch.device(f"npu:{index}")
         torch.npu.set_device(self._device)
-        if get_ascend_device_type() != AscendDeviceType.A3:
-            raise ValueError("layered GMM requires Ascend 910C/A3")
+        validate_standalone_device_type(
+            parse_afd_config(config, expected_role="ffn"), get_ascend_device_type()
+        )
         # Native NPUModelRunner v1 installs this packing policy at import time.
         # This service does not import that runner; native W4A8 still needs NZ.
         torch.npu.config.allow_internal_format = True
