@@ -21,13 +21,13 @@ from afd_plugin.compat.npu.ops import (
 )
 from afd_plugin.connectors.metadata import AFDTransferContext, AFDTransferMetadata
 from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
-from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
-    AsyncCAMGraphStartup,
-    FFNGraphPlan,
-)
 from afd_plugin.connectors.npu.async_cam_runtime.afd_async_session import (
     AfdAsyncSession,
     AfdAsyncSlice,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+    AsyncCAMGraphStartup,
+    FFNGraphPlan,
 )
 
 

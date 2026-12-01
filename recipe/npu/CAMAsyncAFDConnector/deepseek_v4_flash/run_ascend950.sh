@@ -18,6 +18,8 @@ case "$stage" in --help|-h) usage; exit 0;; preflight|attention|hccl|roundtrip|m
 [[ $# -le 1 ]] || exit 2
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 if [[ -z ${AFD_BOARD_COMMIT:-} ]]; then
+    # The setup script creates this file in the selected workspace.
+    # shellcheck source=/dev/null
     source "${AFD_WORK:?activate stack-env.sh or set AFD_WORK}/stack-env.sh"
 fi
 set -u
@@ -31,7 +33,7 @@ run=$(mktemp -d "$results/flash-${stage}.XXXXXXXX")
 printf 'Results: %s\n' "$run"
 exec > >(tee "$run/console.log") 2>&1
 phase=setup
-trap 'code=$?; printf "%s\t%d\n" "$phase" "$code" > "$run/exit-status.tsv"' EXIT
+trap 'printf "%s\t%d\n" "$phase" "$?" > "$run/exit-status.tsv"' EXIT
 mkdir "$run/checkout"
 git -C "$repo" archive "$commit" tests | tar -x -C "$run/checkout"
 cd "$run/checkout"

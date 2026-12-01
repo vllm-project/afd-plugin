@@ -30,6 +30,7 @@ def test_wheel_discovers_the_npu_worker_patches(monkeypatch):
     monkeypatch.chdir(Path(__file__).resolve().parents[3])
     distribution = Distribution()
     distribution.parse_config_files()
+    assert distribution.packages is not None
     assert "afd_plugin.compat.patches.npu" in distribution.packages
 
 

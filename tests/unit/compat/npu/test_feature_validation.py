@@ -18,9 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from afd_plugin.compat.npu import (
+    afd_async_mxfp_stack,
     fail_if_unsupported_npu_afd_features,
     npu_afd_num_ubatches,
-    afd_async_mxfp_stack,
 )
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_ffn import load_async_modules, load_host_module

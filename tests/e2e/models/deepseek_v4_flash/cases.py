@@ -211,7 +211,7 @@ def _npu_case(case_id: str, environment: CaseEnvironment) -> Case:
             raise ValueError(
                 "A5 async CAM requires --afd-host to advertise the HCCL interface IP"
             )
-        # AFD_ASYNC owns the registered data windows. This setting sizes the HCCL domain.
+        # The registered data windows are independent of the HCCL domain size.
         # Load ordinary packed weights and scales for the local MXFP4 MLP.
         ffn_config["enable_fused_mc2"] = 0
         worker_environment = (
@@ -307,14 +307,14 @@ class AfdAsyncFlashCase(Case):
     ) -> dict[str, str]:
         # Resolve the installed packages only on the launch host. --describe
         # remains usable on a CPU-only machine without vLLM or the plugin wheel.
+        from afd_plugin.compat.npu.afd_async_mxfp_stack import (
+            AFD_ASYNC_MXFP_STACK,
+            afd_async_worker_environment,
+            check_afd_async_mxfp_stack,
+        )
         from afd_plugin.compat.npu.ops import (
             AFD_CUST_OPAPI_ENV,
             get_afd_cann_vendor_path,
-        )
-        from afd_plugin.compat.npu.afd_async_mxfp_stack import (
-            AFD_ASYNC_MXFP_STACK,
-            check_afd_async_mxfp_stack,
-            afd_async_worker_environment,
         )
 
         vendors = afd_async_worker_environment()

@@ -44,7 +44,7 @@ for path in /usr/local/Ascend/driver /usr/local/Ascend/firmware /usr/local/dcmi 
     if [[ -e $path ]]; then args+=(-v "$path:$path:ro"); fi
 done
 mount_urma_library() {
-    local dir=$1 name=$2 dest=$3 source= file base major
+    local dir=$1 name=$2 dest=$3 source="" file base major
     local -A aliases=(["$name"]=1)
     if [[ -f $dir/$name ]]; then source=$dir/$name
     elif [[ -f $dir/$name.0 ]]; then source=$dir/$name.0

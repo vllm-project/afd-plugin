@@ -207,7 +207,7 @@ def mxfp_runtime(monkeypatch, torch):
 
 
 def eager_mxfp_runner(monkeypatch, torch, runtime, layers, payloads, registered, send):
-    """Start the eager runner with a host AFD_ASYNC queue and registered return buffer."""
+    """Start the eager runner with a host queue and registered return buffer."""
     from afd_plugin.compat.npu import afd_async_mxfp_stack
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,

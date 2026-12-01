@@ -65,7 +65,7 @@ class Role:
     execution: str = EXECUTION_EAGER
     dbo: DboConfig | None = None
     vllm_args: tuple[str, ...] = ()
-    additional_config: tuple[tuple[str, bool], ...] = ()
+    additional_config: tuple[tuple[str, bool | int], ...] = ()
     compilation_config: tuple[tuple[str, str | int | tuple[int, ...]], ...] = ()
     data_parallel_rpc_port: int | None = None
 

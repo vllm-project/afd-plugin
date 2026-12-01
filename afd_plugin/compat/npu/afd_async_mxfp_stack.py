@@ -55,7 +55,7 @@ def _load_afd_async_native_ops(names: tuple[str, ...]) -> str:
 
 
 def load_afd_async_attention_extension(*, indexed: bool) -> str:
-    names = ("npu_hc_pre_v2", "npu_hc_post")
+    names: tuple[str, ...] = ("npu_hc_pre_v2", "npu_hc_post")
     if indexed:
         names += (
             "npu_quant_lightning_indexer_v2_metadata",
@@ -154,13 +154,13 @@ def afd_async_worker_environment() -> dict[str, str]:
     spec = find_spec("vllm_ascend")
     if not spec or not spec.origin:
         raise RuntimeError("The vllm-ascend custom_transformer vendor is required")
-    native = (
+    packaged_vendor = (
         Path(spec.origin).resolve().parent
         / "_cann_ops_custom/vendors/custom_transformer"
     )
     inherited = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
     candidates = [
-        native,
+        packaged_vendor,
         *(Path(p) for p in inherited if Path(p).name == "custom_transformer"),
     ]
     native = next((p for p in candidates if (p / "op_api/lib").is_dir()), None)

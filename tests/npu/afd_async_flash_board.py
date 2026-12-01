@@ -103,10 +103,10 @@ def capabilities():
     from vllm_ascend.utils import enable_custom_op
 
     from afd_plugin.compat.npu.afd_async_mxfp_stack import (
+        afd_async_worker_environment,
         check_afd_async_mxfp_stack,
         load_afd_async_attention_extension,
         load_afd_async_ffn_extension,
-        afd_async_worker_environment,
     )
 
     print(json.dumps(check_afd_async_mxfp_stack()), flush=True)

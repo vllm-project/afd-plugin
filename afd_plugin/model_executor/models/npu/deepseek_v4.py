@@ -25,10 +25,10 @@ from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.sequence import IntermediateTensors
 
-from afd_plugin.compat.npu.ops import uses_afd_async_registered_buffers
 from afd_plugin.compat.npu.afd_async_mxfp_stack import (
     load_afd_async_attention_extension,
 )
+from afd_plugin.compat.npu.ops import uses_afd_async_registered_buffers
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,

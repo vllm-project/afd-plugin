@@ -185,7 +185,7 @@ class CompletionTask:
 def _registered_mxfp_workers(
     directory: Path, attention: int, ffn: int
 ) -> dict[str, JsonValue]:
-    """Attribute the successful answers to registered AFD_ASYNC workers and MXFP4 weights."""
+    """Verify registered communication and MXFP4 execution on every worker."""
     ranks: dict[str, JsonValue] = {}
     for role, expected in (
         ("attention", set(range(attention))),
@@ -210,12 +210,13 @@ def _registered_mxfp_workers(
                     mxfp.add(int(match[1]))
         if registered != expected or (role == "ffn" and mxfp != expected):
             raise RuntimeError(
-                f"Incomplete AFD_ASYNC evidence for {role}: expected={sorted(expected)}, "
+                f"Incomplete AFD_ASYNC evidence for {role}: "
+                f"expected={sorted(expected)}, "
                 f"registered={sorted(registered)}, MXFP4={sorted(mxfp)}"
             )
-        ranks[role] = sorted(registered)
+        ranks[role] = [*sorted(registered)]
         if role == "ffn":
-            ranks["mxfp4"] = sorted(mxfp)
+            ranks["mxfp4"] = [*sorted(mxfp)]
     return ranks
 
 

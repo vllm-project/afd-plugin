@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from afd_plugin.compat.npu.ops import uses_afd_async_registered_buffers
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
+from afd_plugin.compat.npu.ops import uses_afd_async_registered_buffers
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -200,7 +200,7 @@ def _fail_if_unsupported_npu_afd_async_features(
 
         if not registered:
             raise RuntimeError(
-                "Ascend 950 Async CAM requires the AFD_ASYNC registered-buffer plugin build"
+                "Ascend 950 requires the AFD_ASYNC registered-buffer plugin build"
             )
         architectures = vllm_config.model_config.hf_config.architectures
         if architectures not in (

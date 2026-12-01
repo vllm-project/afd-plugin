@@ -2,8 +2,8 @@
 +++ b/vllm_ascend/attention/dsa_v1.py
 @@ -104,6 +104,42 @@
  QLI_METADATA_BUFFER_SIZE = 1024
- 
- 
+
+
 +def _smla_metadata_size(device):
 +    """Return the int32 length the CANN SparseFlashMla metadata producer emits.
 +
@@ -42,7 +42,7 @@
 +
  class OProjBufferPool:
      """Model-owned, address-stable OTP scratch storage shared by sequential layers."""
- 
+
 @@ -811,16 +847,20 @@
          )
          sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
@@ -76,7 +76,7 @@
 @@ -1767,6 +1807,19 @@
              )
              metadata_cache[key] = sas_metadata
- 
+
 +        # The producer chooses its own length from the die core counts and
 +        # takes no size argument, so match the buffer to what it published.
 +        # The CPU capabilities check cannot know that length in advance, so

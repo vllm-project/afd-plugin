@@ -834,7 +834,7 @@ def test_async_cam_mega_selection_reaches_both_role_commands(tmp_path, case_id):
 
 
 def test_flash_preflight_archives_the_wheel_kernels(tmp_path, monkeypatch):
-    from afd_plugin.compat.npu import ops, afd_async_mxfp_stack
+    from afd_plugin.compat.npu import afd_async_mxfp_stack, ops
 
     vendor = tmp_path / "wheel/vendor"
     kernels = vendor / "op_impl/ai_core/tbe/kernel/ascend950"
