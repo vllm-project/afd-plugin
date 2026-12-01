@@ -61,25 +61,16 @@ patch modules must not become a general home for AFD-owned functionality.
 
 ## Supported upstream boundary
 
-Worker admission runs after child-process configuration setup and DBO/backend
-normalization. Common deployment rules live in `validation.py`; Ascend feature
-validation adds model/connector restrictions after them. Runner constructors
-and selection factories do not repeat that admission. No validation cache,
-new validation framework or additional monkey patch is used.
-
-The package extra pins vLLM `0.34.0` for the GPU backend.
-[`compat/vllm.py`](../../../afd_plugin/compat/vllm.py) uses the same release pin
-for CUDA and Ascend and accepts builds with development suffixes.
-Direct strict calls raise for a missing or different vLLM. Plugin registration
-calls the check with `strict=False` and continues after a warning. See the
+Worker admission placement is owned by
+[plugin boundary](plugin_boundary.md#validation-ownership).
+[`compat/vllm.py`](../../../afd_plugin/compat/vllm.py) checks the pinned vLLM
+release declared in [installation](../../installation.md) (accepting dev
+suffixes); strict calls raise on mismatch, while plugin registration checks
+with `strict=False` and logs a warning. See the
 [runtime matrix](../../support.md#tested-runtime-matrix) for hardware
-validation scope.
-
-The NPU implementation targets vLLM `0.34.0` (`62d4bc3c`) and
-vLLM-Ascend commit
-[`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20).
-The [A3 installation guide](../../installation.md#ascend-npu-installation)
-pins the official Ubuntu image for that source pair.
+validation scope and
+[Ascend installation](../../installation.md#ascend-npu-installation) for the
+pinned vLLM-Ascend commit and container image.
 
 ## Implementation evidence
 

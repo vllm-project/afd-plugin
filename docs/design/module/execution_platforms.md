@@ -98,15 +98,10 @@ the corresponding runtime stack.
 
 ## Backend execution session
 
-CUDA and NPU Workers admit their effective deployment before native device
-initialization. NPU normalizes DBO/backend first, then checks common deployment
-rules and additional Ascend feature constraints. Runner constructors and the
-NPU selection factory consume this admission. CUDA FFN receives the existing
-`AFDCUDAGraphPolicy` through its Worker factory instead of resolving it again.
-CUDA and NPU share PP/CP and role-world rules; connector, DBO and graph policies
-remain scoped to their backend.
-Changes to validation placement follow the
-[ownership and coverage rules](plugin_boundary.md#adding-or-moving-a-check).
+Worker admission and validation placement follow
+[plugin boundary](plugin_boundary.md#adding-or-moving-a-check); CUDA FFN
+receives its resolved `AFDCUDAGraphPolicy` from the Worker factory instead of
+recomputing it.
 
 Connectors expose `attention_step()` and a backend-owned `FFNExecutionSession`.
 The Async FFN runner and worker use its service predicate, first-step hook,
@@ -362,11 +357,8 @@ See [the routed-only guide](../npu/cam_async_routed_ops.md) for metadata
 and window lifetime contracts. Device validation remains necessary for each
 target topology.
 
-The routed-only operator host tiling reads `HCCL_BUFFSIZE` in MiB, sharing
-the HCCL runtime's environment setting. When a domain overrides allocation
-with `hccl_buffer_size`, set `HCCL_BUFFSIZE` to the same effective size.
-The standalone harness sets both consistently. The host helper retains its
-own default and cap; it does not query the domain's actual window size.
+For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
+[communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
 ### NPU profiling
 
