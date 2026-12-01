@@ -361,9 +361,9 @@ class RoutedRows:
             rows may hold garbage.
         x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
             scales.
-        topk_ids: ``[R, K]`` int32 local expert slot (``0 .. E_local - 1``);
-            ``-1`` marks an inactive route (expert on another rank, tail or
-            padding row).
+        topk_ids: ``[R, K]`` int32 or int64 local expert slot
+            (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
+            another rank, tail or padding row).
         topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
             unweighted result (``K`` must be 1; the caller weights later).
         expert_counts: Optional ``[E_local]`` int32 device count of active

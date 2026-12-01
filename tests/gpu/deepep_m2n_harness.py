@@ -717,7 +717,6 @@ class Checker:
         """
         connector, experts = self.connector, self.experts
         state = payload.context.states
-        ranges = expert_row_ranges(state.recv_count_psum)
         received = (
             payload.hidden_states.float()
             if state.recv_scale is None
@@ -727,6 +726,7 @@ class Checker:
         expected_xsum = torch.zeros(len(experts), M2N_HIDDEN_SIZE, device="cuda")
         expected_wsum = torch.zeros(len(experts), device="cuda")
         expected_rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        expected_tokens = 0
         attn_tp_size = connector.attn_tp_size
         for attn_rank in range(len(tokens_per_attn_rank) * attn_tp_size):
             x, ids, w, _ = attention_rank_inputs(
@@ -734,33 +734,45 @@ class Checker:
             )
             sent = as_sent(x, self.payload_format)
             mask = (ids >= experts.start) & (ids < experts.stop)
+            expected_tokens += int(mask.any(dim=1).sum())
             rows, slots = mask.nonzero(as_tuple=True)
             local = ids[rows, slots] - experts.start
             expected_counts.index_add_(0, local, torch.ones_like(local))
             expected_xsum.index_add_(0, local, sent[rows])
             expected_wsum.index_add_(0, local, w[rows, slots])
             expected_rows.append((local, row_keys(sent[rows]), w[rows, slots]))
-        got_counts = [end - start for start, end in ranges]
-        if got_counts != expected_counts.tolist():
-            raise AssertionError(
-                f"{label}: counts {got_counts} != {expected_counts.tolist()}"
+        # Every received route as (local expert, row index, weight).
+        if connector.token_major:
+            ids = state.recv_topk_idx
+            active = ids >= 0
+            live_tokens = int(active.any(dim=1).sum())
+            if live_tokens != expected_tokens:
+                raise AssertionError(
+                    f"{label}: {live_tokens} token rows != {expected_tokens} tokens "
+                    "with a local expert (each token must arrive once)"
+                )
+            route_rows, route_slots = active.nonzero(as_tuple=True)
+            got_local = ids[route_rows, route_slots].long()
+            got_weights = state.recv_topk_weights[route_rows, route_slots].float()
+            got_counts = torch.bincount(got_local, minlength=len(experts)).tolist()
+        else:
+            ranges = expert_row_ranges(state.recv_count_psum)
+            got_counts = [end - start for start, end in ranges]
+            route_rows = torch.cat(
+                [torch.arange(s, e, device="cuda") for s, e in ranges]
+                or [torch.zeros(0, dtype=torch.int64, device="cuda")]
             )
-        valid = [
-            torch.arange(start, end, device="cuda")
-            for start, end in ranges
-            if end > start
-        ]
-        if valid:
-            index = torch.cat(valid)
             got_local = torch.repeat_interleave(
                 torch.arange(len(experts), device="cuda"),
                 torch.tensor(got_counts, device="cuda"),
             )
-            got = sort_rows(
-                got_local,
-                row_keys(received[index]),
-                state.recv_topk_weights[index].float(),
+            got_weights = state.recv_topk_weights[route_rows].float()
+        if got_counts != expected_counts.tolist():
+            raise AssertionError(
+                f"{label}: counts {got_counts} != {expected_counts.tolist()}"
             )
+        if route_rows.numel():
+            got = sort_rows(got_local, row_keys(received[route_rows]), got_weights)
             local, keys, weights = (
                 torch.cat(parts) for parts in zip(*expected_rows, strict=True)
             )
@@ -771,24 +783,54 @@ class Checker:
                 if not torch.equal(got_part, want_part):
                     raise AssertionError(f"{label}: received {name} differ from sent")
         plan = connector.stage_plans[state.lane]
-        if plan.do_cpu_sync and state.recv_counts_host != got_counts:
+        if (
+            not connector.token_major
+            and plan.do_cpu_sync
+            and state.recv_counts_host != got_counts
+        ):
             raise AssertionError(
                 f"{label}: host counts {state.recv_counts_host} != {got_counts}"
             )
-        got_xsum = torch.stack([received[s:e].sum(0) for s, e in ranges])
-        got_wsum = torch.stack([state.recv_topk_weights[s:e].sum() for s, e in ranges])
+        got_xsum = torch.zeros_like(expected_xsum)
+        got_xsum.index_add_(0, got_local, received[route_rows])
+        got_wsum = torch.zeros_like(expected_wsum)
+        got_wsum.index_add_(0, got_local, got_weights)
         self.record("dispatch_rows_rel_err", rel_err(got_xsum, expected_xsum))
         self.record("dispatch_weights_rel_err", rel_err(got_wsum, expected_wsum))
 
     def check_ffn_experts(self, payload: Any, out: torch.Tensor) -> None:
-        """Experts output (vLLM's kernel via ``FFNRoutedExperts``) vs fp32 math."""
+        """Experts output (vLLM's kernel via ``FFNRoutedExperts``) vs fp32 math.
+
+        Token-major: each live token row is its weighted sum over this rank's
+        experts. Expert-major: each row is its expert's weighted output.
+        """
         state = payload.context.states
-        ranges = expert_row_ranges(state.recv_count_psum)
         received = (
             payload.hidden_states.float()
             if state.recv_scale is None
             else dequantize_fp8_rows(payload.hidden_states, state.recv_scale)
         )
+        if self.connector.token_major:
+            ids, weights = state.recv_topk_idx, state.recv_topk_weights.float()
+            live = (ids >= 0).any(dim=1)
+            if not bool(live.any()):
+                return
+            exact = torch.zeros_like(received)
+            for expert in range(len(self.experts)):
+                hit = ids == expert
+                rows = hit.any(dim=1).nonzero(as_tuple=True)[0]
+                if rows.numel() == 0:
+                    continue
+                weight = (weights * hit).sum(dim=1)[rows]
+                exact[rows] += (
+                    expert_mlp_fp32(
+                        received[rows], self.w13_ref[expert], self.w2_ref[expert]
+                    )
+                    * weight[:, None]
+                )
+            self.record("experts_rel_err", rel_err(out[live], exact[live]))
+            return
+        ranges = expert_row_ranges(state.recv_count_psum)
         for expert, (start, end) in enumerate(ranges):
             if end == start:
                 continue

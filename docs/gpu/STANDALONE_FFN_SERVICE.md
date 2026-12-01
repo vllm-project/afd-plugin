@@ -121,7 +121,7 @@ The handshake fails on both roles when they disagree:
 | Must agree | Attention | F |
 | --- | --- | --- |
 | Rank counts, AFD host/port | `afd` config | `afd` config |
-| `payload_format`, `network`, `bucket_granularity`, `cpu_sync_min_tokens` | `connector_extra_config` | `connector_extra_config` |
+| `payload_format`, `receive_layout`, `network`, `bucket_granularity`, `cpu_sync_min_tokens` | `connector_extra_config` | `connector_extra_config` |
 | `num_lanes` | `--enable-dbo` | `--enable-dbo` (an explicit `num_lanes` must agree) |
 | `capacity_tokens_per_rank` | derived or explicit | adopted, or explicit and equal |
 | Hidden size, experts, top-k, BF16 | checkpoint | the same checkpoint files |

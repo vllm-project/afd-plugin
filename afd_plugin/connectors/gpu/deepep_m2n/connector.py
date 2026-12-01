@@ -33,7 +33,11 @@ Data path (per MoE layer and stage, identical order on every rank):
         returns the received rows; ``run_experts(payload, experts)`` hands
         them to the layer's experts as ``RoutedRows`` (the FFN runs vLLM's
         experts kernel, see ``model_executor/ffn/gpu/routed_experts.py``);
-        ``send_ffn_output(out, ctx)`` combines.
+        ``send_ffn_output(out, ctx)`` combines. By default the rows are
+        token-major (``receive_layout``): one row per token with its local
+        expert ids, which vLLM's kernels take as they are, and one reply row
+        per token; expert-major rows (one per token and local expert, grouped
+        per expert) remain available.
     Both calls are collectives over all ranks: every rank must issue them for
     every MoE layer and stage, including ranks with no tokens.
 
@@ -147,13 +151,19 @@ logger = init_logger(__name__)
 
 # 4: the FFN reports an ExpertsSpec instead of expert tensors, and expert
 # groups are no longer padded to a negotiated alignment.
-PROTOCOL_VERSION = "deepep_m2n/4"
+# 5: ``receive_layout`` (token-major receive) must match on every rank.
+PROTOCOL_VERSION = "deepep_m2n/5"
 BF16_PAYLOAD = BF16_PAYLOAD_FORMAT
 FP8_PAYLOAD = FP8_BLOCK128_PAYLOAD_FORMAT
 PAYLOAD_FORMATS = (BF16_PAYLOAD, FP8_PAYLOAD)
 FP8_GROUP_SIZE = 128
-# The FFN's experts read each local expert's rows from wherever the previous
-# group ends, so the transport packs the groups without padding.
+# FFN receive rows: one per token with its local expert ids (the input vLLM's
+# experts kernels take), or one per (token, local expert), grouped per expert.
+TOKEN_MAJOR = "token"
+EXPERT_MAJOR = "expert"
+RECEIVE_LAYOUTS = (TOKEN_MAJOR, EXPERT_MAJOR)
+# Expert-major: the FFN's experts read each local expert's rows from wherever
+# the previous group ends, so the transport packs the groups without padding.
 EXPERT_ALIGNMENT = 1
 # vLLM's all2all backend on the FFN. The connector already moved the rows, so
 # vLLM's own MoE all-to-all never runs; this backend allocates no buffers and
@@ -193,6 +203,12 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             (``resolve_num_lanes``).
         payload_format: Dispatch wire format. The FFN's experts kernel must
             accept it (checked in the handshake).
+        receive_layout: FFN receive rows. ``token`` (default): one row per
+            received token with its local expert ids and top-k weights, the
+            input vLLM's experts kernels take, and one reply row per token
+            (the weighted sum over this rank's experts). ``expert``: one row
+            per (token, local expert), grouped per expert. Must match on
+            every rank.
         expert_backend: Deprecated: ``deepgemm`` or ``fused_experts``. While
             ``--moe-backend`` is ``auto`` on the FFN, maps to ``deep_gemm`` or
             ``triton``; otherwise ignored.
@@ -222,6 +238,7 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
     capacity_tokens_per_rank: int | None = None
     num_lanes: int | None = None
     payload_format: str = "bf16"
+    receive_layout: str = TOKEN_MAJOR
     expert_backend: str | None = None
     network: NetworkConfig = field(default_factory=NetworkConfig)
     bucket_granularity: int = 1
@@ -256,6 +273,8 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError(f"num_lanes must be in [1, {MAX_LANES}]")
         if self.payload_format not in PAYLOAD_FORMATS:
             raise ValueError(f"payload_format must be one of {PAYLOAD_FORMATS}")
+        if self.receive_layout not in RECEIVE_LAYOUTS:
+            raise ValueError(f"receive_layout must be one of {RECEIVE_LAYOUTS}")
         if (
             self.expert_backend is not None
             and self.expert_backend not in LEGACY_EXPERT_BACKENDS
@@ -514,6 +533,7 @@ def local_handshake_info(
         "sm": list(sm),
         "transport": config.transport,
         "payload_format": config.payload_format,
+        "receive_layout": config.receive_layout,
         "hidden_size": hidden_size,
         "dtype": str(dtype),
         "num_experts": num_experts,
@@ -535,6 +555,7 @@ _MUST_MATCH = (
     "protocol",
     "transport",
     "payload_format",
+    "receive_layout",
     "hidden_size",
     "dtype",
     "num_experts",
@@ -754,6 +775,9 @@ class DeepEPM2NTransferState(AFDTransferState):
     """FFN-side state from ``recv_attn_output`` needed by experts and combine."""
 
     handle: M2NDispatchHandle
+    # Token-major: ``[rows, top_k]`` local expert ids (-1: elsewhere or
+    # padding) and weights. Expert-major: no ids, ``[rows]`` weights.
+    recv_topk_idx: torch.Tensor | None
     recv_topk_weights: torch.Tensor
     recv_count_psum: torch.Tensor
     recv_counts_host: list[int]
@@ -914,6 +938,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.attn_size = self.layout.attn_size
         self.ffn_size = self.layout.ffn_size
         self.is_ffn = afd_config.role == "ffn"
+        self.token_major = self.config.receive_layout == TOKEN_MAJOR
         self.is_fp8_payload = self.config.payload_format == FP8_PAYLOAD
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
         if self.is_fp8_payload and self.hidden_size % FP8_GROUP_SIZE != 0:
@@ -1136,6 +1161,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             top_k=self.top_k,
             capacity_tokens_per_rank=self.capacity_tokens_per_rank,
             expert_alignment=EXPERT_ALIGNMENT,
+            token_major=self.token_major,
             use_fp8_payload=self.is_fp8_payload,
             num_sms=self.config.num_sms,
             num_qps=self.config.num_qps,
@@ -1328,6 +1354,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             ready_event.record(lane_stream)
         state = DeepEPM2NTransferState(
             handle=result.handle,
+            recv_topk_idx=result.recv_topk_idx,
             recv_topk_weights=result.recv_topk_weights,
             recv_count_psum=result.recv_count_psum,
             recv_counts_host=result.recv_counts_host,
@@ -1349,25 +1376,32 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def max_received_rows(self) -> tuple[int, int]:
         """FFN only: ``(rows, top_k)`` bound of every ``RoutedRows``.
 
-        One row per (token, local expert): each Attention rank sends at most
-        ``capacity_tokens_per_rank`` tokens, each to at most
-        ``min(top_k, experts_per_rank)`` of this rank's experts.
+        Each Attention rank sends at most ``capacity_tokens_per_rank`` tokens,
+        each once to this rank. Token-major: one row per token with ``top_k``
+        routes. Expert-major: one row per (token, local expert), at most
+        ``min(top_k, experts_per_rank)`` rows per token, one route each.
         """
         self._check_initialized()
         if not self.is_ffn:
             raise RuntimeError("max_received_rows is only available on FFN ranks")
         assert self.capacity_tokens_per_rank is not None
-        routes = min(self.top_k, self.layout.experts_per_rank)
-        return self.attn_size * self.capacity_tokens_per_rank * routes, 1
+        tokens = self.attn_size * self.capacity_tokens_per_rank
+        if self.token_major:
+            return tokens, self.top_k
+        return tokens * min(self.top_k, self.layout.experts_per_rank), 1
 
     def run_experts(
         self, payload: AFDA2FTransferPayload, experts: LayerExperts
     ) -> torch.Tensor:
         """MoE FFN on received rows: top-k weighted local-expert outputs.
 
-        The rows arrive grouped per local expert, so each row has one route
-        (``K = 1``); its slot follows from the per-expert prefix sum. Rows
-        past the last group (receive-buffer tail) are inactive.
+        Token-major: one row per token, with the transport's local expert ids
+        (``-1`` for experts on other ranks and for padding rows) and top-k
+        weights; the output row is the token's weighted sum over this rank's
+        experts. Expert-major: the rows arrive grouped per local expert, so
+        each row has one route (``K = 1``); its slot follows from the
+        per-expert prefix sum, and rows past the last group (receive-buffer
+        tail) are inactive.
         """
         self._check_initialized()
         if not self.is_ffn:
@@ -1380,20 +1414,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             out = torch.empty(
                 payload.hidden_states.shape, dtype=torch.bfloat16, device=self.device
             )
-        num_rows = payload.hidden_states.shape[0]
-        group_ends = state.recv_count_psum
-        experts(
-            RoutedRows(
-                x=payload.hidden_states,
-                x_scale=state.recv_scale,
-                topk_ids=grouped_topk_ids(group_ends, num_rows),
-                topk_weights=state.recv_topk_weights[:num_rows]
-                .float()
-                .view(num_rows, 1),
-                expert_counts=torch.diff(group_ends, prepend=group_ends[:1] * 0),
-            ),
-            out,
-        )
+        experts(self._routed_rows(payload.hidden_states, state), out)
         if self.lane_streams:
             experts_done = torch.cuda.Event()
             experts_done.record(current)
@@ -1406,7 +1427,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         context: AFDTransferContext,
         **kwargs: Any,
     ) -> None:
-        """Combine on the lane: send each weighted row back to its token's rank.
+        """Combine on the lane: send each output row back to its token's rank.
 
         The lane waits only for this lane's experts (``run_experts``), not for
         other lanes' experts queued after them on the caller's stream; under
@@ -1445,6 +1466,31 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     # ==============================
     # Internals
     # ==============================
+
+    def _routed_rows(
+        self, x: torch.Tensor, state: DeepEPM2NTransferState
+    ) -> RoutedRows:
+        """The received rows as the experts see them, without copying them."""
+        if self.token_major:
+            if state.recv_topk_idx is None:
+                raise RuntimeError("token-major receive returned no expert ids")
+            # Already the experts' input: ids per token, -1 where inactive.
+            # Per-expert counts are left to kernels that need them.
+            return RoutedRows(
+                x=x,
+                x_scale=state.recv_scale,
+                topk_ids=state.recv_topk_idx,
+                topk_weights=state.recv_topk_weights,
+            )
+        num_rows = x.shape[0]
+        group_ends = state.recv_count_psum
+        return RoutedRows(
+            x=x,
+            x_scale=state.recv_scale,
+            topk_ids=grouped_topk_ids(group_ends, num_rows),
+            topk_weights=state.recv_topk_weights[:num_rows].float().view(num_rows, 1),
+            expert_counts=torch.diff(group_ends, prepend=group_ends[:1] * 0),
+        )
 
     def _stage_plan(self, stage_idx: int) -> StagePlan:
         plan = self.stage_plans.get(stage_idx)

@@ -59,17 +59,22 @@ HandleT_co = TypeVar("HandleT_co", bound=M2NDispatchHandle, covariant=True)
 
 
 class M2NReceiveResult(Protocol[HandleT_co]):
-    """Rows an FFN rank received, grouped per local expert.
+    """Rows an FFN rank received, token-major or grouped per local expert.
 
     Attributes:
         recv_x: ``[rows, hidden]`` payload rows (BF16, or FP8 with
             ``recv_scale``).
         recv_scale: ``[rows, hidden / 128]`` fp32 scales of an FP8 payload.
-        recv_topk_weights: ``[rows]`` routing weight of each row.
-        recv_count_psum: ``[local experts]`` prefix sum of the rows per
-            expert, each group padded to the expert alignment.
-        recv_counts_host: Rows per local expert, read on the host when the
-            dispatch synced counts; otherwise not meaningful.
+        recv_topk_idx: Token-major: ``[rows, top_k]`` local expert ids,
+            ``-1`` for experts on other ranks and for padding rows.
+            Expert-major: ``None``.
+        recv_topk_weights: Token-major: ``[rows, top_k]`` routing weights
+            (ignored where the id is ``-1``). Expert-major: ``[rows]``
+            routing weight of each row.
+        recv_count_psum: Expert-major: ``[local experts]`` prefix sum of the
+            rows per expert, each group padded to the expert alignment.
+        recv_counts_host: Expert-major: rows per local expert, read on the
+            host when the dispatch synced counts; otherwise not meaningful.
         handle: The receipt ``worker_reply`` combines with.
     """
 
@@ -78,6 +83,9 @@ class M2NReceiveResult(Protocol[HandleT_co]):
 
     @property
     def recv_scale(self) -> torch.Tensor | None: ...
+
+    @property
+    def recv_topk_idx(self) -> torch.Tensor | None: ...
 
     @property
     def recv_topk_weights(self) -> torch.Tensor: ...
@@ -142,7 +150,8 @@ class M2NLane(Protocol[HandleT]):
         ...
 
     def worker_reply(self, rows: torch.Tensor, receipt: HandleT) -> None:
-        """FFN: send each weighted output row back to its token's rank."""
+        """FFN: send each weighted output row back to its token's rank
+        (token-major: the token's sum over this rank's experts)."""
         ...
 
 
@@ -172,7 +181,11 @@ class LaneBuildContext:
         hidden_size: Row width.
         top_k: Experts per token.
         capacity_tokens_per_rank: Largest dispatch of one Attention rank.
-        expert_alignment: Row alignment of each expert group on the FFN.
+        expert_alignment: Row alignment of each expert group on the FFN
+            (expert-major receive).
+        token_major: FFN receives one row per token with its local expert
+            ids and replies one row per token; otherwise one row per
+            (token, local expert), grouped per expert.
         use_fp8_payload: Dispatch FP8 rows with block-128 fp32 scales.
         num_sms / num_qps: Transport kernel SMs and RDMA queue pairs; ``0``
             leaves the choice to the transport.
@@ -190,6 +203,7 @@ class LaneBuildContext:
     top_k: int
     capacity_tokens_per_rank: int
     expert_alignment: int
+    token_major: bool
     use_fp8_payload: bool
     num_sms: int
     num_qps: int

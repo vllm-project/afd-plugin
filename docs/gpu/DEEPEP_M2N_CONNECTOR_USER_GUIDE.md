@@ -73,7 +73,10 @@ For every MoE layer and stage, in the same order on every rank:
 - FFN `recv_attn_output()` receives the rows for its local experts,
   `run_experts()` runs them on the experts kernel vLLM built for the layer
   (selected by `--moe-backend`), and `send_ffn_output()` sends the weighted
-  rows back.
+  rows back. By default the rows are token-major (`receive_layout`): one row
+  per token with its local expert ids and top-k weights, the input vLLM's
+  experts kernels take, and one reply row per token, the token's weighted sum
+  over the rank's experts.
 
 Dispatch and combine are collectives over the whole AFD world: every rank
 takes part in every MoE layer and stage, including ranks with no tokens. An
@@ -203,6 +206,7 @@ Unknown keys are rejected. All keys are optional.
 | --- | --- | --- | --- |
 | `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
 | `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). Every FFN experts kernel accepts `bf16` (a quantized kernel quantizes the rows on the FFN). `fp8_block128_fp32` needs experts whose kernel takes FP8 block-128 input, for example a block-FP8 checkpoint (`weight_block_size=[128, 128]`) on `deep_gemm` (Hopper) or `triton`; the handshake rejects other combinations. When the FFN's DeepGEMM uses E8M0 scales, Attention rounds the payload's scales up to powers of two, as vLLM does. |
+| `receive_layout` | `str` | `"token"` | FFN receive rows. `"token"`: one row per received token with its local expert ids (`-1` for experts on other ranks) and top-k weights, and one reply row per token; replies are BF16. `"expert"`: one row per (token, local expert), grouped per expert, one reply row each. Must match on both roles; the handshake rejects ranks that disagree. |
 | `expert_backend` | `str \| null` | `null` | Deprecated: use `--moe-backend` on the FFN. While `--moe-backend` is `auto`, `"deepgemm"` selects `deep_gemm` and `"fused_experts"` selects `triton`; otherwise ignored. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
 | `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |

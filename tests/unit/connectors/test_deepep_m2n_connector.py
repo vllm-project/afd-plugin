@@ -156,8 +156,9 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives the afdEP-comm transport, a BF16 payload and no
-    deprecated expert backend, and survives to_mapping/from_mapping unchanged.
+    """An empty config gives the afdEP-comm transport, a BF16 payload, the
+    token-major receive and no deprecated expert backend, and survives
+    to_mapping/from_mapping unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -167,6 +168,7 @@ def test_config_defaults_and_round_trip():
     assert config.transport == "afdep"
     assert config.expert_backend is None
     assert config.payload_format == "bf16"
+    assert config.receive_layout == "token"
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
 
@@ -177,6 +179,7 @@ def test_config_defaults_and_round_trip():
         ({"transport": "nccl"}, "transport must be one of"),
         ({"expert_backend": "cutlass"}, "expert_backend"),
         ({"payload_format": "fp4"}, "payload_format"),
+        ({"receive_layout": "rank"}, "receive_layout must be one of"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
         ({"num_lanes": 3}, "num_lanes"),
         ({"capacity_tokens_per_rank": 0}, "capacity_tokens_per_rank"),
@@ -564,6 +567,7 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
         ({(2, "transport"): "other"}, "disagree on transport"),
         ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
+        ({(3, "receive_layout"): "expert"}, "disagree on receive_layout"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
         ({(2, "sm"): [8, 0]}, "SM90 or newer"),
         # Protocol 1 ranks may still build a gloo control group.
@@ -572,8 +576,8 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
 )
 def test_handshake_rejects_mismatches(overrides, message):
     """One rank's record differs (hidden size, transport, payload format,
-    role order, a pre-Hopper GPU, or the handshake protocol): the handshake
-    raises.
+    receive layout, role order, a pre-Hopper GPU, or the handshake protocol):
+    the handshake raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1240,8 +1244,40 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     assert config["capacity_tokens_per_rank"] == 64
     # The FFN's experts read groups packed back to back.
     assert config["expert_alignment"] == 1
+    # Token-major receive by default.
+    assert config["do_expand"] is False
     assert config["payload"] == "bf16"
     assert config["allow_hybrid_mode"] is True
+
+
+@pytest.mark.parametrize(
+    ("receive_layout", "do_expand"), [("token", False), ("expert", True)]
+)
+def test_receive_layout_selects_the_afdep_comm_receive(
+    monkeypatch, receive_layout, do_expand
+):
+    """``receive_layout`` reaches afdEP-comm as DeepEP's ``do_expand``: token
+    rows for ``token``, rows grouped per expert for ``expert``.
+
+    Why: every rank passes the same value to the collective dispatch, and the
+    connector reads the received rows in the layout it asked for.
+    """
+    monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
+    monkeypatch.setattr(afdep_comm_module, "Lanes", FakeLanes)
+    topology = M2NTopology(ffn_size=2, attn_size=2)
+    connector = _connector("ffn", 0, topology, {"receive_layout": receive_layout})
+    connector.transport_group = SimpleNamespace()
+    connector.transport = plan_transport_layout(
+        [RankPlacement(*topology.role(rank), "host:a") for rank in range(4)],
+        ffn_size=topology.ffn_size,
+    )
+    connector.network_plan = SimpleNamespace(hybrid=True, rdma_traffic_class=0)
+    connector.capacity_tokens_per_rank = 64
+
+    transport = load_transport(connector.config.transport)
+    lanes = transport.build_lanes(connector._lane_build_context())
+
+    assert lanes.config.kwargs["do_expand"] is do_expand
 
 
 @pytest.mark.parametrize(
@@ -1354,7 +1390,8 @@ class _FFNLane:
         return SimpleNamespace(
             recv_x=rows,
             recv_scale=None,
-            recv_topk_weights=torch.zeros(0),
+            recv_topk_idx=torch.zeros((0, M2N_TOP_K), dtype=torch.int64),
+            recv_topk_weights=torch.zeros((0, M2N_TOP_K)),
             recv_count_psum=torch.zeros(0, dtype=torch.int32),
             recv_counts_host=[],
             handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)),
@@ -1541,6 +1578,7 @@ class _GroupedRowsLane(_FFNLane):
         return SimpleNamespace(
             recv_x=torch.randn(6, 4),
             recv_scale=None,
+            recv_topk_idx=None,
             recv_topk_weights=torch.tensor([0.5, 0.25, 1.0, 0.75, 0.125, 9.0]),
             recv_count_psum=torch.tensor([2, 2, 5], dtype=torch.int32),
             recv_counts_host=[],
@@ -1549,14 +1587,15 @@ class _GroupedRowsLane(_FFNLane):
 
 
 def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypatch):
-    """The experts get every received row once with its local slot, its
-    routing weight and the per-slot counts; rows past the last group are
-    inactive.
+    """Expert-major receive: the experts get every received row once with its
+    local slot, its routing weight and the per-slot counts; rows past the
+    last group are inactive.
 
     Why: the transport groups rows per local expert and reports only the
     prefix sum; a wrong slot or weight changes every token's MoE output.
     """
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector.token_major = False
     connector.lanes = [_GroupedRowsLane()]
     seen = []
     payload = connector.recv_attn_output(0)
@@ -1572,23 +1611,86 @@ def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypat
     assert tuple(out.shape) == (6, 4)
 
 
-def test_ffn_reports_the_largest_receive_as_one_route_per_row():
-    """Each Attention rank sends at most its capacity of tokens, each to at
-    most min(top_k, experts per FFN rank) of this rank's experts.
+class _TokenRowsLane(_FFNLane):
+    """Three token-major rows of top-2: token 0 hits slots 1 and 0, token 1
+    only slot 2 (its other expert is on another rank), and the last row is
+    padding."""
+
+    def worker_receive(self, *, bucket, read_host_counts):
+        return SimpleNamespace(
+            recv_x=torch.randn(3, 4),
+            recv_scale=None,
+            recv_topk_idx=torch.tensor([[1, 0], [-1, 2], [-1, -1]]),
+            recv_topk_weights=torch.tensor([[0.5, 0.25], [0.75, 0.125], [7.0, 9.0]]),
+            recv_count_psum=torch.zeros(3, dtype=torch.int32),
+            recv_counts_host=[],
+            handle=SimpleNamespace(recv_shape=(3, 4)),
+        )
+
+
+def test_ffn_experts_see_token_rows_with_the_transport_ids_and_weights(monkeypatch):
+    """Token-major receive: the experts get the received rows, local expert ids
+    and top-k weights as the transport returned them, and one output row per
+    received token goes back.
+
+    Why: the ids and weights already are the experts' input; rebuilding or
+    reordering them would cost a pass over the receive buffer per layer, and
+    a mixed-up id or weight changes every token's MoE output.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    lane = _TokenRowsLane()
+    connector.lanes = [lane]
+    seen = []
+    payload = connector.recv_attn_output(0)
+    received = lane.worker_receive(bucket=1, read_host_counts=False)
+
+    out = connector.run_experts(payload, lambda rows, out: seen.append(rows))
+
+    (rows,) = seen
+    assert rows.x is payload.hidden_states
+    assert rows.x_scale is None
+    assert rows.topk_ids.tolist() == received.recv_topk_idx.tolist()
+    assert rows.topk_weights.tolist() == received.recv_topk_weights.tolist()
+    assert rows.expert_counts is None
+    assert tuple(out.shape) == (3, 4)
+
+
+def test_ffn_token_major_receive_without_ids_fails(monkeypatch):
+    """A token-major receive that returns no expert ids raises.
+
+    Why: without ids the experts cannot tell which rows to run; running them
+    as expert-major rows would silently return wrong outputs.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector.lanes = [_GroupedRowsLane()]
+    payload = connector.recv_attn_output(0)
+
+    with pytest.raises(RuntimeError, match="no expert ids"):
+        connector.run_experts(payload, lambda rows, out: None)
+
+
+@pytest.mark.parametrize("receive_layout", ["token", "expert"])
+def test_ffn_reports_the_largest_receive(receive_layout):
+    """Each Attention rank sends at most its capacity of tokens, each once to
+    this rank: token-major, one row per token with top_k routes; expert-major,
+    one row per (token, local expert), at most min(top_k, experts per FFN
+    rank) rows per token, one route each.
 
     Why: the experts reserve their workspaces for this bound once; a replay
     that received more rows would have no workspace.
     """
     topology = M2NTopology(ffn_size=2, attn_size=3)
-    connector = _connector("ffn", 0, topology)
+    connector = _connector("ffn", 0, topology, {"receive_layout": receive_layout})
     connector._initialized = True
     connector.capacity_tokens_per_rank = 64
     experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
 
-    assert connector.max_received_rows == (
-        3 * 64 * min(M2N_TOP_K, experts_per_rank),
-        1,
+    expected = (
+        (3 * 64, M2N_TOP_K)
+        if receive_layout == "token"
+        else (3 * 64 * min(M2N_TOP_K, experts_per_rank), 1)
     )
+    assert connector.max_received_rows == expected
 
 
 def test_keep_alive_records_stream_uses_while_capturing(monkeypatch):
