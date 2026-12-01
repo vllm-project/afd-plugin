@@ -224,7 +224,24 @@ FP8_HIDDEN = 256
 class RecordingFP8Experts(CPUExperts):
     """An FP8 block-128 input kernel that records the input it is handed."""
 
-    def apply(self, *, output, hidden_states, a1q_scale, **kwargs):
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
         self.inputs.append((hidden_states, a1q_scale))
         output.zero_()
 
