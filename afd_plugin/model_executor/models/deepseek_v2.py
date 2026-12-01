@@ -671,6 +671,7 @@ def _validate_routed_experts_config(
         raise RuntimeError(
             "AFD DeepSeek does not support sequence-parallel MoE",
         )
+    reject_unsupported_features(vllm_config, "DeepSeek", "speculative decoding", "LoRA")
 
 
 def _build_deepseek_v2_sparse_block(

@@ -940,23 +940,33 @@ def test_routed_experts_shell_checkpoint_weight_filter(
 
 
 @pytest.mark.parametrize(
-    ("device_type", "use_sp_moe", "message"),
+    ("device_type", "use_sp_moe", "unsupported_feature", "message"),
     [
-        ("npu", False, "CUDA"),
-        ("cuda", True, "sequence-parallel MoE"),
+        ("npu", False, None, "CUDA"),
+        ("cuda", True, None, "sequence-parallel MoE"),
+        ("cuda", False, "lora_config", "DeepSeek does not support LoRA"),
+        (
+            "cuda",
+            False,
+            "speculative_config",
+            "DeepSeek does not support speculative decoding",
+        ),
     ],
-    ids=["non-cuda", "sequence-parallel-moe"],
+    ids=["non-cuda", "sequence-parallel-moe", "lora", "speculative-decoding"],
 )
 def test_routed_experts_shell_rejects_unsupported_config_before_building(
     monkeypatch,
     construction_env,
     device_type: str,
     use_sp_moe: bool,
+    unsupported_feature: str | None,
     message: str,
 ) -> None:
     vllm_config, _ = _deepseek_v2_routed_vllm_config(
         use_sequence_parallel_moe=use_sp_moe
     )
+    if unsupported_feature is not None:
+        setattr(vllm_config, unsupported_feature, SimpleNamespace())
     records: list[dict] = []
     monkeypatch.setattr(
         adapter.native,
