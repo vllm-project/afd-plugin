@@ -1,8 +1,8 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 60
-single-deployment definitions (48 CUDA: 18 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 64
+single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
 MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
 plus 10 GPU multi-pod entries use model-local `cases.py` builders; CI selects
 16 unique node IDs across ready/merge (7) and weekly (9) gates.
@@ -101,9 +101,12 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 
 - **Qwen3-30B-A3B** (`test_qwen3_moe_deepep_m2n`) and **DeepSeek-V2-Lite**
   (`test_deepseek_v2_lite_deepep_m2n`) cover all five scenarios;
-  `test_qwen3_moe_deepep_m2n_ffn_service` runs the eager, graph, graph+DBO, and
-  graph-tp2 twins (`afd-deepep-m2n-faas-*-2a2f`) on the
+  `test_qwen3_moe_deepep_m2n_ffn_service` and
+  `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the eager, graph,
+  graph+DBO, and graph-tp2 twins (`afd-deepep-m2n-faas-*-2a2f`) on the
   [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md).
+  DeepSeek-V2 has no FFN-only shell yet, so the service loads its role-aware
+  AFD model.
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
@@ -118,6 +121,7 @@ export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n
+python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
 ```
 
