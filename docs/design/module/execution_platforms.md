@@ -107,7 +107,7 @@ Connectors expose `attention_step()` and a backend-owned `FFNExecutionSession`.
 The Async FFN runner and worker use its service predicate, first-step hook,
 completion hook, drain callback, receiver completion and pre-release validation;
 they do not inspect Pull state. Push uses the no-op default session. Pull owns
-idle enablement, sticky status checks and the `quiet → drain → stopped` handshake
+idle enablement, sticky status checks and the `quiet â†’ drain â†’ stopped` handshake
 in `connectors/npu/async_cam_runtime/async_cam_session.py`. Shutdown validates the
 session before releasing graph, profiler, model or communication resources;
 failures retain those resources. Attention batches the same device-status fence
@@ -125,7 +125,7 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, routed-only async CAM, layered GMM, and A5 async Mega ops |
+| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
 | Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid
@@ -352,7 +352,7 @@ NPU extension, but the CAMP2P data path cannot run without it.
 On 910C, `CAMAsyncAFDConnector` uses the compact routed-only AFD dispatcher.
 On 950, the connector uses the four AFD_ASYNC registered-buffer operators bundled
 in the plugin and a paired DeepEP transaction scheduler. Attention owns shared
-experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops.md) ·
+experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops.md) Â·
 [950 integration](../npu/ascend950_afd_async_registered.md).
 
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see

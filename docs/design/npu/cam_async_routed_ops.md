@@ -62,6 +62,10 @@ SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
   python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
+The 910C build selects A2E/E2A and all four routed-only operators.
+`setup.py` passes the same `SOC_VERSION` to the ACLNN build and the
+extension CMake configuration (`AFD_SOC_VERSION`).
+
 Ascend 950 uses the AFD_ASYNC registered-buffer protocol and dispatcher namespace.
 See the [950 integration](ascend950_afd_async_registered.md) for its build and checks.
 
@@ -175,7 +179,8 @@ SOC_VERSION=910c python -m pytest -q -ra \
   tests/npu/test_afd_async_ops.py
 ```
 
-The compact Meta suite exercises the compiled 910C extension.
+With a 950 build, `SOC_VERSION=950` checks that its extension omits the four
+910C compact registrations. Both checks require the matching compiled extension.
 
 Before claiming device support, record the exact AFD revision, CANN/HCCL,
 torch-npu and PyTorch versions, device IDs, topology, commands, logs, and
@@ -187,7 +192,7 @@ cleanup results. Validate all four phases together, including:
   and empty MoE ranks, plus repeated use of the same communication windows.
 - Inference rejection paths, invalid metadata, timeout/abort behavior, and
   completion flags under the intended caller lifecycle.
-- Rebuilding and loading with the existing A2E/E2A operators on both SoCs.
+- Rebuilding and loading alongside A2E/E2A on 910C.
 
 The standalone device check is
 `tests/npu/afd_async_precision.py`. Run it with `torchrun` using

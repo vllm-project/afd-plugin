@@ -202,11 +202,8 @@ class AfdAsyncPlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "48-AIV owner"):
             validate_config(replace(HarnessConfig(), moe_ranks=49))
 
-    def test_950_preflight_uses_declared_device_resources(self):
-        config = HarnessConfig(soc_version="950")
-        with self.assertRaisesRegex(ValueError, "950 requires explicit"):
-            validate_config(config)
-        config = replace(config, aiv_count=8, ub_budget_bytes=CONSERVATIVE_UB_BYTES)
+    def test_preflight_uses_declared_device_resources(self):
+        config = HarnessConfig(aiv_count=8, ub_budget_bytes=CONSERVATIVE_UB_BYTES)
         validate_config(config)
         peak = max(unified_buffer_requirements(config).values())
         with self.assertRaisesRegex(ValueError, "UB bytes"):

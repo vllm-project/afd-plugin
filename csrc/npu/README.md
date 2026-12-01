@@ -6,17 +6,15 @@ Attention-to-Expert and Expert-to-Attention transfers:
 - `torch.ops.afd_ascend.a2e`
 - `torch.ops.afd_ascend.e2a`
 
-The 910C build registers four compact routed operators under `torch.ops.afd_ascend`.
-The 950 build bundles the registered-buffer operators from the upstream CAM sources at `fee97356`
-under `torch.ops.afd_async_op_lib` with the `_arch35` suffix, alongside A2E/E2A. Kernel names match
-across targets. The ACLNN workspace-query prototypes and wire layouts are
-target-specific. [910C compact protocol](../../docs/design/npu/cam_async_routed_ops.md) Â·
-[950 AFD_ASYNC integration](../../docs/design/npu/ascend950_afd_async_registered.md).
+The 910C build registers four compact CAM operators in `torch.ops.afd_ascend`.
+Their original import and MIT notices are documented in
+[PR #361](https://github.com/vllm-project/afd-plugin/pull/361) and [LICENSE](../../LICENSE).
 
-The compact operators and earlier A5 MTE port retain their upstream MIT / Huawei
-notices in [LICENSE](../../LICENSE). For their original imports, see
-[PR #361](https://github.com/vllm-project/afd-plugin/pull/361) and
-[PR #627](https://github.com/vllm-project/afd-plugin/pull/627).
+The 950 build registers the four `_arch35` dispatch and combine operators in
+`torch.ops.afd_async_op_lib`. These use registered buffers and their own ACLNN
+interfaces. The 950 package also includes A2E/E2A and the three async Mega operators.
+[910C compact protocol](../../docs/design/npu/cam_async_routed_ops.md) ·
+[950 registered-buffer protocol](../../docs/design/npu/ascend950_afd_async_registered.md)
 
 The NPU native sources live in this directory:
 
@@ -37,8 +35,9 @@ ascend_kernels/
   cmake_files/             # cmake/, op_host/, op_kernel/ build fragments
   a2e/{op_api,op_host,op_kernel}
   e2a/{op_api,op_host,op_kernel}
-  afd_async_*/{op_api,op_host,op_kernel}  # 910C compact ACLNN and kernels
-  afd_async_*_arch35/{op_host,op_kernel}  # 950 AFD_ASYNC implementations with their own op_api
+  afd_async_{dispatch,combine}_{send,recv}/         # 910C compact CAM operators
+  afd_async_{dispatch,combine}_{send,recv}_arch35/  # 950 registered CAM operators with op_api
+  afd_async_{atten_send,mega_ffn,atten_recv}_arch35/  # 950 async Mega operators
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
   grouped_matmul_layered/{op_api,op_host,op_kernel}
   utils/op_host/           # CAM host logging/check/tiling-base headers
@@ -111,8 +110,8 @@ Common environment variables:
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
-  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the four AFD_ASYNC
-  registered-buffer operators for Atlas A5.
+  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A, four registered-buffer
+  operators and three async Mega operators for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
   project. Defaults to `8`.
@@ -136,8 +135,9 @@ csrc/npu/scripts/compile_ascend_proj.sh # msopgen + cmake for one SOC generation
 generated `CMakePresets.json` through `scripts/set_conf.py`, then emits a
 deterministically named run package at `csrc/npu/output/AFD_<soc>.run`.
 
-For 950, `select_ops.py` maps each public `afd_async_*` selection to its
-`afd_async_*_arch35` source directory. Each 950 variant supplies its own `op_api/` directory.
+For 950, `select_ops.py` accepts the registered-buffer and async Mega operator
+names with or without the `_arch35` source-directory suffix. Each 950 variant
+supplies its own `op_api/` directory.
 Staging copies each selected operator's `op_host/`, `op_kernel/`, and `op_api/`
 trees recursively, so operators that keep sources in nested directories (for
 example `grouped_matmul_swiglu_quant_v2_layered`, whose tiling implementation

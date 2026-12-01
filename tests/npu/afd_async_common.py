@@ -8,7 +8,7 @@
 """Routed-only AFD asynchronous operator harness; imports no device packages eagerly.
 
 The pure Python planner is also used by ``--dry-run``. Native execution requires
-one torchrun process per A3/A5 device and a matching built AFD extension.
+one torchrun process per Ascend 910C device and a matching built AFD extension.
 """
 
 from __future__ import annotations
@@ -38,9 +38,7 @@ MAX_SEQUENCE_LENGTH = 262144
 UINT16_MAX = 65535
 MAX_LAYER_INDEX = (1 << 32) - 1
 ALIGNMENT = 32
-# Compatibility defaults for the existing A3 harness; A5 requires explicit inputs.
 MAX_AIV_COUNT = 48
-MAX_A5_RANKS = 64
 MIB = 1024 * 1024
 MAX_WINDOW_MB = 32768
 CONSERVATIVE_UB_BYTES = 192 * 1024
@@ -188,19 +186,17 @@ class ChunkPlan:
 
 
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--soc-version", choices=("910c", "950"), default="910c")
+    parser.add_argument("--soc-version", choices=("910c",), default="910c")
     parser.add_argument(
         "--aiv-count",
         type=int,
-        help="Actual AIV count used by native tiling; required for 950. "
-        f"910c defaults to {MAX_AIV_COUNT}. "
+        help=f"AIV count used by native tiling (default {MAX_AIV_COUNT}). "
         "This planning input does not control kernel launch.",
     )
     parser.add_argument(
         "--ub-budget-bytes",
         type=int,
-        help="Checked usable per-core UB budget in bytes; required for 950. "
-        f"910c defaults to {CONSERVATIVE_UB_BYTES}. "
+        help=f"Usable per-core UB budget in bytes (default {CONSERVATIVE_UB_BYTES}). "
         "CPU planning does not verify device resources.",
     )
     parser.add_argument("--attn-ranks", type=int, default=2)
@@ -380,13 +376,9 @@ def window_requirements(config: HarnessConfig) -> dict[str, int]:
 
 
 def hardware_limits(config: HarnessConfig) -> tuple[int, int]:
-    """Resolve declared resources without inferring A5 hardware from a CPU host."""
-    if config.soc_version not in ("910c", "950"):
-        raise ValueError("soc-version must be 910c or 950")
-    if config.soc_version == "950" and (
-        config.aiv_count is None or config.ub_budget_bytes is None
-    ):
-        raise ValueError("950 requires explicit --aiv-count and --ub-budget-bytes")
+    """Resolve the 910C resource limits used by the host planner."""
+    if config.soc_version != "910c":
+        raise ValueError("The compact CAM harness requires Ascend 910C")
     aiv_count = MAX_AIV_COUNT if config.aiv_count is None else config.aiv_count
     ub_budget = (
         CONSERVATIVE_UB_BYTES
@@ -408,9 +400,8 @@ def unified_buffer_requirements(config: HarnessConfig) -> dict[str, int]:
     PreProcess scratch aliases later buffers, so count its peak separately.
     Receive addresses are copied for a whole per-source AIV slice without a
     scratch-capacity check in the kernel. Bound that slice by both the receive
-    capacity and source assignments. The A3 compatibility default uses 48 AIVs
-    and 192 KiB UB; A5 requires explicitly checked resource inputs. This planner
-    does not query or qualify hardware from a CPU-only process.
+    capacity and source assignments. The 910C plan defaults to 48 AIVs and
+    192 KiB UB. CPU planning uses the declared resource limits.
     """
 
     def align(size: int) -> int:
@@ -508,8 +499,6 @@ def validate_config(config: HarnessConfig) -> None:
         )
     if config.attn_ranks % config.tp_size:
         raise ValueError("tp-size must divide attn-ranks")
-    if config.soc_version == "950" and config.world_size > MAX_A5_RANKS:
-        raise ValueError(f"950 world-size must not exceed {MAX_A5_RANKS}")
     if config.moe_ranks > MAX_AIV_COUNT:
         raise ValueError(
             "moe-ranks exceeds the harness's supported 48-AIV owner layout"

@@ -13,7 +13,7 @@ device, a multi-rank launch, or only a host Python environment.
 | `gmm_layered_performance.py` | 1 process, 1 device | Layered W13/W2 latency under eager and ACL graph |
 | `test_afd_async_{harness,performance,golden}.py` | CPU; golden needs optional torch | Harness planning, reporting, and reference numerics |
 | `test_gmm_layered_performance.py` | CPU | Benchmark geometry, case selection, statistics, and reports |
-| `test_afd_async_ops.py` | 910C extension, no device | Routed async CAM dispatcher and Meta contracts |
+| `test_afd_async_ops.py` | 910C or 950 extension, no device | 910C compact CAM dispatcher and Meta contracts, and absence of those registrations on 950 |
 | `test_gmm_layered.py`, `test_gmm_swiglu_quant_v2_layered.py` | 910C extension; device cases opt-in | Layered dispatcher contracts and runtime smoke checks |
 | `test_a2e_e2a_ops.py` | Ascend extension; runtime needs 2 ranks | A2E/E2A Meta contracts and opt-in HCCL execution |
 | `test_afd_async_meta_dispatch.py`, `test_afd_async_meta_combine.py` | 950 extension, no device | AFD_ASYNC signatures, validation and output aliases |
@@ -148,8 +148,8 @@ crash.
 
 ## Native setup
 
-Use Ascend 910C with the matching PyTorch, torch-npu, CANN/HCCL stack
-and an AFD extension built with all four operators. Select the SoC at build time.
+Run the compact CAM harness on Ascend 910C with matching PyTorch, torch-npu,
+CANN/HCCL, and an AFD extension built with all four operators.
 
 ```bash
 SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
@@ -227,7 +227,7 @@ Dispatch is validated per receive chunk: unquantized payloads, quantized INT8
 values, and the FP32 dequantization scales must all be bit-identical to the
 golden. Quantization is lossy; a payload or a scale that the source only copies
 is not, so no tolerance is granted there. The quantization error itself is
-reported separately, under its own budget — see the combine note below.
+reported separately, under its own budget â€” see the combine note below.
 
 ### Quantization contract
 
