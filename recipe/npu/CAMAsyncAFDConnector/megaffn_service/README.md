@@ -52,9 +52,9 @@ flowchart TB
 | 组件 | 已测版本 |
 | --- | --- |
 | vLLM | `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`，0.34.0 |
-| vllm-ascend | `db4b2311e762ee3dbf69ad847f92e5898305975f` + 本目录 `vllm-ascend-qli-abi.patch` |
+| vllm-ascend | `db4b2311e762ee3dbf69ad847f92e5898305975f` + PR 说明中的 QLI ABI 修复 |
 | AFD | 本 PR head；输入基线 `e6b523c3ff86022b8afe577f59cb90f36183f332` |
-| MegaKernel | 配套 MR869 的 `dhq_afd_dr_cs` 分支；包含 `17e6c94fcf99291f38d771d978f5dddcfedab438` 及本次 Runtime/测试几何增量 |
+| MegaKernel | 配套 MR869 的 `dhq_afd_dr_cs` 分支；包含 `17e6c94fcf99291f38d771d978f5dddcfedab438` 及按实际专家数初始化测试几何的增量 |
 | Python / PyTorch / torch-npu | 3.12.13 / 2.10.0+cpu / 2.10.0.post7 |
 | CANN | 9.3.0_20261113161300；不得混入 9.2.1 二进制 |
 | 硬件 / Runtime SoC | Ascend950PR / Ascend950PR_9579；构建 `SOC_VERSION=ascend950pr_9579` |
@@ -66,104 +66,26 @@ https://open.codehub.huawei.com/innersource/Computing_Technology_Innovation_Hub_
 同事需要同步 **两个 PR/MR head**，而不是只同步 AFD，也不要只取基线 commit。
 仓库不包含模型权重、SDK、私有镜像、OPP 或编译产物，需使用有权限的匹配环境。
 
-## 环境准备
+## 后端选择与实验启动
 
-在隔离的 Python 3.12 / CANN 9.3 容器内操作。先加载 SDK，
-安装对应 PyTorch/torch-npu，再对上述 vLLM、Ascend、AFD checkout 做 editable 安装。
-`pip install -e` 不会自动提供本配方需要的全部设备算子。
-
-```bash
-source "$CANN_ROOT/set_env.sh"
-VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=0.34.0 \
-  pip install --no-deps --no-build-isolation -e "$VLLM_ROOT"
-git -C "$ASCEND_ROOT" apply --check "$RECIPE_DIR/vllm-ascend-qli-abi.patch"
-git -C "$ASCEND_ROOT" apply "$RECIPE_DIR/vllm-ascend-qli-abi.patch"
-COMPILE_CUSTOM_KERNELS=0 SOC_VERSION=ascend950pr_9579 \
-  SETUPTOOLS_SCM_PRETEND_VERSION=0.34.0 \
-  pip install --no-deps --no-build-isolation -e "$ASCEND_ROOT"
-pip install --no-deps --no-build-isolation -e "$AFD_ROOT"
-
-# QLI 补丁修正 Torch 调用 ABI，必须重编译 C++ 扩展才能生效。
-cmake -S "$ASCEND_ROOT" -B "$ASCEND_BUILD" \
-  -DCMAKE_BUILD_TYPE=Release -DASCEND_HOME_PATH="$CANN_ROOT" \
-  -DPYTHON_EXECUTABLE="$(command -v python3)" \
-  -DPYTHON_INCLUDE_PATH="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')" \
-  -DCMAKE_PREFIX_PATH="$(python3 -m pybind11 --cmakedir)" \
-  -DTORCH_NPU_PATH="$(python3 -c 'import importlib.util; print(importlib.util.find_spec("torch_npu").submodule_search_locations[0])')" \
-  -DCMAKE_INSTALL_PREFIX="$ASCEND_ROOT/vllm_ascend" \
-  -DSOC_VERSION=ascend950pr_9579
-cmake --build "$ASCEND_BUILD" --target vllm_ascend_C -j 6
-cmake --install "$ASCEND_BUILD"
-
-cd "$MEGAKERNEL_ROOT"
-ENABLE_PLATFORM_A5=ON bash build.sh -p A5 --profile ffn-service --with-ffn-tests \
-  -j 6 --cann "$CANN_ROOT" \
-  --build-dir "$MK_BUILD" --output-dir "$MK_OUTPUT" \
-  --test-output-dir "$MK_TEST_OUTPUT" --aicpu-overlay "$MK_AICPU"
+```json
+{
+  "ffn_compute_backend": "mega_ffn",
+  "mega_ffn_execution_mode": "persistent"
+}
 ```
 
-AFD 的 NPU 扩展和 A5 OPP 按仓库构建流程使用同一 SDK 编译，
-`AFD_CUST_OPAPI_LIB_PATH` 指向自己的 `libafd_cust_opapi.so`。
-`ASCEND_CUSTOM_OPP_PATH` 和 `LD_LIBRARY_PATH` 必须加载与当前源码匹配的
-`custom_transformer`。特别是 Compressor：SDK 同名 API 与私有 OPP 参数不同，
-不能仅凭存在符号就混用。QLI、QLI Metadata、Compressor、CompressorMetadata、
-HcPre/HcPost 及完整压缩 Attention 都需要匹配产物；不得关闭压缩绕过依赖。
-可复用同一源码/SDK/torch ABI 已验证的包，不要求重复编译所有 Attention 算子。
+这两个字段位于 `additional_config.afd`，默认计算后端为 `native`。
+当前只支持 MegaFFN Persistent，要求 async CAM、A 侧路由和 Eager。
+正式 Runner 负责加载权重、建图和生命周期；显式 `afd_service_mock` 测试插件
+仅提供 Socket/local-GM 通信绑定与测试观测，不再决定计算后端。
+未提供 MegaFFN 通信绑定时直接报错，不自动回退到原生 FFN。
+local-GM 插桩目前仅支持 MegaFFN；不能据此宣称原生后端已通过同一插桩验证。
 
-`AFD_ENV_SH` 可指向管理员准备的私有环境脚本；脚本应设置 Python、SDK、
-Ascend/AFD 扩展、OPP 路径，不能指向别人的环境。每次运行前核对实际 import：
-
-```bash
-python3 -c 'import vllm,vllm_ascend,afd_plugin; print(vllm.__file__,vllm_ascend.__file__,afd_plugin.__file__,sep="\n")'
-```
-
-## 准备真实前三层模型
-
-```bash
-# checkpoint 为你获授权访问的完整 DeepSeek-V4-Flash-0731 目录。
-python3 "$RECIPE_DIR/prepare_model.py" "$CHECKPOINT" "$MODEL"
-```
-
-脚本只建立前三个 target 层的 config/index 视图和权重软链接，保留所有 `mtp.*`、
-前三层及 draft 的压缩配置、Scale；DSpark target 引用改为缩短后的 0/1/2；不转换/修改源权重文件，不裁剪每层专家。
-输出目录必须不存在。默认不开 DSpark，因此默认仅加载 target 三层专家。
-
-## 启动脚本与新增测试选项
-
-以下变量需在 A/F 两个终端一致设置；设备编号各自不同。路径使用绝对路径。
-
-```bash
-export MEGAKERNEL_ROOT=/your/megakernel
-export MK_TEST_OUTPUT=/your/build/cann930/test-output
-export MODEL=/your/models/deepseek-v4-three-layer
-export AFD_ENV_SH=/your/private/env-cann930.sh
-export AFD_SERVICE_MOCK_DIR=/tmp/mk-accuracy-001
-export A_DEVICE=1 F_DEVICE=0
-export DSPARK=0
-# 可选：只用于精度采集；默认不落盘。大模型请求多时注意磁盘容量。
-export AFD_SERVICE_CAPTURE_DIR=/your/accuracy/epochs
-
-# 终端 F：真实 FFN Worker + Persistent Service Graph
-bash "$RECIPE_DIR/ffn.sh" 2>&1 | tee /your/accuracy/ffn.log
-# 终端 A：真实 Attention、Router、HTTP API
-bash "$RECIPE_DIR/attention.sh" 2>&1 | tee /your/accuracy/attention.log
-```
-
-| 参数 | 用途 / 默认值 |
-| --- | --- |
-| `AFD_SERVICE_MOCK_DIR` | 必填，新的私有短目录；Socket、插件元数据及事件日志。不得复用正在运行的目录 |
-| `MEGAFFN_TEST_LOCAL_EXPERTS` | common.sh 设置为 256；仅改变 local-GM 测试几何，原测试默认仍为 48 |
-| `AFD_SERVICE_CAPTURE_DIR` | 可选，保存每 epoch 的输入、路由、逐路输出和 Limit；默认关闭 |
-| `DSPARK` | 0 默认；两侧均设 1 时启用原生 DSpark，完整 draft 增加显存需求 |
-| `A_DEVICE` / `F_DEVICE` | 必填，容器可见的逻辑设备号；先检查空卡 |
-| `A_PORT` / `F_PORT` | 59311 / 59312；两个进程不能与已有服务端口冲突 |
-| `A_MEMORY_FRACTION` / `F_MEMORY_FRACTION` | 0.15 / 0.70；需结合实际空闲显存，脚本不停止其他任务 |
-
-JSON 中 `compute_gate_on_attention=true` 表示在 A 侧计算路由；
-`dynamicQuant=1` 满足上游 CAM 配置校验，但 Socket 传输是 BF16，F 图内执行 Quant；
-`ffn_mega_moe=false` 不启动旧 MegaMoE executor，本测试插件显式建立 MegaFFN Service Graph。
-这些并不代表正式 DS/CR 通信已启用。默认 Eager、DBO OFF、无 PD Proxy。
-协议使用 pickle，仅限同用户可信测试进程，`umask 077` 保护运行目录。
+启动脚本与 QLI ABI 补丁不作为仓库源码提交；环境配置、完整脚本及补丁见
+[PR #671 说明](https://github.com/vllm-project/afd-plugin/pull/671)。
+测试几何的本卡专家数由正式 Runner 从已加载的单层权重推导并传给通信绑定，
+不需要 `MEGAFFN_TEST_LOCAL_EXPERTS` 环境变量。
 
 ## 请求、结果及精度采集
 
@@ -208,7 +130,6 @@ actual = (routes.float() * route_weights.float().unsqueeze(-1)).sum(1)
 
 DBO 的 profiling 专用插桩不属于本默认精度配方，不以此宣称正式通信性能收益。
 尚未验收正式跨卡 DR/CS、ACLGraph、多 F EP、DSpark接受分支以及 A 的完整优雅退出。
-`halResMap` 编号修复目前仅验证单 F 映射，多卡编号语义需 Runtime reviewer 确认。
 
 提交整理验证：AFD 相关 CPU 单测 136 passed；MegaKernel 权重/Limit 单测 5 passed；
 模型 config/index 与历史实测视图一致，256专家 fixture payload/control SHA256一致；

@@ -325,6 +325,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """Return whether the CAM HCCL group and operator buffers are ready."""
         return self._initialized
 
+    def prepare_megaffn_service(self, *, layer_ids, local_experts, device):
+        """Provide fixed communication resources before the service graph is built.
+
+        The local-GM test connector implements this boundary. Real CAM service
+        bindings must be supplied by the communication integration.
+        """
+        raise NotImplementedError("CAM MegaFFN service communication binding is not available")
+
     def init_afd_connector(self) -> None:
         """Collectively initialize the CAM HCCL world and operator buffers.
 

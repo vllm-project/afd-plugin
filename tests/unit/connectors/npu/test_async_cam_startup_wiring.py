@@ -139,6 +139,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     if invalid == "layers":
         draft = [SimpleNamespace(layer_idx=6)]
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: (target, "unsupported target"),
@@ -192,6 +193,7 @@ def test_ffn_startup_validates_target_and_draft_weights(
 def test_mega_executor_failure_is_published_during_startup(modules, monkeypatch, mode):
     _, _, runtime = modules
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: ([SimpleNamespace(layer_idx=2)], ""),
@@ -269,6 +271,7 @@ def independent_mega_runner(modules, monkeypatch):
         runtime, "expert_weight_signature", lambda layers, capacity: "weights"
     )
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.__dict__.update(
         model=model,
         draft_model=None,
@@ -1301,6 +1304,7 @@ def service_runner(monkeypatch):
         async_dp=True,
         compute_gate_on_attention=True,
     )
+    cfg.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
     cfg.model_config.enforce_eager = True
     runner = module.AsyncNPUFFNModelRunner(cfg, SimpleNamespace(index=2), connector)
     runner.attach_model(service_model(runner.device), parameter_bytes=0)
@@ -1437,3 +1441,37 @@ def test_service_passes_shared_limit_or_rejects_mixed_limits(service_runner, lim
         runner.build_megaffn_service(owner, service_config((0, 1, 2)), "test-local")
         assert service is runner._service_runner
         assert service.model.config.swiglu_limit == 10.0
+
+
+def test_backend_initialization_binds_loaded_experts(service_runner):
+    runner, connector, service, events = service_runner
+    runner._service_runner = None
+    owner = SimpleNamespace(cfg={"num_topk": 2, "recv_rank": 0})
+    connector.prepare_megaffn_service = Mock(
+        return_value=(owner, service_config((0, 1, 2)), "test-local")
+    )
+    runner._initialize_compute_backend()
+    connector.prepare_megaffn_service.assert_called_once_with(
+        layer_ids=(0, 1, 2), local_experts=2, device=runner.device
+    )
+    assert runner._service_runner is service
+    assert not events  # Graph construction does not start the persistent kernel.
+
+
+def test_native_backend_does_not_prepare_service(service_runner):
+    from dataclasses import replace
+    runner, connector, _, _ = service_runner
+    runner._service_runner = None
+    runner.afd_config = replace(runner.afd_config, ffn_compute_backend="native")
+    connector.prepare_megaffn_service = Mock()
+    runner._initialize_compute_backend()
+    connector.prepare_megaffn_service.assert_not_called()
+    with pytest.raises(ValueError, match="ffn_compute_backend"):
+        runner.build_megaffn_service(None, None, "")
+
+
+def test_selected_service_cannot_fall_back_to_native(service_runner):
+    runner, _, _, _ = service_runner
+    runner._service_runner = None
+    with pytest.raises(RuntimeError, match="must be built"):
+        runner._initialize_ffn_executor()

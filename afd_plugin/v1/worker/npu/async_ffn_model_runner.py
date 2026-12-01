@@ -117,6 +117,8 @@ class AsyncNPUFFNModelRunner:
         A test harness may provide local communication windows. This method
         neither creates nor interprets communication Context/Active contents.
         """
+        if self.afd_config.ffn_compute_backend != "mega_ffn":
+            raise ValueError("Select ffn_compute_backend=mega_ffn before building a service")
         from blockrt.models.mega_ffn.ffn_args import MegaFfnArgs
         from blockrt.models.mega_ffn.ffn_runtime import MegaFfnRunner
         from blockrt.models.mega_ffn.weight_loader import build_service_weights
@@ -254,6 +256,20 @@ class AsyncNPUFFNModelRunner:
                     ),
                 )
         self.model_memory_usage = profiler.consumed_memory
+        self._initialize_compute_backend()
+
+    def _initialize_compute_backend(self) -> None:
+        if self.afd_config.ffn_compute_backend == "native":
+            return
+        layers = self._get_mxfp_expert_layers()
+        counts = {layer.experts.routed_experts.w13_weight.shape[0]
+                  for layer in layers.values()}
+        if len(counts) != 1:
+            raise ValueError("MegaFFN requires equal local expert counts across layers")
+        owner, config, group_name = self.connector.prepare_megaffn_service(
+            layer_ids=tuple(sorted(layers)), local_experts=counts.pop(), device=self.device
+        )
+        self.build_megaffn_service(owner, config, group_name)
 
     def get_model(self) -> torch.nn.Module:
         if self.model is None:
@@ -446,6 +462,8 @@ class AsyncNPUFFNModelRunner:
                 f"megaffn_service:{self.layer_ids}:{weights.hidden}:"
                 f"{weights.intermediate}:{service.args.n_routed_experts}"
             )
+        if self.afd_config.ffn_compute_backend == "mega_ffn":
+            raise RuntimeError("MegaFFN service must be built before connector startup")
         if get_ascend_device_type() != AscendDeviceType.A3:
             raise ValueError("layered GMM requires Ascend 910C/A3")
         layers, reason = self.model.get_quantized_expert_weights()

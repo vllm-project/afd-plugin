@@ -242,3 +242,26 @@ def test_compute_hash_changes_for_graph_affecting_fields():
     ffn = AFDConfig(role="ffn")
 
     assert attention.compute_hash() != ffn.compute_hash()
+
+
+def test_compute_backend_is_explicit_and_hashed():
+    from dataclasses import replace
+    from afd_plugin.config import AFDConfig
+    native = AFDConfig(connector="CAMAsyncAFDConnector", async_dp=True,
+                       compute_gate_on_attention=True)
+    mega = replace(native, ffn_compute_backend="mega_ffn")
+    native.validate()
+    mega.validate()
+    assert native.compute_hash() != mega.compute_hash()
+    assert mega.mega_ffn_execution_mode == "persistent"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"ffn_compute_backend": "unknown"},
+    {"mega_ffn_execution_mode": "normal"},
+    {"ffn_compute_backend": "mega_ffn"},
+])
+def test_invalid_compute_backend_rejected(kwargs):
+    from afd_plugin.config import AFDConfig
+    with pytest.raises(ValueError):
+        AFDConfig(**kwargs).validate()

@@ -57,6 +57,18 @@ def register():
             out.write(json.dumps(row) + '\n')
 
     class MockConnector(CAMAsyncAFDConnector):
+        def prepare_megaffn_service(self, *, layer_ids, local_experts, device):
+            self.geometry = Geometry(lanes=1, hidden=self.hidden_size, capacity=32,
+                                     block_dim=28, layer_ids=layer_ids, local_experts=local_experts)
+            if self.topk != TOPK or self.num_routed_experts != local_experts:
+                raise ValueError('test fixture expert count / TopK mismatch')
+            self.owner = windows.windows(torch, self.geometry, device)
+            config = CamServiceConfig(lanes=1, layer_ids=layer_ids, local_experts=local_experts,
+                                      max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,
+                                      p_budget=16, d_budget=16, task_slots=192, block_dim=28,
+                                      batch_strategy='budget', aicpu_core_counts=(2, 13, 13))
+            return self.owner, config, ''
+
         def init_afd_connector(self):
             if self.is_initialized:
                 return
@@ -125,7 +137,8 @@ def register():
 
     class MockRunner(AsyncNPUFFNModelRunner):
         def load_model(self):
-            super().load_model()
+            if self.afd_config.ffn_compute_backend != "mega_ffn":
+                raise ValueError("local-GM communication test requires ffn_compute_backend=mega_ffn")
             set_timeout = ctypes.CDLL("libascendcl.so").aclrtSetOpExecuteTimeOut
             set_timeout.argtypes = [ctypes.c_uint32]
             set_timeout.restype = ctypes.c_int
@@ -133,29 +146,16 @@ def register():
             if rc:
                 raise RuntimeError(f"test-only execute timeout setup failed: {rc}")
             record('test_execute_timeout', seconds=1800)
-            expert_layers = self._get_mxfp_expert_layers()
-            layers = tuple(sorted(expert_layers))
-            expert_counts = {layer.experts.routed_experts.w13_weight.shape[0]
-                             for layer in expert_layers.values()}
-            if len(expert_counts) != 1:
-                raise ValueError('service fixture requires equal local expert counts across layers')
-            local_experts = expert_counts.pop()
-            self.geometry = Geometry(lanes=1, hidden=self.connector.hidden_size, capacity=32,
-                                     block_dim=28, layer_ids=layers, local_experts=local_experts)
-            if self.connector.topk != TOPK or self.connector.num_routed_experts != local_experts:
-                raise ValueError('test fixture expert count / TopK mismatch')
-            self.owner = windows.windows(torch, self.geometry, self.device)
-            cfg = CamServiceConfig(lanes=1, layer_ids=layers, local_experts=local_experts,
-                                   max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,
-                                   p_budget=16, d_budget=16, task_slots=192, block_dim=28,
-                                   batch_strategy='budget', aicpu_core_counts=(2, 13, 13))
+            super().load_model()
+            layers = self._service_runner.model.config.layer_ids
+            self.geometry = self.connector.geometry
+            self.owner = self.connector.owner
             for layer in self._get_mxfp_expert_layers().values():
                 e = layer.experts
                 record('expert_contract', dynamic_eplb=e.routed_experts.dynamic_eplb, shared=str(e._shared_experts), activation=str(e.routed_experts.activation), moe=str(e.moe_config))
             for layer_id, layer in self._get_mxfp_expert_layers().items():
                 e = layer.experts.routed_experts
                 record('fp4_loaded', layer=layer_id, w13_shape=list(e.w13_weight.shape), dtype=str(e.w13_weight.dtype), scale_shape=list(e.w13_weight_scale.shape))
-            self.build_megaffn_service(self.owner, cfg, '')
             bank = self._service_runner.model.weights
             record('fp8_bank', w13_shape=list(bank.w13.shape), w13_dtype=str(bank.w13.dtype), w2_shape=list(bank.w2.shape), scale_dtype=str(bank.w13_scale.dtype), swiglu_limit=self.model_config.hf_config.swiglu_limit)
             self.epoch = 0

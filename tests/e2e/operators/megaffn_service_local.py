@@ -173,6 +173,7 @@ def main():
             num_attention_ranks=2,
             num_ffn_ranks=1,
         )
+        config.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
         config.model_config.dtype = torch.bfloat16
         hf = config.model_config.hf_config
         hf.hidden_size, hf.n_routed_experts, hf.num_experts_per_tok = (
