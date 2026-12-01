@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# Description: Fixed DSV4 Flash deployment and acceptance parameters.
+# Create: 2026-09-18
+# Note: The target SoC determines the Attention indexer cache dtype for NPU cases.
+# History: 2026-09-18 create
 """Fixed DSV4 Flash deployment and acceptance parameters.
 
 Two transports are covered: the asynchronous CAM connector, and the
@@ -16,6 +20,7 @@ from typing import NamedTuple
 DSV4_ASYNC_CAM_SCENARIO = "afd-dsv4-flash-async-cam-dp2tp4-ep8"
 DSV4_ASYNC_CAM_MEGA_SCENARIO = "afd-dsv4-flash-async-cam-pull-mega-dp2tp4-ep8"
 DSV4_MEGA_SCENARIO = "afd-dsv4-flash-mega-eager-2a2f"
+DSV4_ASYNC_CAM_A5_SCENARIO = "afd-dsv4-flash-async-cam-dp2tp2-ep4"
 DSV4_SYNC_CAMP2P_A5_SCENARIO = "afd-dsv4-flash-sync-camp2p-2a2f"
 DSV4_SYNC_CAMP2P_A3_SCENARIO = "afd-dsv4-flash-sync-camp2p-8a8f"
 DSV4_SYNC_CAMP2P_MXFP8_A5_SCENARIO = "afd-dsv4-flash-sync-camp2p-mxfp8-4a4f"
@@ -35,9 +40,8 @@ DSV4_ATTENTION_TP_SIZE = 4
 
 
 DSV4_SYNC_CAMP2P_CONNECTOR = "CAMP2pAFDConnector"
-# CAMP2P sizes its AFD HCCL domains through this override; the A5 and A3 runs
-# used 2048 MB. The BF16 profiles keep quant_mode 0; the MXFP8 profile sets 4.
-DSV4_SYNC_HCCL_BUFFER_SIZE_MB = 2048
+# HCCL process-group size used by the CAMP2P and A5 AFD_ASYNC profiles, in MiB.
+DSV4_HCCL_BUFFER_SIZE_MB = 2048
 DSV4_SYNC_QUANT_MODE = 0
 DSV4_ASCEND_QUANTIZATION = "ascend"
 # Context, batch, and memory budget. The asynchronous case keeps the 16-die
@@ -76,8 +80,41 @@ DSV4_SYNC_LOCAL_AFD_HOST = "127.0.0.1"
 # The A3 profile sizes its CAMP2P domains per domain instead of through the
 # caller's global HCCL_BUFFSIZE.
 DSV4_SYNC_CONNECTOR_EXTRA_CONFIG = {
-    "hccl_buffer_size": DSV4_SYNC_HCCL_BUFFER_SIZE_MB,
+    "hccl_buffer_size": DSV4_HCCL_BUFFER_SIZE_MB,
     "quant_mode": DSV4_SYNC_QUANT_MODE,
+}
+
+
+class DSV4AsyncShape(NamedTuple):
+    attention_ranks: int
+    ffn_ranks: int
+    attention_tp_size: int
+    dynamic_quant: int
+    indexer_kv_dtype: str
+    attention_dbo: bool
+    hccl_buffer_size: int | None = None
+
+
+DSV4_ASYNC_A3_SHAPE = DSV4AsyncShape(
+    DSV4_ATTENTION_RANKS,
+    DSV4_FFN_RANKS,
+    DSV4_ATTENTION_TP_SIZE,
+    dynamic_quant=1,
+    indexer_kv_dtype="int8",
+    attention_dbo=True,
+)
+DSV4_ASYNC_SHAPES = {
+    DSV4_ASYNC_CAM_SCENARIO: DSV4_ASYNC_A3_SHAPE,
+    DSV4_ASYNC_CAM_MEGA_SCENARIO: DSV4_ASYNC_A3_SHAPE,
+    DSV4_ASYNC_CAM_A5_SCENARIO: DSV4AsyncShape(
+        attention_ranks=4,
+        ffn_ranks=4,
+        attention_tp_size=2,
+        dynamic_quant=0,
+        indexer_kv_dtype="fp8",
+        attention_dbo=False,
+        hccl_buffer_size=DSV4_HCCL_BUFFER_SIZE_MB,
+    ),
 }
 
 
@@ -285,6 +322,10 @@ def sync_camp2p_quantization(model: str, shape: DSV4SyncShape) -> str | None:
     """
     if not shape.quantization_from_checkpoint:
         return None
+    return _ascend_quantization_for_checkpoint(model)
+
+
+def _ascend_quantization_for_checkpoint(model: str) -> str | None:
     declared = _declared_quant_method(model)
     if declared is not None and declared != DSV4_ASCEND_QUANTIZATION:
         return None
@@ -397,22 +438,35 @@ def _configure_dsv4_arguments(
 
 
 def configure_scenario(args: argparse.Namespace) -> None:
-    """Configure the 16-NPU asynchronous CAM deployment."""
+    """Configure a 910C compact or a 950 AFD_ASYNC transport deployment."""
+    shape = DSV4_ASYNC_SHAPES[args.scenario]
     args.afd_connector = "CAMAsyncAFDConnector"
     args.afd_async = True
     args.compute_gate_on_attention = True
-    args.afd_connector_extra_config = [
-        json.dumps(
-            {
-                "dynamicQuant": 1,
-                "attn_ranks_per_dp": DSV4_ATTENTION_TP_SIZE,
-            }
-        )
-    ]
-    _configure_dsv4_arguments(args, DSV4_ASCEND_QUANTIZATION)
+    extra = {
+        "dynamicQuant": shape.dynamic_quant,
+        "attn_ranks_per_dp": shape.attention_tp_size,
+    }
+    if shape.hccl_buffer_size is not None:
+        extra["hccl_buffer_size"] = shape.hccl_buffer_size
+    args.afd_connector_extra_config = [json.dumps(extra)]
+    # A native FP4 checkpoint may declare fp8; ModelSlim uses ascend.
+    quantization = (
+        _ascend_quantization_for_checkpoint(args.model)
+        if shape.dynamic_quant == 0
+        else DSV4_ASCEND_QUANTIZATION
+    )
+    _configure_dsv4_arguments(
+        args, quantization, indexer_kv_dtype=shape.indexer_kv_dtype
+    )
+    if shape.dynamic_quant == 0:
+        # A5 sends BF16 rows. W4A8MXFP experts compute their own block scales.
+        args.common_vllm_arg.extend(["--dtype", "bfloat16"])
     args.ffn_vllm_arg = ["--all2all-backend", "flashinfer_all2allv"]
+    if shape.dynamic_quant == 0:
+        args.ffn_vllm_arg.extend(["--expert-placement-strategy", "linear"])
     args.attention_vllm_arg[:0] = [
-        "--enable-dbo",
+        *(["--enable-dbo"] if shape.attention_dbo else []),
         "--all2all-backend",
         "allgather_reducescatter",
     ]

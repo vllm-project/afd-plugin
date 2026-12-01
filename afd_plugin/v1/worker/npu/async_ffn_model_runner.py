@@ -33,6 +33,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     POLL_SECONDS,
     FFNGraphPlan,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
 from afd_plugin.connectors.npu.async_cam_runtime.afd_async_experts import (
     AfdAsyncExpertExecutor,
 )
@@ -50,6 +51,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.tasks import SupportedTask
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+
+    from afd_plugin.connectors.npu.async_cam_runtime.afd_async_mxfp import (
+        AfdAsyncMXFPExecutor,
+    )
 
 
 logger = init_logger(__name__)
@@ -81,7 +86,9 @@ class AsyncNPUFFNModelRunner:
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
-        self._afd_async_executor: AfdAsyncExpertExecutor | None = None
+        self._afd_async_executor: (
+            AfdAsyncExpertExecutor | AfdAsyncMXFPExecutor | None
+        ) = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
@@ -327,6 +334,39 @@ class AsyncNPUFFNModelRunner:
 
     def _initialize_ffn_executor(self) -> str:
         assert self.model is not None
+        if self.connector.dynamic_quant == 0:
+            from afd_plugin.compat.npu.afd_async_mxfp_stack import (
+                load_afd_async_ffn_extension,
+            )
+            from afd_plugin.connectors.npu.async_cam_runtime.afd_async_mxfp import (
+                AfdAsyncMXFPExecutor,
+            )
+            from afd_plugin.model_executor.models.npu.deepseek_v4 import (
+                AFDDeepseekV4ForCausalLM,
+            )
+
+            if not isinstance(self.session, AfdAsyncSession):
+                raise ValueError(
+                    "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
+                )
+            if not isinstance(self.model, AFDDeepseekV4ForCausalLM):
+                raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
+            load_afd_async_ffn_extension()
+            layers_by_id = self.model.get_mxfp_expert_layers()
+            if tuple(sorted(layers_by_id)) != self.layer_ids:
+                raise ValueError(
+                    "MXFP4 weights do not cover the negotiated MoE layer IDs"
+                )
+            self._afd_async_executor = AfdAsyncMXFPExecutor(
+                layers_by_id, self.connector.expert_per_rank
+            )
+            cam_logger.info(
+                "AFD_ASYNC W4A8MXFP executor: world_rank=%d layers=%d local_experts=%d",
+                self.connector.world_rank,
+                len(layers_by_id),
+                self.connector.expert_per_rank,
+            )
+            return self._afd_async_executor.signature
         layers, reason = self.model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")
@@ -407,6 +447,9 @@ class AsyncNPUFFNModelRunner:
         single: bool = False,
     ) -> torch.Tensor | None:
         assert self.model is not None
+        if isinstance(self.session, AfdAsyncSession):
+            # AFD_ASYNC selects a transaction slice across layers on each poll.
+            return self._run_ffn_transaction()
         rank_ffn_output = None
         for _ in self.layer_ids[:1] if single else self.layer_ids:
             rank_ffn_output = self._run_ffn_transaction()

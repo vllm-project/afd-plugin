@@ -114,8 +114,11 @@ class AFDNPUFFNWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            if get_ascend_device_type() != AscendDeviceType.A3:
-                raise ValueError("layered GMM requires Ascend 910C/A3")
+            if get_ascend_device_type() not in (
+                AscendDeviceType.A3,
+                AscendDeviceType.A5,
+            ):
+                raise ValueError("Async CAM requires Ascend 910C/A3 or 950/A5")
             ensure_afd_async_ops_available()
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.

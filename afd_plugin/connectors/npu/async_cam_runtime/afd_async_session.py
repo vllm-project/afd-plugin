@@ -19,12 +19,17 @@ from afd_plugin.connectors.metadata import (
     AFDTransferMetadata,
     AFDTransferState,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.io_log import (
+    cam_logger,
+    log_cam_op_values,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.afd_async_layout import (
     COMPLETE,
     IDLE,
     SELECTED,
     SLICE,
     TRANSACTION_MAGIC,
+    AFD_ASYNC_MAX_SOURCE_ROWS,
     LayerRows,
     TransactionLayout,
 )
@@ -38,7 +43,6 @@ if TYPE_CHECKING:
 _TASK = Struct("<16I")
 _ABI_VERSION = 2
 _LOCAL_ROUNDS = 1
-_MAX_LANE_ROWS = 32768
 _EXPERT_ALIGNMENT = 32
 _AIV_CORES = 32
 _TIMEOUT_SECONDS = 120
@@ -86,13 +90,12 @@ class AfdAsyncSession(FFNExecutionSession):
     ):
         self.startup, self.topology = startup, topology
         self.hidden, self.topk, self.capacity, self.tp = hidden, topk, capacity, tp
-        if not 0 < capacity <= _MAX_LANE_ROWS:
+        if not 0 < capacity <= AFD_ASYNC_MAX_SOURCE_ROWS:
             raise ValueError(
-                "AFD_ASYNC CombineRecv admits 1..32768 rows per Attention rank"
+                f"AFD_ASYNC CombineRecv admits 1..{AFD_ASYNC_MAX_SOURCE_ROWS} source rows"
             )
         self.window = min(
             capacity,
-            _MAX_LANE_ROWS,
             (backend_rows // _EXPERT_ALIGNMENT * _EXPERT_ALIGNMENT)
             // topology.attn_size,
         )
@@ -111,6 +114,13 @@ class AfdAsyncSession(FFNExecutionSession):
 
     def attention_step(self):
         return nullcontext()
+
+    def keep_serving(self, shutdown_requested: bool) -> bool:
+        return (
+            not shutdown_requested
+            or self.continuation
+            or self.current_slice is not None
+        )
 
     def initialize(self, device: str, group_name: str) -> None:
         import deep_ep
@@ -168,6 +178,15 @@ class AfdAsyncSession(FFNExecutionSession):
             o.compileFFNSchedulerOnly()
             o.compileComputeReadyOnly()
         self.cfg = o.camConfig()
+        cam_logger.info(
+            "AFD_ASYNC AFD registered buffers: role=%s world_rank=%d schema=%s "
+            "lane_rows=%d layers=%d",
+            t.role,
+            t.world_rank,
+            self.ops.afd_async_dispatch_send_arch35.default._schema.name,
+            self.window,
+            len(self.layout.layers),
+        )
 
     def dispatch(
         self,
@@ -226,6 +245,14 @@ class AfdAsyncSession(FFNExecutionSession):
         with torch.npu.stream(self.send_stream):
             self.send_stream.wait_event(ready)
             n = hidden.size(0)
+            log_cam_op_values(
+                "afd_async_dispatch_send_arch35",
+                "inputs",
+                x=hidden,
+                task_info=task,
+                valid_rows=valid_rows,
+                rounds=rounds,
+            )
             self.ops.afd_async_dispatch_send_arch35(
                 hidden,
                 self.sf,
@@ -271,6 +298,13 @@ class AfdAsyncSession(FFNExecutionSession):
             self._check_dispatch_status(p)
         else:
             torch.npu.current_stream(self.device).wait_event(p.inputs_ready)
+        log_cam_op_values(
+            "afd_async_combine_recv_arch35",
+            "inputs",
+            task_info=p.task,
+            combined_x=p.output,
+            stage=stage,
+        )
         self.ops.afd_async_combine_recv_arch35(
             o.payload,
             p.task,
@@ -305,8 +339,12 @@ class AfdAsyncSession(FFNExecutionSession):
                 f"AFD_ASYNC CombineRecv failed on rank {self.topology.world_rank}, "
                 f"layer {p.context.metadata.layer_idx}: {recv_status}"
             )
+        combined = p.output[: p.rows]
+        log_cam_op_values(
+            "afd_async_combine_recv_arch35", "outputs", combined_x=combined
+        )
         self.pending = None
-        return p.output[: p.rows]
+        return combined
 
     def _check_dispatch_status(self, pending: SourceRound) -> None:
         rank = self.topology.world_rank
@@ -364,6 +402,12 @@ class AfdAsyncSession(FFNExecutionSession):
                     raise TimeoutError(
                         "AFD_ASYNC timed out waiting for an FFN transaction"
                     )
+        log_cam_op_values(
+            "afd_async_dispatch_recv_arch35",
+            "inputs",
+            active=o.active,
+            execution_state=o.execution_state,
+        )
         self.ops.afd_async_dispatch_recv_arch35(
             o.payload,
             o.context,
@@ -418,6 +462,14 @@ class AfdAsyncSession(FFNExecutionSession):
         self.current_slice = AFDTransferContext(
             metadata, AfdAsyncSlice(tx[1], tx[7], groups)
         )
+        log_cam_op_values(
+            "afd_async_dispatch_recv_arch35",
+            "outputs",
+            transaction=tx[1],
+            slice_index=tx[7],
+            valid_rows=header[7],
+            physical_rows=header[8],
+        )
         return AFDA2FTransferPayload(o.recv_x[: header[8]], self.current_slice)
 
     def result_buffer(self, context: AFDTransferContext) -> torch.Tensor:
@@ -443,6 +495,13 @@ class AfdAsyncSession(FFNExecutionSession):
         if not result.is_set_to(target):
             target.copy_(result)
         o.computeReady()
+        log_cam_op_values(
+            "afd_async_combine_send_arch35",
+            "inputs",
+            combine_x=target,
+            transaction=context.states.transaction,
+            slice_index=context.states.index,
+        )
         self.ops.afd_async_combine_send_arch35(
             o.combine_x,
             o.recv_src_metadata,
