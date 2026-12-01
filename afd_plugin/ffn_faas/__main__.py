@@ -34,7 +34,7 @@ def create_parser(adapter: FFNPlatformAdapter) -> argparse.ArgumentParser:
     parser.add_argument(
         "--receiver-shutdown-timeout",
         type=float,
-        default=5.0,
+        default=parser.get_default("receiver_shutdown_timeout"),
         help="seconds to join the standalone receiver before process isolation",
     )
     parser.add_argument("--status-host", default="127.0.0.1")
