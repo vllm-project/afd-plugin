@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -17,6 +19,7 @@ from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import (
     DecoderReplayInputs,
     DecoderReplayState,
+    _DecoderReplayPlan,
 )
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -26,6 +29,98 @@ if TYPE_CHECKING:
 
 
 class AFDDeepseekV41ReplayState(DecoderReplayState):
+    # Set only on DBO stages, indexed by persistent request slot. Both stages
+    # use the scheduler step's suffix, even if one contains only its prefix.
+    parent_starts = None
+    global_kept = None
+
+    def stage_replay_starts(self, batch):
+        """Absolute suffix start per request slot, shared by both microbatches."""
+        n = batch.num_reqs
+        reqs = batch.idx_mapping_np[:n]
+        trim = (
+            batch.is_prefilling_np[:n]
+            & ~self.keeps_rows[reqs]
+            & (batch.num_scheduled_tokens[:n] > self.layers.window)
+        )
+        starts = np.zeros_like(self.keeps_rows, dtype=np.int32)
+        starts[reqs] = np.where(trim, batch.seq_lens_np[:n] - self.layers.window, 0)
+        return starts
+
+    def _build_replay_plan(self, inputs):
+        if self.parent_starts is None or inputs.batch.is_dummy:
+            return super()._build_replay_plan(inputs)
+
+        def retained(batch):
+            n = batch.num_reqs
+            starts = self.parent_starts[batch.idx_mapping_np[:n]]
+            lens = np.diff(batch.query_start_loc_np[: n + 1])
+            return np.clip(batch.seq_lens_np[:n] - starts, 0, lens), starts
+
+        local_kept, self._local_starts = retained(inputs.batch)
+        pcp = inputs.pcp_context
+        batch = inputs.batch if pcp is None else pcp.global_batch
+        self.global_kept, _ = retained(batch)
+        compact = bool(self.parent_starts[batch.idx_mapping_np[: batch.num_reqs]].any())
+        return _DecoderReplayPlan(
+            kept_lens=local_kept,
+            replay_inputs=inputs,
+            num_tokens=min(
+                int(self.global_kept.sum()), inputs.batch.num_tokens_after_padding
+            )
+            if compact
+            else inputs.batch.num_tokens_after_padding,
+            requires_compaction=compact,
+            uses_pcp_replay=pcp is not None and compact,
+        )
+
+    def _gather(self, inputs, *, warmup=False):
+        if not warmup and self.parent_starts is not None:
+            n = inputs.batch.num_reqs
+            self._pcp_replay_start.np[:n] = self._local_starts
+            self._pcp_replay_start.copy_to_gpu(n)
+            inputs = replace(
+                inputs,
+                encoder_replay_start=torch.maximum(
+                    inputs.encoder_replay_start[:n], self._pcp_replay_start.gpu[:n]
+                ),
+            )
+        super()._gather(inputs, warmup=warmup)
+
+    def _build_replay_pcp_context(self, inputs, global_kept_lens):
+        if self.parent_starts is not None:
+            global_kept_lens = self.global_kept
+        return super()._build_replay_pcp_context(inputs, global_kept_lens)
+
+    @contextmanager
+    def forward_context(self):
+        from vllm.forward_context import get_forward_context
+        from vllm.v1.worker import ubatching
+
+        outer = get_forward_context()
+        with super().forward_context():
+            inner = get_forward_context()
+            inner.additional_kwargs["afd_valid_rows"] = self.num_actual_tokens
+            inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
+                "afd_metadata"
+            ]
+            inner.no_compile_layers = outer.no_compile_layers
+            if not ubatching.dbo_enabled():
+                yield
+                return
+            idx = ubatching.dbo_current_ubatch_id()
+            inner.ubatch_idx = idx
+            inner.additional_kwargs.update(
+                ubatch_idx=idx, dbo_enabled=True, num_ubatches=2
+            )
+            # Native yield restores the stage's saved context on each handoff.
+            stage = ubatching._CURRENT_CONTEXTS[idx]
+            stage.forward_context = inner
+            try:
+                yield
+            finally:
+                stage.forward_context = outer
+
     # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # models/deepseek_v41/decoder_replay_state.py::DecoderReplayState.prepare.
     # Patch reason: native replay skips async DP or performs a DP all-reduce;
@@ -40,6 +135,7 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         *,
         for_capture: bool = False,
     ) -> None:
+        self.empty_tail = False
         self.layers.rows = None
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
@@ -57,6 +153,14 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         )
         self.num_tokens = plan.num_tokens
         if plan.requires_compaction:
+            if self.num_tokens == 0:
+                self.empty_tail = True
+                return
+            if (
+                getattr(inputs, "metadata_producer_stream", None) is not None
+                and plan.uses_pcp_replay
+            ):
+                torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
             self._prepare_compact_replay(inputs, plan)
         # ### PATCH END: independent AFD replay batch
 
@@ -96,10 +200,12 @@ class AFDDeepseekV41ModelState(EngramModelState):
         depth = model.token_lookback_depth
         self.lookback_token_ids = None
         self._cg_mode = None
-        if depth > 0:
+        self._valid_rows = None
+        if depth > 0 or vllm_config.parallel_config.prefill_context_parallel_size > 1:
             model.register_forward_pre_hook(
                 self._prepare_engram_before_forward, with_kwargs=True
             )
+        if depth > 0:
             self.lookback_token_ids = torch.full(
                 (self.max_num_reqs, depth), -1, dtype=torch.int32, device=device
             )
@@ -112,3 +218,17 @@ class AFDDeepseekV41ModelState(EngramModelState):
                         1, dtype=torch.int32, device=device
                     ),
                 }
+
+    def prepare_engram_inputs(self, input_batch, req_states):
+        self._valid_rows = input_batch.num_tokens
+        return super().prepare_engram_inputs(input_batch, req_states)
+
+    def _prepare_engram_before_forward(self, model, args, kwargs):
+        from vllm.forward_context import get_forward_context
+
+        if self.pcp_manager is not None and self._valid_rows is not None:
+            get_forward_context().additional_kwargs.setdefault(
+                "afd_valid_rows", self._valid_rows
+            )
+            self._valid_rows = None
+        super()._prepare_engram_before_forward(model, args, kwargs)

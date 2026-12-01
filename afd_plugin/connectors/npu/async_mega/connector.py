@@ -24,6 +24,7 @@ from afd_plugin.distributed.afd_process_group import (
     DefaultProcessGroupSwitcher,
     init_afd_process_group,
 )
+from afd_plugin.validation import is_v41_mega_attention
 
 from .mega_startup import agree_layer_selection
 from .mega_weights import pack_layer_weights
@@ -95,14 +96,17 @@ def validate_mega_config(
         raise ValueError(f"Invalid Mega split geometry: A={attn}, F={ffn}, E={experts}")
     p = config.parallel_config
     if (
-        p.data_parallel_size * p.tensor_parallel_size
+        p.data_parallel_size * p.tensor_parallel_size * p.prefill_context_parallel_size
         != (attn if afd.role == "attention" else ffn)
         or (
             p.pipeline_parallel_size,
-            p.prefill_context_parallel_size,
             p.decode_context_parallel_size,
         )
-        != (1, 1, 1)
+        != (1, 1)
+        or (
+            p.prefill_context_parallel_size != 1
+            and not is_v41_mega_attention(config, afd)
+        )
         or (
             afd.role == "ffn"
             and (not p.enable_expert_parallel or p.use_sequence_parallel_moe)
@@ -117,7 +121,7 @@ def validate_mega_config(
         )
     ):
         raise ValueError(
-            "Mega requires role DP * TP equal to its rank count, PP/CP=1, "
+            "Mega requires role DP * TP * PCP equal to its rank count, PP/DCP=1, "
             "TP-aligned Attention token capacity and static FFN EP without SP"
         )
     if (p.enable_dbo or p.use_ubatching) and (
@@ -237,12 +241,12 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             # FFN TP can differ from Attention TP. Share actual widths and check
             # all explicit declarations before anyone enters buffer collectives.
             attention = self.afd_config.role == "attention"
+            parallel = self.vllm_config.parallel_config
             width = (
-                self.vllm_config.parallel_config.tensor_parallel_size
+                parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
                 if attention
                 else 0
             )
-            parallel = self.vllm_config.parallel_config
             dbo = attention and (parallel.enable_dbo or parallel.use_ubatching)
             store.set(
                 f"tp/{self.world_rank}",
@@ -252,15 +256,19 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 tuple(map(int, store.get(f"tp/{i}").split()))
                 for i in range(self.attn_size + self.ffn_size)
             ]
-            self.attn_tp = widths[0][0]
+            self.attn_ranks_per_dp = widths[0][0]
             if (
-                self.attn_size % self.attn_tp
+                self.attn_size % self.attn_ranks_per_dp
                 or any(
-                    actual != self.attn_tp for actual, _, _ in widths[: self.attn_size]
+                    actual != self.attn_ranks_per_dp
+                    for actual, _, _ in widths[: self.attn_size]
                 )
-                or any(declared not in (0, self.attn_tp) for _, declared, _ in widths)
+                or any(
+                    declared not in (0, self.attn_ranks_per_dp)
+                    for _, declared, _ in widths
+                )
             ):
-                raise ValueError("Inconsistent Attention TP / attn_ranks_per_dp")
+                raise ValueError("Inconsistent Attention TP * PCP / attn_ranks_per_dp")
             use_ubatching = widths[0][2]
             if any(dbo != use_ubatching for _, _, dbo in widths[: self.attn_size]):
                 raise ValueError("All Attention ranks must agree on Mega ubatching")
@@ -271,7 +279,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                     f"capacity/{self.role_rank}",
                     str(
                         self.vllm_config.scheduler_config.max_num_batched_tokens
-                        // self.attn_tp
+                        // parallel.tensor_parallel_size
                     ),
                 )
             capacity = max(
@@ -292,7 +300,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                     model.hidden_size,
                     model.intermediate_size,
                     model.top_k,
-                    attn_ranks_per_dp=self.attn_tp,
+                    attn_ranks_per_dp=self.attn_ranks_per_dp,
                     shared_experts=0,
                     combine_quant_mode=0,
                     activation_parameters=model.activation_parameters,
@@ -334,7 +342,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             overlapping = dbo_enabled()
             if overlapping:
                 dbo_maybe_run_recv_hook()
-            dp = self.role_rank // self.attn_tp
+            dp = self.role_rank // self.attn_ranks_per_dp
             members = self.dp_members(dp)
             layer_slot = self.layer_slots[context.metadata.layer_idx]
             sequence = self.ops.split_sequence(lane.sequence + 1)
@@ -354,8 +362,8 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 dbo_register_recv_hook(lambda: self._receive(stage))
 
     def dp_members(self, dp: int) -> list[int]:
-        start = dp * self.attn_tp
-        return list(range(start, start + self.attn_tp))
+        start = dp * self.attn_ranks_per_dp
+        return list(range(start, start + self.attn_ranks_per_dp))
 
     def _receive(self, ubatch_idx: int) -> torch.Tensor:
         if not 0 <= ubatch_idx < self.num_ubatches:

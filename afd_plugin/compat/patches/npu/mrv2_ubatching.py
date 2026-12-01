@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from afd_plugin.validation import is_v41_mega_attention
 
 if TYPE_CHECKING:
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
@@ -132,7 +133,15 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             parallel.data_parallel_size <= 1 and not is_afd_async_dp(vllm_config)
         ):
             return None
-        return NPUUBatchRunner(
+        afd = parse_afd_config(vllm_config)
+        runner_cls = NPUUBatchRunner
+        if is_v41_mega_attention(vllm_config, afd):
+            from afd_plugin.v1.worker.npu.deepseek_v41_ubatch import (
+                DeepseekV41UBatchRunner,
+            )
+
+            runner_cls = DeepseekV41UBatchRunner
+        return runner_cls(
             vllm_config,
             device,
             model_state,
@@ -140,7 +149,7 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             kv_cache_config,
             max_num_reqs,
             kernel_block_sizes=runner.kernel_block_sizes,
-            timeout_s=parse_afd_config(vllm_config).afd_process_group_timeout_s,
+            timeout_s=afd.afd_process_group_timeout_s,
         )
         # ### PATCH END: AFD NPU constructor dispatch.
 

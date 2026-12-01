@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Role/loader/protocol contracts for V4.1; hardware arithmetic is not tested."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -143,8 +145,8 @@ def test_native_loader_receives_original_names_and_tensor_objects(contract, role
         ("prefill_context_parallel_size", 2, "PCP1"),
     ],
 )
-def test_initial_execution_scope_is_explicit(contract, field, value, match):
-    config = config_for_role(small=True)
+def test_ffn_execution_scope_is_explicit(contract, field, value, match):
+    config = config_for_role("ffn", small=True)
     setattr(config.parallel_config, field, value)
     with pytest.raises(ValueError, match=match):
         contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
@@ -221,3 +223,35 @@ def test_v41_decoder_passes_token_ids_and_router_input_to_mega(contract, monkeyp
     gate_input = hidden.float() + 3
     output = layer.mlp(hidden, input_ids=ids, hidden_states_fp32=gate_input)
     torch.testing.assert_close(output, gate_input.to(hidden.dtype) * 2 + ids[:, None])
+
+
+@pytest.mark.parametrize("valid", [0, 2])
+def test_pcp_gate_sends_only_valid_rows_and_restores_physical_shape(
+    contract, monkeypatch, valid
+):
+    config = config_for_role(small=True)
+    config.parallel_config.prefill_context_parallel_size = 2
+    ctx = SimpleNamespace(additional_kwargs={"afd_valid_rows": valid})
+    monkeypatch.setattr(
+        contract.native, "get_forward_context", lambda: ctx, raising=False
+    )
+    sent = []
+
+    class Experts(torch.nn.Module):
+        def forward(self, hidden, *, router_logits, input_ids, **kwargs):
+            sent.append((len(hidden), len(router_logits), input_ids.tolist()))
+            return hidden + 1
+
+    monkeypatch.setattr(contract.adapter, "build_expert", lambda *a, **kw: Experts())
+    gate = contract.adapter.AFDDeepseekV41AttentionGateRemoteMoE(
+        config=config.model_config.hf_config,
+        layer_idx=0,
+        prefix="mlp",
+        vllm_config=config,
+    )
+    hidden = torch.arange(24).reshape(3, 8).float()
+    output = gate(hidden, input_ids=torch.arange(3), hidden_states_fp32=hidden)
+    assert sent == [(valid, valid, list(range(valid)))]
+    assert output.shape == hidden.shape
+    torch.testing.assert_close(output[:valid], hidden[:valid] + 1)
+    assert not output[valid:].count_nonzero()

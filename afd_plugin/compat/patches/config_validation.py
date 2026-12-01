@@ -12,6 +12,7 @@ worker when ``worker_cls`` was left as ``"auto"``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 import vllm.config.vllm as config_module
@@ -23,6 +24,7 @@ from afd_plugin.compat.vllm import (
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.validation import (
     afd_worker_qualname_for_platform_default,
+    is_v41_mega_attention,
 )
 
 if TYPE_CHECKING:
@@ -136,6 +138,33 @@ def __post_init__(self):
     # ### PATCH START: AFD child-process Ascend config ordering
     is_afd_npu = _apply_afd_npu_config_patches(self)
     # ### PATCH END: AFD child-process Ascend config ordering
+
+    with ExitStack() as stack:
+        if (
+            is_afd_npu
+            and self.parallel_config.use_ubatching
+            and is_v41_mega_attention(self, parse_optional_afd_config(self))
+        ):
+            from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+
+            def resolve_engram():
+                from vllm.config import EngramConfig
+
+                child = v41_single_batch_config(self)
+                # Ascend supplies this default later via a class-level call.
+                if child.engram_config is None and getattr(
+                    child.model_config.hf_text_config, "engram_layer_ids", None
+                ):
+                    child.engram_config = EngramConfig()
+                type(self)._resolve_and_verify_engram_config(child)
+                self.engram_config = child.engram_config
+
+            self._resolve_and_verify_engram_config = resolve_engram
+            stack.callback(delattr, self, "_resolve_and_verify_engram_config")
+        return _validate_backend(self, is_afd_npu)
+
+
+def _validate_backend(self, is_afd_npu):
     if not _should_relax_vllm_config_backend(self):
         return _original_vllm_config_post_init(self)
 

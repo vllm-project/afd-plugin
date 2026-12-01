@@ -14,7 +14,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from afd_plugin.validation import validate_npu_model_runner_v2_config
+from afd_plugin.config import MEGA_CONNECTOR
+from afd_plugin.validation import (
+    is_v41_mega_attention,
+    validate_npu_model_runner_v2_config,
+)
 from tests.unit.fakes.vllm_config import npu_async_cam_target_graph_config
 
 
@@ -42,6 +46,7 @@ def validate(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
     ns = dict(
         timedelta=timedelta,
+        is_v41_mega_attention=is_v41_mega_attention,
         torch=SimpleNamespace(bfloat16="bf16"),
     )
     exec(compile(tree, str(path), "exec"), ns)
@@ -67,15 +72,15 @@ def validate(monkeypatch):
         (768, 1, "ffn", 1, False),
     ],
 )
-@pytest.mark.parametrize("tp", [1, 2])
-def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp):
+@pytest.mark.parametrize("tp, pcp", [(1, 1), (2, 1), (1, 2)])
+def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp, pcp):
     obj = SimpleNamespace
     model = obj(num_experts=256)
     parallel = obj(
         data_parallel_size=dp,
         tensor_parallel_size=tp,
         pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
+        prefill_context_parallel_size=pcp,
         decode_context_parallel_size=1,
         enable_expert_parallel=True,
         expert_placement_strategy="linear",
@@ -87,7 +92,11 @@ def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp):
         use_ubatching=False,
     )
     config = obj(
-        model_config=obj(dtype="bf16", enforce_eager=True),
+        model_config=obj(
+            dtype="bf16",
+            enforce_eager=True,
+            hf_text_config=obj(model_type="deepseek_v41"),
+        ),
         scheduler_config=obj(max_num_batched_tokens=1024),
         additional_config={},
         parallel_config=parallel,
@@ -95,20 +104,22 @@ def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp):
         speculative_config=None,
     )
     afd = obj(
+        connector=MEGA_CONNECTOR,
         role=role,
         num_attention_ranks=a,
         num_ffn_ranks=f,
         async_dp=True,
         compute_gate_on_attention=True,
     )
-    if tp == 2:
+    if tp == 2 or pcp == 2:
         valid = (
             a > 0
             and f > 0
             and 256 % f == 0
             and a + f <= 768
             and (a + f) * (256 // f) <= 16384
-            and dp * tp == (a if role == "attention" else f)
+            and (pcp == 1 or role == "attention")
+            and dp * tp * pcp == (a if role == "attention" else f)
         )
     if valid:
         validate(config, afd, model)
@@ -182,7 +193,7 @@ def test_both_ubatches_share_one_window_and_one_sequence_ring(connector_class):
 
     for i in range(6):
         rank = connector()
-        rank.role_rank, rank.attn_tp = i, 2
+        rank.role_rank, rank.attn_ranks_per_dp = i, 2
         rank.layer_slots = {2: 0, 7: 1}
         rank.num_ubatches = 2
         rank.ubatch_tickets = [None, None]

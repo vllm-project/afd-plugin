@@ -2,12 +2,16 @@
 
 This branch targets text-only DeepSeek V4.1 Flash on A5 with
 `CAMAsyncMegaAFDConnector`, vLLM 0.34.0 and vLLM-Ascend `7dcdb690`.
-Use eager execution, TP1/PP1/PCP1/DCP1, static FFN EP and a single ubatch.
+Use eager execution, TP1/PP1/DCP1 and static FFN EP. Attention supports
+`--enable-dbo` with two microbatches, `--swa-bounded-replay` and prefill CP.
+Run FFN with PCP1 and DBO disabled.
 Build the split operators with `AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=950 python3 -m pip install --no-deps --no-build-isolation .`.
 Use `--tokenizer-mode deepseek_v41 --quantization deepseek_v4_fp8 --dtype bfloat16`.
 For shared Engram tables use `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`. Set `afd.async=true`,
 `compute_gate_on_attention=true`, `enable_fused_mc2=0`, and
-`connector_extra_config={"attn_ranks_per_dp":1}` on both roles.
+set `attn_ranks_per_dp` in both roles' connector extra config to the Attention
+PCP size. For example, Attention DP2/PCP2 uses four Attention ranks and
+`attn_ranks_per_dp=2`.
 The FFN operator selects the ready DP and layer on device.
 See the [Mega runtime configuration](../../../../docs/npu/MEGA_EAGER.md).
 

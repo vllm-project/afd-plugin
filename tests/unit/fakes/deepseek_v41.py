@@ -303,6 +303,7 @@ def load_replay(monkeypatch):
         "vllm_ascend.models.deepseek_v41.decoder_replay_state",
         DecoderReplayInputs=SimpleNamespace,
         DecoderReplayState=ReplayState,
+        _DecoderReplayPlan=SimpleNamespace,
     )
     stub(
         "vllm_ascend.models.deepseek_v41.engram.model_state",
