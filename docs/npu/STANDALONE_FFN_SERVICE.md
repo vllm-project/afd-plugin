@@ -97,7 +97,10 @@ mapping or `ASCEND_RT_VISIBLE_DEVICES` plus the launcher's `LOCAL_RANK`.
 
 The external launcher's `WORLD_SIZE`, `--data-parallel-size` and
 `additional_config.afd.num_ffn_ranks` must agree. An omitted
-`--data-parallel-rank` is taken from `RANK`; an explicit value must match it.
+`--data-parallel-rank` is taken from `RANK` in multi-rank worlds; an explicit
+value must match it. A one-rank world leaves vLLM's DP rank unset: vLLM reads a
+non-None DP rank as external load balancing and rejects `--data-parallel-size
+1` there, while the F-only rank stays a launcher coordinate.
 The executor defaults to `external_launcher` because torchrun already owns
 these processes. Set `VLLM_USE_V2_MODEL_RUNNER=1` as on A. All other engine
 options retain upstream defaults; the example explicitly selects the qualified
