@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from afd_plugin.ffn_faas.platforms.npu.model import CAMRoutedModel
 from tests.unit.fakes.ffn_faas import MetadataModelAdapter
@@ -30,3 +34,101 @@ def test_resource_rejects_incompatible_f_topology_before_native_loading(
 ):
     with pytest.raises(ValueError):
         CAMRoutedModel(MetadataModelAdapter(tmp_path), ffn_ranks=world, ffn_rank=rank)
+
+
+@dataclass(frozen=True)
+class _BundleAdapter:
+    """Adapter facts for bundle export, without any native loading."""
+
+    layer_indices: tuple[int, ...]
+    routed_scaling_factor: float
+    num_experts: int = 4
+
+    def estimated_parameter_bytes(self, local_experts: int) -> int:
+        return 1024 * local_experts
+
+
+def _bf16_routed(
+    num_experts: int = 2, hidden: int = 8, intermediate: int = 16
+) -> SimpleNamespace:
+    # Bundle contract shapes: w13=[E, H, 2I], w2=[E, I, H].
+    return SimpleNamespace(
+        w13_weight=torch.zeros(
+            num_experts, hidden, 2 * intermediate, dtype=torch.bfloat16
+        ),
+        w2_weight=torch.zeros(num_experts, intermediate, hidden, dtype=torch.bfloat16),
+        activation=SimpleNamespace(value="silu"),
+        dynamic_eplb=False,
+    )
+
+
+def _moe_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        swiglu_limit=10.0,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        activation_situ_beta=None,
+        activation_situ_linear_beta=None,
+    )
+
+
+def _loaded_bundle_model(
+    routed, owner_adapter: _BundleAdapter
+) -> CAMRoutedModel:
+    """A model whose owner already holds ``routed``, as after load()."""
+    model = CAMRoutedModel(owner_adapter, ffn_ranks=2, ffn_rank=1)
+    model._owner = SimpleNamespace(routed_experts=lambda layer_index: routed)
+    model._loaded = True
+    return model
+
+
+def test_bundle_export_reads_nested_native_experts():
+    """Loaded BF16 routed experts export through the producer contract.
+
+    The producer reads ``moe.experts.routed_experts`` and
+    ``moe.experts.moe_config``, so the FaaS adapter must wrap its native
+    owner in exactly that nesting; a flat namespace cannot be exported.
+    """
+    routed = _bf16_routed()
+    routed.moe_config = _moe_config()
+    model = _loaded_bundle_model(
+        routed, _BundleAdapter(layer_indices=(2, 7), routed_scaling_factor=1.5)
+    )
+    bundles = model.get_expert_weight_bundles()
+    assert tuple(sorted(bundles)) == (2, 7)
+    for layer, bundle in bundles.items():
+        assert bundle.layer_idx == layer
+        assert bundle.quant_format == "BF16"
+        # Golden evidence keeps the original loaded tensor references.
+        assert bundle.w13 is routed.w13_weight
+        assert bundle.w2 is routed.w2_weight
+        assert bundle.w13_scale is None and bundle.w2_scale is None
+        assert bundle.geometry() == (2, 8, 16)
+        assert bundle.activation == "silu"
+        assert bundle.swiglu_limit == 10.0
+        assert bundle.swiglu_alpha is None and bundle.swiglu_beta is None
+        assert bundle.routed_scaling_factor == 1.5
+        assert bundle.shared_experts is False
+        assert bundle.dynamic_eplb is False
+
+
+def test_bundle_export_rejects_w4a8_with_producer_format_error():
+    """ModelSlim V4 W4A8 experts fail fast in the shared producer.
+
+    Fixing the export interface does not make FaaS W4A8 MegaFFN-capable:
+    the dynamic-quant layout is explicitly unsupported, with the producer's
+    format error instead of a silent reinterpretation.
+    """
+    routed = SimpleNamespace(
+        w13_weight=torch.zeros(2, 8, 32, dtype=torch.int32),
+        w2_weight=torch.zeros(2, 16, 8, dtype=torch.int32),
+        w13_weight_scale=torch.zeros(2, 8, 32, dtype=torch.int64),
+        w2_weight_scale=torch.zeros(2, 16, 8, dtype=torch.int64),
+        # Native RoutedExperts always carries moe_config (vLLM routed_experts).
+        moe_config=_moe_config(),
+    )
+    model = _loaded_bundle_model(
+        routed, _BundleAdapter(layer_indices=(2,), routed_scaling_factor=2.5)
+    )
+    with pytest.raises(ValueError, match="unsupported routed-expert format.*W4A8"):
+        model.get_expert_weight_bundles()

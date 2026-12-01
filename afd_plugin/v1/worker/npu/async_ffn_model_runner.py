@@ -146,16 +146,22 @@ class AsyncNPUFFNModelRunner:
                     ),
                 )
         self.model_memory_usage = profiler.consumed_memory
-        self._initialize_compute_backend()
+        # The FFN compute backend is NOT built here: a MegaFFN build failure
+        # must reach Attention through the FFNGraphPlan negotiation instead of
+        # aborting this worker before the plan exists (which would leave the
+        # A side waiting until rendezvous timeout). The build runs inside the
+        # startup-negotiation try of initialize_afd_connector(), still before
+        # the formal connector initialization.
 
     def _initialize_compute_backend(self) -> None:
-        """Build the selected backend at model load, before CAM startup.
+        """Build the selected backend outside the vLLM serve startup flow.
 
-        MegaFFN builds here so a bad export or unsupported weight format fails
-        at load, with the service retained for shutdown diagnostics. The
-        native backend deliberately builds later, inside the connector-startup
-        executor try, so its admission errors become the negotiated executor
-        error that every rank (including Attention) fails fast on.
+        vLLM serve never calls this: its build runs inside the startup-
+        negotiation try of initialize_afd_connector(), so a MegaFFN failure
+        reaches Attention as the negotiated FFNGraphPlan executor error
+        instead of dying here before the plan exists. Harnesses and the FaaS
+        attach path call this explicitly, before any CAM startup, and keep
+        the built service for diagnostics when it fails.
         """
         if self.afd_config.ffn_compute_backend == "native":
             return
@@ -198,9 +204,9 @@ class AsyncNPUFFNModelRunner:
         try:
             self.layer_ids = self._merged_layer_ids()
             if self._compute_backend is None:
-                # Native (or a MegaFFN load that never ran, e.g. FaaS attach)
-                # admits inside this try: failures become the negotiated
-                # executor error instead of hanging the Attention rendezvous.
+                # Both backends are built inside this try: a failure becomes
+                # the negotiated executor error that every rank, including
+                # Attention, fails fast on instead of hanging in rendezvous.
                 self._compute_backend = create_ffn_compute_backend(
                     self.afd_config, self.device, self.requested_mode
                 )
@@ -401,13 +407,27 @@ class AsyncNPUFFNModelRunner:
         self, *, retained_tensors: list[torch.Tensor] | None = None
     ) -> torch.Tensor:
         transaction = self._require_built_backend().execute_transaction(
-            retained_tensors=retained_tensors
+            retained_tensors=retained_tensors,
+            on_payload=(
+                None if retained_tensors is None else self._retain_capture_payload
+            ),
+            on_output=(
+                None if retained_tensors is None else self._retain_capture_output
+            ),
         )
         if retained_tensors is not None:
             # A partial capture may already reference the received device buffers.
             self._graph_payload = transaction.payload
             self._graph_output = transaction.output
         return transaction.output
+
+    def _retain_capture_payload(self, payload: "AFDA2FTransferPayload") -> None:
+        """Own the received payload before compute during a partial capture."""
+        self._graph_payload = payload
+
+    def _retain_capture_output(self, output: torch.Tensor) -> None:
+        """Own the compute result before Combine-Send during a partial capture."""
+        self._graph_output = output
 
     @property
     def needs_eager_fence(self) -> bool:

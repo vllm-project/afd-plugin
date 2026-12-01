@@ -13,6 +13,7 @@ internals and the runner holds no per-backend branches.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast
 
@@ -82,10 +83,11 @@ class FFNComputeBackend(Protocol):
     ) -> str:
         """Admit loaded weights and construct compute; return the signature.
 
-        Called inside the graph-startup executor try, so an exception becomes
-        the plan's executor error that every rank fails fast on during mode
-        negotiation. MegaFFN builds earlier, at model load; re-entry then only
-        revalidates the layer directory and returns the stored signature.
+        Called inside the graph-startup negotiation try, so an exception
+        becomes the plan's executor error that every rank fails fast on
+        during mode negotiation. An explicit assembly entry (harness or FaaS
+        attach) may pre-build; re-entry then only revalidates the layer
+        directory and returns the stored signature.
         """
         ...
 
@@ -98,9 +100,20 @@ class FFNComputeBackend(Protocol):
         ...
 
     def execute_transaction(
-        self, *, retained_tensors: list[torch.Tensor] | None = None
+        self,
+        *,
+        retained_tensors: list[torch.Tensor] | None = None,
+        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
-        """Run one A->F->A transaction and return output plus payload."""
+        """Run one A->F->A transaction and return output plus payload.
+
+        During partial graph capture the caller must own resources before the
+        matching kernel runs, so a failed capture leaves no dangling device
+        buffers: ``on_payload`` fires after Dispatch-Receive returns and
+        before compute; ``on_output`` fires after compute and before
+        Combine-Send. Both are capture-only and None on eager steps.
+        """
         ...
 
     def stop(self) -> None:
@@ -315,9 +328,14 @@ class MegaFFNServiceBackend:
         return self.execute_transaction().output
 
     def execute_transaction(
-        self, *, retained_tensors: list[torch.Tensor] | None = None
+        self,
+        *,
+        retained_tensors: list[torch.Tensor] | None = None,
+        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
-        del retained_tensors  # Service epochs are replayed, never captured.
+        del retained_tensors, on_payload, on_output  # Service epochs are
+        # replayed, never captured, and own dispatch/combine internally.
         try:
             return FFNTransaction(self._require_service().submit_service(), None)
         except Exception as exc:
@@ -471,13 +489,20 @@ class NativeCAMComputeBackend:
         return rank_ffn_output
 
     def execute_transaction(
-        self, *, retained_tensors: list[torch.Tensor] | None = None
+        self,
+        *,
+        retained_tensors: list[torch.Tensor] | None = None,
+        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         if self._mega_executor is not None:
             return FFNTransaction(self._mega_executor(), None)
         if self._layered_executor is None or self._connector is None:
             raise RuntimeError("FFN compute backend was not built")
         payload = self._connector.recv_attn_output()
+        if on_payload is not None:
+            # A partial capture may already reference the received buffers.
+            on_payload(payload)
         states = cast("AFDAsyncTransferState", payload.context.states)
         assert states.token_nums_rankid_layeridx is not None
         assert states.group_list is not None
@@ -489,6 +514,9 @@ class NativeCAMComputeBackend:
             states.token_nums_rankid_layeridx,
             retained_tensors=retained_tensors,
         )
+        if on_output is not None:
+            # The capture pool must own the result before Combine-Send runs.
+            on_output(output)
         self._connector.send_ffn_output(output, payload.context)
         return FFNTransaction(output, payload)
 

@@ -19,13 +19,8 @@ from blockrt.models.mega_ffn.cam_service import CamServiceConfig
 from ffn_test_support import mxfp8_reference as reference
 from ffn_test_support import windows as local
 from ffn_test_support.fixture import LOCAL_EXPERTS, TOPK, Geometry, source_fixture
-from ffn_test_support.service_local import (
-    Epoch,
-    merge_publications,
-    publish_epoch,
-    reset_scratch,
-    verify_epoch,
-)
+from ffn_test_support.dma_staging import publish_epoch, reset_scratch
+from ffn_test_support.service_local import Epoch, merge_publications, verify_epoch
 
 from afd_plugin.config import parse_afd_config
 from afd_plugin.connectors.npu.async_cam import (

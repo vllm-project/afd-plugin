@@ -286,8 +286,8 @@ def expert_weight_bundle(
         and w2.dtype == torch.uint8
         and w13_scale is not None
         and w2_scale is not None
-        and w13_scale.dtype == torch.uint8
-        and w2_scale.dtype == torch.uint8
+        and w13_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and w2_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
     ):
         quant_format = "MXFP4_E8M0"
         # Packed shapes cannot carry logical geometry; the routed owner holds
@@ -301,13 +301,19 @@ def expert_weight_bundle(
                 f"expert bundle layer {layer_idx}: packed MXFP4 experts require "
                 "routed hidden_size/intermediate_size_per_partition geometry"
             )
+        # E8M0 scales arrive either as raw uint8 codes or as torch's
+        # float8_e8m0fnu, whose bit pattern is the same exponent byte. Export
+        # the zero-copy byte view so every backend packer sees one canonical
+        # dtype; no scale value is converted or re-encoded here.
+        w13_scale = w13_scale.view(torch.uint8)
+        w2_scale = w2_scale.view(torch.uint8)
     else:
         raise ValueError(
             f"expert bundle layer {layer_idx}: unsupported routed-expert format "
             f"(w13={getattr(w13, 'dtype', None)}, w2={getattr(w2, 'dtype', None)}, "
             f"w13_scale={getattr(w13_scale, 'dtype', None)}, "
             f"w2_scale={getattr(w2_scale, 'dtype', None)}); expected BF16 matrices "
-            "or MXFP4 E8M0 uint8 weights with uint8 scales, not dynamic-quant "
+            "or MXFP4 E8M0 uint8 weights with uint8/E8M0 scales, not dynamic-quant "
             "W4A8/W8A8 layouts"
         )
     return ExpertWeightBundle(
@@ -396,38 +402,64 @@ def _validate_bundle(layer: int, bundle: ExpertWeightBundle) -> None:
             raise ValueError(
                 prefix + "MXFP4 requires hidden/intermediate divisible by 32"
             )
+        # vLLM-ascend keeps loaded MXFP4 experts either in ND or in the NZ
+        # (transposed, format-cast) layout its process_weights_after_loading
+        # produced, and MegaKernel's packer owns that layout contract.
+        # Validate the byte contract and the expert axis, not a dimension
+        # order the load pipeline is free to choose.
         expected = {
-            "w13": ((experts, 2 * intermediate, hidden // 2), torch.uint8),
-            "w2": ((experts, hidden, intermediate // 2), torch.uint8),
-            "w13_scale": ((experts, 2 * intermediate, hidden // 32), torch.uint8),
-            "w2_scale": ((experts, hidden, intermediate // 32), torch.uint8),
+            "w13": (experts, 3, torch.uint8),
+            "w2": (experts, 3, torch.uint8),
+            "w13_scale": (experts, None, torch.uint8),
+            "w2_scale": (experts, None, torch.uint8),
         }
+        for name, (experts_dim, rank, dtype) in expected.items():
+            tensor = getattr(bundle, name)
+            if tensor is None:
+                raise ValueError(prefix + f"missing {name}")
+            shape = tuple(tensor.shape)
+            if rank is not None and len(shape) != rank:
+                raise ValueError(
+                    prefix + f"{name} requires a rank-{rank} packed tensor, "
+                    f"got shape {shape}"
+                )
+            if shape[0] != experts_dim:
+                raise ValueError(
+                    prefix
+                    + f"{name} leads with {shape[0]} experts, "
+                    f"expected {experts_dim}"
+                )
+            if tensor.dtype != dtype:
+                raise ValueError(
+                    prefix + f"{name} requires {dtype}, got {tensor.dtype}"
+                )
     elif bundle.quant_format == "BF16":
         expected = {
             "w13": ((experts, hidden, 2 * intermediate), torch.bfloat16),
             "w2": ((experts, intermediate, hidden), torch.bfloat16),
-            "w13_scale": (None, None),
-            "w2_scale": (None, None),
+            "w13_scale": None,
+            "w2_scale": None,
         }
+        for name, expectation in expected.items():
+            tensor = getattr(bundle, name)
+            if expectation is None:
+                if tensor is not None:
+                    raise ValueError(prefix + f"{name} must be absent for BF16")
+                continue
+            shape, dtype = expectation
+            if tensor is None:
+                raise ValueError(prefix + f"missing {name}")
+            if tuple(tensor.shape) != shape:
+                raise ValueError(
+                    prefix
+                    + f"{name} requires shape {shape}, got {tuple(tensor.shape)}"
+                )
+            if tensor.dtype != dtype:
+                raise ValueError(
+                    prefix + f"{name} requires {dtype}, got {tensor.dtype}"
+                )
     else:
         raise ValueError(prefix + f"unknown quant format {bundle.quant_format!r}")
-    for name, (shape, dtype) in expected.items():
-        tensor = getattr(bundle, name)
-        if shape is None:
-            if tensor is not None:
-                raise ValueError(
-                    prefix + f"{name} must be absent for {bundle.quant_format}"
-                )
-            continue
-        if tensor is None:
-            raise ValueError(prefix + f"missing {name}")
-        if tuple(tensor.shape) != shape:
-            raise ValueError(
-                prefix
-                + f"{name} requires shape {shape}, got {tuple(tensor.shape)}"
-            )
-        if tensor.dtype != dtype:
-            raise ValueError(prefix + f"{name} requires {dtype}, got {tensor.dtype}")
     weights_and_scales = [
         tensor
         for name in ("w13", "w2", "w13_scale", "w2_scale")

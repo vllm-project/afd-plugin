@@ -557,16 +557,29 @@ open in [#88](https://github.com/JiusiServe/afd-plugin/issues/88) and
 
 ## Optional MegaFFN Service Graph binding
 
-`AsyncNPUFFNModelRunner.build_megaffn_service(owner, config, group_name,
-operator_library=...)` binds an external MegaKernel service runtime after model
-loading and before `initialize_afd_connector()`. The caller owns communication
-initialization and supplies the validated owner, layer directory and operator
-library; this is a programmatic integration point, not a new CLI backend.
+The MegaFFN compute backend lives behind the `FFNComputeBackend` factory
+(`afd_plugin/v1/worker/npu/ffn_compute_backend.py`), selected with
+`ffn_compute_backend=mega_ffn` next to the unchanged `native` backend. Both
+backends consume the model's standardized `ExpertWeightBundle` export and
+convert it with their own kernels; the runner holds no per-backend branches.
 
-The binding passes loaded BF16 W13/W2 matrices to MegaKernel's
-`build_service_weights`, which constructs its layer-major WeightBank. It requires
-Eager execution, static routed-only SwiGLU experts and no draft model. Shared
-experts, dynamic EPLB and unbound CAM Pull retirement are rejected.
+The MegaFFN backend builds inside the graph-startup negotiation try of
+`initialize_afd_connector()`, before formal connector initialization: the
+connector supplies a `MegaFFNServiceBinding` (communication windows, layer
+directory, group name, TopK and receive rank) through its
+`prepare_megaffn_service()` seam. A build failure becomes the negotiated
+`FFNGraphPlan.executor_error`, so every rank — including Attention — fails
+fast instead of waiting out the rendezvous timeout, and the failed backend
+retains its resources for shutdown diagnostics. A programmatic harness or the
+FaaS attach path may instead pre-build explicitly via
+`AsyncNPUFFNModelRunner._initialize_compute_backend()` before CAM startup;
+re-entry then only revalidates the layer directory.
+
+The build passes loaded BF16 W13/W2 matrices (or MXFP4 matrices with E8M0
+scales) to MegaKernel's `build_service_weights`, which constructs its
+layer-major WeightBank. It requires Eager execution, static routed-only SwiGLU
+experts and one shared limit across Target/Draft layers. Shared experts,
+dynamic EPLB and unbound CAM Pull retirement are rejected.
 
 Each F-side transaction calls `submit_service()` once. The service graph owns
 Poll, DispatchRecv, planning, quantization, expert compute and CombineSend;

@@ -36,7 +36,10 @@ def recv_packet(peer):
 def register():
     import torch
     from afd_plugin.connectors.factory import AFDConnectorFactory
-    from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
+    from afd_plugin.connectors.npu.async_cam import (
+        CAMAsyncAFDConnector,
+        MegaFFNServiceBinding,
+    )
     from afd_plugin.v1.worker.npu import ffn_worker
     from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
     from blockrt.models.mega_ffn.cam_service import CamServiceConfig
@@ -67,7 +70,9 @@ def register():
                                       max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,
                                       p_budget=16, d_budget=16, task_slots=192, block_dim=28,
                                       batch_strategy='budget', aicpu_core_counts=(2, 13, 13))
-            return self.owner, config, ''
+            return MegaFFNServiceBinding(owner=self.owner, config=config, group_name='',
+                                         num_topk=self.owner.cfg['num_topk'],
+                                         recv_rank=self.owner.cfg['recv_rank'], device=device)
 
         def init_afd_connector(self):
             if self.is_initialized:
@@ -146,18 +151,36 @@ def register():
             if rc:
                 raise RuntimeError(f"test-only execute timeout setup failed: {rc}")
             record('test_execute_timeout', seconds=1800)
+            # The backend build (and its binding) runs inside the startup
+            # negotiation of initialize_afd_connector; diagnostics follow it.
             super().load_model()
-            layers = self._service_runner.model.config.layer_ids
+
+        def initialize_afd_connector(self):
+            super().initialize_afd_connector()
+            # Production defers a build failure into the negotiated plan so
+            # Attention fails fast; this test must stop loudly with the real
+            # cause instead of stumbling over missing binding diagnostics.
+            plan = self.connector.graph_startup.plan
+            if plan is not None and plan.executor_error:
+                raise RuntimeError(
+                    f"FFN compute backend failed to build: {plan.executor_error}"
+                )
+            backend = self.compute_backend
+            layers = backend.layer_ids
             self.geometry = self.connector.geometry
             self.owner = self.connector.owner
-            for layer in self._get_mxfp_expert_layers().values():
-                e = layer.experts
-                record('expert_contract', dynamic_eplb=e.routed_experts.dynamic_eplb, shared=str(e._shared_experts), activation=str(e.routed_experts.activation), moe=str(e.moe_config))
-            for layer_id, layer in self._get_mxfp_expert_layers().items():
-                e = layer.experts.routed_experts
-                record('fp4_loaded', layer=layer_id, w13_shape=list(e.w13_weight.shape), dtype=str(e.w13_weight.dtype), scale_shape=list(e.w13_weight_scale.shape))
-            bank = self._service_runner.model.weights
-            record('fp8_bank', w13_shape=list(bank.w13.shape), w13_dtype=str(bank.w13.dtype), w2_shape=list(bank.w2.shape), scale_dtype=str(bank.w13_scale.dtype), swiglu_limit=self.model_config.hf_config.swiglu_limit)
+            for bundle in self.model.get_expert_weight_bundles().values():
+                record('expert_contract', dynamic_eplb=bundle.dynamic_eplb,
+                       shared=bundle.shared_experts, activation=bundle.activation,
+                       quant=bundle.quant_format, routed_scaling=bundle.routed_scaling_factor)
+            for layer_id, bundle in self.model.get_expert_weight_bundles().items():
+                record('fp4_loaded', layer=layer_id, w13_shape=list(bundle.w13.shape),
+                       dtype=str(bundle.w13.dtype),
+                       scale_shape=None if bundle.w13_scale is None else list(bundle.w13_scale.shape))
+            bank = backend.service_weights
+            record('fp8_bank', w13_shape=list(bank.w13.shape), w13_dtype=str(bank.w13.dtype),
+                   w2_shape=list(bank.w2.shape), scale_dtype=str(bank.w13_scale.dtype),
+                   swiglu_limit=self.model_config.hf_config.swiglu_limit)
             self.epoch = 0
             record('vllm_weights_loaded', model=type(self.model).__name__, layers=layers,
                    weight_groups=len(bank.group_keys), model_bytes=self.model_memory_usage)
@@ -208,7 +231,7 @@ def register():
                                capture / f'epoch-{self.epoch:06d}.pt')
                 send_packet(peer, dict(routes=routes.contiguous(), layer=request['layer'], epoch=self.epoch))
                 record('ffn_transaction', epoch=self.epoch, layer=request['layer'], tokens=len(x),
-                       lifecycle=self._service_runner.service_lifecycle())
+                       lifecycle=self.compute_backend.service_lifecycle())
                 return True
             except Exception as error:
                 send_packet(peer, dict(error=f'{type(error).__name__}: {error}'))
@@ -217,7 +240,8 @@ def register():
                 peer.close()
 
         def shutdown(self):
-            service = self._service_runner
+            backend = self.compute_backend
+            service = backend.service if backend is not None else None
             super().shutdown()
             if service is not None:
                 record('ffn_shutdown', lifecycle=service.service_lifecycle())

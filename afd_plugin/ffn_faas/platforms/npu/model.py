@@ -200,11 +200,14 @@ class CAMRoutedModel:
         return {
             layer_index: expert_weight_bundle(
                 layer_index,
+                # The producer reads moe.experts.{routed_experts, moe_config,
+                # _shared_experts}. FaaS constructs no shared experts.
                 SimpleNamespace(
-                    routed_experts=owner.routed_experts(layer_index),
-                    moe_config=owner.routed_experts(layer_index).moe_config,
-                    # FaaS constructs no shared experts; they are rejected.
-                    _shared_experts=None,
+                    experts=SimpleNamespace(
+                        routed_experts=owner.routed_experts(layer_index),
+                        moe_config=owner.routed_experts(layer_index).moe_config,
+                        _shared_experts=None,
+                    )
                 ),
                 routed_scaling_factor=self.adapter.routed_scaling_factor,
             )

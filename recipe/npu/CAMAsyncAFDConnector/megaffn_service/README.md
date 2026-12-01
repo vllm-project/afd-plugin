@@ -8,6 +8,9 @@ Attention、Router、权重加载、Quant、GMM 和 Persistent 执行均为真�
 
 ## 系统架构与接入位置
 
+装配链：**Loaded Model → ExpertWeightBundle → FFNComputeBackend 工厂 →
+Native / MegaFFN 后端 → MegaFfnRunner → WeightBank → Persistent**。
+
 ```mermaid
 flowchart TB
   HTTP[HTTP client] --> Scheduler[vLLM Scheduler / Attention ModelRunner V2]
@@ -17,11 +20,15 @@ flowchart TB
     CR[测试 CR: 每路结果加权合并 / H2D] --> Scheduler
   end
   subgraph FH[F Host]
-    Load[vLLM target / optional draft 权重加载] --> Convert[build_service_weights: FP4精确展开 / E8M0保留]
-    Convert --> Bank[Layer-major WeightBank / layer目录]
+    Load[Loaded Model: vLLM target / optional draft 权重加载]
+    Load --> Bundle[ExpertWeightBundle 统一导出 / 校验]
+    Bundle --> Factory["FFNComputeBackend 工厂 (ffn_compute_backend=native / mega_ffn)"]
+    Factory --> Native[Native 后端: Layered/MC2 GMM]
+    Factory --> Mega[MegaFFNServiceBackend: 绑定 / build_service_weights]
+    Mega --> Runner[MegaFfnRunner]
+    Runner --> Bank[ServiceWeightBank / layer目录]
+    Runner --> Persist[Persistent 服务图: 启动一次]
     RX[Socket接收 / H2D发布local-GM输入] --> Epoch[AsyncNPUFFNModelRunner: submit_service]
-    Bank --> Init[build_megaffn_service / Persistent启动一次]
-    Init --> Epoch
     Return[读取每路结果 D2H / Socket返回]
   end
   DS -->|Unix Socket| RX
@@ -33,19 +40,37 @@ flowchart TB
     Quant --> G1[GMM1 / SwiGLU Limit=10]
     G1 --> G2[GMM2] --> CS[local-GM CombineSend]
   end
+  Bank --> Poll
+  Persist --> Poll
   Epoch --> Poll
   CS --> Return
 ```
 
-- `afd_plugin/v1/worker/npu/async_ffn_model_runner.py`：`build_megaffn_service()`
-  收集 target/draft MoE 权重，建立一次 Service Graph；
+- `afd_plugin/v1/worker/npu/ffn_compute_backend.py`：`FFNComputeBackend` 工厂。
+  两个后端都只消费模型侧导出的 `ExpertWeightBundle`，各自用自己的算子换算，
+  Runner 不持有按后端分支的代码。
+- `afd_plugin/v1/worker/npu/async_ffn_model_runner.py`：MegaFFN 后端构建发生在
+  `initialize_afd_connector()` 的启动协商 try 内、正式 Connector 初始化之前；
+  构建失败作为 `FFNGraphPlan.executor_error` 协商给 A 侧 fail fast，
+  不再让 A 侧等待 rendezvous 超时；失败时保留已建资源用于诊断。
   `execute_connector_driven_step()` 提交完整事务；不在图外重复 DR/CS。
-- `tests/e2e/operators/vllm_service_mock.py`：只在显式测试插件中替换通信边界、
-  local-GM owner 初始化和输入发布；真实 vLLM CLI、Worker、模型加载保持。
+- vLLM Serve 走同一条共享装配链：`ffn_compute_backend` 同时覆盖 native 与
+  mega_ffn；FaaS 独立约束（见下），不与 Serve 共享准入结论。
+- **正式 CAM MegaFFN Binding 未实现**：MegaFFN 后端要求 Connector 提供
+  `MegaFFNServiceBinding`，当前正式连接器尚未提供该绑定；本配方的绑定由
+  `afd_service_mock` 测试连接器给出。正式跨卡 DR/CS 验收依赖其落地。
+- `tests/e2e/operators/vllm_service_mock.py`：测试插件只做 Socket/local-GM
+  通信绑定、输入发布与结果回读；计算后端选择、构建、生命周期全部沿用
+  正式 Runner 与 Backend 装配，插件不再决定计算后端。
 - MegaKernel `python/blockrt/models/mega_ffn/weight_loader.py`、`ffn_runtime.py`：
   权重转换/专家池及 Persistent 生命周期。跨 epoch 复用同一图和权重。
+- FaaS 边界：`afd_plugin/ffn_faas/platforms/npu/model.py` 复用同一 bundle
+  生产者导出已加载专家，但 ModelSlim V4 为 W4A8 动态量化布局，生产者
+  显式拒绝并报格式错误，因此 FaaS 当前仅保留 native layered 执行器；
+  修复 bundle 导出接口结构不等于宣布 FaaS W4A8 已支持 MegaFFN。
 - 本配方仍由 Host 每事务调用 `submit_service()` 并等待完成，
   不宣称 Device 永久自主接单，不使用 TopK=1 伪路由。
+  实卡回归均使用 Socket/local-GM 插桩，不属于正式跨卡通信验收。
 
 ## 配套版本
 
@@ -77,7 +102,8 @@ https://open.codehub.huawei.com/innersource/Computing_Technology_Innovation_Hub_
 
 这两个字段位于 `additional_config.afd`，默认计算后端为 `native`。
 当前只支持 MegaFFN Persistent，要求 async CAM、A 侧路由和 Eager。
-正式 Runner 负责加载权重、建图和生命周期；显式 `afd_service_mock` 测试插件
+权重加载、后端构建与生命周期由正式 Runner 经 `FFNComputeBackend` 工厂管理，
+构建在启动协商内完成；显式 `afd_service_mock` 测试插件
 仅提供 Socket/local-GM 通信绑定与测试观测，不再决定计算后端。
 未提供 MegaFFN 通信绑定时直接报错，不自动回退到原生 FFN。
 local-GM 插桩目前仅支持 MegaFFN；不能据此宣称原生后端已通过同一插桩验证。

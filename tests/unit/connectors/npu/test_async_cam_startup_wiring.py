@@ -1398,6 +1398,67 @@ def test_service_failure_is_not_followed_by_resource_release(service_runner):
     assert "close" not in events
 
 
+def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeypatch):
+    """A failed MegaFFN build reaches Attention as the negotiated FFN error.
+
+    The build runs inside the startup-negotiation try, so Attention fails
+    fast on the published executor error instead of waiting out the whole
+    rendezvous timeout, and the F side retains the backend for diagnostics.
+    """
+    from dataclasses import replace
+
+    _, _, module = modules
+    fake_megaffn_service(monkeypatch, [])  # Registers the blockrt stub imports.
+    afd_config = replace(
+        AFDConfig(),
+        ffn_compute_backend="mega_ffn",
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+    )
+    peers = startup_world(attn=1, ffn=1)
+    model = SimpleNamespace(
+        get_experts_layer_indices=lambda: (2,),
+        get_expert_weight_bundles=Mock(side_effect=ValueError("bundle export boom")),
+    )
+    connector = SimpleNamespace(
+        is_initialized=False,
+        graph_startup=peers[1],
+        ffn_session=FakeFFNSession,
+    )
+
+    def initialize():
+        connector.graph_startup.mode = resolve_ffn_mode(
+            [connector.graph_startup.plan]
+        )
+        connector.is_initialized = True
+
+    connector.init_afd_connector = initialize
+    runner = module.AsyncNPUFFNModelRunner.__new__(module.AsyncNPUFFNModelRunner)
+    runner.__dict__.update(
+        afd_config=afd_config,
+        model=model,
+        draft_model=None,
+        connector=connector,
+        requested_mode="eager",
+        device=SimpleNamespace(type="npu", index=0),
+        layer_ids=(),
+        _failure=None,
+        _is_shutdown=False,
+    )
+    with pytest.raises(ValueError, match="bundle export boom"):
+        runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.executor_error == "bundle export boom"
+    # Attention sees the same negotiated failure, not a rendezvous timeout.
+    with pytest.raises(RuntimeError, match="bundle export boom"):
+        peers[0].check_failure()
+    # The failed build is retained for diagnostics; nothing was released.
+    assert runner.compute_backend is not None
+    assert runner.compute_backend.signature is None
+    with pytest.raises(RuntimeError, match="startup retains resources"):
+        runner.shutdown()
+
+
 def test_service_drain_epoch_does_not_fence_persistent_daemon(
     service_runner, monkeypatch
 ):
