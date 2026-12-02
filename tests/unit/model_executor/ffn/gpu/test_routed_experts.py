@@ -295,7 +295,7 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
 
 
 class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
-    """A Humming kernel set to FP8 block-128 input that records its expert map."""
+    """A Humming kernel set to FP8 block-128 input that records its routes."""
 
     expects_unquantized_inputs = False
     # Humming derives the problem size from kernel metadata built on a GPU.
@@ -319,25 +319,24 @@ class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
-        self.inputs.append((global_num_experts, expert_map[topk_ids.long()].tolist()))
+        self.inputs.append((global_num_experts, expert_map, topk_ids.tolist()))
         output.zero_()
 
 
 @pytest.mark.parametrize(
-    ("num_experts", "takes_fp8"),
-    [(NUM_EXPERTS, True), (NUM_LOCAL_EXPERTS, False)],
+    "num_experts",
+    [NUM_EXPERTS, NUM_LOCAL_EXPERTS],
     ids=["experts-on-other-ranks", "every-expert-local"],
 )
-def test_humming_takes_fp8_rows_only_with_a_map_over_the_models_experts(
-    monkeypatch, num_experts, takes_fp8
+def test_humming_takes_fp8_rows_with_inactive_ids_and_no_expert_map(
+    monkeypatch, num_experts
 ):
-    """A Humming kernel gets FP8 rows with an expert map as long as the
-    model's expert count; when this rank holds every expert, it reports BF16
-    input only.
+    """A Humming kernel gets FP8 rows with -1 for inactive routes, no expert
+    map, and the model's expert count.
 
-    Why: Humming's FP8 permute asserts on a shorter map, and with every expert
-    local no id is left for inactive routes (Qwen3-30B-A3B-FP8, 2 FFN ranks,
-    failed on the first FP8 row before the map spanned 128 experts).
+    Why: Humming's FP8 permute asserts on any other count (Qwen3-30B-A3B-FP8,
+    2 FFN ranks, failed on the first FP8 row), and vLLM's permute places
+    negative ids after the local experts without a map.
     """
     monkeypatch.setattr(
         routed_experts, "VALIDATED_EXPERTS", {"humming": (RecordingHummingExperts,)}
@@ -355,9 +354,7 @@ def test_humming_takes_fp8_rows_only_with_a_map_over_the_models_experts(
     layer = _routed_experts(kernel, hidden=FP8_HIDDEN, num_experts=num_experts)
     experts = FFNRoutedExperts(_model(layer))
 
-    assert ("fp8_block128_fp32" in experts.spec.payload_formats) is takes_fp8
-    if not takes_fp8:
-        return
+    assert "fp8_block128_fp32" in experts.spec.payload_formats
     experts.reserve(max_rows=8, top_k=1)
     rows = RoutedRows(
         x=torch.zeros(3, FP8_HIDDEN).to(torch.float8_e4m3fn),
@@ -368,7 +365,7 @@ def test_humming_takes_fp8_rows_only_with_a_map_over_the_models_experts(
 
     experts.layer(MOE_LAYER)(rows, torch.empty(3, FP8_HIDDEN))
 
-    assert kernel.inputs == [(num_experts, [[0], [2], [-1]])]
+    assert kernel.inputs == [(num_experts, None, [[0], [2], [-1]])]
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):

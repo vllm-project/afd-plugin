@@ -42,7 +42,8 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
     (``FFNRoutedExperts``) and sends the weighted rows back just before that
     stage's next receive. vLLM still builds the model and loads and places
     the expert weights; its MoE layer forward (router, all-to-all) never
-    runs, so the P2P path's forward-context and DP metadata setup is skipped.
+    runs, so the P2P path's DP metadata setup is skipped; an empty forward
+    context is set for kernels that read it.
 
     The worker selects this runner for an ``AFDRoutedExpertsConnector``
     (DeepEP M2N).

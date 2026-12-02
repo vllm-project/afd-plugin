@@ -202,9 +202,10 @@ class _LayerKernel:
     hidden_size: int
     num_local_experts: int
     # [E_local + 1] int32: slot -> slot, and the extra slot E_local -> -1, so
-    # inactive routes read as experts held by another rank. Humming's map is
-    # as long as the model's expert count instead, with the same -1 tail.
-    local_map: torch.Tensor
+    # inactive routes read as experts held by another rank. None for Humming,
+    # whose permute takes -1 ids as they are and requires the model's count.
+    local_map: torch.Tensor | None
+    global_num_experts: int
     takes_fp8_input: bool
     takes_expert_counts: bool
     reduce: TopKWeightAndReduce
@@ -225,7 +226,7 @@ class _LayerKernel:
             n,
             k,
             top_k,
-            self.num_local_experts + 1,
+            self.global_num_experts,
             self.num_local_experts,
             None,
             self.activation,
@@ -285,18 +286,13 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         reduce = TopKWeightAndReduceContiguous()
     num_local_experts = routed_experts.local_num_experts
     device = routed_experts.w13_weight.device
-    takes_fp8_input = _takes_fp8_block128_input(fused_experts)
-    num_mapped_experts = num_local_experts + 1
     if isinstance(fused_experts, HummingExpertsBase):
-        # Humming's FP8 permute requires the map to span the model's experts.
-        # With every expert local there is no spare id for inactive routes, so
-        # that layout takes BF16 only until vLLM's permute accepts -1 ids.
-        if moe_config.num_experts > num_local_experts:
-            num_mapped_experts = moe_config.num_experts
-        else:
-            takes_fp8_input = False
-    local_map = torch.arange(num_mapped_experts, dtype=torch.int32, device=device)
-    local_map[num_local_experts:] = -1
+        local_map = None
+        global_num_experts = moe_config.num_experts
+    else:
+        global_num_experts = num_local_experts + 1
+        local_map = torch.arange(global_num_experts, dtype=torch.int32, device=device)
+        local_map[num_local_experts:] = -1
     return _LayerKernel(
         fused_experts=fused_experts,
         w1=triton_weight(routed_experts, "w13_weight"),
@@ -305,7 +301,8 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         hidden_size=moe_config.hidden_dim,
         num_local_experts=num_local_experts,
         local_map=local_map,
-        takes_fp8_input=takes_fp8_input,
+        global_num_experts=global_num_experts,
+        takes_fp8_input=_takes_fp8_block128_input(fused_experts),
         takes_expert_counts=isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS),
         reduce=reduce,
     )
@@ -443,7 +440,8 @@ class FFNRoutedExperts:
         # the "expert on another rank" case every EP-capable kernel skips.
         topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
         topk_ids.copy_(rows.topk_ids)
-        topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
+        if kernel.local_map is not None:
+            topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
         topk_weights = (
             rows.topk_weights
             if rows.topk_weights is not None
@@ -465,7 +463,7 @@ class FFNRoutedExperts:
                 rows.x,
                 topk_weights,
                 topk_ids,
-                kernel.local_map.numel(),
+                kernel.global_num_experts,
                 kernel.local_map,
                 False,
                 fused_experts.quant_config,
@@ -493,7 +491,7 @@ class FFNRoutedExperts:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=kernel.activation,
-            global_num_experts=kernel.local_map.numel(),
+            global_num_experts=kernel.global_num_experts,
             expert_map=kernel.local_map,
             a1q_scale=x_scale,
             a2_scale=fused_experts.a2_scale,
