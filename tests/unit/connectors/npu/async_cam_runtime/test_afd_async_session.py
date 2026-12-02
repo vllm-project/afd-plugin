@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """A rejected single-round send must surface before a blocking receive."""
 
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,13 +12,8 @@ import pytest
 from tests.unit.fakes.async_ffn import load_host_module
 
 
-@pytest.mark.parametrize(
-    ("sync_error", "message"),
-    [(None, "state=3, error=4, round=0"), (RuntimeError("507035"), "507035")],
-)
-def test_failed_single_round_reports_source_before_waiting_for_return(
-    sync_error, message, monkeypatch
-):
+@pytest.fixture
+def registered_runtime(monkeypatch):
     torch = pytest.importorskip("torch")
     from tests.unit.fakes.dp_metadata import DPMetadata
 
@@ -25,11 +21,25 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
         sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
     )
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
+    monkeypatch.setitem(
+        sys.modules, "vllm.logger", SimpleNamespace(init_logger=logging.getLogger)
+    )
+    load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.io_log")
     runtime = load_host_module(
         monkeypatch,
         "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
     )
+    return torch, runtime
 
+
+@pytest.mark.parametrize(
+    ("sync_error", "message"),
+    [(None, "state=3, error=4, round=0"), (RuntimeError("507035"), "507035")],
+)
+def test_failed_single_round_reports_source_before_waiting_for_return(
+    sync_error, message, registered_runtime
+):
+    torch, runtime = registered_runtime
     topology = SimpleNamespace(world_rank=3, attn_size=4)
     session = runtime.RegisteredBufferSession(None, topology, 4096, 6, 4096, 2, 16384)
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=7))
@@ -49,18 +59,10 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
 
 
 @pytest.mark.parametrize("layout", [None, SimpleNamespace(local_tokens=1, tp_size=2)])
-def test_registered_dispatch_rejects_missing_or_wrong_layout(layout, monkeypatch):
-    torch = pytest.importorskip("torch")
-    from tests.unit.fakes.dp_metadata import DPMetadata
-
-    monkeypatch.setitem(
-        sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
-    )
-    load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
-    runtime = load_host_module(
-        monkeypatch,
-        "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
-    )
+def test_registered_dispatch_rejects_missing_or_wrong_layout(
+    layout, registered_runtime
+):
+    torch, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(
         None, SimpleNamespace(attn_size=2), 4, 1, 32, 2, 64
     )
@@ -71,18 +73,8 @@ def test_registered_dispatch_rejects_missing_or_wrong_layout(layout, monkeypatch
         )
 
 
-def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch):
-    torch = pytest.importorskip("torch")
-    from tests.unit.fakes.dp_metadata import DPMetadata
-
-    monkeypatch.setitem(
-        sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
-    )
-    load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
-    runtime = load_host_module(
-        monkeypatch,
-        "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
-    )
+def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch, registered_runtime):
+    torch, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(
         None, SimpleNamespace(attn_size=2), 4, 1, 32, 2, 64
     )

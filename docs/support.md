@@ -31,7 +31,12 @@ qualify every model/topology combination on the current target.
 | Ascend V2 + `CAMAsyncAFDConnector` | Eager or native decode graph on Attention; layered FFN eager or FULL | Two native DBO microbatches on Attention, including DP1 and with FFN FULL; FFN stays outside the native DBO schedule | Experimental DeepSeek-V4 W4A8/W8A8 on A3/910C; `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`; PP/CP unsupported; plugin-owned async CAM ops required | The [0.34 A3 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651) covers DeepSeek-V4-Flash W4A8 cross-pod and interleaved Async CAM layouts and a DSpark PD Graph run. |
 | Ascend V2 + `CAMAsyncMegaAFDConnector` | Eager on both roles | Native DBO on Attention sharing one window per rank | Experimental DeepSeek-V4-Flash MXFP4 on Ascend A5; `async_dp=true`, `compute_gate_on_attention=true`, `enable_fused_mc2=0`, static EP, BF16 activations; bundled 950 Mega ops required | Host unit tests only on vLLM 0.34.0; A5 build, accuracy and E2E qualification remain pending. See [CAM async Mega guide](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md). |
 
-Async CAM supports DeepSeek-V4 with static EP, PP=PCP=DCP=1, Attention-local
+The Ascend 950 registered-buffer profile uses eager MRV2 on both roles, BF16
+dispatch with `dynamicQuant=0`, Attention DP2/TP2 and FFN EP4/TP1 with MXFP4
+experts. The [eight-device test](../tests/e2e/README.md#dsv4-flash-async-cam-on-ascend-950-local-8-npus)
+checks service readiness, concurrent answers and cleanup.
+
+On A3, Async CAM supports DeepSeek-V4 with static EP, PP=PCP=DCP=1, Attention-local
 SP, and Attention `enable_shared_expert_dp=true` with EP and TP > 1.
 DeepSeek-V2/V2-Lite and standard DeepSeek-V3.2 are unsupported by Async CAM;
 finegrained TP and native MTP/draft paths other than DeepSeek-V4 DSpark are
