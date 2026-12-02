@@ -75,7 +75,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-48 existing definitions: 38 CUDA and ten NPU. Stable node IDs and the 15
+64 existing definitions: 52 CUDA and 12 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -257,9 +257,9 @@ for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 1A1F, 2A1F and the local-only `afd-v2-graph-dbo-tp2`; its NPU selection
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
-cases each for DeepSeek and Qwen3 MoE, and a Qwen3 MoE standalone FFN service
-entry adds four. Unfiltered DeepSeek module collection
-includes its five DeepEP IDs even on NPU; NPU runs select the P2P entry or
+cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
+four each. Unfiltered DeepSeek module collection includes its nine DeepEP and
+FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each.
@@ -313,7 +313,7 @@ profiles check ten concurrent, nonempty, finished responses and service
 liveness; they do not check answer correctness. A5 keeps DBO off and still
 produces incorrect concurrent answers. A3 answer correctness remains
 unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
-the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-or-16-npus).
+the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 The async case retains its exact-answer check.
 
 CUDA DSV4 Flash has a separate suite in
