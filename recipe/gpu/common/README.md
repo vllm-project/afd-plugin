@@ -6,7 +6,7 @@ default layout and its `vllm serve` flags, and then hands over to
 [`afd_colocation.sh`](afd_colocation.sh). The launcher owns everything the
 recipes share: the placement (`LAYOUT` and `POD` to GPUs and data-parallel
 flags), the `afd` additional config, the decode-only benchmark hook, the
-override variables, and the two `vllm serve` processes.
+override variables, and the two role processes (see [FFN launch](#ffn-launch)).
 
 ## Writing a recipe
 
@@ -45,9 +45,10 @@ afd_colocation_serve "$@"
 The launcher always adds `--enable-expert-parallel`, `--trust-remote-code`,
 `--cpu-distributed-timeout-seconds 3600` and `afd_process_group_timeout_s:
 3600` (the roles can finish loading minutes apart). Its ports are fixed:
-`18000` Attention API, `18001` FFN (serves no requests), `6239` AFD
-rendezvous, `13345` and `13355` the Attention and FFN DP RPC ports across
-pods. The default launcher path assumes the recipe sits at
+`18000` Attention API, `18001` FFN (serves no requests; FFN service rank `r`
+uses `18001 + r`), `6239` AFD rendezvous, `6240` the FFN service's `torchrun`
+world, `13345` and `13355` the Attention and FFN DP RPC ports across pods. The
+default launcher path assumes the recipe sits at
 `recipe/gpu/<connector>/<model>/<stage>/`.
 
 ## Layout
@@ -85,16 +86,17 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `ATTN_TP` / `FFN_TP` | recipe | TP size of the Attention / FFN role. |
 | `CUDAGRAPH_CAPTURE_SIZES` | recipe | Ascending decode graph sizes (graph recipes). |
 | `AFD_CONNECTOR` | recipe | Connector class, for example `P2pNcclAFDConnector` to run an M2N recipe on NCCL P2P. |
-| `VLLM_ARGS` | empty | Extra `vllm serve` flags for both roles. |
-| `ATTN_ARGS` / `FFN_ARGS` | empty | Extra `vllm serve` flags for one role. |
+| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
+| `VLLM_ARGS` | empty | Extra engine flags for both roles. |
+| `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |
 | `DECODE_BENCH` | empty | `kv_connector_extra_config` JSON of the decode-only benchmark connector on Attention (`{}` is enough); see [`tools/benchmarks`](../../../tools/benchmarks/). |
 | `AFD_REPO` | current directory | Repository root that holds `tools/benchmarks` (with `DECODE_BENCH`). |
 | `HEAD_HOST` | `127.0.0.1` on one pod | Address of pod 0 when it leads both roles (several pods, no Kubernetes). |
 | `ATTN_HEAD_HOST` / `FFN_HEAD_HOST` | `HEAD_HOST`, else the Kubernetes Service names | Address of the first pod with Attention / FFN GPUs. The FFN head also hosts the AFD rendezvous. |
-| `SERVE_HOST` | `127.0.0.1` | API server bind address (`0.0.0.0` to serve outside the pod). |
+| `SERVE_HOST` | `127.0.0.1` | Bind address of the API servers and the FFN service's management API (`0.0.0.0` to serve outside the pod). |
 | `AFD_RECIPE_LIB` | next to the recipe in the repository | Path of `afd_colocation.sh`, for a recipe copied out of the repository. |
-| `AFD_DRY_RUN` | empty | Print this pod's `vllm serve` commands instead of running them. |
+| `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
 
 Each personalized recipe encodes the DP/TP shape named in its filename. The
 `ATTN_TP` and `FFN_TP` defaults are therefore recipe-specific rather than
@@ -108,6 +110,22 @@ are split on whitespace without shell quoting, so pass JSON without spaces:
 VLLM_ARGS="--max-num-seqs 512" ATTN_ARGS="--no-enable-prefix-caching" \
     bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a2f_graph_dp2tp1.sh
 ```
+
+## FFN launch
+
+`FFN_LAUNCH=faas`, the default for `DeepEPM2NAFDConnector`, starts the FFN on
+the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
+(`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`, one
+`torchrun` node per pod with FFN GPUs). `FFN_LAUNCH=worker` starts
+`vllm serve`, the default for other connectors. The service runs BF16
+checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
+another connector or `FFN_TP` other than 1 stops with an error.
+
+The service takes the same engine flags as `vllm serve`; `torchrun` places its
+ranks, and each rank serves `/status`, `/ready` and `/health` on `18001` plus
+its local rank. To stop it cleanly, `POST /stop` to every FFN rank, then stop
+Attention. Under `faas` the launcher gives Attention `--shutdown-timeout 10`
+so its workers can release the DeepEP lanes with the FFN.
 
 ## Running directly
 
