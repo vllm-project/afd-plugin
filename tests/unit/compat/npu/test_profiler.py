@@ -191,6 +191,23 @@ def test_deferred_profiler_freezes_rank_settings_and_trace_name(
     session.finish()
 
 
+def test_explicit_profiler_stays_idle_until_start_rpc(monkeypatch):
+    backend = FakeTorchNPUProfiler()
+    monkeypatch.setenv("AFD_NPU_FFN_PROFILER_ENABLE", "1")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(profiler=backend))
+    session = create_deferred_afd_npu_profiler("ffn", start_on_first_step=False)
+    assert session is not None
+
+    session.step()
+    assert not backend.created_profiler.started
+    session.request(True, "window")
+    assert session.status()["pending"]
+    session.step()
+    assert backend.created_profiler.started
+    assert backend.worker_name == "window_ffn_rank0"
+    session.finish()
+
+
 def test_management_request_remains_pending_until_execution_owner_applies_it():
     case = make_profiler_session_case()
     with ThreadPoolExecutor(max_workers=1) as owner:

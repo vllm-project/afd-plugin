@@ -59,3 +59,13 @@ checking all rank starts, network reachability and port ownership.
 A failure during expert setup requires inspecting the checkpoint types and
 the largest rank's layer/expert group count. Stop the complete Window world
 before restarting.
+
+## Role profiling
+
+Enable `AFD_NPU_ATTENTION_PROFILER_ENABLE` on Attention or
+`AFD_NPU_FFN_PROFILER_ENABLE` on FFN before launch. Use the corresponding
+`*_RANKS` variable to select comma-separated role ranks (default `0`) or
+`all`. Send an explicit profile start or stop RPC to the target role's
+EngineCore. An idle Window FFN EngineCore can acknowledge the request before
+inference traffic arrives. The serving thread applies the request at its
+next execution boundary.

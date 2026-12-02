@@ -746,6 +746,22 @@ def _prepare_late_loaded_ffn_engine_core(
             scheduler_config.get_scheduler_cls = lambda: _AFDFFNNoopScheduler
 
 
+def _process_npu_ffn_control_requests(engine: core_module.EngineCoreProc) -> None:
+    """Drain native management requests without entering the FFN scheduler."""
+    types = core_module.EngineCoreRequestType
+    while True:
+        try:
+            request_type, request = engine.input_queue.get_nowait()
+        except queue.Empty:
+            return
+        if request_type in (types.UTILITY, types.WAKEUP, types.EXECUTOR_FAILED):
+            engine._handle_client_request(request_type, request)
+        else:
+            core_module.logger.warning(
+                "Ignoring unsupported NPU FFN request %s", request_type
+            )
+
+
 # Plugin-owned daemon loop reached by the patched native run_busy_loop. The
 # existing executor and management thread also own the explicitly configured
 # local profiler endpoint; default execution creates no listener. Remove that
@@ -815,6 +831,8 @@ def _run_ffn_busy_loop(self, core_module: Any) -> None:
             else:
                 if not _is_running(self, core_module):
                     break
+                if self.vllm_config.device_config.device_type == "npu":
+                    _process_npu_ffn_control_requests(self)
                 self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
             time.sleep(0.5)
     except KeyboardInterrupt:

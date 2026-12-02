@@ -103,7 +103,7 @@ class AsyncNPUFFNModelRunner:
         self._service_announced = self._is_shutdown = False
         self._failure: Exception | None = None
         self.prof = create_deferred_afd_npu_profiler(
-            "ffn", role_rank=vllm_config.parallel_config.rank
+            "ffn", role_rank=connector.role_rank, start_on_first_step=False
         )
 
     def load_model(self) -> None:

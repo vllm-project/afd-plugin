@@ -31,7 +31,12 @@ from afd_plugin.compat.npu.runtime_config import (
     resolve_deepseek_v41_target_shape,
 )
 from afd_plugin.compat.npu.stream import use_npu_current_stream
-from afd_plugin.config import HCCL_P2P_CONNECTOR, AFDConfig, parse_afd_config
+from afd_plugin.config import (
+    HCCL_P2P_CONNECTOR,
+    WINDOW_CONNECTOR,
+    AFDConfig,
+    parse_afd_config,
+)
 from afd_plugin.connectors import (
     AFDA2FTransferPayload,
     AFDControlPayload,
@@ -221,8 +226,15 @@ class AFDNPUFFNModelRunner:
         self.graph_pool = (
             current_platform.get_global_graph_pool() if self.use_aclgraph else None
         )
+        window_connector = afd_config.connector == WINDOW_CONNECTOR
         self.prof = create_deferred_afd_npu_profiler(
-            "ffn", role_rank=vllm_config.parallel_config.rank
+            "ffn",
+            role_rank=(
+                connector.role_rank
+                if window_connector
+                else vllm_config.parallel_config.rank
+            ),
+            start_on_first_step=not window_connector,
         )
         self._is_shutdown = False
         self.hccl_v41_graph_service: HcclV41GraphService | None = None

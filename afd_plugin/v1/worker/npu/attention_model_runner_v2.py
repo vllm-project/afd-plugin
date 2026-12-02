@@ -58,6 +58,7 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_npu_ubatch_factory,
 )
 from afd_plugin.config import (
+    AFD_ASYNC_DP_CONNECTORS,
     HCCL_P2P_CONNECTOR,
     WINDOW_CONNECTOR,
     AFDConfig,
@@ -458,18 +459,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 apply_ep_pd_dp_coordination_patch()
             # ### PATCH END: preserve native DP agreement for EP PD
             rank, _ = _resolve_world_ranks()
-            # Freeze role/rank settings now; start/export only on execute's
-            # owner thread. Constructor/load traces are intentionally excluded.
-            self.prof = create_deferred_afd_npu_profiler("attention", role_rank=rank)
-            if (
-                self.prof is not None
-                and vllm_config.profiler_config is not None
-                and vllm_config.profiler_config.profiler is not None
-            ):
-                raise ValueError(
-                    "AFD_NPU_ATTENTION_PROFILER_ENABLE and native --profiler-config "
-                    "cannot be enabled together"
-                )
             local_rank = int(device.index)
             # ### PATCH START: freeze DSV4.1 HCCL startup settings
             overlap_settings = (
@@ -491,6 +480,23 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 overlap_settings=overlap_settings,
             )
             self.connector = connector
+            # The execution owner starts the trace, and async connectors arm
+            # it only after an explicit management request.
+            async_connector = self.afd_config.connector in AFD_ASYNC_DP_CONNECTORS
+            self.prof = create_deferred_afd_npu_profiler(
+                "attention",
+                role_rank=connector.role_rank if async_connector else rank,
+                start_on_first_step=not async_connector,
+            )
+            if (
+                self.prof is not None
+                and vllm_config.profiler_config is not None
+                and vllm_config.profiler_config.profiler is not None
+            ):
+                raise ValueError(
+                    "AFD_NPU_ATTENTION_PROFILER_ENABLE and native --profiler-config "
+                    "cannot be enabled together"
+                )
             # The connector rendezvous is deferred to the end of ``load_model()``
             # so Attention and FFN weight loading overlap, matching the V1
             # Attention runner lifecycle.
