@@ -180,18 +180,17 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   the FFN model (below), pins vLLM's MoE backend to Triton
   before any FusedMoE is built, and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
-- The AFD model registry selects the FFN model, as on the Worker path: the
-  FFN-only shell when the architecture has one, otherwise its role-aware AFD
-  model. `AFDQwen3MoeRoutedExperts` keeps only `model.layers.<i>.mlp`
-  (native `Qwen3MoeSparseMoeBlock`) and loads through vLLM's
-  `DefaultModelLoader`, so the EP weight filter, FusedMoE expert loading and
-  strict loaded-weights check run unchanged; the embedding, final norm and LM
-  head are not allocated. Qwen3.5/3.6 has no shell, so F loads
+- The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
+  and DeepSeek-V2 use the shared `AFDFFNExpertsModel` FFN-only shell
+  (`AFDQwen3MoeRoutedExperts` and `AFDDeepseekV2RoutedExperts`) for both
+  standalone `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell
+  builds only the MoE layers' native sparse blocks at `model.layers.<i>.mlp`
+  (leaving dense layers empty and omitting shared experts, embedding, final
+  norm, and LM head) and loads through vLLM's `DefaultModelLoader`, so the EP
+  weight filter, FusedMoE expert loading, and strict loaded-weights check run
+  unchanged. Qwen3.5/3.6 has no shell, so F loads
   `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
-  native MoE block and no embedding, norms or LM head. DeepSeek-V2 has no
-  shell either, so F loads `AFDDeepseekV2ForCausalLM`, whose FFN role builds
-  each MoE layer's gate and routed experts (no shared experts over M2N) plus
-  the embedding, norms and LM head.
+  native MoE block and no embedding, norms or LM head.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the
   model through that runner, starts the connector, and delegates each step to
   `execute_connector_driven_step()`, the method the Worker loop also calls.

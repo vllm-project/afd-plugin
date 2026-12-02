@@ -30,7 +30,11 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-from afd_plugin.model_executor.models.model_utils import reject_unsupported_features
+from afd_plugin.model_executor.models.model_utils import (
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRoutedExpertsModelHooks,
+    reject_unsupported_features,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -293,7 +297,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         self,
         hidden_states: torch.Tensor,
         *,
-        input_ids: torch.Tensor | None,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute the complete native V4 MoE, including its native router."""
         if not isinstance(self.attn, native.PPMissingLayer):
@@ -303,7 +307,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         return self.ffn(hidden_states, input_ids)
 
 
-class AFDDeepseekV4Model(native.DeepseekV4Model):
+class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
     """Role-aware DeepSeek-V4 model retaining mHC exclusively on Attention."""
 
     # Patch reason: native DeepSeek-V4 allocates every decoder stage and stream.
@@ -468,23 +472,15 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
             )
         # ### PATCH END
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        *,
-        input_ids: torch.Tensor | None,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(
-            hidden_states,
-            input_ids=input_ids,
-        )
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(range(int(self.config.num_hidden_layers)))
 
     def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """FFN only: the vLLM module holding one MoE layer's local experts."""
+        """FFN only: the vLLM module holding one MoE layer's local experts.
+
+        Overrides the mixin's lookup: V4's MoE block is ``layer.ffn``, not
+        ``layer.mlp``.
+        """
         return self.layers[layer_idx].ffn.experts.routed_experts
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
@@ -503,7 +499,9 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
         super().finalize_mhc_broadcast_weights()
 
 
-class AFDDeepseekV4ForCausalLM(native.DeepseekV4ForCausalLM):
+class AFDDeepseekV4ForCausalLM(
+    AFDRoutedExpertsCausalLMHooks, native.DeepseekV4ForCausalLM
+):
     """DeepSeek-V4 causal LM exposing the GPU FFN-runner model contract."""
 
     model_cls = AFDDeepseekV4Model
@@ -513,26 +511,6 @@ class AFDDeepseekV4ForCausalLM(native.DeepseekV4ForCausalLM):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        *,
-        input_ids: torch.Tensor | None = None,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(
-            hidden_states,
-            layer_idx,
-            input_ids=input_ids,
-        )
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.model.get_routed_experts(layer_idx)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(

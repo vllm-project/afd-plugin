@@ -256,9 +256,11 @@ def test_v4_ffn_model_hands_each_layer_routed_experts_to_the_runner():
     nn.Module.__init__(model)
     experts = SimpleNamespace(routed_experts=routed)
     model.layers = [None, SimpleNamespace(ffn=SimpleNamespace(experts=experts))]
-    causal_lm = SimpleNamespace(model=model)
+    causal_lm = object.__new__(adapter.AFDDeepseekV4ForCausalLM)
+    nn.Module.__init__(causal_lm)
+    causal_lm.model = model
 
-    assert adapter.AFDDeepseekV4ForCausalLM.get_routed_experts(causal_lm, 1) is routed
+    assert causal_lm.get_routed_experts(1) is routed
 
 
 def test_v4_ffn_compute_rejects_attention_role_before_input_ids(monkeypatch):
@@ -280,3 +282,12 @@ def test_v4_ffn_compute_requires_input_ids(monkeypatch):
 
     with pytest.raises(RuntimeError, match="FFN compute requires input_ids"):
         layer.compute_ffn_output(torch.ones((2, 4)), input_ids=None)
+
+
+@pytest.mark.parametrize("cls_name", ["AFDDeepseekV4Model", "AFDDeepseekV4ForCausalLM"])
+def test_cuda_v4_exposes_no_router_logits_hooks(cls_name):
+    """CUDA V4 routes on Attention only over DeepEP M2N, which sends top-k
+    routes, so it never takes router logits from Attention."""
+    cls = getattr(adapter, cls_name)
+    for hook in ("compute_experts_output", "get_experts_routing_spec"):
+        assert not hasattr(cls, hook)
