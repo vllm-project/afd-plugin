@@ -33,6 +33,9 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     POLL_SECONDS,
     FFNGraphPlan,
 )
+from afd_plugin.model_executor.ffn.npu.afd_async_experts import (
+    AfdAsyncExpertExecutor,
+)
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     QuantizedExpertWeights,
     expert_weight_signature,
@@ -74,6 +77,7 @@ class AsyncNPUFFNModelRunner:
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
+        self._afd_async_executor: AfdAsyncExpertExecutor | None = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
@@ -342,6 +346,9 @@ class AsyncNPUFFNModelRunner:
                 capacity=capacity,
             )
             return "native_mc2:" + expert_weight_signature(layers, capacity)
+        if self.session.registered_work is not None:
+            self._afd_async_executor = AfdAsyncExpertExecutor(layers)
+            return "afd_async:" + expert_weight_signature(layers, capacity)
         self._layered_executor = AsyncCAMLayeredExecutor(layers)
         logger.info(
             "Async CAM layered GMM quant=%s layers=%d mode=%s layer_mapping=%s "
@@ -403,9 +410,20 @@ class AsyncNPUFFNModelRunner:
 
     def _run_ffn_transaction(
         self, *, retained_tensors: list[torch.Tensor] | None = None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         if self._mega_executor is not None:
             return self._mega_executor()
+        work = self.session.registered_work
+        if work is not None:
+            assert self._afd_async_executor is not None
+            batch = work.poll_experts()
+            if batch is None:
+                return None
+            output = self._afd_async_executor(
+                batch.hidden_states, batch.groups, batch.output
+            )
+            self.connector.send_ffn_output(output, batch.context)
+            return output
         assert self._layered_executor is not None
         payload = self.connector.recv_attn_output()
         if retained_tensors is not None:
@@ -464,6 +482,7 @@ class AsyncNPUFFNModelRunner:
         self.connector.close()
         self._mega_executor = None
         self._layered_executor = None
+        self._afd_async_executor = None
         free_before_shutdown(self.vllm_config)
         self.model = None
         self.draft_model = None

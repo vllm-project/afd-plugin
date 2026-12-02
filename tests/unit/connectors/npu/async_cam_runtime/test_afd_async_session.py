@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""A rejected single-round send must surface before a blocking receive."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from tests.unit.fakes.async_ffn import load_host_module
+
+
+@pytest.mark.parametrize(
+    ("sync_error", "message"),
+    [(None, "state=3, error=4, round=0"), (RuntimeError("507035"), "507035")],
+)
+def test_failed_single_round_reports_source_before_waiting_for_return(
+    sync_error, message, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    from tests.unit.fakes.dp_metadata import DPMetadata
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
+    )
+    load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
+    runtime = load_host_module(
+        monkeypatch,
+        "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
+    )
+
+    topology = SimpleNamespace(world_rank=3, attn_size=4)
+    session = runtime.RegisteredBufferSession(None, topology, 4096, 6, 4096, 2, 16384)
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=7))
+    session.pending = SimpleNamespace(
+        rounds=1,
+        context=context,
+        sent=SimpleNamespace(synchronize=Mock(side_effect=sync_error)),
+    )
+    session.owner = SimpleNamespace(
+        send_status=torch.tensor([3, 4, 0], dtype=torch.int32)
+    )
+    session.cfg = {}
+    with pytest.raises(
+        RuntimeError, match=rf"DispatchSend.*rank 3, layer 7.*{message}"
+    ):
+        session.combine(0, context)
+
+
+@pytest.mark.parametrize("layout", [None, SimpleNamespace(local_tokens=1, tp_size=2)])
+def test_registered_dispatch_rejects_missing_or_wrong_layout(layout, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tests.unit.fakes.dp_metadata import DPMetadata
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
+    )
+    load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
+    runtime = load_host_module(
+        monkeypatch,
+        "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
+    )
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=2), 4, 1, 32, 2, 64
+    )
+    hidden = torch.zeros((2, 4), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="dispatch_layout"):
+        session.send_attention(
+            None, None, hidden, torch.zeros(2, 1), torch.ones(2, 1), layout
+        )
+
+
+def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tests.unit.fakes.dp_metadata import DPMetadata
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.forward_context", SimpleNamespace(DPMetadata=DPMetadata)
+    )
+    load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
+    runtime = load_host_module(
+        monkeypatch,
+        "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
+    )
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=2), 4, 1, 32, 2, 64
+    )
+    observed = []
+    monkeypatch.setattr(
+        session,
+        "dispatch",
+        lambda ctx, x, idx, weights, valid_rows: observed.append(valid_rows),
+    )
+    layout = SimpleNamespace(local_tokens=3, tp_size=2, valid_local_tokens=2)
+    session.send_attention(
+        None, None, torch.zeros((3, 4)), torch.zeros((3, 1)), torch.ones((3, 1)), layout
+    )
+    assert observed == [2]

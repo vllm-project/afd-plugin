@@ -16,6 +16,7 @@ device, a multi-rank launch, or only a host Python environment.
 | `test_afd_async_ops.py` | 910C or 950 extension, no device | 910C compact CAM dispatcher and Meta contracts, and absence of those registrations on 950 |
 | `test_gmm_layered.py`, `test_gmm_swiglu_quant_v2_layered.py` | 910C extension; device cases opt-in | Layered dispatcher contracts and runtime smoke checks |
 | `test_a2e_e2a_ops.py` | Ascend extension; runtime needs 2 ranks | A2E/E2A Meta contracts and opt-in HCCL execution |
+| `test_afd_async_meta_dispatch.py`, `test_afd_async_meta_combine.py` | 950 extension, no device | AFD_ASYNC signatures, validation and output aliases |
 | `a2e_e2a_a5.py` | A5, 2 devices | Standalone 1A1F hardware sample |
 | `test_async_cam_connector.py` | pytest, 1 device, vLLM-Ascend | Fused expert selection and routing weights |
 | `test_gmm_swiglu_quant_v2_layered_precision.py` | pytest, 1 device | Layered W13 numerics, both quantization scenarios |
@@ -226,7 +227,7 @@ Dispatch is validated per receive chunk: unquantized payloads, quantized INT8
 values, and the FP32 dequantization scales must all be bit-identical to the
 golden. Quantization is lossy; a payload or a scale that the source only copies
 is not, so no tolerance is granted there. The quantization error itself is
-reported separately, under its own budget — see the combine note below.
+reported separately, under its own budget â€” see the combine note below.
 
 ### Quantization contract
 
@@ -340,6 +341,15 @@ activation buffer it was handed. Every invocation therefore gets its own clone;
 without it, whichever op runs first changes what the second sees.
 
 ## Performance
+
+For the 950 registered-buffer transport, use the
+[AFD_ASYNC build and verification instructions](../../docs/design/npu/ascend950_afd_async_registered.md).
+The compact precision and performance examples below target 910C.
+
+The precision run compares the four-stage round against the CPU oracle. The
+benchmark repeats an untimed correctness check before collecting per-call
+host and NPU-event timings and the slowest rank's round time. Record the
+build revision, CANN/HCCL and torch-npu versions with the JSON report.
 
 ```bash
 timeout --kill-after=30s 600s torchrun --standalone --nproc_per_node=4 \

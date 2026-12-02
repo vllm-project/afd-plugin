@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import runpy
 import subprocess
 from pathlib import Path
@@ -60,16 +62,70 @@ def test_910c_selects_compact_cam_operator(operator: str):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [operator]
+    arch35 = _run_select_ops(
+        "--soc", "ascend910_93", "--shmem", "0", "--ops", operator + "_arch35"
+    )
+    assert arch35.returncode != 0
+    assert "not in SOC support list" in arch35.stderr
 
 
 @pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
 @pytest.mark.parametrize("suffix", ["", "_arch35"])
-def test_950_rejects_compact_cam_operator(operator: str, suffix: str):
+def test_950_selects_registered_buffer_implementation(operator: str, suffix: str):
     selection = operator + suffix
     result = _run_select_ops("--soc", "ascend950", "--shmem", "0", "--ops", selection)
 
-    assert result.returncode != 0
-    assert f"operator '{selection}' not in SOC support list" in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [operator + "_arch35"]
+
+
+def test_950_native_sources_match_pinned_afd_async_git_blobs_and_plugin_fixes():
+    """Pin the source and result of each local fix as well as all other files."""
+    reference = json.loads(
+        (Path(__file__).parent / "fixtures/afd_async_sources.json").read_text("utf-8")
+    )
+    root = Path(__file__).resolve().parents[3] / "csrc/npu"
+    patterns = [
+        *(f"ascend_kernels/{op}_arch35/**/*" for op in AFD_ASYNC_OPERATORS),
+        "ascend_kernels/utils/op_kernel/afd_async/**/*",
+        "ascend_kernels/utils/op_kernel/afd_async_rt_common.h",
+        "ascend_kernels/utils/op_host/afd_async_opdef.h",
+        "ascend_kernels/utils/op_host/error_log.h",
+        "pybind/afd_async/afd_async_*.cpp",
+    ]
+    blobs = {}
+    for pattern in patterns:
+        for path in root.glob(pattern):
+            if path.suffix.lower() not in {
+                ".c",
+                ".cc",
+                ".cpp",
+                ".cxx",
+                ".h",
+                ".hpp",
+                ".inc",
+                ".inl",
+                ".s",
+            }:
+                continue
+            # Git stores LF in the upstream text blobs, also on CRLF checkouts.
+            content = path.read_bytes().replace(b"\r\n", b"\n")
+            header = f"blob {len(content)}\0".encode("ascii")
+            name = (
+                path.relative_to(root)
+                .as_posix()
+                .replace("pybind/afd_async/", "pybind/")
+            )
+            blobs[name] = hashlib.sha1(
+                header + content, usedforsecurity=False
+            ).hexdigest()
+    expected = reference["blobs"].copy()
+    for name, fix in reference["plugin_fixes"].items():
+        assert expected[name] == fix["upstream_blob"]
+        expected[name] = fix["plugin_blob"]
+    assert blobs == expected, (
+        f"Sources differ from the recorded AFD_ASYNC {reference['commit']} port"
+    )
 
 
 def test_afd_async_selection_preserves_registry_order_with_legacy_operators():

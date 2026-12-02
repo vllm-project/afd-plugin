@@ -1,2 +1,3 @@
 recursive-include csrc *
+include afd_async_op_lib.py
 recursive-include afd_plugin/_cann_ops_custom *

@@ -240,6 +240,7 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
             context,
             topk_weights=dispatch_payload.topk_weights,
             topk_ids=dispatch_payload.topk_ids,
+            dispatch_layout=dispatch_payload.layout,
         )
         shared_output = (
             shared_experts(hidden_states) if shared_experts is not None else None

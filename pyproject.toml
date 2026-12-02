@@ -134,6 +134,11 @@ follow_imports = "silent"
 [tool.ty.analysis]
 allowed-unresolved-imports = ["torch.**", "vllm.**"]
 
+# Preserve the original diagnostic tag in the source-pinned Ascend host header.
+[tool.typos.type.afd-host-log]
+extend-glob = ["error_log.h"]
+extend-ignore-re = ['\[ERRORx\]']
+
 [tool.typos.default]
 extend-ignore-words-re = [
     # Ascend domain terms checked as plain words in docs/comments.
