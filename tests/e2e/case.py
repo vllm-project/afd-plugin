@@ -47,9 +47,10 @@ class FfnService:
     """The FFN role runs the standalone FFN service instead of ``vllm serve``.
 
     ``torchrun -m afd_plugin.ffn_faas serve --backend <backend>`` starts one
-    process per FFN rank on the local host. Attention launches unchanged. The
-    service reports per-rank readiness on its management endpoint and must
-    stop cleanly: ``/stop`` on every rank while idle, then Attention.
+    process per FFN rank on each host that holds FFN ranks. Attention launches
+    unchanged. The service reports per-rank readiness on its management
+    endpoint and must stop cleanly: ``/stop`` on every rank while idle, then
+    Attention.
     """
 
     backend: str

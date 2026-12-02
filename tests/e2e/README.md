@@ -4,7 +4,7 @@ Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 64
 single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
 MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
-plus 10 GPU multi-pod entries use model-local `cases.py` builders; CI selects
+plus 16 GPU multi-pod entries use model-local `cases.py` builders; CI selects
 16 unique node IDs across ready/merge (7) and weekly (9) gates.
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
@@ -110,7 +110,8 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
-- Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`) live in
+- Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
+  `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
   [multi-pod E2E](multi_pod/README.md) and
   [`.agents/skills/run-e2e/resources/k8-multi-pod.md`](../../.agents/skills/run-e2e/resources/k8-multi-pod.md).

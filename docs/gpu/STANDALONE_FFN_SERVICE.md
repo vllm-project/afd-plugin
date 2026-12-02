@@ -94,6 +94,19 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --nproc-per-node=2 \
 Three ports: the `torchrun` master port (F-only world), the AFD rendezvous
 `afd.port` (equal to Attention's) and the management port base.
 
+With F ranks on several nodes or pods, start one `torchrun` per node holding F
+ranks. Each passes `--nnodes` (those nodes), its `--node-rank` in F rank order
+and `--nproc-per-node` (its F ranks), and they share one `--master-addr`, the
+node holding F rank 0. That node also hosts the M2N rendezvous, so `afd.host`
+names it on every rank of both roles. Each rank listens on the management port
+base plus its local rank. The connector's
+[placement rules](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#supported-layouts) apply
+unchanged, but not the per-pod `--data-parallel-size-local`,
+`--data-parallel-address`, `--data-parallel-start-rank` or `--headless` flags
+of a [multi-pod `vllm serve`](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#multi-pod-deployment):
+every service rank keeps the total `--data-parallel-size` and takes its DP rank
+from `RANK`.
+
 Engine options use vLLM's native engine CLI, as for the
 [NPU service](../npu/STANDALONE_FFN_SERVICE.md); the AFD topology, rendezvous
 and connector options go in `--additional-config`, exactly as a `vllm serve`
