@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 from vllm.config import VllmConfig
-from vllm.forward_context import DPMetadata
+from vllm.forward_context import DPMetadata, set_forward_context
 
 from afd_plugin.connectors import (
     AFDConnectorBase,
@@ -144,14 +144,16 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         # on an Attention combine that only follows the next stage's dispatch.
         # On the first layer no stage has a result to send back yet.
         pending_outputs: dict[int, tuple[torch.Tensor, AFDTransferContext]] = {}
-        for layer_idx in self.moe_layer_indices:
-            layer_experts = experts.layer(layer_idx)
-            for stage_idx in stage_ids:
-                if stage_idx in pending_outputs:
-                    connector.send_ffn_output(*pending_outputs.pop(stage_idx))
-                payload = connector.recv_attn_output(ubatch_idx=stage_idx)
-                ffn_output = connector.run_experts(payload, layer_experts)
-                pending_outputs[stage_idx] = (ffn_output, payload.context)
+        # Humming kernels read the forward context inside apply().
+        with set_forward_context(attn_metadata=None, vllm_config=self.vllm_config):
+            for layer_idx in self.moe_layer_indices:
+                layer_experts = experts.layer(layer_idx)
+                for stage_idx in stage_ids:
+                    if stage_idx in pending_outputs:
+                        connector.send_ffn_output(*pending_outputs.pop(stage_idx))
+                    payload = connector.recv_attn_output(ubatch_idx=stage_idx)
+                    ffn_output = connector.run_experts(payload, layer_experts)
+                    pending_outputs[stage_idx] = (ffn_output, payload.context)
         for stage_idx in stage_ids:
             if stage_idx in pending_outputs:
                 connector.send_ffn_output(*pending_outputs.pop(stage_idx))

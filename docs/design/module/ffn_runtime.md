@@ -540,13 +540,15 @@ then aggregated for each FFN rank.
 
 `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
 routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
-runner skips the forward-context and DP metadata setup above.
+runner skips the DP metadata setup above and sets an empty forward context,
+which vLLM's Humming kernels read.
 
 Before the load, the worker (or the standalone FFN service) calls
 `select_ffn_moe_backend`, which sets `--moe-backend` to a backend whose kernel
 the runner has validated: `auto` resolves to `triton` for BF16, `deep_gemm`
 for block FP8 (`triton` without DeepGEMM) and `marlin` for weight-only 4-bit
-experts; other backends fail before any weight loads. The connector's
+experts; `humming` runs only when named, and other backends fail before any
+weight loads. The connector's
 deprecated `expert_backend` key maps to a backend while the flag is `auto`.
 
 After the native loader runs, the runner binds every MoE layer's experts

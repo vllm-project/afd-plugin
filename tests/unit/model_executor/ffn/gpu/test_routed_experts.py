@@ -19,6 +19,9 @@ pytest.importorskip("vllm")
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (  # noqa: E402
+    HummingExpertsBase,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -40,6 +43,7 @@ INTERMEDIATE = 4
 NUM_LOCAL_EXPERTS = 3
 # This rank holds global experts 3, 4, 5 of 6.
 EXPERT_MAP = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
+NUM_EXPERTS = len(EXPERT_MAP)
 MOE_LAYER = 1
 
 
@@ -127,7 +131,9 @@ def _cpu_experts():
     return kernel
 
 
-def _routed_experts(fused_experts, *, monolithic=False, hidden=HIDDEN):
+def _routed_experts(
+    fused_experts, *, monolithic=False, hidden=HIDDEN, num_experts=NUM_EXPERTS
+):
     generator = torch.Generator().manual_seed(0)
     return SimpleNamespace(
         quant_method=SimpleNamespace(
@@ -136,7 +142,9 @@ def _routed_experts(fused_experts, *, monolithic=False, hidden=HIDDEN):
             )
         ),
         apply_router_weight_on_input=False,
-        moe_config=SimpleNamespace(hidden_dim=hidden, hidden_dim_unpadded=None),
+        moe_config=SimpleNamespace(
+            hidden_dim=hidden, hidden_dim_unpadded=None, num_experts=num_experts
+        ),
         local_num_experts=NUM_LOCAL_EXPERTS,
         global_num_experts=len(EXPERT_MAP),
         expert_map_manager=SimpleNamespace(expert_map=EXPERT_MAP),
@@ -284,6 +292,83 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
     assert hidden_states.is_contiguous()
     assert scale.is_contiguous()
     torch.testing.assert_close(scale, mn_major_scale)
+
+
+class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
+    """A Humming kernel set to FP8 block-128 input that records its expert map."""
+
+    expects_unquantized_inputs = False
+    # Humming derives the problem size from kernel metadata built on a GPU.
+    moe_problem_size = FusedMoEExpertsModular.moe_problem_size
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        self.inputs.append((global_num_experts, expert_map[topk_ids.long()].tolist()))
+        output.zero_()
+
+
+@pytest.mark.parametrize(
+    ("num_experts", "takes_fp8"),
+    [(NUM_EXPERTS, True), (NUM_LOCAL_EXPERTS, False)],
+    ids=["experts-on-other-ranks", "every-expert-local"],
+)
+def test_humming_takes_fp8_rows_only_with_a_map_over_the_models_experts(
+    monkeypatch, num_experts, takes_fp8
+):
+    """A Humming kernel gets FP8 rows with an expert map as long as the
+    model's expert count; when this rank holds every expert, it reports BF16
+    input only.
+
+    Why: Humming's FP8 permute asserts on a shorter map, and with every expert
+    local no id is left for inactive routes (Qwen3-30B-A3B-FP8, 2 FFN ranks,
+    failed on the first FP8 row before the map spanned 128 experts).
+    """
+    monkeypatch.setattr(
+        routed_experts, "VALIDATED_EXPERTS", {"humming": (RecordingHummingExperts,)}
+    )
+    kernel = object.__new__(RecordingHummingExperts)
+    kernel.quant_config = SimpleNamespace(
+        quant_dtype=torch.float8_e4m3fn,
+        weight_quant_dtype=torch.float8_e4m3fn,
+        block_shape=[128, 128],
+        per_act_token_quant=False,
+        a1_scale=None,
+        a2_scale=None,
+    )
+    kernel.inputs = []
+    layer = _routed_experts(kernel, hidden=FP8_HIDDEN, num_experts=num_experts)
+    experts = FFNRoutedExperts(_model(layer))
+
+    assert ("fp8_block128_fp32" in experts.spec.payload_formats) is takes_fp8
+    if not takes_fp8:
+        return
+    experts.reserve(max_rows=8, top_k=1)
+    rows = RoutedRows(
+        x=torch.zeros(3, FP8_HIDDEN).to(torch.float8_e4m3fn),
+        x_scale=torch.rand(3, FP8_HIDDEN // 128),
+        topk_ids=torch.tensor([[0], [2], [-1]], dtype=torch.int32),
+        topk_weights=None,
+    )
+
+    experts.layer(MOE_LAYER)(rows, torch.empty(3, FP8_HIDDEN))
+
+    assert kernel.inputs == [(num_experts, [[0], [2], [-1]])]
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):

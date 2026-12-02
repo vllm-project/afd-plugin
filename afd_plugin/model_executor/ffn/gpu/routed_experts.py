@@ -30,6 +30,11 @@ import torch
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingExpertsBase,
+    HummingGroupedExperts,
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
@@ -74,6 +79,7 @@ AUTO_MOE_BACKEND: Final = "auto"
 TRITON_MOE_BACKEND: Final = "triton"
 DEEP_GEMM_MOE_BACKEND: Final = "deep_gemm"
 MARLIN_MOE_BACKEND: Final = "marlin"
+HUMMING_MOE_BACKEND: Final = "humming"
 # vLLM experts classes each --moe-backend may build, run here after a GPU
 # parity test. Exact classes: a subclass (e.g. TritonWNA16Experts) is a
 # different kernel.
@@ -81,6 +87,7 @@ VALIDATED_EXPERTS: Final[Mapping[str, tuple[type[FusedMoEExpertsModular], ...]]]
     TRITON_MOE_BACKEND: (TritonExperts,),
     DEEP_GEMM_MOE_BACKEND: (TritonOrDeepGemmExperts, DeepGemmExperts, TritonExperts),
     MARLIN_MOE_BACKEND: (MarlinExperts,),
+    HUMMING_MOE_BACKEND: (HummingGroupedExperts, HummingIndexedExperts),
 }
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
@@ -195,7 +202,8 @@ class _LayerKernel:
     hidden_size: int
     num_local_experts: int
     # [E_local + 1] int32: slot -> slot, and the extra slot E_local -> -1, so
-    # inactive routes read as experts held by another rank.
+    # inactive routes read as experts held by another rank. Humming's map is
+    # as long as the model's expert count instead, with the same -1 tail.
     local_map: torch.Tensor
     takes_fp8_input: bool
     takes_expert_counts: bool
@@ -277,8 +285,18 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         reduce = TopKWeightAndReduceContiguous()
     num_local_experts = routed_experts.local_num_experts
     device = routed_experts.w13_weight.device
-    local_map = torch.arange(num_local_experts + 1, dtype=torch.int32, device=device)
-    local_map[num_local_experts] = -1
+    takes_fp8_input = _takes_fp8_block128_input(fused_experts)
+    num_mapped_experts = num_local_experts + 1
+    if isinstance(fused_experts, HummingExpertsBase):
+        # Humming's FP8 permute requires the map to span the model's experts.
+        # With every expert local there is no spare id for inactive routes, so
+        # that layout takes BF16 only until vLLM's permute accepts -1 ids.
+        if moe_config.num_experts > num_local_experts:
+            num_mapped_experts = moe_config.num_experts
+        else:
+            takes_fp8_input = False
+    local_map = torch.arange(num_mapped_experts, dtype=torch.int32, device=device)
+    local_map[num_local_experts:] = -1
     return _LayerKernel(
         fused_experts=fused_experts,
         w1=triton_weight(routed_experts, "w13_weight"),
@@ -287,7 +305,7 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         hidden_size=moe_config.hidden_dim,
         num_local_experts=num_local_experts,
         local_map=local_map,
-        takes_fp8_input=_takes_fp8_block128_input(fused_experts),
+        takes_fp8_input=takes_fp8_input,
         takes_expert_counts=isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS),
         reduce=reduce,
     )
@@ -447,7 +465,7 @@ class FFNRoutedExperts:
                 rows.x,
                 topk_weights,
                 topk_ids,
-                kernel.num_local_experts + 1,
+                kernel.local_map.numel(),
                 kernel.local_map,
                 False,
                 fused_experts.quant_config,
@@ -475,7 +493,7 @@ class FFNRoutedExperts:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=kernel.activation,
-            global_num_experts=kernel.num_local_experts + 1,
+            global_num_experts=kernel.local_map.numel(),
             expert_map=kernel.local_map,
             a1q_scale=x_scale,
             a2_scale=fused_experts.a2_scale,
