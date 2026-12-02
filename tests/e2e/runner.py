@@ -1264,7 +1264,11 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
     services = deployment.ServiceDeployment(resolved, run_id=record["run_id"])
     environment.output_path.mkdir(parents=True, exist_ok=True)
 
+    stop_started = 0.0
+
     def cleanup() -> None:
+        nonlocal stop_started
+        stop_started = time.monotonic()
         failures = []
         try:
             services.close()
@@ -1359,6 +1363,9 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
                 phase_record["status"] = "passed"
             services.ensure_alive()
             services.finish()
+        effective.verify_after_stop(
+            environment, record["run_id"], record["shutdown"]["status"], stop_started
+        )
         record["execution"] = {"status": "passed"}
         record["acceptance_passed"] = record["configuration"]["eligible"]
         return record

@@ -285,6 +285,12 @@ def _npu_case(case_id: str, environment: CaseEnvironment) -> Case:
             max_num_batched_tokens=max_num_batched_tokens,
         ),
         common_vllm_args=tuple(args.common_vllm_arg),
+        worker_extension=(
+            "tests.e2e.models.deepseek_v4_flash.registered_board_worker.Worker"
+            if case_id == config.DSV4_ASYNC_CAM_A5_SCENARIO
+            and os.environ.get("AFD_ASYNC_BOARD_CHECKS") == "1"
+            else None
+        ),
         worker_environment=worker_environment,
         phases=(
             Phase(
@@ -363,7 +369,43 @@ class AfdAsyncFlashCase(Case):
             )
             + "\n"
         )
+        if self.worker_extension:
+            logs["AFD_ASYNC_BOARD_DIR"] = str(out / "registered-board")
         return {**dict(self.worker_environment), **vendors, **logs}
+
+    def verify_after_stop(
+        self,
+        environment: CaseEnvironment,
+        run_id: str,
+        shutdown_status: str,
+        stop_started: float,
+    ) -> None:
+        if not self.worker_extension:
+            return
+        from tests.e2e.models.deepseek_v4_flash.registered_board_gate import (
+            check_numerics,
+            check_shutdown,
+            write_record,
+        )
+
+        directory = environment.output_path / "registered-board" / run_id
+        shutdown = check_shutdown(
+            directory,
+            shutdown_status,
+            stop_started,
+            self.deployment.termination_timeout_s,
+        )
+        write_record(environment.output_path / "shutdown-ranks.json", shutdown)
+        numerics = check_numerics(directory)
+        numerics["checkpoint"] = environment.model
+        numerics["run_id"] = run_id
+        write_record(environment.output_path / "mxfp4-numerics.json", numerics)
+        if not (shutdown["passed"] and numerics["passed"]):
+            raise RuntimeError(
+                f"Registered CAM board gate failed: shutdown={shutdown['passed']}, "
+                f"numerics={numerics['passed']}, max_abs={numerics['max_abs']}. "
+                f"See {environment.output_path}"
+            )
 
 
 if __name__ == "__main__":

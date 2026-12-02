@@ -122,7 +122,7 @@ if [[ $stage == model || $stage == all ]]; then
     phase=model-setup
     : "${AFD_NPU_E2E_MODEL:?set the absolute FP4 checkpoint path}" "${HCCL_IF_IP:?}" "${HCCL_SOCKET_IFNAME:?}"
     [[ -f $AFD_NPU_E2E_MODEL/config.json ]] || { echo "Missing checkpoint config.json" >&2; exit 2; }
-    export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES="$ids"
+    export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES="$ids" AFD_ASYNC_BOARD_CHECKS=1
     export AFD_NPU_E2E_VLLM_BIN=${AFD_NPU_E2E_VLLM_BIN:-$(command -v vllm)}
     export AFD_NPU_E2E_STARTUP_TIMEOUT=${AFD_NPU_E2E_STARTUP_TIMEOUT:-2400}
     export AFD_WORKER_LOG_DIR="$run/workers"

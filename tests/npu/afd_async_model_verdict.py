@@ -32,6 +32,12 @@ def verify_model_run(
         raise ValueError(
             f"Run {record['run_id']} failed: {record['execution']}, {record['cleanup']}"
         )
+    if record["shutdown"]["status"] != "graceful":
+        raise ValueError(f"Eight-rank shutdown was {record['shutdown']['status']}")
+    for name in ("shutdown-ranks.json", "mxfp4-numerics.json"):
+        evidence = json.loads((directory / name).read_text(encoding="utf-8"))
+        if evidence["passed"] is not True:
+            raise ValueError(f"Board gate failed: {name}")
     runtime = json.loads(
         (directory / "afd_async-runtime.json").read_text(encoding="utf-8")
     )

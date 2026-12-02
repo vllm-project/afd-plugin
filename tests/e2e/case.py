@@ -226,6 +226,15 @@ class Case:
         """Resolve any runtime-only assets before launching service processes."""
         return dict(self.worker_environment)
 
+    def verify_after_stop(
+        self,
+        environment: CaseEnvironment,
+        run_id: str,
+        shutdown_status: str,
+        stop_started: float,
+    ) -> None:
+        """Verify optional device evidence after the deployment's normal stop."""
+
     def __post_init__(self) -> None:
         if not self.id or not self.phases:
             raise ValueError("Case requires an ID and at least one phase")

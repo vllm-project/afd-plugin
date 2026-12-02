@@ -37,8 +37,36 @@ The reference fork's `all` run passed with this dependency patch, including Flas
 
 On December 2, the source-built wheel from framework commit `6ba262ac2282b46bb1d8d0644429b4a60131e780`
 (including transport `64633c1d`) passed the eight-device model case. Ten
-overlapping requests returned 19â€“28 with HTTP 200 and stop completions. Both
+overlapping requests returned 19Ã¢â‚¬â€œ28 with HTTP 200 and stop completions. Both
 supplementary Chinese prompts returned CJK text without replacement characters.
 Execution and cleanup passed. Shutdown forced two Attention processes.
 This run predates the session refactor.
 [Run record and responses](https://github.com/GuangyuZhu04/afd-plugin/tree/32ddd7630e396f3cdb6730436affd8bbc4248866/docs/testing/ascend950_pr676_677_e2e_20261202)
+
+## Native MXFP4 and shutdown qualification
+
+The model stage enables the board-only worker extension. Before serving, Attention
+sends two deterministic 65-token batches at TP2 through the actual 4A4F connector,
+one MoE layer per DP replica. Each TP pair contains 33 and 32 valid rows. The
+FFN ranks execute the checkpoint weights loaded by the model. The reference
+independently routes the unpadded rows by expert, runs the pinned native
+MXFP4 quant method's two projection hooks, and accumulates router weights in FP32.
+The fixture requires a mixed-layer slice and uneven expert counts. The host compares
+each returned BF16 row, including a zero TP tail, with predeclared absolute and
+relative tolerances of 1/64. The numerical report records the observed maximum
+absolute error and the per-rank relative error with an absolute-tolerance floor.
+
+After the ten concurrent responses, the harness requests its normal service
+stop. Each of the eight rank processes must return from both DeepEP owner
+destruction and HCCL group destruction and exit within the deployment's
+termination grace period. Forced or abnormal shutdown fails qualification.
+The process identity includes Linux start ticks to distinguish PID reuse.
+Inspect the per-rank reports alongside the run record:
+
+```bash
+bash "$recipe/host_ascend950.sh" model
+find "$AFD_WORK/results" \( -name shutdown-ranks.json -o -name mxfp4-numerics.json \) -print
+```
+
+The December 2 archive predates these two gates. It supplies neither a maximum
+MXFP4 deviation nor a passing graceful-shutdown result.
