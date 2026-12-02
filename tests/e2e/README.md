@@ -1,9 +1,9 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 64
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 65
 single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
-MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
+MoE, 8 DSV4 Flash; 13 NPU: 7 V2-Lite, 3 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
 plus 10 GPU multi-pod entries use model-local `cases.py` builders; CI selects
 16 unique node IDs across ready/merge (7) and weekly (9) gates.
 
@@ -224,6 +224,45 @@ Defaults: API ports `19280`/`19281`, AFD port `6455`, startup timeout `1800s`
 operators before running. For qualification runs, retain `git rev-parse HEAD`,
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
+
+## DSV4 Flash async CAM on Ascend 950 (local, 8 NPUs)
+
+`afd-dsv4-flash-async-cam-dp2tp2-ep4` uses four Attention ranks (DP2/TP2)
+and four FFN ranks (EP4/TP1). Both roles use eager ModelRunnerV2. Attention
+computes routing and shared experts, sends BF16 rows and applies top-k
+weights during CombineRecv. FFN runs native W4A8MXFP on the layer/expert
+groups in each AFD_ASYNC slice, deriving MX block scales from the BF16 activations. The
+transport and executor are shipped in the same plugin wheel.
+Use vLLM `0.34.0 / 62d4bc3c` and vLLM-Ascend `7dcdb690`
+on both roles. The worker checks the versions and source provenance before HCCL
+setup. Preserve the run directory on a host volume for the CANN logs, packaged
+kernel objects and exact-answer evaluation.
+[Build, preflight and board instructions](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/ascend950_afd_async.md)
+
+Provide eight device IDs, the local FP4 checkpoint and the routable interface
+of the assigned node. The test starts both roles, issues ten overlapping
+requests, checks the exact sums 19â€“28 and `finish_reason=stop`, and requires
+strict cleanup. Run it from the matching checkout with the extension installed
+in place, or from a tests-only harness alongside an installed wheel.
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3,4,5,6,7
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash
+export HCCL_IF_IP='<advertised-communication-ip>'
+export HCCL_SOCKET_IFNAME='<communication-interface>'
+python -m pytest -q -s \
+  'tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py::test_deepseek_v4_flash_async_cam[afd-dsv4-flash-async-cam-dp2tp2-ep4]'
+```
+
+The run records `run.json`, `evaluation/completions.json` and both service
+logs. The evaluation also checks AFD_ASYNC registration on Attention ranks 0â€“3
+and FFN ranks 4â€“7, and MXFP4 executor selection on every FFN rank.
+`AFD_CAM_OP_IO_LOG=1` adds AFD_ASYNC transfer shapes and slice diagnostics.
+On fork build `b01e6d8`, ten concurrent responses passed the answer checks.
+The standalone model run shut down gracefully. The combined run required forced
+Attention cleanup and reported two FFN shutdown warnings. Repeat this case with
+the wheel built from this PR to qualify the renamed bindings.
+[0.34 board report](https://github.com/GuangyuZhu04/afd-plugin/tree/a86faab99a4ba46537501b45d2131d79ff8b6d3f/docs/testing/ascend950_umdk_flash_v034_sas_fix_20261130)
 
 ## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
 

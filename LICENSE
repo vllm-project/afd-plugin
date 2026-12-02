@@ -206,7 +206,9 @@ Third-party software notice: Routed-only asynchronous CAM operators
 The four Ascend 910C compact dispatch and combine operators under
 csrc/npu/ascend_kernels/, their shared headers marked MIT, and
 csrc/npu/pybind/afd_async_bindings.cpp carry the MIT permission notice
-below. The original sources include the following copyright notice.
+below. The same MIT notice applies to the original Python test
+tests/unit/connectors/npu/async_cam_runtime/test_afd_async_mxfp.py.
+The original sources include the following copyright notice.
 
 Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 

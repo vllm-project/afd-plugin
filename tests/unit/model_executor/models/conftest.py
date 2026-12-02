@@ -31,7 +31,10 @@ def ascend_v4_model(cam_factory_on_cpu, monkeypatch):
     """Load the model with CPU base classes without caching a fake Ascend decoder."""
     from torch import nn
 
+    from tests.unit.fakes.model_layers import DeepseekV4MoE
+
     native = SimpleNamespace(
+        DeepseekV4MoE=DeepseekV4MoE,
         DeepseekV4DecoderLayer=nn.Module,
         DeepseekV4Model=nn.Module,
         AscendDeepseekV4ForCausalLM=nn.Module,

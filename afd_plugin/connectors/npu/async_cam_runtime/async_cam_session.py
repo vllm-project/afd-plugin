@@ -106,7 +106,7 @@ class CompactCAMSession(CAMSession):
             tp_size=connector.tp_size,
             dynamic_quant=connector.dynamic_quant,
         )
-        log_cam_op_values("async_dispatch_send", "inputs", **args)
+        log_cam_op_values("afd_async_dispatch_send", "inputs", **args)
         self.dispatch((context, topk_ids, topk_weights), **args)
 
     def combine_attention(
@@ -144,9 +144,9 @@ class CompactCAMSession(CAMSession):
             batch_size=states.batch_size,
             attn_rank_id=connector.world_rank,
         )
-        log_cam_op_values("async_combine_recv", "inputs", **args)
+        log_cam_op_values("afd_async_combine_recv", "inputs", **args)
         output = self.combine(ubatch_idx, **args)
-        log_cam_op_values("async_combine_recv", "outputs", output=output)
+        log_cam_op_values("afd_async_combine_recv", "outputs", output=output)
         return output
 
 
@@ -231,11 +231,11 @@ class PushCAMSession(CompactCAMSession):
             tp_size=connector.tp_size,
             dynamic_quant=connector.dynamic_quant,
         )
-        log_cam_op_values("async_dispatch_recv", "inputs", **args)
+        log_cam_op_values("afd_async_dispatch_recv", "inputs", **args)
         outputs = torch.ops.afd_ascend.afd_async_dispatch_recv(**args)
         hidden_states, dynamic_scales, batch_info, expert_token_nums = outputs
         log_cam_op_values(
-            "async_dispatch_recv",
+            "afd_async_dispatch_recv",
             "outputs",
             hidden_states=hidden_states,
             dynamic_scales=dynamic_scales,
@@ -275,7 +275,7 @@ class PushCAMSession(CompactCAMSession):
             moe_rank_id=connector.world_rank,
             tp_size=connector.tp_size,
         )
-        log_cam_op_values("async_combine_send", "inputs", **args)
+        log_cam_op_values("afd_async_combine_send", "inputs", **args)
         states.send_completion = torch.ops.afd_ascend.afd_async_combine_send(**args)
 
     def attention_step(self) -> AbstractContextManager[None]:

@@ -46,6 +46,8 @@ HUAWEI_MIT_TESTS = frozenset(
         REPO_ROOT / "tests/unit/package/test_mega_build_files.py",
         REPO_ROOT / "tests/npu/test_afd_async_meta_dispatch.py",
         REPO_ROOT / "tests/npu/test_afd_async_meta_combine.py",
+        REPO_ROOT
+        / "tests/unit/connectors/npu/async_cam_runtime/test_afd_async_mxfp.py",
     }
 )
 HUAWEI_MIT_HEADER = (

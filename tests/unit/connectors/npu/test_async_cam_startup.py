@@ -203,10 +203,11 @@ def test_capacity_matches_native_float32_factor(monkeypatch):
     assert cam_receive_capacity() == 16
 
 
-def test_pull_requires_matching_transport_even_in_eager_mode():
+@pytest.mark.parametrize("protocol", ["pull_v1:", "afd_async_v2:"])
+def test_transport_requires_agreement_even_in_eager_mode(protocol):
     owners = startup_world(1, 1)
     errors = negotiate(
-        owners, [None, full_plan(requested="eager")], ["pull_v1:layout", "push"]
+        owners, [None, full_plan(requested="eager")], [protocol + "layout", "push"]
     )
     assert all("transport signatures" in str(error) for error in errors)
 

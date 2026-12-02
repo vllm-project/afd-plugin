@@ -25,6 +25,10 @@ from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.sequence import IntermediateTensors
 
+from afd_plugin.compat.npu.afd_async_mxfp_stack import (
+    load_afd_async_attention_extension,
+)
+from afd_plugin.compat.npu.ops import uses_afd_async_registered_buffers
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -525,6 +529,15 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
         self.compilation_config = vllm_config.compilation_config
         self.afd_config = afd_config
         self.hidden_size = config.hidden_size
+        if (
+            afd_config.connector == AFD_ASYNC_CONNECTOR
+            and afd_config.is_attention_server
+            and uses_afd_async_registered_buffers()
+            and int(afd_config.connector_extra_config.get("dynamicQuant", 0)) == 0
+        ):
+            from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
+
+            load_afd_async_attention_extension(indexed=4 in get_compress_ratios(config))
         # ### PATCH END: AFD model metadata
         self.config = config
         self.device = native.current_platform.device_type
@@ -768,6 +781,15 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
         self,
     ) -> "tuple[list[QuantizedExpertWeights], str]":
         return _extract_quantized_expert_weights(self.model.layers)
+
+    def get_mxfp_expert_layers(self) -> dict[int, native.DeepseekV4MoE]:
+        """Return the FFN-owned MoEs using their negotiated wire layer IDs."""
+        return {
+            layer.layer_idx: layer.mlp
+            for layer in self.model.layers
+            if isinstance(layer, AFDDeepseekV4DecoderLayer)
+            and isinstance(layer.mlp, native.DeepseekV4MoE)
+        }
 
     def compute_ffn_output(
         self,

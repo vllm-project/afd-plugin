@@ -65,7 +65,7 @@ class Role:
     execution: str = EXECUTION_EAGER
     dbo: DboConfig | None = None
     vllm_args: tuple[str, ...] = ()
-    additional_config: tuple[tuple[str, bool], ...] = ()
+    additional_config: tuple[tuple[str, bool | int], ...] = ()
     compilation_config: tuple[tuple[str, str | int | tuple[int, ...]], ...] = ()
     data_parallel_rpc_port: int | None = None
 
@@ -219,6 +219,21 @@ class Case:
     common_vllm_args: tuple[str, ...] = ()
     worker_extension: str | None = None
     worker_environment: tuple[tuple[str, str], ...] = ()
+
+    def prepare_worker_environment(
+        self, environment: CaseEnvironment
+    ) -> dict[str, str]:
+        """Resolve any runtime-only assets before launching service processes."""
+        return dict(self.worker_environment)
+
+    def verify_after_stop(
+        self,
+        environment: CaseEnvironment,
+        run_id: str,
+        shutdown_status: str,
+        stop_started: float,
+    ) -> None:
+        """Verify optional device evidence after the deployment's normal stop."""
 
     def __post_init__(self) -> None:
         if not self.id or not self.phases:

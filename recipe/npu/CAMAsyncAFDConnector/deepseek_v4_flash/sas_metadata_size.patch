@@ -1,0 +1,95 @@
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -104,6 +104,42 @@
+ QLI_METADATA_BUFFER_SIZE = 1024
+
+
++def _smla_metadata_size(device):
++    """Return the int32 length the CANN SparseFlashMla metadata producer emits.
++
++    The producers (cann_ops_transformer.*sparse_flash_mla_metadata) have no
++    metadata_size argument. They size their output from the die core counts:
++
++        ((9 * cube_core_num + 8 * vector_core_num + 1023) // 1024) * 1024
++
++    That is a per-device constant but it is not always 2048: an Ascend 950 die
++    reporting 32 cube + 64 vector cores gives 9*32 + 8*64 = 800 -> 1024. Sizing
++    the consumer buffer from the producer keeps the two equal without hardcoding
++    a value that only holds on larger SKUs.
++    """
++    from importlib import import_module
++
++    for mod_name in (
++        "cann_ops_transformer.ops.attention.sparse_flash_mla.sparse_flash_mla",
++        "cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla."
++        "mixed_quant_sparse_flash_mla",
++    ):
++        try:
++            mod = import_module(mod_name)
++        except ImportError:
++            continue
++        size_fn = getattr(mod, "_get_smla_metadata_size", None)
++        if size_fn is None:
++            continue
++        try:
++            size = int(size_fn(device))
++        except Exception:
++            continue
++        if size > 0:
++            return size
++    return None
++
++
+ class OProjBufferPool:
+     """Model-owned, address-stable OTP scratch storage shared by sequential layers."""
+
+@@ -811,16 +847,20 @@
+         )
+         sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
+         # Size the buffer for the metadata operator selected by the cache plan.
+-        self.sas_metadata_buffer_size = (
+-            SPARSE_FLASH_MLA_METADATA_BUFFER_SIZE
+-            if sas_plan.get_dsa_sparse_attn_metadata_op()
+-            in (
+-                sparse_flash_mla_metadata,
+-                mixed_quant_sparse_flash_mla_metadata_fp8,
+-                mixed_quant_sparse_flash_mla_metadata_turboquant,
++        if sas_plan.get_dsa_sparse_attn_metadata_op() in (
++            sparse_flash_mla_metadata,
++            mixed_quant_sparse_flash_mla_metadata_fp8,
++            mixed_quant_sparse_flash_mla_metadata_turboquant,
++        ):
++            # These producers derive their output length from the die core
++            # counts and expose no way to request a size, so ask the producer
++            # what it will emit and match it. Fall back to the historical 2048
++            # only if the probe is unavailable.
++            self.sas_metadata_buffer_size = (
++                _smla_metadata_size(self.device) or SPARSE_FLASH_MLA_METADATA_BUFFER_SIZE
+             )
+-            else SAS_METADATA_BUFFER_SIZE
+-        )
++        else:
++            self.sas_metadata_buffer_size = SAS_METADATA_BUFFER_SIZE
+         scheduler_config = vllm_config.scheduler_config
+         self.speculative_config = vllm_config.speculative_config
+         self.decode_threshold = 1
+@@ -1767,6 +1807,19 @@
+             )
+             metadata_cache[key] = sas_metadata
+
++        # The producer chooses its own length from the die core counts and
++        # takes no size argument, so match the buffer to what it published.
++        # The CPU capabilities check cannot know that length in advance, so
++        # adapting here is what makes both callers work. Reallocate only when
++        # the length changes: the steady state keeps a stable address, which
++        # the captured-graph path depends on.
++        published = int(sas_metadata.numel())
++        if published != self.sas_metadata_buffer_size:
++            self.sas_metadata_buffer_size = published
++            self.sas_metadata_buffer = torch.zeros(
++                published, dtype=torch.int32, device=self.device
++            )
++            self._sas_variant_buffers.clear()
+         output = self.sas_metadata_buffer
+         if use_specialized_metadata:
+             # A single builder can encounter both causal and DSpark groups.

@@ -78,7 +78,6 @@ if TYPE_CHECKING:
         CAMDispatchLayout,
     )
 
-
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
 DEFAULT_REGISTRATION_TIMEOUT_S = 1800
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
