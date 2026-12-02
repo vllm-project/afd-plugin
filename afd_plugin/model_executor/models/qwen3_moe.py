@@ -22,13 +22,17 @@ from transformers import Qwen3MoeConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_moe as native
-from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.platforms import current_platform
 
 from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
     AFDConfig,
     parse_afd_config,
+)
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
+    is_routed_block_weight,
 )
 from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
 from afd_plugin.model_executor.models._weight_utils import (
@@ -38,9 +42,13 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
+from afd_plugin.model_executor.models.model_utils import (
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRoutedExpertsModelHooks,
+    reject_unsupported_features,
+)
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 ROUTED_STAGE = "mlp"
@@ -60,12 +68,6 @@ def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
 def _routes_on_attention(afd_config: AFDConfig) -> bool:
     """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
     return afd_config.connector in DEEPEP_M2N_CONNECTORS
-
-
-def _is_routed_mlp_path(name: str) -> bool:
-    """Whether a checkpoint tensor belongs to a decoder layer's MoE block."""
-    layer_path = layer_weight_path(name)
-    return layer_path is not None and layer_path[1] == ROUTED_STAGE
 
 
 def _checkpoint_weight_roles(
@@ -99,7 +101,6 @@ def _validate_supported_config(
     afd_config: AFDConfig,
 ) -> None:
     """Reject Qwen3 MoE modes not covered by the initial CUDA contract."""
-    parallel_config = vllm_config.parallel_config
     if not current_platform.is_cuda():
         raise RuntimeError("AFD Qwen3 MoE currently supports CUDA only")
     # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
@@ -130,18 +131,9 @@ def _validate_supported_config(
                 f"AFD Qwen3 MoE with {afd_config.connector} does not support "
                 "shared experts (shared_expert_intermediate_size > 0)",
             )
-    if parallel_config.use_sequence_parallel_moe:
-        raise RuntimeError(
-            "AFD Qwen3 MoE does not support sequence-parallel MoE",
-        )
-    if parallel_config.enable_eplb:
-        raise RuntimeError("AFD Qwen3 MoE does not support EPLB")
-    if parallel_config.pipeline_parallel_size != 1:
-        raise RuntimeError("AFD Qwen3 MoE does not support pipeline parallelism")
-    if vllm_config.speculative_config is not None:
-        raise RuntimeError("AFD Qwen3 MoE does not support speculative decoding")
-    if vllm_config.lora_config is not None:
-        raise RuntimeError("AFD Qwen3 MoE does not support LoRA")
+    reject_unsupported_features(
+        vllm_config, "Qwen3 MoE", "speculative decoding", "LoRA"
+    )
 
 
 class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
@@ -288,7 +280,7 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
         return self.mlp(hidden_states)
 
 
-class AFDQwen3MoeModel(native.Qwen3MoeModel):
+class AFDQwen3MoeModel(AFDRoutedExpertsModelHooks, native.Qwen3MoeModel):
     """Native Qwen3 MoE model using role-aware decoder layers."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -302,13 +294,6 @@ class AFDQwen3MoeModel(native.Qwen3MoeModel):
         self.afd_config = afd_config
         self.afd_role = afd_config.role
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(hidden_states)
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
             layer_idx
@@ -316,86 +301,32 @@ class AFDQwen3MoeModel(native.Qwen3MoeModel):
             if _is_moe_layer(self.config, layer_idx)
         )
 
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """FFN only: the vLLM module holding one MoE layer's local experts."""
-        return self.layers[layer_idx].mlp.experts.routed_experts
+
+def _build_qwen3_sparse_block(
+    vllm_config: VllmConfig,
+    _layer_idx: int,
+    prefix: str,
+) -> nn.Module:
+    return native.Qwen3MoeSparseMoeBlock(vllm_config=vllm_config, prefix=prefix)
 
 
-class _Qwen3RoutedExpertsLayer(nn.Module):
-    """One decoder layer reduced to its native MoE block at ``<prefix>.mlp``."""
-
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
-        super().__init__()
-        self.mlp = native.Qwen3MoeSparseMoeBlock(
-            vllm_config=vllm_config, prefix=f"{prefix}.{ROUTED_STAGE}"
-        )
-
-
-class _Qwen3RoutedExpertsStack(nn.Module):
-    """The ``model`` submodule: only ``layers``, each holding its MoE block."""
-
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
-        super().__init__()
-        num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
-        self.layers = nn.ModuleList(
-            _Qwen3RoutedExpertsLayer(vllm_config, f"{prefix}.layers.{layer_idx}")
-            for layer_idx in range(num_layers)
-        )
+QWEN3_MOE_FFN_EXPERTS_SPEC = FFNExpertsSpec[Qwen3MoeConfig](
+    ffn_submodule=ROUTED_STAGE,
+    is_moe_layer=_is_moe_layer,
+    build_sparse_block=_build_qwen3_sparse_block,
+    is_routed_expert_weight=is_routed_block_weight,
+    hf_to_vllm_mapper=native.Qwen3MoeModel.hf_to_vllm_mapper,
+    validate=_validate_supported_config,
+)
 
 
-class AFDQwen3MoeRoutedExperts(nn.Module):
-    """FFN-only Qwen3 MoE model for routed-experts connectors.
+class AFDQwen3MoeRoutedExperts(AFDFFNExpertsModel):
+    """FFN-only Qwen3 MoE model for routed-experts connectors."""
 
-    Builds only the native ``Qwen3MoeSparseMoeBlock`` tree at
-    ``model.layers.<i>.mlp``. The MoE forward never runs here; the connector
-    reads the local expert parameter views directly.
-    """
-
-    fall_back_to_pt_during_load = False
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        afd_config = parse_afd_config(vllm_config, validate=False)
-        _validate_supported_config(vllm_config, afd_config)
-        super().__init__()
-        self.afd_config = afd_config
-        self.model = _Qwen3RoutedExpertsStack(
-            vllm_config, maybe_prefix(prefix, "model")
-        )
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        """Whether vLLM can skip a shard containing only this checkpoint name."""
-        return not _is_routed_mlp_path(name)
-
-    # Upstream source: vLLM v0.32.0
-    # (5df63a7203cdb9328d824a27b682e77c7b9928be),
-    # vllm/model_executor/models/qwen3_moe.py, Qwen3MoeModel.hf_to_vllm_mapper.
-    # AFD difference: filter to routed MoE paths and apply the native mapper at
-    # this shell's outer AutoWeightsLoader.
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Drop non-MoE checkpoint tensors, then load like the native model."""
-        # ### PATCH START: keep only routed MoE checkpoint paths.
-        weights = (
-            (name, tensor)
-            for name, tensor in weights
-            if not self.is_unused_checkpoint_weight(name)
-        )
-        # ### PATCH END: keep only routed MoE checkpoint paths.
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(
-            weights,
-            mapper=native.Qwen3MoeModel.hf_to_vllm_mapper,
-        )
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        """Every decoder layer is an MoE layer for a supported checkpoint."""
-        return tuple(range(len(self.model.layers)))
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """The vLLM module holding one MoE layer's local experts."""
-        return self.model.layers[layer_idx].mlp.experts.routed_experts
+    experts_spec = QWEN3_MOE_FFN_EXPERTS_SPEC
 
 
-class AFDQwen3MoeForCausalLM(native.Qwen3MoeForCausalLM):
+class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCausalLM):
     """Qwen3 MoE causal LM wrapper for AFD CUDA execution."""
 
     # Patch reason: native Qwen3MoeForCausalLM has no model-class injection hook.
@@ -468,19 +399,6 @@ class AFDQwen3MoeForCausalLM(native.Qwen3MoeForCausalLM):
         self.num_local_physical_experts = example_layer.n_local_physical_experts
         self.num_routed_experts = example_layer.n_routed_experts
         self.num_redundant_experts = example_layer.n_redundant_experts
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.model.get_routed_experts(layer_idx)
 
     # Patch reason: the native loader would materialize both execution stages
     # even though each AFD role constructs only one stage's decoder modules.

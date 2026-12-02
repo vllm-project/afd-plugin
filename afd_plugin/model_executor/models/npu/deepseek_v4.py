@@ -28,6 +28,7 @@ from vllm.sequence import IntermediateTensors
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
+    MEGA_CONNECTOR,
     parse_afd_config,
 )
 from afd_plugin.connectors import AFDExpertRoutingSpec
@@ -39,6 +40,10 @@ from afd_plugin.model_executor.models._weight_utils import (
     FFN_ROLE,
     filter_role_weights,
     layer_weight_path,
+)
+from afd_plugin.model_executor.models.model_utils import (
+    AFDCausalLMHooks,
+    AFDModelHooks,
 )
 
 try:
@@ -58,6 +63,7 @@ if TYPE_CHECKING:
         AscendW4A8DynamicFusedMoEMethod,
     )
 
+    from afd_plugin.connectors.npu.async_mega.mega_layers import LayerWeights
     from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
 
 
@@ -265,6 +271,19 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
 
         if config is None:
             config = vllm_config.model_config.hf_config
+        # vLLM #61392 folded `compress_ratios` into `layer_types`; the
+        # Ascend helpers and the KV-store metadata still index the legacy
+        # field, so restore it.
+        if getattr(config, "compress_ratios", None) is None:
+            # `vllm.transformers_utils.deepseek_v4_utils` only exists on
+            # main (added by #61392), so keep the import lazy.
+            from vllm.transformers_utils.deepseek_v4_utils import (
+                get_compress_ratios,
+            )
+
+            compress_ratios = get_compress_ratios(config)
+            if compress_ratios:
+                config.compress_ratios = list(compress_ratios)
         # ### PATCH START: AFD decoder metadata
         self.vllm_config = vllm_config
         self.config = config
@@ -478,7 +497,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
 
 
 @native.support_torch_compile
-class AFDDeepseekV4Model(native.DeepseekV4Model):
+class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
     """DSV4 model with role-local Attention/FFN allocations."""
 
     fall_back_to_pt_during_load = False
@@ -493,7 +512,7 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
         # ### PATCH START: initialize role-local model
         afd_config = parse_afd_config(vllm_config, validate=False)
         if (
-            afd_config.connector == AFD_ASYNC_CONNECTOR
+            afd_config.connector in (AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR)
             and not afd_config.compute_gate_on_attention
         ):
             raise ValueError(
@@ -643,14 +662,6 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
         )
         # ### PATCH END: AFD model introspection
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(hidden_states, **kwargs)
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
             layer.layer_idx
@@ -672,19 +683,11 @@ class AFDDeepseekV4Model(native.DeepseekV4Model):
             router_logits_dtype=gate.out_dtype or gate.weight.dtype,
         )
 
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        raise NotImplementedError(
-            "DSV4 AFD never returns gate outputs through this method. "
-            "The Attention CAM runner sends top-k routes directly."
-        )
 
-
-class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
+class AFDDeepseekV4ForCausalLM(
+    AFDCausalLMHooks,
+    native.AscendDeepseekV4ForCausalLM,
+):
     """Ascend DSV4 causal LM wrapper for AFD."""
 
     model_cls = AFDDeepseekV4Model
@@ -693,11 +696,6 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
     # input_ids, so the connector must transport them and the FFN runner
     # installs them in the forward context before the FFN compute.
     afd_requires_input_ids = True
-
-    # The wire slot carries either token ids or Attention-side routing, never both.
-    # When the router lives on Attention with the sync connector, the FFN side needs
-    # the routing instead of the ids, and the runner must ask for it by name.
-    afd_requires_attention_routing = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         self.afd_config = parse_afd_config(vllm_config, validate=False)
@@ -737,39 +735,22 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
             ).data.to(torch.float32)
         # ### PATCH END: retain FFN gate-on-A W8A8 scales after quant finalize
 
+    def get_mega_expert_weights(self, rank: int) -> dict[int, "LayerWeights"]:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            extract_mega_expert_weights,
+        )
+
+        return extract_mega_expert_weights(
+            self.model.layers,
+            rank,
+            self.config.hidden_size,
+            self.config.moe_intermediate_size,
+        )
+
     def get_quantized_expert_weights(
         self,
     ) -> "tuple[list[QuantizedExpertWeights], str]":
         return _extract_quantized_expert_weights(self.model.layers)
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx, **kwargs)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        return self.model.get_experts_routing_spec(layer_idx)
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model.compute_experts_output(
-            hidden_states,
-            layer_idx,
-            router_logits,
-        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Only the gate-on-Attention configuration gives Attention a router; with

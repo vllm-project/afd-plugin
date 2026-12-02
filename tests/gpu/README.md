@@ -1,15 +1,19 @@
-# CUDA connector device tests
+# CUDA GPU device tests
 
-Opt-in device tests for `DeepEPM2NAFDConnector`. They run the connector's
-transport and expert compute on real GPUs, without model weights or a vLLM
-server. Weekly CI runs the full suite on four H100 GPUs
-(`.buildkite/cuda/test-weekly.yml`).
+Opt-in GPU device tests for `DeepEPM2NAFDConnector`, Attention-side CUDA MoE
+routing parity, and the standalone GPU FFN service (`--backend gpu-deepep-m2n`).
+They run on real GPUs without full model checkpoints or a `vllm serve`
+deployment. PR/merge CI runs `test_attention_routing.py`
+(`.buildkite/cuda/test-{ready,merge}.yml`), and weekly CI runs the full DeepEP
+M2N suite on four H100 GPUs (`.buildkite/cuda/test-weekly.yml`).
 
 | File | Needs | Purpose |
 | --- | --- | --- |
-| `test_deepep_m2n_gpu.py` | pytest, up to 4 GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
+| `test_deepep_m2n_gpu.py` | pytest, up to 4 SM90+ GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
 | `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
 | `deepep_m2n_harness.py` | - | Multi-process harness: rank spawning, deterministic inputs, references, checks, scenarios, and benchmark scenarios |
+| `test_attention_routing.py` | pytest, 1+ GPU, vLLM | Bit-for-bit parity between AFD's Attention-side CUDA MoE output and native vLLM across DeepSeek-V2, Qwen3 MoE, and Qwen3.5/3.6 |
+| `test_ffn_faas_gpu.py` | pytest, 4 SM90+ GPUs, safetensors | End-to-end GPU smoke test for `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n` against synthetic Attention ranks, including eager, CUDA graph, `/stop`, and peer-crash teardown |
 | `__init__.py` | - | Package marker |
 
 ## Requirements

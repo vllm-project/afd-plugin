@@ -118,6 +118,16 @@ class AFDConnectorFactory:
 
 
 AFDConnectorFactory.register_connector(
+    "CAMAsyncMegaAFDConnector",
+    "afd_plugin.connectors.npu.async_mega",
+    "CAMAsyncMegaAFDConnector",
+    attention_moe_runner=(
+        "afd_plugin.model_executor.ffn.npu.remote",
+        "AFDAsyncMegaMoERunner",
+    ),
+    attention_moe_device="npu",
+)
+AFDConnectorFactory.register_connector(
     "P2pNcclAFDConnector",
     "afd_plugin.connectors.gpu.p2p",
     "P2pNcclAFDConnector",

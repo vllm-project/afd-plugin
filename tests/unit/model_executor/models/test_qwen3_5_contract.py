@@ -369,6 +369,50 @@ def test_ffn_compute_ffn_output_rejects_external_router():
         layer.compute_ffn_output(torch.zeros(2, 4))
 
 
+def _bare_module(cls):
+    module = object.__new__(cls)
+    nn.Module.__init__(module)
+    return module
+
+
+def test_conditional_generation_routes_ffn_compute_to_text_model_layer():
+    """The checkpoint wrapper reaches the text model's decoder layer.
+
+    Why: the FFN runner calls the hooks on the object ``get_model()`` returns,
+    which is the multimodal wrapper; its ``afd_inner_model`` override must pick
+    ``language_model.model``, not the wrapper or the causal LM.
+    """
+
+    class OffsetInternalMoe(native.Qwen3NextSparseMoeBlock):
+        def forward(self, hidden_states):
+            return hidden_states + self.offset
+
+    layers = []
+    for offset in (1.0, 2.0):
+        moe = _bare_module(OffsetInternalMoe)
+        moe.experts = type("Experts", (), {"gate": object()})()
+        moe.offset = offset
+        layer = _bare_module(adapter.AFDQwen3_5DecoderLayer)
+        layer.afd_role = "ffn"
+        layer.mlp = moe
+        layers.append(layer)
+    text_model = _bare_module(adapter.AFDQwen3_5Model)
+    text_model.layers = nn.ModuleList(layers)
+    text_model.start_layer, text_model.end_layer = 0, len(layers)
+    causal_lm = _bare_module(adapter.AFDQwen3_5MoeForCausalLM)
+    causal_lm.model = text_model
+    wrapper = _bare_module(adapter.AFDQwen3_5MoeForConditionalGeneration)
+    wrapper.language_model = causal_lm
+    hidden_states = torch.zeros(2, 4)
+
+    assert wrapper.afd_inner_model() is text_model
+    assert wrapper.get_experts_layer_indices() == (0, 1)
+    assert torch.equal(wrapper.compute_ffn_output(hidden_states, 1), hidden_states + 2)
+    assert torch.equal(
+        causal_lm.compute_ffn_output(hidden_states, 0), hidden_states + 1
+    )
+
+
 def test_qwen_causal_model_retains_afd_aligned_cache_scope(monkeypatch):
     monkeypatch.setattr(
         adapter,
@@ -501,19 +545,16 @@ def conditional_config(monkeypatch):
     [
         ("afd.compute_gate_on_attention", True, "compute_gate_on_attention=true with"),
         ("afd.connector", DEEPEP_M2N_CONNECTOR, "compute_gate_on_attention=true with"),
-        ("config.speculative_config", SimpleNamespace(), "speculative decoding"),
-        ("config.lora_config", SimpleNamespace(), "LoRA"),
+        (
+            "config.speculative_config",
+            SimpleNamespace(),
+            "Qwen3.5/3.6 does not support speculative decoding",
+        ),
+        ("config.lora_config", SimpleNamespace(), "Qwen3.5/3.6 does not support LoRA"),
         (
             "config.model_config.multimodal_config.language_model_only",
             False,
             "pass --language-model-only",
-        ),
-        ("config.parallel_config.use_sequence_parallel_moe", True, "SP MoE"),
-        ("config.parallel_config.enable_eplb", True, "EPLB"),
-        (
-            "config.parallel_config.pipeline_parallel_size",
-            2,
-            "pipeline_parallel_size=1",
         ),
     ],
 )
@@ -526,7 +567,7 @@ def test_qwen_rejects_unsupported_configuration_before_construction(
         target = getattr(target, parent)
     setattr(target, field, value)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(RuntimeError, match=message):
         adapter.AFDQwen3_5MoeForConditionalGeneration(
             vllm_config=conditional_config.config
         )
@@ -539,7 +580,7 @@ def test_qwen_m2n_rejects_config_without_shared_expert(conditional_config):
         shared_expert_intermediate_size=0
     )
 
-    with pytest.raises(ValueError, match="requires a shared expert"):
+    with pytest.raises(RuntimeError, match="requires a shared expert"):
         adapter.AFDQwen3_5MoeForConditionalGeneration(
             vllm_config=conditional_config.config
         )

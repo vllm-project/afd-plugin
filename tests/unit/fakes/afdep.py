@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """A stand-in for afdEP-comm's ``afdep`` package where it is not installed.
 
-``DeepEPM2NAFDConnector`` imports ``afdep`` when its module loads. The stand-in
-provides the names it imports, so connector tests run on hosts without
-afdEP-comm; tests that build the lanes substitute ``FakeConfig`` and
-``FakeLanes``.
+The DeepEP M2N connector's afdEP-comm transport (``deepep_m2n.afdep_comm``)
+imports ``afdep`` when its module loads. The stand-in provides the names it
+imports, so transport tests run on hosts without afdEP-comm; tests that build
+the lanes substitute ``FakeConfig`` and ``FakeLanes``.
 """
 
 from __future__ import annotations
@@ -70,9 +70,7 @@ def install_fake_afdep() -> None:
     if "afdep" in sys.modules or find_spec("afdep") is not None:
         return
     package = ModuleType("afdep")
-    package.Buffer = type("Buffer", (), {})  # type: ignore[attr-defined]
     package.Config = FakeConfig  # type: ignore[attr-defined]
-    package.DispatchHandle = type("DispatchHandle", (), {})  # type: ignore[attr-defined]
     package.Lanes = FakeLanes  # type: ignore[attr-defined]
     # A module without a spec makes a later find_spec("afdep") raise instead of
     # reporting the package as missing.
