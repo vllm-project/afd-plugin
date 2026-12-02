@@ -211,13 +211,15 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
         cpu_sync_min_tokens: Eager steps whose bucket is below this skip the
             host sync that reads receive counts; FFN ranks then allocate the
             worst-case receive size instead. ``0`` always syncs in eager mode.
-        combine_sm_handoff: FFN, CUDA graphs with two lanes (DBO), one NVLink
-            domain: a lane's expert pass starts only once every block of the
-            other lane's preceding combine is running, so the combine gets its
-            SMs before DeepGEMM's persistent grid takes them all (see
-            ``_gate_on_other_lanes_combine``). Off by default: it helps when
-            the combine waits behind the GEMMs, and costs GEMM1 SMs when the
-            FFN is weight-bound. Elsewhere it stays off, with a warning.
+        combine_sm_handoff: Experimental. FFN, CUDA graphs with two lanes
+            (DBO), one NVLink domain: a lane's expert pass waits until every
+            block of the other lane's preceding combine has started, so the
+            combine can get its SMs before DeepGEMM's persistent grid takes
+            them all (see ``_gate_on_other_lanes_combine``). Off by default;
+            meant to help models with large experts, where a long expert pass
+            would otherwise delay the combine. CUDA treats the trigger as best
+            effort, so the expert pass may instead wait for the combine to
+            finish. Elsewhere it stays off, with a warning.
     """
 
     capacity_tokens_per_rank: int | None = None
