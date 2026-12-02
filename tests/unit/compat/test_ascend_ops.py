@@ -43,10 +43,16 @@ def test_ascend_ops_paths_are_plugin_owned():
         / "_cann_ops_custom/vendors/afd-plugin"
     )
     assert cust_opapi_path.parent == vendor_path / "op_api" / "lib"
-    assert cust_opapi_path.name in {"libcust_opapi.so", "libafd_cust_opapi.so"}
+    assert cust_opapi_path.name in {
+        "libcust_opapi.so",
+        "libafd_cust_opapi.so",
+        "libafd_async_opapi.so",
+    }
 
 
-@pytest.mark.parametrize("private_a5_library", [False, True])
+@pytest.mark.parametrize(
+    "private_a5_library", [None, "libafd_cust_opapi.so", "libafd_async_opapi.so"]
+)
 def test_ascend_ops_loader_sets_explicit_cust_opapi_path(
     tmp_path, monkeypatch, private_a5_library
 ):
@@ -58,7 +64,7 @@ def test_ascend_ops_loader_sets_explicit_cust_opapi_path(
     cust_opapi_path = op_api_lib / "libcust_opapi.so"
     cust_opapi_path.touch()
     if private_a5_library:
-        cust_opapi_path = op_api_lib / "libafd_cust_opapi.so"
+        cust_opapi_path = op_api_lib / private_a5_library
         cust_opapi_path.touch()
     monkeypatch.setattr(ops, "get_afd_cann_vendor_path", lambda: vendor_path)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/native/vendor")
@@ -172,3 +178,22 @@ def test_async_loader_reports_unloadable_vendor(
         ensure_afd_async_ops_available()
     assert path in str(error.value)
     assert isinstance(error.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize("packaged,loaded", [(True, False), (False, True)])
+def test_loader_rejects_extension_vendor_abi_mismatch(
+    monkeypatch, tmp_path, packaged, loaded
+):
+    library = tmp_path / ("libafd_async_opapi.so" if packaged else "libcust_opapi.so")
+    extension = SimpleNamespace(uses_afd_async_registered_buffers=loaded)
+    monkeypatch.setattr(ops, "get_afd_cust_opapi_path", lambda: library)
+    monkeypatch.setattr(ops, "ensure_afd_custom_opp_env", lambda: None)
+    monkeypatch.delenv(ops.AFD_CUST_OPAPI_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, "afd_plugin._C_ascend", extension)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    ops.ensure_cam_p2p_ops_available.cache_clear()
+    with pytest.raises(
+        RuntimeError, match="Incompatible Ascend extension and vendor"
+    ) as exc:
+        ops.ensure_cam_p2p_ops_available()
+    assert str(library) in str(exc.value)

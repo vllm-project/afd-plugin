@@ -148,4 +148,9 @@ TORCH_LIBRARY(afd_ascend, ops) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "AFD Ascend A2E/E2A custom operator bindings";
+#ifdef AFD_ASYNC_REGISTERED_BUFFERS
+  m.attr("uses_afd_async_registered_buffers") = true;
+#else
+  m.attr("uses_afd_async_registered_buffers") = false;
+#endif
 }

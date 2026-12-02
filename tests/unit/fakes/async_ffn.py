@@ -45,7 +45,6 @@ def load_async_modules(monkeypatch):
         "vllm.utils.torch_utils",
         "vllm_ascend.utils",
         "vllm.v1.worker.gpu.shutdown",
-        "afd_plugin.compat.npu.ops",
         "afd_plugin.compat.npu.forward_context",
         "afd_plugin.compat.npu.profiler",
         "afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered",
@@ -54,9 +53,18 @@ def load_async_modules(monkeypatch):
         "afd_plugin.v1.worker.ffn_metadata",
     ):
         stub(name)
+    stub("afd_plugin.compat.npu.ops", uses_afd_async_registered_buffers=lambda: False)
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
+    load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.backend")
+    load_host_module(
+        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.compact_payload"
+    )
+    load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.io_log")
+    load_host_module(
+        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.async_cam_session"
+    )
     load_host_module(monkeypatch, "tests.unit.fakes.connector")
     group = load_host_module(monkeypatch, "afd_plugin.distributed.afd_process_group")
     stub("afd_plugin.distributed", init_afd_process_group=group.init_afd_process_group)

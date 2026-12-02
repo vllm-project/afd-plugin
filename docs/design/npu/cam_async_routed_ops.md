@@ -66,6 +66,9 @@ The 910C build selects A2E/E2A and all four routed-only operators.
 `setup.py` passes the same `SOC_VERSION` to the ACLNN build and the
 extension CMake configuration (`AFD_SOC_VERSION`).
 
+Ascend 950 uses the AFD_ASYNC registered-buffer protocol and dispatcher namespace.
+See the [950 integration](ascend950_afd_async_registered.md) for its build and checks.
+
 `AFD_SKIP_ACLNN_BUILD=1` requires an existing, matching AFD vendor package
 with all four async ACLNN symbols. Rebuild the complete operator package after
 changing its source or SOC. Use the dependency stack in the

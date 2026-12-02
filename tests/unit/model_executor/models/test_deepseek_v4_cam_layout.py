@@ -69,7 +69,8 @@ def test_target_dbo_restores_its_own_layout_and_adds_shared_once(
         assert context.metadata.layer_idx == 3
         assert context.metadata.stage_idx == 1
         assert context.metadata.seq_lens == [5 if sp else 3]
-        assert payload.keys() == {"topk_ids", "topk_weights"}
+        assert payload.keys() == {"topk_ids", "topk_weights", "dispatch_layout"}
+        assert payload["dispatch_layout"].valid_local_tokens == (5 if sp else 2)
         torch.testing.assert_close(states, local(hidden))
         torch.testing.assert_close(payload["topk_ids"], local(ids))
         torch.testing.assert_close(payload["topk_weights"], local(weights))

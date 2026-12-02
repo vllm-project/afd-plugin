@@ -107,7 +107,7 @@ Connectors expose `attention_step()` and a backend-owned `FFNExecutionSession`.
 The Async FFN runner and worker use its service predicate, first-step hook,
 completion hook, drain callback, receiver completion and pre-release validation;
 they do not inspect Pull state. Push uses the no-op default session. Pull owns
-idle enablement, sticky status checks and the `quiet → drain → stopped` handshake
+idle enablement, sticky status checks and the `quiet â†’ drain â†’ stopped` handshake
 in `connectors/npu/async_cam_runtime/async_cam_session.py`. Shutdown validates the
 session before releasing graph, profiler, model or communication resources;
 failures retain those resources. Attention batches the same device-status fence
@@ -349,12 +349,11 @@ CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:
 the connector initializes. The package can therefore be imported without the
 NPU extension, but the CAMP2P data path cannot run without it.
 
-`CAMAsyncAFDConnector` loads the same AFD extension and additionally requires
-the four compact dispatch and combine operators built for Ascend 910C.
-Attention owns shared experts and FFN owns routed experts.
-See [the routed-only guide](../npu/cam_async_routed_ops.md) for metadata
-and window lifetime contracts. Device validation remains necessary for each
-target topology.
+On 910C, `CAMAsyncAFDConnector` uses the compact routed-only AFD dispatcher.
+On 950, the connector uses the four AFD_ASYNC registered-buffer operators bundled
+in the plugin and a paired DeepEP transaction scheduler. Attention owns shared
+experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops.md) Â·
+[950 integration](../npu/ascend950_afd_async_registered.md).
 
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).

@@ -4,18 +4,35 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from afd_plugin.connectors.base import FFNExecutionSession
+from afd_plugin.connectors.metadata import (
+    AFDA2FTransferPayload,
+    AFDTransferContext,
+    AFDTransferMetadata,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.backend import CAMSession
+from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+    AFDAsyncTransferState,
+    _require_async_transfer_state,
+    _validate_topk_payload,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
 
 if TYPE_CHECKING:
     import torch
     from torch import Tensor
 
-    from afd_plugin.connectors.metadata import AFDTransferContext
-    from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
+    from afd_plugin.connectors.npu.async_cam import (
+        AFDAsyncTopology,
+        CAMAsyncAFDConnector,
+    )
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
+        CAMDispatchLayout,
+    )
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
     )
@@ -28,7 +45,112 @@ PULL_IDLE_BUDGET_INDEX = 64
 PULL_IDLE_SCANS = 8
 
 
-class PushCAMSession(FFNExecutionSession):
+def _compact_args(
+    connector: CAMAsyncAFDConnector, states: AFDAsyncTransferState
+) -> dict[str, Tensor | int | str | None]:
+    """Fields shared by the compact CAM operator schemas."""
+    return dict(
+        comm_args=connector.comm_args,
+        comm_id=connector.comm_id,
+        hidden_size=states.hidden_size,
+        top_k=states.topk,
+        moe_rank_num=connector.ffn_size,
+        attn_rank_num=connector.attn_size,
+        route_expert_num_per_moe=connector.expert_per_rank,
+        world_size=connector.topology.world_size,
+        group_name=connector.group_name,
+    )
+
+
+class CompactCAMSession(CAMSession):
+    """Compact Push and Pull share routing metadata and use distinct native calls."""
+
+    @abstractmethod
+    def pending_for(
+        self, stage: int
+    ) -> tuple[AFDTransferContext, Tensor, Tensor] | None: ...
+
+    @abstractmethod
+    def dispatch(
+        self,
+        payload: tuple[AFDTransferContext, Tensor, Tensor],
+        **args: Tensor | int | str | None,
+    ) -> None: ...
+
+    @abstractmethod
+    def combine(self, stage: int, **args: Tensor | int | str | None) -> Tensor: ...
+
+    @property
+    def topk_dtype(self) -> torch.dtype:
+        import torch
+
+        return torch.int32
+
+    def send_attention(
+        self,
+        connector: CAMAsyncAFDConnector,
+        context: AFDTransferContext,
+        hidden_states: Tensor,
+        topk_ids: Tensor,
+        topk_weights: Tensor,
+        layout: CAMDispatchLayout | None,
+    ) -> None:
+        states = _require_async_transfer_state(context)
+        args = _compact_args(connector, states) | dict(
+            x=hidden_states,
+            expert_ids=topk_ids,
+            max_seq_len=connector.max_num_batched_tokens,
+            batch_size=states.batch_size,
+            attn_rank_id=connector.world_rank,
+            layer_index=states.layer_idx,
+            tp_size=connector.tp_size,
+            dynamic_quant=connector.dynamic_quant,
+        )
+        log_cam_op_values("async_dispatch_send", "inputs", **args)
+        self.dispatch((context, topk_ids, topk_weights), **args)
+
+    def combine_attention(
+        self,
+        connector: CAMAsyncAFDConnector,
+        ref_tensor: Tensor,
+        ubatch_idx: int,
+        context: AFDTransferContext | None,
+    ) -> Tensor:
+        payload = self.pending_for(ubatch_idx)
+        if payload is None:
+            raise RuntimeError(
+                "CAMAsyncAFDConnector recv_ffn_output is missing pending "
+                "Attention metadata",
+            )
+        if context is not None and context is not payload[0]:
+            raise RuntimeError(
+                "CAMAsyncAFDConnector recv_ffn_output context does not match "
+                "the next pending Attention dispatch",
+            )
+        context, topk_ids, topk_weights = payload
+
+        states = _require_async_transfer_state(context)
+        _validate_topk_payload(
+            topk_ids,
+            topk_weights,
+            batch_size=states.batch_size,
+            topk=states.topk,
+        )
+        placeholder = ref_tensor.new_empty((1,))
+        args = _compact_args(connector, states) | dict(
+            expand_x=placeholder,
+            expert_ids=topk_ids,
+            expert_scales=topk_weights,
+            batch_size=states.batch_size,
+            attn_rank_id=connector.world_rank,
+        )
+        log_cam_op_values("async_combine_recv", "inputs", **args)
+        output = self.combine(ubatch_idx, **args)
+        log_cam_op_values("async_combine_recv", "outputs", output=output)
+        return output
+
+
+class PushCAMSession(CompactCAMSession):
     """Push owns per-stage routing queues; FFN uses separate receive/send calls."""
 
     comm_id = CAM_COMM_ID
@@ -77,6 +199,85 @@ class PushCAMSession(FFNExecutionSession):
             del self.pending[stage]
         return output
 
+    def receive_ffn(
+        self, connector: CAMAsyncAFDConnector, ubatch_idx: int, **kwargs: Any
+    ) -> AFDA2FTransferPayload:
+        import torch
+
+        batch_size = int(
+            kwargs.get("batch_size", connector.max_num_batched_tokens) or 1
+        )
+        layer_idx = int(kwargs.get("layer_idx", 0) or 0)
+        metadata = AFDTransferMetadata.create_ffn_metadata(
+            layer_idx=layer_idx,
+            stage_idx=ubatch_idx,
+            seq_lens=[batch_size],
+        )
+        states = AFDAsyncTransferState(
+            batch_size=batch_size,
+            hidden_size=connector.hidden_size,
+            topk=connector.topk,
+            layer_idx=layer_idx,
+        )
+        context = AFDTransferContext(
+            metadata=metadata,
+            states=states,
+        )
+        placeholder = kwargs.get("placeholder", self.placeholder)
+        args = _compact_args(connector, states) | dict(
+            x=placeholder,
+            max_seq_len=connector.max_num_batched_tokens,
+            moe_rank_id=connector.world_rank,
+            tp_size=connector.tp_size,
+            dynamic_quant=connector.dynamic_quant,
+        )
+        log_cam_op_values("async_dispatch_recv", "inputs", **args)
+        outputs = torch.ops.afd_ascend.afd_async_dispatch_recv(**args)
+        hidden_states, dynamic_scales, batch_info, expert_token_nums = outputs
+        log_cam_op_values(
+            "async_dispatch_recv",
+            "outputs",
+            hidden_states=hidden_states,
+            dynamic_scales=dynamic_scales,
+            batch_info=batch_info,
+            expert_token_nums=expert_token_nums,
+        )
+        states.token_nums_rankid_layeridx = batch_info
+        states.group_list = expert_token_nums
+        states.dynamic_scales = dynamic_scales
+        return AFDA2FTransferPayload(
+            hidden_states=hidden_states,
+            context=context,
+        )
+
+    def return_ffn(
+        self,
+        connector: CAMAsyncAFDConnector,
+        ffn_output: Tensor,
+        context: AFDTransferContext,
+        **kwargs: Any,
+    ) -> None:
+        import torch
+
+        states = _require_async_transfer_state(context)
+        token_nums_rankid_layeridx = states.token_nums_rankid_layeridx
+        if token_nums_rankid_layeridx is None:
+            token_nums_rankid_layeridx = kwargs.get("token_nums_rankid_layeridx")
+        if token_nums_rankid_layeridx is None:
+            raise RuntimeError(
+                "AFD async CAM combine send requires "
+                "TokenNums_Rankid_Layeridx from async_dispatch_recv",
+            )
+        args = _compact_args(connector, states) | dict(
+            expand_x=ffn_output,
+            batch_info=token_nums_rankid_layeridx,
+            max_seq_len=connector.max_num_batched_tokens,
+            moe_rank_id=connector.world_rank,
+            tp_size=connector.tp_size,
+        )
+        log_cam_op_values("async_combine_send", "inputs", **args)
+        states.send_completion = torch.ops.afd_ascend.afd_async_combine_send(**args)
+
     def attention_step(self) -> AbstractContextManager[None]:
         return nullcontext()
 
@@ -88,7 +289,7 @@ class PushCAMSession(FFNExecutionSession):
         self.pending.clear()
 
 
-class PullCAMSession(FFNExecutionSession):
+class PullCAMSession(CompactCAMSession):
     """One in-flight Attention window; FFN runs the native fused transaction."""
 
     requires_drain = True
@@ -188,6 +389,20 @@ class PullCAMSession(FFNExecutionSession):
                 self.check_pull_status()
         finally:
             self._defer_status = previous
+
+    def receive_ffn(
+        self, connector: CAMAsyncAFDConnector, ubatch_idx: int, **kwargs: Any
+    ) -> AFDA2FTransferPayload:
+        raise RuntimeError("Pull FFN receive/compute/send belongs to the Mega executor")
+
+    def return_ffn(
+        self,
+        connector: CAMAsyncAFDConnector,
+        ffn_output: Tensor,
+        context: AFDTransferContext,
+        **kwargs: Any,
+    ) -> None:
+        raise RuntimeError("Pull FFN receive/compute/send belongs to the Mega executor")
 
     def check_pull_status(self) -> None:
         import torch
