@@ -101,8 +101,9 @@ class CAMFFNBackend:
         """
         assert self.runtime is not None
         self.runtime.execute_connector_driven_step()
-        if self.runtime.effective_mode == "eager":
-            # Preserve the mature eager loop's completion fence.
+        if self.runtime.needs_eager_fence:
+            # Preserve the mature eager loop's completion fence; backends that
+            # synchronize their own steps (MegaFFN persistent service) skip it.
             torch.npu.synchronize()
         return True
 

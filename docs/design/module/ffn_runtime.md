@@ -488,9 +488,15 @@ own native operator handles,
 workspace, zero bias and layer maps. There is no execution layer beneath the
 ModelRunner and no access to private model parameters from compute.
 
-Mega consumes the exported tensors independently of Layered. It prepares its
+The native Mega executor (`AsyncCAMMegaExecutor`, the `native_mc2:`
+negotiation path inside `NativeCAMComputeBackend`) consumes the exported
+`QuantizedExpertWeights` independently of Layered. It prepares its
 workspace before startup negotiation and binds live `comm_args` and the group
-name after connector initialization, before warmup/capture. Binding failures
+name after connector initialization, before warmup/capture
+(`bind_communication()`); this is the native MC2 communication surface, not
+the MegaFFN service binding described in
+[Optional MegaFFN Service Graph binding](#optional-megaffn-service-graph-binding).
+Binding failures
 are published through Startup and retain resources. Negotiation preserves the
 existing signature format, including `native_mc2:` and the W8A8 zero-bias layout;
 W8A8 Mega does not allocate Layered's unused zero bias. Eager/FULL transaction,
@@ -637,3 +643,87 @@ optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
 open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
+
+
+
+## Optional MegaFFN Service Graph binding
+
+The MegaFFN compute backend lives behind the `FFNComputeBackend` factory
+(`afd_plugin/v1/worker/npu/ffn_compute_backend.py`), selected with
+`ffn_compute_backend=mega_ffn` next to the unchanged `native` backend. Both
+backends implement the same `FFNComputeBackend` interface — build, signed
+admission, transaction execution and lifecycle — but their weight inputs
+are deliberately not unified: `NativeCAMComputeBackend` consumes
+`QuantizedExpertWeights` (dynamic-quant W4A8/W8A8, exported through
+`FFNModel.get_quantized_expert_weights()`), while `MegaFFNServiceBackend`
+consumes `ExpertWeightBundle` exports (BF16 or MXFP4_E8M0, exported through
+`FFNModel.get_expert_weight_bundles()`). Each backend converts its own
+weight format with its own kernels; the runner holds no per-backend
+branches. Within the native backend the platform decides the executor: on
+Ascend 950/A5 the AFD_ASYNC registered-buffer session drives the dynamic
+expert executor, or the MXFP4 executor when `dynamic_quant == 0` (weights
+read through `FFNModel.get_mxfp_expert_layers()`); on 910C/A3 the layered
+GMM executor serves the push path and the MC2 executor serves
+`ffn_mega_moe`.
+
+The MegaFFN call chain is `Connector.prepare_megaffn_service()` →
+`MegaFFNServiceBinding` → `MegaFFNServiceBackend` → `MegaFfnRunner`. The
+backend builds inside the graph-startup negotiation try of
+`initialize_afd_connector()`, before formal connector initialization: the
+connector supplies a `MegaFFNServiceBinding` (communication windows, layer
+directory, group name, TopK and receive rank) through its
+`prepare_megaffn_service()` seam. A build failure becomes the negotiated
+`FFNGraphPlan.executor_error`, so every rank — including Attention — fails
+fast instead of waiting out the rendezvous timeout, and the failed backend
+retains its resources for shutdown diagnostics. A programmatic harness or the
+FaaS attach path may instead pre-build explicitly via
+`AsyncNPUFFNModelRunner._initialize_compute_backend()` before CAM startup;
+re-entry then only revalidates the layer directory.
+
+This service binding is a different mechanism from the native Mega
+executor's `comm_args`, and the two must not be conflated. The native
+`AsyncCAMMegaExecutor` (the `native_mc2:` negotiation path inside
+`NativeCAMComputeBackend`) binds the connector's live `comm_args` tensor
+and group name after connector initialization, before warmup/capture
+(`bind_communication()`), and runs MC2 communication operators inside the
+runner's transaction. The MegaFFN `MegaFFNServiceBinding` is instead
+prepared before formal connector initialization and stays opaque to AFD:
+its service graph owns DispatchRecv/CombineSend internally, so the F-side
+transaction only calls `submit_service()`.
+
+The build passes loaded BF16 W13/W2 matrices (or MXFP4 matrices with E8M0
+scales) to MegaKernel's `build_service_weights`, which constructs its
+layer-major WeightBank. It requires Eager execution, static routed-only SwiGLU
+experts and one shared limit across Target/Draft layers. Shared experts,
+dynamic EPLB and unbound CAM Pull retirement are rejected.
+
+Each F-side transaction calls `submit_service()` once. The service graph owns
+Poll, DispatchRecv, planning, quantization, expert compute and CombineSend;
+AFD does not repeat receive/send outside the graph. This is a finite service
+epoch submitted by Host, not an autonomous Device loop. Persistent startup is
+performed once after connector initialization. The worker joins its receive loop
+before stopping the persistent runtime and closing communication resources.
+Device-wide synchronization is omitted because the daemon remains resident;
+`submit_service()` must wait for and validate its own finite epoch completion.
+
+In NPU async-DP Attention, `EngineCore` reclaims SIGTERM/SIGINT ownership
+before entering its busy loop and after each model step. The first real
+request can lazily load an Ascend graph module which replaces those handlers
+without waking the idle input queue. Restoring ownership before the next
+queue wait preserves vLLM's drain path. This does not change F-side stop
+ordering or the graph module's process-exit cleanup.
+
+MegaKernel must provide `CamServiceConfig`, `MegaFfnRunner` service methods and
+`build_service_weights`; it is loaded lazily and is not bundled with AFD.
+`tests/e2e/operators/megaffn_service_local.py` uses the MR837 local transport
+fixtures with real Device computation and deterministic per-layer expert weights.
+It requires the external fixture library, its verified build manifest and the
+Ascend950 BF16 connector support from PR #628. With that environment activated:
+
+```bash
+python tests/e2e/operators/megaffn_service_local.py \
+  --home "$MR837_TEST_OUTPUT" --layers 3 --output service-result.json
+```
+
+This harness is not a cross-card communication test or a `vllm serve` launcher.
+Production DR/CS bindings remain the communication operator team's responsibility.

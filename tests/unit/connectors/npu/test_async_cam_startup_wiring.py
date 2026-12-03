@@ -13,7 +13,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -27,12 +27,16 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     resolve_ffn_mode,
 )
 from afd_plugin.validation import validate_npu_model_runner_v2_config
+from afd_plugin.v1.worker.npu.ffn_compute_backend import merge_expert_weight_bundles
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
 from tests.unit.fakes.async_ffn import (
+    fake_megaffn_service,
     load_async_modules,
     load_ffn_owners,
     load_host_module,
+    service_model,
 )
+from tests.unit.fakes.connector import FakeFFNSession
 from tests.unit.fakes.graph import Graph
 from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
 
@@ -167,9 +171,14 @@ def test_sync_camp2p_does_not_require_layered_async_weights(
     fail_if_unsupported_npu_afd_features(config)
 
 
+def backend_module():
+    return sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+
+
 @pytest.fixture
 def layered_startup_runner(modules, monkeypatch, mode, invalid):
     _, cam, runtime = modules
+    backend = backend_module()
 
     def executor(layers):
         signature = repr(tuple(layer.layer_idx for layer in layers))
@@ -177,9 +186,9 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
             layer_id_to_slot=None, graph_signature=lambda capacity: signature
         )
 
-    monkeypatch.setattr(runtime, "AsyncCAMLayeredExecutor", executor)
+    monkeypatch.setattr(backend, "AsyncCAMLayeredExecutor", executor)
     monkeypatch.setattr(
-        runtime,
+        backend,
         "expert_weight_signature",
         lambda layers, capacity: repr(tuple(layer.layer_idx for layer in layers)),
     )
@@ -196,6 +205,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     if invalid == "layers":
         draft = [SimpleNamespace(layer_idx=6)]
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: (target, "unsupported target"),
@@ -214,8 +224,13 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
         [connector.graph_startup.plan]
     )
     runner.connector = connector
-    runner.session = cam.PushCAMSession(runtime.torch.bfloat16)
-    runner._failure = runner._layered_executor = runner._mega_executor = None
+    session = cam.PushCAMSession(runtime.torch.bfloat16)
+    # The compute backend reads the session through the connector, matching
+    # the production ffn_session() handoff.
+    connector.ffn_session = lambda: session
+    runner.session = session
+    runner.device = SimpleNamespace(type="npu", index=0)
+    runner._failure = None
     runner.requested_mode = mode
     return runner, connector
 
@@ -250,12 +265,14 @@ def test_ffn_startup_validates_target_and_draft_weights(
 def test_mega_executor_failure_is_published_during_startup(modules, monkeypatch, mode):
     _, _, runtime = modules
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: ([SimpleNamespace(layer_idx=2)], ""),
     )
     runner.draft_model = None
-    runner._failure = runner._layered_executor = runner._mega_executor = None
+    runner.device = SimpleNamespace(type="npu", index=0)
+    runner._failure = None
     runner.requested_mode = mode
     connector = SimpleNamespace(
         is_initialized=False,
@@ -275,7 +292,7 @@ def test_mega_executor_failure_is_published_during_startup(modules, monkeypatch,
     def fail_executor(*_args, **_kwargs):
         raise ValueError("unsupported Mega weights")
 
-    monkeypatch.setattr(runtime, "AsyncCAMMegaExecutor", fail_executor)
+    monkeypatch.setattr(backend_module(), "AsyncCAMMegaExecutor", fail_executor)
     with pytest.raises(ValueError, match="unsupported Mega weights"):
         runner.initialize_afd_connector()
     assert connector.graph_startup.plan.executor_error == "unsupported Mega weights"
@@ -321,20 +338,22 @@ def independent_mega_runner(modules, monkeypatch):
     def forbidden_layered(*args):
         raise AssertionError("Mega must not construct Layered")
 
-    monkeypatch.setattr(runtime, "AsyncCAMLayeredExecutor", forbidden_layered)
-    monkeypatch.setattr(runtime, "AsyncCAMMegaExecutor", lambda *args, **kw: mega)
+    backend = backend_module()
+    monkeypatch.setattr(backend, "AsyncCAMLayeredExecutor", forbidden_layered)
+    monkeypatch.setattr(backend, "AsyncCAMMegaExecutor", lambda *args, **kw: mega)
     monkeypatch.setattr(
-        runtime, "expert_weight_signature", lambda layers, capacity: "weights"
+        backend, "expert_weight_signature", lambda layers, capacity: "weights"
     )
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.afd_config = AFDConfig()
     runner.__dict__.update(
         model=model,
         draft_model=None,
         connector=connector,
         requested_mode="eager",
+        device=SimpleNamespace(type="npu", index=0),
+        layer_ids=(),
         _failure=None,
-        _layered_executor=None,
-        _mega_executor=None,
         _first_step=False,
         _graph=None,
         _is_shutdown=False,
@@ -625,9 +644,11 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
         device="npu:0",
         model=SimpleNamespace(get_experts_layer_indices=lambda: (5, 2)),
         draft_model=None,
-        _initialize_ffn_executor=lambda: "weights",
-        _layered_executor=None,
-        _mega_executor=None,
+        _compute_backend=SimpleNamespace(
+            build=lambda *args: "weights",
+            start=lambda connector: None,
+            signature="weights",
+        ),
         connector=SimpleNamespace(
             is_initialized=False,
             graph_startup=startup,
@@ -705,7 +726,6 @@ def npu_worker(request, ffn_owners, monkeypatch):
         monkeypatch.setattr(
             module, "create_npu_ffn_model_runner", lambda *args: events.append("runner")
         )
-        module.get_ascend_device_type.return_value = module.AscendDeviceType.A3
     config = npu_vllm_config(
         role=role,
         connector="CAMAsyncAFDConnector",
@@ -821,11 +841,34 @@ def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_work
 
 
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)
-def test_ffn_device_capability_fails_before_workspace_or_runner(npu_worker):
-    npu_worker.module.get_ascend_device_type.return_value = object()
-    with pytest.raises(ValueError, match="requires Ascend 910C/A3"):
-        npu_worker.worker.init_device()
-    assert npu_worker.events == []
+def test_ffn_device_initialization_defers_compute_backend_admission(
+    npu_worker, monkeypatch
+):
+    monkeypatch.setattr(
+        sys.modules["afd_plugin.compat.npu.ops"],
+        "uses_afd_async_registered_buffers",
+        lambda: True,
+    )
+    import torch
+
+    npu_worker.worker.vllm_config.model_config.dtype = torch.bfloat16
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    npu_worker.worker.init_device()
+    assert npu_worker.events == ["ops", "device", "workspace", "runner"]
+
+
+@pytest.mark.parametrize("mode,invalid", [("eager", None)])
+def test_native_ffn_admits_a5_before_communication_startup(
+    layered_startup_runner, mode, invalid
+):
+    # Ascend 950/A5 is a supported native platform since the registered-buffer
+    # CAM work: admission no longer rejects it, and a clean build publishes an
+    # error-free plan before communication starts.
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    runner, connector = layered_startup_runner
+    runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.executor_error == ""
+    assert connector.graph_startup.plan.signature
 
 
 @pytest.fixture
@@ -863,7 +906,16 @@ def receiver_graph_worker(ffn_owners, monkeypatch):
     monkeypatch.setattr(
         runtime.torch.npu, "graph", lambda *args, **kwargs: nullcontext()
     )
-    runner._layered_executor = lambda hidden, *args, **kwargs: hidden
+    native_type = backend_module().NativeCAMComputeBackend
+    backend = native_type.__new__(native_type)
+    backend._layered_executor = lambda hidden, *args, **kwargs: hidden
+    backend._mega_executor = None
+    backend._afd_async_executor = None
+    backend._registered_work = None
+    backend._signature = "layered"
+    backend._connector = connector
+    backend._layer_ids = (2,)
+    runner._compute_backend = backend
     runner._initialize_graph(runtime.torch.npu.Stream(device=runner.device))
     runner._capture_graph()
     shutdown = ModuleType("vllm.v1.worker.gpu.shutdown")
@@ -1197,7 +1249,16 @@ def test_runner_drain_returns_completed_response_or_session_error(
     responses = []
     runner.connector.send_ffn_output = lambda output, context: responses.append(output)
     # The host executor emits a peer response; it does not simulate device compute.
-    runner._mega_executor = lambda: runner.connector.send_ffn_output("response", None)
+    native_type = backend_module().NativeCAMComputeBackend
+    backend = native_type.__new__(native_type)
+    backend._mega_executor = lambda: runner.connector.send_ffn_output("response", None)
+    backend._afd_async_executor = None
+    backend._registered_work = None
+    backend._layered_executor = None
+    backend._signature = "mega"
+    backend._connector = runner.connector
+    backend._layer_ids = (2, 5)
+    runner._compute_backend = backend
     if fails:
         with pytest.raises(RuntimeError, match="source did not drain"):
             runner.drain()
@@ -1240,3 +1301,337 @@ def test_runner_shutdown_retains_model_and_communication_on_unsafe_session(
         runner.shutdown()
     assert runner.get_model() is model
     assert connector.is_initialized and connector.comm_args is resource
+
+
+@pytest.fixture
+def service_worker(ffn_owners, monkeypatch, request):
+    persistent = request.param
+    _, runtime, module = ffn_owners
+    events = []
+    runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.effective_mode = "eager"
+    # A built persistent service waives the eager fence and orders shutdown;
+    # the None backend keeps the mature fence-and-close behavior.
+    runner._compute_backend = (
+        SimpleNamespace(
+            signature="megaffn_service",
+            needs_eager_fence=False,
+            requires_ordered_shutdown=True,
+            failure=None,
+        )
+        if persistent
+        else None
+    )
+    runner.session = SimpleNamespace(
+        requires_drain=False, finish_receiver=lambda: events.append("finished")
+    )
+    serving = iter((True, True, False))
+    runner.execute_connector_driven_step = lambda stop: next(serving)
+    runner.drain = lambda: events.append("drain")
+    runner.shutdown = lambda: events.append("shutdown")
+    runner.connector = SimpleNamespace(close=lambda: events.append("close"))
+    worker = module.AFDNPUFFNWorker.__new__(module.AFDNPUFFNWorker)
+    worker.model_runner, worker.device = runner, "npu:2"
+    worker._ffn_shutdown_event = threading.Event()
+    worker._ffn_loop_error = None
+    worker._ffn_thread = SimpleNamespace(
+        join=lambda **kw: events.append("join"), is_alive=lambda: False
+    )
+    monkeypatch.setattr(
+        runtime.torch.npu, "synchronize", lambda: events.append("fence")
+    )
+    return worker, events, persistent
+
+
+@pytest.mark.parametrize("service_worker", [False, True], indirect=True)
+def test_service_worker_avoids_device_wide_fence_and_closes_after_join(service_worker):
+    worker, events, persistent = service_worker
+    worker._run_ffn_server_loop()
+    worker.stop_ffn_server_loop()
+    if persistent:
+        assert events == ["drain", "finished", "join", "shutdown"]
+    else:
+        assert events == ["fence", "fence", "drain", "finished", "close", "join"]
+
+
+def service_config(layer_ids, local_experts=2):
+    from dataclasses import make_dataclass
+
+    config_type = make_dataclass("ServiceConfig", ["layer_ids", "local_experts", "groups", ("swiglu_limit", float, 0.0)], frozen=True)
+    return config_type(layer_ids, local_experts, len(layer_ids) * local_experts)
+
+
+@pytest.fixture
+def service_runner(monkeypatch):
+    _, connector_module, module = load_async_modules(monkeypatch)
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+        AsyncCAMGraphStartup,
+        resolve_ffn_mode,
+    )
+
+    events = []
+    connector = SimpleNamespace(
+        is_initialized=False,
+        dynamic_quant=0,
+        graph_startup=AsyncCAMGraphStartup(2, 2, 3),
+        ffn_session=FakeFFNSession,
+        recv_attn_output=Mock(side_effect=AssertionError("external DR")),
+        send_ffn_output=Mock(side_effect=AssertionError("external CS")),
+        close=lambda: events.append("close"),
+    )
+
+    def prepare_megaffn_service(*, layer_ids, local_experts, device):
+        return connector_module.MegaFFNServiceBinding(
+            owner=object(),
+            config=service_config(layer_ids, local_experts),
+            group_name="test-local",
+            num_topk=2,
+            recv_rank=0,
+            device=device,
+        )
+
+    connector.prepare_megaffn_service = prepare_megaffn_service
+
+    def initialize():
+        connector.graph_startup.mode = resolve_ffn_mode([connector.graph_startup.plan])
+        connector.is_initialized = True
+
+    connector.init_afd_connector = initialize
+    cfg = npu_vllm_config(
+        role="ffn",
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+    )
+    cfg.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+    cfg.model_config.enforce_eager = True
+    runner = module.AsyncNPUFFNModelRunner(cfg, SimpleNamespace(index=2), connector)
+    runner.attach_model(service_model(runner.device), parameter_bytes=0)
+    service = fake_megaffn_service(monkeypatch, events)
+    runner._initialize_compute_backend()
+    return runner, connector, service, events
+
+
+def test_service_submits_one_epoch_per_step_without_external_dr_cs(service_runner):
+    runner, connector, _, events = service_runner
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    runner.initialize_afd_connector()
+    for _ in range(4):
+        assert runner.execute_connector_driven_step()
+    runner.mark_receiver_exited()
+    runner.shutdown()
+    runner.shutdown()
+    assert events == ["start", "epoch", "epoch", "epoch", "epoch", "stop", "close"]
+    connector.recv_attn_output.assert_not_called()
+    connector.send_ffn_output.assert_not_called()
+
+
+def test_service_stop_failure_retains_communication_and_model(service_runner):
+    runner, _, service, events = service_runner
+    runner.initialize_afd_connector()
+    model = runner.get_model()
+    service.stop_persistent = Mock(side_effect=RuntimeError("stop failed"))
+    runner.mark_receiver_exited()
+    with pytest.raises(RuntimeError, match="stop failed"):
+        runner.shutdown()
+    assert runner.get_model() is model
+    assert "close" not in events
+
+
+def test_service_failure_is_not_followed_by_resource_release(service_runner):
+    runner, _, service, events = service_runner
+    runner.initialize_afd_connector()
+    service.submit_service = Mock(side_effect=RuntimeError("epoch failed"))
+    with pytest.raises(RuntimeError, match="epoch failed"):
+        runner.execute_connector_driven_step()
+    with pytest.raises(RuntimeError, match="retains resources"):
+        runner.shutdown()
+    assert "close" not in events
+
+
+def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeypatch):
+    """A failed MegaFFN build reaches Attention as the negotiated FFN error.
+
+    The build runs inside the startup-negotiation try, so Attention fails
+    fast on the published executor error instead of waiting out the whole
+    rendezvous timeout, and the F side retains the backend for diagnostics.
+    """
+    from dataclasses import replace
+
+    _, _, module = modules
+    fake_megaffn_service(monkeypatch, [])  # Registers the blockrt stub imports.
+    afd_config = replace(
+        AFDConfig(),
+        ffn_compute_backend="mega_ffn",
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+    )
+    peers = startup_world(attn=1, ffn=1)
+    model = SimpleNamespace(
+        get_experts_layer_indices=lambda: (2,),
+        get_expert_weight_bundles=Mock(side_effect=ValueError("bundle export boom")),
+    )
+    connector = SimpleNamespace(
+        is_initialized=False,
+        graph_startup=peers[1],
+        ffn_session=FakeFFNSession,
+    )
+
+    def initialize():
+        connector.graph_startup.mode = resolve_ffn_mode(
+            [connector.graph_startup.plan]
+        )
+        connector.is_initialized = True
+
+    connector.init_afd_connector = initialize
+    runner = module.AsyncNPUFFNModelRunner.__new__(module.AsyncNPUFFNModelRunner)
+    runner.__dict__.update(
+        afd_config=afd_config,
+        model=model,
+        draft_model=None,
+        connector=connector,
+        requested_mode="eager",
+        device=SimpleNamespace(type="npu", index=0),
+        layer_ids=(),
+        _failure=None,
+        _is_shutdown=False,
+    )
+    with pytest.raises(ValueError, match="bundle export boom"):
+        runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.executor_error == "bundle export boom"
+    # Attention sees the same negotiated failure, not a rendezvous timeout.
+    with pytest.raises(RuntimeError, match="bundle export boom"):
+        peers[0].check_failure()
+    # The failed build is retained for diagnostics; nothing was released.
+    assert runner.compute_backend is not None
+    assert runner.compute_backend.signature is None
+    with pytest.raises(RuntimeError, match="startup retains resources"):
+        runner.shutdown()
+
+
+def test_service_drain_epoch_does_not_fence_persistent_daemon(
+    service_runner, monkeypatch
+):
+    runner, _, _, events = service_runner
+    runner.initialize_afd_connector()
+    import torch
+
+    monkeypatch.setattr(
+        torch.npu, "synchronize", Mock(side_effect=AssertionError("daemon fence"))
+    )
+    runner.session.drain = lambda run_one: run_one()
+    runner.drain()
+    assert events == ["start", "epoch"]
+
+
+def test_service_rejects_unbound_pull_retirement(service_runner):
+    runner, connector, _, _ = service_runner
+    # The backend consults the connector session, the same object the runner
+    # borrowed at construction; point the fake at the runner's instance.
+    connector.ffn_session = lambda: runner.session
+    runner.session.requires_drain = True
+    with pytest.raises(ValueError, match="Pull"):
+        runner._initialize_compute_backend()
+
+
+@pytest.mark.parametrize("draft_ids", [(), (43, 44, 45)])
+def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids):
+    runner, _, service, _ = service_runner
+    original = runner.model.get_expert_weight_bundles()[0]
+    target = {i: original for i in range(43)}
+    draft = {i: original for i in draft_ids}
+    runner.model = SimpleNamespace(
+        get_experts_layer_indices=lambda: tuple(target),
+        get_expert_weight_bundles=lambda: target,
+    )
+    runner.draft_model = None if not draft else SimpleNamespace(
+        get_experts_layer_indices=lambda: tuple(draft),
+        get_expert_weight_bundles=lambda: draft,
+    )
+    merged = merge_expert_weight_bundles(runner.model, runner.draft_model)
+    expected = {**target, **draft}
+    assert merged == expected
+    assert all(merged[i] is layer for i, layer in expected.items())
+    runner._compute_backend = None
+    runner._initialize_compute_backend()
+    assert runner.compute_backend.service is service
+    assert tuple(service.loaded_matrices) == tuple(expected)
+    runner.initialize_afd_connector()
+    assert runner.layer_ids == tuple(expected)
+
+
+@pytest.mark.parametrize(
+    "exported,declared,message",
+    [
+        ((0,), (0,), "duplicate"),
+        ((43,), (43, 44), "layer IDs"),
+        ((43, 44), (43,), "layer IDs"),
+    ],
+)
+def test_mxfp_merge_rejects_collisions_and_incomplete_exports(
+    service_runner, exported, declared, message
+):
+    runner, _, _, _ = service_runner
+    runner.draft_model = SimpleNamespace(
+        get_experts_layer_indices=lambda: declared,
+        get_expert_weight_bundles=lambda: {i: object() for i in exported},
+    )
+    with pytest.raises(ValueError, match=message):
+        merge_expert_weight_bundles(runner.model, runner.draft_model)
+
+
+@pytest.mark.parametrize("limits", [(10., 10., 10.), (0., 10., 10.)])
+def test_service_passes_shared_limit_or_rejects_mixed_limits(service_runner, limits):
+    runner, _, service, _ = service_runner
+    runner._compute_backend = None
+    for layer in runner.model.layers.values():
+        layer.experts.moe_config.swiglu_limit = limits[0]
+    # One layer carries a divergent limit in the rejection case.
+    runner.model.layers[2].experts.moe_config.swiglu_limit = limits[2]
+    if len(set(limits)) != 1:
+        # The bundle validator rejects the heterogeneous layer set before the
+        # backend's own shared-limit admission runs.
+        with pytest.raises(ValueError, match="swiglu_limit"):
+            runner._initialize_compute_backend()
+    else:
+        runner._initialize_compute_backend()
+        assert runner.compute_backend.service is service
+        assert service.model.config.swiglu_limit == 10.0
+
+
+def test_backend_initialization_binds_loaded_experts(service_runner):
+    runner, connector, service, events = service_runner
+    runner._compute_backend = None
+    connector.prepare_megaffn_service = Mock(
+        return_value=connector.prepare_megaffn_service(
+            layer_ids=(0, 1, 2), local_experts=2, device=runner.device
+        )
+    )
+    runner._initialize_compute_backend()
+    connector.prepare_megaffn_service.assert_called_once_with(
+        layer_ids=(0, 1, 2), local_experts=2, device=runner.device
+    )
+    assert runner.compute_backend.service is service
+    assert not events  # Graph construction does not start the persistent kernel.
+
+
+def test_native_backend_does_not_prepare_service(service_runner):
+    from dataclasses import replace
+    runner, connector, _, _ = service_runner
+    runner._compute_backend = None
+    runner.afd_config = replace(runner.afd_config, ffn_compute_backend="native")
+    connector.prepare_megaffn_service = Mock()
+    runner._initialize_compute_backend()
+    connector.prepare_megaffn_service.assert_not_called()
+    # Native compute admits during connector startup; nothing was built here.
+    assert runner._compute_backend is None
+    with pytest.raises(RuntimeError, match="was not built"):
+        runner._require_built_backend()
+
+
+def test_selected_service_cannot_fall_back_to_native(service_runner):
+    runner, _, _, _ = service_runner
+    runner._compute_backend = None
+    with pytest.raises(RuntimeError, match="was not built"):
+        runner._require_built_backend()

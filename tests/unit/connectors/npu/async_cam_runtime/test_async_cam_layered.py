@@ -25,6 +25,9 @@ from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     QuantizedExpertWeights,
     expert_weight_signature,
 )
+from afd_plugin.v1.worker.npu.ffn_compute_backend import (  # noqa: E402
+    NativeCAMComputeBackend,
+)
 from tests.unit.fakes.async_ffn import load_async_modules  # noqa: E402
 
 
@@ -287,12 +290,22 @@ def test_runner_preserves_raw_context_and_chunk_capacity(monkeypatch):
         return torch.empty(8, 32, dtype=torch.bfloat16)
 
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    backend = sys.modules[
+        "afd_plugin.v1.worker.npu.ffn_compute_backend"
+    ]
+    native = backend.NativeCAMComputeBackend.__new__(backend.NativeCAMComputeBackend)
+    native._layered_executor = compute
+    native._mega_executor = None
+    native._afd_async_executor = None
+    native._registered_work = None
+    native._signature = "layered"
+    native._connector = connector
+    native._layer_ids = (2, 5)
     runner.__dict__.update(
         model=object(),
         connector=connector,
         session=cam.PushCAMSession(torch.bfloat16),
-        _mega_executor=None,
-        _layered_executor=compute,
+        _compute_backend=native,
         layer_ids=(2, 5),
     )
     runner._ffn_forward_connector_driven()
@@ -300,6 +313,142 @@ def test_runner_preserves_raw_context_and_chunk_capacity(monkeypatch):
     for args, payload in zip(computed, payloads, strict=True):
         assert args[0] is payload.hidden_states
         assert args[3] is payload.context.states.token_nums_rankid_layeridx
+
+
+def capture_payload():
+    return SimpleNamespace(
+        hidden_states=torch.empty(8, 32),
+        context=SimpleNamespace(
+            states=SimpleNamespace(
+                dynamic_scales=torch.ones(8),
+                group_list=torch.tensor([0, 0]),
+                token_nums_rankid_layeridx=torch.tensor([99, 1, 5, 0]),
+            )
+        ),
+    )
+
+
+def layered_backend(connector, compute):
+    native = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
+    native._layered_executor = compute
+    native._mega_executor = None
+    native._afd_async_executor = None
+    native._registered_work = None
+    native._signature = "layered"
+    native._connector = connector
+    native._layer_ids = (2, 5)
+    return native
+
+
+def test_partial_capture_retains_payload_before_compute_failure():
+    payload = capture_payload()
+    events = []
+
+    def failing_compute(*args, retained_tensors=None):
+        events.append("compute")
+        assert retained_tensors == []
+        raise RuntimeError("GMM capture failed")
+
+    connector = SimpleNamespace(
+        recv_attn_output=lambda: (events.append("recv"), payload)[1],
+        send_ffn_output=lambda *args, **kwargs: events.append("send"),
+    )
+    retained = []
+    owned = []
+    with pytest.raises(RuntimeError, match="GMM capture failed"):
+        layered_backend(connector, failing_compute).execute_transaction(
+            retained_tensors=retained,
+            on_payload=owned.append,
+            on_output=lambda output: events.append("retain_output"),
+        )
+    assert events == ["recv", "compute"]
+    # The caller already owned the received payload even though compute
+    # never ran, so a failed partial capture leaves no dangling buffers.
+    assert owned == [payload]
+
+
+def test_partial_capture_retains_output_before_combine_failure():
+    payload = capture_payload()
+    output = torch.empty(8, 32, dtype=torch.bfloat16)
+    events = []
+
+    def compute(*args, retained_tensors=None):
+        events.append("compute")
+        return output
+
+    def failing_send(result, context):
+        assert result is output
+        events.append("send")
+        raise RuntimeError("Combine capture failed")
+
+    connector = SimpleNamespace(
+        recv_attn_output=lambda: payload,
+        send_ffn_output=failing_send,
+    )
+    retained = []
+    owned = []
+    with pytest.raises(RuntimeError, match="Combine capture failed"):
+        layered_backend(connector, compute).execute_transaction(
+            retained_tensors=retained,
+            on_payload=lambda received: events.append("retain_payload"),
+            on_output=owned.append,
+        )
+    assert events == ["retain_payload", "compute", "send"]
+    # The result was owned before Combine-Send ran and is still referenced.
+    assert owned == [output]
+
+
+def test_runner_capture_retains_payload_when_compute_fails(monkeypatch):
+    _, _, runtime = load_async_modules(monkeypatch)
+    payload = capture_payload()
+
+    def failing_compute(*args, retained_tensors=None):
+        raise RuntimeError("GMM capture failed")
+
+    connector = SimpleNamespace(
+        recv_attn_output=lambda: payload,
+        send_ffn_output=lambda *args, **kwargs: None,
+    )
+    runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.__dict__.update(
+        model=object(),
+        connector=connector,
+        _compute_backend=layered_backend(connector, failing_compute),
+        layer_ids=(2, 5),
+    )
+    with pytest.raises(RuntimeError, match="GMM capture failed"):
+        runner._run_ffn_transaction(retained_tensors=[])
+    assert runner._graph_payload is payload
+    assert not hasattr(runner, "_graph_output")
+
+
+def test_runner_capture_retains_output_when_combine_fails(monkeypatch):
+    _, _, runtime = load_async_modules(monkeypatch)
+    payload = capture_payload()
+    output = torch.empty(8, 32, dtype=torch.bfloat16)
+
+    def compute(*args, retained_tensors=None):
+        return output
+
+    def failing_send(result, context):
+        raise RuntimeError("Combine capture failed")
+
+    connector = SimpleNamespace(
+        recv_attn_output=lambda: payload,
+        send_ffn_output=failing_send,
+    )
+    runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
+    runner.__dict__.update(
+        model=object(),
+        connector=connector,
+        _compute_backend=layered_backend(connector, compute),
+        layer_ids=(2, 5),
+    )
+    with pytest.raises(RuntimeError, match="Combine capture failed"):
+        runner._run_ffn_transaction(retained_tensors=[])
+    assert runner._graph_payload is payload
+    # Retained at the pre-send ownership point, not only after the return.
+    assert runner._graph_output is output
 
 
 def model_weights_method(monkeypatch):

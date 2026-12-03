@@ -55,6 +55,9 @@ class AFDConfig:
 
     # Connector implementation name used to create the backend data path.
     connector: str = "P2pNcclAFDConnector"
+    # Compute selection is independent of the connector/transport.
+    ffn_compute_backend: Literal["native", "mega_ffn"] = "native"
+    mega_ffn_execution_mode: Literal["persistent"] = "persistent"
     # Whether AFD owns async data-parallel runtime patches for this process.
     async_dp: bool = False
     # Role owned by this process: Attention sends hidden states; FFN receives.
@@ -106,10 +109,13 @@ class AFDConfig:
 
         factors: list[str | bool | int] = [
             self.connector,
+            self.ffn_compute_backend,
+            self.mega_ffn_execution_mode,
             self.async_dp,
             self.role,
             self.num_attention_ranks,
             self.num_ffn_ranks,
+            self.compute_gate_on_attention,
         ]
         extra = (
             json.dumps(self.connector_extra_config, sort_keys=True)
@@ -320,6 +326,15 @@ def validate_afd_config(
 ) -> None:
     """Validate AFD config values without importing vLLM or CUDA modules."""
 
+    if config.ffn_compute_backend not in ("native", "mega_ffn"):
+        raise ValueError("ffn_compute_backend must be native or mega_ffn")
+    if config.mega_ffn_execution_mode != "persistent":
+        raise ValueError("MegaFFN currently supports only persistent execution")
+    if config.ffn_compute_backend == "mega_ffn" and (
+        config.connector != AFD_ASYNC_CONNECTOR or not config.async_dp
+        or not config.compute_gate_on_attention
+    ):
+        raise ValueError("MegaFFN requires async CAM and compute_gate_on_attention")
     if config.role not in SUPPORTED_AFD_ROLES:
         raise ValueError(
             f"AFD role must be one of {SUPPORTED_AFD_ROLES!r}, got {config.role!r}",

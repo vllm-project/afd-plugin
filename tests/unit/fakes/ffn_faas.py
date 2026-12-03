@@ -72,6 +72,51 @@ def write_v4_checkpoint(root: Path, *, layers: int = 2, experts: int = 4) -> Pat
     return root
 
 
+MXFP4_QUANTIZATION_CONFIG = {
+    "activation_scheme": "dynamic",
+    "fmt": "e4m3",
+    "quant_method": "fp8",
+    "scale_fmt": "ue8m0",
+    "weight_block_size": [128, 128],
+}
+
+
+def write_v4_mxfp4_checkpoint(root: Path, *, layers: int = 2, experts: int = 4) -> Path:
+    """A metadata-only MXFP4-E8M0 V4 export (config.json + safetensors index)."""
+    root.mkdir(parents=True, exist_ok=True)
+    config = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "hidden_act": "silu",
+        "scoring_func": "sqrtsoftplus",
+        "torch_dtype": "bfloat16",
+        "num_hidden_layers": layers,
+        "n_routed_experts": experts,
+        "num_experts_per_tok": 2,
+        "num_hash_layers": 1,
+        "hidden_size": 256,
+        "moe_intermediate_size": 256,
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 10.0,
+        "expert_dtype": "fp4",
+        "quantization_config": dict(MXFP4_QUANTIZATION_CONFIG),
+    }
+    shard = "weights.safetensors"
+    weights = {
+        f"layers.{layer}.ffn.experts.{expert}.w{projection}.{suffix}": shard
+        for layer in range(layers)
+        for expert in range(experts)
+        for projection in (1, 2, 3)
+        for suffix in ("weight", "scale")
+    }
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weights})
+    )
+    # Metadata tests never pass this placeholder to the native loader.
+    (root / "weights.safetensors").write_bytes(b"metadata-only fixture")
+    return root
+
+
 # The shape of Qwen/Qwen3-30B-A3B's config.json (no shared-expert field).
 QWEN3_30B_A3B_CONFIG = {
     "architectures": ["Qwen3MoeForCausalLM"],

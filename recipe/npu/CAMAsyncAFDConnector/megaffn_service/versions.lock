@@ -1,0 +1,29 @@
+{
+  "repos": {
+    "vllm": {
+      "commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+      "branch": "work/afd-vllm034"
+    },
+    "vllm-ascend": {
+      "commit": "db4b2311e762ee3dbf69ad847f92e5898305975f",
+      "branch": "work/afd-vllm034"
+    },
+    "afd-plugin": {
+      "commit": "e6b523c3ff86022b8afe577f59cb90f36183f332",
+      "branch": "work/afd-vllm034"
+    },
+    "megakernel": {
+      "commit": "17e6c94fcf99291f38d771d978f5dddcfedab438",
+      "branch": "work/afd-vllm034"
+    }
+  },
+  "sdk": "9.3.0_20261113161300",
+  "python": "3.12.13",
+  "torch": "2.10.0+cpu",
+  "torch_npu": "2.10.0.post7",
+  "afd_overlay_compat": "verbatim copy: Path.resolve must remain inside private overlay",
+  "note": "AFD and MegaKernel commits below are input bases; use the matching PR/MR heads for this recipe. Apply the adjacent QLI patch to vllm-ascend before building its extension.",
+  "runtime_soc": "Ascend950PR_9579",
+  "driver": "25.7.rc1.9",
+  "firmware": "9.0.0.109.221"
+}

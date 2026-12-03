@@ -85,6 +85,9 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
         def run_busy_loop(self):
             return None
 
+        def _process_engine_step(self):
+            return True
+
         def shutdown(self):
             self.shutdown_called = True
 
@@ -118,6 +121,7 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
         SIGINT="SIGINT",
         SIG_DFL="SIG_DFL",
         signal=lambda *_args: None,
+        getsignal=lambda _number: None,
     )
 
     class SignalCallback:
@@ -288,6 +292,7 @@ def test_engine_honors_shutdown_received_during_construction(
         SIG_DFL=0,
         Signals=lambda _number: SimpleNamespace(name="SIGTERM"),
         signal=lambda number, handler: handlers.__setitem__(number, handler),
+        getsignal=handlers.get,
     )
     base = patch.EngineCoreProc if async_dp else core.DPEngineCoreProc
 
@@ -311,6 +316,61 @@ def test_engine_honors_shutdown_received_during_construction(
     assert core.watchdog_failures == ["SIGTERM"]
     assert handlers[signals.SIGTERM] == signals.SIG_DFL
     assert handlers[signals.SIGINT] == signals.SIG_DFL
+
+
+@pytest.mark.parametrize("async_dp", [False, True])
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+@pytest.mark.parametrize("override_during_step", [False, True])
+def test_attention_reclaims_shutdown_signal(
+    monkeypatch, async_dp, device_type, override_during_step
+):
+    patch = _load_patch_module(monkeypatch)
+    core = sys.modules["vllm.v1.engine.core"]
+    handlers = {}
+    ignored = []
+    signals = SimpleNamespace(
+        SIGTERM=15,
+        SIGINT=2,
+        SIG_DFL=0,
+        Signals=lambda _number: SimpleNamespace(name="SIGTERM"),
+        signal=lambda number, handler: handlers.__setitem__(number, handler),
+        getsignal=handlers.get,
+    )
+    base = patch.EngineCoreProc if async_dp else core.DPEngineCoreProc
+    monkeypatch.setattr(core, "signal", signals)
+
+    def worker_init(*args, **kwargs):
+        engine = base(*args, **kwargs)
+        def install_worker_handler():
+            handlers[signals.SIGTERM] = lambda *_: ignored.append(True)
+
+        def step():
+            if override_during_step:
+                install_worker_handler()
+            return True
+
+        def busy_loop():
+            assert engine._process_engine_step() is True
+            handlers[signals.SIGTERM](signals.SIGTERM, None)
+
+        if not override_during_step:
+            install_worker_handler()
+        engine._process_engine_step = step
+        engine.run_busy_loop = busy_loop
+        return engine
+
+    if async_dp:
+        monkeypatch.setattr(patch, "EngineCoreProc", worker_init)
+    else:
+        monkeypatch.setattr(core, "DPEngineCoreProc", worker_init)
+    patch.run_engine_core(vllm_config=_config(async_dp=async_dp, device_type=device_type))
+
+    assert core.last_engine.shutdown_called
+    if async_dp and device_type == "npu":
+        assert core.last_engine.shutdown_state == core.EngineShutdownState.REQUESTED
+        assert not ignored
+    else:
+        assert ignored == [True]
 
 
 def test_async_dp_engine_patch_preserves_moe_dp_without_afd_config(monkeypatch):
