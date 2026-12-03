@@ -9,17 +9,18 @@
 ### 0.1 获取代码与安装
 
 ```bash
-git clone https://github.com/Pingzii/afd-plugin.git
+git clone https://github.com/vllm-project/afd-plugin.git
 cd afd-plugin
-git checkout pr/530-minimax        # 含 PR #694（forward-port of #530）+ 本方案
-git log --oneline -3               # 顶部应为 feat(npu): add MiniMax-M3 AFD role split 与 docs 提交
+git fetch origin pull/694/head:pr-694   # PR #694（forward-port of #530）
+git checkout pr-694
+git log --oneline -3                    # 顶部应为 MiniMax-M3 修复与 docs 提交
 
 pip install -e .          # 在 NPU 机上会自动构建 CAMP2p 的 A2E/E2A CANN 算子
 python -c "import afd_plugin; print(afd_plugin.__version__)"
 python -c "import afd_plugin._cann_ops_custom" && echo CANN_OPS_OK
 ```
 
-只验证代码、不需要本文件时，用 PR #694 的 head 分支 `pr/530-minimax`。
+只验证代码、不需要本文件时，用 PR #694 的 head（`git fetch origin pull/694/head`）。
 `pip install -e .` 必须成功：entry point `afd_plugin:register_afd` 与 CAMP2p 算子
 都来自这一步，缺任何一项后面的 AFD 阶段都无意义。
 
@@ -110,12 +111,12 @@ runs/<ts>/SUMMARY.md
 
 | 组件 | 版本 |
 | --- | --- |
-| vLLM | `0.32.0` (`5df63a72`) |
-| vLLM-Ascend | `bd42eea01d8312c4df469fabaed45f77a12df4d3` |
-| AFD 分支 | `feat/npu-minimax-m3-afd`，PR #530 head `a2c29b9` |
+| vLLM | `0.34.0` (`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`) |
+| vLLM-Ascend | `7dcdb690caf879a17ab07382880d5773f5202e20` |
+| AFD | PR #694 head（fetch `pull/694/head`） |
 
-约定：`$MODEL` 为 MiniMax-M3 权重目录，`$HOST` 为本机可达 IP，工作目录固定为
-`d:\code\afd-plugin`（NPU 机上为对应 clone 路径）。所有命令在同一 shell 会话内
+约定：`$MODEL` 为 MiniMax-M3 权重目录，`$HOST` 为本机可达 IP，工作目录为
+本机 clone 的 `afd-plugin`（下文命令都在该目录执行）。所有命令在同一 shell 会话内
 先执行：
 
 ```bash
@@ -257,6 +258,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 VLLM_PLUGINS=ascend \
 vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
   --host 127.0.0.1 --port 18000 \
   --tensor-parallel-size 2 --max-model-len 4096 --max-num-seqs 8 \
+  --enable-expert-parallel --enforce-eager \
   > runs/native_eager.log 2>&1 &
 ```
 
@@ -310,6 +312,7 @@ ASCEND_RT_VISIBLE_DEVICES=2,3 VLLM_PLUGINS=ascend,afd \
 vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
   --host 127.0.0.1 --port 18001 \
   --tensor-parallel-size 2 --max-model-len 4096 --max-num-seqs 8 \
+  --enable-expert-parallel --enforce-eager \
   --additional-config '{"afd":{"role":"ffn","connector":"CAMP2pAFDConnector","host":"'"$HOST"'","port":'"$AFD_PORT"',"num_attention_ranks":2,"num_ffn_ranks":2,"compute_gate_on_attention":false,"connector_extra_config":{"ffn_core_num":8,"hccl_buffer_size":2048,"quant_mode":0}}}' \
   > runs/afd_ffn.log 2>&1 &
 ```
@@ -410,6 +413,8 @@ PY
 ```bash
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[8]}'
 ```
+
+同时**显式去掉** D 组加的 `--enforce-eager`（图模式不接受该参数）。
 
 以及 DBO：
 

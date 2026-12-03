@@ -138,7 +138,7 @@ def _validate_text_only(model_config: ModelConfig) -> None:
 class AFDMiniMaxM3DecoderLayer(native.MiniMaxM3DecoderLayer):
     """MiniMax-M3 decoder layer with separable Attention and FFN execution."""
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/minimax_m3/minimax_m3.py::MiniMaxM3DecoderLayer.__init__.
     # Patch reason: the native decoder allocates Attention, normalization, and
     # the dense or sparse FFN block on every rank.
@@ -282,7 +282,7 @@ class AFDMiniMaxM3DecoderLayer(native.MiniMaxM3DecoderLayer):
 class AFDMiniMaxM3Model(native.MiniMaxM3Model):
     """MiniMax-M3 model with role-local Attention/FFN allocations."""
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/minimax_m3/minimax_m3.py::MiniMaxM3Model.__init__.
     # Patch reason: the native model hard-codes MiniMaxM3DecoderLayer in its
     # layer factory.
@@ -308,7 +308,7 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
         self.config = config
         self._enable_eagle3_aux_hidden_states = (
             vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.method == "eagle3"
+            and vllm_config.speculative_config.method in ("eagle3", "dspark")
         )
 
         self.vocab_size = text_config.vocab_size
@@ -379,7 +379,7 @@ class AFDMiniMaxM3SparseForCausalLM(
 
     model: AFDMiniMaxM3Model
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/minimax_m3/minimax_m3.py::
     # MiniMaxM3SparseForCausalLM.__init__.
     # Patch reason: the native constructor hard-codes MiniMaxM3Model and reads
@@ -461,7 +461,7 @@ class AFDMiniMaxM3SparseForCausalLM(
 class AFDMiniMaxM3VLModel(native_vl.MiniMaxM3VLModel):
     """MiniMax-M3 VL model with the AFD language model."""
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/minimax_m3/minimax_m3_vl.py::MiniMaxM3VLModel.__init__.
     # Patch reason: the native VL wrapper hard-codes MiniMaxM3SparseForCausalLM.
     # Patch functionality: construct the AFD language model and keep the native
@@ -509,7 +509,7 @@ class AFDMiniMaxM3SparseForConditionalGeneration(
 
     model: AFDMiniMaxM3VLModel
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/minimax_m3/minimax_m3_vl.py::
     # MiniMaxM3SparseForConditionalGeneration.__init__.
     # Patch reason: the native multimodal shell hard-codes the native VL model.
