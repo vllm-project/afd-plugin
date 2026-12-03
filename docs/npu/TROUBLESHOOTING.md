@@ -24,7 +24,7 @@ missing async CAM operator
 Build the plugin-owned operators on every node and restart AFD:
 
 ```bash
-SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 The loader logs the `afd-plugin` vendor library path and requires all four
@@ -106,7 +106,7 @@ kernel polling CAM completion flags.
 {
   "afd": {
     "connector": "CAMAsyncAFDConnector",
-    "async": true,
+    "async_dp": true,
     "compute_gate_on_attention": true
   }
 }
@@ -162,9 +162,11 @@ The log reports token extents, padding, CAM-local slices, and FFN result
 gathering. Disable it after diagnosis to keep normal service logs concise.
 
 Native DBO owns request/token split boundaries. Enable DBO only on
-Attention, with exactly two ubatches and both token thresholds at least two.
-NPU MRV2 DBO requires eager execution; synchronous CAMP2P
-additionally requires Attention DP > 1, while Async CAM permits DP1.
+Attention for Async CAM, with exactly two ubatches and both token thresholds at
+least two. Async CAM MRV2 DBO requires eager Attention and permits Attention
+DP1; synchronous CAMP2P supports eager and graph DBO (plain MLA graph DBO
+requires `FULL_DECODE_ONLY`) with Attention DP > 1 and matching DBO settings on
+both roles.
 
 An `NPU DBO peer failed` or `Async CAM receive failed` error means the
 host-side handoff was aborted. Restart the A/F worker group; waking the peer

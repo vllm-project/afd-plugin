@@ -21,11 +21,8 @@ and historical validation.
 
 ## Prerequisites
 
-- vLLM `0.34.0` at `62d4bc3c` and the
-  [pinned Ascend A3 environment](../installation.md#ascend-npu-installation)
-  based on vLLM-Ascend commit
-  [`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20).
-- The AFD Ascend custom operators must be built and available at runtime.
+- The [pinned Ascend A3 environment](../installation.md#ascend-npu-installation)
+  with AFD Ascend custom operators built and available at runtime.
 - HCCL connectivity for the data path and Gloo connectivity for DP metadata.
 - Identical model hidden size, model dtype, AFD topology, rendezvous address,
   and DBO settings on the Attention and FFN sides.

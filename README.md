@@ -21,9 +21,6 @@ tests for GPU and Ascend NPU deployments.
 The plugin extends vLLM through its general-plugin entry point without
 modifying the vLLM source tree.
 
-A5 DeepSeek V4 Flash support and bundled Mega setup are described in
-[A5 development notes](docs/npu/A5_DSV4_ASYNC.md).
-
 ## Architecture
 
 ![afd-plugin architecture](docs/assets/vllm-afd-plugin-architecture.svg)
@@ -40,9 +37,8 @@ A5 DeepSeek V4 Flash support and bundled Mega setup are described in
 ## Support matrix
 
 See the [support matrix](docs/support.md) for models, connectors, tested
-configurations, and known accuracy/shutdown limits. The
-[DeepSeek V4.1 Flash A5 adapter](recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md)
-has CPU contract tests; A5 device validation is pending.
+configurations, and known accuracy/shutdown limits. See the
+[DeepSeek V4.1 Flash A5 recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) for an eight-NPU example.
 
 ## Documentation
 

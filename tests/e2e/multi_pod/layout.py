@@ -199,6 +199,10 @@ class RoleSlot:
     headless: bool
     devices: tuple[str, ...]
     afd_host: str
+    # The pods holding this role, and this pod's position among them in pod
+    # order: the torchrun node count and node rank of the FFN service.
+    role_pod_count: int
+    role_pod_rank: int
 
     @property
     def spans_pods(self) -> bool:
@@ -301,6 +305,12 @@ def plan(
     else:
         afd_host = addresses[leader_index[rendezvous_role]]
 
+    role_pods = {
+        role_kind: [
+            index for index, pod in enumerate(layout.pods) if pod.ranks(role_kind)
+        ]
+        for role_kind in ROLE_KINDS
+    }
     next_dp_rank = dict.fromkeys(ROLE_KINDS, 0)
     plans: list[PodPlan] = []
     for index, pod in enumerate(layout.pods):
@@ -332,6 +342,8 @@ def plan(
                     headless=index != leader_index[role_kind],
                     devices=devices,
                     afd_host=afd_host,
+                    role_pod_count=len(role_pods[role_kind]),
+                    role_pod_rank=role_pods[role_kind].index(index),
                 ),
             )
             next_dp_rank[role_kind] += local_dp_size

@@ -11,7 +11,7 @@ hidden states between the Attention and FFN roles through the AFD connector.
 from collections.abc import Iterable
 from copy import copy
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TypeAlias
 
 import torch
 import torch.nn as nn
@@ -21,8 +21,18 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import deepseek_v2 as native
 
-from afd_plugin.config import CAMP2P_CONNECTOR, DEEPEP_M2N_CONNECTORS, parse_afd_config
+from afd_plugin.config import (
+    CAMP2P_CONNECTOR,
+    DEEPEP_M2N_CONNECTORS,
+    AFDConfig,
+    parse_afd_config,
+)
 from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
+    is_routed_block_weight,
+)
 from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
@@ -31,16 +41,21 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-from afd_plugin.model_executor.models.model_utils import reject_unsupported_features
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from afd_plugin.model_executor.models.model_utils import (
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRoutedExpertsModelHooks,
+    AFDRouterLogitsCausalLMHooks,
+    AFDRouterLogitsModelHooks,
+    reject_unsupported_features,
+)
 
 logger = init_logger(__name__)
 
 _DeepseekAdapterConfig: TypeAlias = (
     DeepseekV2Config | DeepseekV3Config | GlmMoeDsaConfig
 )
+
+ROUTED_STAGE = "mlp"
 
 
 def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
@@ -387,7 +402,6 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     def compute_ffn_output(
         self,
         hidden_states: torch.Tensor,
-        **kwargs: Any,
     ) -> torch.Tensor:
         if self.compute_gate_on_attention and not self.is_moe_layer:
             raise RuntimeError(
@@ -429,7 +443,11 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
 
 
 @native.support_torch_compile
-class AFDDeepseekV2Model(native.DeepseekV2Model):
+class AFDDeepseekV2Model(
+    AFDRoutedExpertsModelHooks,
+    AFDRouterLogitsModelHooks,
+    native.DeepseekV2Model,
+):
     """DeepSeek model wrapper that routes Attention outputs through AFD."""
 
     fall_back_to_pt_during_load = False
@@ -539,43 +557,12 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(
-            hidden_states,
-            **kwargs,
-        )
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_experts_output(
-            hidden_states,
-            router_logits,
-        )
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
             layer_idx
             for layer_idx, layer in enumerate(self.layers)
             if isinstance(layer, AFDDeepseekV2DecoderLayer) and layer.is_moe_layer
         )
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """FFN only: the vLLM module holding one MoE layer's local experts.
-
-        Connectors that route on Attention run these experts themselves. The
-        FFN never applies ``routed_scaling_factor``: Attention's runner scales
-        the combined output.
-        """
-        return self.layers[layer_idx].mlp.experts.routed_experts
 
     def get_experts_routing_spec(
         self,
@@ -590,7 +577,11 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         )
 
 
-class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
+class AFDDeepseekV2ForCausalLM(
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRouterLogitsCausalLMHooks,
+    native.DeepseekV2ForCausalLM,
+):
     """DeepSeekV2 causal LM wrapper for AFD execution."""
 
     model_cls = AFDDeepseekV2Model
@@ -599,38 +590,6 @@ class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx, **kwargs)
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model.compute_experts_output(
-            hidden_states,
-            layer_idx,
-            router_logits,
-        )
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.model.get_routed_experts(layer_idx)
-
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        return self.model.get_experts_routing_spec(layer_idx)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(
@@ -648,6 +607,53 @@ class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
         )
 
 
+def _validate_routed_experts_config(
+    vllm_config: VllmConfig,
+    _afd_config: AFDConfig,
+) -> None:
+    """Reject DeepSeek routed-experts configurations outside CUDA static EP."""
+    if native.current_platform.device_type != "cuda":
+        raise RuntimeError("AFD DeepSeek routed experts currently support CUDA only")
+    if vllm_config.parallel_config.use_sequence_parallel_moe:
+        raise RuntimeError(
+            "AFD DeepSeek does not support sequence-parallel MoE",
+        )
+    reject_unsupported_features(vllm_config, "DeepSeek", "speculative decoding", "LoRA")
+
+
+def _build_deepseek_v2_sparse_block(
+    vllm_config: VllmConfig,
+    _layer_idx: int,
+    prefix: str,
+) -> nn.Module:
+    moe_config = copy(vllm_config.model_config.hf_text_config)
+    # HF validates this public field as int, while pinned native MoE uses
+    # only None to omit shared-expert construction (0 builds a zero-width MLP).
+    object.__setattr__(moe_config, "n_shared_experts", None)
+    return native.DeepseekV2MoE(
+        config=moe_config,
+        parallel_config=vllm_config.parallel_config,
+        quant_config=vllm_config.quant_config,
+        prefix=prefix,
+        apply_routed_scale_to_output=(not native.rocm_aiter_ops.is_fused_moe_enabled()),
+    )
+
+
+DEEPSEEK_V2_FFN_EXPERTS_SPEC = FFNExpertsSpec[_DeepseekAdapterConfig](
+    ffn_submodule=ROUTED_STAGE,
+    is_moe_layer=_is_moe_layer,
+    build_sparse_block=_build_deepseek_v2_sparse_block,
+    is_routed_expert_weight=is_routed_block_weight,
+    validate=_validate_routed_experts_config,
+)
+
+
+class AFDDeepseekV2RoutedExperts(AFDFFNExpertsModel):
+    """FFN-only DeepSeek V2 model for routed-experts connectors."""
+
+    experts_spec = DEEPSEEK_V2_FFN_EXPERTS_SPEC
+
+
 class AFDDeepseekForCausalLM(AFDDeepseekV2ForCausalLM):
     pass
 
@@ -663,6 +669,7 @@ class AFDGlmMoeDsaForCausalLM(AFDDeepseekV2ForCausalLM):
 __all__ = [
     "AFDDeepseekForCausalLM",
     "AFDDeepseekV2ForCausalLM",
+    "AFDDeepseekV2RoutedExperts",
     "AFDDeepseekV3ForCausalLM",
     "AFDGlmMoeDsaForCausalLM",
 ]

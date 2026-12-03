@@ -8,6 +8,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from torch import nn  # noqa: E402
+
 from tests.unit.fakes.deepseek_v41 import (  # noqa: E402
     NativeLayer,
     NativeModel,
@@ -198,7 +200,7 @@ def test_opposite_role_is_never_constructed(contract, monkeypatch, role):
 def test_v41_decoder_passes_token_ids_and_router_input_to_mega(contract, monkeypatch):
     config = config_for_role(small=True)
 
-    class Experts(torch.nn.Module):
+    class Experts(nn.Module):
         def forward(
             self, hidden, *, router_logits, input_ids, attention_gate, shared_experts
         ):
@@ -237,7 +239,7 @@ def test_pcp_gate_sends_only_valid_rows_and_restores_physical_shape(
     )
     sent = []
 
-    class Experts(torch.nn.Module):
+    class Experts(nn.Module):
         def forward(self, hidden, *, router_logits, input_ids, **kwargs):
             sent.append((len(hidden), len(router_logits), input_ids.tolist()))
             return hidden + 1
