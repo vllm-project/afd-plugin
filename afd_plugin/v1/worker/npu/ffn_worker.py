@@ -20,7 +20,11 @@ from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.cpu_binding import bind_cpus
-from vllm_ascend.utils import register_ascend_fla_customop
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    get_ascend_device_type,
+    register_ascend_fla_customop,
+)
 from vllm_ascend.worker.worker import NPUWorker
 
 from afd_plugin.compat.npu import (

@@ -848,14 +848,17 @@ def test_ffn_device_initialization_defers_compute_backend_admission(npu_worker):
 
 
 @pytest.mark.parametrize("mode,invalid", [("eager", None)])
-def test_native_ffn_rejects_non_a3_before_communication_startup(
+def test_native_ffn_admits_a5_before_communication_startup(
     layered_startup_runner, mode, invalid
 ):
+    # Ascend 950/A5 is a supported native platform since the registered-buffer
+    # CAM work: admission no longer rejects it, and a clean build publishes an
+    # error-free plan before communication starts.
     sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
     runner, connector = layered_startup_runner
-    with pytest.raises(ValueError, match="requires Ascend 910C/A3"):
-        runner.initialize_afd_connector()
-    assert "requires Ascend 910C/A3" in connector.graph_startup.plan.executor_error
+    runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.executor_error == ""
+    assert connector.graph_startup.plan.signature
 
 
 @pytest.fixture
@@ -1237,6 +1240,8 @@ def test_runner_drain_returns_completed_response_or_session_error(
     native_type = backend_module().NativeCAMComputeBackend
     backend = native_type.__new__(native_type)
     backend._mega_executor = lambda: runner.connector.send_ffn_output("response", None)
+    backend._afd_async_executor = None
+    backend._registered_work = None
     backend._layered_executor = None
     backend._signature = "mega"
     backend._connector = runner.connector

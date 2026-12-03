@@ -468,9 +468,8 @@ class NativeCAMComputeBackend:
                 )
             return self._signature
         assert model is not None
-        session = connector.ffn_session()
         if connector.dynamic_quant == 0:
-            return self._build_mxfp_executor(model, connector, session, layer_ids)
+            return self._build_mxfp_executor(model, connector, layer_ids)
         layers, reason = model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")
@@ -499,6 +498,7 @@ class NativeCAMComputeBackend:
             )
             self._signature = "native_mc2:" + expert_weight_signature(layers, capacity)
             return self._signature
+        session = connector.ffn_session()
         if session.registered_work is not None:
             self._registered_work = session.registered_work
             self._afd_async_executor = AfdAsyncExpertExecutor(layers)
@@ -522,7 +522,6 @@ class NativeCAMComputeBackend:
         self,
         model: FFNModel,
         connector: "CAMAsyncAFDConnector",
-        session: "CAMSession",
         layer_ids: tuple[int, ...],
     ) -> str:
         """Ascend 950 native MXFP4 path over the AFD_ASYNC registered session."""
@@ -536,6 +535,7 @@ class NativeCAMComputeBackend:
             AFDDeepseekV4ForCausalLM,
         )
 
+        session = connector.ffn_session()
         if session.registered_work is None:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
