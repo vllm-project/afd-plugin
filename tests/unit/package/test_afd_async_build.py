@@ -55,23 +55,21 @@ THE SOFTWARE.
 
 
 @pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
-@pytest.mark.parametrize("soc", ["ascend910_93", "ascend950"])
-def test_afd_async_operator_selection_uses_soc_implementation(operator: str, soc: str):
-    result = _run_select_ops("--soc", soc, "--shmem", "0", "--ops", operator)
+def test_910c_selects_compact_cam_operator(operator: str):
+    result = _run_select_ops("--soc", "ascend910_93", "--shmem", "0", "--ops", operator)
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
-        f"{operator}_arch35" if soc == "ascend950" else operator
-    ]
+    assert result.stdout.splitlines() == [operator]
 
 
-def test_afd_async_arch35_selector_is_specific_to_950():
-    directory = "afd_async_dispatch_send_arch35"
-    args = ("--shmem", "0", "--ops", directory)
-    result = _run_select_ops("--soc", "ascend950", *args)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [directory]
-    assert _run_select_ops("--soc", "ascend910_93", *args).returncode != 0
+@pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
+@pytest.mark.parametrize("suffix", ["", "_arch35"])
+def test_950_rejects_compact_cam_operator(operator: str, suffix: str):
+    selection = operator + suffix
+    result = _run_select_ops("--soc", "ascend950", "--shmem", "0", "--ops", selection)
+
+    assert result.returncode != 0
+    assert f"operator '{selection}' not in SOC support list" in result.stderr
 
 
 def test_afd_async_selection_preserves_registry_order_with_legacy_operators():
@@ -127,12 +125,7 @@ def test_selected_afd_async_sources_do_not_overwrite_other_operators_when_staged
         staged: dict[str, Path] = {}
         for operator in ("utils", *result.stdout.split()):
             part_dir = root / operator / part
-            if (
-                part == "op_api"
-                and operator.endswith("_arch35")
-                and not part_dir.is_dir()
-            ):
-                part_dir = root / operator.removesuffix("_arch35") / part
+            if part == "op_api" and operator.endswith("_arch35"):
                 assert part_dir.is_dir(), part_dir
             for path in part_dir.rglob("*"):
                 if not path.is_file():
