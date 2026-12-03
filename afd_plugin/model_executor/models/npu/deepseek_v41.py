@@ -681,14 +681,6 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
         self.decoder_replay_layer_name: str | None = None
         # ### PATCH END: decoder replay stays outside the AFD role split
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(hidden_states, **kwargs)
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
             layer.layer_idx
@@ -708,16 +700,6 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
         return AFDExpertRoutingSpec(
             router_logits_width=int(layer.mlp.n_routed_experts),
             router_logits_dtype=gate.out_dtype or gate.weight.dtype,
-        )
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        raise NotImplementedError(
-            "DSV4.1 AFD routes experts through Attention or the native FFN MoE"
         )
 
 
@@ -791,35 +773,6 @@ class AFDDeepseekV41ForCausalLM(
         self,
     ) -> "tuple[list[QuantizedExpertWeights], str]":
         return _extract_quantized_expert_weights(self.model.layers)
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx, **kwargs)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        return self.model.get_experts_routing_spec(layer_idx)
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model.compute_experts_output(
-            hidden_states,
-            layer_idx,
-            router_logits,
-        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Only the gate-on-Attention configuration gives Attention a router; with
