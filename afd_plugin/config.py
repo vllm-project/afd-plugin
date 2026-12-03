@@ -115,6 +115,7 @@ class AFDConfig:
             self.role,
             self.num_attention_ranks,
             self.num_ffn_ranks,
+            self.compute_gate_on_attention,
         ]
         extra = (
             json.dumps(self.connector_extra_config, sort_keys=True)

@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 PACKED_WEIGHTS_PER_BYTE = 2
 PROJECTIONS_PER_EXPERT = 3
 SOURCE_PARAMETERS_PER_PROJECTION = 2
-MXFP4_BLOCK_BYTES = 128
+MXFP4_SCALE_GROUP_SIZE = 32
+MXFP4_SCALE_GROUPS_PER_PAIR = 2
 WEIGHT_BLOCK_SIZE = [128, 128]
 
 
@@ -94,6 +95,17 @@ class MXFP4CheckpointDescription:
                 raise ValueError(f"V4 checkpoint {name} must be a positive integer")
             return value
 
+        hidden_size = positive("hidden_size")
+        intermediate_size = positive("moe_intermediate_size")
+        # The MegaFFN layout stores two E8M0 groups per K/64 entry,
+        # without padding. Both dimensions serve as K in an expert projection.
+        scale_pair_size = MXFP4_SCALE_GROUP_SIZE * MXFP4_SCALE_GROUPS_PER_PAIR
+        if hidden_size % scale_pair_size or intermediate_size % scale_pair_size:
+            raise ValueError(
+                "V4 MXFP4 requires hidden_size and moe_intermediate_size "
+                f"divisible by {scale_pair_size}"
+            )
+
         layers = positive("num_hidden_layers")
         experts = positive("n_routed_experts")
         top_k = positive("num_experts_per_tok")
@@ -156,8 +168,8 @@ class MXFP4CheckpointDescription:
                             )
         return cls(
             root,
-            positive("hidden_size"),
-            positive("moe_intermediate_size"),
+            hidden_size,
+            intermediate_size,
             experts,
             top_k,
             layers,
@@ -211,23 +223,18 @@ class V4MXFP4ModelAdapter:
         return self.checkpoint.routed_scaling_factor
 
     def estimated_parameter_bytes(self, local_experts: int) -> int:
-        # Two 4-bit elements per byte plus one ue8m0 scale byte per 128-row
-        # block. The resource records distinct actual storage sizes after the
-        # native loading and conversion complete.
+        # The resource replaces this estimate with actual storage after loading.
         checkpoint = self.checkpoint
+        hidden, intermediate = checkpoint.hidden_size, checkpoint.intermediate_size
         matrices = (
-            PROJECTIONS_PER_EXPERT
-            * checkpoint.hidden_size
-            * checkpoint.intermediate_size
-            // PACKED_WEIGHTS_PER_BYTE
+            PROJECTIONS_PER_EXPERT * hidden * intermediate // PACKED_WEIGHTS_PER_BYTE
         )
-        scales = (
-            PROJECTIONS_PER_EXPERT
-            * checkpoint.hidden_size
-            * checkpoint.intermediate_size
-            // MXFP4_BLOCK_BYTES
+        # One E8M0 byte per K-axis group: W13 is [2I, H], W2 is [H, I].
+        w13_scales = 2 * intermediate * (hidden // MXFP4_SCALE_GROUP_SIZE)
+        w2_scales = hidden * (intermediate // MXFP4_SCALE_GROUP_SIZE)
+        return len(checkpoint.layer_indices) * local_experts * (
+            matrices + w13_scales + w2_scales
         )
-        return len(checkpoint.layer_indices) * local_experts * (matrices + scales)
 
     def local_sources(
         self, layer_index: int, owned: frozenset[int]

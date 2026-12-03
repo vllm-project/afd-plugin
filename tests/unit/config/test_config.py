@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -255,11 +256,32 @@ def test_async_connectors_enable_independent_dp(connector):
     assert not is_afd_async_dp(source)
 
 
+def test_default_afd_config_is_native_and_hash_is_stable():
+    config = afd_config_from_mapping({})
+    assert config.ffn_compute_backend == "native"
+    assert config.mega_ffn_execution_mode == "persistent"
+    assert config.compute_gate_on_attention is False
+    assert config.compute_hash() == afd_config_from_mapping({}).compute_hash()
+
+
+def test_gate_placement_changes_hash():
+    config = afd_config_from_mapping({})
+    gate_on_attention = afd_config_from_mapping({"compute_gate_on_attention": True})
+    assert gate_on_attention.compute_hash() != config.compute_hash()
+
+
+def test_mega_ffn_execution_mode_changes_hash():
+    # Only persistent is currently valid; compare an unvalidated variant to
+    # exercise the hash factor without admitting another execution mode.
+    config = AFDConfig()
+    changed = replace(config, mega_ffn_execution_mode="normal")
+    assert changed.compute_hash() != config.compute_hash()
+
+
 def test_compute_backend_is_explicit_and_hashed():
-    from dataclasses import replace
-    from afd_plugin.config import AFDConfig
-    native = AFDConfig(connector="CAMAsyncAFDConnector", async_dp=True,
-                       compute_gate_on_attention=True)
+    native = AFDConfig(
+        connector="CAMAsyncAFDConnector", async_dp=True, compute_gate_on_attention=True
+    )
     mega = replace(native, ffn_compute_backend="mega_ffn")
     native.validate()
     mega.validate()

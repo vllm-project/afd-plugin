@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from math import prod
 from types import SimpleNamespace
 
 import pytest
@@ -130,18 +131,37 @@ def test_mxfp4_adapter_selects_only_local_checkpoint_sources(
     assert not any("experts.0." in name or "experts.1." in name for name, _ in sources)
 
 
+@pytest.mark.parametrize("dimension", ["hidden_size", "moe_intermediate_size"])
+def test_mxfp4_dimensions_must_fit_paired_scale_layout(mxfp4_checkpoint_dir, dimension):
+    config_path = mxfp4_checkpoint_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    config[dimension] = 96  # Whole K/32 groups, but not whole K/64 pairs.
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="divisible by 64"):
+        MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir)
+
+
 def test_mxfp4_estimated_parameter_bytes_counts_packed_matrices_and_scales(
     mxfp4_checkpoint_dir,
 ):
-    adapter = V4MXFP4ModelAdapter(
-        MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir)
+    config_path = mxfp4_checkpoint_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(hidden_size=4096, moe_intermediate_size=2048)
+    config_path.write_text(json.dumps(config))
+    checkpoint = MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir)
+    adapter = V4MXFP4ModelAdapter(checkpoint)
+    # Per-expert physical scale shapes [K/64, N, 2] contain one byte per entry.
+    w13_scale_bytes = prod((64, 4096, 2))
+    w2_scale_bytes = prod((32, 4096, 2))
+    assert (w13_scale_bytes, w2_scale_bytes) == (524_288, 262_144)
+    # Packed shapes are W13 [4096, 2048] and W2 [4096, 1024].
+    packed_bytes = prod((4096, 2048)) + prod((4096, 1024))
+    estimate = adapter.estimated_parameter_bytes(local_experts=2)
+    copies = len(checkpoint.layer_indices) * 2
+    assert estimate - copies * packed_bytes == copies * (
+        w13_scale_bytes + w2_scale_bytes
     )
-    checkpoint = adapter.checkpoint
-    matrices = 3 * checkpoint.hidden_size * checkpoint.intermediate_size // 2
-    scales = 3 * checkpoint.hidden_size * checkpoint.intermediate_size // 128
-    assert adapter.estimated_parameter_bytes(local_experts=2) == (
-        len(checkpoint.layer_indices) * 2 * (matrices + scales)
-    )
+    assert estimate == 53_477_376
 
 
 def test_model_selection_dispatches_the_qualified_checkpoint_format(
