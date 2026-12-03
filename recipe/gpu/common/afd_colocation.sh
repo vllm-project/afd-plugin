@@ -18,7 +18,7 @@
 #                                       cannot run the recipe (FP8)
 # Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
 #   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
-#   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, AFD_DRY_RUN.
+#   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
 
 ATTN_PORT=18000 FFN_PORT=18001 AFD_PORT=6239 ATTN_DP_RPC_PORT=13345 FFN_DP_RPC_PORT=13355
 # The FFN service's torchrun (F-only) world meets next to the AFD rendezvous.
@@ -141,13 +141,15 @@ afd_colocation_serve() {
         ATTN_STOP=(--shutdown-timeout "$ATTN_SHUTDOWN_TIMEOUT_S")
         # One torchrun node per pod with FFN GPUs; node 0 is the FFN head. The
         # service parses vLLM's engine flags and serves its management API
-        # (/status, /ready, /health) on FFN_PORT + local rank.
+        # (/status, /ready, /health, /stop) on FFN_PORT + local rank. It stays
+        # on loopback unless FFN_STATUS_HOST opts in: SERVE_HOST opens the API
+        # servers to clients, and /stop stops the FFN.
         ((FFN_NODES > 1)) && master=$ffn_host
         FFN_CMD=(torchrun --nproc-per-node="$F" --nnodes="$FFN_NODES" --node-rank="$FFN_NODE_RANK"
                  --master-addr="$master" --master-port="$FFN_MASTER_PORT"
                  -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-deepep-m2n
                  --additional-config "$(afd_json ffn)" "${ENGINE[@]}"
-                 --status-host "${SERVE_HOST:-127.0.0.1}" --tensor-parallel-size 1
+                 --status-host "${FFN_STATUS_HOST:-127.0.0.1}" --tensor-parallel-size 1
                  --data-parallel-size "$NUM_FFN" "${ARGS[@]}" "${FFN_EXTRA[@]}" --status-port "$FFN_PORT")
     else
         FFN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json ffn)"

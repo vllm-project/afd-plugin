@@ -54,7 +54,16 @@ def run(recipe: Path, **env: str) -> subprocess.CompletedProcess[str]:
     launch_env = {
         key: value
         for key, value in os.environ.items()
-        if key not in {"FFN_LAUNCH", "LAYOUT", "POD", "FFN_TP", "ATTN_TP"}
+        if key
+        not in {
+            "FFN_LAUNCH",
+            "LAYOUT",
+            "POD",
+            "FFN_TP",
+            "ATTN_TP",
+            "SERVE_HOST",
+            "FFN_STATUS_HOST",
+        }
     }
     launch_env.update(AFD_DRY_RUN="1", MODEL_PATH="/models/m", **env)
     return subprocess.run(
@@ -138,6 +147,24 @@ def test_ffn_service_runs_one_torchrun_node_per_ffn_pod(
     # Every rank keeps the total DP size; torchrun's RANK gives its DP rank.
     assert "--data-parallel-size 2 " in ffn
     assert "--headless" not in ffn and "--data-parallel-size-local" not in ffn
+
+
+@pytest.mark.parametrize(
+    ("env", "status_host"),
+    [
+        ({"SERVE_HOST": "0.0.0.0"}, "127.0.0.1"),
+        ({"SERVE_HOST": "0.0.0.0", "FFN_STATUS_HOST": "0.0.0.0"}, "0.0.0.0"),
+    ],
+    ids=["serve-host", "opt-in"],
+)
+def test_ffn_service_management_api_needs_its_own_opt_in(
+    env: dict[str, str], status_host: str
+) -> None:
+    pod = commands(QWEN3_GRAPH, **env)
+
+    # SERVE_HOST opens the Attention API to clients; /stop stays on the pod.
+    assert "--host 0.0.0.0 " in pod["attn.log"]
+    assert f"--status-host {status_host} " in pod["ffn.log"]
 
 
 def test_attention_only_pod_starts_no_ffn() -> None:

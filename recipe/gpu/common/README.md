@@ -94,7 +94,8 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `AFD_REPO` | current directory | Repository root that holds `tools/benchmarks` (with `DECODE_BENCH`). |
 | `HEAD_HOST` | `127.0.0.1` on one pod | Address of pod 0 when it leads both roles (several pods, no Kubernetes). |
 | `ATTN_HEAD_HOST` / `FFN_HEAD_HOST` | `HEAD_HOST`, else the Kubernetes Service names | Address of the first pod with Attention / FFN GPUs. The FFN head also hosts the AFD rendezvous. |
-| `SERVE_HOST` | `127.0.0.1` | Bind address of the API servers and the FFN service's management API (`0.0.0.0` to serve outside the pod). |
+| `SERVE_HOST` | `127.0.0.1` | Bind address of the `vllm serve` API servers (`0.0.0.0` to serve outside the pod). |
+| `FFN_STATUS_HOST` | `127.0.0.1` | Bind address of the FFN service's management API, which includes `POST /stop`. Change it only when something outside the pod must manage the FFN. |
 | `AFD_RECIPE_LIB` | next to the recipe in the repository | Path of `afd_colocation.sh`, for a recipe copied out of the repository. |
 | `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
 
@@ -122,9 +123,9 @@ checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
 another connector or `FFN_TP` other than 1 stops with an error.
 
 The service takes the same engine flags as `vllm serve`; `torchrun` places its
-ranks, and each rank serves `/status`, `/ready` and `/health` on `18001` plus
-its local rank. To stop it cleanly, `POST /stop` to every FFN rank, then stop
-Attention. Under `faas` the launcher gives Attention `--shutdown-timeout 10`
+ranks, and each rank serves `/status`, `/ready` and `/health` on
+`127.0.0.1`, port `18001` plus its local rank. To stop it cleanly,
+`POST /stop` to every FFN rank from its pod, then stop Attention. Under `faas` the launcher gives Attention `--shutdown-timeout 10`
 so its workers can release the DeepEP lanes with the FFN.
 
 ## Running directly
