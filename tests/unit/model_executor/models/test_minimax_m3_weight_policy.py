@@ -16,6 +16,9 @@ pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
 from afd_plugin.config import AFDConfig  # noqa: E402
+from afd_plugin.model_executor.models.model_utils import (  # noqa: E402
+    AFDCausalLMHooks,
+)
 from afd_plugin.model_executor.models.npu import minimax_m3 as adapter  # noqa: E402
 from tests.unit.fakes.weights import OneShotWeights as _OneShotWeights  # noqa: E402
 
@@ -315,3 +318,19 @@ def test_non_npu_host_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(RuntimeError, match="supports Ascend NPU only"):
         adapter._validate_supported_config(_supported_vllm_config(), AFDConfig())
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        adapter.AFDMiniMaxM3SparseForCausalLM,
+        adapter.AFDMiniMaxM3SparseForConditionalGeneration,
+    ],
+    ids=["text", "vl"],
+)
+def test_outer_wrappers_expose_the_ffn_runner_contract(wrapper) -> None:
+    """Both aliases must serve the flags the synchronous FFN runner reads."""
+
+    assert issubclass(wrapper, AFDCausalLMHooks)
+    assert wrapper.afd_requires_attention_routing is False
+    assert wrapper.afd_requires_input_ids is False
