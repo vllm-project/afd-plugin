@@ -119,6 +119,10 @@ class AFDNPUFFNModelRunner:
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
         self.model_memory_usage = profiler.consumed_memory
+        # FFN inference never trains. Native Ascend router ops reject an input
+        # whose `requires_grad` is True, so freeze the loaded parameters at
+        # the runner boundary instead of relying on the caller's grad mode.
+        self.model.requires_grad_(False)
 
     def get_model(self) -> torch.nn.Module:
         if self.model is None:
@@ -341,11 +345,12 @@ class AFDNPUFFNModelRunner:
                             # scale on the routing payload so prepare keeps it
                             # aligned with the activation rows.
                             ffn_kwargs["activation_scale"] = payload.activation_scale
-                    rank_ffn_output = self.model.compute_ffn_output(
-                        hidden_states=hidden_states,
-                        layer_idx=layer_idx,
-                        **ffn_kwargs,
-                    )
+                    with torch.inference_mode():
+                        rank_ffn_output = self.model.compute_ffn_output(
+                            hidden_states=hidden_states,
+                            layer_idx=layer_idx,
+                            **ffn_kwargs,
+                        )
                     _send_ffn_output(
                         self.connector,
                         rank_ffn_output,

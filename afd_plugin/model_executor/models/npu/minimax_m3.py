@@ -355,6 +355,9 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
                 ),
             )
         )
+        # AFD inference never trains; freezing here also covers any load-time
+        # warmup that runs before the runner's own parameter freeze.
+        self.requires_grad_(False)
 
     def compute_ffn_output(
         self,
