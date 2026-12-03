@@ -65,7 +65,60 @@ before restarting.
 Enable `AFD_NPU_ATTENTION_PROFILER_ENABLE` on Attention or
 `AFD_NPU_FFN_PROFILER_ENABLE` on FFN before launch. Use the corresponding
 `*_RANKS` variable to select comma-separated role ranks (default `0`) or
-`all`. Send an explicit profile start or stop RPC to the target role's
-EngineCore. An idle Window FFN EngineCore can acknowledge the request before
-inference traffic arrives. The serving thread applies the request at its
-next execution boundary.
+`all`. Attention accepts profiling control from its native EngineCore client.
+
+For FFN, add `afd_npu_profiler` to `VLLM_PLUGINS` on the FFN head
+(`DP_START_RANK=0`). The Window recipe binds that frontend to
+`127.0.0.1` and uses `FFN_API_PORT` (default `8911`). Keep the recipe's
+existing Ascend and AFD entries in the allowlist and leave native
+`--profiler-config` disabled.
+
+For an eager/U1 acceptance run, set the following on every FFN host before
+starting the roles. Choose a fresh trace directory and a routed FFN role rank.
+
+```bash
+export AFD_NPU_FFN_PROFILER_ENABLE=1
+export AFD_NPU_FFN_PROFILER_RANKS=1
+export AFD_NPU_FFN_PROFILER_DIR=/tmp/window-ffn-profile
+export AFD_NPU_FFN_PROFILER_SKIP_FIRST=0
+export AFD_NPU_FFN_PROFILER_WAIT=0
+export AFD_NPU_FFN_PROFILER_WARMUP=1
+export AFD_NPU_FFN_PROFILER_ACTIVE=2
+export AFD_NPU_FFN_PROFILER_REPEAT=1
+```
+
+On the FFN head, launch the recipe with its default allowlist plus the endpoint
+entry.
+
+```bash
+plugins=ascend,ascend_model,ascend_model_loader,ascend_kv_connector
+plugins="$plugins,ascend_service_profiling,afd,afd_npu_profiler"
+VLLM_PLUGINS="$plugins" bash afd_ffn.sh
+```
+
+When both roles are ready and idle, run from another shell on the FFN head.
+
+```bash
+profile_url="http://127.0.0.1:${FFN_API_PORT:-8911}/afd/profiler"
+curl -fsS --max-time 40 -H 'Content-Type: application/json' \
+  -d '{"is_start":true,"profile_prefix":"window_u1"}' "$profile_url"
+```
+
+After the start acknowledgement, send a normal generation request to the
+Attention API and let it advance enough FFN steps to fill the configured
+capture window. Once traffic is idle again, request stop.
+
+```bash
+curl -fsS --max-time 40 -H 'Content-Type: application/json' \
+  -d '{"is_start":false}' "$profile_url"
+curl -fsS --max-time 40 "$profile_url"
+```
+
+A successful POST acknowledges the control RPC. The FFN serving thread applies
+the requested state at its next execution boundary. If the thread is waiting
+in Window receive, send another normal generation request to exercise that
+boundary and verify the service continues serving. GET exposes the snapshots
+returned by the native client, which reports the first DP core's workers in
+the recipe's DP setup. Check the trace directories on all FFN hosts and verify
+that only the selected role rank exported a `window_u1_ffn_rank1` trace with
+NPU activity.

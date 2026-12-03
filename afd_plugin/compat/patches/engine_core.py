@@ -34,7 +34,12 @@ from afd_plugin.compat.vllm import (
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
-from afd_plugin.config import HCCL_P2P_CONNECTOR, AFDConfig, parse_optional_afd_config
+from afd_plugin.config import (
+    HCCL_P2P_CONNECTOR,
+    WINDOW_CONNECTOR,
+    AFDConfig,
+    parse_optional_afd_config,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -212,10 +217,10 @@ def __init__(
 
 # Upstream source: vllm/v1/engine/core.py @ ced6857afa0ea7b2e3f0846a62e1394e90f15607.
 # Patch reason: Multiproc worker replies have no RPC ID. A timed-out or partial
-# HCCL profiler collective can leave replies that a later model RPC would read.
-# Patch functionality: poison only NPU HCCL Multiproc profile/status failures,
-# including interrupts, and notify the native fatal callback without waiting for
-# worker shutdown. FFN cleanup must not issue another STOP on that same channel.
+# profiler collective can leave replies that a later RPC would read.
+# Patch functionality: retire the Multiproc channel on NPU HCCL or Window FFN
+# profile/status failures, including interrupts, and notify the native fatal
+# callback. FFN cleanup skips STOP on the failed channel.
 # Cost: no new normal-path RPC, synchronization or allocation; failure handling
 # changes existing executor state and submits its existing fatal notification.
 # Remove when upstream correlates/drains failed replies or terminalizes this
@@ -228,20 +233,23 @@ def collective_rpc(
     args: tuple = (),
     kwargs: dict[str, Any] | None = None,
 ) -> list[_R]:
-    # ### PATCH START: HCCL profiler RPC failure ownership
+    # ### PATCH START: profiler RPC failure ownership
     try:
-        # ### PATCH END: HCCL profiler RPC failure ownership
+        # ### PATCH END: profiler RPC failure ownership
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
-    # ### PATCH START: HCCL profiler RPC failure ownership
+    # ### PATCH START: profiler RPC failure ownership
     except BaseException:
         if (
             method in ("profile", "afd_profiler_status")
             and self.vllm_config.device_config.device_type == "npu"
         ):
             afd_config = _get_afd_config(self.vllm_config)
-            if afd_config is not None and afd_config.connector == HCCL_P2P_CONNECTOR:
+            if afd_config is not None and (
+                afd_config.connector == HCCL_P2P_CONNECTOR
+                or (afd_config.connector == WINDOW_CONNECTOR and afd_config.role == "ffn")
+            ):
                 # Lazy worker-backend loading preserves UniProc/Ray isolation;
-                # only this failed NPU HCCL management path needs the MP class.
+                # only this failed NPU management path needs the MP class.
                 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
                 executor = self.model_executor
@@ -259,11 +267,11 @@ def collective_rpc(
                             # notification or best-effort logging also fails.
                             with suppress(BaseException):
                                 core_module.logger.exception(
-                                    "HCCL profiler fatal notification failed; "
+                                    "AFD profiler fatal notification failed; "
                                     "preserving the original RPC failure"
                                 )
         raise
-    # ### PATCH END: HCCL profiler RPC failure ownership
+    # ### PATCH END: profiler RPC failure ownership
 
 
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream

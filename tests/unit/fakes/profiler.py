@@ -99,7 +99,11 @@ class RecordingProfiler:
 
 
 def make_profiler_session_case(
-    *, selected=True, failure=None, failure_error: BaseException | None = None
+    *,
+    selected=True,
+    start_on_first_step=True,
+    failure=None,
+    failure_error: BaseException | None = None,
 ):
     events, profilers = [], []
 
@@ -114,7 +118,9 @@ def make_profiler_session_case(
         return profiler
 
     return SimpleNamespace(
-        session=AFDNPUProfilerSession(create, selected=selected),
+        session=AFDNPUProfilerSession(
+            create, selected=selected, start_on_first_step=start_on_first_step
+        ),
         events=events,
         profilers=profilers,
     )

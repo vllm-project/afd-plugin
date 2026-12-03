@@ -101,15 +101,17 @@ the pinned native `EndpointPlugin` protocol. Its independent
 `afd_npu_profiler` endpoint entry requires explicit `VLLM_PLUGINS`
 allowlisting alongside the existing `afd` general entry. The native loader
 attaches its `/afd/profiler` routes after core routers; initialization binds
-the actual app's EngineClient and NPU AFD configuration and rejects disabled
-role-env, connectors other than `P2pHcclAFDConnector`, or conflicting native
-profiler configuration before HTTP startup.
+the actual app's EngineClient and NPU AFD configuration. It admits HCCL P2P
+on either role and Window on FFN, with the role profiler enabled and native
+profiler configuration disabled.
 An explicit `VLLM_PLUGINS` allowlist must also retain the `afd` general plugin;
 the endpoint alone cannot install the worker/core adapter in another process.
 Unset allowlists preserve native default discovery. This admission check does
 not prove successful plugin registration or verify installed source identity.
-GET forwards the fixed status RPC and preserves each worker snapshot; POST
-strictly validates desired state and acknowledges the fixed profile RPC.
+GET forwards the fixed status RPC and preserves the snapshots returned by the
+native client. The pinned DP load-balancing client sends to every managed core
+and returns the first core's result. POST validates the desired state and
+acknowledges the fixed profile RPC.
 Neither operation starts/stops a profiler backend on the HTTP thread. Requests
 use a bounded timeout, with pending/applied state and NPU trace acceptance
 remaining execution-owned. Each app keeps an independent binding; no new
@@ -119,9 +121,9 @@ and reject further backend operations and management starts. Cleanup during an
 existing serving failure preserves that original failure even when export or
 best-effort logging also fails. A failed session retains its backend for process
 cleanup; these host lifecycle contracts do not establish device trace export.
-The EngineCore `collective_rpc` patch retires a failed NPU HCCL multiprocess
-profiler channel before another management or execution RPC can consume an
-untagged late reply. It marks the native executor failed and delivers its
+The EngineCore `collective_rpc` patch retires a failed multiprocess profiler
+channel on NPU HCCL or Window FFN before another management or execution RPC can
+consume an untagged late reply. It marks the native executor failed and delivers its
 registered failure callback; native process cleanup owns termination. The
 FFN daemon also retains its terminal-channel flag so cleanup sends no STOP
 collective over that channel. UniProc, other connectors and unrelated utility

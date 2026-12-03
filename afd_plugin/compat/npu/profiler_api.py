@@ -15,7 +15,12 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 from starlette.datastructures import State
 
 from afd_plugin.compat.npu.profiler import afd_npu_profiler_config
-from afd_plugin.config import HCCL_P2P_CONNECTOR, AFDRole, parse_afd_config
+from afd_plugin.config import (
+    HCCL_P2P_CONNECTOR,
+    WINDOW_CONNECTOR,
+    AFDRole,
+    parse_afd_config,
+)
 
 if TYPE_CHECKING:
     from vllm.engine.protocol import EngineClient
@@ -49,7 +54,7 @@ async def _collective_rpc(
         )
     except TimeoutError as error:
         # A timed-out request may still be applied by the execution owner.
-        # NPU HCCL multiprocess RPC failure retires the executor at its core
+        # Managed NPU multiprocess RPC failure retires the executor at its core
         # owner; retrying status cannot recover its untagged reply channel.
         # Native utility transport can wrap this error as a plain Exception,
         # which reaches the 502 branch below rather than preserving its type.
@@ -122,8 +127,11 @@ class AFDNPUProfilerEndpointPlugin:
         if config.device_config.device_type != "npu":
             raise ValueError("AFD profiler endpoint requires an NPU AFD configuration")
         afd_config = parse_afd_config(config)
-        if afd_config.connector != HCCL_P2P_CONNECTOR:
-            raise ValueError("AFD profiler endpoint requires NPU HCCL")
+        window_ffn = (
+            afd_config.connector == WINDOW_CONNECTOR and afd_config.role == "ffn"
+        )
+        if afd_config.connector != HCCL_P2P_CONNECTOR and not window_ffn:
+            raise ValueError("AFD profiler endpoint requires NPU HCCL or Window FFN")
         plugins = os.environ.get("VLLM_PLUGINS")
         if plugins is not None and "afd" not in plugins.split(","):
             raise ValueError("AFD profiler endpoint requires the afd general plugin")

@@ -376,16 +376,25 @@ def profiler_rpc_case(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    "role,connector",
+    [
+        ("attention", HCCL_P2P_CONNECTOR),
+        ("ffn", HCCL_P2P_CONNECTOR),
+        ("ffn", WINDOW_CONNECTOR),
+    ],
+)
 @pytest.mark.parametrize("method", ["profile", "afd_profiler_status"])
 @pytest.mark.parametrize(
     "failure_type", [TimeoutError, RuntimeError, KeyboardInterrupt]
 )
 def test_failed_profiler_rpc_rejects_late_reply_and_execution(
-    profiler_rpc_case, role, method, failure_type
+    profiler_rpc_case, role, connector, method, failure_type
 ):
     case = profiler_rpc_case
-    case.engine.vllm_config.additional_config["afd"]["role"] = role
+    case.engine.vllm_config.additional_config["afd"].update(
+        {"role": role, "connector": connector, "async": connector == WINDOW_CONNECTOR}
+    )
     failure = failure_type("original profiler failure")
     case.executor.failure = failure
     with pytest.raises(failure_type) as caught:
@@ -485,11 +494,14 @@ def test_multiproc_subclass_failure_notifies_native_fatal_queue(profiler_rpc_cas
         case.engine._process_input_queue()
 
 
+@pytest.mark.parametrize("connector", [HCCL_P2P_CONNECTOR, WINDOW_CONNECTOR])
 def test_failed_ffn_profiler_shutdown_does_not_send_stop_rpc(
-    profiler_rpc_case, monkeypatch
+    profiler_rpc_case, monkeypatch, connector
 ):
     case = profiler_rpc_case
-    case.engine.vllm_config.additional_config["afd"]["role"] = "ffn"
+    case.engine.vllm_config.additional_config["afd"].update(
+        {"role": "ffn", "connector": connector, "async": connector == WINDOW_CONNECTOR}
+    )
     monkeypatch.setattr(
         sys.modules["vllm.v1.engine.core"],
         "cleanup_dist_env_and_memory",
