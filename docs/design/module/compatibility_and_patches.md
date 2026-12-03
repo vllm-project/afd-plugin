@@ -198,9 +198,35 @@ For every new patch or upstream upgrade, reviewers must:
 6. assess hot-path, graph/compile, memory, and distributed-lifecycle impact;
 7. record an upstream contribution or concrete removal condition.
 
-When the pinned upstream version changes, copied bodies must be refreshed from
-that version before reapplying marked AFD deltas. Passing unit tests against a
-different signature is not sufficient compatibility evidence.
+### Verify patch sources during upgrades
+
+For a release upgrade, inventory copies, monkey patches, wrappers, and
+private-hook overrides for every runtime whose pin changes. Include unchanged
+files and adaptations in models, workers, runners, and services. For a rolling
+sync, cover the changed upstream contracts and new or affected AFD patches,
+including patches brought in by a merge or rebase without a conflict.
+
+For each retained entry, record the upstream repository, full target commit,
+file, symbol, and source comparison. Use the pin for the backend and runtime that
+actually reach the patch. Verify that the source annotation resolves to that
+commit, file, and symbol.
+
+- For a copy, compare the AFD implementation with the target definition and
+  account for each difference through the marked AFD changes. If it has drifted,
+  start from the target function and reapply the required AFD changes. Review
+  upstream changes inside those blocks too.
+- For a wrapper or override that delegates, check the actual target binding,
+  signature, and any ordering or state assumptions the adaptation relies on.
+- If the implementation already matches the target contract, refresh stale
+  source annotations after recording the comparison. For behavior changes,
+  validate the affected path with focused checks.
+
+Complete the source comparison before device validation. On the final AFD
+candidate, search the affected production paths for prior SHA prefixes and
+upstream source annotations, and reconcile hits with the inventory. Preserve
+historical references and the correct pins for deliberately supported older
+runtimes. Record the audited AFD commit and source evidence separately from
+signature and E2E test results.
 
 ## Failure visibility and resource ownership
 
