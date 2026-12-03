@@ -268,6 +268,8 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     )
 
     model_utils.reject_unsupported_features(vllm_config, "Example")
+
+
 @pytest.mark.parametrize("device_type", ["cuda", "cpu"])
 def test_model_config_rejects_deepseek_v41_outside_npu(model_utils, device_type):
     hf_config = SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])

@@ -21,7 +21,7 @@ def weight_policy():
     )
     names = {"_weight_layer_path", "_checkpoint_weight_roles", "_iter_role_weights"}
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    helpers = [
+    helpers: list[ast.stmt] = [
         node
         for node in tree.body
         if isinstance(node, ast.FunctionDef)

@@ -32,10 +32,7 @@ from vllm.model_executor.layers import fused_moe
 
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.connectors import AFDExpertRoutingSpec
-from afd_plugin.model_executor.models.npu.deepseek_v4 import (
-    AFDDeepseekV4AttentionGateRemoteMoE,
-    AFDDeepseekV4RemoteMoE,
-)
+from afd_plugin.model_executor.models.npu.deepseek_v4 import AFDDeepseekV4MoE
 
 try:
     from vllm_ascend.models.deepseek_v41 import model as native
@@ -249,39 +246,13 @@ def _validate_supported_config(
         )
 
 
-class AFDDeepseekV41RemoteMoE(AFDDeepseekV4RemoteMoE):
-    """DSV4.1 gate-on-FFN shell.
+class AFDDeepseekV41MoE(AFDDeepseekV4MoE):
+    """DSV4.1 AFD MoE shell.
 
-    The transfer itself is identical to DeepSeek V4: Attention sends the
-    activations plus the rank-local token ids that Hash layers route on.  The
-    only V4.1 difference is the extra ``already_sequence_parallel`` argument
-    the native decoder layer passes to every FFN module.
-    """
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
-        hidden_states_fp32: torch.Tensor | None = None,
-        already_sequence_parallel: bool = False,
-    ) -> torch.Tensor:
-        # The CAM payload carries exactly the shard the decoder produced, so
-        # the flag needs no further action here.
-        del already_sequence_parallel
-        return super().forward(
-            hidden_states,
-            input_ids=input_ids,
-            hidden_states_fp32=hidden_states_fp32,
-        )
-
-
-class AFDDeepseekV41AttentionGateRemoteMoE(AFDDeepseekV4AttentionGateRemoteMoE):
-    """DSV4.1 Attention-side router shell.
-
-    The router, Hash id table, shared experts, and CAM exchange have the same
-    parameter layout and operator contract as DeepSeek V4, so this shell reuses
-    the V4 implementation and only widens ``forward`` with the V4.1 decoder's
-    ``already_sequence_parallel`` argument.
+    Reuses the V4 gate/shared/remote-experts container and only widens
+    ``forward`` with the V4.1 decoder's ``already_sequence_parallel`` argument.
+    The CAM payload carries exactly the shard the decoder produced, so the flag
+    needs no further action here.
     """
 
     def forward(
@@ -361,11 +332,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
 
         # ### PATCH START: role-local Attention and remote experts
-        self.mlp: (
-            AFDDeepseekV41AttentionGateRemoteMoE
-            | AFDDeepseekV41RemoteMoE
-            | native.DeepseekV41MoE
-        )
+        self.mlp: AFDDeepseekV41MoE | native.DeepseekV41MoE
         if afd_config.role == _ATTENTION_ROLE:
             self.self_attn = self.attention_cls(
                 vllm_config=vllm_config,
@@ -377,21 +344,19 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                 topk_indices_buffer=topk_indices_buffer,
                 reduce_results=not self.use_sequence_parallel_moe,
             )
-            if self.compute_gate_on_attention:
-                self.mlp = AFDDeepseekV41AttentionGateRemoteMoE(
-                    config=config,
-                    layer_idx=self.layer_idx,
-                    prefix=f"{prefix}.mlp",
-                    vllm_config=vllm_config,
-                    is_draft_layer=is_draft_layer,
-                )
-            else:
-                self.mlp = AFDDeepseekV41RemoteMoE(layer_idx=layer_idx)
+            self.mlp = AFDDeepseekV41MoE(
+                config=config,
+                layer_idx=self.layer_idx,
+                prefix=f"{prefix}.mlp",
+                vllm_config=vllm_config,
+                compute_gate_on_attention=self.compute_gate_on_attention,
+                is_draft_layer=is_draft_layer,
+            )
         elif afd_config.role == _FFN_ROLE:
             self.self_attn = native.PPMissingLayer()
             _refresh_ascend_fused_moe()
             moe_config = config
-            if afd_config.connector == AFD_ASYNC_CONNECTOR:
+            if self.compute_gate_on_attention:
                 moe_config = copy(config)
                 # HF validates this public field as int, but pinned native
                 # MoE uses only None to omit shared construction (0 builds a
@@ -694,7 +659,7 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
         # ExternalEvent pairs for FULL graph capture. V1 keys by the forward
         # context's batch descriptor; V2 preparation runs outside any forward
         # context, so it keys by the padded token count (the FULL graph bucket).
-        self._engram_graph_events = {}
+        self._engram_graph_events: dict[Any, Any] = {}
         self._engram_prepare_stream = None
         self._engram_capture_stream = None
         self._engram_capture_events = None
@@ -852,7 +817,7 @@ class AFDDeepseekV41ForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
             weights,
             role=self.afd_role,
             attn_owns_gate=bool(self.afd_config.compute_gate_on_attention),
-            attention_shared_experts=self.afd_config.connector == AFD_ASYNC_CONNECTOR,
+            attention_shared_experts=bool(self.afd_config.compute_gate_on_attention),
             attention_owns_engram=bool(self.model.has_engram),
         )
         loaded = super().load_weights(role_weights)
