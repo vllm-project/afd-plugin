@@ -80,8 +80,6 @@ if TYPE_CHECKING:
     )
     from afd_plugin.v1.worker.npu.ffn_compute_backend import FFNModel
 
-logger = init_logger(__name__)
-
 
 @dataclass(frozen=True)
 class MegaFFNServiceBinding:

@@ -184,6 +184,13 @@ class CAMRoutedModel:
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return self.adapter.layer_indices
 
+    def get_mxfp_expert_layers(self) -> "dict[int, Any]":
+        raise NotImplementedError(
+            "the standalone FaaS model exposes no native MXFP4 layer "
+            "directory; MXFP4-E8M0 checkpoints serve through expert weight "
+            "bundles and the MegaFFN service backend"
+        )
+
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
         views = list(self.native_view)
         if views:

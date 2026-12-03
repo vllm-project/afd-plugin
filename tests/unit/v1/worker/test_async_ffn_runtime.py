@@ -39,6 +39,8 @@ def install_layered_backend(runner, connector, execute):
     backend = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
     backend._layered_executor = execute
     backend._mega_executor = None
+    backend._afd_async_executor = None
+    backend._registered_work = None
     backend._signature = "test-layered"
     backend._connector = connector
     backend._layer_ids = runner.layer_ids

@@ -296,6 +296,8 @@ def test_runner_preserves_raw_context_and_chunk_capacity(monkeypatch):
     native = backend.NativeCAMComputeBackend.__new__(backend.NativeCAMComputeBackend)
     native._layered_executor = compute
     native._mega_executor = None
+    native._afd_async_executor = None
+    native._registered_work = None
     native._signature = "layered"
     native._connector = connector
     native._layer_ids = (2, 5)
@@ -330,6 +332,8 @@ def layered_backend(connector, compute):
     native = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
     native._layered_executor = compute
     native._mega_executor = None
+    native._afd_async_executor = None
+    native._registered_work = None
     native._signature = "layered"
     native._connector = connector
     native._layer_ids = (2, 5)
