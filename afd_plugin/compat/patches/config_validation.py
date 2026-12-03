@@ -161,6 +161,32 @@ def __post_init__(self):
 
             self._resolve_and_verify_engram_config = resolve_engram
             stack.callback(delattr, self, "_resolve_and_verify_engram_config")
+
+            # ### PATCH START: V4.1 text-only Mega DBO admission
+            # AFD partitions each microbatch across PCP ranks. Upstream also
+            # checks for the vision tower even when all image inputs are disabled.
+            model = self.model_config
+            mm = model.multimodal_config
+            text_only = mm is None or (
+                mm.get_limit_per_prompt("image") == 0 and not mm.enable_mm_embeds
+            )
+            if model.enforce_eager and text_only and not model.is_encoder_decoder:
+                native_dbo_checks = self._get_dbo_unsupported_features
+
+                def get_dbo_unsupported_features() -> list[str]:
+                    supported = (
+                        "dual batch overlap with prefill context parallelism",
+                        "dual batch overlap with multimodal models",
+                    )
+                    return [
+                        reason
+                        for reason in native_dbo_checks()
+                        if reason not in supported
+                    ]
+
+                self._get_dbo_unsupported_features = get_dbo_unsupported_features
+                stack.callback(delattr, self, "_get_dbo_unsupported_features")
+            # ### PATCH END: V4.1 text-only Mega DBO admission
         return _validate_backend(self, is_afd_npu)
 
 
