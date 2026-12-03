@@ -9,31 +9,37 @@
 ### 0.1 获取代码与安装
 
 ```bash
-git clone https://github.com/wangyao-i/afd-plugin.git
+git clone https://github.com/Pingzii/afd-plugin.git
 cd afd-plugin
-git checkout docs/minimax-m3-afd-test-checklist   # 含 PR #530 代码 + 本方案
-git log --oneline -3                              # 代码提交应为 a2c29b9 及其上的 docs 提交
+git checkout pr/530-minimax        # 含 PR #694（forward-port of #530）+ 本方案
+git log --oneline -3               # 顶部应为 feat(npu): add MiniMax-M3 AFD role split 与 docs 提交
 
 pip install -e .          # 在 NPU 机上会自动构建 CAMP2p 的 A2E/E2A CANN 算子
 python -c "import afd_plugin; print(afd_plugin.__version__)"
 python -c "import afd_plugin._cann_ops_custom" && echo CANN_OPS_OK
 ```
 
-只验证代码、不需要本文件时，用 PR 分支 `feat/npu-minimax-m3-afd`（head `a2c29b9`）。
+只验证代码、不需要本文件时，用 PR #694 的 head 分支 `pr/530-minimax`。
 `pip install -e .` 必须成功：entry point `afd_plugin:register_afd` 与 CAMP2p 算子
 都来自这一步，缺任何一项后面的 AFD 阶段都无意义。
 
 ### 0.2 硬性前提（任一不满足：停止并上报，不要降级执行）
 
 - 单机 ≥ 4 张 NPU die（2 Attention + 2 FFN），同一 `$HOST` 可达；
-- `torch_npu` 可导入，`vllm==0.32.0`，`vllm-ascend` 固定在
-  `bd42eea01d8312c4df469fabaed45f77a12df4d3`；
+- `torch_npu` 可导入，`vllm` 固定在 `0.34.0`（`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`），
+  `vllm-ascend` 固定在 `7dcdb690`；这是 PR #694 的 forward-port 基线；
 - `$MODEL` 权重完整（`config.json` + `*.safetensors` + `model.safetensors.index.json`），
   磁盘余量 ≥ 2 倍模型体积；
 - 端口 `6239`（AFD rendezvous）、`18000`（Attention HTTP）、`18001`（FFN HTTP）空闲；
 - 环境干净：不要继承无关的 `HCCL_*`/`AFD_*`/`VLLM_*` 变量，每个阶段用独立 shell；
 - 各阶段命令的 `--max-model-len`、量化配置、attention 后端必须前后一致，否则
   D/E 的逐字对比无意义。
+
+### 0.2.1 AFD 组合边界
+
+MiniMax-M3 适配器只支持同步 `CAMP2pAFDConnector` + `compute_gate_on_attention=false`：
+gate 留在 FFN 侧，Attention 只发送归一化后的 hidden states。`compute_gate_on_attention=true`
+（包括 MXFP8 的 gate-on-Attention 组合）在该适配器中没有消费端，**不要把它当作应通过的正例**。
 
 ### 0.3 角色边界（硬约束）
 
