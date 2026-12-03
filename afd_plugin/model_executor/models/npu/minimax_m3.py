@@ -28,6 +28,7 @@ from vllm.platforms import current_platform
 
 from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.model_executor.models.deepseek_v2 import RemoteFFNProxy
+from afd_plugin.model_executor.models.model_utils import AFDCausalLMHooks
 
 try:
     from vllm_ascend.models.minimax_m3 import minimax_m3 as native
@@ -169,26 +170,41 @@ class AFDMiniMaxM3DecoderLayer(native.MiniMaxM3DecoderLayer):
 
         self.layer_idx = layer_idx
 
-        moe_layer_freq = getattr(config, "moe_layer_freq", None)
-        # ``is_layer_sparse`` means "this layer's MLP is a sparse MoE".
-        self.is_layer_sparse = (
-            moe_layer_freq[layer_idx] != 0 if moe_layer_freq is not None else True
-        )
+        # Current Ascend configs prefer ``mlp_layer_types``; the older
+        # ``moe_layer_freq`` list stays as a fallback for existing checkpoints.
+        mlp_layer_types = getattr(config, "mlp_layer_types", None)
+        if mlp_layer_types is not None:
+            self.is_layer_sparse = mlp_layer_types[layer_idx] == "sparse"
+        else:
+            moe_layer_freq = getattr(config, "moe_layer_freq", None)
+            self.is_layer_sparse = (
+                moe_layer_freq is None or moe_layer_freq[layer_idx] != 0
+            )
         # Sequence-parallel MoE moves residual layout across the split boundary
         # and is rejected by AFD validation.
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
         sparse_attention_config = getattr(config, "sparse_attention_config", None)
-
-        if sparse_attention_config is not None:
-            is_sparse_attention_layer = layer_idx in native._sparse_attention_layer_ids(
-                config
-            )
-            disable_index_value = (
-                sparse_attention_config["sparse_disable_index_value"][layer_idx] == 1
-            )
+        is_sparse_attention_layer = layer_idx in native._sparse_attention_layer_ids(
+            config
+        )
+        if is_sparse_attention_layer:
+            if not sparse_attention_config:
+                sparse_attention_config = {
+                    "sparse_num_index_heads": config.index_n_heads,
+                    "sparse_index_dim": config.index_head_dim,
+                    "sparse_topk_blocks": config.index_topk_blocks,
+                    "sparse_block_size": config.index_block_size,
+                    "sparse_local_block": config.index_local_blocks,
+                }
+                # The Transformers schema only supports index Q/K projections.
+                disable_index_value = True
+            else:
+                disable_index_value = (
+                    sparse_attention_config["sparse_disable_index_value"][layer_idx]
+                    == 1
+                )
         else:
-            is_sparse_attention_layer = False
             disable_index_value = False
 
         attn_kwargs = dict(
@@ -355,8 +371,13 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
         )
 
 
-class AFDMiniMaxM3SparseForCausalLM(native.MiniMaxM3SparseForCausalLM):
+class AFDMiniMaxM3SparseForCausalLM(
+    AFDCausalLMHooks,
+    native.MiniMaxM3SparseForCausalLM,
+):
     """MiniMax-M3 causal LM wrapper for AFD Ascend execution."""
+
+    model: AFDMiniMaxM3Model
 
     # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
     # vllm_ascend/models/minimax_m3/minimax_m3.py::
@@ -425,16 +446,6 @@ class AFDMiniMaxM3SparseForCausalLM(native.MiniMaxM3SparseForCausalLM):
         self.num_redundant_experts = 0
         # ### PATCH END: Attention owns no local experts.
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
     # Patch reason: the native loader would materialize both execution stages
     # even though each AFD role constructs only one stage's decoder modules.
     # Patch functionality: retain only role-owned checkpoint paths, then use the
@@ -491,9 +502,12 @@ class AFDMiniMaxM3VLModel(native_vl.MiniMaxM3VLModel):
 
 
 class AFDMiniMaxM3SparseForConditionalGeneration(
+    AFDCausalLMHooks,
     native_vl.MiniMaxM3SparseForConditionalGeneration,
 ):
     """MiniMax-M3 multimodal checkpoint wrapper for text-only AFD execution."""
+
+    model: AFDMiniMaxM3VLModel
 
     # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
     # vllm_ascend/models/minimax_m3/minimax_m3_vl.py::
@@ -544,15 +558,8 @@ class AFDMiniMaxM3SparseForConditionalGeneration(
         )
         self._sync_moe_parameters()
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.language_model.compute_ffn_output(hidden_states, layer_idx)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.language_model.get_experts_layer_indices()
+    def afd_inner_model(self) -> AFDMiniMaxM3Model:
+        return self.language_model.model
 
     # Patch reason: native loading allocates every MiniMax-M3 checkpoint path
     # locally, including the vision tower's.
