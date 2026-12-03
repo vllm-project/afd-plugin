@@ -706,6 +706,13 @@ before stopping the persistent runtime and closing communication resources.
 Device-wide synchronization is omitted because the daemon remains resident;
 `submit_service()` must wait for and validate its own finite epoch completion.
 
+In NPU async-DP Attention, `EngineCore` reclaims SIGTERM/SIGINT ownership
+before entering its busy loop and after each model step. The first real
+request can lazily load an Ascend graph module which replaces those handlers
+without waking the idle input queue. Restoring ownership before the next
+queue wait preserves vLLM's drain path. This does not change F-side stop
+ordering or the graph module's process-exit cleanup.
+
 MegaKernel must provide `CamServiceConfig`, `MegaFfnRunner` service methods and
 `build_service_weights`; it is loaded lazily and is not bundled with AFD.
 `tests/e2e/operators/megaffn_service_local.py` uses the MR837 local transport

@@ -184,6 +184,32 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         # Arm the wakeup callback only now that input_queue exists, so a
         # later signal can still wake an idle busy loop.
         signal_callback = engine_core_module.SignalCallback(wakeup_engine)
+        if (
+            _is_afd_async_attention_config(vllm_config)
+            and vllm_config.device_config.device_type == "npu"
+        ):
+            # torch_npu can lazily import npugraph_ex in the first real
+            # model step, even in eager mode. Its process-wide handlers
+            # don't wake EngineCore's input queue. Reclaim our handlers
+            # before returning to the idle loop, without importing or
+            # changing graph compilation or its atexit cleanup.
+            signals = engine_core_module.signal
+
+            def restore_shutdown_handlers():
+                for signum in (signals.SIGTERM, signals.SIGINT):
+                    if signals.getsignal(signum) is not signal_handler:
+                        signals.signal(signum, signal_handler)
+
+            restore_shutdown_handlers()
+            process_engine_step = engine_core._process_engine_step
+
+            def process_step():
+                try:
+                    return process_engine_step()
+                finally:
+                    restore_shutdown_handlers()
+
+            engine_core._process_engine_step = process_step
 
         engine_core_module.start_watch_dog(
             f"engine_{dp_rank}", vllm_config.watchdog_config, engine_core_module.logger

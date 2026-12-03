@@ -234,9 +234,11 @@ class MegaFFNServiceBackend:
             raise ValueError(
                 "MegaFFN service needs a CAM Pull retirement binding before use"
             )
+        logger.info("MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids)
         bundles = validate_expert_weight_bundles(
             merge_expert_weight_bundles(model, draft_model)
         )
+        logger.info("MegaFFN bundle export complete layers=%s", tuple(bundles))
         for bundle in bundles.values():
             if (
                 bundle.dynamic_eplb
@@ -299,12 +301,21 @@ class MegaFFNServiceBackend:
             for layer, bundle in bundles.items()
             if bundle.w13_scale is not None
         }
+        logger.info(
+            "MegaFFN weight conversion and WeightBank begin format=%s layers=%s experts=%d device=%s",
+            first.quant_format, tuple(bundles), local_experts, self.device,
+        )
         weights = (
             build_service_weights(
                 pack_args, matrices, rank_idx=binding.recv_rank, scales=scale_map
             )
             if scale_map
             else build_service_weights(pack_args, matrices, rank_idx=binding.recv_rank)
+        )
+        logger.info(
+            "MegaFFN WeightBank ready groups=%d; Service Graph build begin device=%s",
+            config.groups,
+            self.device,
         )
         service_args = MegaFfnArgs(
             hidden_size=first.hidden_size,
@@ -334,10 +345,13 @@ class MegaFFNServiceBackend:
             f"megaffn_service:{self._layer_ids}:{weights.hidden}:"
             f"{weights.intermediate}:{service_args.n_routed_experts}"
         )
+        logger.info("MegaFFN Service Graph ready signature=%s", self._signature)
         return self._signature
 
     def start(self, connector: "CAMAsyncAFDConnector") -> None:
+        logger.info("MegaFFN Persistent start begin device=%s", self.device)
         self._require_service().start_persistent()
+        logger.info("MegaFFN Persistent start complete device=%s", self.device)
 
     def execute_step(self, *, single: bool = False) -> torch.Tensor | None:
         # One submission drives a whole epoch across every layer; the

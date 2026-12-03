@@ -61,10 +61,25 @@ def register():
 
     class MockConnector(CAMAsyncAFDConnector):
         def prepare_megaffn_service(self, *, layer_ids, local_experts, device):
-            self.geometry = Geometry(lanes=1, hidden=self.hidden_size, capacity=32,
-                                     block_dim=28, layer_ids=layer_ids, local_experts=local_experts)
+            from vllm.platforms import current_platform
+
+            active = torch.npu.current_device()
+            acl = ctypes.CDLL('libascendcl.so')
+            logical = ctypes.c_int(-1)
+            physical = ctypes.c_int(-1)
+            context = ctypes.c_void_p()
+            logical_rc = acl.aclrtGetDevice(ctypes.byref(logical))
+            context_rc = acl.aclrtGetCurrentContext(ctypes.byref(context))
+            physical_rc = acl.aclrtGetPhyDevIdByLogicDevId(logical.value, ctypes.byref(physical))
+            record('device_mapping', worker_device=str(device), connector_local_rank=self.local_rank,
+                   torch_device=active, acl_logical=logical.value, acl_physical=physical.value,
+                   acl_rc=[logical_rc, physical_rc, context_rc], acl_context=bool(context.value),
+                   visible=os.environ.get('ASCEND_RT_VISIBLE_DEVICES'),
+                   platform_physical=current_platform.visible_device_id_to_physical_device_id(active))
             if self.topk != TOPK or self.num_routed_experts != local_experts:
                 raise ValueError('test fixture expert count / TopK mismatch')
+            self.geometry = Geometry(lanes=1, hidden=self.hidden_size, capacity=32,
+                                     block_dim=28, layer_ids=layer_ids, local_experts=local_experts)
             self.owner = windows.windows(torch, self.geometry, device)
             config = CamServiceConfig(lanes=1, layer_ids=layer_ids, local_experts=local_experts,
                                       max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,
@@ -86,6 +101,19 @@ def register():
                 self.listener.listen(1)
                 self.listener.settimeout(.2)
             self._initialized = True
+            if self.afd_config.role == 'attention' and os.environ.get('AFD_SERVICE_SIGNAL_TRACE') == '1':
+                import faulthandler
+                import signal
+
+                faulthandler.register(signal.SIGUSR1, all_threads=True)
+                def probe(stage):
+                    handler = signal.getsignal(signal.SIGTERM)
+                    record('attention_signal_probe', stage=stage,
+                           sigterm_module=getattr(handler, '__module__', None),
+                           sigterm_handler=getattr(handler, '__qualname__', str(handler)))
+
+                self._signal_probe = probe
+                probe('connector_init')
             record('connector_ready', role=self.afd_config.role)
 
         def send_attn_output(self, hidden_states, context, **kwargs):
@@ -123,6 +151,8 @@ def register():
             result = (raw.float() * request['weights'].float().unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
             record('attention_return', layer=request['layer'], tokens=len(result), oracle=False,
                    epoch=response['epoch'])
+            if (probe := getattr(self, '_signal_probe', None)) is not None:
+                probe('attention_return')
             return result.to(ref_tensor.device)
 
         def recv_attn_output(self, *args, **kwargs):
@@ -245,6 +275,20 @@ def register():
             super().shutdown()
             if service is not None:
                 record('ffn_shutdown', lifecycle=service.service_lifecycle())
+
+    if os.environ.get('AFD_SERVICE_SIGNAL_TRACE') == '1':
+        import signal
+        from vllm.v1.engine.core import EngineCoreProc
+
+        original_busy_loop = EngineCoreProc.run_busy_loop
+
+        def trace_busy_loop(engine):
+            handler = signal.getsignal(signal.SIGTERM)
+            record('engine_signal_probe', stage='busy_loop_entry',
+                   sigterm_handler=getattr(handler, '__qualname__', str(handler)))
+            return original_busy_loop(engine)
+
+        EngineCoreProc.run_busy_loop = trace_busy_loop
 
     # Test plugin replaces only the connector boundary and initialization seam.
     # vLLM CLI, model loader, AFD Workers and their receive loop remain real.

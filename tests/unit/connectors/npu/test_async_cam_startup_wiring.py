@@ -841,7 +841,17 @@ def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_work
 
 
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)
-def test_ffn_device_initialization_defers_compute_backend_admission(npu_worker):
+def test_ffn_device_initialization_defers_compute_backend_admission(
+    npu_worker, monkeypatch
+):
+    monkeypatch.setattr(
+        sys.modules["afd_plugin.compat.npu.ops"],
+        "uses_afd_async_registered_buffers",
+        lambda: True,
+    )
+    import torch
+
+    npu_worker.worker.vllm_config.model_config.dtype = torch.bfloat16
     sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
     npu_worker.worker.init_device()
     assert npu_worker.events == ["ops", "device", "workspace", "runner"]
@@ -900,6 +910,8 @@ def receiver_graph_worker(ffn_owners, monkeypatch):
     backend = native_type.__new__(native_type)
     backend._layered_executor = lambda hidden, *args, **kwargs: hidden
     backend._mega_executor = None
+    backend._afd_async_executor = None
+    backend._registered_work = None
     backend._signature = "layered"
     backend._connector = connector
     backend._layer_ids = (2,)

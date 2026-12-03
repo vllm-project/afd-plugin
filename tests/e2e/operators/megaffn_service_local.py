@@ -158,6 +158,7 @@ def main():
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layers", type=int, choices=(1, 3), required=True)
+    parser.add_argument("--device", type=int, default=0, help="Logical NPU index")
     args = parser.parse_args()
     report = dict(
         passed=False,
@@ -171,8 +172,8 @@ def main():
         manifest = local.verified_home(args.home, args.home / "ffn-local-manifest.json")
         report["manifest"] = manifest["sha256"]
         torch.set_num_threads(4)
-        torch.npu.set_device(0)
-        device = torch.device("npu:0")
+        torch.npu.set_device(args.device)
+        device = torch.device("npu", args.device)
         layer_ids = tuple(range(args.layers))
         hidden, intermediate = 512, 256
         geometry = Geometry(
@@ -196,7 +197,9 @@ def main():
         )
         config.cache_config = SimpleNamespace(num_gpu_blocks=None)
         config.compilation_config.static_forward_context = {}
-        connector = LocalServiceConnector(0, 0, config, parse_afd_config(config), 0)
+        connector = LocalServiceConnector(
+            0, args.device, config, parse_afd_config(config), 0
+        )
         connector.pending = None
         connector.geometry = geometry
         connector.service_config = CamServiceConfig(

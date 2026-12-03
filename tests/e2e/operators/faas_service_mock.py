@@ -55,7 +55,7 @@ def register():
 
     if getattr(faas_backend, '_faas_service_mock_installed', False):
         return
-    torch.set_num_threads(8)
+    torch.set_num_threads(int(os.environ.get('AFD_SERVICE_TEST_THREADS', '8')))
     directory = Path(os.environ['AFD_SERVICE_MOCK_DIR'])
     address = str(directory / 'transport.sock')
 
@@ -67,10 +67,10 @@ def register():
 
     class MockConnector(CAMAsyncAFDConnector):
         def prepare_megaffn_service(self, *, layer_ids, local_experts, device):
-            self.geometry = Geometry(lanes=1, hidden=self.hidden_size, capacity=32,
-                                     block_dim=28, layer_ids=layer_ids, local_experts=local_experts)
             if self.topk != TOPK or self.num_routed_experts != local_experts:
                 raise ValueError('test fixture expert count / TopK mismatch')
+            self.geometry = Geometry(lanes=1, hidden=self.hidden_size, capacity=32,
+                                     block_dim=28, layer_ids=layer_ids, local_experts=local_experts)
             self.owner = windows.windows(torch, self.geometry, device)
             config = CamServiceConfig(lanes=1, layer_ids=layer_ids, local_experts=local_experts,
                                       max_tokens=self.geometry.max_tokens, max_padded=self.geometry.max_rows,

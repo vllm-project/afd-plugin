@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from collections.abc import Callable
 from afd_plugin.ffn_faas.interfaces import FFNBackend
 from afd_plugin.ffn_faas.service import FFNService, ServicePhase
 
+logger = logging.getLogger(__name__)
 HOST_STATUS_POLL_SECONDS = 0.1
 
 
@@ -75,7 +77,9 @@ class FFNModelRunner:
             self.backend = self.backend_factory()
             self.backend.prepare(self.service)
             try:
+                logger.info("FaaS Ready publish begin")
                 self.service.phase(ServicePhase.READY)
+                logger.info("FaaS Ready published")
             except InterruptedError:
                 self.backend.receiver_exited()
             else:
