@@ -27,6 +27,7 @@ from math import prod
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
 )
@@ -51,7 +52,16 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT, is_deep_gemm_supported
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
+from vllm.platforms import current_platform
+from vllm.utils.deep_gemm import (
+    DeepGemmQuantScaleFMT,
+    get_mk_alignment_for_contiguous_layout,
+    is_deep_gemm_supported,
+    m_grouped_fp8_gemm_nt_contiguous,
+)
 
 from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
@@ -66,7 +76,6 @@ from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = logging.getLogger(__name__)
@@ -410,6 +419,9 @@ class FFNRoutedExperts:
         assert self._workspace13 is not None and self._workspace2 is not None
         if rows.topk_weights is None and top_k != 1:
             raise ValueError("unweighted rows must have one route each")
+        if rows.expert_ends is not None:
+            self._run_grouped(kernel, rows, out)
+            return
         # Inactive routes (-1) become the extra slot local_map sends to -1,
         # the "expert on another rank" case every EP-capable kernel skips.
         topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
@@ -491,6 +503,67 @@ class FFNRoutedExperts:
                 topk_ids=topk_ids,
                 apply_router_weight_on_input=False,
             )
+
+    def _run_grouped(
+        self, kernel: _LayerKernel, rows: RoutedRows, out: torch.Tensor
+    ) -> None:
+        """Aligned grouped FP8 rows on DeepGEMM, read in the connector's layout.
+
+        Temporary: this is what ``DeepGemmExperts.apply`` runs for
+        ``ExpertTokensMetadata.expert_input_ends`` in vLLM PR 71667 (GEMM,
+        SiLU-mul with FP8 requant, GEMM). Once the supported vLLM has it,
+        ``_run`` passes ``rows.expert_ends`` there and this method goes away.
+        Ceiling: plain SiLU with fp32 scales on SM90; padding rows of ``out``
+        are left unwritten.
+        """
+        fused_experts = kernel.fused_experts
+        quant_config = fused_experts.quant_config
+        if not (
+            kernel.takes_expert_counts
+            and rows.x_scale is not None
+            and rows.topk_weights is not None
+            and kernel.activation == MoEActivation.SILU
+            and quant_config.gemm1_clamp_limit is None
+            and current_platform.is_device_capability_family(90)
+            and rows.expert_alignment == get_mk_alignment_for_contiguous_layout()[0]
+            and out.is_contiguous()
+        ):
+            raise ValueError(
+                "aligned grouped rows need FP8 input on DeepGEMM experts with "
+                "plain SiLU on SM90; use receive_layout=token"
+            )
+        assert self._workspace13 is not None and self._workspace2 is not None
+        num_rows, gate_up_size = rows.num_rows, kernel.w1.shape[1]
+        gate_up = self._workspace2[: num_rows * gate_up_size].view(
+            num_rows, gate_up_size
+        )
+        m_grouped_fp8_gemm_nt_contiguous(
+            (rows.x, rows.x_scale),
+            (kernel.w1, fused_experts.w1_scale),
+            gate_up,
+            rows.expert_ends,
+            use_psum_layout=True,
+        )
+        activated = self._workspace13.view(FP8_DTYPE)[
+            : num_rows * (gate_up_size // 2)
+        ].view(num_rows, gate_up_size // 2)
+        activated, activated_scale = silu_mul_per_token_group_quant_fp8_colmajor(
+            input=gate_up,
+            output=activated,
+            group_size=FP8_BLOCK_SIZE,
+            expert_ends=rows.expert_ends,
+            expert_alignment=rows.expert_alignment,
+        )
+        # The second GEMM is linear in each row, so the routing weight scales
+        # the row's fp32 input scales instead of a pass over the BF16 rows.
+        activated_scale.mul_(rows.topk_weights)
+        m_grouped_fp8_gemm_nt_contiguous(
+            (activated, activated_scale),
+            (kernel.w2, fused_experts.w2_scale),
+            out,
+            rows.expert_ends,
+            use_psum_layout=True,
+        )
 
 
 __all__ = [
