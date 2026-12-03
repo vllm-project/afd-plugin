@@ -102,7 +102,8 @@ class AFDFFNWorker(Worker):
         super().init_device()
         torch.accelerator.empty_cache()
 
-    # Upstream: vLLM 62d4bc32, gpu_worker.py::Worker._make_model_runner.
+    # Upstream source: vllm/v1/worker/gpu_worker.py, Worker._make_model_runner;
+    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Select the connector-driven runner before native model loading; routed
     # executors also require the Triton expert-weight layout. The native factory
     # returns the native V2 runner, while AFD returns a connector-driven runner.

@@ -3,7 +3,7 @@
 """Patch vLLM-Ascend platform config normalization for AFD-owned DBO.
 
 Upstream source: ``vllm_ascend/platform.py::NPUPlatform.check_and_update_config``
-at commit ``19c063b5471f90e158e163d27c2e0cc54af1700e``.
+at commit ``7dcdb690caf879a17ab07382880d5773f5202e20``.
 """
 
 from __future__ import annotations
