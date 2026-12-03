@@ -73,7 +73,7 @@ class AFDNPUFFNModelRunner:
                 rank, int(device.index), vllm_config, afd_config
             )
         self.connector = connector
-        self.num_layers = int(self.model_config.hf_config.num_hidden_layers)
+        self.num_layers = int(self.model_config.hf_text_config.num_hidden_layers)
         self.use_aclgraph = _use_npu_aclgraph(vllm_config)
         self._acl_graphs: dict[tuple, dict[str, Any]] = {}
         self.graph_pool = (
