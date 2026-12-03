@@ -75,6 +75,42 @@ def test_cli_uses_existing_afd_validation(checkpoint_dir, launcher, field, value
         AscendCAMAdapter().configure(args)
 
 
+@pytest.fixture
+def single_rank_launcher(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+
+
+def _single_rank_args(checkpoint_dir, **overrides):
+    args = cam_cli_args(checkpoint_dir, data_parallel_size=1, **overrides)
+    afd = args.additional_config["afd"]
+    afd["num_ffn_ranks"] = 1
+    afd["num_attention_ranks"] = 1
+    afd["connector_extra_config"] = {"dynamicQuant": 1, "attn_ranks_per_dp": 1}
+    return args
+
+
+@pytest.mark.parametrize("explicit_rank", [None, 0])
+def test_single_rank_world_leaves_vllm_dp_rank_unset(
+    checkpoint_dir, single_rank_launcher, explicit_rank
+):
+    # vLLM treats a non-None DP rank as external load balancing and rejects
+    # data_parallel_size <= 1 there, so a one-rank F-only world must keep the
+    # launcher RANK out of vLLM's DP rank. The launch coordinates keep it.
+    args = _single_rank_args(checkpoint_dir, data_parallel_rank=explicit_rank)
+    launch = AscendCAMAdapter().configure(args)
+    assert (launch.rank, launch.local_rank) == (0, 0)
+    assert args.data_parallel_rank is None
+
+
+def test_single_rank_world_rejects_mismatched_rank(checkpoint_dir, single_rank_launcher):
+    args = _single_rank_args(checkpoint_dir, data_parallel_rank=3)
+    with pytest.raises(ValueError, match="data-parallel-rank"):
+        AscendCAMAdapter().configure(args)
+
+
 @pytest.mark.parametrize(
     "change",
     [

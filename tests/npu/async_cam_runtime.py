@@ -49,6 +49,12 @@ LAYERS = (2, 5)
 LIMIT = 10.0
 
 
+def mega_executor(runner):
+    """Native CAM mega executor behind the runner's selected compute backend."""
+    backend = runner.compute_backend
+    return backend._mega_executor if backend is not None else None
+
+
 class SyntheticModel(torch.nn.Module):
     """Diagonal experts shared by eager/FULL runs; no checkpoint is loaded."""
 
@@ -332,7 +338,7 @@ def main():
 
         def work_state():
             if args.mega:
-                mega = runner._mega_executor
+                mega = mega_executor(runner)
                 return SimpleNamespace(
                     token_nums_rankid_layeridx=mega.batch_info,
                     group_list=mega.group_list,
@@ -346,7 +352,7 @@ def main():
             def capture_addresses():
                 session = runner
                 if args.mega:
-                    mega = session._mega_executor
+                    mega = mega_executor(session)
                     return tuple(
                         t.data_ptr()
                         for t in (
@@ -513,7 +519,7 @@ def main():
         )
 
     if is_ffn and not args.full_graph and args.mega:
-        original_mega = runner._mega_executor.op
+        original_mega = mega_executor(runner).op
 
         def observe_mega(*op_args):
             result = original_mega(*op_args)
@@ -521,7 +527,7 @@ def main():
             observe(SimpleNamespace(states=work_state()))
             return result
 
-        runner._mega_executor.op = observe_mega
+        mega_executor(runner).op = observe_mega
     elif is_ffn and not args.full_graph:
         original_send = connector.send_ffn_output
 
@@ -538,7 +544,7 @@ def main():
             if args.full_graph:
                 runner._graph = graph
             elif args.mega:
-                runner._mega_executor.op = original_mega
+                mega_executor(runner).op = original_mega
             else:
                 connector.send_ffn_output = original_send
             event = threading.Event()
@@ -593,7 +599,7 @@ def main():
                         torch.npu.stream(session._graph_stream),
                     ):
                         if args.mega:
-                            session._mega_executor.scratch.fill_(113)
+                            mega_executor(session).scratch.fill_(113)
                         else:
                             session._graph_payload.hidden_states.fill_(113)
                             work_state().dynamic_scales.fill_(3)

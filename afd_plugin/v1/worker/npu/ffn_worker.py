@@ -20,11 +20,7 @@ from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.cpu_binding import bind_cpus
-from vllm_ascend.utils import (
-    AscendDeviceType,
-    get_ascend_device_type,
-    register_ascend_fla_customop,
-)
+from vllm_ascend.utils import register_ascend_fla_customop
 from vllm_ascend.worker.worker import NPUWorker
 
 from afd_plugin.compat.npu import (
@@ -226,7 +222,7 @@ class AFDNPUFFNWorker(NPUWorker):
             # The runner consults the session once per step; a second
             # predicate here would add Store round trips to the Pull hot path.
             while self.model_runner.execute_connector_driven_step(event.is_set()):
-                if self.model_runner.effective_mode == "eager":
+                if self.model_runner.needs_eager_fence:
                     torch.npu.synchronize()
             self.model_runner.drain()
             self.model_runner.session.finish_receiver()
@@ -261,8 +257,7 @@ class AFDNPUFFNWorker(NPUWorker):
 
     def _requires_async_drain(self) -> bool:
         return isinstance(self.model_runner, AsyncNPUFFNModelRunner) and (
-            self.model_runner.effective_mode == "full"
-            or self.model_runner.session.requires_drain
+            self.model_runner.requires_ordered_shutdown
         )
 
     def raise_ffn_loop_error_if_any(self) -> None:

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from vllm.logger import init_logger
@@ -18,55 +18,36 @@ from afd_plugin.compat.npu.profiler import (
 )
 from afd_plugin.config import parse_afd_config
 from afd_plugin.connectors.metadata import AFDA2FTransferPayload
-from afd_plugin.connectors.npu.async_cam import (
-    AFDAsyncTransferState,
-    CAMAsyncAFDConnector,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
-    AsyncCAMLayeredExecutor,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
-    AsyncCAMMegaExecutor,
-)
+from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
     FFNGraphPlan,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
-from afd_plugin.model_executor.ffn.npu.afd_async_experts import (
-    AfdAsyncExpertExecutor,
+from afd_plugin.v1.worker.npu.ffn_compute_backend import (
+    FFNComputeBackend,
+    FFNModel,
+    create_ffn_compute_backend,
 )
-from afd_plugin.model_executor.ffn.npu.expert_weights import (
-    QuantizedExpertWeights,
-    expert_weight_signature,
-)
-from afd_plugin.validation import cam_receive_capacity
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.tasks import SupportedTask
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
-    from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
-        AfdAsyncMXFPExecutor,
-    )
-
 
 logger = init_logger(__name__)
-
-
-class FFNModel(Protocol):
-    def get_experts_layer_indices(self) -> tuple[int, ...]: ...
-    def get_quantized_expert_weights(
-        self,
-    ) -> tuple[list[QuantizedExpertWeights], str]: ...
 
 
 class AsyncNPUFFNModelRunner:
     """Run Async FFN after Worker or standalone harness deployment admission."""
 
     afd_expected_role = "ffn"
+    # Class-level defaults keep object.__new__ harnesses (and any path that
+    # skips __init__) safe to inspect before a backend exists.
+    _compute_backend: FFNComputeBackend | None = None
+    _startup_error: Exception | None = None
+    effective_mode: Literal["eager", "full"] = "eager"
 
     def __init__(
         self,
@@ -81,11 +62,8 @@ class AsyncNPUFFNModelRunner:
         self.draft_model: FFNModel | None = None
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
-        self._layered_executor: AsyncCAMLayeredExecutor | None = None
-        self._afd_async_executor: (
-            AfdAsyncExpertExecutor | AfdAsyncMXFPExecutor | None
-        ) = None
-        self._mega_executor: AsyncCAMMegaExecutor | None = None
+        self._compute_backend: FFNComputeBackend | None = None
+        self._startup_error: Exception | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
         self.requested_mode: Literal["eager", "full"] = (
@@ -168,6 +146,46 @@ class AsyncNPUFFNModelRunner:
                     ),
                 )
         self.model_memory_usage = profiler.consumed_memory
+        # The FFN compute backend is NOT built here: a MegaFFN build failure
+        # must reach Attention through the FFNGraphPlan negotiation instead of
+        # aborting this worker before the plan exists (which would leave the
+        # A side waiting until rendezvous timeout). The build runs inside the
+        # startup-negotiation try of initialize_afd_connector(), still before
+        # the formal connector initialization.
+
+    def _initialize_compute_backend(self) -> None:
+        """Build the selected backend outside the vLLM serve startup flow.
+
+        vLLM serve never calls this: its build runs inside the startup-
+        negotiation try of initialize_afd_connector(), so a MegaFFN failure
+        reaches Attention as the negotiated FFNGraphPlan executor error
+        instead of dying here before the plan exists. Harnesses and the FaaS
+        attach path call this explicitly, before any CAM startup, and keep
+        the built service for diagnostics when it fails.
+        """
+        if self.afd_config.ffn_compute_backend == "native":
+            return
+        assert self.model is not None
+        self.layer_ids = self._merged_layer_ids()
+        self._compute_backend = create_ffn_compute_backend(
+            self.afd_config, self.device, self.requested_mode
+        )
+        self._compute_backend.build(
+            self.model, self.draft_model, self.connector, self.layer_ids
+        )
+
+    def _merged_layer_ids(self) -> tuple[int, ...]:
+        """Merge Target and Draft remote MoE layer IDs, rejecting overlap."""
+        assert self.model is not None
+        models = (self.model,) + (
+            (self.draft_model,) if self.draft_model is not None else ()
+        )
+        layer_ids = [
+            index for model in models for index in model.get_experts_layer_indices()
+        ]
+        if len(layer_ids) != len(set(layer_ids)):
+            raise ValueError("Target and draft remote MoE layer IDs overlap")
+        return tuple(sorted(layer_ids))
 
     def get_model(self) -> torch.nn.Module:
         if self.model is None:
@@ -184,18 +202,20 @@ class AsyncNPUFFNModelRunner:
         assert self.model is not None
         executor_error = signature = ""
         try:
-            models = (self.model,) + (
-                (self.draft_model,) if self.draft_model is not None else ()
+            self.layer_ids = self._merged_layer_ids()
+            if self._compute_backend is None:
+                # Both backends are built inside this try: a failure becomes
+                # the negotiated executor error that every rank, including
+                # Attention, fails fast on instead of hanging in rendezvous.
+                self._compute_backend = create_ffn_compute_backend(
+                    self.afd_config, self.device, self.requested_mode
+                )
+            signature = self._compute_backend.build(
+                self.model, self.draft_model, self.connector, self.layer_ids
             )
-            layer_ids = [
-                index for model in models for index in model.get_experts_layer_indices()
-            ]
-            if len(layer_ids) != len(set(layer_ids)):
-                raise ValueError("Target and draft remote MoE layer IDs overlap")
-            self.layer_ids = tuple(sorted(layer_ids))
-            signature = self._initialize_ffn_executor()
         except Exception as exc:
             executor_error = str(exc) or type(exc).__name__
+            self._startup_error = exc
         self.connector.graph_startup.plan = FFNGraphPlan(
             requested=self.requested_mode,
             executor_error=executor_error,
@@ -204,11 +224,13 @@ class AsyncNPUFFNModelRunner:
         )
         try:
             self.connector.init_afd_connector()
-            if self._mega_executor is not None:
-                assert self.connector.comm_args is not None
-                self._mega_executor.bind_communication(
-                    self.connector.comm_args, self.connector.group_name
-                )
+            # signature is set only by a completed build; a failed backend is
+            # retained for diagnostics but never started or executed.
+            if (
+                self._compute_backend is not None
+                and self._compute_backend.signature is not None
+            ):
+                self._compute_backend.start(self.connector)
             self.effective_mode = self.connector.graph_startup.mode
             if self.effective_mode == "full":
                 chunks = self.connector.graph_startup_chunks() * (
@@ -262,7 +284,7 @@ class AsyncNPUFFNModelRunner:
         self._check_graph_live()
         if self._graph is not None:
             raise RuntimeError("Async FFN may only capture once")
-        assert self._layered_executor is not None or self._mega_executor is not None
+        self._require_built_backend()
         self._graph = torch.npu.NPUGraph()
         try:
             with torch.npu.graph(
@@ -328,79 +350,15 @@ class AsyncNPUFFNModelRunner:
         del self._graph_pool, self._graph_stream
         self._graph_closed = True
 
-    def _initialize_ffn_executor(self) -> str:
-        assert self.model is not None
-        if self.connector.dynamic_quant == 0:
-            from afd_plugin.compat.npu.afd_async_mxfp_stack import (
-                load_afd_async_ffn_extension,
-            )
-            from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
-                AfdAsyncMXFPExecutor,
-            )
-            from afd_plugin.model_executor.models.npu.deepseek_v4 import (
-                AFDDeepseekV4ForCausalLM,
-            )
-
-            if self.session.registered_work is None:
-                raise ValueError(
-                    "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
-                )
-            if not isinstance(self.model, AFDDeepseekV4ForCausalLM):
-                raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
-            load_afd_async_ffn_extension()
-            layers_by_id = self.model.get_mxfp_expert_layers()
-            if tuple(sorted(layers_by_id)) != self.layer_ids:
-                raise ValueError(
-                    "MXFP4 weights do not cover the negotiated MoE layer IDs"
-                )
-            self._afd_async_executor = AfdAsyncMXFPExecutor(
-                layers_by_id, self.connector.expert_per_rank
-            )
-            cam_logger.info(
-                "AFD_ASYNC W4A8MXFP executor: world_rank=%d layers=%d local_experts=%d",
-                self.connector.world_rank,
-                len(layers_by_id),
-                self.connector.expert_per_rank,
-            )
-            return self._afd_async_executor.signature
-        layers, reason = self.model.get_quantized_expert_weights()
-        if not layers:
-            raise ValueError(f"layered GMM target weights are unsupported: {reason}")
-        if self.draft_model is not None:
-            draft_layers, reason = self.draft_model.get_quantized_expert_weights()
-            if not draft_layers:
-                raise ValueError(f"layered GMM draft weights are unsupported: {reason}")
-            layers = [*layers, *draft_layers]
-        if tuple(sorted(layer.layer_idx for layer in layers)) != self.layer_ids:
-            raise ValueError(
-                "layered GMM weights do not cover the remote MoE layer IDs"
-            )
-        capacity = cam_receive_capacity()
-        if self.connector.extra_info.ffn_mega_moe:
-            self._mega_executor = AsyncCAMMegaExecutor(
-                layers,
-                topology=self.connector.topology,
-                max_num_batched_tokens=self.connector.max_num_batched_tokens,
-                topk=self.connector.topk,
-                tp_size=self.connector.tp_size,
-                capacity=capacity,
-            )
-            return "native_mc2:" + expert_weight_signature(layers, capacity)
-        if self.session.registered_work is not None:
-            self._afd_async_executor = AfdAsyncExpertExecutor(layers)
-            return "afd_async:" + expert_weight_signature(layers, capacity)
-        self._layered_executor = AsyncCAMLayeredExecutor(layers)
-        logger.info(
-            "Async CAM layered GMM quant=%s layers=%d mode=%s layer_mapping=%s "
-            "swiglu_limit=%s ignored=%s",
-            layers[0].quantization,
-            len(layers),
-            "per-channel" if layers[0].per_channel else "per-group",
-            self._layered_executor.layer_id_to_slot is not None,
-            layers[0].swiglu_limit,
-            layers[0].quantization == "W8A8" and bool(layers[0].swiglu_limit),
-        )
-        return expert_weight_signature(layers, capacity)
+    def _require_built_backend(self) -> FFNComputeBackend:
+        """Return the built backend or explain why none was built."""
+        if self._compute_backend is not None and self._compute_backend.signature:
+            return self._compute_backend
+        if self._startup_error is not None:
+            raise RuntimeError(
+                f"FFN compute backend was not built: {self._startup_error}"
+            ) from self._startup_error
+        raise RuntimeError("FFN compute backend was not built")
 
     @torch.inference_mode()
     def execute_connector_driven_step(self, shutdown_requested: bool = False) -> bool:
@@ -434,7 +392,8 @@ class AsyncNPUFFNModelRunner:
             self._complete_graph()
         else:
             self._ffn_forward_connector_driven(single=True)
-            torch.npu.synchronize()
+            if self.needs_eager_fence:
+                torch.npu.synchronize()
             self.session.after_step()
 
     def _ffn_forward_connector_driven(
@@ -442,51 +401,63 @@ class AsyncNPUFFNModelRunner:
         *,
         single: bool = False,
     ) -> torch.Tensor | None:
-        assert self.model is not None
-        if self.session.registered_work is not None:
-            # AFD_ASYNC selects a transaction slice across layers on each poll.
-            return self._run_ffn_transaction()
-        rank_ffn_output = None
-        for _ in self.layer_ids[:1] if single else self.layer_ids:
-            rank_ffn_output = self._run_ffn_transaction()
-        return rank_ffn_output
+        return self._require_built_backend().execute_step(single=single)
 
     def _run_ffn_transaction(
         self, *, retained_tensors: list[torch.Tensor] | None = None
     ) -> torch.Tensor | None:
-        if self._mega_executor is not None:
-            return self._mega_executor()
-        work = self.session.registered_work
-        if work is not None:
-            assert self._afd_async_executor is not None
-            batch = work.poll_experts()
-            if batch is None:
-                return None
-            output = self._afd_async_executor(
-                batch.hidden_states, batch.groups, batch.output
-            )
-            self.connector.send_ffn_output(output, batch.context)
-            return output
-        assert self._layered_executor is not None
-        payload = self.connector.recv_attn_output()
-        if retained_tensors is not None:
-            # A partial capture may already reference the received device buffers.
-            self._graph_payload = payload
-        states = cast(AFDAsyncTransferState, payload.context.states)
-        assert states.token_nums_rankid_layeridx is not None
-        assert states.group_list is not None
-        assert states.dynamic_scales is not None
-        output = self._layered_executor(
-            payload.hidden_states,
-            states.dynamic_scales,
-            states.group_list,
-            states.token_nums_rankid_layeridx,
-            retained_tensors=retained_tensors,
+        transaction = self._require_built_backend().execute_transaction(            retained_tensors=retained_tensors,
+            on_payload=(
+                None if retained_tensors is None else self._retain_capture_payload
+            ),
+            on_output=(
+                None if retained_tensors is None else self._retain_capture_output
+            ),
         )
         if retained_tensors is not None:
-            self._graph_output = output
-        self.connector.send_ffn_output(output, payload.context)
-        return output
+            # A partial capture may already reference the received device buffers.
+            self._graph_payload = transaction.payload
+            self._graph_output = transaction.output
+        return transaction.output
+
+    def _retain_capture_payload(self, payload: "AFDA2FTransferPayload") -> None:
+        """Own the received payload before compute during a partial capture."""
+        self._graph_payload = payload
+
+    def _retain_capture_output(self, output: torch.Tensor) -> None:
+        """Own the compute result before Combine-Send during a partial capture."""
+        self._graph_output = output
+
+    @property
+    def needs_eager_fence(self) -> bool:
+        """Whether the eager loop must fence the device after each step.
+
+        Defaults to fencing when no backend is built yet: the fence is the
+        safe completion contract, and only a built backend that synchronizes
+        its own steps (MegaFFN persistent service) waives it.
+        """
+        return self.effective_mode == "eager" and (
+            self._compute_backend is None
+            or not self._compute_backend.signature
+            or self._compute_backend.needs_eager_fence
+        )
+
+    @property
+    def requires_ordered_shutdown(self) -> bool:
+        """Whether shutdown must stop the backend before closing the connector."""
+        return (
+            self.effective_mode == "full"
+            or self.session.requires_drain
+            or (
+                self._compute_backend is not None
+                and self._compute_backend.requires_ordered_shutdown
+            )
+        )
+
+    @property
+    def compute_backend(self) -> FFNComputeBackend | None:
+        """Read-only diagnostic seam into the selected FFN compute backend."""
+        return self._compute_backend
 
     @property
     def receiver_exited(self) -> bool:
@@ -510,22 +481,28 @@ class AsyncNPUFFNModelRunner:
     def shutdown(self) -> None:
         if self._is_shutdown:
             return
-        if self._failure is not None:
+        backend_failure = (
+            self._compute_backend.failure
+            if self._compute_backend is not None
+            else None
+        )
+        failure = self._failure if self._failure is not None else backend_failure
+        if failure is not None:
             raise RuntimeError(
                 "Failed graph startup retains resources"
-            ) from self._failure
-        if self.session.requires_drain and not self._graph_receiver_exited:
+            ) from failure
+        if self.requires_ordered_shutdown and not self._graph_receiver_exited:
             raise RuntimeError("Receiver has not exited; retain resources")
         from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 
         if self._graph is not None:
             self.session.validate_shutdown()
             self._close_graph()
+        if self._compute_backend is not None:
+            self._compute_backend.stop()
         stop_afd_npu_profiler(self.prof)
         self.connector.close()
-        self._mega_executor = None
-        self._layered_executor = None
-        self._afd_async_executor = None
+        self._compute_backend = None
         free_before_shutdown(self.vllm_config)
         self.model = None
         self.draft_model = None

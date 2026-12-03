@@ -43,7 +43,10 @@ from afd_plugin.model_executor.models.npu.deepseek_v4 import (
 )
 
 if TYPE_CHECKING:
-    from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
+    from afd_plugin.model_executor.ffn.npu.expert_weights import (
+        ExpertWeightBundle,
+        QuantizedExpertWeights,
+    )
 
 
 def _dspark_weight_roles(name: str) -> frozenset[str]:
@@ -269,6 +272,27 @@ class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(int(index) for index in self.model.layers)
+
+    def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]:
+        """Export DSpark MTP routed experts as backend-agnostic bundles.
+
+        MTP draft layers use the same shared exporter as the Target model;
+        only the layer directory (ModuleDict values) is DSpark-specific.
+        """
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            expert_weight_bundle,
+        )
+
+        return {
+            layer.layer_idx: expert_weight_bundle(
+                layer.layer_idx,
+                layer.mlp,
+                routed_scaling_factor=layer.routed_scaling_factor,
+            )
+            for layer in self.model.layers.values()
+            if isinstance(layer, AFDDeepseekV4DecoderLayer)
+            and isinstance(layer.mlp, native.DeepseekV4MoE)
+        }
 
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
         return _extract_quantized_expert_weights(self.model.layers.values())

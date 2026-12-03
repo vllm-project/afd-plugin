@@ -69,6 +69,7 @@ from afd_plugin.distributed import (
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
 
 if TYPE_CHECKING:
+    from blockrt.models.mega_ffn.cam_service import CamServiceConfig
     from torch.distributed import Store
     from torch.distributed.distributed_c10d import ProcessGroup
     from vllm.config import VllmConfig
@@ -77,6 +78,31 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
         CAMDispatchLayout,
     )
+    from afd_plugin.v1.worker.npu.ffn_compute_backend import FFNModel
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class MegaFFNServiceBinding:
+    """One communication team's fixed resources for a MegaFFN service build.
+
+    A connector's ``prepare_megaffn_service`` returns this value before CAM
+    startup; the MegaFFN compute backend consumes it to build its persistent
+    service graph. ``owner`` is the communication window owner handed to
+    ``MegaFfnRunner.build_graph`` and stays opaque to AFD; ``config`` carries
+    the service geometry with ``groups`` already pooled across layers.
+    ``num_topk`` and ``recv_rank`` name what the legacy owner-carried ``cfg``
+    dict used to hide, so test harnesses no longer counterfeit owner
+    attributes. Production CAM does not provide this binding yet.
+    """
+
+    owner: Any
+    config: "CamServiceConfig"
+    group_name: str
+    num_topk: int
+    recv_rank: int
+    device: torch.device
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
 DEFAULT_REGISTRATION_TIMEOUT_S = 1800
@@ -345,6 +371,23 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def is_initialized(self) -> bool:
         """Return whether the CAM HCCL group and operator buffers are ready."""
         return self._initialized
+
+    def prepare_megaffn_service(
+        self,
+        *,
+        layer_ids: tuple[int, ...],
+        local_experts: int,
+        device: torch.device,
+    ) -> MegaFFNServiceBinding:
+        """Provide fixed communication resources before the service graph is built.
+
+        Called once after model load and before CAM startup; the returned
+        :class:`MegaFFNServiceBinding` carries the communication window owner,
+        pooled-layer service config, group name, top-k and receive rank. The
+        local-GM test connector implements this boundary. Real CAM service
+        bindings must be supplied by the communication integration.
+        """
+        raise NotImplementedError("CAM MegaFFN service communication binding is not available")
 
     def init_afd_connector(self) -> None:
         """Collectively initialize the CAM HCCL world and operator buffers.

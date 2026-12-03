@@ -180,6 +180,13 @@ class V4ModelAdapter:
     def num_experts(self) -> int:
         return self.checkpoint.num_experts
 
+    @property
+    def routed_scaling_factor(self) -> float:
+        # The checkpoint's true model factor. Compute backends derive their
+        # own FFN-side scaling from the gate-placement premise; this value
+        # documents the model contract in every exported bundle.
+        return self.checkpoint.routed_scaling_factor
+
     def estimated_parameter_bytes(self, local_experts: int) -> int:
         # ModelSlim retains offsets as well as the executor's six tensor views.
         # The resource records distinct actual storage sizes after native loading.

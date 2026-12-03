@@ -82,9 +82,13 @@ def configure_ffn_engine_args(
 
     Applies vLLM serve's positional-model precedence, parses the FFN-role AFD
     config, requires ``connector``, and requires the launcher ``WORLD_SIZE``,
-    ``--data-parallel-size`` and ``afd.num_ffn_ranks`` to agree. An omitted
-    ``--data-parallel-rank`` is taken from ``RANK``. Mutates ``args`` so
-    ``EngineArgs.from_cli_args`` sees the resolved model and DP rank.
+    ``--data-parallel-size`` and ``afd.num_ffn_ranks`` to agree. In a
+    multi-rank world an omitted ``--data-parallel-rank`` is taken from
+    ``RANK``. A one-rank world keeps vLLM's DP rank unset: vLLM treats a
+    non-None DP rank as external load balancing and rejects
+    ``data_parallel_size <= 1`` there, while the F-only rank stays a launcher
+    coordinate. Mutates ``args`` so ``EngineArgs.from_cli_args`` sees the
+    resolved model and DP rank.
     """
     if args.model_tag is not None:
         # Match vLLM serve's positional-model precedence.
@@ -103,7 +107,15 @@ def configure_ffn_engine_args(
         )
     if args.data_parallel_rank is not None and args.data_parallel_rank != launcher.rank:
         raise ValueError("--data-parallel-rank must match the F-only launcher RANK")
-    args.data_parallel_rank = launcher.rank
+    if launcher.world_size > 1:
+        args.data_parallel_rank = launcher.rank
+    else:
+        # A one-rank F-only world is not an externally load-balanced vLLM
+        # data-parallel group. vLLM derives external-LB mode from a non-None
+        # DP rank and then rejects data_parallel_size <= 1, so vLLM must see
+        # a plain one-rank world; the AFD topology already maps
+        # data_parallel_size == 1 to DP rank 0.
+        args.data_parallel_rank = None
     if args.distributed_executor_backend != EXTERNAL_LAUNCHER:
         raise ValueError("standalone FFN requires the external_launcher backend")
     return afd, launcher
