@@ -29,7 +29,7 @@ validation_paths:
 upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU DeepSeek V4.1: vLLM-Ascend bd42eea01d8312c4df469fabaed45f77a12df4d3"
+  - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.model_executor.models.qwen3_moe"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
@@ -187,7 +187,7 @@ router payload.
 | Ascend stage metadata and RoPE ownership | [`worker/npu/attention_metadata.py`](../../../afd_plugin/v1/worker/npu/attention_metadata.py) | [`test_attention_metadata.py`](../../../tests/unit/v1/worker/npu/test_attention_metadata.py) |
 | Ascend external-routing MoE execution | [`npu/deepseek_v4_external_routing_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_external_routing_moe.py) | [`test_deepseek_v4_external_routing_moe_cpu.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_external_routing_moe_cpu.py) |
 | Ascend CAM orchestration | [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py), [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [CAMP2P runner](../../../tests/unit/model_executor/models/test_camp2p_moe_runner.py), [Async CAM runner](../../../tests/unit/model_executor/models/test_deepseek_v4_cam_layout.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
-| DeepSeek V4.1 Ascend role boundary | [`npu/deepseek_v41.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41.py) | [`test_deepseek_v41_npu_weight_roles.py`](../../../tests/unit/model_executor/test_deepseek_v41_npu_weight_roles.py) |
+| DeepSeek V4.1 Ascend role boundary | [`npu/deepseek_v41.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41.py) | [`test_deepseek_v41.py`](../../../tests/unit/model_executor/models/npu/test_deepseek_v41.py) |
 
 ## Model registration
 
@@ -369,13 +369,13 @@ state, candidate-index buffers, Engram n-gram memory, and bounded decoder
 replay. Attention therefore keeps the complete native decoder forward and only
 its FFN slot is replaced by a parameter-free `RemoteFFNProxy`. FFN constructs
 the native `DeepseekV41MoE`. Async CAM executes routed experts through the
-mandatory layered executor using `get_async_cam_layered_weights()`; synchronous
+mandatory layered executor using `get_quantized_expert_weights()`; synchronous
 CAMP2P uses `compute_ffn_output()` with the gate on FFN.
 
 The router shell, CAM exchange, shared-expert layout, and layered FFN extraction
 are parameter-identical to DeepSeek V4, so the adapter subclasses
-`AFDDeepseekV4RemoteMoE` and `AFDDeepseekV4AttentionGateRemoteMoE` only to widen
-`forward` with the native `already_sequence_parallel` argument.
+`AFDDeepseekV4MoE` only to widen `forward` with the native
+`already_sequence_parallel` argument.
 `compute_gate_on_attention=true` reuses the V4 Attention-side gate helpers;
 gate-on-FFN reuses the V4 Hash-id proxy.
 

@@ -5,10 +5,16 @@
 from __future__ import annotations
 
 import ast
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from afd_plugin.model_executor.models._weight_utils import (
+    filter_role_weights,
+    layer_weight_path,
+)
 
 
 @pytest.fixture(scope="module")
@@ -19,7 +25,7 @@ def weight_policy():
         Path(__file__).resolve().parents[5]
         / "afd_plugin/model_executor/models/npu/deepseek_v41.py"
     )
-    names = {"_weight_layer_path", "_checkpoint_weight_roles", "_iter_role_weights"}
+    names = {"_checkpoint_weight_roles"}
     tree = ast.parse(path.read_text(encoding="utf-8"))
     helpers: list[ast.stmt] = [
         node
@@ -47,7 +53,12 @@ def weight_policy():
     )
     # Only the Python rejection branch uses this nominal MoE type. No native
     # constructor, tensor computation or connector execution is simulated.
-    namespace = {"native": SimpleNamespace(DeepseekV41MoE=SimpleNamespace)}
+    namespace = {
+        "native": SimpleNamespace(DeepseekV41MoE=SimpleNamespace),
+        "layer_weight_path": layer_weight_path,
+        "filter_role_weights": filter_role_weights,
+        "partial": partial,
+    }
     exec(
         compile(ast.Module(body=helpers, type_ignores=[]), str(path), "exec"),
         namespace,
@@ -228,7 +239,17 @@ def test_role_filter_preserves_original_loader_names(weight_policy, role):
     expected = [weights[2], weights[3] if role == "attention" else weights[4]]
     # A one-pass checkpoint stream must retain original names and values.
     assert (
-        list(weight_policy["_iter_role_weights"](iter(weights), role=role)) == expected
+        list(
+            weight_policy["filter_role_weights"](
+                iter(weights),
+                role=role,
+                classify=partial(
+                    weight_policy["_checkpoint_weight_roles"],
+                    attn_owns_gate=True,
+                ),
+            )
+        )
+        == expected
     )
 
 

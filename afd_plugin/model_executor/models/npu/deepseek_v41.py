@@ -20,8 +20,9 @@ so this adapter reuses ``AFDDeepseekV4SharedExperts`` and the V4 Attention-side
 routing helpers instead of duplicating them.
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from copy import copy
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -32,11 +33,18 @@ from vllm.model_executor.layers import fused_moe
 
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR, parse_afd_config
 from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.model_executor.models._weight_utils import (
+    filter_role_weights,
+    layer_weight_path,
+)
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
     AFDModelHooks,
 )
-from afd_plugin.model_executor.models.npu.deepseek_v4 import AFDDeepseekV4MoE
+from afd_plugin.model_executor.models.npu.deepseek_v4 import (
+    AFDDeepseekV4MoE,
+    _extract_quantized_expert_weights,
+)
 
 try:
     from vllm_ascend.models.deepseek_v41 import model as native
@@ -48,12 +56,8 @@ except ImportError as exc:  # pragma: no cover - only reachable off Ascend.
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
     from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-    from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
-    from vllm_ascend.quantization.methods.w4a8.w4a8 import (
-        AscendW4A8DynamicFusedMoEMethod,
-    )
 
-    from afd_plugin.model_executor.npu.async_cam_layered import LayeredFFNWeights
+    from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
 
 
 _ATTENTION_ROLE = "attention"
@@ -74,19 +78,6 @@ def _refresh_ascend_fused_moe() -> None:
     # Refresh it before either AFD role constructs its local model.
     if native.current_platform.device_type == "npu":
         native.FusedMoEFactory = fused_moe.FusedMoEFactory
-
-
-def _weight_layer_path(name: str) -> tuple[int, str, tuple[str, ...]] | None:
-    parts = name.split(".")
-    for marker_idx, part in enumerate(parts[:-2]):
-        if part != "layers":
-            continue
-        try:
-            layer_idx = int(parts[marker_idx + 1])
-        except ValueError:
-            continue
-        return layer_idx, parts[marker_idx + 2], tuple(parts[marker_idx + 3 :])
-    return None
 
 
 def _checkpoint_weight_roles(
@@ -118,7 +109,7 @@ def _checkpoint_weight_roles(
     ):
         return _NO_ROLES
 
-    layer_path = _weight_layer_path(name)
+    layer_path = layer_weight_path(name)
     if layer_path is None:
         return _BOTH_ROLES
 
@@ -155,24 +146,6 @@ def _checkpoint_weight_roles(
         # role-local model instances.
         return _BOTH_ROLES
     raise RuntimeError(f"unclassified DeepSeek-V4.1 checkpoint weight: {name}")
-
-
-def _iter_role_weights(
-    weights: Iterable[tuple[str, torch.Tensor]],
-    *,
-    role: str,
-    attn_owns_gate: bool = True,
-    attention_shared_experts: bool = False,
-    attention_owns_engram: bool = False,
-) -> Iterator[tuple[str, torch.Tensor]]:
-    for name, loaded_weight in weights:
-        if role in _checkpoint_weight_roles(
-            name,
-            attn_owns_gate=attn_owns_gate,
-            attention_shared_experts=attention_shared_experts,
-            attention_owns_engram=attention_owns_engram,
-        ):
-            yield name, loaded_weight
 
 
 def _validate_supported_config(
@@ -285,7 +258,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     invokes ``compute_ffn_output`` instead.
     """
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/deepseek_v41/model.py::DeepseekV41DecoderLayer.__init__.
     # Patch reason: allocate Attention, FFN, and Engram weights only on their
     # AFD role.
@@ -449,7 +422,7 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
     fall_back_to_pt_during_load = False
     decoder_layer_cls = AFDDeepseekV41DecoderLayer
 
-    # Upstream source: vllm-ascend bd42eea01d8312c4df469fabaed45f77a12df4d3,
+    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/deepseek_v41/model.py::DeepseekV41Model.__init__.
     # Patch reason: construct role-local decoder layers and keep Engram,
     # candidate buffers, and decoder replay on the executing Attention role.
@@ -814,8 +787,10 @@ class AFDDeepseekV41ForCausalLM(
             ).data.to(torch.float32)
         # ### PATCH END: retain FFN gate-on-A W8A8 scales after quant finalize
 
-    def get_async_cam_layered_weights(self) -> "tuple[list[LayeredFFNWeights], str]":
-        return _extract_async_cam_layered_weights(self.model.layers)
+    def get_quantized_expert_weights(
+        self,
+    ) -> "tuple[list[QuantizedExpertWeights], str]":
+        return _extract_quantized_expert_weights(self.model.layers)
 
     def compute_ffn_output(
         self,
@@ -849,96 +824,20 @@ class AFDDeepseekV41ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Only the gate-on-Attention configuration gives Attention a router; with
         # the gate on FFN its MoE slot is a parameter-free transfer shell.
-        role_weights = _iter_role_weights(
+        role_weights = filter_role_weights(
             weights,
             role=self.afd_role,
-            attn_owns_gate=bool(self.afd_config.compute_gate_on_attention),
-            attention_shared_experts=bool(self.afd_config.compute_gate_on_attention),
-            attention_owns_engram=bool(self.model.has_engram),
+            classify=partial(
+                _checkpoint_weight_roles,
+                attn_owns_gate=bool(self.afd_config.compute_gate_on_attention),
+                attention_shared_experts=bool(
+                    self.afd_config.compute_gate_on_attention
+                ),
+                attention_owns_engram=bool(self.model.has_engram),
+            ),
         )
         loaded = super().load_weights(role_weights)
         return loaded
-
-
-def _extract_async_cam_layered_weights(
-    layers: Iterable[AFDDeepseekV41DecoderLayer],
-) -> "tuple[list[LayeredFFNWeights], str]":
-    """Expose loaded DeepSeek V4.1 routed-expert weights to the layered executor."""
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm_ascend.quantization.quant_type import QuantType
-
-    from afd_plugin.model_executor.npu.async_cam_layered import LayeredFFNWeights
-
-    layers = [layer for layer in layers if layer.is_moe_layer]
-    # Only the FFN role exposes loaded experts; Ascend's factory returns its
-    # runner while the routed container retains parameter ownership.
-    quant_types = {
-        cast("AscendMoERunner", layer.mlp.experts).quant_type for layer in layers
-    }
-    if quant_types not in ({QuantType.W4A8}, {QuantType.W8A8}):
-        return [], f"requires homogeneous W4A8 or W8A8 quantization: {quant_types}"
-    is_w4a8 = quant_types == {QuantType.W4A8}
-    weights = []
-    for layer in layers:
-        moe = cast("native.DeepseekV41MoE", layer.mlp)
-        experts = cast("AscendMoERunner", moe.experts)
-        owner = cast("AscendRoutedExperts", experts.routed_experts)
-        if owner.dynamic_eplb:
-            raise ValueError(
-                f"layered GMM layer {layer.layer_idx}: dynamic EPLB is unsupported"
-            )
-        if experts.activation != MoEActivation.SILU:
-            raise ValueError(
-                f"layered GMM layer {layer.layer_idx}: requires SiLU activation"
-            )
-        if experts._shared_experts is not None:
-            raise ValueError(
-                f"layered GMM layer {layer.layer_idx}: "
-                "shared experts must run on Attention"
-            )
-        required_parameters: tuple[str, ...] = (
-            "w13_weight",
-            "w2_weight",
-            "w13_weight_scale",
-            "w2_weight_scale",
-        )
-        if is_w4a8:
-            required_parameters += ("w13_scale_bias", "w2_scale_bias")
-        for name in required_parameters:
-            if owner._parameters.get(name) is None:
-                raise ValueError(
-                    f"layered GMM layer {layer.layer_idx}: missing loaded {name}"
-                )
-        weights.append(
-            LayeredFFNWeights(
-                layer_idx=layer.layer_idx,
-                # The presence checks above establish these dynamically
-                # registered parameters as loaded tensors on the routed owner.
-                w13=cast(torch.Tensor, owner.w13_weight),
-                w2=cast(torch.Tensor, owner.w2_weight),
-                w13_scale=cast(
-                    torch.Tensor,
-                    owner.w13_weight_scale if is_w4a8 else owner.w13_weight_scale_fp32,
-                ),
-                w2_scale=cast(torch.Tensor, owner.w2_weight_scale),
-                w13_bias=cast(torch.Tensor, owner.w13_scale_bias) if is_w4a8 else None,
-                w2_bias=cast(torch.Tensor, owner.w2_scale_bias) if is_w4a8 else None,
-                per_channel=not is_w4a8
-                or cast(
-                    "AscendW4A8DynamicFusedMoEMethod",
-                    cast("AscendFusedMoEMethod", owner.quant_method).quant_method,
-                ).is_per_channel_weight,
-                swiglu_limit=float(cast("float | None", moe.swiglu_limit) or 0.0),
-                # DSV4.1 already applies routed scaling in Attention top-k.
-                routed_scaling_factor=1.0,
-                quantization="W4A8" if is_w4a8 else "W8A8",
-            )
-        )
-    # One layered call shares static geometry, quantization, and scaling
-    # across every selectable layer; heterogeneous layers are unsupported.
-    if any(weight.signature() != weights[0].signature() for weight in weights):
-        return [], "heterogeneous expert geometry, quantization or model semantics"
-    return weights, ""
 
 
 __all__ = [
