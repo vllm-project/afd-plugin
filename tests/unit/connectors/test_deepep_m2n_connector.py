@@ -1611,6 +1611,55 @@ def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypat
     assert tuple(out.shape) == (6, 4)
 
 
+def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
+    """Expert-major FP8 receive: the experts get the rows, scales and weights
+    as received plus the group ends and alignment, and no slot ids.
+
+    Why: DeepGEMM's grouped GEMM reads this layout in place; building slot
+    ids or counts per layer is the per-row work this layout removes.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector.token_major = False
+    connector.expert_alignment = 128
+    connector.lanes = [_GroupedRowsLane()]
+    seen = []
+    payload = connector.recv_attn_output(0)
+
+    connector.run_experts(payload, lambda rows, out: seen.append(rows))
+
+    (rows,) = seen
+    assert rows.x is payload.hidden_states
+    assert rows.topk_ids is None and rows.top_k == 1
+    assert rows.topk_weights.view(-1).tolist() == [0.5, 0.25, 1.0, 0.75, 0.125, 9.0]
+    assert rows.expert_ends.tolist() == [2, 2, 5]
+    assert rows.expert_alignment == 128
+    assert rows.expert_counts is None
+
+
+def test_ffn_fp8_expert_major_receive_reserves_aligned_groups():
+    """Expert-major FP8 rows start each local expert's group at DeepGEMM's
+    128-row alignment, so the largest receive adds the padding of every group.
+
+    Why: the experts reserve their workspaces for this bound once.
+    """
+    topology = M2NTopology(ffn_size=2, attn_size=3)
+    connector = _connector(
+        "ffn",
+        0,
+        topology,
+        {"receive_layout": "expert", "payload_format": "fp8_block128_fp32"},
+    )
+    connector._initialized = True
+    connector.capacity_tokens_per_rank = 64
+    experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
+
+    rows, top_k = connector.max_received_rows
+
+    live = 3 * 64 * min(M2N_TOP_K, experts_per_rank)
+    assert top_k == 1 and rows % 128 == 0
+    assert live + 127 * experts_per_rank <= rows < live + 128 * (experts_per_rank + 1)
+
+
 class _TokenRowsLane(_FFNLane):
     """Three token-major rows of top-2: token 0 hits slots 1 and 0, token 1
     only slot 2 (its other expert is on another rank), and the last row is

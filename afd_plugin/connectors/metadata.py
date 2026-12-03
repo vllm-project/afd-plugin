@@ -370,13 +370,21 @@ class RoutedRows:
             rows per slot, passed when the connector already has it so kernels
             that count rows themselves can skip that pass. Never read on the
             host.
+        expert_ends: ``[E_local]`` int32 end row of each slot's rows, set when
+            the rows are FP8, grouped per slot (``K = 1``) and each group
+            starts at a multiple of ``expert_alignment``: the layout
+            DeepGEMM's grouped GEMM reads in place. ``topk_ids`` is then
+            ``None``.
+        expert_alignment: Row alignment of the groups of ``expert_ends``.
     """
 
     x: torch.Tensor
     x_scale: torch.Tensor | None
-    topk_ids: torch.Tensor
+    topk_ids: torch.Tensor | None
     topk_weights: torch.Tensor | None
     expert_counts: torch.Tensor | None = None
+    expert_ends: torch.Tensor | None = None
+    expert_alignment: int = 1
 
     @property
     def num_rows(self) -> int:
@@ -384,7 +392,7 @@ class RoutedRows:
 
     @property
     def top_k(self) -> int:
-        return int(self.topk_ids.shape[1])
+        return 1 if self.topk_ids is None else int(self.topk_ids.shape[1])
 
 
 LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
