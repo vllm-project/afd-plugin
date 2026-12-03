@@ -224,10 +224,11 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             block of the other lane's preceding combine has started, so the
             combine can get its SMs before DeepGEMM's persistent grid takes
             them all (see ``_gate_on_other_lanes_combine``). Off by default;
-            meant to help models with large experts, where a long expert pass
-            would otherwise delay the combine. CUDA treats the trigger as best
-            effort, so the expert pass may instead wait for the combine to
-            finish. Elsewhere it stays off, with a warning.
+            helps when the FFN waits for Attention, since the combine back to
+            Attention is then on the critical path; when the FFN is the
+            bottleneck the gate only delays the expert pass. CUDA treats the
+            trigger as best effort, so the expert pass may instead wait for the
+            combine to finish. Elsewhere it stays off, with a warning.
     """
 
     transport: str = DEFAULT_TRANSPORT
