@@ -238,3 +238,20 @@ def test_async_ffn_rejects_execution_outside_layered_runner(weight_policy):
         RuntimeError, match="Async CAM FFN requires the layered executor"
     ):
         weight_policy["compute_ffn_output"](layer, None)
+
+
+def test_outer_wrapper_exposes_the_ffn_runner_flags() -> None:
+    """The NPU FFN runner reads both flags before its first receive."""
+
+    pytest.importorskip("vllm_ascend")
+    from afd_plugin.model_executor.models.model_utils import AFDCausalLMHooks
+    from afd_plugin.model_executor.models.npu import deepseek_v41 as adapter
+
+    wrapper = adapter.AFDDeepseekV41ForCausalLM
+
+    assert issubclass(wrapper, AFDCausalLMHooks)
+    assert wrapper.afd_requires_input_ids is True
+    # The synchronous external-routing path is rejected at admission; the async
+    # shell carries routing in its own payload, so the runner must not wait for
+    # a routing tensor.
+    assert wrapper.afd_requires_attention_routing is False

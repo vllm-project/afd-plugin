@@ -59,6 +59,14 @@ def fail_if_unsupported_npu_afd_features(
         return
 
     if afd_config.compute_gate_on_attention:
+        if _is_dsv41_target(vllm_config):
+            # V4.1 has no synchronous external-routing consumer yet; the async
+            # layered FFN path above is the only gate-on-Attention form.
+            raise RuntimeError(
+                "DeepSeek-V4.1 does not implement the synchronous CAMP2P "
+                "external-routing FFN path; run gate-on-Attention with the "
+                "Async CAM connector",
+            )
         _fail_if_unsupported_sync_attention_gate(
             vllm_config, afd_config, extra_info, is_dsv4=is_dsv4
         )
@@ -105,6 +113,21 @@ def _is_dsv4_target(vllm_config: VllmConfig) -> bool:
         return True
     architectures = getattr(hf_config, "architectures", ()) or ()
     return any("DeepseekV4" in str(architecture) for architecture in architectures)
+
+
+def _is_dsv41_target(vllm_config: VllmConfig) -> bool:
+    """Return whether the admission target is the native DeepSeek V4.1 model."""
+
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_text_config", None)
+    if hf_config is None:
+        hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return False
+    if getattr(hf_config, "model_type", None) == "deepseek_v41":
+        return True
+    architectures = getattr(hf_config, "architectures", ()) or ()
+    return any("DeepseekV41" in str(architecture) for architecture in architectures)
 
 
 def _fail_if_unsupported_sync_attention_gate(
