@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import sys
 import threading
+from collections import deque
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -158,7 +159,13 @@ def connector_class():
             "_wait_peer_drain",
         }
     ]
-    tree.body = [cls]
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"FFN_SUBMISSION_DEPTH", "FFN_QUEUE_POLL_SECONDS"}
+    ] + [cls]
     clock = iter(range(1000))
     npu = SimpleNamespace()
     ns = {
@@ -222,15 +229,17 @@ def test_both_ubatches_share_one_window_and_one_sequence_ring(connector_class):
             rank.recv_ffn_output(tensor, 2)
 
 
-def test_ffn_submits_the_single_lane_only_when_free(connector_class):
+def test_ffn_keeps_up_to_eight_calls_on_one_stream(connector_class):
     connector, npu = connector_class
+    recorded = []
 
     class Event:
         done = False
 
         def record(self, stream):
             self.done = False
-            self.stream = stream
+            assert stream == "s0"
+            recorded.append(self)
 
         def query(self):
             return self.done
@@ -244,16 +253,18 @@ def test_ffn_submits_the_single_lane_only_when_free(connector_class):
     rank.layered_weights = (("layer7", "layer8"),) * 4
     calls = []
     rank.ops = SimpleNamespace(mega_ffn=lambda *args: calls.append(args))
-    rank.lane = SimpleNamespace(buffer="window", stream="s0", completion=None)
+    rank.lane = SimpleNamespace(buffer="window", stream="s0", completions=deque())
 
-    for _ in range(3):
+    for _ in range(9):
         rank.execute_next_experts()
-    assert calls == [(*rank.layered_weights, "window")]
-    assert rank.lane.completion.stream == "s0"
+    assert calls == [(*rank.layered_weights, "window")] * 8
 
-    rank.lane.completion.done = True
-    rank.execute_next_experts()
-    assert [args[-1] for args in calls] == ["window", "window"]
+    # Release one slot at a time, including reused slots on the second lap.
+    for index in range(16):
+        recorded[index].done = True
+        rank.execute_next_experts()
+        rank.execute_next_experts()
+        assert len(calls) == 9 + index
 
 
 class _ShutdownStore:
@@ -296,7 +307,9 @@ def closing_connector(connector_class):
         connector.layer_slots = {0: 0}
         connector.layered_weights = (["weights"],)
         connector.lane = SimpleNamespace(
-            completion=SimpleNamespace(query=lambda: device_done),
+            stream=SimpleNamespace(
+                record_event=lambda: SimpleNamespace(query=lambda: device_done)
+            ),
             buffer=SimpleNamespace(destroy=lambda: released.append("window")),
             group=SimpleNamespace(destroy=lambda: released.append("group")),
         )

@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
 
 STARTUP_TIMEOUT = timedelta(minutes=30)
 POLL_SECONDS = 0.001
+FFN_SUBMISSION_DEPTH = 8
+FFN_QUEUE_POLL_SECONDS = 0.0001
 # A submitted operator may still wait for work on device. Shutdown must
 # give up with an explicit error instead of destroying a live ubatch window.
 CLOSE_LOCK_TIMEOUT_SECONDS = 5.0
@@ -67,7 +70,7 @@ class MegaLane:
     buffer: SplitBuffer
     sequence: int = 0
     stream: Stream | None = None
-    completion: Event | None = None
+    completions: deque[Event] = field(default_factory=deque)
 
 
 def validate_mega_config(
@@ -393,7 +396,9 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 return
             lane = self.lane
             assert lane is not None
-            if lane.completion is None or lane.completion.query():
+            # In stream order, the oldest event frees the next submission slot.
+            full = len(lane.completions) == FFN_SUBMISSION_DEPTH
+            if not full or lane.completions[0].query():
                 assert self.layered_weights is not None
                 args = (*self.layered_weights, lane.buffer)
                 if lane.stream is None:
@@ -402,11 +407,13 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                 else:
                     with torch.npu.stream(lane.stream):
                         self.ops.mega_ffn(*args)
-                        if lane.completion is None:
-                            lane.completion = torch.npu.Event()
-                        lane.completion.record(lane.stream)
+                        completion = (
+                            lane.completions.popleft() if full else torch.npu.Event()
+                        )
+                        completion.record(lane.stream)
+                        lane.completions.append(completion)
                 return
-        time.sleep(POLL_SECONDS)
+        time.sleep(FFN_QUEUE_POLL_SECONDS)
 
     def recv_attn_output(
         self, ubatch_idx: int = 0, **kwargs: Any
@@ -469,8 +476,9 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
     def _wait_device_idle(self) -> None:
         """Wait for submitted work with a deadline; keep the windows on timeout."""
         pending = []
-        if self.lane is not None and self.lane.completion is not None:
-            pending.append(self.lane.completion)
+        if self.lane is not None and self.lane.stream is not None:
+            # A marker at the tail covers every submitted FFN call.
+            pending.append(self.lane.stream.record_event())
         current = torch.npu.Event()
         current.record()
         pending.append(current)
