@@ -37,6 +37,9 @@ class ConnectorExtraInfo:
         return {}
 
 
+DEFAULT_FFN_LOOP_JOIN_TIMEOUT_S = 5.0
+
+
 class FFNExecutionSession:
     """Backend lifecycle used by FFN runners and workers.
 
@@ -47,6 +50,14 @@ class FFNExecutionSession:
     """
 
     requires_drain = False
+
+    @property
+    def stop_timeout_s(self) -> float:
+        """How long a worker can join the FFN loop after requesting shutdown."""
+        return DEFAULT_FFN_LOOP_JOIN_TIMEOUT_S
+
+    def report_failure(self, error: Exception) -> None:
+        """Notify peers of a serving failure when the backend supports it."""
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         """Continue until local shutdown; remote producers may extend serving."""
