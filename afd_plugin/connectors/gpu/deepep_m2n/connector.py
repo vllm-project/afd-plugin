@@ -99,6 +99,7 @@ from afd_plugin.connectors.base import (
     AFDRoutedExpertsConnector,
     ConnectorExtraInfo,
 )
+from afd_plugin.connectors.gpu.deepep_m2n import capture_edges
 from afd_plugin.connectors.gpu.deepep_m2n.layout import (
     ATTENTION_ROLE,
     FFN_ROLE,
@@ -118,6 +119,8 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
     TRANSPORTS,
+    CombineGridHandle,
+    CombineStreamLane,
     LaneBuildContext,
     M2NDispatchHandle,
     M2NLane,
@@ -232,6 +235,16 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
         cpu_sync_min_tokens: Eager steps whose bucket is below this skip the
             host sync that reads receive counts; FFN ranks then allocate the
             worst-case receive size instead. ``0`` always syncs in eager mode.
+        combine_sm_handoff: Experimental. FFN, CUDA graphs with two lanes
+            (DBO), one NVLink domain: a lane's expert pass waits until every
+            block of the other lane's preceding combine has started, so the
+            combine can get its SMs before the experts kernel's grid takes
+            them all (see ``_gate_on_other_lanes_combine``). Off by default;
+            helps when the FFN waits for Attention, since the combine back to
+            Attention is then on the critical path; when the FFN is the
+            bottleneck the gate only delays the expert pass. CUDA treats the
+            trigger as best effort, so the expert pass may instead wait for the
+            combine to finish. Elsewhere it stays off, with a warning.
     """
 
     transport: str = DEFAULT_TRANSPORT
@@ -248,6 +261,7 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
     cpu_timeout_s: int = DEFAULT_TIMEOUT_S
     gpu_timeout_s: int = DEFAULT_TIMEOUT_S
     cpu_sync_min_tokens: int = 0
+    combine_sm_handoff: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> DeepEPM2NConfig:
@@ -294,6 +308,8 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("num_qps must be non-negative")
         if self.cpu_timeout_s <= 0 or self.gpu_timeout_s <= 0:
             raise ValueError("cpu_timeout_s and gpu_timeout_s must be positive")
+        if not isinstance(self.combine_sm_handoff, bool):
+            raise ValueError("combine_sm_handoff must be a boolean")
 
     def to_mapping(self) -> dict[str, Any]:
         return {**asdict(self), "network": self.network.to_mapping()}
@@ -998,6 +1014,15 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._step_fork: torch.cuda.Event | None = None
         self._step_fork_capturing = False
         self._lanes_joined: set[int] = set()
+        # FFN combine SM handoff (``combine_sm_handoff``), resolved at init.
+        self._combine_sm_handoff = False
+        # One-element kernel target that takes each launch-started edge.
+        self._handoff_gate: torch.Tensor | None = None
+        # While capturing: the latest combine's lane and kernel node.
+        self._pending_combine: tuple[int, Any] | None = None
+        # Expert passes gated and combines skipped in the current capture.
+        self._handoff_edges = 0
+        self._handoff_skipped = 0
         self._op_id = next(_CONNECTOR_IDS)
         self._initialized = False
         self.control_plane: DeepEPM2NAFDControlPlane = DeepEPM2NAFDControlPlane(self)
@@ -1128,6 +1153,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 self.lane_streams = [
                     torch.cuda.Stream(self.device) for _ in range(self.num_lanes)
                 ]
+            if self.is_ffn:
+                self._init_combine_sm_handoff()
             self._precompile_dispatch_kernels()
         except Exception:
             self.close()
@@ -1212,6 +1239,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.lane_streams = []
         self._lane_done.clear()
         self._reset_step_fork()
+        self._combine_sm_handoff = False
+        self._handoff_gate = None
+        self._pending_combine = None
         self._initialized = False
 
     @property
@@ -1409,6 +1439,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         state = self._transfer_state(payload.context)
         current = torch.cuda.current_stream(self.device)
         current.wait_event(state.ready_event)
+        if self._handoff_capturing():
+            self._gate_on_other_lanes_combine(state.lane, current)
         # In the lane's pool, like the rows (see the class docstring).
         with torch.cuda.stream(self._lane_stream(state.lane)):
             out = torch.empty(
@@ -1445,11 +1477,14 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             # Output not produced by run_experts: order after everything.
             self._fork_to(lane_stream)
         _keep_alive_on(lane_stream, ffn_output)
+        lane = self._lanes(state.lane)
         with torch.cuda.stream(lane_stream):
-            self._lanes(state.lane).worker_reply(ffn_output.contiguous(), state.handle)
+            lane.worker_reply(ffn_output.contiguous(), state.handle)
             done = torch.cuda.Event()
             done.record(lane_stream)
         self._lane_done[state.lane] = done
+        if self._handoff_capturing():
+            self._note_combine_kernel(state.lane, lane, state.handle)
 
     def synchronize_lanes(self) -> None:
         """Make the caller's stream wait for every lane's outstanding combine.
@@ -1462,6 +1497,122 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             current.wait_event(done)
         self._lane_done.clear()
         self._reset_step_fork()
+        self._end_handoff_step()
+
+    # ==============================
+    # FFN combine SM handoff (combine_sm_handoff)
+    # ==============================
+
+    @property
+    def combine_sm_handoff(self) -> bool:
+        """Whether captured FFN steps hand SMs to each combine first; the
+        routed runner then issues each lane's combine right after its experts
+        while capturing (D0 E0 C0 D1 E1 C1 per layer)."""
+        return self._combine_sm_handoff
+
+    def _init_combine_sm_handoff(self) -> None:
+        """FFN init: enable the handoff where it applies.
+
+        It needs a second lane, whose next expert pass is what a combine hands
+        SMs to, and one NVLink domain, where afdEP-comm's FFN combine is one
+        cooperative kernel (several domains append a completion kernel).
+        """
+        if not self.config.combine_sm_handoff:
+            return
+        if not isinstance(self._lanes(0), CombineStreamLane):
+            logger.warning(
+                "DeepEP M2N combine_sm_handoff needs a transport whose lanes "
+                "expose the combine's stream; transport %r does not, so it "
+                "stays off",
+                self.config.transport,
+            )
+            return
+        scaleout_ranks, _ = self._lanes(0).logical_domain
+        if self.num_lanes != MAX_LANES or scaleout_ranks != 1:
+            logger.warning(
+                "DeepEP M2N combine_sm_handoff needs %d lanes (DBO) in one NVLink "
+                "domain; this deployment has %d lane(s) in %d domain(s), so it "
+                "stays off",
+                MAX_LANES,
+                self.num_lanes,
+                scaleout_ranks,
+            )
+            return
+        # Allocated outside any capture: the caching allocator cannot run on
+        # a stream while an annotated edge is pending (see capture_edges).
+        self._handoff_gate = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self._combine_sm_handoff = True
+        logger.info("DeepEP M2N combine_sm_handoff is on for captured FFN steps")
+
+    def _handoff_capturing(self) -> bool:
+        return self._combine_sm_handoff and torch.cuda.is_current_stream_capturing()
+
+    def _note_combine_kernel(
+        self, lane_idx: int, lane: M2NLane[Any], handle: M2NDispatchHandle
+    ) -> None:
+        """Keep the kernel node of the combine ``worker_reply`` just captured.
+
+        In one NVLink domain afdEP-comm's FFN combine is one cooperative
+        kernel of ``num_sms`` blocks, the last node on the lane's
+        communication stream (``CombineStreamLane``, ``CombineGridHandle``).
+        Anything else (another afdEP-comm version or transport) is skipped.
+        """
+        num_sms = handle.num_sms if isinstance(handle, CombineGridHandle) else 0
+        node = None
+        if num_sms > 0 and isinstance(lane, CombineStreamLane):
+            node = capture_edges.launched_kernel(lane.comm_stream, grid_x=num_sms)
+        if node is None:
+            self._pending_combine = None
+            self._handoff_skipped += 1
+            logger.warning_once(
+                "DeepEP M2N combine_sm_handoff: the combine is not one %d-block "
+                "kernel on the lane's communication stream; expert passes after "
+                "it start without waiting for it",
+                num_sms,
+            )
+            return
+        self._pending_combine = (lane_idx, node)
+
+    def _gate_on_other_lanes_combine(
+        self, lane_idx: int, current: torch.cuda.Stream
+    ) -> None:
+        """Start this lane's expert pass only once the other lane's combine runs.
+
+        Under DBO the combine and the other lane's next expert pass become
+        ready together, when the expert pass before them ends. The combine is
+        high priority but cooperative, so it waits for free SMs, while the
+        expert pass on the caller's stream fills every SM with the experts
+        kernel's blocks first; the combine then waits for the whole pass. With
+        a launch-started edge from the combine kernel, the expert pass starts
+        on the SMs the combine leaves and takes the rest when it exits. The
+        caller has already joined this lane's rows (``ready_event``), so the
+        expert kernels follow both.
+        """
+        pending, self._pending_combine = self._pending_combine, None
+        if pending is None or pending[0] == lane_idx:
+            return
+        assert self._handoff_gate is not None
+        capture_edges.gate_on_launch_started(current, pending[1], self._handoff_gate)
+        self._handoff_edges += 1
+
+    def _end_handoff_step(self) -> None:
+        """At a step's end no combine carries over; report a captured step."""
+        self._pending_combine = None
+        if not (self._handoff_edges or self._handoff_skipped):
+            return
+        logger.info_once(
+            "DeepEP M2N combine_sm_handoff: first captured FFN graph gates %d "
+            "expert passes on the other lane's combine, %d combines skipped",
+            self._handoff_edges,
+            self._handoff_skipped,
+        )
+        logger.debug(
+            "DeepEP M2N combine_sm_handoff: %d expert passes gated, %d combines "
+            "skipped in this graph",
+            self._handoff_edges,
+            self._handoff_skipped,
+        )
+        self._handoff_edges = self._handoff_skipped = 0
 
     # ==============================
     # Internals

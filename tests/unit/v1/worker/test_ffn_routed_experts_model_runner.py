@@ -114,6 +114,55 @@ def test_forward_with_one_stage_sends_each_layer_before_the_next_recv():
     ]
 
 
+@pytest.mark.parametrize(
+    ("handoff", "capturing", "handoff_order"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+    ids=["handoff-captured", "handoff-eager", "captured-without-handoff"],
+)
+def test_forward_sends_each_stage_after_its_experts_only_in_a_handoff_capture(
+    monkeypatch, handoff, capturing, handoff_order
+):
+    """With ``combine_sm_handoff`` a captured step sends each stage's result
+    right after its experts (D0 E0 C0 D1 E1 C1 per layer); eager steps and
+    captures without the option keep Attention's DBO order.
+
+    Why: the other stage's expert pass can only wait on the GPU for a combine
+    issued before it, while eager dispatch and combine can block the host, so
+    the handoff order is safe only inside a graph.
+    """
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    connector = FakeRoutedConnector()
+    connector.combine_sm_handoff = handoff
+    runner = _runner(connector)
+
+    runner._ffn_forward(dp_metadata_list={0: _dp(5), 1: _dp(3)})
+
+    first, last = MOE_LAYERS
+    if handoff_order:
+        expected = [
+            *[
+                event
+                for layer in (first, last)
+                for stage in (0, 1)
+                for event in (*_recv_and_run(stage, layer), *_send(stage))
+            ],
+            ("sync",),
+        ]
+    else:
+        expected = [
+            *_recv_and_run(0, first),
+            *_recv_and_run(1, first),
+            *_send(0),
+            *_recv_and_run(0, last),
+            *_send(1),
+            *_recv_and_run(1, last),
+            *_send(0),
+            *_send(1),
+            ("sync",),
+        ]
+    assert connector.events == expected
+
+
 def test_forward_skips_control_update_inside_capture():
     runner = _runner()
 
