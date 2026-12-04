@@ -112,6 +112,9 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
         if importlib.util.find_spec("torch_npu") is not None
         else "afd_plugin.model_executor.models.deepseek_v4:AFDDeepseekV4ForCausalLM"
     ),
+    "DeepseekV41DSparkModel": (
+        "vllm_ascend.models.deepseek_v41.dspark:DSparkDeepseekV41ForCausalLM"
+    ),
     "GlmMoeDsaForCausalLM": (
         "afd_plugin.model_executor.models.deepseek_v2:AFDGlmMoeDsaForCausalLM"
     ),
@@ -138,6 +141,22 @@ _MODEL_REGISTRATIONS = MappingProxyType(
         **_QWEN3_5_MODEL_REGISTRATIONS,
     }
 )
+
+
+def register_dsv41_mxfp8_scale_patch() -> None:
+    """Enable only the scale fix when explicitly requested by an NPU run."""
+    if os.environ.get("AFD_DSV41_MXFP8_SCALE_PATCH") != "1":
+        return
+    # Lazy import keeps default plugin discovery safe on GPU/CPU-only hosts.
+    from afd_plugin.compat.patches.npu.mxfp4 import apply_dsv41_mxfp4_scale_patch
+    from afd_plugin.compat.patches.npu.mxfp8 import apply_dsv41_mxfp8_scale_patch
+
+    apply_dsv41_mxfp8_scale_patch()
+    apply_dsv41_mxfp4_scale_patch()
+    logging.getLogger("vllm.afd_dsv41_mxfp8").info(
+        "Enabled DS MXFP8 linear and MXFP4 MoE scale-pair corrections "
+        "with MXFP4 GMM K alignment and fused SwiGLU alignment"
+    )
 
 
 def register_afd() -> None:
