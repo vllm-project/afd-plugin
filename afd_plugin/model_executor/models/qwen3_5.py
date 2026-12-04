@@ -94,8 +94,8 @@ class AFDQwen3_5RemoteExpertsMoE(  # noqa: N801
     # DeepEP M2N also builds the gate and gated shared expert here, sends the
     # routes, and with TP > 1 sends only this rank's token slice.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_next.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_next.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -183,8 +183,8 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
     # Patch reason: native Qwen3_5DecoderLayer constructs Attention/GDN and MoE.
     # Patch functionality: allocate only the modules owned by the active role.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -211,7 +211,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
 
         self.layer_type = layer_type
         self.layer_idx = native.extract_layer_index(prefix)
-        # Native v0.32.0 derives the MoE reduce-scatter mode from the SP
+        # Native v0.34.0 derives the MoE reduce-scatter mode from the SP
         # configuration; the GPU validator rejects SP MoE, so this is False.
         is_moe_layer = config.model_type == "qwen3_5_moe_text"
         self.use_attn_reduce_scatter_for_moe = (
@@ -292,7 +292,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
             raise RuntimeError("native Qwen MoE is owned by the FFN role")
         if not isinstance(self.mlp, native.Qwen3NextSparseMoeBlock):
             raise RuntimeError("FFN role does not own native Qwen MoE")
-        # v0.32 runner contract: a held gate routes internally, consuming no
+        # v0.34 runner contract: a held gate routes internally, consuming no
         # transported router logits.
         if self.mlp.experts.gate is None:
             raise RuntimeError("FFN native runner must use its local router")
@@ -316,8 +316,8 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
     # Patch functionality: use role-aware layers without replacing its forward
     # or load_weights implementation.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -398,8 +398,8 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
     # Patch functionality: construct AFDQwen3_5Model while preserving inherited
     # forward, logits, state, and loader methods; retain AFD's aligned-cache scope.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation for the replacement shell.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -467,8 +467,8 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
     # Patch functionality: retain native tower staging but construct the AFD
     # language model. Forward and multimodal interfaces stay native.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         # ### PATCH START: enforce AFD's supported Qwen GPU configuration.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)

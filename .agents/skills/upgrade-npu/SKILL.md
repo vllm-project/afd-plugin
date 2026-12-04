@@ -193,7 +193,9 @@ surfaces:
 For every copied or patched function, record its AFD target, current upstream
 source revision and symbol, exact signature, AFD marker blocks, behavioral
 invariant, state/lifecycle ownership, direct dependencies, and focused tests.
-Use source grep as authority; documentation is supporting evidence.
+Follow the [patch source audit](../../../docs/design/module/compatibility_and_patches.md#verify-patch-sources-during-upgrades)
+for both upstream pins. Use source search to build the inventory and consult
+documentation for context.
 
 Also freeze the supported feature matrix. Include every discovered combination
 of runner generation, model, eager/graph, DBO/uBatch, PCP, sync/async CAM,
@@ -285,7 +287,7 @@ adaptation requires it.
 
 For each patch function:
 
-- copy it from the exact target pinned source revision;
+- verify its copy or delegation against the exact target pinned source revision;
 - match the target signature exactly, including defaults and return annotation;
 - add comments immediately above it stating source revision, reason, changed
   behavior, and whether parameters differ;
@@ -311,7 +313,7 @@ Before NPU execution, run the repository's actual commands for:
 
 - `git diff --check`, Ruff check and format check, and compile/import checks;
 - target-runtime import and plugin registration;
-- exact patch signature and marker checks;
+- patch source audit, including exact signatures, source annotations, and markers;
 - affected focused unit tests;
 - the complete CPU/unit suite;
 - `python -m pip check` in the target runtime environment.
@@ -412,8 +414,9 @@ evidence.
 Audit all version pins, source annotations, support matrices, generated metadata,
 recipes, container/operator packages, historical-branch notes, and docs. Do not
 replace historical version references that remain intentionally scoped to old
-branches. Confirm every changed patch has a focused test and an upstream/removal
-plan.
+branches. Reconcile the patch inventory with the final candidate, including
+patches added during integration. Confirm every changed patch has a focused
+test and an upstream/removal plan.
 
 ## Phase 11 — Capture lessons and report
 
