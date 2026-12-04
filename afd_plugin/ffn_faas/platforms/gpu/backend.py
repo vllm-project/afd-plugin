@@ -22,7 +22,7 @@ from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.gpu.environment import GPUFFNEnvironment
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 from afd_plugin.ffn_faas.service import FFNService, ServicePhase
-from afd_plugin.model_executor.ffn.gpu.routed_experts import RoutedExpertsModel
+from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
     GPUFFNRoutedExpertsModelRunner,
 )
