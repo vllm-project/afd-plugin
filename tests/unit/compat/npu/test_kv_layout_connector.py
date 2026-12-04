@@ -1568,6 +1568,25 @@ def test_destination_scheduler_rejects_a_wrong_source_before_queue_admission(
         )
 
 
+def test_destination_scheduler_admits_the_attested_worker_schema(monkeypatch):
+    prefix = make_dspark_pd_prefix_case(monkeypatch, bind=False)
+    source = replace(prefix.source, draft_schema_digest="a" * 64)
+    prefix.kv_config.afd_dspark_schema_digest = source.draft_schema_digest
+    case = make_dspark_scheduler_case(monkeypatch, prefix, role="kv_consumer")
+    tokens = list(range(source.original_prompt_tokens))
+    request = case.new_request(
+        tokens,
+        params={
+            "do_remote_prefill": True,
+            "remote_request_id": source.request_id,
+            "remote_engine_id": source.source_engine_id,
+            "remote_block_ids": source.transfer_block_ids,
+            adapter.DSPARK_SOURCE_PARAM: source_request_payload(source),
+        },
+    )
+    assert request.prompt_token_ids == tokens
+
+
 @pytest.mark.parametrize("prompt_length", [1, 6])
 def test_native_scheduler_waits_for_remote_prefix(
     native_pd_scheduler_case, prompt_length
@@ -1603,15 +1622,9 @@ def test_native_scheduler_waits_for_remote_prefix(
     assert new_request.prompt_token_ids == list(range(prompt_length))
     assert new_request.num_computed_tokens == prompt_length - 1
     assert len(new_request.block_ids) == len(prefix.layout.groups)
-    query_width = (
-        1
-        if prompt_length == 1
-        else 1 + case.config.speculative_config.num_speculative_tokens
-    )
-    assert resumed.num_scheduled_tokens == {case.request.request_id: query_width}
-    assert resumed.scheduled_spec_decode_tokens == (
-        {} if query_width == 1 else {case.request.request_id: [-1] * (query_width - 1)}
-    )
+    assert resumed.num_scheduled_tokens == {case.request.request_id: 1}
+    assert resumed.total_num_scheduled_tokens == 1
+    assert resumed.scheduled_spec_decode_tokens == {}
 
 
 def test_aborted_native_pd_request_keeps_storage_until_receive_completes(

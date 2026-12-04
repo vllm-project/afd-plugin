@@ -10,7 +10,7 @@ Remove when upstream supports Ascend child inputs, streams and cancellation.
 """
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -266,6 +266,7 @@ def use_async_cam_dbo_dispatch(
     force_window_u2: bool = False,
     dspark_query_width: int | None = None,
     allow_target_graph: bool = True,
+    keep_chunked_prefill: Callable[[], bool] | None = None,
 ) -> Iterator[None]:
     """Extend native DBO dispatch and keep Window U2 structurally fixed."""
     original_dispatch = model_runner.dispatch_cg_and_sync_dp
@@ -273,6 +274,7 @@ def use_async_cam_dbo_dispatch(
     # Patch reason: native dispatch returns early at DP=1 before DBO selection.
     # Patch functionality: apply native DBO eligibility at DP=1. Window DSpark
     # dispatches the local target shape and keeps native DP sync for the draft.
+    # HCCL DSpark can keep a single prefill chunk intact before native DP sync.
     # Signature matches dispatch_cg_and_sync_dp at ced6857a.
     # Delegation exception: native descriptor/threshold selection stays upstream.
     # Removal plan: remove when native dispatch supports local DP=1 DBO.
@@ -345,6 +347,15 @@ def use_async_cam_dbo_dispatch(
             )
             return target, sync
 
+        # ### PATCH START: preserve the native chunk of a single DSpark prefill
+        if (
+            allow_ubatching
+            and num_reqs == 1
+            and keep_chunked_prefill is not None
+            and keep_chunked_prefill()
+        ):
+            allow_ubatching = False
+        # ### PATCH END: preserve the native chunk of a single DSpark prefill
         desc, sync = original_dispatch(
             cudagraph_manager,
             num_reqs,

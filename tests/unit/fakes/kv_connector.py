@@ -76,7 +76,7 @@ from afd_plugin.model_executor.models.npu.deepseek_v41_graph import (
     DeepseekV41GraphParent,
     DeepseekV41GraphStages,
 )
-from afd_plugin.v1.worker.npu import attention_model_runner_v2 as attention_module
+from afd_plugin.v1.worker.npu import dspark_pd_runner
 from afd_plugin.v1.worker.npu import hccl_v41_graph_coordinator as coordinator_module
 from afd_plugin.v1.worker.npu import ubatch_runner as ubatch_module
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
@@ -835,7 +835,7 @@ def make_native_pd_prefill_owner_case(
         kv_transfer_state, "_KV_CONNECTOR_AGENT", bundle.producer.connector
     )
     monkeypatch.setattr(
-        attention_module,
+        dspark_pd_runner,
         "get_tp_group",
         lambda: (
             SimpleNamespace(world_size=1, rank_in_group=0)

@@ -31,6 +31,9 @@ launch_role() {
     local mode="${DSV41_MODE:-eager-u1}"
     local spec_tokens="${DSV41_SPEC_TOKENS:-0}"
     local pd_role="${DSV41_PD_ROLE:-none}"
+    local ep_size="${DSV41_EP_SIZE:-4}"
+    local overlap="${DSV41_STREAM_OVERLAP:-0}"
+    local native_prefill="${DSV41_NATIVE_PREFILL:-0}"
     local port_offset="${DSV41_PORT_OFFSET:-0}"
     local afd_host="${AFD_HOST:-127.0.0.1}"
     local kv_ip="${KV_IP:-}"
@@ -60,29 +63,41 @@ launch_role() {
     if [[ "$pd_role" == producer && "$mode" != eager-u1 ]]; then
         fail "The PD producer requires DSV41_MODE=eager-u1"
     fi
+    [[ "$ep_size" == 2 || "$ep_size" == 4 ]] || fail "DSV41_EP_SIZE must be 2 or 4"
+    [[ "$overlap" == 0 || "$overlap" == 1 ]] || fail "DSV41_STREAM_OVERLAP must be 0 or 1"
+    [[ "$native_prefill" == 0 || "$native_prefill" == 1 ]] || fail "DSV41_NATIVE_PREFILL must be 0 or 1"
+    if (( overlap && (ep_size != 4 || !u2) )); then
+        fail "HCCL stream overlap requires EP4 and a U2 execution mode"
+    fi
+    if (( native_prefill )) && [[ "$role:$pd_role:$ep_size" != attention:producer:2 ]]; then
+        fail "Native prefill requires the Attention producer with DSV41_EP_SIZE=2"
+    fi
     [[ "$port_offset" =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( port_offset <= 35732 )) \
         || fail "DSV41_PORT_OFFSET must be an integer between 0 and 35732"
 
-    local attention_devices="${ATTENTION_DEVICES:-0,1,2,3}"
-    local ffn_devices="${FFN_DEVICES:-4,5,6,7}"
+    local default_attention=0,1,2,3 default_ffn=4,5,6,7
+    if (( ep_size == 2 )); then
+        default_attention=0,1
+        default_ffn=2,3
+    fi
+    local attention_devices="${ATTENTION_DEVICES:-$default_attention}"
+    local ffn_devices="${FFN_DEVICES:-$default_ffn}"
     local additional_config
     additional_config="$("$PYTHON_BIN" -c '
 import json
 import sys
-role, host, port, attention, ffn, async_engram = sys.argv[1:]
+role, host, port, attention, ffn, async_engram, size, native, graph_overlap = sys.argv[1:]
+size = int(size)
 def parse_devices(value):
     items = value.split(",")
-    if len(items) != 4 or any(not item.isascii() or not item.isdecimal() for item in items):
-        raise SystemExit("Each role requires a comma-separated list of four NPU IDs")
-    return {int(item) for item in items}
-if len(parse_devices(attention) | parse_devices(ffn)) != 8:
-    raise SystemExit("Attention and FFN require eight distinct device IDs")
-print(json.dumps({
-    "afd": {"role": role, "connector": "P2pHcclAFDConnector",
-            "host": host, "port": int(port), "num_attention_ranks": 4,
-            "num_ffn_ranks": 4, "compute_gate_on_attention": False,
-            "afd_process_group_timeout_s": 1200,
-            "connector_extra_config": {"max_tokens": 1024}},
+    if len(items) != size or any(not item.isascii() or not item.isdecimal() for item in items):
+        raise SystemExit(f"Each active role requires {size} comma-separated NPU IDs")
+    devices = {int(item) for item in items}
+    if len(devices) != size:
+        raise SystemExit("Each active role requires distinct device IDs")
+    return devices
+a_devices = parse_devices(attention)
+config = {
     "enable_cpu_binding": False,
     "multistream_engram_overlap": async_engram == "1",
     "multistream_overlap_shared_expert": False,
@@ -90,8 +105,21 @@ print(json.dumps({
     "combine_quant_mode": 4,
     "enable_flashcomm1": False,
     "enable_dsa_cp": False,
-}))
-' "$role" "$afd_host" "$((29600 + port_offset))" "$attention_devices" "$ffn_devices" "$((graph || u2))")"
+}
+if native != "1":
+    if a_devices & parse_devices(ffn):
+        raise SystemExit("Attention and FFN device IDs must be disjoint")
+    extra = {"max_tokens": 1024}
+    if graph_overlap == "1":
+        extra["graph_exchange_order"] = "cross_layer_v1"
+    config["afd"] = {
+        "role": role, "connector": "P2pHcclAFDConnector",
+        "host": host, "port": int(port), "num_attention_ranks": size,
+        "num_ffn_ranks": size, "compute_gate_on_attention": False,
+        "afd_process_group_timeout_s": 1200, "connector_extra_config": extra,
+    }
+print(json.dumps(config))
+' "$role" "$afd_host" "$((29600 + port_offset))" "$attention_devices" "$ffn_devices" "$((graph || u2))"     "$ep_size" "$native_prefill" "$((graph && overlap))")"
 
     local devices master_port rpc_port native_port
     if [[ "$role" == attention ]]; then
@@ -103,6 +131,13 @@ print(json.dumps({
             --host "${ATTENTION_HOST:-127.0.0.1}" --port "$((18031 + port_offset))"
             --served-model-name "${SERVED_MODEL_NAME:-dsv41-afd}")
         environment=("AFD_DSV41_EP_SHUTDOWN_RELAY=1")
+        if (( native_prefill )); then
+            if (( spec_tokens )); then
+                command+=(--worker-cls afd_plugin.v1.worker.npu.dsv41_native_worker.DSV41NativeEPDSparkPDProducerWorker)
+            else
+                command+=(--worker-cls vllm_ascend.worker.worker.NPUWorker)
+            fi
+        fi
     else
         devices="$ffn_devices"
         master_port=29511
@@ -144,14 +179,14 @@ print(json.dumps({"method": "dspark", "model": sys.argv[1],
         pd=(--kv-transfer-config "$("$PYTHON_BIN" -c '
 import json
 import sys
-role, ip, port, engine_id = sys.argv[1:]
-parallel = {"tp_size": 1, "dp_size": 4, "pp_size": 1}
+role, ip, port, engine_id, size = sys.argv[1:]
+parallel = {"tp_size": 1, "dp_size": int(size), "pp_size": 1}
 print(json.dumps({"kv_connector": "MooncakeHybridConnector",
                   "kv_connector_module_path": "afd_plugin.compat.npu.kv_layout_connector",
                   "kv_role": "kv_" + role, "engine_id": engine_id,
                   "kv_buffer_device": "npu", "kv_ip": ip, "kv_port": int(port),
                   "kv_connector_extra_config": {"prefill": parallel, "decode": parallel}}))
-' "$pd_role" "$kv_ip" "$((14579 + port_offset))" "${DSV41_ENGINE_ID:-dsv41-$pd_role}")")
+' "$pd_role" "$kv_ip" "$((14579 + port_offset))" "${DSV41_ENGINE_ID:-dsv41-$pd_role}" "$ep_size")")
         if [[ "$role" == attention ]]; then
             environment+=("VLLM_HOST_IP=$kv_ip")
         fi
@@ -176,18 +211,18 @@ print(json.dumps({"kv_connector": "MooncakeHybridConnector",
         "VLLM_WORKER_MULTIPROC_METHOD=spawn" \
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=180" \
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000" \
-        "AFD_DSV41_FULL_QUALIFICATION=1" "AFD_DSV41_EAGER_QUALIFICATION=0" \
+        "AFD_DSV41_FULL_QUALIFICATION=$((1 - native_prefill))" "AFD_DSV41_EAGER_QUALIFICATION=0" \
         "AFD_DSV41_MXFP8_SCALE_PATCH=0" "AFD_ASYNC_CAM_LAYERED_GMM=0" \
         "AFD_HCCL_STAGE_DIAGNOSTICS=${AFD_HCCL_STAGE_DIAGNOSTICS:-0}" \
-        "AFD_HCCL_EAGER_U2_STREAM_OVERLAP=0" "AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP=0" \
-        "AFD_HCCL_GRAPH_U2_HYBRID_DAG=0" "AFD_HCCL_GRAPH_U2_ATTENTION_THREE_STREAM=0" \
-        "AFD_HCCL_GRAPH_U2_FFN_RECV_STREAM=0" "AFD_HCCL_GRAPH_U2_FFN_CROSS_LAYER=0" \
+        "AFD_HCCL_EAGER_U2_STREAM_OVERLAP=$overlap" "AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP=$overlap" \
+        "AFD_HCCL_GRAPH_U2_HYBRID_DAG=$overlap" "AFD_HCCL_GRAPH_U2_ATTENTION_THREE_STREAM=$overlap" \
+        "AFD_HCCL_GRAPH_U2_FFN_RECV_STREAM=$overlap" "AFD_HCCL_GRAPH_U2_FFN_CROSS_LAYER=$overlap" \
         "HCCL_OP_EXPANSION_MODE=CCU_SCHED" "HCCL_BUFFSIZE=${HCCL_BUFFSIZE:-1600}" \
         "HCCL_CONNECT_TIMEOUT=1200" "HCCL_EXEC_TIMEOUT=2040" \
         "OMP_PROC_BIND=false" "OMP_NUM_THREADS=${OMP_NUM_THREADS:-10}" \
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" "PYTHONUNBUFFERED=1" \
         "${command[@]}" \
-        --tensor-parallel-size 1 --data-parallel-size 4 --data-parallel-size-local 4 \
+        --tensor-parallel-size 1 --data-parallel-size "$ep_size" --data-parallel-size-local "$ep_size" \
         --pipeline-parallel-size 1 --prefill-context-parallel-size 1 \
         --decode-context-parallel-size 1 --distributed-executor-backend mp \
         --enable-expert-parallel --all2all-backend flashinfer_all2allv \

@@ -410,6 +410,42 @@ def test_binding_rejects_a_second_or_late_session(native_case, boundary):
     assert case.peer.forwards == []
 
 
+@pytest.mark.parametrize(
+    "scheduled,total,computed,expected",
+    [(12, 12, 0, 2), (124, 219, 0, 1), (95, 219, 124, 1), (2, 219, 219, 2)],
+)
+def test_standalone_dspark_dispatch_keeps_only_partial_prefill_in_one_stage(
+    native_case, scheduled, total, computed, expected
+):
+    case = native_case(dspark=True)
+    config = case.owner.vllm_config.parallel_config
+    config.enable_expert_parallel = True
+    config.dbo_prefill_token_threshold = 2
+    case.owner.req_states = SimpleNamespace(
+        req_id_to_index={"request": 0},
+        prefill_len=SimpleNamespace(np=[total]),
+        num_computed_prefill_tokens=[computed],
+    )
+    output = SimpleNamespace(num_scheduled_tokens={"request": scheduled})
+    with execution.HcclV41Execution(
+        case.owner, case.peer, mode="target", valid_tokens=scheduled, dummy_run=False
+    ).scope(scheduler_output=output):
+        descriptor, _ = native_model_runner.dispatch_cg_and_sync_dp(
+            None,
+            1,
+            scheduled,
+            2 if scheduled == 2 else None,
+            1,
+            0,
+            max_query_len=scheduled,
+            need_eager=True,
+            parallel_config=config,
+            allow_ubatching=True,
+            uniform_decode=scheduled == 2,
+        )
+    assert descriptor.num_ubatches == expected
+
+
 def test_local_dp1_dispatch_preserves_threshold_fallback(native_case):
     case = native_case()
     config = case.owner.vllm_config.parallel_config

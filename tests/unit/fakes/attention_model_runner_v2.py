@@ -14,6 +14,7 @@ from afd_plugin.connectors.npu.hccl_graph_cache import HcclGraphCache
 from afd_plugin.connectors.npu.hccl_staged import HcclStagedAFDConnector
 from afd_plugin.distributed.hccl_plan import HcclPlanMessage
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as runner_module
+from afd_plugin.v1.worker.npu import dspark_pd_runner
 from afd_plugin.v1.worker.npu.hccl_v41_graph_control import HcclV41GraphControl
 from afd_plugin.v1.worker.npu.hccl_v41_graph_coordinator import HcclV41GraphCoordinator
 from afd_plugin.v1.worker.npu.hccl_v41_graph_eager import HcclV41GraphEager
@@ -222,12 +223,12 @@ def make_dspark_pd_runner_case(monkeypatch, *, failure=None):
     monkeypatch.setattr(NPUModelRunner, "execute_model", execute_native)
     monkeypatch.setattr(NPUModelRunner, "sample_tokens", sample_native)
     monkeypatch.setattr(
-        runner_module,
+        dspark_pd_runner,
         "get_tp_group",
         lambda: SimpleNamespace(world_size=1, rank_in_group=0),
     )
     monkeypatch.setattr(
-        runner_module, "get_kv_transfer_group", lambda: registration.connector
+        dspark_pd_runner, "get_kv_transfer_group", lambda: registration.connector
     )
     owner.load_model()
     prefix.consumer = owner.dspark_pd_consumer

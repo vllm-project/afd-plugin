@@ -452,13 +452,17 @@ def test_explicit_factory_binds_native_dp1_run_and_restores_both_native_aliases(
     assert factory.ubatch_utils.create_sm_control_context is original_sm
 
 
-def test_explicit_factory_admits_tp1_ep_u2_with_matching_dp_rank(scoped_factory_case):
+@pytest.mark.parametrize("eager_pipeline_version", [0, 1])
+def test_explicit_factory_admits_tp1_ep_u2_with_matching_dp_rank(
+    scoped_factory_case, eager_pipeline_version
+):
     case = scoped_factory_case
     configure_hccl_ep(case.runner.vllm_config, dp_size=4, dp_rank=3)
     case.peer.role_rank = 3
     capabilities = case.peer.negotiated_capabilities
     capabilities.expert_parallel = True
     capabilities.attention_size = capabilities.ffn_size = 4
+    capabilities.eager_pipeline_version = eager_pipeline_version
     with factory.use_npu_ubatch_factory(case.owner, hccl_transport=case.peer):
         assert isinstance(case.construct(), module.HcclV41UBatchRunner)
 

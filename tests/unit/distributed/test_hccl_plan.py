@@ -59,8 +59,10 @@ def test_ep_session_roundtrips_and_projects_all_ffn_dp_counts(size):
     )
 
 
-@pytest.mark.parametrize("stages", [1, 2])
-def test_ep_graph_q6_is_preserved_and_requires_matching_peer_width(stages):
+@pytest.mark.parametrize(
+    "stages,order", [(1, "stage_serial"), (2, "bulk_v1"), (2, "cross_layer_v1")]
+)
+def test_ep_graph_q6_is_preserved_and_requires_matching_peer_width(stages, order):
     cap = HcclPlanCapabilities(
         16,
         1024,
@@ -71,6 +73,7 @@ def test_ep_graph_q6_is_preserved_and_requires_matching_peer_width(stages):
         max_stages=stages,
         local_counts_version=1,
         graph_execution_version=1,
+        graph_exchange_order=order,
         target_query_len=6,
         expert_parallel=True,
     )
@@ -80,6 +83,11 @@ def test_ep_graph_q6_is_preserved_and_requires_matching_peer_width(stages):
     assert cap.negotiate(parsed.capabilities) == cap
     with pytest.raises(ValueError, match="peer target_query_len does not match"):
         cap.negotiate(replace(cap, target_query_len=3))
+    if order != "stage_serial":
+        with pytest.raises(
+            ValueError, match="peer graph_exchange_order does not match"
+        ):
+            cap.negotiate(replace(cap, graph_exchange_order="stage_serial"))
 
 
 @pytest.mark.parametrize(
@@ -88,7 +96,6 @@ def test_ep_graph_q6_is_preserved_and_requires_matching_peer_width(stages):
         {"native_tp_size": 2},
         {"target_query_len": 4},
         {"local_counts_version": 0},
-        {"eager_pipeline_version": 1},
         {"ffn_size": 2},
         {"expert_parallel": 1},
     ],
@@ -107,6 +114,32 @@ def test_ep_session_rejects_unintegrated_combinations_before_handshake(change):
     )
     with pytest.raises(ValueError, match="expert_parallel"):
         replace(cap, **change).validate()
+
+
+@pytest.mark.parametrize("size,stages", [(4, 2), (4, 1), (2, 2)])
+def test_ep_eager_pipeline_hello_requires_four_roles_and_two_stages(size, stages):
+    cap = HcclPlanCapabilities(
+        16,
+        1024,
+        32,
+        (0,),
+        size,
+        size,
+        max_stages=stages,
+        local_counts_version=1,
+        eager_pipeline_version=1,
+        expert_parallel=True,
+    )
+    hello = HcclPlanMessage("HELLO", role="ffn", world_rank=0, capabilities=cap)
+    if (size, stages) == (4, 2):
+        assert decode_hccl_plan_message(encode_hccl_plan_message(hello)) == hello
+        with pytest.raises(
+            ValueError, match="peer eager_pipeline_version does not match"
+        ):
+            cap.negotiate(replace(cap, eager_pipeline_version=0))
+    else:
+        with pytest.raises(ValueError, match="eager_pipeline_version=1"):
+            encode_hccl_plan_message(hello)
 
 
 def test_ep_and_non_ep_peers_cannot_negotiate_a_shared_session():
@@ -147,7 +180,9 @@ def test_ep_peers_must_agree_on_the_stage_mode(graph_execution_version):
         u2.negotiate(u1)
 
 
-def test_ep_graph_fallback_uses_real_counts_when_coordinator_is_idle():
+@pytest.mark.parametrize("order", ["stage_serial", "cross_layer_v1"])
+def test_ep_graph_fallback_uses_real_counts_when_coordinator_is_idle(order):
+    rows = (4,) if order == "stage_serial" else (2, 2)
     cap = HcclPlanCapabilities(
         16,
         1024,
@@ -155,13 +190,14 @@ def test_ep_graph_fallback_uses_real_counts_when_coordinator_is_idle():
         (0,),
         4,
         4,
-        max_stages=1,
+        max_stages=len(rows),
         local_counts_version=1,
         graph_execution_version=1,
+        graph_exchange_order=order,
         expert_parallel=True,
     )
     candidate = replace(
-        make_graph_candidate(mode="dummy", rows=(4,)), eager_padded_tokens=None
+        make_graph_candidate(mode="dummy", rows=rows), eager_padded_tokens=None
     )
     query = HcclPlanMessage(
         "GRAPH_QUERY", transaction_id="ep-graph", graph_candidate=candidate
@@ -171,12 +207,16 @@ def test_ep_graph_fallback_uses_real_counts_when_coordinator_is_idle():
         "ep-graph", candidate, (HcclGraphReport("missing"), HcclGraphReport("ready"))
     )
     assert decision.phase == "eager" and decision.padded_tokens is None
-    stage = HcclStageLayout(0, (0, 2, 0, 1), (0, 3, 1, 2), 4)
-    plan = HcclParentPlan("ep-graph", (0,), (stage,), graph_execution=decision)
+    stages = (HcclStageLayout(0, (0, 2, 0, 1), (0, 3, 1, 2), 4),)
+    if len(rows) == 2:
+        stages += (HcclStageLayout(1, (0, 0, 3, 0), (0, 1, 4, 0), 4),)
+    plan = HcclParentPlan("ep-graph", (0,), stages, graph_execution=decision)
     plan.validate(cap)
     forward = HcclPlanMessage("FORWARD", plan=plan)
     assert decode_hccl_plan_message(encode_hccl_plan_message(forward)) == forward
-    assert stage.ffn_padded_tokens == (1, 3, 1, 2)
+    assert tuple(stage.ffn_padded_tokens for stage in stages) == (
+        ((1, 3, 1, 2),) if len(rows) == 1 else ((1, 3, 1, 2), (1, 1, 4, 1))
+    )
     non_ep = replace(cap, expert_parallel=False, native_tp_size=4)
     with pytest.raises(ValueError, match="requires negotiated EP"):
         plan.validate(non_ep)

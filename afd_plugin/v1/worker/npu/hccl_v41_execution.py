@@ -9,8 +9,9 @@ and Engram retirement lifecycle; no production feature guard is opened here.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy
+from functools import partial
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +44,8 @@ from afd_plugin.model_executor.models.npu.deepseek_v41_staged import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
         AFDNPUAttentionModelRunnerV2,
     )
@@ -150,8 +153,22 @@ class HcclV41Execution:
             progress=self.progress,
         )
 
+    def _has_chunked_prefill(self, scheduler_output: SchedulerOutput) -> bool:
+        """Read the single request's state after native request registration."""
+        request_id, scheduled = next(iter(scheduler_output.num_scheduled_tokens.items()))
+        states = self.owner.req_states
+        index = states.req_id_to_index[request_id]
+        total = int(states.prefill_len.np[index])
+        computed = int(states.num_computed_prefill_tokens[index])
+        return computed < total and (computed > 0 or scheduled < total)
+
     @contextmanager
-    def scope(self, *, manage_dispatch: bool = True) -> Iterator[None]:
+    def scope(
+        self,
+        *,
+        manage_dispatch: bool = True,
+        scheduler_output: SchedulerOutput | None = None,
+    ) -> Iterator[None]:
         """Own eager preparation; an outer graph selector may own dispatch.
 
         ``manage_dispatch=False`` keeps the already selected native descriptor
@@ -216,12 +233,30 @@ class HcclV41Execution:
                 runner.prepare = MethodType(prepare, runner)
                 if self.diagnostics is not None:
                     runner.diagnostic_binding = self.diagnostics
-            # This existing scope applies native thresholds locally at DP1;
-            # its implementation is independent of connector selection.
+            dispatch: AbstractContextManager[None] = nullcontext()
+            if runner is not None and manage_dispatch:
+                config = self.owner.vllm_config
+                speculative = config.speculative_config
+                # A5 showed a numerical regression when splitting the chunks
+                # of a single DSpark prefill. The native DP vote keeps each
+                # chunk in one stage and leaves U2 available for decode.
+                protect_prefill = (
+                    self.mode == "target"
+                    and config.parallel_config.enable_expert_parallel
+                    and config.kv_transfer_config is None
+                    and speculative is not None
+                    and speculative.use_dspark()
+                )
+                keep_chunked_prefill = (
+                    partial(self._has_chunked_prefill, scheduler_output)
+                    if protect_prefill and scheduler_output is not None
+                    else None
+                )
+                dispatch = use_async_cam_dbo_dispatch(
+                    keep_chunked_prefill=keep_chunked_prefill
+                )
             with (
-                use_async_cam_dbo_dispatch()
-                if runner is not None and manage_dispatch
-                else nullcontext(),
+                dispatch,
                 use_afd_metadata_provider(self.install_context),
             ):
                 yield

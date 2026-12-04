@@ -75,7 +75,7 @@ def make_graph_stage_bank(
         expert_parallel_size or native_tp_size,
         expert_parallel_size or native_tp_size,
         native_tp_size,
-        max_stages=1 if expert_parallel_size else 2,
+        max_stages=len(rows) if expert_parallel_size else 2,
         local_counts_version=1,
         graph_execution_version=1,
         graph_exchange_order=exchange_order,

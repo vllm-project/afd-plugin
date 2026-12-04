@@ -16,6 +16,7 @@ pytest.importorskip("vllm_ascend")
 
 from afd_plugin.connectors.npu import hccl_eager_pipeline as owner_module
 from afd_plugin.connectors.npu import hccl_staged_transport as transport_module
+from afd_plugin.distributed.hccl import HcclStageLayout
 from afd_plugin.v1.worker.npu import hccl_v41_ffn_eager as consumer_module
 from afd_plugin.v1.worker.npu.ffn_model_runner import AFDNPUFFNModelRunner
 from tests.unit.fakes.hccl import ROUTER_DELTA_SCALE
@@ -115,6 +116,46 @@ def test_ffn_diagnostics_order_received_loan_native_compute_and_posted_output(ca
     assert diagnostics.recorder.events[-1] == "parent_finish_returned"
     assert "device_sync" not in diagnostics.recorder.events
     assert case.owner.finished and len(case.model.observations) == 4
+
+
+@pytest.mark.parametrize("role_rank", range(4))
+def test_ep_ffn_keeps_layer_stage_order_with_rank_local_padding(monkeypatch, role_rank):
+    stages = (
+        HcclStageLayout(0, (2, 0, 1, 0), (2, 0, 3, 0), 4),
+        HcclStageLayout(1, (0, 1, 0, 0), (0, 4, 0, 0), 4),
+    )
+    case = make_ffn_eager_case(
+        monkeypatch,
+        owner_module,
+        transport_module,
+        consumer_module,
+        AFDNPUFFNModelRunner,
+        role_rank=role_rank,
+        ep_stages=stages,
+    )
+
+    run(case)
+
+    assert [(entry["layer"], entry["stage"]) for entry in case.model.observations] == [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+    ]
+    for entry in case.model.observations:
+        peer = stages[entry["stage"]].for_ffn(role_rank)[0]
+        assert entry["ids"].numel() == peer.padded_tokens
+        assert not entry["ids"][peer.valid_tokens :].any()
+        packet = case.pair.backend.packets[
+            entry["stage"], role_rank, peer.attention_world_rank
+        ].popleft()
+        torch.testing.assert_close(packet, entry["output"], rtol=0, atol=0)
+    assert case.transport.plan is None
+    assert [
+        message.kind
+        for direction, _, _, message in case.transport.transcript
+        if direction == "send"
+    ] == ["ACCEPT", "COMPLETE"]
 
 
 @pytest.mark.parametrize("boundary", ["transaction", "rank", "actual_streams"])

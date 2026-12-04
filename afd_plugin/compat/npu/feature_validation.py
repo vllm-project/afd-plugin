@@ -59,7 +59,6 @@ V41_FUNCTIONAL_MAX_SEQUENCES = 2
 V41_FUNCTIONAL_MAX_SPECULATIVE_TOKENS = 2
 V41_FULL_QUALIFICATION_ENV = "AFD_DSV41_FULL_QUALIFICATION"
 V41_FULL_MAX_SEQUENCES = 2
-V41_EP_QUALIFICATION_ROLE_SIZE = 4
 
 
 def _validate_v41_eager_qualification(
@@ -68,9 +67,9 @@ def _validate_v41_eager_qualification(
     """Admit one explicit hardware qualification candidate, not model support.
 
     Keep the ordinary connector validator in charge of text/BF16/V2, native
-    rank pairing or TP1/DP/EP, F gate and execution restrictions. This narrower
-    candidate adds a fixed topology, real weight loading and A-owned host
-    Engram, using native DP sharing for EP. Worker validation still runs later.
+    rank pairing or TP1/DP/EP, F gate and execution restrictions. This candidate
+    adds real weight loading and A-owned host Engram, using native DP sharing
+    for EP. Worker validation still runs later.
     """
     # Worker/backend isolation: the HCCL validator imports torch and native
     # compilation enums. Unsupported/default V4.1 stays CPU-importable.
@@ -119,14 +118,11 @@ def _validate_v41_eager_qualification(
         )
     else:
         validate_hccl_runtime(vllm_config, afd_config, role_rank=parallel.rank)
-    if ep and (
-        afd_config.num_attention_ranks != V41_EP_QUALIFICATION_ROLE_SIZE
-        or afd_config.num_ffn_ranks != V41_EP_QUALIFICATION_ROLE_SIZE
-    ):
-        raise ValueError("V4.1 EP qualification requires A4/F4 with native TP1/DP4")
     if not ep and parallel.tensor_parallel_size != V41_EAGER_QUALIFICATION_TP_SIZE:
         raise ValueError("V4.1 eager qualification requires A4/F4 with native TP4")
     model = vllm_config.model_config
+    if ep and model.hf_text_config.n_routed_experts % parallel.data_parallel_size:
+        raise ValueError("V4.1 routed experts must divide evenly across EP ranks")
     # The connector validator owns text admission. Native language-only V4.1
     # retains MultiModalConfig, so is_multimodal_model is still True even when
     # its vision path is disabled by multimodal_config.language_model_only.

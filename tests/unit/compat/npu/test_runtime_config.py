@@ -48,6 +48,14 @@ def ep_pd_source():
     return source
 
 
+def test_native_ep_dspark_producer_passes_attested_pd_validation(ep_pd_source):
+    ep_pd_source.additional_config.pop("afd")
+    ep_pd_source.kv_transfer_config.kv_role = "kv_producer"
+    before = deepcopy(ep_pd_source)
+    validate_deepseek_v41_pd(ep_pd_source)
+    assert ep_pd_source == before
+
+
 @pytest.mark.parametrize("steps", [None, 1, 2])
 @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
 def test_ep_pd_preserves_original_target_across_ffn_isolation(

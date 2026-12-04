@@ -398,9 +398,12 @@ def test_foreign_pipeline_bank_is_rejected_before_any_ffn_wire(monkeypatch):
 @pytest.mark.parametrize(
     "rows,valid", [((3, 2), (2, 0)), ((0, 2), (0, 0)), ((3, 0), (1, 0))]
 )
-@pytest.mark.parametrize("tp,rank", [(1, 0), (2, 0), (2, 1)])
+@pytest.mark.parametrize(
+    "tp,rank,ep_size",
+    [(1, 0, None), (2, 0, None), (2, 1, None), (1, 0, 4), (1, 3, 4)],
+)
 def test_cross_layer_native_moe_compute_order_and_each_peer_output_are_preserved(
-    monkeypatch, rows, valid, tp, rank
+    monkeypatch, rows, valid, tp, rank, ep_size
 ):
     case = make_ffn_graph_case(
         rows=rows,
@@ -409,6 +412,7 @@ def test_cross_layer_native_moe_compute_order_and_each_peer_output_are_preserved
         reuse_workspace=True,
         native_tp_size=tp,
         role_rank=rank,
+        expert_parallel_size=ep_size,
         exchange_order="cross_layer_v1",
         pipeline_factory=lambda bank: (
             attach_pipeline(monkeypatch, pipeline_module, bank).pipeline

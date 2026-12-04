@@ -165,6 +165,7 @@ def make_eager_pair(
     valid=None,
     tp=1,
     mode="target",
+    ep_stages=(),
 ):
     runtime = EagerHostRuntime()
     host_torch, backend = EagerHostTorch(runtime), EagerHostBackend(runtime)
@@ -172,17 +173,26 @@ def make_eager_pair(
         monkeypatch.setattr(module, "torch", host_torch)
         monkeypatch.setattr(module, "dist", backend)
         monkeypatch.setattr(module, "use_npu_current_stream", runtime.stream)
-    caps = HcclPlanCapabilities(4, 32, max(1, *rows), layers, tp, tp, tp)
+    role_size = ep_stages[0].ffn_size if ep_stages else tp
     valid = rows if valid is None else valid
-    plan = HcclParentPlan(
-        "eager-ticket-parent",
-        layers,
-        tuple(
-            HcclStageLayout(i, (v,) * tp, (p,) * tp, tp, tp)
-            for i, (v, p) in enumerate(zip(valid, rows, strict=True))
-        ),
-        mode,
+    stages = ep_stages or tuple(
+        HcclStageLayout(i, (v,) * tp, (p,) * tp, tp, tp)
+        for i, (v, p) in enumerate(zip(valid, rows, strict=True))
     )
+    max_tokens = max(1, *(max(stage.ffn_padded_tokens) for stage in stages))
+    caps = HcclPlanCapabilities(
+        4,
+        32,
+        max_tokens,
+        layers,
+        role_size,
+        role_size,
+        tp,
+        local_counts_version=int(bool(ep_stages)),
+        eager_pipeline_version=int(bool(ep_stages)),
+        expert_parallel=bool(ep_stages),
+    )
+    plan = HcclParentPlan("eager-ticket-parent", layers, stages, mode)
     incoming = {
         rank: [
             HcclPlanMessage(
@@ -195,8 +205,8 @@ def make_eager_pair(
                 "COMPLETE", transaction_id=plan.transaction_id, plan_digest=plan.digest
             ),
         ]
-        for rank in range(2 * tp)
-        if rank != tp
+        for rank in range(2 * role_size)
+        if rank != role_size
     }
     attention = ScriptedStagedControlPeer("attention", 0, caps, incoming)
     ffn = ScriptedStagedControlPeer(
@@ -204,13 +214,13 @@ def make_eager_pair(
         0,
         caps,
         {
-            tp: [
+            role_size: [
                 HcclPlanMessage("FORWARD", plan=plan),
                 HcclPlanMessage(
                     "ACCEPT",
                     transaction_id=plan.transaction_id,
                     plan_digest=plan.digest,
-                    world_rank=tp,
+                    world_rank=role_size,
                 ),
                 HcclPlanMessage(
                     "COMPLETE",

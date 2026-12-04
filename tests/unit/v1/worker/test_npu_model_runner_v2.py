@@ -1053,6 +1053,47 @@ def test_scope_restores_native_bindings_after_failure():
     assert patches.ubatch_utils.create_sm_control_context is sm_control
 
 
+@pytest.mark.parametrize(
+    "requests,query_width,keep_chunk,expected",
+    [(1, 95, True, 1), (1, 2, False, 2), (2, 95, True, 2), (1, 95, None, 2)],
+)
+def test_single_request_prefill_vote_preserves_decode_ubatching(
+    monkeypatch, requests, query_width, keep_chunk, expected
+):
+    from vllm.v1.worker.dp_utils import skip_dp_coordination
+
+    parallel = SimpleNamespace(
+        use_ubatching=True,
+        enable_dbo=True,
+        num_ubatches=2,
+        dbo_decode_token_threshold=2,
+        dbo_prefill_token_threshold=2,
+    )
+    monkeypatch.setattr(
+        dp_utils, "get_dp_group", lambda: SimpleNamespace(cpu_group=None)
+    )
+    with (
+        skip_dp_coordination(),
+        patches.use_async_cam_dbo_dispatch(
+            keep_chunked_prefill=None if keep_chunk is None else lambda: keep_chunk
+        ),
+    ):
+        descriptor, _ = native_v2.dispatch_cg_and_sync_dp(
+            None,
+            requests,
+            requests * query_width,
+            query_width if query_width == 2 else None,
+            2,
+            0,
+            max_query_len=query_width,
+            need_eager=True,
+            parallel_config=parallel,
+            allow_ubatching=True,
+            uniform_decode=query_width == 2,
+        )
+    assert descriptor.num_ubatches == expected
+
+
 @pytest.mark.parametrize("dp_size", [1, 2])
 @pytest.mark.parametrize("tokens,threshold,expected", [(1, 2, 1), (7, 2, 2), (7, 8, 1)])
 def test_async_dbo_dispatch_preserves_thresholds_and_falls_back_locally(

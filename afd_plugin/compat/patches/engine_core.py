@@ -354,6 +354,7 @@ def shutdown(self):
 # even though FFN daemons do not own request KV blocks.
 # Patch functionality: returns a minimal KV-cache-shaped result for AFD FFN
 # configs while preserving upstream KV cache initialization for non-AFD configs.
+# DSpark PD also retains the per-layer worker schema for scheduler tickets.
 # Signature: matches upstream; no added parameters.
 @core_module.instrument(span_name="Prepare model")
 def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -450,6 +451,23 @@ def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
     scheduler_kv_cache_config = core_module.generate_scheduler_kv_cache_config(
         kv_cache_configs
     )
+    # ### PATCH START: keep the DSpark PD worker schema at the scheduler seam
+    if (
+        vllm_config.device_config.device_type == "npu"
+        and vllm_config.kv_transfer_config is not None
+    ):
+        from afd_plugin.compat.npu.runtime_config import uses_deepseek_v41_dspark_pd
+
+        if uses_deepseek_v41_dspark_pd(vllm_config):
+            from afd_plugin.compat.npu.dspark_pd import draft_schema_digest
+
+            # The scheduler's representative spec loses per-layer details.
+            # Bind the ticket to the same full schema the workers register.
+            schemas = {draft_schema_digest(vllm_config, cfg) for cfg in kv_cache_configs}
+            if len(schemas) != 1:
+                raise ValueError("DSpark PD requires one worker KV schema per engine")
+            scheduler_kv_cache_config.afd_dspark_schema_digest = schemas.pop()
+    # ### PATCH END: keep the DSpark PD worker schema at the scheduler seam
     vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
     kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
     if kv_cache_groups:
