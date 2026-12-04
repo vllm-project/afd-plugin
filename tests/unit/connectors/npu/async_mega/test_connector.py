@@ -135,7 +135,7 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
         def query(self):
             return False
 
-    connector.lane.completion = _PendingEvent()
+    connector.lane.stream = SimpleNamespace(record_event=_PendingEvent)
 
     with pytest.raises(RuntimeError, match="retain resources"):
         connector.close()

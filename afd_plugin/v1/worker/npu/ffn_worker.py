@@ -230,9 +230,7 @@ class AFDNPUFFNWorker(NPUWorker):
             return
 
         if isinstance(self.model_runner, MegaNPUFFNModelRunner):
-            # The fused operator waits for the next ready ubatch and keeps one
-            # shared stream and one completion event, so the driver must
-            # not add a per-step device fence.
+            # The connector bounds submissions on its shared FFN stream.
             while not event.is_set():
                 self.model_runner.execute_connector_driven_step()
             return
