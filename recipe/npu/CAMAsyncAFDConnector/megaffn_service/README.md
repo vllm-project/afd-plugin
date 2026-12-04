@@ -1,10 +1,16 @@
-# CANN 9.3：AFD + MegaFFN 真实三层精度验证入口
+# Experimental Harness：CANN 9.3 AFD + MegaFFN 真实三层精度验证
 
-本配方启动完整的 vLLM 1A1F 服务。真实 DeepSeek-V4 前三层、每层 256 专家，
-Packed MXFP4→MXFP8 精确展开，保留 E8M0 Scale，SwiGLU Limit=10。
-**A/F 使用 Unix Socket 插桩（含 D2H/H2D）；F 的 DR/CS 使用 local-GM 测试节点。**
-Attention、Router、权重加载、Quant、GMM 和 Persistent 执行均为真实实现。
-这不是正式跨卡通信验收，也不是端到端性能基线。
+> **仅用于实验验证，不是正式 CAM 跨卡通信验收或生产通信性能基线。**
+> A/F 使用 Unix Socket 插桩（含 D2H/H2D）；F 侧 DR/CS 使用 local-GM 测试节点。
+> 正式 `CAMAsyncAFDConnector` 尚未实现 MegaFFN Binding，不使用测试绑定时，
+> 显式启用 MegaFFN 会在启动协商中报错，不会回退到 Native。
+
+在上述测试传输下，vLLM Server（Serve）和独立 FaaS 两条测试路径均已跑通。
+它们验证了真实 DeepSeek-V4 前三层（每层 256 专家）的 MXFP4 权重加载及 NPU 模型计算：
+vLLM 模型加载与专家权重转换、MegaFFN WeightBank、Persistent Service Graph，以及
+Attention、Router、Quant、GMM 均为真实实现。Packed MXFP4→MXFP8 精确展开，
+保留 E8M0 Scale，SwiGLU Limit=10。
+**HTTP 200 只证明请求成功返回，不等同于数值精度验收；精度需按下文独立比对。**
 
 ## 系统架构与接入位置
 
@@ -55,8 +61,8 @@ flowchart TB
   Runner 不持有按后端分支的代码。
 - `afd_plugin/v1/worker/npu/async_ffn_model_runner.py`：MegaFFN 后端构建发生在
   `initialize_afd_connector()` 的启动协商 try 内、正式 Connector 初始化之前；
-  构建失败作为 `FFNGraphPlan.executor_error` 协商给 A 侧 fail fast，
-  不再让 A 侧等待 rendezvous 超时；失败时保留已建资源用于诊断。
+  A/F 均进入 Store rendezvous 后，构建失败通过 `FFNGraphPlan.executor_error`
+  传给 A 侧，双方在创建 HCCL 进程组前退出；失败时保留已建资源用于诊断。
   `execute_connector_driven_step()` 提交完整事务；不在图外重复 DR/CS。
 - vLLM Serve 走同一条共享装配链：`ffn_compute_backend` 同时覆盖 native 与
   mega_ffn；FaaS 独立约束（见下），不与 Serve 共享准入结论。
@@ -70,8 +76,9 @@ flowchart TB
   权重转换/专家池及 Persistent 生命周期。跨 epoch 复用同一图和权重。
 - FaaS 边界：`afd_plugin/ffn_faas/platforms/npu/model.py` 复用同一 bundle
   生产者导出已加载专家，但 ModelSlim V4 为 W4A8 动态量化布局，生产者
-  显式拒绝并报格式错误，因此 FaaS 当前仅保留 native layered 执行器；
-  修复 bundle 导出接口结构不等于宣布 FaaS W4A8 已支持 MegaFFN。
+  显式拒绝并报格式错误，因此 ModelSlim V4 FaaS 仍使用 native layered 执行器。
+  本配方跑通的是独立 FaaS 的 MXFP4/E8M0 + MegaFFN 测试路径，不代表 FaaS W4A8
+  已支持 MegaFFN。
 - 本配方仍由 Host 每事务调用 `submit_service()` 并等待完成，
   不宣称 Device 永久自主接单，不使用 TopK=1 伪路由。
   实卡回归均使用 Socket/local-GM 插桩，不属于正式跨卡通信验收。

@@ -9,6 +9,7 @@
 import json
 import sys
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -1508,6 +1509,103 @@ def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeyp
     assert runner.compute_backend.signature is None
     with pytest.raises(RuntimeError, match="startup retains resources"):
         runner.shutdown()
+
+
+@pytest.mark.parametrize("device_type", ["A3", "A5"])
+def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
+    modules, monkeypatch, device_type
+):
+    group, cam, runtime = modules
+    backend_module = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    events = []
+    fake_megaffn_service(monkeypatch, events)
+    ops = sys.modules["afd_plugin.compat.npu.ops"]
+    monkeypatch.setattr(
+        ops, "uses_afd_async_registered_buffers", lambda: device_type == "A5"
+    )
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = device_type
+    monkeypatch.setattr(cam, "cam_receive_capacity", lambda: 32)
+    monkeypatch.setattr(cam, "create_hccl_process_group_options", lambda size: size)
+
+    store = MemoryStore()
+    monkeypatch.setattr(
+        group, "rendezvous",
+        lambda method, rank, world_size, **kw: iter([(store, rank, world_size)]),
+    )
+    monkeypatch.setattr(group, "PrefixStore", lambda name, backend: backend)
+    create_group = Mock(side_effect=AssertionError("unexpected HCCL group creation"))
+    monkeypatch.setattr(group, "_new_process_group_helper", create_group)
+
+    peers = []
+    for role in ("attention", "ffn"):
+        config = npu_vllm_config(
+            role=role,
+            connector="CAMAsyncAFDConnector",
+            async_dp=True,
+            compute_gate_on_attention=True,
+            extra_config={"dynamicQuant": 0 if device_type == "A5" else 1},
+        )
+        config.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+        config.model_config.dtype = cam.torch.bfloat16
+        config.model_config.hf_config.hidden_size = 64
+        config.model_config.hf_config.n_routed_experts = 2
+        peers.append(cam.CAMAsyncAFDConnector(0, 0, config, parse_afd_config(config), 0))
+    attention, ffn = peers
+    assert (attention.world_rank, ffn.world_rank) == (0, 1)
+    session_type = cam.RegisteredBufferSession if device_type == "A5" else cam.PushCAMSession
+    assert all(isinstance(peer.ffn_session(), session_type) for peer in peers)
+    device = SimpleNamespace(type="npu", index=0)
+    runner = runtime.AsyncNPUFFNModelRunner(ffn.vllm_config, device, ffn)
+    runner.attach_model(service_model(device), parameter_bytes=0)
+
+    # Bound Store polling even if a regression forgets to publish a plan/error.
+    # Use a common join deadline with no executor context that can wait forever.
+    deadline = time.monotonic() + 3
+    check = store.check
+
+    def bounded_check(keys):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test Store deadline expired")
+        return check(keys)
+
+    monkeypatch.setattr(store, "check", bounded_check)
+    errors = {}
+
+    def initialize(role, start):
+        try:
+            start()
+        except BaseException as exc:
+            errors[role] = exc
+
+    threads = [
+        threading.Thread(target=initialize, args=(role, start), daemon=True)
+        for role, start in (
+            ("attention", attention.init_afd_connector),
+            ("ffn", runner.initialize_afd_connector),
+        )
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=max(0, deadline + 1 - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads), "A/F startup did not exit"
+
+    reason = "CAM MegaFFN service communication binding is not available"
+    assert set(errors) == {"attention", "ffn"}
+    for error in errors.values():
+        assert isinstance(error, (ValueError, RuntimeError))
+        assert reason in str(error)
+    nonce = store.get("ffn_graph/nonce").decode()
+    ffn_plan = json.loads(store.get(f"ffn_graph/{nonce}/plan/1"))["ffn"]
+    assert ffn_plan["executor_error"] == reason
+    assert ffn.graph_startup.plan.executor_error == reason
+    assert isinstance(runner._startup_error, NotImplementedError)
+    assert type(runner.compute_backend) is backend_module.MegaFFNServiceBackend
+    assert runner.compute_backend.signature is None
+    assert runner.compute_backend.service is None
+    assert events == []
+    assert all(not peer.is_initialized and peer.cam_pg is None for peer in peers)
+    create_group.assert_not_called()
 
 
 def test_service_drain_epoch_does_not_fence_persistent_daemon(
