@@ -9,9 +9,10 @@ for provisioning, resources and completion handling.
 
 ## Entry and ownership
 
-The ten existing GPU entries are unchanged: four DeepSeek-V2-Lite
-scenario/layout pairs and six Qwen3 MoE DeepEP M2N pairs. Their pytest
-entrypoints call `model_multi_pod_command()` and `run_case_entry()`:
+The 16 GPU entries are four DeepSeek-V2-Lite scenario/layout pairs and twelve
+Qwen3 MoE DeepEP M2N pairs, six of them with the FFN role on the standalone FFN
+service. Their pytest entrypoints call `model_multi_pod_command()` and
+`run_case_entry()`:
 
 ```text
 models/<model>/test_*_multi_pod.py
@@ -65,6 +66,13 @@ or `AFD_E2E_DEVICES` can bind that list explicitly; otherwise the GPU CLI uses
 inherited `CUDA_VISIBLE_DEVICES`, or the pod's local ordinal list when unset.
 The service launcher partitions that list by role.
 
+A Case with `Deployment.ffn_service` starts one `torchrun` node of the
+standalone FFN service on each pod holding FFN ranks, with one process per
+local FFN rank. `--nnodes` counts those pods and `--node-rank` is this pod's
+position among them, so the F ranks keep pod order. The first of them is the
+`torchrun` master and, as the pod holding FFN rank 0, the M2N rendezvous host.
+Each pod's service ranks report on consecutive status ports by local rank.
+
 Address resolution uses, in order:
 
 1. `--pod-addresses` or `AFD_E2E_POD_ADDRESSES`;
@@ -95,9 +103,14 @@ for its isolated pod environment; it does not clean up another run's resources.
 6. Pass the verdict barrier and check local liveness once more.
 7. Pass the teardown barrier before stopping any local role. It intentionally
    omits liveness polling: a peer may now legitimately start shutting down.
-8. Clean up this pod's owned process groups, reap leaders and join log readers.
-9. Non-master pods publish departure after their last store access. Pod 0 waits
-   for departures with a bounded grace period, then releases the store.
+8. FFN service Cases stop the service as on one host. Each pod sends `/stop` to
+   its own service ranks, and all pods pass the `ffn-service-stop` barrier.
+   Each pod then stops its Attention and requires its service launcher to exit
+   0, with every local rank's status file reporting released resources.
+9. Clean up this pod's owned process groups, reap leaders and join log readers.
+10. Non-master pods publish departure after their last store access. Pod 0 waits
+    for departures with a bounded grace period, which also covers an FFN
+    service's stop timeout, then releases the store.
 
 Barrier and verdict waits poll peer aborts and local liveness. A local failure
 publishes an abort so peers waiting on coordination can unwind. Cleanup uses
@@ -121,9 +134,10 @@ Migration preserves existing GPU multi-pod acceptance:
 | Qwen3 DeepEP M2N | 100 GSM8K samples; DBO concurrency 12 | 0.27 | None |
 
 These Cases explicitly declare no execution checks. Accuracy, local service
-liveness, peer coordination and cleanup are checked; graph/DBO/Hash execution
-across pods is not proved. The executor rejects a Case requesting unsupported
-cross-pod execution checks instead of silently dropping them.
+liveness, peer coordination and cleanup are checked, plus the clean stop of an
+FFN service; graph/DBO/Hash execution across pods is not proved. The executor
+rejects a Case requesting unsupported cross-pod execution checks instead of
+silently dropping them.
 
 Each pod writes role logs and `run.json` under its output directory. The
 evaluator writes task artifacts under the phase directory (currently
