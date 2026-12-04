@@ -138,9 +138,14 @@ def test_shared_rows_tile_the_batch_exactly_once(num_tokens, ffn_size):
 
 @pytest.mark.parametrize(
     "raw",
-    [None, {}, {"ring_depth": 4}, {"attn_ranks_per_dp": 2, "recv_poll_timeout_ms": 80}],
+    [
+        None,
+        {},
+        {"ring_depth": 4, "reply_timeout_s": 600},
+        {"attn_ranks_per_dp": 2, "recv_poll_timeout_ms": 80},
+    ],
 )
-def test_connector_configuration_round_trips_explicit_ring_intent(raw):
+def test_connector_configuration_round_trips(raw):
     config = GpuAsyncExtraInfo.from_mapping(raw)
     assert GpuAsyncExtraInfo.from_mapping(config.to_mapping()) == config
 
@@ -152,8 +157,14 @@ def test_connector_configuration_round_trips_explicit_ring_intent(raw):
         {"attn_ranks_per_dp": -1},
         {"recv_poll_timeout_ms": False},
         {"old_split": True},
+        {"reply_timeout_s": 0},
     ],
 )
 def test_invalid_connector_configuration_is_rejected(raw):
     with pytest.raises((ValueError, TypeError)):
         GpuAsyncExtraInfo.from_mapping(raw)
+
+
+def test_stop_budget_covers_final_receive_and_configured_drain():
+    options = GpuAsyncExtraInfo.from_mapping({"recv_poll_timeout_ms": 3000})
+    assert options.stop_timeout_s(600) > 603

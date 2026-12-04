@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers import fused_moe
+from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
@@ -95,8 +96,8 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
     # which skips attention on padding-only DBO stages. vLLM's own decoder-layer
     # forward then runs unchanged.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(
         self,
         vllm_config,
@@ -280,8 +281,8 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
     # for AFD DP>1 layouts, which the synchronous AFD boundary does not
     # support).
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: validate the deliberately narrow first release.
         nn.Module.__init__(self)
@@ -296,7 +297,7 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
             raise RuntimeError(
                 "AFD DeepSeek-V4 does not support compute_gate_on_attention",
             )
-        # Speculative decoding is allowed: Attention keeps the MTP hidden states.
+        # Attention owns any MTP hidden-state buffer required by the drafter.
         reject_unsupported_features(vllm_config, "DeepSeek-V4", "LoRA")
         # ### PATCH END
 
@@ -386,13 +387,10 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
             self.hc_head_base = None
             self.hc_head_scale = None
         spec_config = vllm_config.speculative_config
-        needs_mtp_hidden_states = spec_config is not None and (
-            spec_config.use_eagle() or spec_config.uses_draft_model()
-        )
         if (
             self.afd_config.role == "attention"
             and native.get_pp_group().is_last_rank
-            and needs_mtp_hidden_states
+            and needs_mtp_hidden_buffer(spec_config)
         ):
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
