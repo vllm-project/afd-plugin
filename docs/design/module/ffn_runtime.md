@@ -555,7 +555,15 @@ for, failing closed on monolithic or unvalidated kernels. It passes the
 experts' `ExpertsSpec` and the MoE layer indices to the connector's collective
 `init_afd_connector()`, then reserves the kernels' workspaces for the
 connector's `max_received_rows`, once, shared by every layer and micro-batch,
-so CUDA-graph capture never allocates them. For each MoE layer and stage, in
+so CUDA-graph capture never allocates them. When every layer is block-FP8
+DeepGEMM with plain SiLU on SM90, the spec asks for DeepGEMM's M alignment
+(128): with `receive_layout: expert` the transport then starts each expert's
+rows at that alignment and the experts run vLLM's grouped DeepGEMM on the
+receive buffer in place (GEMM, SiLU-mul with FP8 requant, GEMM, the routing
+weight folded into the second GEMM's fp32 input scales) instead of
+`DeepGemmExperts.apply`'s permute and gather. Other kernels ask for no
+alignment and run `apply`. This path is temporary until the supported vLLM
+takes producer expert ends in `DeepGemmExperts.apply` (vLLM PR 71667). For each MoE layer and stage, in
 Attention's order, it receives the routed rows, runs
 `connector.run_experts(payload, experts.layer(i))`, which calls vLLM's kernel
 on the rows, and sends the weighted rows back; at the end of the step it calls
