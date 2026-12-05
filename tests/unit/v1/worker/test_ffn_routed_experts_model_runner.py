@@ -194,7 +194,13 @@ def test_constructor_rejects_connectors_without_routed_rows(monkeypatch):
         )
 
 
-def _routed_experts(*, fp8: bool, use_ep: bool = True, backend: str = "TRITON"):
+def _routed_experts(
+    *,
+    fp8: bool,
+    use_ep: bool = True,
+    backend: str = "TRITON",
+    swiglu_limit: float | None = None,
+):
     num_experts = 2
     dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
     selected = SimpleNamespace(name=backend)
@@ -204,6 +210,7 @@ def _routed_experts(*, fp8: bool, use_ep: bool = True, backend: str = "TRITON"):
             if fp8
             else SimpleNamespace(unquantized_backend=selected)
         ),
+        swiglu_limit=swiglu_limit,
         w13_weight=torch.nn.Parameter(
             torch.zeros(num_experts, 2 * INTERMEDIATE, HIDDEN, dtype=dtype),
             requires_grad=False,
@@ -272,6 +279,14 @@ def test_local_experts_reject_backends_that_reorder_weights(fp8, backend):
     """
     with pytest.raises(RuntimeError, match="moe-backend triton"):
         local_experts_from_vllm(_routed_experts(fp8=fp8, backend=backend))
+
+
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_local_experts_reject_a_swiglu_limit(fp8):
+    """Why: the executor runs SiLU-and-mul without a clamp, so experts with a
+    ``swiglu_limit`` (DeepSeek-V4) would run with no error and wrong outputs."""
+    with pytest.raises(RuntimeError, match="swiglu_limit=10.0"):
+        local_experts_from_vllm(_routed_experts(fp8=fp8, swiglu_limit=10.0))
 
 
 def _kernel_config(moe_backend: str) -> SimpleNamespace:

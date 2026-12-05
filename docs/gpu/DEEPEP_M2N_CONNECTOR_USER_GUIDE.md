@@ -31,6 +31,9 @@ Supported models:
   them, with replicated weights, on the token slice it dispatches.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
+- DeepSeek-V4 (`DeepseekV4ForCausalLM`), Attention side only, at Attention
+  TP 1. Attention runs the gate and the shared experts; the FFN rejects V4's
+  MXFP4 experts and SwiGLU clamp at startup.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 

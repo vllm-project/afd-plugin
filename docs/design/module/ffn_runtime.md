@@ -312,6 +312,9 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
   in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V4 over DeepEP M2N.** Validation admits it and Attention routes
+  it, but the FFN refuses V4's experts at load (MXFP4 weights, SwiGLU clamp),
+  so Attention fails at the handshake timeout. No recipe or case runs it.
 
 ## Initialization and empty KV cache
 
@@ -545,9 +548,11 @@ each MoE layer and stage, in Attention's order, it receives the routed rows,
 runs `connector.run_experts()`, and sends the weighted rows back; at the end
 of the step it calls `connector.synchronize_lanes()`. vLLM's MoE forward never
 runs on this runner. FFN runs only routed experts: models that support dense
-layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6) execute them
-on Attention, while Qwen3 MoE rejects models with dense layers or shared
-experts.
+layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6,
+DeepSeek-V4) execute them on Attention, while Qwen3 MoE rejects models with
+dense layers or shared experts. The executor runs SiLU-and-mul without a
+clamp, so the runner refuses experts that set `swiglu_limit`, such as
+DeepSeek-V4's, at load.
 
 ## Role-aware model loading
 

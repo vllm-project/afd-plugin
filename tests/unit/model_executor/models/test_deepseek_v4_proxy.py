@@ -13,7 +13,11 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.layers.fused_moe.runner import (  # noqa: E402
+    moe_runner as native_moe_runner,
+)
 
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
 from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
@@ -21,6 +25,7 @@ from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 HIDDEN_SIZE = 8
 HASH_LAYER, GATED_LAYER = 0, 1
+ROUTED_SCALING_FACTOR = 1.5
 
 
 class _FakeAttention(nn.Module):
@@ -28,7 +33,9 @@ class _FakeAttention(nn.Module):
         super().__init__()
 
 
-def _attention_layer(monkeypatch, layer_idx: int):
+def _attention_layer(
+    monkeypatch, layer_idx: int, *, connector: str = "P2pNcclAFDConnector"
+):
     """An Attention-role decoder layer around vLLM's real ``DeepseekV4MoE``."""
     hf_config = SimpleNamespace(
         hidden_size=HIDDEN_SIZE,
@@ -38,7 +45,7 @@ def _attention_layer(monkeypatch, layer_idx: int):
         n_shared_experts=1,
         vocab_size=32,
         hidden_act="silu",
-        routed_scaling_factor=1.5,
+        routed_scaling_factor=ROUTED_SCALING_FACTOR,
         scoring_func="sqrtsoftplus",
         topk_method="noaux_tc",
         swiglu_limit=10.0,
@@ -49,7 +56,11 @@ def _attention_layer(monkeypatch, layer_idx: int):
         hc_sinkhorn_iters=3,
         hc_eps=1e-6,
     )
-    config = attention_moe_vllm_config(hf_config=hf_config)
+    config = attention_moe_vllm_config(
+        connector=connector,
+        compute_gate_on_attention=connector == DEEPEP_M2N_CONNECTOR,
+        hf_config=hf_config,
+    )
     native = adapter.native
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
     # The native block builds its gate and shared experts before AFD drops them.
@@ -144,6 +155,114 @@ def test_v4_attention_moe_block_requires_input_ids_before_sending(
     assert events == []
 
 
+@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
+def test_v4_m2n_attention_block_keeps_gate_and_shared_experts(monkeypatch, layer_idx):
+    """Under DeepEP M2N, Attention's native block keeps its gate (with the hash
+    table on hash layers) and its shared experts, holds no routed experts, and
+    its router scales the top-k weights.
+
+    Why: the FFN runs only the routed experts on the routes it receives. As in
+    native V4, the routed scale goes into the top-k weights, not the combined
+    output.
+    """
+    native_factory = adapter.native.FusedMoEFactory
+
+    moe = _attention_layer(monkeypatch, layer_idx, connector=DEEPEP_M2N_CONNECTOR).ffn
+
+    assert type(moe) is adapter.native.DeepseekV4MoE
+    assert isinstance(moe.experts, remote.AFDRoutedExpertsMoERunner)
+    assert moe.experts.gate is moe.gate
+    assert (moe.gate.tid2eid is not None) == (layer_idx == HASH_LAYER)
+    assert isinstance(moe.shared_experts, adapter.native.DeepseekV4MLP)
+    # The routed experts hold no weights; they only share the gate's bias.
+    assert all(
+        parameter is moe.gate.e_score_correction_bias
+        for parameter in moe.experts.routed_experts.parameters()
+    )
+    assert moe.experts.router.routed_scaling_factor == ROUTED_SCALING_FACTOR
+    assert moe.experts.routed_scaling_factor == 1.0
+    assert adapter.native.FusedMoEFactory is native_factory
+
+
+@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
+def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
+    monkeypatch, layer_idx
+):
+    """Under DeepEP M2N the block routes with the token ids, sends only the
+    top-k routes with the hidden states, and runs its shared experts.
+
+    Why: hash layers route by token id on Attention, and the FFN receives no
+    token ids; it runs only the routed experts.
+    """
+    events: list[tuple] = []
+    install_proxy_context(monkeypatch, events)
+    moe = _attention_layer(monkeypatch, layer_idx, connector=DEEPEP_M2N_CONNECTOR).ffn
+    runner = moe.experts
+    shared_inputs: list = []
+
+    def shared_experts(states):
+        shared_inputs.append(states)
+        return torch.zeros_like(states)
+
+    monkeypatch.setattr(moe.shared_experts, "forward", shared_experts)
+    # vLLM's MoE custom op, gate GEMM and top-k kernel run only on CUDA: call
+    # the runner's _forward_impl directly, without DP metadata, skip the gate
+    # GEMM and route by fixed routes.
+    monkeypatch.setattr(
+        native_moe_runner,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=None),
+    )
+    monkeypatch.setattr(moe.gate, "forward", lambda states: (states, None))
+    monkeypatch.setattr(
+        runner,
+        "_forward_entry",
+        lambda states, logits, shared_input, input_ids, *_: runner._forward_impl(
+            states, logits, shared_input, input_ids
+        ),
+    )
+    topk_weights = torch.full((2, 2), 0.5)
+    topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    routed_ids: list = []
+
+    def select_experts(hidden_states, router_logits, input_ids=None, **_kwargs):
+        routed_ids.append(input_ids)
+        return topk_weights, topk_ids
+
+    monkeypatch.setattr(runner.router, "select_experts", select_experts)
+    hidden_states = torch.full((2, HIDDEN_SIZE), 8.0)
+    input_ids = torch.tensor([11, 13], dtype=torch.int32)
+
+    moe(hidden_states, input_ids, None)
+
+    (routed_input_ids,) = routed_ids
+    assert routed_input_ids is input_ids
+    assert [event[0] for event in events] == ["send", "yield", "recv"]
+    _, sent_states, context, send_kwargs = events[0]
+    assert torch.equal(sent_states, hidden_states)
+    assert context.metadata.layer_idx == layer_idx
+    assert send_kwargs.keys() == {"topk_ids", "topk_weights"}
+    assert send_kwargs["topk_ids"] is topk_ids
+    assert send_kwargs["topk_weights"] is topk_weights
+    (shared_input,) = shared_inputs
+    assert torch.equal(shared_input, hidden_states)
+
+
+def test_v4_ffn_model_hands_each_layer_routed_experts_to_the_runner():
+    """Why: under DeepEP M2N the FFN runs only these experts, from the native
+    block vLLM loaded."""
+    routed = object()
+    model = object.__new__(adapter.AFDDeepseekV4Model)
+    nn.Module.__init__(model)
+    experts = SimpleNamespace(routed_experts=routed)
+    model.layers = [None, SimpleNamespace(ffn=SimpleNamespace(experts=experts))]
+    causal_lm = object.__new__(adapter.AFDDeepseekV4ForCausalLM)
+    nn.Module.__init__(causal_lm)
+    causal_lm.model = model
+
+    assert causal_lm.get_routed_experts(1) is routed
+
+
 def test_v4_ffn_compute_rejects_attention_role_before_input_ids(monkeypatch):
     layer = _attention_layer(monkeypatch, HASH_LAYER)
 
@@ -166,12 +285,9 @@ def test_v4_ffn_compute_requires_input_ids(monkeypatch):
 
 
 @pytest.mark.parametrize("cls_name", ["AFDDeepseekV4Model", "AFDDeepseekV4ForCausalLM"])
-def test_cuda_v4_exposes_only_base_hooks(cls_name):
-    """CUDA V4 keeps its MoE under ``layer.ffn`` and rejects gate-on-Attention."""
+def test_cuda_v4_exposes_no_router_logits_hooks(cls_name):
+    """CUDA V4 routes on Attention only over DeepEP M2N, which sends top-k
+    routes, so it never takes router logits from Attention."""
     cls = getattr(adapter, cls_name)
-    for hook in (
-        "get_routed_experts",
-        "compute_experts_output",
-        "get_experts_routing_spec",
-    ):
+    for hook in ("compute_experts_output", "get_experts_routing_spec"):
         assert not hasattr(cls, hook)
