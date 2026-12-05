@@ -171,7 +171,8 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
 - `GPUDeepEPM2NAdapter` reuses the shared native engine CLI and F-only
   launcher checks of `ffn_faas/platforms/launch.py`; with `GPUFFNConfig` it
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
-  the FULL_DECODE_ONLY or eager mode, the BF16 payload and lane parity with
+  the FULL_DECODE_ONLY or eager mode, a qualified payload (`bf16`, or
+  `fp8_block128_fp32` for block-FP8 weights) and lane parity with
   `--enable-dbo`. The adapter resolves the model path but does not parse or
   name a model family.
 - `GPUFFNEnvironment` selects the GPU, preflights afdEP and DeepGEMM, builds
@@ -251,7 +252,7 @@ table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
 - **W**: FFN Worker only; no service case yet.
-- **F**: FP8, FFN Worker only; see [gaps](#gaps).
+- **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 
 | Model | Layout | Eager | Graph | Graph + DBO | Sources |
@@ -306,8 +307,8 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 ### Gaps
 
 - **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
-  `fp8_block128_fp32` payload, but the service accepts only BF16 checkpoints
-  and the BF16 payload, so its four M2N recipes run on the FFN Worker only.
+  `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
+  that payload too, but no recipe or E2E case runs FP8 on it yet.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not

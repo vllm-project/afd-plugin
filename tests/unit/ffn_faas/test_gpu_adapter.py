@@ -117,6 +117,13 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
     assert launch.initial_status["dbo"] is False
 
 
+def test_fp8_launch_reports_its_payload(launch_env, configure):
+    afd = {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}}
+    launch, _ = configure("--enforce-eager", afd=afd)
+
+    assert launch.initial_status["payload_format"] == "fp8_block128_fp32"
+
+
 @pytest.mark.parametrize(
     "env, options, afd, message",
     [
@@ -149,8 +156,8 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         (
             {},
             ("--enforce-eager",),
-            {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}},
-            "payload_format='bf16'",
+            {"connector_extra_config": {"payload_format": "int8"}},
+            "supports payload_format in",
         ),
     ],
     ids=[
@@ -160,7 +167,7 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         "tensor-parallel",
         "connector",
         "lanes-vs-dbo",
-        "fp8-payload",
+        "unknown-payload",
     ],
 )
 def test_invalid_launch_is_rejected(
