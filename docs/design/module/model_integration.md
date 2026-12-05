@@ -29,6 +29,7 @@ validation_paths:
 upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "NPU MiniMax-M3: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.model_executor.models.qwen3_moe"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
@@ -41,6 +42,7 @@ verified_platform_refs:
   - "CAM async NPU model E2E path"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
+  - "MiniMax-M3 Ascend boundary has CPU contract coverage only; no hardware E2E run yet"
 related_issues:
   - "#86"
   - "#88"
@@ -185,6 +187,7 @@ router payload.
 | Ascend stage metadata and RoPE ownership | [`worker/npu/attention_metadata.py`](../../../afd_plugin/v1/worker/npu/attention_metadata.py) | [`test_attention_metadata.py`](../../../tests/unit/v1/worker/npu/test_attention_metadata.py) |
 | Ascend external-routing MoE execution | [`npu/deepseek_v4_external_routing_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_external_routing_moe.py) | [`test_deepseek_v4_external_routing_moe_cpu.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_external_routing_moe_cpu.py) |
 | Ascend CAM orchestration | [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py), [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [CAMP2P runner](../../../tests/unit/model_executor/models/test_camp2p_moe_runner.py), [Async CAM runner](../../../tests/unit/model_executor/models/test_deepseek_v4_cam_layout.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
+| MiniMax-M3 Ascend role boundary | [`npu/minimax_m3.py`](../../../afd_plugin/model_executor/models/npu/minimax_m3.py) | [`test_minimax_m3_weight_policy.py`](../../../tests/unit/model_executor/models/test_minimax_m3_weight_policy.py) |
 
 ## Model registration
 
@@ -204,6 +207,8 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
 | `Qwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` |
+| `MiniMaxM3SparseForCausalLM` | `AFDMiniMaxM3SparseForCausalLM` | `AFDMiniMaxM3SparseForCausalLM` (NPU only) |
+| `MiniMaxM3SparseForConditionalGeneration` | `AFDMiniMaxM3SparseForConditionalGeneration` | `AFDMiniMaxM3SparseForConditionalGeneration` (NPU only) |
 
 Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
@@ -214,10 +219,12 @@ alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts`, backed by
 `AFDFFNExpertsModel`) instead of the CausalLM wrapper.
 
 The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
-V2-derived implementation. DeepSeek V4, Qwen3 MoE, and Qwen3.5/3.6 each have a
-separate wrapper around their matching native architecture. These aliases
-express known compatible architecture families; they do not make any wrapper
-a generic MoE model API.
+V2-derived implementation. DeepSeek V4, Qwen3 MoE, Qwen3.5/3.6, and MiniMax-M3
+each have a separate wrapper around their matching native architecture. These
+aliases express known compatible architecture families; they do not make any
+wrapper a generic MoE model API. MiniMax-M3 has no native CUDA implementation,
+so its alias resolves only on Ascend NPU and model-config resolution rejects
+other device types before model loading.
 
 ## Role-aware module construction
 
@@ -396,6 +403,35 @@ before model loading. GDN DBO is unsupported under native hybrid/multimodal
 DBO validation; ordinary eager and graph execution remain supported. The
 2A1F suite keeps static EP and PP1. Async communication, multi-node,
 quantization, and performance remain outside the validated scope.
+
+### MiniMax-M3 Ascend boundary
+
+[`npu/minimax_m3.py`](../../../afd_plugin/model_executor/models/npu/minimax_m3.py)
+wraps vLLM-Ascend's native MiniMax-M3 implementation. The native model builds
+its decoder layers through a hard-coded factory, so the adapter copies the
+model, causal-LM, and multimodal constructors and injects an AFD layer class.
+Attention owns Attention, both Gemma RMS norms, embeddings, and finalization,
+and replaces the FFN slot (`block_sparse_moe` or `mlp`) with a parameter-free
+`RemoteFFNProxy`. FFN constructs the native `MiniMaxM3MoE` or prefill/dense
+`MiniMaxM3MLP` and serves it through `compute_ffn_output()`; native forward,
+attention backends, quantization, and parameter mapping stay upstream-owned.
+
+Checkpoint weights are filtered once by layer-stage path before the native
+loader runs: `self_attn` and the two layer norms load on Attention,
+`block_sparse_moe` and `mlp` load on FFN, shared non-layer paths load on both
+roles, and vision-tower, projector, and MTP paths are dropped. An unclassified
+layer path raises instead of silently loading on both roles. On the Attention
+role the adapter overrides `_set_moe_parameters()` because the role builds no
+local MoE.
+
+The multimodal checkpoint is text-only in AFD: the VL wrapper keeps the native
+vision tower construction for pipeline bookkeeping but requires
+`--language-model-only`, and the LM class is swapped for the AFD causal-LM
+wrapper. This path requires Ascend NPU, synchronous `CAMP2pAFDConnector`,
+`compute_gate_on_attention=false`, and pipeline-parallel size 1. It rejects
+sequence-parallel MoE, EPLB, speculative decoding, and LoRA during
+construction. Native graph/DBO execution and hardware accuracy are not yet
+validated.
 
 ## Forward-context contract
 
