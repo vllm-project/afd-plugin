@@ -58,7 +58,8 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 - Hopper (SM90) or newer GPUs on one node. Every case needs at most 4 GPUs;
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.
-- vLLM with the plugin installed and afdEP-comm (the `afdep` extra).
+- vLLM with the plugin installed and afdEP-comm (the `afdep` extra); NIXL
+  with AFD mode in NIXL EP for `AFD_DEEPEP_M2N_TRANSPORT=nixl_ep`.
   DeepGEMM is the copy bundled in the vLLM wheel. See
   [Installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
   in the connector guide.
@@ -80,6 +81,9 @@ pytest -sv -m gpu tests/gpu -k fp8
 # DBO (two lanes) or CUDA graph cases
 pytest -sv -m gpu tests/gpu -k "lanes or dbo"
 pytest -sv -m gpu tests/gpu -k "graph"
+
+# Connector tests on another transport (default afdep)
+AFD_DEEPEP_M2N_TRANSPORT=nixl_ep pytest -sv -m gpu tests/gpu/test_deepep_m2n_gpu.py
 
 # One case
 pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_deepgemm_experts[2F2A-fp8]"
