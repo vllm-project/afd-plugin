@@ -206,19 +206,6 @@ def test_vision_router_bias_stays_on_the_ffn_role(_checkpoint_weight_roles) -> N
     ) == frozenset({"ffn"})
 
 
-@pytest.mark.parametrize("stage", ["ffn", "mlp"])
-def test_async_shared_experts_belong_to_the_payload_owner(
-    _checkpoint_weight_roles, stage: str
-) -> None:
-    name = f"model.layers.0.{stage}.shared_experts.gate_proj.weight"
-
-    assert _checkpoint_weight_roles(
-        name,
-        attention_shared_experts=True,
-    ) == frozenset({"attention"})
-    assert _checkpoint_weight_roles(name) == frozenset({"ffn"})
-
-
 def test_unclassified_layer_paths_are_rejected(_checkpoint_weight_roles) -> None:
     with pytest.raises(
         RuntimeError,
@@ -253,14 +240,6 @@ def test_role_filter_preserves_original_loader_names(weight_policy, role):
     )
 
 
-def test_async_ffn_rejects_execution_outside_layered_runner(weight_policy):
-    layer = SimpleNamespace(mlp=SimpleNamespace(), compute_gate_on_attention=True)
-    with pytest.raises(
-        RuntimeError, match="Async CAM FFN requires the layered executor"
-    ):
-        weight_policy["compute_ffn_output"](layer, None)
-
-
 def test_outer_wrapper_exposes_the_ffn_runner_flags() -> None:
     """The NPU FFN runner reads both flags before its first receive."""
 
@@ -272,7 +251,6 @@ def test_outer_wrapper_exposes_the_ffn_runner_flags() -> None:
 
     assert issubclass(wrapper, AFDCausalLMHooks)
     assert wrapper.afd_requires_input_ids is True
-    # The synchronous external-routing path is rejected at admission; the async
-    # shell carries routing in its own payload, so the runner must not wait for
-    # a routing tensor.
+    # This PR only supports the synchronous CAMP2P gate-on-FFN path, so the
+    # runner must not wait for a routing tensor.
     assert wrapper.afd_requires_attention_routing is False

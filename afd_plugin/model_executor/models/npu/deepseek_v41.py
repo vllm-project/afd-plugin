@@ -8,8 +8,8 @@ hyper-connection (HC) state transitions around attention and FFN, and optional
 Engram n-gram lookup tables.  This adapter therefore keeps the native layer
 forward path on the Attention role and replaces only the FFN module with the
 AFD remote proxy.  The FFN role constructs the native ``DeepseekV41MoE`` block
-and exposes its weights to the async layered executor. Synchronous CAMP2P
-uses the runner-facing ``compute_ffn_output`` hook.
+and exposes it through the runner-facing ``compute_ffn_output`` hook. This PR
+covers the synchronous CAMP2P gate-on-FFN path only; Async CAM is split out.
 
 Engram tables, candidate buffers, and decoder replay belong to the Attention
 role: only that role executes the backbone forward.  The FFN role declares
@@ -21,7 +21,6 @@ routing helpers instead of duplicating them.
 """
 
 from collections.abc import Iterable
-from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -31,7 +30,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
 
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR, parse_afd_config
+from afd_plugin.config import parse_afd_config
 from afd_plugin.connectors import AFDExpertRoutingSpec
 from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
@@ -41,10 +40,7 @@ from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
     AFDModelHooks,
 )
-from afd_plugin.model_executor.models.npu.deepseek_v4 import (
-    AFDDeepseekV4MoE,
-    _extract_quantized_expert_weights,
-)
+from afd_plugin.model_executor.models.npu.deepseek_v4 import AFDDeepseekV4MoE
 
 try:
     from vllm_ascend.models.deepseek_v41 import model as native
@@ -54,10 +50,7 @@ except ImportError as exc:  # pragma: no cover - only reachable off Ascend.
     ) from exc
 
 if TYPE_CHECKING:
-    from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
-    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-
-    from afd_plugin.model_executor.ffn.npu.expert_weights import QuantizedExpertWeights
+    pass
 
 
 _ATTENTION_ROLE = "attention"
@@ -166,22 +159,17 @@ def _validate_supported_config(
             "AFD DeepSeek-V4.1 currently supports text-only execution only; "
             "pass --language-model-only",
         )
-    if afd_config.connector == AFD_ASYNC_CONNECTOR and not (
-        afd_config.compute_gate_on_attention
-    ):
+    if afd_config.compute_gate_on_attention:
         raise RuntimeError(
-            "DSV4.1 CAMAsyncAFDConnector requires compute_gate_on_attention=true",
+            "AFD DeepSeek-V4.1 in this PR supports only gate-on-FFN; "
+            "gate-on-Attention is rejected",
         )
 
     parallel_config = vllm_config.parallel_config
-    if parallel_config.use_sequence_parallel_moe and not (
-        afd_config.compute_gate_on_attention
-    ):
-        # With Attention-side routing the CAM payload already carries this
-        # rank's token shard.  The native FFN MoE would shard it a second time.
+    if parallel_config.use_sequence_parallel_moe:
         raise RuntimeError(
-            "AFD DeepSeek-V4.1 supports sequence-parallel MoE only with "
-            "compute_gate_on_attention=true",
+            "AFD DeepSeek-V4.1 does not support sequence-parallel MoE with "
+            "the gate on FFN",
         )
     if parallel_config.enable_eplb:
         raise RuntimeError("AFD DeepSeek-V4.1 does not support EPLB")
@@ -254,8 +242,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     Attention role it executes the full native HC/DSA/Engram sequence and the
     ``RemoteFFNProxy`` makes the AFD transfer at exactly the native FFN
     boundary.  The FFN role is connector-driven and does not call this full
-    forward method; async CAM uses the layered executor and synchronous CAMP2P
-    invokes ``compute_ffn_output`` instead.
+    forward method; synchronous CAMP2P invokes ``compute_ffn_output`` instead.
     """
 
     # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
@@ -301,7 +288,6 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.vllm_config = vllm_config
         self.config = config
         self.afd_role = afd_config.role
-        self.compute_gate_on_attention = bool(afd_config.compute_gate_on_attention)
         self.is_moe_layer = True
         # ### PATCH END: AFD decoder metadata
         self.layer_idx = layer_idx
@@ -326,21 +312,14 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                 layer_idx=self.layer_idx,
                 prefix=f"{prefix}.mlp",
                 vllm_config=vllm_config,
-                compute_gate_on_attention=self.compute_gate_on_attention,
+                compute_gate_on_attention=False,
                 is_draft_layer=is_draft_layer,
             )
         elif afd_config.role == _FFN_ROLE:
             self.self_attn = native.PPMissingLayer()
             _refresh_ascend_fused_moe()
-            moe_config = config
-            if self.compute_gate_on_attention:
-                moe_config = copy(config)
-                # HF validates this public field as int, but pinned native
-                # MoE uses only None to omit shared construction (0 builds a
-                # zero-width MLP). Keep the original model config unchanged.
-                object.__setattr__(moe_config, "n_shared_experts", None)
             self.mlp = native.DeepseekV41MoE(
-                config=moe_config,
+                config=config,
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
@@ -397,11 +376,6 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         if not isinstance(self.mlp, native.DeepseekV41MoE):
             raise RuntimeError(
                 "DSV4.1 compute_ffn_output requires the FFN role to own the MoE"
-            )
-        if self.compute_gate_on_attention:
-            raise RuntimeError(
-                "Async CAM FFN requires the layered executor; the synchronous "
-                "CAMP2P gate-on-Attention path is rejected at model init",
             )
         # Hash MoE layers take explicit token IDs from the CAM transfer.
         return self.mlp(hidden_states, input_ids=get_forward_context().input_ids)
@@ -725,54 +699,13 @@ class AFDDeepseekV41ForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
-        # Per-instance, because the same class serves both connectors. The
-        # synchronous CAMP2P external-routing consumer is not implemented for
-        # V4.1, so reject that combination before any model module is built
-        # instead of failing later in ``compute_ffn_output``.
-        self.afd_requires_attention_routing = bool(
-            self.afd_config.compute_gate_on_attention
-            and self.afd_config.connector == CAMP2P_CONNECTOR
-        )
-        if self.afd_requires_attention_routing:
+        if self.afd_config.compute_gate_on_attention:
             raise RuntimeError(
-                "DeepSeek-V4.1 does not implement the synchronous CAMP2P "
-                "external-routing FFN path; run gate-on-Attention with the "
-                "Async CAM connector",
+                "DeepSeek-V4.1 in this PR supports only gate-on-FFN; "
+                "gate-on-Attention is split out with Async CAM",
             )
+        self.afd_requires_attention_routing = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-    # vLLM 5df63a7 model_loader/utils.py invokes this model hook after quant
-    # finalize. AFD's CAM GMM path still needs the scale that native MegaMoE
-    # drops.
-    def process_weights_after_loading(self) -> None:
-        # ### PATCH START: retain FFN gate-on-A W8A8 scales after quant finalize
-        if (
-            native.current_platform.device_type != "npu"
-            or self.afd_role != _FFN_ROLE
-            or not self.afd_config.compute_gate_on_attention
-        ):
-            return
-        from vllm_ascend.quantization.quant_type import QuantType
-
-        for module in self.model.layers:
-            layer = cast(AFDDeepseekV41DecoderLayer, module)
-            if not layer.is_moe_layer:
-                continue
-            experts = cast("AscendMoERunner", layer.mlp.experts)
-            if experts.quant_type != QuantType.W8A8:
-                continue
-            owner = cast("AscendRoutedExperts", experts.routed_experts)
-            if owner.dynamic_eplb or "w13_weight_scale_fp32" in owner.__dict__:
-                continue
-            owner.w13_weight_scale_fp32 = cast(
-                torch.Tensor, owner.w13_weight_scale
-            ).data.to(torch.float32)
-        # ### PATCH END: retain FFN gate-on-A W8A8 scales after quant finalize
-
-    def get_quantized_expert_weights(
-        self,
-    ) -> "tuple[list[QuantizedExpertWeights], str]":
-        return _extract_quantized_expert_weights(self.model.layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Only the gate-on-Attention configuration gives Attention a router; with
@@ -782,10 +715,8 @@ class AFDDeepseekV41ForCausalLM(
             role=self.afd_role,
             classify=partial(
                 _checkpoint_weight_roles,
-                attn_owns_gate=bool(self.afd_config.compute_gate_on_attention),
-                attention_shared_experts=bool(
-                    self.afd_config.compute_gate_on_attention
-                ),
+                attn_owns_gate=False,
+                attention_shared_experts=False,
                 attention_owns_engram=bool(self.model.has_engram),
             ),
         )

@@ -572,5 +572,5 @@ def test_dsv41_async_cam_is_rejected_at_admission():
     )
     config.model_config.hf_text_config.model_type = "deepseek_v41"
 
-    with pytest.raises(RuntimeError, match="Async CAM is not validated"):
+    with pytest.raises(RuntimeError, match="Async CAM is split out"):
         _admit(config)

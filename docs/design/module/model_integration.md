@@ -368,12 +368,12 @@ architecture rather than a V4 variant: it adds source-shared hybrid attention
 state, candidate-index buffers, Engram n-gram memory, and bounded decoder
 replay. Attention therefore keeps the complete native decoder forward and only
 its FFN slot is replaced by a parameter-free `RemoteFFNProxy`. FFN constructs
-the native `DeepseekV41MoE`. The adapter retains the Async CAM layered-extraction
-path, but this PR admits only synchronous CAMP2P with the gate on FFN; Async CAM
-is rejected at admission until it has its own A5 validation.
+the native `DeepseekV41MoE`. This PR covers only synchronous CAMP2P with the
+gate on FFN; the Async CAM layered-extraction path is split out to a follow-up
+branch and is rejected at admission here.
 
-The router shell, CAM exchange, shared-expert layout, and layered FFN extraction
-are parameter-identical to DeepSeek V4, so the adapter subclasses
+The router shell and CAM exchange are parameter-identical to DeepSeek V4, so
+the adapter subclasses
 `AFDDeepseekV4MoE` only to widen `forward` with the native
 `already_sequence_parallel` argument.
 gate-on-FFN reuses the V4 Hash-id proxy.
