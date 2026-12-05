@@ -4,8 +4,9 @@
 
 Each test spawns one process per AFD rank on one node (FFN ranks first). FFN
 ranks check the received rows exactly (per-expert counts, then every row and
-top-k weight matched bit-exactly) and the MoE FFN output against an fp32
-reference and vLLM ``fused_experts``; Attention ranks check the combined
+top-k weight matched bit-exactly) and the MoE FFN output (vLLM's Triton
+experts kernel, run through ``FFNRoutedExperts``) against an fp32 reference;
+Attention ranks check the combined
 output against a dense MoE reference. The same checks run in eager mode, with
 two lanes (DBO order), under ``torch.compile`` and after CUDA-graph replay.
 
@@ -123,20 +124,32 @@ def test_non_finite_output_fails_the_numerical_checks(bad_value):
 
 
 @pytest.mark.parametrize(
-    ("ffn_size", "attn_size", "payload_format"),
-    [(2, 2, BF16), (2, 2, FP8), (1, 3, FP8)],
-    ids=["2F2A-bf16", "2F2A-fp8", "1F3A-fp8"],
+    ("ffn_size", "attn_size", "payload_format", "receive_layout"),
+    [
+        (2, 2, BF16, "token"),
+        (2, 2, FP8, "token"),
+        (1, 3, FP8, "token"),
+        (2, 2, FP8, "expert"),
+    ],
+    ids=["2F2A-bf16", "2F2A-fp8", "1F3A-fp8", "2F2A-fp8-expert-major"],
 )
-def test_transport_and_deepgemm_experts(ffn_size, attn_size, payload_format, tmp_path):
+def test_transport_and_vllm_experts(
+    ffn_size, attn_size, payload_format, receive_layout, tmp_path
+):
     """Standard cases (even, uneven, decode, empty, mixed; with and without
-    host sync) through dispatch, DeepGEMM experts and combine.
+    host sync) through dispatch, vLLM's Triton experts and combine.
 
-    Why: the core claim, for several rank ratios and both payload formats.
-    Pairwise: both formats on 2F2A, and FP8 on 1F3A (one FFN rank owning
-    every expert, uneven Attention:FFN ratio); each new topology or format
-    costs a cold JIT compile of the DeepEP kernels.
+    Why: the core claim, for several rank ratios, both payload formats and
+    both receive layouts. Pairwise: both formats on 2F2A, FP8 on 1F3A (one
+    FFN rank owning every expert, uneven Attention:FFN ratio) and the
+    expert-major receive on 2F2A FP8; each new topology or format costs a
+    cold JIT compile of the DeepEP kernels.
     """
-    _run(M2NTopology(ffn_size, attn_size), {"payload_format": payload_format}, tmp_path)
+    _run(
+        M2NTopology(ffn_size, attn_size),
+        {"payload_format": payload_format, "receive_layout": receive_layout},
+        tmp_path,
+    )
 
 
 def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
@@ -270,21 +283,40 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("num_lanes", "payload_format", "hot"),
-    [(1, BF16, False), (1, FP8, False), (2, FP8, False), (1, FP8, True)],
-    ids=["1lane-bf16", "1lane-fp8", "2lanes-fp8", "1lane-fp8-hot"],
+    ("num_lanes", "payload_format", "hot", "receive_layout"),
+    [
+        (1, BF16, False, "token"),
+        (1, FP8, False, "token"),
+        (2, FP8, False, "token"),
+        (1, FP8, True, "token"),
+        (1, FP8, False, "expert"),
+    ],
+    ids=[
+        "1lane-bf16",
+        "1lane-fp8",
+        "2lanes-fp8",
+        "1lane-fp8-hot",
+        "1lane-fp8-expert-major",
+    ],
 )
-def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path):
+def test_cuda_graph_capture_and_replay(
+    num_lanes, payload_format, hot, receive_layout, tmp_path
+):
     """Capture one graph per bucket (1, 8, 64, 256), each holding several MoE
     layers, then replay them 3 times interleaved with fresh inputs; check all
     layers after every replay. ``hot`` routes everything to FFN rank 0.
 
     Why: decode runs from replays of whole-step graphs; stale pointers, values
-    baked in at capture, or buffer reuse across layers would show up only here.
+    baked in at capture, or buffer reuse across layers would show up only here,
+    in either receive layout.
     """
     _run(
         M2NTopology(2, 2),
-        {"payload_format": payload_format, "num_lanes": num_lanes},
+        {
+            "payload_format": payload_format,
+            "num_lanes": num_lanes,
+            "receive_layout": receive_layout,
+        },
         tmp_path,
         scenario=graph_scenario,
         scenario_args={

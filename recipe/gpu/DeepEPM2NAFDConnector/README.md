@@ -34,7 +34,8 @@ every setting, and how to run a recipe directly or in a pod.
 - SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
   the model README for memory needs.
 - vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. DeepGEMM is the copy bundled in the vLLM wheel. See
+  one environment. The FFN runs vLLM's own experts kernels (DeepGEMM only
+  for block-FP8 checkpoints, from the vLLM wheel). See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:
@@ -74,7 +75,7 @@ bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a
 
 Send traffic to the Attention server on port `18000` once `attn.log` prints
 `Application startup complete`. The first start on a host compiles transport
-and DeepGEMM kernels, so it is slower than later starts. Raise
+and experts kernels, so it is slower than later starts. Raise
 `CUDAGRAPH_CAPTURE_SIZES` together with `--max-num-seqs`, so decode batches
 stay in a captured size. Across pods, pass the fabric's NCCL settings (for
 example `NCCL_IB_HCA`) through the environment; see
@@ -86,7 +87,8 @@ Kubernetes.
 The **`deploy-afd-k8s`** skill (`.agents/skills/deploy-afd-k8s/SKILL.md`)
 deploys a recipe as one pod per `LAYOUT` entry; see
 [Running in a pod](../common/README.md#running-in-a-pod). The image must
-contain afdEP-comm; the `vllm/vllm-openai` image already bundles DeepGEMM.
+contain afdEP-comm; the `vllm/vllm-openai` image already bundles the experts
+kernels (Triton, DeepGEMM).
 
 ## Checking a deployment
 
@@ -131,15 +133,17 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN keeps vLLM's default `--moe-backend auto`, which the plugin pins to
-  `triton` so the expert weights stay in the layout the connector reads.
+- The FFN keeps vLLM's default `--moe-backend auto`, which the plugin
+  resolves to a validated experts kernel: `triton` for BF16 checkpoints,
+  `deep_gemm` for block-FP8 checkpoints (`triton` without DeepGEMM).
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the
   largest capture size, so lowering `--max-num-batched-tokens` shrinks the
   transport buffers.
 - With DBO the connector uses two lanes; DBO must be on for both roles.
-- `expert_num_sms` and `num_sms` split SMs between the DeepGEMM experts and
-  the transport kernels; pass them with `M2N_EXTRA_CONFIG`. See
+- `expert_num_sms` and `num_sms` split SMs between vLLM's DeepGEMM experts
+  (`deep_gemm` backend) and the transport kernels; pass them with
+  `M2N_EXTRA_CONFIG`. See
   [`connector_extra_config`](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config).
 - `FULL_DECODE_ONLY` is the only CUDA graph mode.

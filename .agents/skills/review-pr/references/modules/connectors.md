@@ -42,22 +42,26 @@ model-side proxies, or role workers.
 ## Routed-experts transports
 
 `DeepEPM2NAFDConnector` extends the contract through
-`AFDRoutedExpertsConnector`: routing runs on Attention, FFN ranks receive one
-row per (token, local expert) pair, run only local experts via `run_experts()`,
-and send weighted rows back. `synchronize_lanes()` joins connector-forked
-streams at the end of each step. When reviewing changes here:
+`AFDRoutedExpertsConnector`: routing runs on Attention, FFN ranks receive the
+rows routed to their local experts, hand them to the layer's experts via
+`run_experts(payload, experts)` as `RoutedRows`, and send weighted rows back.
+`synchronize_lanes()` joins connector-forked streams at the end of each step.
+When reviewing changes here:
 
 - The FFN worker selects `GPUFFNRoutedExpertsModelRunner` from the connector
   class, not from the connector name; keep that selection type-based.
-- The runner pins vLLM's MoE backend to `triton` because other backends
-  reorder expert weights in place without changing dtype or shape, producing
-  wrong outputs with no error. A new backend needs a layout proof, not an
-  allow-list entry.
+- The FFN runs vLLM's own experts kernel (`FFNRoutedExperts`,
+  `model_executor/ffn/gpu/routed_experts.py`), so weight layout always matches
+  the kernel that processed it. The connector must not run experts itself.
+  A new kernel class on the validated list (`VALIDATED_EXPERTS`) needs a GPU
+  parity run on routed rows (inactive `-1` slots, `K = 1` and `K = top_k`),
+  not just an allow-list entry.
 - Dispatch/combine are collectives over all ranks, including ranks with no
   tokens for a layer; a zero-length split is valid, an empty list is not.
 - Weight loading must report what each rank actually loaded through
-  `init_afd_connector(moe_layer_indices=, local_experts=)`; skipping the
-  post-load check silently admits mismatched expert placement.
+  `init_afd_connector(moe_layer_indices=, experts_spec=)`; skipping the
+  post-load check silently admits mismatched expert placement, a wire format
+  the kernels cannot read, or different kernels across FFN ranks.
 
 ## Vendored Ascend artifacts
 

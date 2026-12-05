@@ -16,6 +16,7 @@ from afd_plugin.connectors.metadata import (  # noqa: E402
     AFDTransferMetadata,
     decode_control_payload,
     encode_control_payload,
+    grouped_topk_ids,
     recv_control_payload,
 )
 
@@ -241,3 +242,21 @@ def test_a_control_payload_without_a_quant_mode_reads_as_bf16():
     )
 
     assert decode_control_payload(legacy).quant_mode == 0
+
+
+@pytest.mark.parametrize("into_buffer", [False, True])
+def test_grouped_topk_ids_maps_rows_to_their_slot_and_tail_rows_to_inactive(
+    into_buffer,
+):
+    # Slot 1 receives no rows; the two rows past the last group are tail rows
+    # of the receive buffer.
+    group_ends = torch.tensor([2, 2, 5], dtype=torch.int32)
+    out = torch.full((7, 1), 99, dtype=torch.int32) if into_buffer else None
+
+    ids = grouped_topk_ids(group_ends, 7, out)
+
+    assert ids.shape == (7, 1)
+    assert ids.dtype == torch.int32
+    assert ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1, -1]
+    if out is not None:
+        assert ids.data_ptr() == out.data_ptr()

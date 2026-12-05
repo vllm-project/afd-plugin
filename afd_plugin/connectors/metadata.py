@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
@@ -345,52 +346,117 @@ class AFDForwardContextMetadata:
         return cloned
 
 
-@dataclass(frozen=True)
-class LocalExpertWeights:
-    """This FFN rank's experts, in vLLM ``FusedMoE`` layout.
+@dataclass(frozen=True, slots=True)
+class RoutedRows:
+    """Rows one ``recv_attn_output`` delivered to this FFN rank, as experts see them.
+
+    A view the connector builds from its transfer payload and receive state,
+    without copying. One shape serves every receive layout: one row per
+    (token, local expert) pair with ``K = 1``, or one row per token with
+    ``K = top_k``.
 
     Attributes:
-        w13: ``[E_local, 2 * I, H]`` gate and up projections (gate first),
-            BF16 or FP8.
-        w2: ``[E_local, H, I]`` down projection, same dtype as ``w13``.
-        w13_scale: FP8 only: ``[E_local, 2 * I / 128, H / 128]`` fp32 block
-            scales (vLLM ``w13_weight_scale_inv``).
-        w2_scale: FP8 only: ``[E_local, H / 128, I / 128]`` fp32 block scales.
+        x: ``[R, H]`` BF16 rows, or FP8 e4m3 rows on the FP8 wire. ``R`` may
+            exceed the live rows (receive buffer or graph bucket); inactive
+            rows may hold garbage.
+        x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
+            scales.
+        topk_ids: ``[R, K]`` int32 or int64 local expert slot
+            (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
+            another rank, tail or padding row).
+        topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
+            unweighted result (``K`` must be 1; the caller weights later).
+        expert_counts: Optional ``[E_local]`` int32 device count of active
+            rows per slot, passed when the connector already has it so kernels
+            that count rows themselves can skip that pass. Never read on the
+            host.
     """
 
-    w13: torch.Tensor
-    w2: torch.Tensor
-    w13_scale: torch.Tensor | None = None
-    w2_scale: torch.Tensor | None = None
-
-    def __post_init__(self) -> None:
-        if self.w13.dtype != self.w2.dtype:
-            raise ValueError("w13 and w2 must have the same dtype")
-        if self.is_fp8 != (self.w13_scale is not None and self.w2_scale is not None):
-            raise ValueError(
-                "FP8 expert weights need both block scales (and BF16 none)"
-            )
+    x: torch.Tensor
+    x_scale: torch.Tensor | None
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor | None
+    expert_counts: torch.Tensor | None = None
 
     @property
-    def num_experts(self) -> int:
-        return int(self.w13.shape[0])
+    def num_rows(self) -> int:
+        return int(self.x.shape[0])
 
     @property
-    def is_fp8(self) -> bool:
-        return self.w13.dtype == FP8_DTYPE
+    def top_k(self) -> int:
+        return int(self.topk_ids.shape[1])
+
+
+LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
+"""One MoE layer's experts on this FFN rank.
+
+``experts(rows, out)`` writes ``out[r] = sum_k topk_weights[r, k] *
+expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k`` (weight 1 when
+``topk_weights`` is ``None``); inactive rows of ``out`` may hold anything. It
+runs on the caller's current stream, never reads device memory on the host and
+is CUDA-graph capturable once its workspaces are reserved.
+"""
+
+BF16_PAYLOAD_FORMAT = "bf16"
+# FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
+FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
+# Deprecated DeepEP M2N ``expert_backend`` values -> the ``--moe-backend``
+# the FFN's experts run on, while that flag is ``auto``.
+LEGACY_EXPERT_BACKENDS: Mapping[str, str] = MappingProxyType(
+    {"deepgemm": "deep_gemm", "fused_experts": "triton"}
+)
 
 
 @dataclass(frozen=True)
-class FFNLocalExperts:
-    """One MoE layer's experts on this FFN rank, as vLLM loaded them.
+class ExpertsSpec:
+    """What a routed-experts connector checks across ranks in its handshake.
 
     Attributes:
-        expert_ids: Global ids of the experts in ``weights``, in slot order.
-        weights: The same experts in the executor's layout.
+        expert_ids: MoE layer -> global ids of this rank's experts, in slot
+            order.
+        payload_formats: Wire formats the experts accept as input
+            (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
+        fp8_scale_pow2: The experts read FP8 input scales as powers of two
+            (DeepGEMM E8M0 mode), so the FP8 wire must be quantized with
+            scales rounded up to a power of two.
+        descriptor: JSON-safe description of the kernels and weights; must be
+            equal on every FFN rank.
     """
 
-    expert_ids: tuple[int, ...]
-    weights: LocalExpertWeights
+    expert_ids: Mapping[int, tuple[int, ...]]
+    payload_formats: frozenset[str]
+    fp8_scale_pow2: bool = False
+    descriptor: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_mapping(self) -> dict[str, Any]:
+        """A picklable, JSON-safe form for the handshake."""
+        return {
+            "expert_ids": {
+                int(layer_idx): list(ids) for layer_idx, ids in self.expert_ids.items()
+            },
+            "payload_formats": sorted(self.payload_formats),
+            "fp8_scale_pow2": self.fp8_scale_pow2,
+            "descriptor": dict(self.descriptor),
+        }
+
+
+def grouped_topk_ids(
+    group_ends: torch.Tensor, num_rows: int, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``[num_rows, 1]`` int32 slot ids of rows grouped contiguously per slot.
+
+    ``group_ends`` is the ``[E_local]`` inclusive prefix sum of the rows per
+    slot, so slot ``e`` owns rows ``[group_ends[e - 1], group_ends[e])``. Rows
+    at or past ``group_ends[-1]`` get ``-1``. Runs on the device without a
+    host read, so it is CUDA-graph capturable.
+    """
+    rows = torch.arange(num_rows, device=group_ends.device, dtype=group_ends.dtype)
+    ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
+    ids.masked_fill_(ids >= group_ends.shape[0], -1)
+    if out is None:
+        return ids.view(num_rows, 1)
+    out.view(num_rows).copy_(ids)
+    return out
 
 
 def _to_int(value: object) -> int:
@@ -546,11 +612,16 @@ __all__ = [
     "AFDForwardContextMetadata",
     "AFDA2FTransferPayload",
     "AFDSingleDPMetadata",
-    "FFNLocalExperts",
+    "BF16_PAYLOAD_FORMAT",
+    "ExpertsSpec",
+    "FP8_BLOCK128_PAYLOAD_FORMAT",
     "FP8_DTYPE",
-    "LocalExpertWeights",
+    "LEGACY_EXPERT_BACKENDS",
+    "LayerExperts",
+    "RoutedRows",
     "decode_control_payload",
     "encode_control_payload",
+    "grouped_topk_ids",
     "recv_control_payload",
     "send_control_payload",
 ]

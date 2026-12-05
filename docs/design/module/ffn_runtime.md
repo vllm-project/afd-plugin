@@ -174,11 +174,12 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   the FULL_DECODE_ONLY or eager mode, the BF16 payload and lane parity with
   `--enable-dbo`. The adapter resolves the model path but does not parse or
   name a model family.
-- `GPUFFNEnvironment` selects the GPU, preflights afdEP and DeepGEMM, builds
+- `GPUFFNEnvironment` selects the GPU, preflights the transport, builds
   the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
   DP = F ranks, TP 1, EP), selects
-  the FFN model (below), pins vLLM's MoE backend to Triton
-  before any FusedMoE is built, and creates the F-only world through vLLM's
+  the FFN model (below), selects a validated vLLM MoE backend
+  (`select_ffn_moe_backend`, which also fails early when `deep_gemm` is not
+  supported) before any FusedMoE is built, and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
   and DeepSeek-V2 use the shared `AFDFFNExpertsModel` FFN-only shell
@@ -215,8 +216,9 @@ completes its release when Attention shuts down too. See the
 
 GPU and NPU FFN runners are independent, connector-driven owners. The CUDA
 FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the connector class
-is an `AFDRoutedExpertsConnector`, and pins vLLM's MoE backend (`auto` becomes
-`triton`; other backends are rejected) before the model is built. Ascend
+is an `AFDRoutedExpertsConnector`, and selects a validated vLLM MoE backend
+(`select_ffn_moe_backend`; `auto` resolves per checkpoint, unvalidated
+backends are rejected) before the model is built. Ascend
 selects the synchronous, Async or Mega runner in the FFN worker from the connector, with no
 MRV1 inheritance or fallback. Native model loading owns weight materialization and
 quantization postprocessing. The runner explicitly initializes Ascend MC2
@@ -535,19 +537,33 @@ then aggregated for each FFN rank.
 
 ### Routed-experts forward
 
-`GPUFFNRoutedExpertsModelRunner` serves connectors that deliver routed
-(token, local expert) rows (DeepEP M2N). Routing runs on Attention, so the
-runner skips the forward-context and DP metadata setup above. After the native
-loader runs, it reads each MoE layer's local experts from vLLM's
-`RoutedExperts` (`FFNLocalExperts`, `FusedMoE` layout) and passes them, with the
-MoE layer indices, to the connector's collective `init_afd_connector()`. For
-each MoE layer and stage, in Attention's order, it receives the routed rows,
-runs `connector.run_experts()`, and sends the weighted rows back; at the end
-of the step it calls `connector.synchronize_lanes()`. vLLM's MoE forward never
-runs on this runner. FFN runs only routed experts: models that support dense
-layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6) execute them
-on Attention, while Qwen3 MoE rejects models with dense layers or shared
-experts.
+`GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
+routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
+runner skips the forward-context and DP metadata setup above.
+
+Before the load, the worker (or the standalone FFN service) calls
+`select_ffn_moe_backend`, which sets `--moe-backend` to a backend whose kernel
+the runner has validated: `auto` resolves to `triton` for BF16, `deep_gemm`
+for block FP8 (`triton` without DeepGEMM) and `marlin` for weight-only 4-bit
+experts; other backends fail before any weight loads. The connector's
+deprecated `expert_backend` key maps to a backend while the flag is `auto`.
+
+After the native loader runs, the runner binds every MoE layer's experts
+kernel (`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`):
+the modular `FusedMoEExpertsModular` vLLM built and processed the weights
+for, failing closed on monolithic or unvalidated kernels. It passes the
+experts' `ExpertsSpec` and the MoE layer indices to the connector's collective
+`init_afd_connector()`, then reserves the kernels' workspaces for the
+connector's `max_received_rows`, once, shared by every layer and micro-batch,
+so CUDA-graph capture never allocates them. For each MoE layer and stage, in
+Attention's order, it receives the routed rows, runs
+`connector.run_experts(payload, experts.layer(i))`, which calls vLLM's kernel
+on the rows, and sends the weighted rows back; at the end of the step it calls
+`connector.synchronize_lanes()`. vLLM's MoE layer forward (router,
+all-to-all) never runs on this runner. FFN runs only routed experts: models
+that support dense layers or shared experts over DeepEP M2N (DeepSeek-V2,
+Qwen3.5/3.6) execute them on Attention, while Qwen3 MoE rejects models with
+dense layers or shared experts.
 
 ## Role-aware model loading
 

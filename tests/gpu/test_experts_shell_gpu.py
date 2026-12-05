@@ -51,6 +51,9 @@ from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn.experts_shell import (  # noqa: E402
     AFDFFNExpertsModel,
 )
+from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
+    select_ffn_moe_backend,
+)
 from afd_plugin.model_executor.models.deepseek_v2 import (  # noqa: E402
     AFDDeepseekV2ForCausalLM,
 )
@@ -59,10 +62,6 @@ from afd_plugin.model_executor.models.model_utils import (  # noqa: E402
 )
 from afd_plugin.model_executor.models.qwen3_moe import (  # noqa: E402
     AFDQwen3MoeForCausalLM,
-)
-from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (  # noqa: E402
-    local_experts_from_vllm,
-    select_routed_moe_backend,
 )
 from tests.conftest import REPO_ROOT  # noqa: E402
 
@@ -191,7 +190,7 @@ def test_routed_experts_shell_matches_role_aware_ffn_bitwise(
     routing: RoutingParams,
 ) -> None:
     """``AFDFFNExpertsModel`` subclasses produce bitwise-identical
-    ``FFNLocalExperts`` views to their role-aware FFN CausalLM models when both
+    routed-expert weights to their role-aware FFN CausalLM models when both
     load through vLLM's ``DefaultModelLoader`` from the same sharded
     safetensors checkpoint.
     """
@@ -458,7 +457,7 @@ def _load_ffn_model(
     routed_experts_connector: bool,
 ) -> nn.Module:
     load_vllm_config = _build_ffn_vllm_config(model_dir)
-    select_routed_moe_backend(load_vllm_config)
+    select_ffn_moe_backend(load_vllm_config)
     afd_model_config = get_afd_model_config(
         load_vllm_config.model_config,
         device_type="cuda",
@@ -504,20 +503,21 @@ def _assert_shell_parity(
         }
         assert shell_params == full_params
 
-        shell_local = local_experts_from_vllm(shell_routed)
-        full_local = local_experts_from_vllm(full_routed)
-        assert shell_local.expert_ids == full_local.expert_ids
-        assert torch.equal(shell_local.weights.w13, full_local.weights.w13)
-        assert torch.equal(shell_local.weights.w2, full_local.weights.w2)
-        assert shell_local.weights.w13_scale is None
-        assert full_local.weights.w13_scale is None
-        assert shell_local.weights.w2_scale is None
-        assert full_local.weights.w2_scale is None
+        shell_map = shell_routed.expert_map_manager.expert_map
+        full_map = full_routed.expert_map_manager.expert_map
+        assert (shell_map is None) == (full_map is None)
+        if shell_map is not None:
+            assert torch.equal(shell_map, full_map)
+        # BF16 on --moe-backend triton keeps vLLM's FusedMoE [gate; up] layout.
+        shell_w13 = shell_routed.w13_weight.data
+        shell_w2 = shell_routed.w2_weight.data
+        assert torch.equal(shell_w13, full_routed.w13_weight.data)
+        assert torch.equal(shell_w2, full_routed.w2_weight.data)
 
         # Verify against the written checkpoint directly so a silent no-op load
         # or [gate; up] swap on both models cannot pass parity.
-        assert torch.equal(shell_local.weights.w13.cpu(), expected_w13[layer_idx])
-        assert torch.equal(shell_local.weights.w2.cpu(), expected_w2[layer_idx])
+        assert torch.equal(shell_w13.cpu(), expected_w13[layer_idx])
+        assert torch.equal(shell_w2.cpu(), expected_w2[layer_idx])
 
     shell_param_names = {name for name, _ in shell.named_parameters()}
     full_param_names = {name for name, _ in full_model.named_parameters()}
@@ -556,7 +556,7 @@ def _run_experts_shell_parity(model_dir: str, case: ParityCase) -> None:
     register_afd()
 
     base_vllm_config = _build_ffn_vllm_config(model_dir)
-    select_routed_moe_backend(base_vllm_config)
+    select_ffn_moe_backend(base_vllm_config)
 
     device = torch.device("cuda", PARITY_RANK)
     torch.cuda.set_device(device)

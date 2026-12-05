@@ -58,11 +58,11 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 - Hopper (SM90) or newer GPUs on one node. Every case needs at most 4 GPUs;
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.
-- vLLM with the plugin installed and afdEP-comm (the `afdep` extra).
-  DeepGEMM is the copy bundled in the vLLM wheel. See
+- vLLM with the plugin installed and afdEP-comm (the `afdep` extra). The FFN
+  ranks run vLLM's Triton experts kernel. See
   [Installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
   in the connector guide.
-- The full suite has 28 cases (two of them need no GPU). DeepEP and DeepGEMM
+- The full suite has 30 cases (two of them need no GPU). DeepEP and Triton
   compile kernels on first use, once per topology, payload format and
   transport configuration, so a run with cold JIT caches is much slower than
   a rerun with warm ones.
@@ -82,7 +82,7 @@ pytest -sv -m gpu tests/gpu -k "lanes or dbo"
 pytest -sv -m gpu tests/gpu -k "graph"
 
 # One case
-pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_deepgemm_experts[2F2A-fp8]"
+pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_vllm_experts[2F2A-fp8]"
 ```
 
 Use `CUDA_VISIBLE_DEVICES` to choose the GPUs. The CPU-only unit gate
@@ -102,8 +102,8 @@ Attention rank's tokens:
 
 - FFN ranks check the received rows exactly: per-expert counts, then every row
   and top-k weight bit for bit.
-- FFN ranks check the expert output against an fp32 reference and against
-  vLLM `fused_experts`.
+- FFN ranks check the expert output (vLLM's `TritonExperts` through
+  `FFNRoutedExperts`) against an fp32 reference.
 - Attention ranks check the combined output against a dense MoE reference.
 - Any non-finite output or error fails the check.
 
@@ -114,7 +114,7 @@ BF16 model.
 
 | Test | Covers |
 | --- | --- |
-| `test_transport_and_deepgemm_experts` | Standard cases (even, uneven, decode, empty, mixed; with and without host sync) for `2F2A` in BF16 and FP8, and `1F3A` in FP8 |
+| `test_transport_and_vllm_experts` | Standard cases (even, uneven, decode, empty, mixed; with and without host sync) for `2F2A` in BF16 and FP8, and `1F3A` in FP8 |
 | `test_attention_tp_peers_dispatch_disjoint_slices` | Attention TP2 (`2F`, one DP rank of two TP peers, FP8): each TP peer dispatches its slice, every route arrives exactly once |
 | `test_hot_ffn_rank_routing` | Every top-k choice on FFN rank 0's experts (the worst-case receive size) |
 | `test_two_lanes_dbo_order` | Two lanes with different token counts per lane, including an empty lane |
