@@ -52,11 +52,9 @@ if TYPE_CHECKING:
 class GPUFFNModelRunner:
     """FFN model runner for AFD GPU execution.
 
-    FFN steps are driven by the connector control plane rather than the vLLM
-    scheduler. Worker admits deployment and supplies the resolved graph policy.
-    GPU only supports control-plane-driven connectors, so the runner
-    asserts ``connector.control_plane is not None`` at construction; connectors
-    without a control plane (``control_plane is None``) are not supported.
+    FFN steps are driven by the connector rather than the vLLM scheduler.
+    This runner handles control-plane steps; ``GPUAsyncFFNModelRunner`` reuses
+    its loading and lifecycle while serving async connector arrivals.
     """
 
     afd_expected_role = "ffn"
@@ -82,10 +80,10 @@ class GPUFFNModelRunner:
             vllm_config,
             self.afd_config,
         )
-        # TODO: Async GPU connector will be supported in the future
-        assert self.connector.control_plane is not None, (
-            "GPU model runner only supports control-plane-driven connectors"
-        )
+        self.session = self.connector.ffn_session()
+        assert (
+            self.connector.control_plane is not None or self.session.requires_drain
+        ), "GPU model runner only supports control-plane-driven connectors"
 
         self.model: Any | None = None
         self.model_memory_usage = 0
@@ -103,6 +101,10 @@ class GPUFFNModelRunner:
 
     def get_model(self) -> Any:
         return self.model
+
+    def prepare_for_serving(self) -> int:
+        """Prepare local FFN state before rendezvous and return graph bytes reserved."""
+        return 0
 
     def initialize_afd_connector(self) -> None:
         self.connector.init_afd_connector()

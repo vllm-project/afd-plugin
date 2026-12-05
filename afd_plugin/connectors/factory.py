@@ -19,6 +19,8 @@ from afd_plugin.distributed import resolve_role_rank
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
+
 
 class _ConnectorRegistration(NamedTuple):
     load_connector: Callable[[], type[AFDConnectorBase]]
@@ -27,6 +29,7 @@ class _ConnectorRegistration(NamedTuple):
     # no factory-built Attention MoE path.
     attention_moe_runner: tuple[str, str] | None
     attention_moe_device: str
+    ffn_model_runner: tuple[str, str] | None
 
 
 class AFDConnectorFactory:
@@ -41,6 +44,7 @@ class AFDConnectorFactory:
         *,
         attention_moe_runner: tuple[str, str] | None = None,
         attention_moe_device: str = "cuda",
+        ffn_model_runner: tuple[str, str] | None = None,
         replace: bool = False,
     ) -> None:
         if name in cls._registry and not replace:
@@ -59,7 +63,7 @@ class AFDConnectorFactory:
             return connector_cls
 
         cls._registry[name] = _ConnectorRegistration(
-            loader, attention_moe_runner, attention_moe_device
+            loader, attention_moe_runner, attention_moe_device, ffn_model_runner
         )
 
     @classmethod
@@ -106,6 +110,19 @@ class AFDConnectorFactory:
         return registration.attention_moe_runner
 
     @classmethod
+    def get_ffn_model_runner(
+        cls, connector_name: str
+    ) -> type[GPUFFNModelRunner] | None:
+        """Load the registered GPU FFN runner only on the FFN worker."""
+        if connector_name not in cls._registry:
+            raise ValueError(f"unsupported AFD connector type: {connector_name}")
+        runner = cls._registry[connector_name].ffn_model_runner
+        if runner is None:
+            return None
+        module, name = runner
+        return getattr(importlib.import_module(module), name)
+
+    @classmethod
     def parse_connector_extra_info(
         cls,
         connector_name: str,
@@ -145,6 +162,19 @@ AFDConnectorFactory.register_connector(
     attention_moe_runner=(
         "afd_plugin.model_executor.ffn.remote",
         "AFDRoutedExpertsMoERunner",
+    ),
+)
+AFDConnectorFactory.register_connector(
+    "GpuAsyncAFDConnector",
+    "afd_plugin.connectors.gpu.async_nvshmem.connector",
+    "GpuAsyncAFDConnector",
+    attention_moe_runner=(
+        "afd_plugin.model_executor.ffn.remote",
+        "AFDRoutedExpertsMoERunner",
+    ),
+    ffn_model_runner=(
+        "afd_plugin.v1.worker.async_ffn_model_runner",
+        "GPUAsyncFFNModelRunner",
     ),
 )
 AFDConnectorFactory.register_connector(

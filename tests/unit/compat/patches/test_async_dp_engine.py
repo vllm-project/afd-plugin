@@ -246,12 +246,13 @@ def _import_patch_module():
     return importlib.import_module(module_name)
 
 
-def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
+@pytest.mark.parametrize("connector", ["CAMAsyncAFDConnector", "GpuAsyncAFDConnector"])
+def test_async_dp_attention_uses_regular_engine_core(monkeypatch, connector):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
 
     core_module.EngineCoreProc.run_engine_core(
-        vllm_config=_config(),
+        vllm_config=_config(connector=connector),
         dp_rank=1,
     )
     engine = core_module.last_engine
@@ -341,17 +342,20 @@ def test_async_dp_engine_patch_rebinds_after_backend_override(monkeypatch):
     assert core_module.last_engine.shutdown_called is True
 
 
+@pytest.mark.parametrize("connector", ["CAMAsyncAFDConnector", "GpuAsyncAFDConnector"])
 @pytest.mark.parametrize(
     "entrypoint",
     ["vllm.v1.engine.core_client", "vllm.entrypoints.cli.serve"],
 )
-def test_async_dp_coordinator_disables_wave_coordination(monkeypatch, entrypoint):
+def test_async_dp_coordinator_disables_wave_coordination(
+    monkeypatch, entrypoint, connector
+):
     _load_patch_module(monkeypatch)
     entrypoint_module = sys.modules[entrypoint]
 
     addresses = SimpleNamespace()
     with entrypoint_module.launch_core_engines(
-        _config(),
+        _config(connector=connector),
         object,
         False,
         addresses,

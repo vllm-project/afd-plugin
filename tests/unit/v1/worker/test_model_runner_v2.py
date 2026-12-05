@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -57,9 +57,11 @@ TEST_CUDAGRAPH_CAPTURE_SIZE = 8
 
 
 class _RecordingConnector:
+    attention_step = staticmethod(nullcontext)
+
     def __init__(self, events: list[str]):
         self.events = events
-        self.control_plane = self
+        self.control_plane: _RecordingConnector | None = self
         self.closed = False
 
     def update_state_from_dp_metadata(self, payload):
@@ -417,10 +419,12 @@ def test_v2_capture_forwards_ascend_slot_mappings_buffer(monkeypatch):
     ],
     ids=["dp1", "dp2"],
 )
+@pytest.mark.parametrize("has_control_plane", [False, True])
 def test_v2_capture_publishes_two_descriptor_events_outside_graph_body(
     monkeypatch,
     data_parallel_size,
     expected_dp_counts,
+    has_control_plane,
 ):  # long-test: descriptor warmup/capture payloads must precede native graph entry
     events: list[str] = []
     runner = _runner_for_metadata(
@@ -448,6 +452,8 @@ def test_v2_capture_publishes_two_descriptor_events_outside_graph_body(
             super().send_dp_metadata_list(payload)
 
     runner.connector = CaptureConnector(events)
+    if not has_control_plane:
+        runner.connector.control_plane = None
 
     def original_prepare(num_reqs, num_tokens, *args, **kwargs):
         prepare_calls.append((num_reqs, num_tokens))
@@ -509,15 +515,12 @@ def test_v2_capture_publishes_two_descriptor_events_outside_graph_body(
     assert AFDAttentionModelRunnerV2.capture_model(runner) == 23
 
     assert prepare_calls == [(1, 8), (1, 8), (2, 16), (2, 16)]
-    assert [(p.is_warmup, p.is_graph_capturing) for p in payloads] == [
-        (True, False),
-        (False, True),
-        (True, False),
-        (False, True),
-    ]
+    assert [(p.is_warmup, p.is_graph_capturing) for p in payloads] == (
+        [(True, False), (False, True)] * 2 if has_control_plane else []
+    )
     assert [
         p.dp_metadata_list[0].num_tokens_across_dp_cpu.tolist() for p in payloads
-    ] == expected_dp_counts
+    ] == (expected_dp_counts if has_control_plane else [])
     assert [m.tokens_lens for m in captured_metadata] == [[8], [8], [16], [16]]
     assert [m.tokens_unpadded_lens for m in captured_metadata] == [
         [8],
@@ -525,24 +528,11 @@ def test_v2_capture_publishes_two_descriptor_events_outside_graph_body(
         [16],
         [16],
     ]
-    assert events == [
-        "control_update",
-        "control_send",
-        "graph_enter",
-        "graph_exit",
-        "control_update",
-        "control_send",
-        "graph_enter",
-        "graph_exit",
-        "control_update",
-        "control_send",
-        "graph_enter",
-        "graph_exit",
-        "control_update",
-        "control_send",
-        "graph_enter",
-        "graph_exit",
-    ]
+    assert events == (
+        ["control_update", "control_send", "graph_enter", "graph_exit"] * 4
+        if has_control_plane
+        else ["graph_enter", "graph_exit"] * 4
+    )
     assert cudagraph_utils.prepare_inputs_to_capture is original_prepare
     assert (
         afd_forward_context.forward_context_module.create_forward_context
@@ -750,10 +740,12 @@ def test_v2_capture_profile_only_truncates_tracker_and_forwards_flag(monkeypatch
     [(0, 3), (1, 1)],
     ids=["rank0-real3", "rank1-idle-real1"],
 )
+@pytest.mark.parametrize("has_control_plane", [False, True])
 def test_v2_dp2_repeated_fullgraph_replay_sends_local_real_and_padded_tokens(
     monkeypatch,
     data_parallel_rank,
     real_tokens,
+    has_control_plane,
 ):  # long-test: repeated native replay consumes paired real/padded control payloads
     events: list[str] = []
     runner = _runner_for_metadata(
@@ -777,6 +769,8 @@ def test_v2_dp2_repeated_fullgraph_replay_sends_local_real_and_padded_tokens(
             super().send_dp_metadata_list(payload)
 
     runner.connector = ReplayConnector(events)
+    if not has_control_plane:
+        runner.connector.control_plane = None
 
     def native_replay(self, desc):
         metadata = runner._afd_pending_metadata
@@ -811,21 +805,17 @@ def test_v2_dp2_repeated_fullgraph_replay_sends_local_real_and_padded_tokens(
         ([8], [real_tokens]),
         ([8], [real_tokens]),
     ]
-    assert [(p.is_warmup, p.is_graph_capturing) for p in payloads] == [
-        (False, False),
-        (False, False),
-    ]
+    assert [(p.is_warmup, p.is_graph_capturing) for p in payloads] == (
+        [(False, False), (False, False)] if has_control_plane else []
+    )
     assert [
         p.dp_metadata_list[0].num_tokens_across_dp_cpu.tolist() for p in payloads
-    ] == [[8, 8], [8, 8]]
-    assert events == [
-        "control_update",
-        "control_send",
-        "native_replay",
-        "control_update",
-        "control_send",
-        "native_replay",
-    ]
+    ] == ([[8, 8], [8, 8]] if has_control_plane else [])
+    assert events == (
+        ["control_update", "control_send", "native_replay"] * 2
+        if has_control_plane
+        else ["native_replay"] * 2
+    )
     assert cudagraph_utils.CudaGraphManager.run_fullgraph is class_replay
     assert manager.__dict__["run_fullgraph"] is native_bound_replay
 
@@ -856,6 +846,37 @@ def test_v2_dp2_zero_work_without_native_replay_sends_no_control(monkeypatch):
     )
     assert events == []
     assert cudagraph_utils.CudaGraphManager.run_fullgraph is class_replay
+
+
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_attention_observes_peer_failure_after_native_forward(monkeypatch, use_graph):
+    events: list[str] = []
+    runner = _runner_for_metadata(events)
+    runner.connector.control_plane = None
+
+    @contextmanager
+    def attention_step():
+        yield
+        raise RuntimeError("remote FFN failed")
+
+    runner.connector.attention_step = attention_step
+    if use_graph:
+        runner.vllm_config.compilation_config.cudagraph_mode = (
+            CUDAGraphMode.FULL_DECODE_ONLY
+        )
+    runner.cudagraph_manager.run_fullgraph = lambda desc: events.append("replay")
+
+    def native_execute(self, *args, **kwargs):
+        if use_graph:
+            self.cudagraph_manager.run_fullgraph(_capture_descriptor(2, 2, 1))
+        else:
+            events.append("eager")
+
+    monkeypatch.setattr(native_v2.GPUModelRunner, "execute_model", native_execute)
+
+    with pytest.raises(RuntimeError, match="remote FFN failed"):
+        runner.execute_model(_scheduler_output(2))
+    assert events == ["replay" if use_graph else "eager"]
 
 
 def test_v2_replay_exception_restores_manager_and_sidecars(monkeypatch):
@@ -1127,12 +1148,16 @@ def test_dummy_profile_preserves_randomization(
 
 
 @pytest.mark.parametrize("raise_in_native", [False, True])
+@pytest.mark.parametrize("has_control_plane", [False, True])
 def test_v2_provider_orders_control_before_data_and_always_restores(
     monkeypatch,
     raise_in_native,
+    has_control_plane,
 ):  # long-test: success/failure share one native context and peer message protocol
     events: list[str] = []
     runner = _runner_for_metadata(events)
+    if not has_control_plane:
+        runner.connector.control_plane = None
     context = ForwardContext(
         no_compile_layers={},
         attn_metadata={},
@@ -1155,6 +1180,9 @@ def test_v2_provider_orders_control_before_data_and_always_restores(
     )
 
     def native_execute(self, *args, **kwargs):
+        from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+
+        assert should_skip_dp_coordination() is not has_control_plane
         native_context = forward_context_module.create_forward_context()
         native_context.additional_kwargs["afd_metadata"].connector.send_attn_output(
             None,
@@ -1178,7 +1206,9 @@ def test_v2_provider_orders_control_before_data_and_always_restores(
             == "native-result"
         )
 
-    assert events == ["control_update", "control_send", "data"]
+    assert events == (
+        ["control_update", "control_send", "data"] if has_control_plane else ["data"]
+    )
     assert (
         forward_context_module.create_forward_context is original_create_forward_context
     )
@@ -1517,6 +1547,24 @@ def test_v2_worker_factory_selects_plugin_runner_and_preserves_native_consumer(
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
 
 
+def test_worker_selects_the_gpu_ffn_runner_registered_by_its_connector(monkeypatch):
+    factory = ffn_worker.AFDConnectorFactory
+    monkeypatch.setattr(factory, "_registry", factory._registry.copy())
+    factory.register_connector(
+        "P2pNcclAFDConnector",
+        "afd_plugin.connectors.gpu.p2p",
+        "P2pNcclAFDConnector",
+        ffn_model_runner=(__name__, "_RunnerRecorder"),
+        replace=True,
+    )
+    config = _v2_config(role="ffn")
+    worker = _prepare_worker(AFDFFNWorker, config)
+    worker.device = torch.device("cpu")
+    worker.afd_cudagraph_policy = None
+
+    assert isinstance(worker._make_model_runner(), _RunnerRecorder)
+
+
 def test_worker_factory_failure_preserves_native_construction(
     monkeypatch, gpu_worker_case
 ):
@@ -1820,4 +1868,29 @@ def test_npu_v4_ubatch_prepare_error_restores_native_preparation(npu_v4_ubatch_c
         {"platform_stage": 0},
         {"platform_stage": 1},
     ]
+    assert events == []
+
+
+def test_validated_async_runner_accepts_connector_without_control_plane(monkeypatch):
+    events: list[str] = []
+    connector = _RecordingConnector(events)
+    connector.control_plane = None
+
+    def native_init(self, config, device):
+        self.vllm_config = config
+        self.device = device
+
+    monkeypatch.setattr(native_v2.GPUModelRunner, "__init__", native_init)
+    monkeypatch.setattr(v2_runner_module, "create_afd_gpu_profiler", lambda role: None)
+    config = _patch_v2_constructor_dependencies(monkeypatch, connector)
+    config.additional_config["afd"].update(
+        connector="GpuAsyncAFDConnector",
+        compute_gate_on_attention=True,
+    )
+    # parse_afd_config accepts the public JSON alias; validation is isolated by
+    # the constructor fixture, so this exercises only the runner lifecycle seam.
+    config.additional_config["afd"]["async"] = True
+
+    runner = AFDAttentionModelRunnerV2(config, torch.device("cpu"))
+    assert runner.connector is connector
     assert events == []
