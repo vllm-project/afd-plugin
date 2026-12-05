@@ -9,6 +9,7 @@ primary_code_paths:
   - "afd_plugin/ffn_faas/**"
   - "afd_plugin/v1/worker/ffn_metadata.py"
   - "afd_plugin/v1/worker/ffn_model_runner.py"
+  - "afd_plugin/v1/worker/async_ffn_model_runner.py"
   - "afd_plugin/v1/worker/ffn_routed_experts_model_runner.py"
   - "afd_plugin/v1/worker/ffn_worker.py"
   - "afd_plugin/v1/worker/npu/ffn_model_runner.py"
@@ -38,6 +39,7 @@ validation_paths:
   - "tests/npu/test_afd_async_layered_w8a8.py"
   - "tests/unit/v1/worker/test_ffn_metadata.py"
   - "tests/unit/v1/worker/test_ffn_model_runner.py"
+  - "tests/unit/v1/worker/test_async_ffn_model_runner.py"
   - "tests/unit/v1/worker/test_ffn_routed_experts_model_runner.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
@@ -71,7 +73,7 @@ related_issues:
   - "#105"
   - "#107"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-11-10
 ---
 
 # FFN runtime
@@ -205,11 +207,32 @@ Releasing DeepEP lanes is a barrier over every M2N rank, so a stopped GPU F
 completes its release when Attention shuts down too. See the
 [GPU standalone service guide](../../gpu/STANDALONE_FFN_SERVICE.md).
 
+CUDA async NVSHMEM models over `GpuAsyncAFDConnector` have a GPU standalone F
+entry point, `--backend gpu-async`, sharing the GPU device/F-only compute-group
+environment base under `ffn_faas/platforms/gpu/`:
+
+- `GPUAsyncAdapter` and `GPUAsyncFFNConfig` validate on CPU the async connector
+  (`async=true`, `compute_gate_on_attention=true`), F TP 1 with EP, linear
+  expert placement, `FULL_DECODE_ONLY` or eager mode, no speculative decoding,
+  and valid `GpuAsyncExtraInfo` / `ring_depth` settings. The receiver shutdown
+  timeout defaults to the connector's stop budget, which covers an in-flight
+  receive poll, producer drain and a 5 s grace period.
+- `GPUAsyncFFNEnvironment` preflights the NVSHMEM host library before weight
+  loading, keeps modular MoE backends (without DeepGEMM/Triton pinning), loads
+  the role-aware AFD model (`routed_experts_connector=False`), and drops
+  `TORCHELASTIC_USE_AGENT_STORE` before the cross-role rendezvous.
+- `AsyncGPUFFNBackend` constructs `GPUAsyncFFNModelRunner`, loads weights, runs
+  `prepare_for_serving()` in `WARMUP` before `initialize_afd_connector()`
+  (since Attention can dispatch immediately after the rendezvous), polls
+  arrivals via `execute_connector_driven_step()`, and runs `drain()` plus
+  `session.finish_receiver()` in `receiver_exited()` before `shutdown()`.
+
 | Platform | Worker | Model runner | Current connectors |
 | --- | --- | --- | --- |
 | CUDA | `afd_plugin.v1.worker.AFDFFNWorker` | `GPUFFNModelRunner` | `P2pNcclAFDConnector` |
 | CUDA | `afd_plugin.v1.worker.AFDFFNWorker` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` (any `AFDRoutedExpertsConnector`) |
 | CUDA standalone (`ffn_faas`, no Worker) | `DeepEPM2NFFNBackend` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` |
+| CUDA standalone (`ffn_faas`, no Worker) | `AsyncGPUFFNBackend` | `GPUAsyncFFNModelRunner` | `GpuAsyncAFDConnector` |
 | NPU standalone (`ffn_faas`, no Worker) | `CAMFFNBackend` | `AsyncNPUFFNModelRunner` | `CAMAsyncAFDConnector` |
 | NPU | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | `AFDNPUFFNModelRunner` (sync), `AsyncNPUFFNModelRunner` or `MegaNPUFFNModelRunner` | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
@@ -371,20 +394,20 @@ receives work items independently of Attention's DBO threads.
 
 ## Daemon step selection
 
-The worker selects the FFN step path from the runner chosen at construction and
-the optional `connector.control_plane` interface:
+The GPU worker uses the FFN runner registered by the connector, falling back
+to the routed-experts or ordinary GPU runner. The execution paths are:
 
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
 | Mega runner | `CAMAsyncMegaAFDConnector` | Poll the completion event and submit a fused receive/compute/send call when the previous call has completed. The device operator selects a ready DP/layer. All ubatches share one FFN lane, stream and completion event, with at most one fused call in flight. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
 | `control_plane is not None` | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
-| `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
+| `control_plane is None` | `GpuAsyncAFDConnector`, `CAMAsyncAFDConnector` | Block directly on a connector work item; no separate DP-metadata control plane. |
 
-The connector-driven path exists only on Ascend. GPU FFN supports
-control-plane-driven connectors exclusively: `GPUFFNModelRunner` asserts
-`connector.control_plane is not None` at construction, and the GPU daemon loop
-raises `NotImplementedError` if a connector without a control plane is ever
-installed.
+The async GPU runner prepares local expert graphs before connector rendezvous.
+Each arrival selects an eager forward or its layer's smallest fitting graph.
+During shutdown the worker allows the session's receive and drain budget
+before joining the receiver. The async runner validates producer completion
+before releasing graph buffers or symmetric memory.
 
 ```mermaid
 flowchart TD
@@ -393,9 +416,9 @@ flowchart TD
     CONTROL --> FLAGS{"Profile, warmup, capture, replay, or eager?"}
     FLAGS --> GRAPH["Prepare graph state or eager context"]
     GRAPH --> RECEIVE["Receive Attention payload"]
-    CONTROL_PLANE -->|is None| WORK["Receive CAM payload"]
+    CONTROL_PLANE -->|is None| WORK["Receive connector work item"]
     RECEIVE --> COMPUTE["Role-aware FFN compute"]
-    WORK --> LAYERED["Layered FFN compute on device"]
+    WORK --> LAYERED["Execute local experts"]
     LAYERED --> SEND
     COMPUTE --> SEND["Send result to Attention"]
     SEND --> START
@@ -635,3 +658,21 @@ optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
 open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
+
+## Async GPU candidate lifecycle
+
+`GPUAsyncFFNModelRunner` consumes the async GPU connector's arriving work items
+and selects the layer from their validated headers. It does not construct a
+scheduler or perform an FFN DP agreement. The model computes already-routed rows
+through its local expert adapter and returns routed and shared outputs for the
+connector to combine.
+
+Optional bucketed expert graphs use fixed input/count buffers, reserve the
+largest grouped-GEMM workspace before capture, and run oversized or uncaptured
+items eagerly. Capture finishes before the cross-role rendezvous so Attention
+profiling can immediately dispatch. The connector's `FFNExecutionSession` owns
+the producer-drain handshake; worker shutdown retains model and transport
+resources until that session finishes. Local expert graphs and both stages have
+been exercised on single-node and two-node H20 with DeepSeek-V2-Lite-Chat. The
+[validation record](../async_gpu_cross_node_research.md) describes the cases run.
+For this connector, other models, quantization and larger topologies remain unqualified.

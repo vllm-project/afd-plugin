@@ -1,15 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Native CPU V4 attention seams; no CUDA profiling or kernel proof."""
+"""Lightweight setup for native V4 attention and MoE tests."""
 
 from types import SimpleNamespace
 
 import torch
 from torch import nn
 from vllm import forward_context
+from vllm.config import set_current_vllm_config
+from vllm.distributed import parallel_state
 from vllm.forward_context import ForwardContext, set_forward_context
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.v1.worker import workspace
+
+from afd_plugin.config import AFD_ASYNC_GPU_CONNECTOR
+from afd_plugin.model_executor.ffn import remote
+from afd_plugin.model_executor.models import deepseek_v4 as adapter
+from tests.unit.fakes.vllm_config import attention_moe_vllm_config
+
+V4_PROXY_HIDDEN_SIZE = 8
+
+
+class _FakeAttention(nn.Module):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
+
+
+def build_attention_moe_layer(
+    monkeypatch, layer_idx: int, *, connector="P2pNcclAFDConnector"
+):
+    """An Attention-role decoder layer around vLLM's real ``DeepseekV4MoE``."""
+    hf_config = SimpleNamespace(
+        hidden_size=V4_PROXY_HIDDEN_SIZE,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        n_shared_experts=1,
+        vocab_size=32,
+        hidden_act="silu",
+        routed_scaling_factor=1.5,
+        scoring_func="sqrtsoftplus",
+        topk_method="noaux_tc",
+        swiglu_limit=10.0,
+        norm_topk_prob=True,
+        mlp_layer_types=["hash_moe", "moe"],
+        rms_norm_eps=1e-6,
+        hc_mult=2,
+        hc_sinkhorn_iters=3,
+        hc_eps=1e-6,
+    )
+    config = attention_moe_vllm_config(
+        connector=connector,
+        compute_gate_on_attention=connector == AFD_ASYNC_GPU_CONNECTOR,
+        hf_config=hf_config,
+    )
+    native = adapter.native
+    monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
+    # The native block builds its gate and shared experts before AFD drops them.
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        native, "get_ep_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        native,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(native, "_select_dsv4_attn_cls", lambda _config: _FakeAttention)
+    monkeypatch.setattr(adapter, "afd_v4_attention_cls", lambda attn_cls: attn_cls)
+    with set_current_vllm_config(config):
+        return adapter.AFDDeepseekV4DecoderLayer(
+            config, prefix=f"model.layers.{layer_idx}"
+        )
 
 
 def afd_stage_context(*, tokens: int | None, stages: int) -> ForwardContext:
