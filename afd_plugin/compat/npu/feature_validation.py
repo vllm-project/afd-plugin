@@ -32,9 +32,8 @@ def fail_if_unsupported_npu_afd_features(
     is_dsv4 = _is_dsv4_target(vllm_config)
     if afd_config.connector == AFD_ASYNC_CONNECTOR and _is_dsv41_target(vllm_config):
         raise RuntimeError(
-            "DeepSeek-V4.1 Async CAM is split out of #693 and tracked "
-            "separately; use CAMP2pAFDConnector with "
-            "compute_gate_on_attention=false",
+            "DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
+            "with FFN-side routing",
         )
     if afd_config.connector == AFD_ASYNC_CONNECTOR and not is_dsv4:
         raise RuntimeError(

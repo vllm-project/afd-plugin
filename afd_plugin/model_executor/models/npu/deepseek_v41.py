@@ -30,8 +30,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
 
-from afd_plugin.config import parse_afd_config
-from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
@@ -76,8 +75,6 @@ def _refresh_ascend_fused_moe() -> None:
 def _checkpoint_weight_roles(
     name: str,
     *,
-    attn_owns_gate: bool = True,
-    attention_shared_experts: bool = False,
     attention_owns_engram: bool = False,
 ) -> frozenset[str]:
     """Return the AFD owner for a DeepSeek-V4.1 checkpoint path.
@@ -86,11 +83,9 @@ def _checkpoint_weight_roles(
     model exposes ``self_attn``/``mlp``.  The native loader performs that name
     conversion later, so filtering must understand both spellings here.
 
-    ``attn_owns_gate`` describes whether the Attention role built a router for
-    the current configuration.  Handing a role a path it never registered is
-    not a harmless no-op: the upstream Ascend loader indexes its parameter dict
-    by name without a membership check, so it raises ``KeyError`` instead of
-    skipping.
+    This PR only has the synchronous gate-on-FFN path: Attention owns the
+    attention/Engram tensors, FFN owns the complete native MoE (gate, vision
+    bias, shared and routed experts), and norms/HC stay on both roles.
 
     ``attention_owns_engram`` is False on the FFN role, which never allocates
     the n-gram tables; the FFN role must not receive their checkpoint paths.
@@ -106,26 +101,12 @@ def _checkpoint_weight_roles(
     if layer_path is None:
         return _BOTH_ROLES
 
-    _, stage, remainder = layer_path
+    _, stage, _ = layer_path
     if stage in ("attn", "self_attn"):
         return _ATTENTION_ROLES
     if stage == "engram":
         return _ATTENTION_ROLES if attention_owns_engram else _NO_ROLES
     if stage in ("ffn", "mlp"):
-        if attention_shared_experts and remainder and remainder[0] == "shared_experts":
-            return _ATTENTION_ROLES
-        if remainder and remainder[0] == "gate":
-            # The vision router bias is registered only by the native MoE, so
-            # an Attention-side router shell has no slot for it even when it
-            # owns the rest of the gate.
-            if len(remainder) > 1 and remainder[1] == "bias_vl":
-                return _FFN_ROLES
-            # Every other router parameter, including the Hash id table,
-            # belongs to each role that built a router.  With gate-on-Attention
-            # the Attention shell registers ``tid2eid`` for Hash layers and
-            # routes from it, while the native FFN MoE registers its own copy.
-            # With the gate on FFN the Attention MoE slot is parameter-free.
-            return _BOTH_ROLES if attn_owns_gate else _FFN_ROLES
         return _FFN_ROLES
     if stage in (
         "attn_norm",
@@ -149,6 +130,11 @@ def _validate_supported_config(
     """Reject DeepSeek-V4.1 modes outside the initial Ascend AFD contract."""
     if native.current_platform.device_type != "npu":
         raise RuntimeError("AFD DeepSeek-V4.1 currently supports Ascend NPU only")
+    if afd_config.connector != CAMP2P_CONNECTOR:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
+            "with FFN-side routing",
+        )
     model_config = cast(ModelConfig, vllm_config.model_config)
     multimodal_config = model_config.multimodal_config
     if (
@@ -161,8 +147,8 @@ def _validate_supported_config(
         )
     if afd_config.compute_gate_on_attention:
         raise RuntimeError(
-            "AFD DeepSeek-V4.1 in this PR supports only gate-on-FFN; "
-            "gate-on-Attention is rejected",
+            "AFD DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
+            "with FFN-side routing",
         )
 
     parallel_config = vllm_config.parallel_config
@@ -663,19 +649,6 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
             and isinstance(layer.mlp, native.DeepseekV41MoE)
         )
 
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        layer = self.layers[layer_idx]
-        if not isinstance(layer.mlp, native.DeepseekV41MoE):
-            raise RuntimeError("DSV4.1 layer does not own a native MoE")
-        gate = layer.mlp.gate
-        return AFDExpertRoutingSpec(
-            router_logits_width=int(layer.mlp.n_routed_experts),
-            router_logits_dtype=gate.out_dtype or gate.weight.dtype,
-        )
-
 
 class AFDDeepseekV41ForCausalLM(
     AFDCausalLMHooks,
@@ -701,8 +674,8 @@ class AFDDeepseekV41ForCausalLM(
         self.afd_role = self.afd_config.role
         if self.afd_config.compute_gate_on_attention:
             raise RuntimeError(
-                "DeepSeek-V4.1 in this PR supports only gate-on-FFN; "
-                "gate-on-Attention is split out with Async CAM",
+                "DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
+                "with FFN-side routing",
             )
         self.afd_requires_attention_routing = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -715,8 +688,6 @@ class AFDDeepseekV41ForCausalLM(
             role=self.afd_role,
             classify=partial(
                 _checkpoint_weight_roles,
-                attn_owns_gate=False,
-                attention_shared_experts=False,
                 attention_owns_engram=bool(self.model.has_engram),
             ),
         )

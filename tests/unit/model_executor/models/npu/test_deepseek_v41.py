@@ -117,15 +117,13 @@ def test_non_text_paths_belong_to_no_afd_role(
 ) -> None:
     """The text-only split never executes vision or draft tensors."""
 
-    for attn_owns_gate in (True, False):
-        assert (
-            _checkpoint_weight_roles(
-                name,
-                attn_owns_gate=attn_owns_gate,
-                attention_owns_engram=True,
-            )
-            == frozenset()
+    assert (
+        _checkpoint_weight_roles(
+            name,
+            attention_owns_engram=True,
         )
+        == frozenset()
+    )
 
 
 @pytest.mark.parametrize(
@@ -149,11 +147,7 @@ def test_attention_paths_are_attention_owned(
     ],
 )
 def test_expert_paths_are_ffn_owned(_checkpoint_weight_roles, name: str) -> None:
-    for attn_owns_gate in (True, False):
-        assert _checkpoint_weight_roles(
-            name,
-            attn_owns_gate=attn_owns_gate,
-        ) == frozenset({"ffn"})
+    assert _checkpoint_weight_roles(name) == frozenset({"ffn"})
 
 
 @pytest.mark.parametrize(
@@ -168,14 +162,7 @@ def test_gate_paths_follow_the_router_owner(
 ) -> None:
     """A role that built no router raises ``KeyError`` on a foreign gate path."""
 
-    assert _checkpoint_weight_roles(
-        name,
-        attn_owns_gate=True,
-    ) == frozenset({"attention", "ffn"})
-    assert _checkpoint_weight_roles(
-        name,
-        attn_owns_gate=False,
-    ) == frozenset({"ffn"})
+    assert _checkpoint_weight_roles(name) == frozenset({"ffn"})
 
 
 @pytest.mark.parametrize(
@@ -202,7 +189,6 @@ def test_vision_router_bias_stays_on_the_ffn_role(_checkpoint_weight_roles) -> N
 
     assert _checkpoint_weight_roles(
         "model.layers.0.ffn.gate.bias_vl",
-        attn_owns_gate=True,
     ) == frozenset({"ffn"})
 
 
@@ -230,10 +216,7 @@ def test_role_filter_preserves_original_loader_names(weight_policy, role):
             weight_policy["filter_role_weights"](
                 iter(weights),
                 role=role,
-                classify=partial(
-                    weight_policy["_checkpoint_weight_roles"],
-                    attn_owns_gate=True,
-                ),
+                classify=weight_policy["_checkpoint_weight_roles"],
             )
         )
         == expected
