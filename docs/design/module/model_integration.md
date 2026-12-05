@@ -368,15 +368,14 @@ architecture rather than a V4 variant: it adds source-shared hybrid attention
 state, candidate-index buffers, Engram n-gram memory, and bounded decoder
 replay. Attention therefore keeps the complete native decoder forward and only
 its FFN slot is replaced by a parameter-free `RemoteFFNProxy`. FFN constructs
-the native `DeepseekV41MoE`. Async CAM executes routed experts through the
-mandatory layered executor using `get_quantized_expert_weights()`; synchronous
-CAMP2P uses `compute_ffn_output()` with the gate on FFN.
+the native `DeepseekV41MoE`. The adapter retains the Async CAM layered-extraction
+path, but this PR admits only synchronous CAMP2P with the gate on FFN; Async CAM
+is rejected at admission until it has its own A5 validation.
 
 The router shell, CAM exchange, shared-expert layout, and layered FFN extraction
 are parameter-identical to DeepSeek V4, so the adapter subclasses
 `AFDDeepseekV4MoE` only to widen `forward` with the native
 `already_sequence_parallel` argument.
-`compute_gate_on_attention=true` reuses the V4 Attention-side gate helpers;
 gate-on-FFN reuses the V4 Hash-id proxy.
 
 Engram tables, candidate buffers, and shared attention state exist only on
@@ -398,16 +397,14 @@ unchanged. An unclassified
 layer path raises instead of silently loading on both roles.
 
 This path requires Ascend NPU, text-only execution through
-`--language-model-only`, and pipeline-parallel size 1. Async CAM additionally
-requires `compute_gate_on_attention=true`; sequence-parallel MoE is allowed only
-in that mode. It rejects EPLB, prefill/decode context parallelism, speculative
-decoding, LoRA, and `cache_config.swa_bounded_replay` during construction. The
-[historical validation record](https://github.com/vllm-project/afd-plugin/pull/534#issuecomment-6673840619)
-reports A3 A1/F12 W8A8 eager serving with the legacy non-layered FFN path and
-a server-local prefix fix. It does not qualify this rebased layered path;
-role loading, generated-answer accuracy and concurrent serving need a new NPU
-run. Graph execution, long stability runs and performance gains remain
-unqualified.
+`--language-model-only`, pipeline-parallel size 1, synchronous CAMP2P and
+`compute_gate_on_attention=false`. It rejects Async CAM/Async Mega, EPLB,
+prefill/decode context parallelism, speculative decoding, LoRA, and
+`cache_config.swa_bounded_replay` during construction. On A5 (4A4F, Engram on,
+`FULL_DECODE_ONLY` graph) the full GSM8K set scored 95.75 eager / 95.60 graph
+and the 128×8222/32 synthetic run reached 375,661 total token/s with zero failed
+requests. Numerical parity against the colocated native model and long stability
+runs remain unqualified.
 
 ### Qwen3 MoE CUDA boundary
 

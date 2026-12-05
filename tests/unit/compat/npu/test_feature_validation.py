@@ -563,7 +563,7 @@ def test_dsv41_sync_gate_on_ffn_is_admitted():
     _admit(config)
 
 
-def test_dsv41_async_gate_on_attention_remains_supported():
+def test_dsv41_async_cam_is_rejected_at_admission():
     config = _vllm_config(
         connector="CAMAsyncAFDConnector",
         async_dp=True,
@@ -572,4 +572,5 @@ def test_dsv41_async_gate_on_attention_remains_supported():
     )
     config.model_config.hf_text_config.model_type = "deepseek_v41"
 
-    _admit(config)
+    with pytest.raises(RuntimeError, match="Async CAM is not validated"):
+        _admit(config)

@@ -30,6 +30,11 @@ def fail_if_unsupported_npu_afd_features(
 
     afd_config = afd_config or parse_afd_config(vllm_config)
     is_dsv4 = _is_dsv4_target(vllm_config)
+    if afd_config.connector == AFD_ASYNC_CONNECTOR and _is_dsv41_target(vllm_config):
+        raise RuntimeError(
+            "DeepSeek-V4.1 Async CAM is not validated in #693; use "
+            "CAMP2pAFDConnector with compute_gate_on_attention=false",
+        )
     if afd_config.connector == AFD_ASYNC_CONNECTOR and not is_dsv4:
         raise RuntimeError(
             "Async CAM requires DeepSeek V4 with layered W4A8/W8A8 FFN experts"
