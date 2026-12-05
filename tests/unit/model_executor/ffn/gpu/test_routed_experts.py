@@ -218,6 +218,37 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
     torch.testing.assert_close(out[active], _reference(rows, layer)[active])
 
 
+def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_path(
+    cpu_experts,
+):
+    """Rows grouped per slot with 4-row aligned groups (ends only, no slot
+    ids) on a kernel that cannot read them in place run through ``apply`` with
+    the slot ids the groups imply; alignment gaps and tail rows stay inactive.
+
+    Why: expert-major receive must keep working on every validated kernel,
+    not only DeepGEMM on SM90.
+    """
+    experts, layer = cpu_experts
+    x = torch.randn(8, HIDDEN)
+    weights = torch.rand(8, 1)
+    grouped = RoutedRows(
+        x=x,
+        x_scale=None,
+        topk_ids=None,
+        topk_weights=weights,
+        expert_ends=torch.tensor([2, 4, 6], dtype=torch.int32),
+        expert_alignment=4,
+    )
+    ids = torch.tensor([[0], [0], [-1], [-1], [2], [2], [-1], [-1]], dtype=torch.int32)
+    explicit = RoutedRows(x=x, x_scale=None, topk_ids=ids, topk_weights=weights)
+    out = torch.full((8, HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(grouped, out)
+
+    active = (ids >= 0).view(-1)
+    torch.testing.assert_close(out[active], _reference(explicit, layer)[active])
+
+
 FP8_HIDDEN = 256
 
 
@@ -308,7 +339,11 @@ def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
     assert experts.spec.expert_ids == {MOE_LAYER: (3, 4, 5)}
     assert experts.spec.payload_formats == frozenset({"bf16"})
     assert experts.spec.fp8_scale_pow2 is False
-    assert experts.spec.descriptor[str(MOE_LAYER)]["experts"].endswith("CPUExperts")
+    # No in-place grouped path: expert-major groups are packed back to back.
+    assert experts.spec.expert_alignment == 1
+    descriptor = experts.spec.descriptor[str(MOE_LAYER)]
+    assert descriptor["experts"].endswith("CPUExperts")
+    assert descriptor["reads_grouped_rows"] is False
 
 
 @pytest.mark.parametrize("monolithic", [False, True])

@@ -14,8 +14,11 @@ from afd_plugin.connectors.metadata import (  # noqa: E402
     AFDControlPayload,
     AFDDPMetadata,
     AFDTransferMetadata,
+    RoutedRows,
     decode_control_payload,
     encode_control_payload,
+    grouped_counts,
+    grouped_starts,
     grouped_topk_ids,
     recv_control_payload,
 )
@@ -260,3 +263,78 @@ def test_grouped_topk_ids_maps_rows_to_their_slot_and_tail_rows_to_inactive(
     assert ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1, -1]
     if out is not None:
         assert ids.data_ptr() == out.data_ptr()
+
+
+# Groups aligned to 4 rows: slot 0 holds rows [0, 2), slot 1 is empty (it
+# starts and ends at 4), slot 2 holds rows [4, 6); rows 2-3 are the alignment
+# gap and rows 6-9 receive-buffer tail.
+ALIGNED_ENDS = (2, 4, 6)
+ALIGNED_IDS = [0, 0, -1, -1, 2, 2, -1, -1, -1, -1]
+
+
+@pytest.mark.parametrize("ends", [ALIGNED_ENDS, (2, 2, 6)], ids=["dense", "flat"])
+def test_aligned_grouped_ids_skip_alignment_gaps(ends):
+    """With groups starting at a multiple of the alignment, gap rows between
+    groups are inactive, whether an empty slot's end is its aligned start or
+    the previous end.
+
+    Why: a kernel that maps gap rows to the next slot would run that expert
+    on garbage rows and send their output back to tokens through combine.
+    """
+    group_ends = torch.tensor(ends, dtype=torch.int32)
+
+    ids = grouped_topk_ids(group_ends, 10, alignment=4)
+
+    assert ids.view(-1).tolist() == ALIGNED_IDS
+    assert grouped_starts(group_ends, 4).tolist() == [0, 4, 4]
+    assert grouped_counts(group_ends, 4).tolist() == [2, 0, 2]
+
+
+def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
+    """Grouped rows that carry only their ends give kernels without an
+    in-place grouped path the same slot ids and counts as explicit ids.
+
+    Why: the FFN falls back to vLLM's apply for those kernels on the same
+    receive layout.
+    """
+    rows = RoutedRows(
+        x=torch.zeros(10, 4),
+        x_scale=None,
+        topk_ids=None,
+        topk_weights=torch.ones(10, 1),
+        expert_ends=torch.tensor(ALIGNED_ENDS, dtype=torch.int32),
+        expert_alignment=4,
+    )
+
+    assert rows.top_k == 1
+    assert rows.route_ids().view(-1).tolist() == ALIGNED_IDS
+    assert rows.slot_counts().tolist() == [2, 0, 2]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"topk_ids": None}, "needs topk_ids or expert_ends"),
+        (
+            {
+                "topk_ids": torch.zeros(4, 2, dtype=torch.int32),
+                "expert_ends": torch.tensor([4], dtype=torch.int32),
+            },
+            "one route each",
+        ),
+        (
+            {
+                "topk_ids": None,
+                "expert_ends": torch.tensor([4], dtype=torch.int32),
+                "expert_alignment": 0,
+            },
+            "must be positive",
+        ),
+    ],
+    ids=["no-routes", "grouped-top-k", "alignment"],
+)
+def test_routed_rows_reject_contradictory_layouts(kwargs, message):
+    fields = {"x": torch.zeros(4, 4), "x_scale": None, "topk_weights": None}
+
+    with pytest.raises(ValueError, match=message):
+        RoutedRows(**fields, **kwargs)

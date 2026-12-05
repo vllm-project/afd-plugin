@@ -363,19 +363,22 @@ class RoutedRows:
             scales.
         topk_ids: ``[R, K]`` int32 or int64 local expert slot
             (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
-            another rank, tail or padding row).
+            another rank, tail or padding row). ``None`` for grouped rows that
+            give ``expert_ends`` instead (``route_ids`` derives the ids).
         topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
             unweighted result (``K`` must be 1; the caller weights later).
         expert_counts: Optional ``[E_local]`` int32 device count of active
             rows per slot, passed when the connector already has it so kernels
             that count rows themselves can skip that pass. Never read on the
             host.
-        expert_ends: ``[E_local]`` int32 end row of each slot's rows, set when
-            the rows are FP8, grouped per slot (``K = 1``) and each group
-            starts at a multiple of ``expert_alignment``: the layout
-            DeepGEMM's grouped GEMM reads in place. ``topk_ids`` is then
-            ``None``.
-        expert_alignment: Row alignment of the groups of ``expert_ends``.
+        expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32
+            inclusive end row of each slot's group, DeepGEMM's prefix-sum
+            layout. Slot ``e`` owns rows ``[align_up(expert_ends[e - 1],
+            expert_alignment), expert_ends[e])``; alignment gaps and rows past
+            the last end are inactive. Kernels that read this layout in place
+            (DeepGEMM's grouped GEMM) skip building slot ids.
+        expert_alignment: Row alignment of each group's start (``1``: groups
+            are packed back to back).
     """
 
     x: torch.Tensor
@@ -386,6 +389,20 @@ class RoutedRows:
     expert_ends: torch.Tensor | None = None
     expert_alignment: int = 1
 
+    def __post_init__(self) -> None:
+        if self.topk_ids is None and self.expert_ends is None:
+            raise ValueError("RoutedRows needs topk_ids or expert_ends")
+        if self.expert_alignment < 1:
+            raise ValueError(
+                f"expert_alignment must be positive, got {self.expert_alignment}"
+            )
+        if (
+            self.expert_ends is not None
+            and self.topk_ids is not None
+            and self.topk_ids.shape[1] != 1
+        ):
+            raise ValueError("grouped rows (expert_ends) have one route each")
+
     @property
     def num_rows(self) -> int:
         return int(self.x.shape[0])
@@ -393,6 +410,21 @@ class RoutedRows:
     @property
     def top_k(self) -> int:
         return 1 if self.topk_ids is None else int(self.topk_ids.shape[1])
+
+    def route_ids(self) -> torch.Tensor:
+        """``[R, K]`` int32 slot ids: ``topk_ids``, or derived from the groups."""
+        if self.topk_ids is not None:
+            return self.topk_ids
+        assert self.expert_ends is not None
+        return grouped_topk_ids(
+            self.expert_ends, self.num_rows, alignment=self.expert_alignment
+        )
+
+    def slot_counts(self) -> torch.Tensor | None:
+        """``[E_local]`` int32 active rows per slot on the device, if known."""
+        if self.expert_counts is not None or self.expert_ends is None:
+            return self.expert_counts
+        return grouped_counts(self.expert_ends, self.expert_alignment)
 
 
 LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
@@ -429,12 +461,18 @@ class ExpertsSpec:
             scales rounded up to a power of two.
         descriptor: JSON-safe description of the kernels and weights; must be
             equal on every FFN rank.
+        expert_alignment: Row alignment the experts want each slot's group to
+            start at when the connector delivers rows grouped per slot
+            (``RoutedRows.expert_ends``). Kernels that read that layout in
+            place (DeepGEMM's grouped GEMM) ask for their M alignment; ``1``
+            packs groups back to back.
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
     payload_formats: frozenset[str]
     fp8_scale_pow2: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
+    expert_alignment: int = 1
 
     def to_mapping(self) -> dict[str, Any]:
         """A picklable, JSON-safe form for the handshake."""
@@ -445,22 +483,48 @@ class ExpertsSpec:
             "payload_formats": sorted(self.payload_formats),
             "fp8_scale_pow2": self.fp8_scale_pow2,
             "descriptor": dict(self.descriptor),
+            "expert_alignment": self.expert_alignment,
         }
 
 
-def grouped_topk_ids(
-    group_ends: torch.Tensor, num_rows: int, out: torch.Tensor | None = None
-) -> torch.Tensor:
-    """``[num_rows, 1]`` int32 slot ids of rows grouped contiguously per slot.
+def grouped_starts(group_ends: torch.Tensor, alignment: int = 1) -> torch.Tensor:
+    """``[E_local]`` first row of each slot's group: the previous group's end
+    rounded up to ``alignment`` (DeepGEMM's prefix-sum layout)."""
+    previous = torch.cat((group_ends.new_zeros(1), group_ends[:-1]))
+    if alignment == 1:
+        return previous
+    return (previous + alignment - 1) // alignment * alignment
 
-    ``group_ends`` is the ``[E_local]`` inclusive prefix sum of the rows per
-    slot, so slot ``e`` owns rows ``[group_ends[e - 1], group_ends[e])``. Rows
-    at or past ``group_ends[-1]`` get ``-1``. Runs on the device without a
-    host read, so it is CUDA-graph capturable.
+
+def grouped_counts(group_ends: torch.Tensor, alignment: int = 1) -> torch.Tensor:
+    """``[E_local]`` active rows per slot of grouped rows, on the device."""
+    return (group_ends - grouped_starts(group_ends, alignment)).clamp_min_(0)
+
+
+def grouped_topk_ids(
+    group_ends: torch.Tensor,
+    num_rows: int,
+    out: torch.Tensor | None = None,
+    *,
+    alignment: int = 1,
+) -> torch.Tensor:
+    """``[num_rows, 1]`` int32 slot ids of rows grouped per slot.
+
+    ``group_ends`` is the ``[E_local]`` inclusive end row of each slot's
+    group, and each group starts at the previous end rounded up to
+    ``alignment``: slot ``e`` owns rows ``[align_up(group_ends[e - 1]),
+    group_ends[e])``. Alignment gaps and rows at or past ``group_ends[-1]``
+    get ``-1``. Runs on the device without a host read, so it is CUDA-graph
+    capturable.
     """
     rows = torch.arange(num_rows, device=group_ends.device, dtype=group_ends.dtype)
     ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
-    ids.masked_fill_(ids >= group_ends.shape[0], -1)
+    num_slots = group_ends.shape[0]
+    inactive = ids >= num_slots
+    if alignment > 1:
+        starts = grouped_starts(group_ends, alignment)
+        inactive |= rows < starts[ids.clamp(max=num_slots - 1)]
+    ids.masked_fill_(inactive, -1)
     if out is None:
         return ids.view(num_rows, 1)
     out.view(num_rows).copy_(ids)
@@ -629,6 +693,8 @@ __all__ = [
     "RoutedRows",
     "decode_control_payload",
     "encode_control_payload",
+    "grouped_counts",
+    "grouped_starts",
     "grouped_topk_ids",
     "recv_control_payload",
     "send_control_payload",

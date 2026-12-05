@@ -28,6 +28,7 @@ from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
     connector as connector_module,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
+    AgreedExperts,
     DeepEPM2NConfig,
     bucket_ladder,
     local_handshake_info,
@@ -1083,12 +1084,14 @@ def _experts_spec(
     payload_formats: tuple[str, ...] = ("bf16",),
     fp8_scale_pow2: bool = False,
     descriptor: dict | None = None,
+    expert_alignment: int = 1,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
         payload_formats=frozenset(payload_formats),
         fp8_scale_pow2=fp8_scale_pow2,
         descriptor=descriptor or TRITON_EXPERTS,
+        expert_alignment=expert_alignment,
     )
 
 
@@ -1097,13 +1100,22 @@ def _model_infos(
     ffn_ranges: tuple[range, range] = (range(0, 4), range(4, 8)),
     attention_layers: list[int] = MOE_LAYERS,
     descriptors: tuple[dict, dict] = (TRITON_EXPERTS, TRITON_EXPERTS),
+    alignments: tuple[int, int] = (1, 1),
     **spec_kwargs,
 ) -> list:
     infos = [
         local_model_info(
-            MOE_LAYERS, _experts_spec(experts, descriptor=descriptor, **spec_kwargs)
+            MOE_LAYERS,
+            _experts_spec(
+                experts,
+                descriptor=descriptor,
+                expert_alignment=alignment,
+                **spec_kwargs,
+            ),
         )
-        for experts, descriptor in zip(ffn_ranges, descriptors, strict=True)
+        for experts, descriptor, alignment in zip(
+            ffn_ranges, descriptors, alignments, strict=True
+        )
     ]
     infos.append(local_model_info(attention_layers, None))
     return infos
@@ -1128,18 +1140,30 @@ def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
         payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
     )
 
-    assert (
-        validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
-        is fp8_scale_pow2
-    )
+    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
+
+    assert agreed == AgreedExperts(fp8_scale_pow2=fp8_scale_pow2, expert_alignment=1)
+
+
+def test_model_check_adopts_the_ffn_experts_group_alignment():
+    """FFN experts that read grouped rows in place ask for DeepGEMM's M
+    alignment; every rank adopts it.
+
+    Why: the transport on both roles pads each expert's group to it, and the
+    FFN's grouped GEMM reads the receive buffer as that layout.
+    """
+    infos = _model_infos(alignments=(128, 128))
+
+    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+
+    assert agreed.expert_alignment == 128
 
 
 def test_model_check_skips_when_no_rank_reports():
     """Ranks that report nothing (the connector harness) skip the check."""
-    assert (
-        validate_model_infos([None, None, None], SMALL_LAYOUT, payload_format="bf16")
-        is False
-    )
+    assert validate_model_infos(
+        [None, None, None], SMALL_LAYOUT, payload_format="bf16"
+    ) == AgreedExperts(fp8_scale_pow2=False, expert_alignment=1)
 
 
 @pytest.mark.parametrize(
@@ -1157,8 +1181,9 @@ def test_model_check_skips_when_no_rank_reports():
             "bf16",
             "FFN ranks run different experts",
         ),
+        ({"alignments": (128, 1)}, "bf16", "FFN ranks run different experts"),
     ],
-    ids=["layers", "placement", "format", "kernels"],
+    ids=["layers", "placement", "format", "kernels", "alignment"],
 )
 def test_model_check_rejects_what_would_compute_wrong_rows(
     infos_kwargs, payload_format, message
@@ -1624,8 +1649,9 @@ def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypat
 
 
 def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
-    """Expert-major FP8 receive: the experts get the rows, scales and weights
-    as received plus the group ends and alignment, and no slot ids.
+    """Expert-major receive with a negotiated group alignment: the experts get
+    the rows, scales and weights as received plus the group ends and
+    alignment, and no slot ids (``RoutedRows.route_ids`` derives them).
 
     Why: DeepGEMM's grouped GEMM reads this layout in place; building slot
     ids or counts per layer is the per-row work this layout removes.
@@ -1648,9 +1674,27 @@ def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
     assert rows.expert_counts is None
 
 
+def test_expert_major_alignment_comes_from_the_ffn_experts_not_the_config():
+    """Before the post-load handshake an expert-major FP8 connector packs
+    groups back to back; only the FFN experts' ExpertsSpec raises it.
+
+    Why: a kernel that cannot read aligned groups in place (Triton, SM100
+    DeepGEMM) must keep running expert-major FP8 rows through vLLM's apply.
+    """
+    connector = _connector(
+        "ffn",
+        0,
+        M2NTopology(ffn_size=2, attn_size=3),
+        {"receive_layout": "expert", "payload_format": "fp8_block128_fp32"},
+    )
+
+    assert connector.expert_alignment == 1
+
+
 def test_ffn_fp8_expert_major_receive_reserves_aligned_groups():
-    """Expert-major FP8 rows start each local expert's group at DeepGEMM's
-    128-row alignment, so the largest receive adds the padding of every group.
+    """Expert-major rows with a negotiated 128-row group alignment
+    (DeepGEMM's M alignment): the largest receive adds the padding of every
+    group.
 
     Why: the experts reserve their workspaces for this bound once.
     """
@@ -1663,6 +1707,7 @@ def test_ffn_fp8_expert_major_receive_reserves_aligned_groups():
     )
     connector._initialized = True
     connector.capacity_tokens_per_rank = 64
+    connector.expert_alignment = 128
     experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
 
     rows, top_k = connector.max_received_rows
