@@ -376,7 +376,7 @@ the optional `connector.control_plane` interface:
 
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
-| Mega runner | `CAMAsyncMegaAFDConnector` | Poll the completion event and submit a fused receive/compute/send call when the previous call has completed. The device operator selects a ready DP/layer. All ubatches share one FFN lane, stream and completion event, with at most one fused call in flight. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
+| Mega runner | `CAMAsyncMegaAFDConnector` | Queue up to eight fused receive/compute/send calls per FFN rank on one stream shared by all ubatches. Each call selects a ready DP and layer on the device. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
 | `control_plane is not None` | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
 | `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
 
@@ -439,11 +439,11 @@ loop. For each layer, the runner:
 
 The Mega connector uses neither path: the worker calls
 `MegaNPUFFNModelRunner.execute_connector_driven_step()`, which calls
-`connector.execute_next_experts()`. If the previous completion event is ready,
-the connector submits one fused receive/compute/send call. Otherwise it briefly
-backs off before the next poll. The device operator scans DP publication flags
-and selects the layer; returning from the host step only records submission.
-The next submission waits for the completion event.
+`connector.execute_next_experts()`. The connector submits the first eight calls
+without waiting for completion. Once the queue is full, it polls the oldest
+event and reuses it for the next call when that slot is free. The stream runs
+the calls in order. Each call scans DP publication flags and selects its layer
+when it starts on the device.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer

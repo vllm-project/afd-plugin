@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""DeepSeek V4 Flash admission and loaded weights for the Mega backend."""
+"""DeepSeek V4 and V4.1 Flash admission and expert weights for Mega."""
 
 from __future__ import annotations
 
@@ -19,16 +19,22 @@ if TYPE_CHECKING:
     from afd_plugin.model_executor.models.npu.deepseek_v4 import (
         AFDDeepseekV4DecoderLayer,
     )
+    from afd_plugin.model_executor.models.npu.deepseek_v41 import (
+        AFDDeepseekV41DecoderLayer,
+    )
 
 FLASH_GEOMETRY = (4096, 2048, 256, 6)
+FLASH_GEOMETRIES = {"deepseek_v4": FLASH_GEOMETRY, "deepseek_v41": (5120, 2304, 384, 6)}
 
 
 def get_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
     # Extend model admission here when another adapter is validated. Connector
     # and FFN execution consume the same explicit dimensions/weights contract.
-    if config.model_config.hf_config.model_type == "deepseek_v4":
+    if config.model_config.hf_config.model_type in FLASH_GEOMETRIES:
         return flash_mega_model_spec(config)
-    raise ValueError("Mega currently supports the DeepSeek-V4-Flash model adapter")
+    raise ValueError(
+        "Mega supports the DeepSeek-V4-Flash and DeepSeek-V4.1-Flash model adapters"
+    )
 
 
 def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
@@ -40,12 +46,10 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
         hf.n_routed_experts,
         hf.num_experts_per_tok,
     )
-    if (
-        hf.model_type != "deepseek_v4"
-        or geometry != FLASH_GEOMETRY
-        or hf.expert_dtype != "fp4"
-    ):
-        raise ValueError("Mega model adapter requires native FP4 DeepSeek-V4-Flash")
+    if geometry != FLASH_GEOMETRIES.get(hf.model_type) or hf.expert_dtype != "fp4":
+        raise ValueError(
+            "Mega requires native FP4 DeepSeek-V4-Flash or DeepSeek-V4.1-Flash"
+        )
     if config.additional_config.get("enable_fused_mc2", 0):
         raise ValueError(
             "Mega split requires enable_fused_mc2=0 for packed layer weights"
@@ -54,7 +58,7 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
 
 
 def extract_mega_expert_weights(
-    layers: Iterable[AFDDeepseekV4DecoderLayer],
+    layers: Iterable[AFDDeepseekV4DecoderLayer | AFDDeepseekV41DecoderLayer],
     rank: int,
     hidden: int,
     intermediate: int,
