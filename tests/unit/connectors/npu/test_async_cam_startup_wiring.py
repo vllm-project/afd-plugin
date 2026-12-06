@@ -9,6 +9,7 @@
 import json
 import sys
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -26,8 +27,8 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     FFNGraphPlan,
     resolve_ffn_mode,
 )
-from afd_plugin.validation import validate_npu_model_runner_v2_config
 from afd_plugin.v1.worker.npu.ffn_compute_backend import merge_expert_weight_bundles
+from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
 from tests.unit.fakes.async_ffn import (
     fake_megaffn_service,
@@ -433,7 +434,9 @@ def test_full_row_bound_precedes_hccl_creation(
     connector.__dict__.update(
         _initialized=False,
         extra_info=connector_module.AFDAsyncExtraInfo(),
-        afd_config=SimpleNamespace(host="localhost", port=1),
+        afd_config=SimpleNamespace(
+            host="localhost", port=1, ffn_compute_backend="native"
+        ),
         topology=SimpleNamespace(world_size=tp + 1),
         world_rank=rank,
         attn_size=tp,
@@ -1315,6 +1318,7 @@ def service_worker(ffn_owners, monkeypatch, request):
     runner._compute_backend = (
         SimpleNamespace(
             signature="megaffn_service",
+            request_service_stop=lambda: events.append("request"),
             needs_eager_fence=False,
             requires_ordered_shutdown=True,
             failure=None,
@@ -1349,7 +1353,7 @@ def test_service_worker_avoids_device_wide_fence_and_closes_after_join(service_w
     worker._run_ffn_server_loop()
     worker.stop_ffn_server_loop()
     if persistent:
-        assert events == ["drain", "finished", "join", "shutdown"]
+        assert events == ["drain", "finished", "request", "join", "shutdown"]
     else:
         assert events == ["fence", "fence", "drain", "finished", "close", "join"]
 
@@ -1357,7 +1361,11 @@ def test_service_worker_avoids_device_wide_fence_and_closes_after_join(service_w
 def service_config(layer_ids, local_experts=2):
     from dataclasses import make_dataclass
 
-    config_type = make_dataclass("ServiceConfig", ["layer_ids", "local_experts", "groups", ("swiglu_limit", float, 0.0)], frozen=True)
+    config_type = make_dataclass(
+        "ServiceConfig",
+        ["layer_ids", "local_experts", "groups", ("swiglu_limit", float, 0.0)],
+        frozen=True,
+    )
     return config_type(layer_ids, local_experts, len(layer_ids) * local_experts)
 
 
@@ -1373,6 +1381,9 @@ def service_runner(monkeypatch):
     connector = SimpleNamespace(
         is_initialized=False,
         dynamic_quant=0,
+        topk=2,
+        topology=SimpleNamespace(role_rank=0),
+        release_megaffn_service=lambda: None,
         graph_startup=AsyncCAMGraphStartup(2, 2, 3),
         ffn_session=FakeFFNSession,
         recv_attn_output=Mock(side_effect=AssertionError("external DR")),
@@ -1383,7 +1394,6 @@ def service_runner(monkeypatch):
     def prepare_megaffn_service(*, layer_ids, local_experts, device):
         return connector_module.MegaFFNServiceBinding(
             owner=object(),
-            config=service_config(layer_ids, local_experts),
             group_name="test-local",
             num_topk=2,
             recv_rank=0,
@@ -1391,6 +1401,7 @@ def service_runner(monkeypatch):
         )
 
     connector.prepare_megaffn_service = prepare_megaffn_service
+    connector.graph_startup.phase = lambda *a, **kw: None
 
     def initialize():
         connector.graph_startup.mode = resolve_ffn_mode([connector.graph_startup.plan])
@@ -1479,9 +1490,7 @@ def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeyp
     )
 
     def initialize():
-        connector.graph_startup.mode = resolve_ffn_mode(
-            [connector.graph_startup.plan]
-        )
+        connector.graph_startup.mode = resolve_ffn_mode([connector.graph_startup.plan])
         connector.is_initialized = True
 
     connector.init_afd_connector = initialize
@@ -1508,6 +1517,108 @@ def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeyp
     assert runner.compute_backend.signature is None
     with pytest.raises(RuntimeError, match="startup retains resources"):
         runner.shutdown()
+
+
+@pytest.mark.parametrize("device_type", ["A3"])
+def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
+    modules, monkeypatch, device_type
+):
+    group, cam, runtime = modules
+    backend_module = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    events = []
+    fake_megaffn_service(monkeypatch, events)
+    ops = sys.modules["afd_plugin.compat.npu.ops"]
+    monkeypatch.setattr(
+        ops, "uses_afd_async_registered_buffers", lambda: device_type == "A5"
+    )
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = device_type
+    monkeypatch.setattr(cam, "cam_receive_capacity", lambda: 32)
+    monkeypatch.setattr(cam, "create_hccl_process_group_options", lambda size: size)
+
+    store = MemoryStore()
+    monkeypatch.setattr(
+        group,
+        "rendezvous",
+        lambda method, rank, world_size, **kw: iter([(store, rank, world_size)]),
+    )
+    monkeypatch.setattr(group, "PrefixStore", lambda name, backend: backend)
+    create_group = Mock(side_effect=AssertionError("unexpected HCCL group creation"))
+    monkeypatch.setattr(group, "_new_process_group_helper", create_group)
+
+    peers = []
+    for role in ("attention", "ffn"):
+        config = npu_vllm_config(
+            role=role,
+            connector="CAMAsyncAFDConnector",
+            async_dp=True,
+            compute_gate_on_attention=True,
+            extra_config={"dynamicQuant": 0 if device_type == "A5" else 1},
+        )
+        config.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+        config.model_config.dtype = cam.torch.bfloat16
+        config.model_config.hf_config.hidden_size = 64
+        config.model_config.hf_config.n_routed_experts = 2
+        peers.append(
+            cam.CAMAsyncAFDConnector(0, 0, config, parse_afd_config(config), 0)
+        )
+    attention, ffn = peers
+    assert (attention.world_rank, ffn.world_rank) == (0, 1)
+    session_type = (
+        cam.RegisteredBufferSession if device_type == "A5" else cam.PushCAMSession
+    )
+    assert all(isinstance(peer.ffn_session(), session_type) for peer in peers)
+    device = SimpleNamespace(type="npu", index=0)
+    runner = runtime.AsyncNPUFFNModelRunner(ffn.vllm_config, device, ffn)
+    runner.attach_model(service_model(device), parameter_bytes=0)
+
+    # Bound Store polling even if a regression forgets to publish a plan/error.
+    # Use a common join deadline with no executor context that can wait forever.
+    deadline = time.monotonic() + 3
+    check = store.check
+
+    def bounded_check(keys):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test Store deadline expired")
+        return check(keys)
+
+    monkeypatch.setattr(store, "check", bounded_check)
+    errors = {}
+
+    def initialize(role, start):
+        try:
+            start()
+        except BaseException as exc:
+            errors[role] = exc
+
+    threads = [
+        threading.Thread(target=initialize, args=(role, start), daemon=True)
+        for role, start in (
+            ("attention", attention.init_afd_connector),
+            ("ffn", runner.initialize_afd_connector),
+        )
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=max(0, deadline + 1 - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads), "A/F startup did not exit"
+
+    reason = "CAM MegaFFN service communication binding is not available"
+    assert set(errors) == {"attention", "ffn"}
+    for error in errors.values():
+        assert isinstance(error, (ValueError, RuntimeError))
+        assert reason in str(error)
+    nonce = store.get("ffn_graph/nonce").decode()
+    ffn_plan = json.loads(store.get(f"ffn_graph/{nonce}/plan/1"))["ffn"]
+    assert ffn_plan["executor_error"] == reason
+    assert ffn.graph_startup.plan.executor_error == reason
+    assert isinstance(runner._startup_error, NotImplementedError)
+    assert type(runner.compute_backend) is backend_module.MegaFFNServiceBackend
+    assert runner.compute_backend.signature is None
+    assert runner.compute_backend.service is None
+    assert events == []
+    assert all(not peer.is_initialized and peer.cam_pg is None for peer in peers)
+    create_group.assert_not_called()
 
 
 def test_service_drain_epoch_does_not_fence_persistent_daemon(
@@ -1545,9 +1656,13 @@ def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids
         get_experts_layer_indices=lambda: tuple(target),
         get_expert_weight_bundles=lambda: target,
     )
-    runner.draft_model = None if not draft else SimpleNamespace(
-        get_experts_layer_indices=lambda: tuple(draft),
-        get_expert_weight_bundles=lambda: draft,
+    runner.draft_model = (
+        None
+        if not draft
+        else SimpleNamespace(
+            get_experts_layer_indices=lambda: tuple(draft),
+            get_expert_weight_bundles=lambda: draft,
+        )
     )
     merged = merge_expert_weight_bundles(runner.model, runner.draft_model)
     expected = {**target, **draft}
@@ -1581,7 +1696,7 @@ def test_mxfp_merge_rejects_collisions_and_incomplete_exports(
         merge_expert_weight_bundles(runner.model, runner.draft_model)
 
 
-@pytest.mark.parametrize("limits", [(10., 10., 10.), (0., 10., 10.)])
+@pytest.mark.parametrize("limits", [(10.0, 10.0, 10.0), (0.0, 10.0, 10.0)])
 def test_service_passes_shared_limit_or_rejects_mixed_limits(service_runner, limits):
     runner, _, service, _ = service_runner
     runner._compute_backend = None
@@ -1597,6 +1712,7 @@ def test_service_passes_shared_limit_or_rejects_mixed_limits(service_runner, lim
     else:
         runner._initialize_compute_backend()
         assert runner.compute_backend.service is service
+        runner.initialize_afd_connector()
         assert service.model.config.swiglu_limit == 10.0
 
 
@@ -1609,15 +1725,18 @@ def test_backend_initialization_binds_loaded_experts(service_runner):
         )
     )
     runner._initialize_compute_backend()
+    connector.prepare_megaffn_service.assert_not_called()
+    runner.initialize_afd_connector()
     connector.prepare_megaffn_service.assert_called_once_with(
         layer_ids=(0, 1, 2), local_experts=2, device=runner.device
     )
     assert runner.compute_backend.service is service
-    assert not events  # Graph construction does not start the persistent kernel.
+    assert events == ["start"]
 
 
 def test_native_backend_does_not_prepare_service(service_runner):
     from dataclasses import replace
+
     runner, connector, _, _ = service_runner
     runner._compute_backend = None
     runner.afd_config = replace(runner.afd_config, ffn_compute_backend="native")
@@ -1635,3 +1754,324 @@ def test_selected_service_cannot_fall_back_to_native(service_runner):
     runner._compute_backend = None
     with pytest.raises(RuntimeError, match="was not built"):
         runner._require_built_backend()
+
+
+def test_service_prepares_weights_without_touching_uninitialized_transport(
+    service_runner,
+):
+    runner, connector, service, events = service_runner
+    assert not connector.is_initialized
+    assert tuple(service.loaded_matrices) == (0, 1, 2)
+    assert service.graph is None
+    runner.initialize_afd_connector()
+    assert service.graph is not None
+    assert events == ["start"]
+
+
+def test_service_stop_before_start_does_not_stop_runtime(service_runner):
+    runner, _, _, events = service_runner
+    runner.compute_backend.stop()
+    assert events == []
+
+
+@pytest.mark.parametrize("stage", ["binding", "graph", "start", "stop"])
+def test_service_lifecycle_failures_respect_allocation_lease(service_runner, stage):
+    runner, connector, service, events = service_runner
+    leased = []
+    prepare = connector.prepare_megaffn_service
+
+    def acquire(**kwargs):
+        if stage == "binding":
+            raise RuntimeError("binding failed")
+        binding = prepare(**kwargs)
+        leased.append(binding.owner)
+        return binding
+
+    connector.prepare_megaffn_service = acquire
+    connector.release_megaffn_service = leased.clear
+    if stage in ("graph", "start"):
+        name = "build_graph" if stage == "graph" else "start_persistent"
+        setattr(service, name, Mock(side_effect=RuntimeError(stage + " failed")))
+    if stage == "stop":
+        runner.initialize_afd_connector()
+        service.stop_persistent = Mock(side_effect=RuntimeError("stop failed"))
+        runner.mark_receiver_exited()
+        with pytest.raises(RuntimeError, match="stop failed"):
+            runner.shutdown()
+    else:
+        with pytest.raises(RuntimeError, match=stage + " failed"):
+            runner.initialize_afd_connector()
+    assert bool(leased) == (stage in ("start", "stop"))
+    assert "close" not in events
+    assert (runner.compute_backend.failure is not None) == (stage != "stop")
+
+
+def test_binding_is_requested_only_after_registered_resources_exist(service_runner):
+    runner, connector, _, _ = service_runner
+    prepare = connector.prepare_megaffn_service
+
+    def after_registration(**kwargs):
+        assert connector.is_initialized
+        return prepare(**kwargs)
+
+    connector.prepare_megaffn_service = after_registration
+    runner.initialize_afd_connector()
+    runner.mark_receiver_exited()
+    runner.shutdown()
+
+
+def test_attention_megaffn_readiness_timeout_publishes_failure(modules, monkeypatch):
+    _, cam, _ = modules
+    connector = cam.CAMAsyncAFDConnector.__new__(cam.CAMAsyncAFDConnector)
+    connector._initialized = False
+    connector.afd_config = SimpleNamespace(
+        host="localhost", port=1234, ffn_compute_backend="mega_ffn"
+    )
+    connector.topology = SimpleNamespace(world_size=2)
+    connector.world_rank = 0
+    connector.attn_size = 1
+    connector.local_rank = 0
+    connector.hccl_buffer_size_mb = 1024
+    connector.extra_info = SimpleNamespace(registration_timeout_s=1)
+    connector._session = Mock()
+    connector.graph_startup = Mock(mode="eager")
+    failure = TimeoutError("MegaFFN startup timeout")
+    connector.graph_startup.phase.side_effect = failure
+    monkeypatch.setattr(cam, "init_afd_process_group", Mock(return_value=Mock()))
+    monkeypatch.setattr(cam, "create_hccl_process_group_options", lambda _: None)
+    with pytest.raises(TimeoutError, match="MegaFFN startup timeout"):
+        connector.init_afd_connector()
+    connector.graph_startup.fail.assert_called_once_with(failure)
+    assert not connector.is_initialized
+
+
+@pytest.mark.parametrize(
+    "outcome,count", [("stopped_empty", 0), ("stopped_drained", 1)]
+)
+def test_service_stop_result_exits_receiver_without_tensor(
+    service_runner, outcome, count
+):
+    runner, _, service, events = service_runner
+    runner.initialize_afd_connector()
+    service.submit_service = lambda: service.stop_result_type(outcome, 3, count)
+    runner.request_shutdown()
+    assert runner.execute_connector_driven_step() is False
+    assert runner.compute_backend.failure is None
+    runner.mark_receiver_exited()
+    runner.shutdown()
+    assert events == ["start", "request", "stop", "close"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["request", "join", "final", "unverified", "release", "close", None]
+)
+def test_worker_two_phase_shutdown_retains_resources_and_retries(
+    service_runner, monkeypatch, failure
+):  # long-test: lifecycle protocol failure boundaries share a complete Worker/Runner
+    runner, connector, service, events = service_runner
+    runner.initialize_afd_connector()
+    _, _, module = load_ffn_owners(
+        monkeypatch, (None, None, sys.modules[runner.__module__])
+    )
+    worker = module.AFDNPUFFNWorker.__new__(module.AFDNPUFFNWorker)
+    worker.model_runner = runner
+    worker._ffn_shutdown_event = threading.Event()
+    worker._ffn_loop_error = None
+    error = RuntimeError("injected " + str(failure))
+    blocked = [True]
+
+    def request_stop():
+        events.append("request")
+        assert worker._ffn_shutdown_event.is_set()
+        if failure == "request" and blocked[0]:
+            raise error
+
+    service.request_service_stop = request_stop
+
+    def join(**kwargs):
+        events.append("join")
+        if not (failure == "join" and blocked[0]):
+            runner.mark_receiver_exited()
+
+    worker._ffn_thread = SimpleNamespace(
+        join=join, is_alive=lambda: failure == "join" and blocked[0]
+    )
+
+    def final_stop():
+        events.append("stop")
+        if failure == "final" and blocked[0]:
+            raise error
+        service.stop_verified = not (failure == "unverified" and blocked[0])
+
+    service.stop_persistent = final_stop
+
+    def release():
+        events.append("release")
+        if failure == "release" and blocked[0]:
+            raise error
+
+    connector.release_megaffn_service = release
+
+    def close():
+        events.append("close")
+        if failure == "close" and blocked[0]:
+            raise error
+
+    connector.close = close
+    model = runner.get_model()
+    if failure is not None:
+        with pytest.raises(RuntimeError) as raised:
+            worker.stop_ffn_server_loop()
+        if failure in ("request", "final", "release", "close"):
+            assert raised.value is error
+        assert runner.get_model() is model
+        if failure not in ("release", "close"):
+            assert "release" not in events and "close" not in events
+        if failure == "release":
+            assert "close" not in events
+        if failure in ("request", "join"):
+            assert "stop" not in events
+        blocked[0] = False
+    worker.stop_ffn_server_loop()
+    worker.stop_ffn_server_loop()
+    with pytest.raises(RuntimeError, match="model has not been loaded"):
+        runner.get_model()
+    assert events.index("request") < events.index("join") < events.index("stop")
+    assert events.index("stop") < events.index("release") < events.index("close")
+    assert runner.compute_backend is None
+
+
+def test_service_submit_shutdown_concurrency_keeps_normal_completion(service_runner):
+    runner, _, service, events = service_runner
+    runner.initialize_afd_connector()
+    entered, released = threading.Event(), threading.Event()
+    output = object()
+
+    def submit():
+        entered.set()
+        assert released.wait(5)
+        return output
+
+    service.submit_service = submit
+    service.request_service_stop = released.set
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner.execute_connector_driven_step)
+        assert entered.wait(5)
+        runner.request_shutdown()
+        assert future.result(timeout=5) is True
+    runner.mark_receiver_exited()
+    runner.shutdown()
+    assert runner.compute_backend is None
+
+
+def test_native_stop_request_does_not_touch_service(receiver_graph_worker):
+    worker, _ = receiver_graph_worker
+    worker.model_runner.request_shutdown()
+    assert worker.model_runner.compute_backend.failure is None
+
+
+def test_service_terminal_result_prevents_another_submit(service_runner):
+    runner, _, service, _ = service_runner
+    runner.initialize_afd_connector()
+    service.submit_service = Mock(
+        return_value=service.stop_result_type("stopped_empty", 1, 0)
+    )
+    assert runner.execute_connector_driven_step() is False
+    assert runner.execute_connector_driven_step() is False
+    service.submit_service.assert_called_once_with()
+
+
+def test_service_unknown_stop_result_is_a_real_failure(service_runner):
+    runner, _, service, _ = service_runner
+    runner.initialize_afd_connector()
+    service.submit_service = lambda: service.stop_result_type("unknown", 1, 0)
+    with pytest.raises(RuntimeError, match="Unknown MegaFFN stop outcome") as raised:
+        runner.execute_connector_driven_step()
+    assert runner.compute_backend.failure is raised.value
+
+
+@pytest.mark.parametrize("stage", ["start", "ready"])
+@pytest.mark.parametrize("stop_failure", [None, "request", "final", "unverified"])
+def test_service_failed_startup_can_stop_and_retry(service_runner, stage, stop_failure):
+    runner, connector, service, events = service_runner
+    error = RuntimeError(stage + " startup failed")
+    if stage == "start":
+        service.start_persistent = Mock(side_effect=error)
+    else:
+        connector.graph_startup.phase = Mock(side_effect=error)
+    connector.release_megaffn_service = lambda: events.append("release")
+    with pytest.raises(RuntimeError) as raised:
+        runner.initialize_afd_connector()
+    assert raised.value is error
+    model = runner.get_model()
+    assert "release" not in events and "close" not in events
+    blocked = [True]
+
+    def request():
+        events.append("request")
+        if stop_failure == "request" and blocked[0]:
+            raise RuntimeError("request retry")
+
+    def final():
+        events.append("stop")
+        if stop_failure == "final" and blocked[0]:
+            raise RuntimeError("final retry")
+        service.stop_verified = not (stop_failure == "unverified" and blocked[0])
+
+    service.request_service_stop = request
+    service.stop_persistent = final
+    if stop_failure:
+        with pytest.raises(RuntimeError):
+            runner.request_shutdown()
+            runner.shutdown()
+        assert runner.get_model() is model
+        assert "release" not in events and "close" not in events
+        blocked[0] = False
+    runner.request_shutdown()
+    runner.shutdown()
+    runner.shutdown()
+    assert events.index("request") < events.index("stop") < events.index("release")
+    assert events.index("release") < events.index("close")
+    assert service.stop_verified
+    with pytest.raises(RuntimeError, match="model has not been loaded"):
+        runner.get_model()
+
+
+@pytest.mark.parametrize("stage", ["graph", "ready"])
+def test_service_startup_preserves_original_when_failure_publish_fails(
+    service_runner, stage
+):
+    runner, connector, service, _ = service_runner
+    error = RuntimeError("original " + stage)
+    if stage == "graph":
+        service.build_graph = Mock(side_effect=error)
+    else:
+        connector.graph_startup.phase = Mock(side_effect=error)
+    connector.graph_startup.fail = Mock(side_effect=RuntimeError("peer publication"))
+    with pytest.raises(RuntimeError) as raised:
+        runner.initialize_afd_connector()
+    assert raised.value is error
+    assert any("peer publication" in note for note in error.__notes__)
+    runner.request_shutdown()
+    runner.shutdown()
+
+
+def test_service_graph_failure_retries_lease_release_without_device_stop(
+    service_runner,
+):
+    runner, connector, service, events = service_runner
+    error = RuntimeError("graph construction")
+    service.build_graph = Mock(side_effect=error)
+    connector.release_megaffn_service = Mock(
+        side_effect=[RuntimeError("lease release"), None]
+    )
+    service.stop_persistent = Mock()
+    with pytest.raises(RuntimeError) as raised:
+        runner.initialize_afd_connector()
+    assert raised.value is error
+    assert any("lease release" in note for note in error.__notes__)
+    runner.request_shutdown()
+    runner.shutdown()
+    connector.release_megaffn_service.assert_has_calls([call(), call()])
+    service.stop_persistent.assert_not_called()
+    assert "close" in events

@@ -18,7 +18,6 @@ internals and the runner holds no per-backend branches.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
 import torch
@@ -53,10 +52,8 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam import (
         AFDAsyncTransferState,
         CAMAsyncAFDConnector,
-        MegaFFNServiceBinding,
     )
     from afd_plugin.connectors.npu.async_cam_runtime.backend import (
-        CAMSession,
         RegisteredFFNWork,
     )
 
@@ -68,7 +65,7 @@ class FFNModel(Protocol):
 
     def get_experts_layer_indices(self) -> tuple[int, ...]: ...
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]: ...
-    def get_mxfp_expert_layers(self) -> "dict[int, Any]": ...
+    def get_mxfp_expert_layers(self) -> dict[int, Any]: ...
     def get_quantized_expert_weights(
         self,
     ) -> tuple[list[QuantizedExpertWeights], str]: ...
@@ -81,11 +78,12 @@ class FFNTransaction(NamedTuple):
     answered; graph capture stores both sides. The MegaFFN service graph and
     the registered-buffer executors own dispatch/combine internally, so they
     report no payload. ``output`` is None when a registered-buffer poll found
-    no ready work: an empty transaction, which every caller must handle.
+    no ready work, or the service stopped. ``service_stopped`` distinguishes
+    terminal control results from an empty poll.
     """
 
-    output: "torch.Tensor | None"
-    payload: "AFDA2FTransferPayload | None"
+    output: torch.Tensor | None
+    payload: AFDA2FTransferPayload | None
 
 
 class FFNComputeBackend(Protocol):
@@ -120,7 +118,7 @@ class FFNComputeBackend(Protocol):
         self,
         *,
         retained_tensors: list[torch.Tensor] | None = None,
-        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_payload: Callable[[AFDA2FTransferPayload], None] | None = None,
         on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         """Run one A->F->A transaction and return output plus payload.
@@ -131,6 +129,15 @@ class FFNComputeBackend(Protocol):
         before compute; ``on_output`` fires after compute and before
         Combine-Send. Both are capture-only and None on eager steps.
         """
+        ...
+
+    def request_service_stop(self) -> None:
+        """Request service admission stop without waiting for Device exit."""
+        ...
+
+    @property
+    def service_stopped(self) -> bool:
+        """Whether an epoch returned a terminal service control result."""
         ...
 
     def stop(self) -> None:
@@ -155,6 +162,11 @@ class FFNComputeBackend(Protocol):
 
     @property
     def failure(self) -> Exception | None: ...
+
+    @property
+    def startup_failed(self) -> bool:
+        """Whether startup failed before a receiver could begin submitting."""
+        ...
 
 
 def merge_expert_weight_bundles(
@@ -192,23 +204,28 @@ class MegaFFNServiceBackend:
 
     def __init__(
         self,
-        afd_config: "AFDConfig",
+        afd_config: AFDConfig,
         device: torch.device,
         requested_mode: Literal["eager", "full"],
     ) -> None:
         self.afd_config = afd_config
         self.device = device
         self.requested_mode = requested_mode
-        self._service: "MegaFfnRunner | None" = None
+        self._service: MegaFfnRunner | None = None
         self._failure: Exception | None = None
         self._signature: str | None = None
         self._layer_ids: tuple[int, ...] = ()
+        self._weights = None
+        self._started = False
+        self._startup_failed = False
+        self._service_stopped = False
+        self._connector = None
 
     def build(
         self,
         model: FFNModel,
         draft_model: FFNModel | None,
-        connector: "CAMAsyncAFDConnector",
+        connector: CAMAsyncAFDConnector,
         layer_ids: tuple[int, ...],
     ) -> str:
         from blockrt.models.mega_ffn.ffn_args import MegaFfnArgs
@@ -217,8 +234,7 @@ class MegaFFNServiceBackend:
 
         if self._signature is not None:
             # Built at model load; connector startup only revalidates it.
-            service = self._require_service()
-            if service.model.config.layer_ids != tuple(layer_ids):
+            if self._layer_ids != tuple(layer_ids):
                 raise ValueError(
                     "MegaFFN layer directory differs from loaded model layers"
                 )
@@ -234,7 +250,9 @@ class MegaFFNServiceBackend:
             raise ValueError(
                 "MegaFFN service needs a CAM Pull retirement binding before use"
             )
-        logger.info("MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids)
+        logger.info(
+            "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids
+        )
         bundles = validate_expert_weight_bundles(
             merge_expert_weight_bundles(model, draft_model)
         )
@@ -261,27 +279,15 @@ class MegaFFNServiceBackend:
             raise ValueError(
                 "MegaFFN Target/Draft layers require one shared swiglu_limit"
             )
+        if not connector.ffn_session().supports_megaffn_service:
+            raise NotImplementedError(
+                "CAM MegaFFN service communication binding is not available"
+            )
         first = bundles[min(bundles)]
         local_experts = first.num_local_experts
         # Bundle validation already proved homogeneity, so any layer's values
         # stand in for the whole set; the canonical (lowest) layer is used.
-        binding = connector.prepare_megaffn_service(
-            layer_ids=tuple(bundles), local_experts=local_experts, device=self.device
-        )
-        if binding.device != self.device:
-            raise ValueError(
-                "MegaFFN service windows and worker must share one device"
-            )
-        config = binding.config
-        if tuple(config.layer_ids) != tuple(bundles):
-            raise ValueError(
-                "MegaFFN layer directory differs from loaded model layers"
-            )
-        if config.local_experts != local_experts:
-            raise ValueError(
-                "MegaFFN service binding expert count differs from loaded experts"
-            )
-        config = replace(config, swiglu_limit=limits.pop())
+        self._swiglu_limit = limits.pop()
         f_side_scaling = self._ffn_side_scaling(first)
         # Two explicit argument sets: packing needs the per-layer expert count
         # while the service runner addresses the pooled global groups. The old
@@ -290,94 +296,174 @@ class MegaFFNServiceBackend:
             hidden_size=first.hidden_size,
             moe_intermediate_size=first.intermediate_size,
             n_routed_experts=local_experts,
-            num_experts_per_tok=binding.num_topk,
+            num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )
-        matrices = {
-            layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()
-        }
+        matrices = {layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()}
         scale_map = {
             layer: (bundle.w13_scale, bundle.w2_scale)
             for layer, bundle in bundles.items()
             if bundle.w13_scale is not None
         }
         logger.info(
-            "MegaFFN weight conversion and WeightBank begin format=%s layers=%s experts=%d device=%s",
-            first.quant_format, tuple(bundles), local_experts, self.device,
+            "MegaFFN weight conversion and WeightBank begin "
+            "format=%s layers=%s experts=%d device=%s",
+            first.quant_format,
+            tuple(bundles),
+            local_experts,
+            self.device,
         )
         weights = (
             build_service_weights(
-                pack_args, matrices, rank_idx=binding.recv_rank, scales=scale_map
+                pack_args,
+                matrices,
+                rank_idx=connector.topology.role_rank,
+                scales=scale_map,
             )
             if scale_map
-            else build_service_weights(pack_args, matrices, rank_idx=binding.recv_rank)
+            else build_service_weights(
+                pack_args, matrices, rank_idx=connector.topology.role_rank
+            )
         )
         logger.info(
-            "MegaFFN WeightBank ready groups=%d; Service Graph build begin device=%s",
-            config.groups,
+            "MegaFFN WeightBank ready groups=%d device=%s",
+            local_experts * len(bundles),
             self.device,
         )
         service_args = MegaFfnArgs(
             hidden_size=first.hidden_size,
             moe_intermediate_size=first.intermediate_size,
-            n_routed_experts=config.groups,
-            num_experts_per_tok=binding.num_topk,
+            n_routed_experts=local_experts * len(bundles),
+            num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )
-        service = MegaFfnRunner(service_args, device_id=self.device.index)
-        # Retain the runner before build: a failed build keeps its resources
-        # for shutdown diagnostics instead of leaking them silently.
-        self._service = service
-        try:
-            service.build_graph(
-                mode="service",
-                persistent=True,
-                owner=binding.owner,
-                weights=weights,
-                config=config,
-                group_name=binding.group_name,
-            )
-        except Exception as exc:
-            self._failure = exc
-            raise
+        self._service = MegaFfnRunner(service_args, device_id=self.device.index)
+        self._weights = weights
+        self._local_experts = local_experts
         self._layer_ids = tuple(layer_ids)
         self._signature = (
             f"megaffn_service:{self._layer_ids}:{weights.hidden}:"
             f"{weights.intermediate}:{service_args.n_routed_experts}"
         )
-        logger.info("MegaFFN Service Graph ready signature=%s", self._signature)
+        logger.info("MegaFFN WeightBank ready signature=%s", self._signature)
         return self._signature
 
-    def start(self, connector: "CAMAsyncAFDConnector") -> None:
-        logger.info("MegaFFN Persistent start begin device=%s", self.device)
-        self._require_service().start_persistent()
-        logger.info("MegaFFN Persistent start complete device=%s", self.device)
+    def start(self, connector: CAMAsyncAFDConnector) -> None:
+        if self._failure is not None:
+            raise RuntimeError(
+                "MegaFFN startup failed; retain resources"
+            ) from self._failure
+        if self._started:
+            return
+        service = self._require_service()
+        try:
+            binding = connector.prepare_megaffn_service(
+                layer_ids=self._layer_ids,
+                local_experts=self._local_experts,
+                device=self.device,
+            )
+            self._connector = connector
+            if binding.device != self.device:
+                raise ValueError("MegaFFN binding differs from loaded weight device")
+            service.build_graph(
+                mode="service",
+                persistent=True,
+                owner=binding.owner,
+                weights=self._weights,
+                model_config={
+                    "layer_ids": self._layer_ids,
+                    "local_experts": self._local_experts,
+                    "swiglu_limit": self._swiglu_limit,
+                },
+                group_name=binding.group_name,
+            )
+        except Exception as exc:
+            # No daemon was launched; the connector can reclaim its allocation.
+            self._failure = exc
+            self._startup_failed = True
+            if self._connector is not None:
+                try:
+                    connector.release_megaffn_service()
+                    self._connector = None
+                except Exception as release_error:
+                    exc.add_note(
+                        f"MegaFFN lease release also failed: {release_error!r}"
+                    )
+            raise
+        # Launch can fail after Device work begins. Treat the attempt as live
+        # until Runtime verifies final Stop, including readiness-barrier failure.
+        self._started = True
+        try:
+            service.start_persistent()
+            self._service_stopped = False
+            connector.graph_startup.phase("megaffn-ready", timeout_seconds=900)
+        except Exception as exc:
+            # A failed launch may have reached Device. Keep the allocation leased.
+            self._failure = exc
+            self._startup_failed = True
+            raise
+        logger.info("MegaFFN Persistent ready device=%s", self.device)
 
     def execute_step(self, *, single: bool = False) -> torch.Tensor | None:
-        # One submission drives a whole epoch across every layer; the
-        # persistent service graph owns per-layer scheduling.
+        # One submission drives one finite service epoch. Device metadata
+        # selects its layer and experts from the shared WeightBank.
         return self.execute_transaction().output
 
     def execute_transaction(
         self,
         *,
         retained_tensors: list[torch.Tensor] | None = None,
-        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_payload: Callable[[AFDA2FTransferPayload], None] | None = None,
         on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         del retained_tensors, on_payload, on_output  # Service epochs are
         # replayed, never captured, and own dispatch/combine internally.
         try:
-            return FFNTransaction(self._require_service().submit_service(), None)
+            from blockrt.models.mega_ffn.cam_service import ServiceStopResult
+
+            result = self._require_service().submit_service()
+            if isinstance(result, ServiceStopResult):
+                if result.outcome not in ("stopped_empty", "stopped_drained"):
+                    raise RuntimeError(
+                        f"Unknown MegaFFN stop outcome: {result.outcome}"
+                    )
+                self._service_stopped = True
+                return FFNTransaction(None, None)
+            return FFNTransaction(result, None)
         except Exception as exc:
             self._failure = exc
             raise
 
-    def stop(self) -> None:
-        if self._service is not None:
-            self._service.stop_persistent()
+    def request_service_stop(self) -> None:
+        if (
+            self._started
+            and not self._require_service().service_lifecycle()["stop_verified"]
+        ):
+            # Runtime retains its Runner/Owner if publication fails. Propagate
+            # the original error; only final verified Stop releases the lease.
+            self._require_service().request_service_stop()
 
-    def _require_service(self) -> "MegaFfnRunner":
+    @property
+    def service_stopped(self) -> bool:
+        return self._service_stopped
+
+    def stop(self) -> None:
+        if self._failure is not None and not self._startup_failed:
+            raise RuntimeError("MegaFFN failed; retain resources") from self._failure
+        if self._started:
+            service = self._require_service()
+            service.stop_persistent()
+            if not service.service_lifecycle()["stop_verified"]:
+                raise RuntimeError("MegaFFN stop is unverified; retain resources")
+            self._connector.release_megaffn_service()
+            self._connector = None
+            self._started = False
+        elif self._connector is not None:
+            # Retry a failed pre-launch lease release; no Device was launched.
+            self._connector.release_megaffn_service()
+            self._connector = None
+
+    def _require_service(self) -> MegaFfnRunner:
         if self._service is None:
             raise RuntimeError("MegaFFN service was not built")
         return self._service
@@ -413,18 +499,22 @@ class MegaFFNServiceBackend:
         return self._service is not None
 
     @property
+    def startup_failed(self) -> bool:
+        return self._startup_failed
+
+    @property
     def failure(self) -> Exception | None:
         return self._failure
 
     @property
-    def service(self) -> "MegaFfnRunner | None":
+    def service(self) -> MegaFfnRunner | None:
         """The live MegaFFN runner, for lifecycle diagnostics and harnesses."""
         return self._service
 
     @property
     def service_weights(self):
         """The packed ServiceWeightBank, or None before a successful build."""
-        return self._service.model.weights if self._service is not None else None
+        return self._weights
 
     def service_lifecycle(self) -> dict:
         return dict(self._require_service().service_lifecycle())
@@ -448,7 +538,7 @@ class NativeCAMComputeBackend:
 
     def __init__(
         self,
-        afd_config: "AFDConfig",
+        afd_config: AFDConfig,
         device: torch.device,
         requested_mode: Literal["eager", "full"],
     ) -> None:
@@ -456,22 +546,22 @@ class NativeCAMComputeBackend:
         self.device = device
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
         self._afd_async_executor: (
-            "AfdAsyncExpertExecutor | AfdAsyncMXFPExecutor | None"
+            AfdAsyncExpertExecutor | AfdAsyncMXFPExecutor | None
         ) = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         # The registered-buffer session hands out one work object; holding it
         # is what lets execute_transaction() poll batches later. Without it a
         # constructed executor would silently return no work forever.
-        self._registered_work: "RegisteredFFNWork | None" = None
+        self._registered_work: RegisteredFFNWork | None = None
         self._signature: str | None = None
         self._layer_ids: tuple[int, ...] = ()
-        self._connector: "CAMAsyncAFDConnector | None" = None
+        self._connector: CAMAsyncAFDConnector | None = None
 
     def build(
         self,
         model: FFNModel,
         draft_model: FFNModel | None,
-        connector: "CAMAsyncAFDConnector",
+        connector: CAMAsyncAFDConnector,
         layer_ids: tuple[int, ...],
     ) -> str:
         if self._signature is not None:
@@ -490,9 +580,7 @@ class NativeCAMComputeBackend:
         if draft_model is not None:
             draft_layers, reason = draft_model.get_quantized_expert_weights()
             if not draft_layers:
-                raise ValueError(
-                    f"layered GMM draft weights are unsupported: {reason}"
-                )
+                raise ValueError(f"layered GMM draft weights are unsupported: {reason}")
             layers = [*layers, *draft_layers]
         if tuple(sorted(layer.layer_idx for layer in layers)) != tuple(layer_ids):
             raise ValueError(
@@ -535,7 +623,7 @@ class NativeCAMComputeBackend:
     def _build_mxfp_executor(
         self,
         model: FFNModel,
-        connector: "CAMAsyncAFDConnector",
+        connector: CAMAsyncAFDConnector,
         layer_ids: tuple[int, ...],
     ) -> str:
         """Ascend 950 native MXFP4 path over the AFD_ASYNC registered session."""
@@ -559,9 +647,7 @@ class NativeCAMComputeBackend:
         load_afd_async_ffn_extension()
         layers_by_id = model.get_mxfp_expert_layers()
         if tuple(sorted(layers_by_id)) != tuple(layer_ids):
-            raise ValueError(
-                "MXFP4 weights do not cover the negotiated MoE layer IDs"
-            )
+            raise ValueError("MXFP4 weights do not cover the negotiated MoE layer IDs")
         self._connector = connector
         self._registered_work = session.registered_work
         self._layer_ids = tuple(layer_ids)
@@ -577,7 +663,7 @@ class NativeCAMComputeBackend:
         self._signature = self._afd_async_executor.signature
         return self._signature
 
-    def start(self, connector: "CAMAsyncAFDConnector") -> None:
+    def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._mega_executor is not None:
             assert connector.comm_args is not None
             self._mega_executor.bind_communication(
@@ -598,7 +684,7 @@ class NativeCAMComputeBackend:
         self,
         *,
         retained_tensors: list[torch.Tensor] | None = None,
-        on_payload: Callable[["AFDA2FTransferPayload"], None] | None = None,
+        on_payload: Callable[[AFDA2FTransferPayload], None] | None = None,
         on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         if self._mega_executor is not None:
@@ -642,6 +728,13 @@ class NativeCAMComputeBackend:
         self._connector.send_ffn_output(output, payload.context)
         return FFNTransaction(output, payload)
 
+    def request_service_stop(self) -> None:
+        pass
+
+    @property
+    def service_stopped(self) -> bool:
+        return False
+
     def stop(self) -> None:
         # Drop executor and work references; the connector/session resources
         # they borrow stay owned (and released) by the connector itself.
@@ -667,12 +760,16 @@ class NativeCAMComputeBackend:
         return False
 
     @property
+    def startup_failed(self) -> bool:
+        return False
+
+    @property
     def failure(self) -> Exception | None:
         return None
 
 
 def create_ffn_compute_backend(
-    afd_config: "AFDConfig",
+    afd_config: AFDConfig,
     device: torch.device,
     requested_mode: Literal["eager", "full"],
 ) -> FFNComputeBackend:

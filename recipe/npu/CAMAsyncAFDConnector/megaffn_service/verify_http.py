@@ -7,13 +7,14 @@ from pathlib import Path
 import urllib.request
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--model", required=True)
 parser.add_argument("--port", type=int, default=59311)
 parser.add_argument("--output", type=Path, default=Path("http-result.json"))
 args = parser.parse_args()
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 results = []
 for count in (8, 64, 8):
-    payload = dict(model="afd-service-mock-3layer", prompt=[42]*count,
+    payload = dict(model=args.model, prompt=[42]*count,
                    max_tokens=8, min_tokens=8, ignore_eos=True,
                    temperature=0, seed=42, stream=False, return_token_ids=True)
     request = urllib.request.Request(

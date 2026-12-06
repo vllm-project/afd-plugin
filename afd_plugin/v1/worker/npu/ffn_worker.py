@@ -276,6 +276,8 @@ class AFDNPUFFNWorker(NPUWorker):
         if self._requires_async_drain():
             if event is not None:
                 event.set()
+            if isinstance(self.model_runner, AsyncNPUFFNModelRunner):
+                self.model_runner.request_shutdown()
             thread = self._ffn_thread
             if thread is not None:
                 timeout = (

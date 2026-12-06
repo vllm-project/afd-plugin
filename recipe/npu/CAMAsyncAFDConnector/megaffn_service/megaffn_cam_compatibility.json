@@ -1,0 +1,54 @@
+{
+  "scope": "AFD PR #707 public MegaFFN service interface; limited real-CAM validation, not general production certification.",
+  "paired_versions": {
+    "afd": "PR #707 (base rfc/FULL_AFD)",
+    "megakernel": {
+      "mr": 873,
+      "commit": "981b036e1d2fff71a7dae42067a09efa5505ebb2",
+      "requirement": "Registered Owner + model_config service graph, two-phase Stop and ServiceStopResult contract; no local worktree dependency."
+    },
+    "vllm": {
+      "version": "0.34.0+empty",
+      "commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+    },
+    "vllm_ascend": {
+      "deployed_version": "0.34.0.dev0+g7dcdb690",
+      "full_source_commit": "unavailable"
+    },
+    "python": "3.12.13",
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "cann": {
+      "version": "9.3.0",
+      "inner_version": "V100R001C13B060",
+      "distribution_timestamp": "unavailable"
+    },
+    "soc": "Ascend950PR",
+    "afd_buffer": "Matching registered-buffer extension is required; exact public source revision unavailable. An old compact-CAM wheel is insufficient."
+  },
+  "configuration": {
+    "topology": "same-server UB-connected 1A1F",
+    "tp": 1,
+    "ffn_ep": 1,
+    "mode": "eager",
+    "backend": "mega_ffn",
+    "execution": "persistent",
+    "transport": "formal CAM BF16 (dynamicQuant=0)",
+    "model": "DeepSeek-V4 first 3 target layers, 256 experts/layer",
+    "weights": "MXFP4 to MXFP8, E8M0 scales preserved",
+    "swiglu_limit": 10
+  },
+  "validation": {
+    "idle_stop": "3-to-4 and 51-to-52 stopped_empty passed; verified Final Stop and resource release.",
+    "http": "Two requests returned 200 and eight tokens each. Latest rerun launcher/EngineCore exits 0; API output-handler EngineDeadError remains after EngineCore join.",
+    "inflight_drain": "Independent real-CAM Harness: generation=2, stage=4, inflight=52; stopped_drained with exactly one transaction; Combine max_abs_vs_reference=0; stop_verified=true; A/F exit 0/0 and resource unregister/destroy completed.",
+    "provenance": "Hardware used corresponding development snapshots before final publication; final AFD Head has targeted CPU tests, not an exact-Head hardware rerun. This commit reference is the deployment pair, not a claim of historical clean-commit builds."
+  },
+  "remaining_gates": [
+    "Native exact-build Eager control blocked in baseline and review by prepare_combine_recv AIV quota assertion.",
+    "Native FULL/Graph not admitted; no Graph Replay validation.",
+    "Hosted Pre-commit absent for this base; full pinned local Pre-commit incomplete.",
+    "Full vLLM in-flight shutdown and concurrent Drain stress unverified.",
+    "Multi-producer, multi-F EP, formal-CAM DBO/DSpark, full-model numerical parity and performance unverified."
+  ]
+}

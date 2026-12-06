@@ -53,6 +53,8 @@ class RegisteredFFNWork(Protocol):
 class CAMSession(FFNExecutionSession, ABC):
     """Common lifecycle; registered-buffer sessions also supply nonblocking work."""
 
+    supports_megaffn_service = False
+
     @property
     @abstractmethod
     def topk_dtype(self) -> torch.dtype: ...

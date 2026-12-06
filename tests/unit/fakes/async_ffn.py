@@ -301,9 +301,9 @@ def fake_megaffn_service(monkeypatch, events):
         service.device = SimpleNamespace(index=device_id)
         return service
 
-    def build(owner, weights, config, group_name, **kwargs):
+    def build(owner, weights, model_config, group_name, **kwargs):
         service.graph = object()
-        service.model = SimpleNamespace(config=config, weights=weights)
+        service.model = SimpleNamespace(config=SimpleNamespace(**model_config), weights=weights)
 
     def pack(args, matrices, rank_idx=0, scales=None, **kwargs):
         service.loaded_matrices = matrices
@@ -313,10 +313,27 @@ def fake_megaffn_service(monkeypatch, events):
             hidden=args.hidden_size, intermediate=args.moe_intermediate_size
         )
 
+    from dataclasses import make_dataclass
+
+    stop_type = make_dataclass("ServiceStopResult", [
+        "outcome", "generation", "completed_transactions", ("submitted", bool, True)
+    ], frozen=True)
+    stop_module = ModuleType("blockrt.models.mega_ffn.cam_service")
+    stop_module.ServiceStopResult = stop_type
+    monkeypatch.setitem(sys.modules, stop_module.__name__, stop_module)
+    service.stop_result_type = stop_type
+    service.stop_verified = False
+
+    def final_stop():
+        events.append("stop")
+        service.stop_verified = True
+
+    service.service_lifecycle = lambda: dict(stop_verified=service.stop_verified)
+    service.request_service_stop = lambda: events.append("request")
     service.build_graph = build
     service.start_persistent = lambda: events.append("start")
     service.submit_service = lambda: events.append("epoch")
-    service.stop_persistent = lambda: events.append("stop")
+    service.stop_persistent = final_stop
     for suffix, name, value in (
         ("ffn_args", "MegaFfnArgs", SimpleNamespace),
         ("ffn_runtime", "MegaFfnRunner", make),
