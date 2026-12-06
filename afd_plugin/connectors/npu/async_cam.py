@@ -69,7 +69,6 @@ from afd_plugin.distributed import (
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
 
 if TYPE_CHECKING:
-    from blockrt.models.mega_ffn.cam_service import CamServiceConfig
     from torch.distributed import Store
     from torch.distributed.distributed_c10d import ProcessGroup
     from vllm.config import VllmConfig
@@ -91,7 +90,6 @@ class MegaFFNServiceBinding:
     """
 
     owner: Any
-    config: "CamServiceConfig"
     group_name: str
     num_topk: int
     recv_rank: int

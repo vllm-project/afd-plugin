@@ -1394,7 +1394,6 @@ def service_runner(monkeypatch):
     def prepare_megaffn_service(*, layer_ids, local_experts, device):
         return connector_module.MegaFFNServiceBinding(
             owner=object(),
-            config=service_config(layer_ids, local_experts),
             group_name="test-local",
             num_topk=2,
             recv_rank=0,

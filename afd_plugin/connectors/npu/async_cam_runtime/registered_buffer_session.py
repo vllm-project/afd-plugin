@@ -294,7 +294,6 @@ class RegisteredBufferSession(CAMSession):
         )
 
     def prepare_megaffn_service(self, layer_ids, local_experts, device):
-        from blockrt.models.mega_ffn.cam_service import CamServiceConfig
         from afd_plugin.connectors.npu.async_cam import MegaFFNServiceBinding
 
         if (
@@ -321,16 +320,9 @@ class RegisteredBufferSession(CAMSession):
                 "recv_workspace", "combine_send_workspace", "scheduler_workspace", "jetty_ptrs",
             )
         })
-        config = CamServiceConfig(
-            lanes=1, local_experts=local_experts, layer_ids=tuple(layer_ids),
-            max_tokens=cfg["recv_q"], max_padded=cfg["recv_q_alloc"],
-            task_slots=256, block_dim=cfg["num_vec_cores"] // 2,
-            aicpu_core_counts=(2, 2), batch_strategy="budget",
-        )
-        config.validate_owner(owner)
         self.service_leased = True
         return MegaFFNServiceBinding(
-            owner, config, self.group, self.topk, self.topology.role_rank, self.device
+            owner, self.group, self.topk, self.topology.role_rank, self.device
         )
 
     def release_megaffn_service(self):

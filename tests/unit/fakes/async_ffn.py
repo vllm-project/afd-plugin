@@ -301,9 +301,9 @@ def fake_megaffn_service(monkeypatch, events):
         service.device = SimpleNamespace(index=device_id)
         return service
 
-    def build(owner, weights, config, group_name, **kwargs):
+    def build(owner, weights, model_config, group_name, **kwargs):
         service.graph = object()
-        service.model = SimpleNamespace(config=config, weights=weights)
+        service.model = SimpleNamespace(config=SimpleNamespace(**model_config), weights=weights)
 
     def pack(args, matrices, rank_idx=0, scales=None, **kwargs):
         service.loaded_matrices = matrices

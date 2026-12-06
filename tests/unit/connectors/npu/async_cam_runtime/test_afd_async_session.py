@@ -103,26 +103,6 @@ def test_megaffn_rejects_unverified_topologies(registered_runtime, attn, ffn, tp
 
 def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_runtime):
     torch, runtime = registered_runtime
-    from dataclasses import dataclass
-
-    @dataclass
-    class Config:
-        lanes: int
-        local_experts: int
-        layer_ids: tuple
-        max_tokens: int
-        max_padded: int
-        task_slots: int
-        block_dim: int
-        aicpu_core_counts: tuple
-        batch_strategy: str
-
-        def validate_owner(self, owner):
-            assert owner.recv_x.shape == (self.max_padded, 64)
-            assert owner.cfg["num_hidden"] == 64
-
-    monkeypatch.setitem(sys.modules, "blockrt.models.mega_ffn.cam_service",
-                        SimpleNamespace(CamServiceConfig=Config))
     monkeypatch.setitem(sys.modules, "afd_plugin.connectors.npu.async_cam",
                         SimpleNamespace(MegaFFNServiceBinding=lambda *values: values))
     session = runtime.RegisteredBufferSession(
@@ -143,6 +123,7 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
     owner.destroy = Mock()
     session.owner = owner
     binding = session.prepare_megaffn_service((0, 2), 2, session.device)
+    assert len(binding) == 5  # owner, group, topk, rank, device; no internal config
     assert binding[0].allocation is owner
     assert binding[0].recv_x is owner.recv_x
     assert binding[0].combine_x is owner.combine_x
@@ -152,6 +133,10 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
         session.prepare_close(True)
     owner.destroy.assert_not_called()
     session.release_megaffn_service()
+    owner.camConfig = lambda: {"num_hidden_bytes": 2}
+    with pytest.raises(ValueError, match="hidden width"):
+        session.prepare_megaffn_service((0, 2), 2, session.device)
+    assert not session.service_leased
     session.prepare_close(True)
     owner.destroy.assert_called_once_with()
     assert session.owner is None

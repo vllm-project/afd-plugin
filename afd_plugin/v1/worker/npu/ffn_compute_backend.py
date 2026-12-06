@@ -18,7 +18,6 @@ internals and the runner holds no per-backend branches.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
 import torch
@@ -364,21 +363,18 @@ class MegaFFNServiceBackend:
                 device=self.device,
             )
             self._connector = connector
-            config = binding.config
-            if (
-                binding.device != self.device
-                or tuple(config.layer_ids) != self._layer_ids
-                or config.local_experts != self._local_experts
-            ):
-                raise ValueError(
-                    "MegaFFN binding differs from loaded weight geometry/device"
-                )
+            if binding.device != self.device:
+                raise ValueError("MegaFFN binding differs from loaded weight device")
             service.build_graph(
                 mode="service",
                 persistent=True,
                 owner=binding.owner,
                 weights=self._weights,
-                config=replace(config, swiglu_limit=self._swiglu_limit),
+                model_config={
+                    "layer_ids": self._layer_ids,
+                    "local_experts": self._local_experts,
+                    "swiglu_limit": self._swiglu_limit,
+                },
                 group_name=binding.group_name,
             )
         except Exception as exc:
