@@ -55,7 +55,7 @@ class DeepEPM2NFFNBackend:
         Runs on the host thread, in the order that lets a bad deployment fail
         before the expert weights are read:
 
-        1. build the F-only ``VllmConfig`` (AFD architecture, validated MoE backend),
+        1. build the F-only ``VllmConfig`` (AFD architecture),
            which resolves ``--device-ids``, and admit the deployment with the
            Worker's GPU ModelRunnerV2 checks, which also resolve the CUDA
            graph policy; no device or weight is touched;

@@ -34,8 +34,8 @@ every setting, and how to run a recipe directly or in a pod.
 - SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
   the model README for memory needs.
 - vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. The FFN runs vLLM's own experts kernels (DeepGEMM only
-  for block-FP8 checkpoints, from the vLLM wheel). See
+  one environment. Block-FP8 checkpoints use the DeepGEMM in the vLLM
+  wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:
@@ -87,8 +87,8 @@ Kubernetes.
 The **`deploy-afd-k8s`** skill (`.agents/skills/deploy-afd-k8s/SKILL.md`)
 deploys a recipe as one pod per `LAYOUT` entry; see
 [Running in a pod](../common/README.md#running-in-a-pod). The image must
-contain afdEP-comm; the `vllm/vllm-openai` image already bundles the experts
-kernels (Triton, DeepGEMM).
+contain afdEP-comm; the `vllm/vllm-openai` image already includes the
+experts kernels.
 
 ## Checking a deployment
 
@@ -133,15 +133,13 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- `--moe-backend` reaches vLLM unchanged, and the FFN asks vLLM for a
-  modular experts kernel. BF16 recipes keep vLLM's default `auto` (Triton on
-  Hopper); the block-FP8 recipes set `--moe-backend deep_gemm` in the FFN's
-  `FFN_ARGS` (never in `SERVE_ARGS`: Attention builds unquantized remote
-  experts, which vLLM's `deep_gemm` rejects). On Hopper, DeepGEMM also gives
-  the expert-major receive the connector picks by itself. The FFN's vLLM
-  log names the backend (`Using DEEPGEMM Fp8 MoE backend ...`); the
-  plugin's layout and kernel lines need an `afd_plugin` logger (see the
-  connector guide's data path section).
+- The FFN's `--moe-backend` selects its vLLM experts kernel (modular
+  kernels only). BF16 recipes use `auto` (Triton); block-FP8 recipes set
+  `deep_gemm` in `FFN_ARGS`, which on Hopper also gives the expert-major
+  receive. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
+  Attention's unquantized experts. vLLM logs the backend (`Using DEEPGEMM Fp8
+  MoE backend ...`); for the plugin's layout and kernel lines see
+  [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path).
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the
@@ -149,7 +147,6 @@ the benchmark settings and running it against vanilla vLLM.
   transport buffers.
 - With DBO the connector uses two lanes; DBO must be on for both roles.
 - `expert_num_sms` and `num_sms` split SMs between vLLM's DeepGEMM experts
-  (`deep_gemm` backend) and the transport kernels; pass them with
-  `M2N_EXTRA_CONFIG`. See
+  and the transport kernels; pass them with `M2N_EXTRA_CONFIG`. See
   [`connector_extra_config`](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config).
 - `FULL_DECODE_ONLY` is the only CUDA graph mode.

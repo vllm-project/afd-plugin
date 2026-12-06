@@ -72,7 +72,7 @@ make a backend-specific worker class the shared model API.
 MoE runners. Ascend CAM runners and their V4 gate logic live in
 `model_executor/ffn/npu/remote.py`. On a routed-experts FFN (DeepEP M2N),
 `model_executor/ffn/gpu/routed_experts.py` runs each MoE layer's experts on
-the modular experts kernel vLLM built for it. Each connector registers its runner and device
+its vLLM modular experts kernel. Each connector registers its runner and device
 with `AFDConnectorFactory`. At layer construction, `build_expert()` looks up
 the registered class and passes it to vLLM's `FusedMoEFactory`.
 
@@ -81,7 +81,7 @@ the registered class and passes it to vLLM's `FusedMoEFactory`.
 | `experts_shell.py` | Shared experts-only FFN shell (`AFDFFNExpertsModel`), model-family spec (`FFNExpertsSpec`), routed-experts protocol (`RoutedExpertsModel`), and checkpoint weight filter (`is_routed_block_weight`) | Plugin AFD config, `_weight_utils.layer_weight_path`, and vLLM's `AutoWeightsLoader`/`WeightsMapper`; no concrete model or worker imports |
 | `remote.py` | Build remote experts, send and receive FFN results, and run CUDA P2P and DeepEP M2N | Connector registry, vLLM MoE factory and forward context |
 | `npu/remote.py` | CAMP2P, Async CAM and Async Mega runners, V4 gate routing and Ascend weightless experts | Shared remote runner, CAM layout and DBO helpers, Mega payload and receive helpers |
-| `gpu/routed_experts.py` | Load-time `decomposed_routed_experts()` (vLLM's `RoutedExperts` replaced by `DecomposedRoutedExperts`, which asks vLLM's MoE oracle for a modular kernel, for every model); post-load binding of each MoE layer's vLLM `FusedMoEExpertsModular` (`FFNRoutedExperts`): any modular kernel, the `ExpertsSpec` (with the expert group alignment that selects the receive layout) for the connector handshake, shared workspaces, and one `LayerExperts` callable per layer | vLLM fused-MoE modular kernels, `connectors.metadata` routed-experts types |
+| `gpu/routed_experts.py` | `decomposed_routed_experts()`: vLLM picks a modular experts kernel for every model at load. `FFNRoutedExperts`: binds each MoE layer's kernel, reports the `ExpertsSpec` (with the expert alignment that sets the receive layout), shares the workspaces, and returns one `LayerExperts` per layer | vLLM fused-MoE modular kernels, `connectors.metadata` routed-experts types |
 | `npu/expert_weights.py` | Loaded `QuantizedExpertWeights`, Ascend quantized layout validation, geometry and graph signatures | Torch tensors with the Layered/Mega W4A8/W8A8 storage and scale contracts; no native operator lookup or workspace allocation |
 | `async_cam_runtime/async_cam_layered.py`, `async_cam_runtime/async_cam_mega.py` | Execute Layered or Mega work on FFN | Loaded expert weights, runtime configuration and communication state |
 

@@ -14,9 +14,9 @@ AFD connector implementations are grouped by backend:
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
 
-      The connector does not run the experts: it hands the received rows
-      to the FFN's experts (`model_executor/ffn/gpu/routed_experts.py`,
-      vLLM's own experts kernels) as `RoutedRows`.
+      The connector hands the received rows (`RoutedRows`) to the FFN's
+      experts in `model_executor/ffn/gpu/routed_experts.py`, which run
+      vLLM's experts kernels.
     - `async_nvshmem/`: NVSHMEM symmetric window and CUDA transport building
       blocks (backed by the opt-in `_C_gpu_async` extension under `csrc/gpu/`).
 - `npu/`: NPU-only connector implementations. `CAMP2pAFDConnector` is implemented

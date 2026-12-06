@@ -405,12 +405,10 @@ class GPUFFNModelRunner:
             setattr(self, config_name, updated_config)
 
     def reload_weights(self) -> None:
-        """Reload the weights and drop the CUDA graphs captured before.
+        """Reload the weights and drop the captured CUDA graphs.
 
-        Captured graphs hold the addresses of the old weights and of the
-        experts' workspaces, which a reload may replace; replaying them would
-        read freed memory. Without a graph a step runs eagerly, as for a size
-        that was never captured.
+        The graphs hold the old weight and workspace addresses; later steps
+        run eagerly.
         """
         if self.model is None:
             raise RuntimeError("Cannot reload weights before model is loaded")

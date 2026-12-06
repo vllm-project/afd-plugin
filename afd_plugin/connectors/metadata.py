@@ -347,12 +347,10 @@ class AFDForwardContextMetadata:
 
 @dataclass(frozen=True, slots=True)
 class RoutedRows:
-    """Rows one ``recv_attn_output`` delivered to this FFN rank, as experts see them.
+    """Rows one ``recv_attn_output`` delivered to this FFN rank.
 
-    A view the connector builds from its transfer payload and receive state,
-    without copying. One shape serves every receive layout: one row per
-    (token, local expert) pair with ``K = 1``, or one row per token with
-    ``K = top_k``.
+    A view over the connector's receive state (no copy): one row per token
+    with ``K = top_k``, or one row per (token, local expert) with ``K = 1``.
 
     Attributes:
         x: ``[R, H]`` BF16 rows, or FP8 e4m3 rows on the FP8 wire. ``R`` may
@@ -367,17 +365,14 @@ class RoutedRows:
         topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
             unweighted result (``K`` must be 1; the caller weights later).
         expert_counts: Optional ``[E_local]`` int32 device count of active
-            rows per slot, passed when the connector already has it so kernels
-            that count rows themselves can skip that pass. Never read on the
-            host.
-        expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32
-            inclusive end row of each slot's group, DeepGEMM's prefix-sum
+            rows per slot, so kernels that count rows can skip that pass.
+            Never read on the host.
+        expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32 end
+            row (exclusive) of each slot's group, DeepGEMM's prefix-sum
             layout. Slot ``e`` owns rows ``[align_up(expert_ends[e - 1],
-            expert_alignment), expert_ends[e])``; alignment gaps and rows past
-            the last end are inactive. Kernels that read this layout in place
-            (DeepGEMM's grouped GEMM) skip building slot ids.
-        expert_alignment: Row alignment of each group's start (``1``: groups
-            are packed back to back).
+            expert_alignment), expert_ends[e])``; other rows are inactive.
+        expert_alignment: Row alignment of each group's start (``1``:
+            packed).
     """
 
     x: torch.Tensor
@@ -431,9 +426,9 @@ LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
 
 ``experts(rows, out)`` writes ``out[r] = sum_k topk_weights[r, k] *
 expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k`` (weight 1 when
-``topk_weights`` is ``None``); inactive rows of ``out`` may hold anything. It
-runs on the caller's current stream, never reads device memory on the host and
-is CUDA-graph capturable once its workspaces are reserved.
+``topk_weights`` is ``None``); inactive rows of ``out`` are undefined. Runs on
+the caller's stream without host reads; CUDA-graph capturable once its
+workspaces are reserved.
 """
 
 BF16_PAYLOAD_FORMAT = "bf16"
@@ -450,16 +445,13 @@ class ExpertsSpec:
             order.
         payload_formats: Wire formats the experts accept as input
             (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
-        fp8_scale_pow2: The experts read FP8 input scales as powers of two
-            (DeepGEMM E8M0 mode), so the FP8 wire must be quantized with
-            scales rounded up to a power of two.
+        fp8_scale_pow2: FP8 input scales must be powers of two (DeepGEMM
+            E8M0), so Attention rounds them up.
         descriptor: JSON-safe description of the kernels and weights; must be
             equal on every FFN rank.
-        expert_alignment: Row alignment the experts want each slot's group to
-            start at when the connector delivers rows grouped per slot
-            (``RoutedRows.expert_ends``). Kernels that read that layout in
-            place (DeepGEMM's grouped GEMM) ask for their M alignment; ``1``
-            packs groups back to back.
+        expert_alignment: Row alignment of each slot's group in grouped rows
+            (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
+            M alignment (expert-major receive); ``1`` selects token-major.
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
@@ -504,12 +496,9 @@ def grouped_topk_ids(
 ) -> torch.Tensor:
     """``[num_rows, 1]`` int32 slot ids of rows grouped per slot.
 
-    ``group_ends`` is the ``[E_local]`` inclusive end row of each slot's
-    group, and each group starts at the previous end rounded up to
-    ``alignment``: slot ``e`` owns rows ``[align_up(group_ends[e - 1]),
-    group_ends[e])``. Alignment gaps and rows at or past ``group_ends[-1]``
-    get ``-1``. Runs on the device without a host read, so it is CUDA-graph
-    capturable.
+    Slot ``e`` owns rows ``[align_up(group_ends[e - 1]), group_ends[e])``;
+    alignment gaps and rows past ``group_ends[-1]`` get ``-1``. No host
+    read, so CUDA-graph capturable.
     """
     rows = torch.arange(num_rows, device=group_ends.device, dtype=group_ends.dtype)
     ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)

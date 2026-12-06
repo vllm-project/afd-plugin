@@ -274,12 +274,10 @@ ALIGNED_IDS = [0, 0, -1, -1, 2, 2, -1, -1, -1, -1]
 
 @pytest.mark.parametrize("ends", [ALIGNED_ENDS, (2, 2, 6)], ids=["dense", "flat"])
 def test_aligned_grouped_ids_skip_alignment_gaps(ends):
-    """With groups starting at a multiple of the alignment, gap rows between
-    groups are inactive, whether an empty slot's end is its aligned start or
-    the previous end.
+    """Gap rows between aligned groups are inactive, whether an empty slot's
+    end is its aligned start or the previous end.
 
-    Why: a kernel that maps gap rows to the next slot would run that expert
-    on garbage rows and send their output back to tokens through combine.
+    Why: otherwise an expert runs on garbage rows.
     """
     group_ends = torch.tensor(ends, dtype=torch.int32)
 

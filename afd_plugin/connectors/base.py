@@ -318,19 +318,17 @@ class AFDControlPlaneClosedError(RuntimeError):
 class AFDRoutedExpertsConnector(AFDConnectorBase):
     """A connector whose FFN side receives rows already routed to its experts.
 
-    Routing (gate and top-k) runs on Attention. The FFN receives the rows
-    routed to its local experts, runs only those experts and sends the
-    weighted rows back. The connector owns the receive layout and turns it
-    into ``RoutedRows``; the runner owns the experts and passes one layer's
-    as a ``LayerExperts`` callable (both from ``metadata.py``), so neither
-    depends on the other's internals. It extends ``AFDConnectorBase`` rather
-    than adding to it, so connectors without routed experts implement none
-    of this.
+    Routing (gate and top-k) runs on Attention; the FFN receives the rows
+    routed to its local experts, runs them and sends the weighted rows back.
+    The connector delivers the rows as ``RoutedRows``, and the runner passes
+    each layer's experts as a ``LayerExperts`` callable (both in
+    ``metadata.py``). Connectors without routed experts implement none of
+    this.
 
-    Lifecycle: as every connector, the runner creates it and calls
-    ``init_afd_connector`` after weights load, here with what it loaded;
-    then reserves its experts' workspaces for ``max_received_rows``. The FFN
-    worker selects the routed-experts runner for these connectors.
+    Lifecycle: the runner calls ``init_afd_connector`` after weights load
+    with what it loaded, then reserves the experts' workspaces for
+    ``max_received_rows``. The FFN worker selects the routed-experts runner
+    for these connectors.
     """
 
     # Extends AFDConnectorBase.init_afd_connector with optional keywords only,
@@ -347,18 +345,16 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
         Args:
             moe_layer_indices: MoE layers this rank's model runs, in order.
                 ``None`` skips the post-load checks for this rank.
-            experts_spec: FFN only: this rank's experts per MoE layer and
-                the payload formats they accept, checked across ranks before
-                any buffer is created.
+            experts_spec: FFN only: this rank's experts, checked across
+                ranks before any buffer is created.
         """
         raise NotImplementedError
 
     @property
     @abstractmethod
     def max_received_rows(self) -> tuple[int, int]:
-        """FFN only, after ``init_afd_connector``: ``(rows, top_k)`` bound of
-        every ``RoutedRows`` this connector builds, to size the experts'
-        workspaces before warm-up and CUDA-graph capture."""
+        """FFN only, after ``init_afd_connector``: the largest ``(rows,
+        top_k)`` of any ``RoutedRows``, to size the experts' workspaces."""
         raise NotImplementedError
 
     @abstractmethod
@@ -367,12 +363,9 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
         payload: AFDA2FTransferPayload,
         experts: LayerExperts,
     ) -> torch.Tensor:
-        """Run one layer's ``experts`` on the rows ``recv_attn_output`` returned.
-
-        Waits for the rows, allocates the output, calls ``experts(rows, out)``
-        on the caller's stream and returns ``out``, which ``send_ffn_output``
-        sends back.
-        """
+        """Run one layer's ``experts`` on the rows ``recv_attn_output``
+        returned, on the caller's stream; returns the output
+        ``send_ffn_output`` sends back."""
         raise NotImplementedError
 
     @abstractmethod
