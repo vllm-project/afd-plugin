@@ -10,12 +10,17 @@ on the delivered rows, without vLLM's router, prepare/finalize or
 all-to-all. The kernel that processed the weights at load is the kernel that
 reads them, so a backend that reorders weights cannot be misread.
 
-- ``select_ffn_moe_backend`` runs before the model loads: it resolves
-  ``--moe-backend auto`` to a validated backend and rejects others.
-- ``FFNRoutedExperts`` runs after the load: it binds and validates every MoE
+- ``--moe-backend`` reaches vLLM unchanged and vLLM's oracle resolves
+  ``auto``. ``decomposed_routed_experts`` wraps the FFN model's construction:
+  every ``RoutedExperts`` vLLM builds then asks the oracle for a modular
+  kernel only (``require_decomposed_backend``), whatever the model, so a
+  monolithic kernel fails before the weights load.
+- ``FFNRoutedExperts`` runs after the load: it binds and checks every MoE
   layer's kernel, describes the experts for the connector's handshake
   (``spec``), reserves the kernel workspaces once (``reserve``) and returns
-  one ``LayerExperts`` callable per layer (``layer``).
+  one ``LayerExperts`` callable per layer (``layer``). Any modular kernel vLLM
+  builds runs; AFD has parity evidence for ``TritonExperts`` (BF16 and block
+  FP8) and vLLM's DeepGEMM experts (block FP8) only.
 
 Rows grouped per expert (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer
 take a grouped path: vLLM's grouped GEMM reads the connector's layout in
@@ -32,22 +37,24 @@ once the supported vLLM has it, the grouped path passes the ends there.
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import prod
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 import torch
+from vllm.logger import init_logger
+from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
 )
-from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
-from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     ExpertTokensMetadata,
     FusedMoEActivationFormat,
@@ -58,12 +65,13 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     silu_mul_per_token_group_quant_fp8_colmajor,
@@ -73,116 +81,126 @@ from vllm.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     get_mk_alignment_for_contiguous_layout,
     is_deep_gemm_e8m0_used,
-    is_deep_gemm_supported,
     m_grouped_fp8_gemm_nt_contiguous,
+    mk_alignment_scope,
 )
 
 from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_DTYPE,
-    LEGACY_EXPERT_BACKENDS,
     ExpertsSpec,
     LayerExperts,
     RoutedRows,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+# vLLM's logger: the stdlib root logger hides INFO in vLLM's workers, and
+# operators read which kernel each layer runs from this log.
+logger = init_logger(__name__)
 
-logger = logging.getLogger(__name__)
-
-AUTO_MOE_BACKEND: Final = "auto"
-TRITON_MOE_BACKEND: Final = "triton"
-DEEP_GEMM_MOE_BACKEND: Final = "deep_gemm"
-MARLIN_MOE_BACKEND: Final = "marlin"
-# vLLM experts classes each --moe-backend may build, run here after a GPU
-# parity test. Exact classes: a subclass (e.g. TritonWNA16Experts) is a
-# different kernel.
-VALIDATED_EXPERTS: Final[Mapping[str, tuple[type[FusedMoEExpertsModular], ...]]] = {
-    TRITON_MOE_BACKEND: (TritonExperts,),
-    DEEP_GEMM_MOE_BACKEND: (TritonOrDeepGemmExperts, DeepGemmExperts, TritonExperts),
-    MARLIN_MOE_BACKEND: (MarlinExperts,),
-}
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
-# Checkpoints whose experts vLLM serves with Marlin (weight-only 4-bit).
-_MARLIN_QUANT_METHODS: Final = frozenset({"mxfp4", "gptq_marlin", "awq_marlin"})
 FP8_BLOCK_SIZE: Final = 128
-LEGACY_EXPERT_BACKEND_KEY: Final = "expert_backend"
 
 
-def _auto_moe_backend(vllm_config: VllmConfig) -> str:
-    quant_config = vllm_config.quant_config
-    if quant_config is None:
-        return TRITON_MOE_BACKEND
-    if isinstance(quant_config, Fp8Config) and quant_config.weight_block_size == [
-        FP8_BLOCK_SIZE,
-        FP8_BLOCK_SIZE,
-    ]:
-        return DEEP_GEMM_MOE_BACKEND if is_deep_gemm_supported() else TRITON_MOE_BACKEND
-    if quant_config.get_name() in _MARLIN_QUANT_METHODS:
-        return MARLIN_MOE_BACKEND
-    raise RuntimeError(
-        f"routed-experts AFD FFN has no validated MoE backend for "
-        f"{quant_config.get_name()!r} experts; set --moe-backend to one of "
-        f"{sorted(VALIDATED_EXPERTS)} if one supports them"
-    )
+class DecomposedRoutedExperts(RoutedExperts):
+    """vLLM's ``RoutedExperts`` that only accepts a modular experts kernel.
 
-
-def select_ffn_moe_backend(
-    vllm_config: VllmConfig, connector_extra_config: Mapping[str, Any] | None = None
-) -> str:
-    """Pre-load: set vLLM's MoE backend to one this module validated; return it.
-
-    ``--moe-backend`` decides how vLLM processes the experts at load, so it
-    is fixed before the load. ``auto`` resolves here rather than in vLLM's
-    oracle, which may pick a kernel this module rejects (monolithic
-    FlashInfer kernels) only after a full load: BF16 -> ``triton``, block
-    FP8 -> ``deep_gemm`` (``triton`` without DeepGEMM), weight-only 4-bit ->
-    ``marlin``. The connector's deprecated ``expert_backend`` key maps to a
-    backend while ``--moe-backend`` is ``auto``.
+    The FFN runs the layer's ``FusedMoEExpertsModular`` on rows Attention
+    already routed, so a monolithic kernel (router and experts fused, for
+    example FlashInfer TRT-LLM) cannot run here. vLLM's oracle skips those for
+    ``FusedMoEConfig.require_decomposed_backend``, which vLLM sets only for
+    its own reasons; this class sets it before the quantization method picks
+    the kernel, so an explicit monolithic ``--moe-backend`` fails in vLLM's
+    oracle at construction, before the weights load.
     """
-    kernel_config = vllm_config.kernel_config
-    backend = str(kernel_config.moe_backend)
-    legacy = (connector_extra_config or {}).get(LEGACY_EXPERT_BACKEND_KEY)
-    if legacy is not None:
-        if legacy not in LEGACY_EXPERT_BACKENDS:
-            raise ValueError(
-                f"{LEGACY_EXPERT_BACKEND_KEY} must be one of "
-                f"{sorted(LEGACY_EXPERT_BACKENDS)}, got {legacy!r}"
-            )
-        if backend == AUTO_MOE_BACKEND:
-            backend = LEGACY_EXPERT_BACKENDS[legacy]
-            logger.warning(
-                "connector_extra_config.%s is deprecated; use --moe-backend %s",
-                LEGACY_EXPERT_BACKEND_KEY,
-                backend,
-            )
-        else:
-            logger.warning(
-                "connector_extra_config.%s=%r is deprecated and ignored: "
-                "--moe-backend %s selects the FFN experts",
-                LEGACY_EXPERT_BACKEND_KEY,
-                legacy,
-                backend,
-            )
-    if backend == AUTO_MOE_BACKEND:
-        backend = _auto_moe_backend(vllm_config)
-    if backend not in VALIDATED_EXPERTS:
-        raise RuntimeError(
-            f"routed-experts AFD FFN runs --moe-backend {backend!r}, which is "
-            f"not validated; use one of {sorted(VALIDATED_EXPERTS)} or auto"
+
+    # Patch reason: vLLM has no setting that makes the MoE oracle return a
+    # modular kernel for every layer of a model.
+    # Patch functionality: set require_decomposed_backend on the layer's
+    # FusedMoEConfig before RoutedExperts.__init__ selects the kernel; the rest
+    # is vLLM's own constructor.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.34.0, vllm/model_executor/layers/fused_moe/routed_experts.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    def __init__(
+        self,
+        layer_name: str,
+        params_dtype: torch.dtype,
+        moe_config: FusedMoEConfig,
+        quant_config: QuantizationConfig | None,
+        expert_map_manager: ExpertMapManager,
+        ckpt_gate_proj_name: str = "gate_proj",
+        ckpt_down_proj_name: str = "down_proj",
+        ckpt_up_proj_name: str | None = "up_proj",
+        is_fused_checkpoint_transposed: bool = False,
+        renormalize: bool = True,
+        use_grouped_topk: bool = False,
+        num_expert_group: int | None = None,
+        topk_group: int | None = None,
+        custom_routing_function: Callable | None = None,
+        scoring_func: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        swiglu_limit: float | None = None,
+        swiglu_alpha: float | None = None,
+        swiglu_beta: float | None = None,
+        e_score_correction_bias: torch.Tensor | None = None,
+        apply_router_weight_on_input: bool = False,
+        hash_indices_table: torch.Tensor | None = None,
+    ):
+        # ### PATCH START: modular experts kernels only.
+        moe_config.require_decomposed_backend = True
+        # ### PATCH END: modular experts kernels only.
+        super().__init__(
+            layer_name,
+            params_dtype,
+            moe_config,
+            quant_config,
+            expert_map_manager,
+            ckpt_gate_proj_name,
+            ckpt_down_proj_name,
+            ckpt_up_proj_name,
+            is_fused_checkpoint_transposed,
+            renormalize,
+            use_grouped_topk,
+            num_expert_group,
+            topk_group,
+            custom_routing_function,
+            scoring_func,
+            routed_scaling_factor,
+            swiglu_limit,
+            swiglu_alpha,
+            swiglu_beta,
+            e_score_correction_bias,
+            apply_router_weight_on_input,
+            hash_indices_table,
         )
-    if backend == DEEP_GEMM_MOE_BACKEND and not is_deep_gemm_supported():
+
+
+@contextmanager
+def decomposed_routed_experts() -> Iterator[None]:
+    """Build every ``RoutedExperts`` as ``DecomposedRoutedExperts`` meanwhile.
+
+    ``RoutedExperts`` is a vLLM ``PluggableLayer``: its constructor returns
+    the out-of-tree class registered under its name. Registering this
+    module's class for the FFN model's construction covers every model and
+    every MoE layer without a per-model hook (models construct the layer
+    through ``FusedMoEFactory`` or directly). The registration is removed
+    afterwards, so nothing else in the process is affected.
+    """
+    name = RoutedExperts.__name__
+    if name in op_registry_oot:
         raise RuntimeError(
-            "--moe-backend deep_gemm needs DeepGEMM, which vLLM reports as not "
-            "supported on this device or install"
+            f"vLLM's {name} is already replaced by "
+            f"{op_registry_oot[name].__qualname__}; the routed-experts FFN "
+            "needs its own subclass to keep monolithic experts kernels out"
         )
-    kernel_config.moe_backend = backend
-    return backend
+    op_registry_oot[name] = DecomposedRoutedExperts
+    try:
+        yield
+    finally:
+        del op_registry_oot[name]
 
 
 def _local_expert_ids(routed_experts: RoutedExperts) -> tuple[int, ...]:
@@ -286,6 +304,7 @@ def _reads_grouped_rows(
         and w1.shape[1] % alignment == 0
         and w1.shape[2] % alignment == 0
         and w2.shape[1] % alignment == 0
+        and w2.shape[2] % alignment == 0
         and current_platform.is_device_capability_family(90)
         and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
     )
@@ -295,21 +314,18 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     """Validate one MoE layer's vLLM kernel (fails closed) and bind it."""
     where = f"MoE layer {layer_idx}"
     moe_kernel = routed_experts.quant_method.moe_kernel
+    # decomposed_routed_experts keeps monolithic kernels out at construction;
+    # this also covers a layer built outside it or an oracle path that
+    # bypasses vLLM's kernel checks.
     if moe_kernel is None or moe_kernel.is_monolithic:
         raise RuntimeError(
             f"{where}: vLLM built no modular experts kernel; the routed-experts "
-            f"FFN runs one of {sorted(VALIDATED_EXPERTS)} (--moe-backend)"
+            "FFN runs the layer's FusedMoEExpertsModular on routed rows, so set "
+            "a --moe-backend with a modular kernel"
         )
     fused_experts = moe_kernel.fused_experts
     assert isinstance(fused_experts, FusedMoEExpertsModular)
     kernel_cls = type(fused_experts)
-    validated = {cls for classes in VALIDATED_EXPERTS.values() for cls in classes}
-    if kernel_cls not in validated:
-        raise RuntimeError(
-            f"{where}: vLLM built {_qualified_name(kernel_cls)}, which the "
-            f"routed-experts FFN has not validated; set --moe-backend to one of "
-            f"{sorted(VALIDATED_EXPERTS)}"
-        )
     if not kernel_cls.activation_format().is_superset(
         FusedMoEActivationFormat.Standard
     ):
@@ -362,6 +378,26 @@ def _fp8_input_needs_pow2_scales(kernel: _LayerKernel) -> bool | None:
     return scale_format == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
 
 
+def _log_bound_kernels(kernels: dict[int, _LayerKernel]) -> None:
+    """Name the vLLM experts kernel each MoE layer runs, once per class.
+
+    Any modular kernel runs; the log shows which one ``--moe-backend``
+    resolved to, since only some have AFD parity evidence.
+    """
+    layers_by_kernel: dict[str, list[int]] = {}
+    for layer_idx, kernel in kernels.items():
+        name = _qualified_name(type(kernel.fused_experts))
+        layers_by_kernel.setdefault(name, []).append(layer_idx)
+    for name, layers in layers_by_kernel.items():
+        logger.info(
+            "Routed experts: %d MoE layers (%d..%d) run %s",
+            len(layers),
+            layers[0],
+            layers[-1],
+            name,
+        )
+
+
 def _describe(kernel: _LayerKernel) -> dict[str, Any]:
     fused_experts = kernel.fused_experts
     return {
@@ -395,6 +431,7 @@ class FFNRoutedExperts:
             routed_experts = model.get_routed_experts(layer_idx)
             self._kernels[layer_idx] = _bind_layer(layer_idx, routed_experts)
             expert_ids[layer_idx] = _local_expert_ids(routed_experts)
+        _log_bound_kernels(self._kernels)
         payload_formats, fp8_scale_pow2 = self._input_formats()
         # Grouped rows run in place only if every layer can: the connector
         # pads the groups for all layers alike.
@@ -636,39 +673,43 @@ class FFNRoutedExperts:
         gate_up = self._workspace2[: num_rows * gate_up_size].view(
             num_rows, gate_up_size
         )
-        m_grouped_fp8_gemm_nt_contiguous(
-            (x, x_scale),
-            (kernel.w1, fused_experts.w1_scale),
-            gate_up,
-            rows.expert_ends,
-            use_psum_layout=True,
-        )
         activated = self._workspace13.view(FP8_DTYPE)[
             : num_rows * (gate_up_size // 2)
         ].view(num_rows, gate_up_size // 2)
-        activated, activated_scale = silu_mul_per_token_group_quant_fp8_colmajor(
-            input=gate_up,
-            output=activated,
-            use_ue8m0=self._fp8_ue8m0,
-            group_size=FP8_BLOCK_SIZE,
-            expert_ends=rows.expert_ends,
-            expert_alignment=rows.expert_alignment,
-        )
-        # out[r] = w[r] * (q[r] * s[r]) @ W2^T: the second GEMM is linear in
-        # each row, so the routing weight scales the row's fp32 input scales
-        # instead of a pass over the BF16 rows.
-        activated_scale.mul_(rows.topk_weights)
-        m_grouped_fp8_gemm_nt_contiguous(
-            (activated, activated_scale),
-            (kernel.w2, fused_experts.w2_scale),
-            out,
-            rows.expert_ends,
-            use_psum_layout=True,
-        )
+        # DeepGEMM's BLOCK_M cap is process-wide; the psum layout is padded to
+        # the agreed alignment, so pin the cap to it as DeepGemmExperts.apply
+        # does: a mismatch reads the wrong expert id (IMA under graph replay).
+        with mk_alignment_scope(rows.expert_alignment):
+            m_grouped_fp8_gemm_nt_contiguous(
+                (x, x_scale),
+                (kernel.w1, fused_experts.w1_scale),
+                gate_up,
+                rows.expert_ends,
+                use_psum_layout=True,
+            )
+            activated, activated_scale = silu_mul_per_token_group_quant_fp8_colmajor(
+                input=gate_up,
+                output=activated,
+                use_ue8m0=self._fp8_ue8m0,
+                group_size=FP8_BLOCK_SIZE,
+                expert_ends=rows.expert_ends,
+                expert_alignment=rows.expert_alignment,
+            )
+            # out[r] = w[r] * (q[r] * s[r]) @ W2^T: the second GEMM is linear
+            # in each row, so the routing weight scales the row's fp32 input
+            # scales instead of a pass over the BF16 rows.
+            activated_scale.mul_(rows.topk_weights)
+            m_grouped_fp8_gemm_nt_contiguous(
+                (activated, activated_scale),
+                (kernel.w2, fused_experts.w2_scale),
+                out,
+                rows.expert_ends,
+                use_psum_layout=True,
+            )
 
 
 __all__ = [
+    "DecomposedRoutedExperts",
     "FFNRoutedExperts",
-    "VALIDATED_EXPERTS",
-    "select_ffn_moe_backend",
+    "decomposed_routed_experts",
 ]

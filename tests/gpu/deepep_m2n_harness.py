@@ -71,6 +71,16 @@ FP8_TOLERANCES = {
     "combine_rel_err": 9e-2,  # worst seen 6.87e-2
 }
 FP8_BLOCK_SHAPE = [128, 128]
+# The FFN experts kernel a run builds (``run_ranks(experts=...)``): vLLM's
+# Triton experts (token-major receive), vLLM's DeepGEMM experts reading rows
+# grouped per expert in place (expert-major receive), or DeepGEMM's own
+# ``apply`` on token rows (grouped path turned off, token-major receive).
+TRITON_EXPERTS = "triton"
+DEEP_GEMM_EXPERTS = "deep_gemm"
+DEEP_GEMM_TOKEN_EXPERTS = "deep_gemm_token"
+EXPERTS_KERNELS = (TRITON_EXPERTS, DEEP_GEMM_EXPERTS, DEEP_GEMM_TOKEN_EXPERTS)
+# The MoE layer every harness rank reports; all harness layers share it.
+HARNESS_MOE_LAYERS = (0,)
 RANK_TIMEOUT_S = 900
 # Rendezvous ports come from [PORT_RANGE_LOW, ephemeral range start).
 PORT_RANGE_LOW = 20_000
@@ -442,6 +452,7 @@ def _rank_main(
     master_addr: str,
     ports: tuple[int, int],
     out_dir: str,
+    experts: str = TRITON_EXPERTS,
 ) -> None:
     role, _ = topology.role(world_rank)
     result = RankResult(world_rank=world_rank, role=role)
@@ -458,8 +469,15 @@ def _rank_main(
         connector = make_connector(
             topology, world_rank, local_rank, extra_config, ports[1], master_addr
         )
+        # As the runtime does: the FFN binds its experts after the weights load
+        # and reports them at init, which agrees on the receive layout.
+        experts_spec = None
+        if connector.is_ffn:
+            experts_spec = build_rank_experts(connector, experts).routed.spec
         # Separate from construction so close() also runs after a failed init.
-        connector.init_afd_connector()
+        connector.init_afd_connector(
+            moe_layer_indices=HARNESS_MOE_LAYERS, experts_spec=experts_spec
+        )
         result.metrics = scenario(connector, topology, scenario_args)
     except Exception:
         result.ok = False
@@ -487,13 +505,16 @@ def run_ranks(
     placement: Placement | None = None,
     rank_extra_config: Mapping[int, dict[str, Any]] | None = None,
     timeout_s: float = RANK_TIMEOUT_S,
+    experts: str = TRITON_EXPERTS,
 ) -> list[RankResult]:
     """Run ``scenario`` on this host's ranks; results come back in rank order.
 
     ``rank_extra_config`` adds per-rank config keys on top of ``extra_config``
-    (to make ranks disagree). Ranks still alive after ``timeout_s`` are killed
-    and reported failed with ``hung=True`` in the error, even if they already
-    wrote a result: a rank that reports and then hangs in teardown still hung.
+    (to make ranks disagree). ``experts`` picks the FFN experts kernel
+    (``EXPERTS_KERNELS``); the receive layout follows from it. Ranks still
+    alive after ``timeout_s`` are killed and reported failed with
+    ``hung=True`` in the error, even if they already wrote a result: a rank
+    that reports and then hangs in teardown still hung.
     """
     placement = placement or Placement()
     rank_extra_config = rank_extra_config or {}
@@ -513,6 +534,7 @@ def run_ranks(
                 placement.master_addr,
                 ports,
                 str(out_dir),
+                experts,
             ),
         )
         for local_index, rank in enumerate(local_ranks)
@@ -566,18 +588,19 @@ class ExpertWeights:
 
 
 def local_weights(
-    experts: range, payload_format: str
+    experts: range, fp8: bool, *, pow2_scales: bool = False
 ) -> tuple[ExpertWeights, torch.Tensor, torch.Tensor]:
     """Expert weights for ``experts`` plus fp32 references ``(w13, w2)``.
 
-    FP8 payloads use FP8 block-128 weights; the references are then the
-    dequantized weights, so kernel checks isolate the kernels' own error.
+    ``fp8`` gives FP8 block-128 weights (``pow2_scales``: power-of-two block
+    scales); the references are then the dequantized weights, so kernel
+    checks isolate the kernels' own error.
     """
     w13, w2 = make_expert_weights(experts)
-    if payload_format == "bf16":
+    if not fp8:
         return ExpertWeights(w13=w13, w2=w2), w13.float(), w2.float()
-    w13_q, w13_s = quantize_fp8_block128(w13)
-    w2_q, w2_s = quantize_fp8_block128(w2)
+    w13_q, w13_s = quantize_fp8_block128(w13, pow2_scales=pow2_scales)
+    w2_q, w2_s = quantize_fp8_block128(w2, pow2_scales=pow2_scales)
     return (
         ExpertWeights(w13=w13_q, w2=w2_q, w13_scale=w13_s, w2_scale=w2_s),
         dequantize_fp8_block128(w13_q, w13_s),
@@ -585,14 +608,32 @@ def local_weights(
     )
 
 
-def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
-    """This FFN rank's experts as the routed runner runs them, plus references.
+@dataclass
+class RankExperts:
+    """This FFN rank's experts, bound as the routed runner binds them."""
 
-    vLLM's ``TritonExperts`` (validated for ``--moe-backend triton``, BF16 and
-    block FP8) on hand-built weights, bound through ``FFNRoutedExperts`` and
-    reserved for the connector's largest receive. Every MoE layer of the
-    harness reuses the same experts.
+    routed: Any
+    w13_ref: torch.Tensor
+    w2_ref: torch.Tensor
+    reserved: bool = False
+
+
+# The experts _rank_main built for this rank process, before the connector's
+# init (spawned processes: one rank each).
+_rank_experts: RankExperts | None = None
+
+
+def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExperts:
+    """Build this FFN rank's experts with ``kernel`` (``EXPERTS_KERNELS``).
+
+    vLLM's experts kernel on hand-built weights, bound through
+    ``FFNRoutedExperts``; every MoE layer of the harness reuses it. Triton
+    runs BF16 or block-FP8 weights as the payload format; DeepGEMM runs
+    block-FP8 weights (scales rounded to powers of two in its E8M0 mode) and
+    needs the FP8 payload. Needs only the connector's layout, so it runs
+    before ``init_afd_connector``.
     """
+    global _rank_experts
     from types import SimpleNamespace
 
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -602,12 +643,28 @@ def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
         FusedMoEQuantConfig,
         RoutingMethodType,
     )
+    from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+        DeepGemmExperts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
-    from afd_plugin.model_executor.ffn.gpu.routed_experts import FFNRoutedExperts
+    from afd_plugin.model_executor.ffn.gpu import routed_experts as routed_module
 
+    if kernel not in EXPERTS_KERNELS:
+        raise ValueError(f"experts kernel {kernel!r} not in {EXPERTS_KERNELS}")
+    deep_gemm = kernel != TRITON_EXPERTS
+    fp8 = connector.config.payload_format != "bf16"
+    if deep_gemm and not fp8:
+        raise ValueError("the DeepGEMM experts run with the FP8 payload")
+    if kernel == DEEP_GEMM_TOKEN_EXPERTS:
+        # DeepGemmExperts.apply on token rows: the experts ask for no grouped
+        # rows, so the connector keeps the token-major receive.
+        routed_module._reads_grouped_rows = lambda *args: False
     experts = connector.layout.expert_range(connector.role_rank)
-    weights, w13_ref, w2_ref = local_weights(experts, connector.config.payload_format)
+    weights, w13_ref, w2_ref = local_weights(
+        experts, fp8, pow2_scales=deep_gemm and is_deep_gemm_e8m0_used()
+    )
     quant_config = FusedMoEQuantConfig.make(
         torch.float8_e4m3fn if weights.is_fp8 else None,
         block_shape=FP8_BLOCK_SHAPE if weights.is_fp8 else None,
@@ -627,6 +684,7 @@ def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
         device="cuda",
         routing_method=RoutingMethodType.TopK,
     )
+    kernel_cls = DeepGemmExperts if deep_gemm else TritonExperts
     expert_map = torch.full((M2N_NUM_EXPERTS,), -1, dtype=torch.int32, device="cuda")
     expert_map[experts.start : experts.stop] = torch.arange(
         len(experts), dtype=torch.int32, device="cuda"
@@ -635,7 +693,7 @@ def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
         quant_method=SimpleNamespace(
             moe_kernel=SimpleNamespace(
                 is_monolithic=False,
-                fused_experts=TritonExperts(moe_config, quant_config),
+                fused_experts=kernel_cls(moe_config, quant_config),
             )
         ),
         apply_router_weight_on_input=False,
@@ -648,29 +706,56 @@ def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
         w2_weight=weights.w2,
     )
     model = SimpleNamespace(
-        get_experts_layer_indices=lambda: (0,),
+        get_experts_layer_indices=lambda: HARNESS_MOE_LAYERS,
         get_routed_experts=lambda layer_idx: layer,
     )
-    routed = FFNRoutedExperts(model)
-    routed.reserve(*connector.max_received_rows)
-    return routed.layer(0), w13_ref, w2_ref
+    _rank_experts = RankExperts(
+        routed_module.FFNRoutedExperts(model), w13_ref=w13_ref, w2_ref=w2_ref
+    )
+    return _rank_experts
 
 
-def expert_row_ranges(group_ends: torch.Tensor) -> list[tuple[int, int]]:
-    """Host-side ``[start, end)`` rows of each local expert's packed group."""
-    ends = [int(end) for end in group_ends.tolist()]
-    return list(zip([0, *ends[:-1]], ends, strict=True))
+def ffn_layer_experts(connector: Any) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """This FFN rank's layer experts and fp32 references, reserved for the
+    connector's largest receive (once: captured graphs keep the workspaces).
+
+    The experts ``_rank_main`` built, else Triton experts built now.
+    """
+    rank_experts = _rank_experts or build_rank_experts(connector)
+    if not rank_experts.reserved:
+        rank_experts.routed.reserve(*connector.max_received_rows)
+        rank_experts.reserved = True
+    layer_experts = rank_experts.routed.layer(HARNESS_MOE_LAYERS[0])
+    return layer_experts, rank_experts.w13_ref, rank_experts.w2_ref
 
 
-def as_sent(x: torch.Tensor, payload_format: str) -> torch.Tensor:
-    """What the FFN side receives for ``x`` (dequantized when FP8), in fp32."""
+def expert_row_ranges(
+    group_ends: torch.Tensor, alignment: int = 1
+) -> list[tuple[int, int]]:
+    """Host-side ``[start, end)`` rows of each local expert's group: each
+    starts at the previous group's end rounded up to ``alignment``; an empty
+    group may start past its end and is returned as ``(end, end)``."""
+    ranges = []
+    previous = 0
+    for end in (int(end) for end in group_ends.tolist()):
+        start = -(-previous // alignment) * alignment
+        ranges.append((min(start, end), end))
+        previous = end
+    return ranges
+
+
+def as_sent(
+    x: torch.Tensor, payload_format: str, scale_pow2: bool = False
+) -> torch.Tensor:
+    """What the FFN side receives for ``x`` (dequantized when FP8), in fp32;
+    ``scale_pow2``: the agreed FP8 scales are powers of two."""
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         per_token_group_quant_fp8,
     )
 
     if payload_format == "bf16" or x.shape[0] == 0:
         return x.float()
-    x_q, x_s = per_token_group_quant_fp8(x, 128, use_ue8m0=False)
+    x_q, x_s = per_token_group_quant_fp8(x, 128, use_ue8m0=scale_pow2)
     return dequantize_fp8_rows(x_q, x_s)
 
 
@@ -732,7 +817,7 @@ class Checker:
             x, ids, w, _ = attention_rank_inputs(
                 seed, attn_rank, attn_tp_size, tokens_per_attn_rank, limit
             )
-            sent = as_sent(x, self.payload_format)
+            sent = as_sent(x, self.payload_format, connector.fp8_scale_pow2)
             mask = (ids >= experts.start) & (ids < experts.stop)
             expected_tokens += int(mask.any(dim=1).sum())
             rows, slots = mask.nonzero(as_tuple=True)
@@ -756,7 +841,9 @@ class Checker:
             got_weights = state.recv_topk_weights[route_rows, route_slots].float()
             got_counts = torch.bincount(got_local, minlength=len(experts)).tolist()
         else:
-            ranges = expert_row_ranges(state.recv_count_psum)
+            ranges = expert_row_ranges(
+                state.recv_count_psum, connector.expert_alignment
+            )
             got_counts = [end - start for start, end in ranges]
             route_rows = torch.cat(
                 [torch.arange(s, e, device="cuda") for s, e in ranges]
@@ -830,7 +917,9 @@ class Checker:
                 )
             self.record("experts_rel_err", rel_err(out[live], exact[live]))
             return
-        ranges = expert_row_ranges(state.recv_count_psum)
+        ranges = expert_row_ranges(
+            state.recv_count_psum, self.connector.expert_alignment
+        )
         for expert, (start, end) in enumerate(ranges):
             if end == start:
                 continue
@@ -1689,7 +1778,7 @@ def local_moe_baseline(
     from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
     from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
 
-    weights, _, _ = local_weights(range(M2N_NUM_EXPERTS), payload_format)
+    weights, _, _ = local_weights(range(M2N_NUM_EXPERTS), payload_format != "bf16")
     quant_config = (
         fp8_w8a8_moe_quant_config(
             w1_scale=weights.w13_scale,

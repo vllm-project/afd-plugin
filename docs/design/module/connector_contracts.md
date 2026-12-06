@@ -107,7 +107,7 @@ Unknown fields fail in the selected connector parser.
 | Connector | Accepted connector-specific fields |
 | --- | --- |
 | `P2pNcclAFDConnector` | None; the mapping must be empty. |
-| `DeepEPM2NAFDConnector` | `transport` (default `afdep`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `payload_format`, `receive_layout` (default `token`), `expert_backend` (deprecated, maps to the FFN's `--moe-backend`), `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
+| `DeepEPM2NAFDConnector` | `transport` (default `afdep`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `payload_format`, `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
 | `CAMP2pAFDConnector` | `core_num`, optional `attn_core_num` / `ffn_core_num`, `compute_gate_on_attention`, `quant_mode`, and optional positive `hccl_buffer_size`. Core counts must be positive. Gate placement follows the common `afd.compute_gate_on_attention` field; the connector-local copy is kept for compatibility and does not select the mode. `true` requires DeepSeek-V4 at TP=1; DBO/ubatching also needs Attention DP > 1 with exactly two microbatches. `quant_mode` accepts `0` (BF16 activation) and `4` (E4M3 activation with its E8M0 MX scale); `4` additionally requires the common gate field to be `true`, equal Attention and FFN rank counts between 1 and 32 per side, at least three AIV cores, and an `a2e` operator whose schema takes `x_scale` and `quant_mode`. |
 | `CAMAsyncAFDConnector` | `dynamicQuant`, `ffn_mega_moe`, `attn_ranks_per_dp`, and optional positive `hccl_buffer_size`. Attention microbatching uses native DBO configuration. |
 | `CAMAsyncMegaAFDConnector` | Optional `attn_ranks_per_dp` (positive Attention TP rank count per DP replica). Experimental Ascend A5 eager connector; requires `async_dp=true`, `compute_gate_on_attention=true`, and `enable_fused_mc2=0`. |
@@ -217,9 +217,13 @@ connector class is an `AFDRoutedExpertsConnector`. That runner keeps vLLM's
 model construction and expert-weight loading, never runs vLLM's MoE layer
 forward (router, all-to-all), and runs each layer's experts on the experts
 kernel vLLM built for it (`FFNRoutedExperts` in
-`model_executor/ffn/gpu/routed_experts.py`). Before load it fixes
-`--moe-backend` to a validated backend (`select_ffn_moe_backend`), so the
-kernel that processed the weights is the one that reads them.
+`model_executor/ffn/gpu/routed_experts.py`). It builds the model inside
+`decomposed_routed_experts()`, so vLLM's MoE oracle picks a modular kernel
+for every layer of any model from `--moe-backend` as given, and the kernel
+that processed the weights is the one that reads them. The experts'
+`ExpertsSpec` carries the row alignment they read groups at; the connector
+derives its receive layout from it (expert-major above 1, token-major at 1)
+rather than from configuration.
 
 ## Payload and metadata ownership
 
