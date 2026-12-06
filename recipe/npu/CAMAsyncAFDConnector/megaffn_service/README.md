@@ -76,18 +76,33 @@ partition, one source lane and 256 planner task slots.
 
 ## Validation and current boundary
 
-A successful finite epoch test is not an unbounded server-shutdown guarantee.
-The current MegaKernel API blocks in `submit_service()` while Device Poll waits
-for input. It does not expose an AFD-callable cancel for that active empty epoch.
-A normal server receiver can therefore be waiting for the *next* request when
-shutdown is requested. A production epoch limit or Host request notification
-is not used to hide this limitation. Idle-poll cancellation requires a
-lower-layer lifecycle interface before unrestricted service shutdown can be
-accepted. This path must not yet be described as production-ready.
+The formal Registered Buffer binding and AFD two-phase shutdown are implemented.
+They require the paired MegaKernel Runtime with `request_service_stop()` and the
+`stopped_empty` / `stopped_drained` control-result contract. See
+[megaffn_cam_compatibility.json](megaffn_cam_compatibility.json) for exact source
+and artifact provenance; the hardware build was made from a dirty worktree, not
+from the subsequently published commit alone.
 
-Independent weight-packing validation is retained in
-`tests/e2e/operators/megaffn_weights.py`. Unit tests cover backend selection,
-Target/Draft bundles, startup negotiation, allocation leases and failure
-boundaries. Real Device and HTTP evidence must be reported separately for the
-exact build under test. Former Socket/local-GM results do not establish real
-CAM acceptance; their transport plugins and launch instructions were removed.
+Shutdown is ordered as follows:
+
+```text
+Worker shutdown event -> request_service_stop() -> Device Poll Exit / Drain
+-> terminal service result -> Receiver Join -> stop_persistent()
+-> stop_verified=true -> Service Lease Release -> Connector Close
+```
+
+Formal CAM, 1A1F, TP1, Eager on Ascend950PR / CANN 9.3 passed idle-Poll shutdown
+with three real DeepSeek-V4 target layers, 256 experts per layer, MXFP4-to-MXFP8
+weights and SwiGLU Limit=10. Both the 3-epoch / fourth empty Submit regression
+and 51 epochs / 52nd empty Submit returned `stopped_empty`. Receiver Join,
+verified final Stop, lease release and Connector Close completed in order;
+A/F API and EngineCore processes exited with code 0. The 51 epochs comprise
+three natural startup transactions and 48 transactions from two HTTP requests,
+not 51 HTTP requests. Saved outputs were unchanged across Stop; this is not an
+independent FFN numerical-accuracy oracle or a performance result.
+
+In-flight GMM/Combine `stopped_drained` has CPU coverage but remains pending real
+hardware acceptance. Multiple producers, multi-F EP and FULL/Graph Replay are
+outside the verified MegaFFN scope. These limits prevent treating the current
+validation as general production-readiness certification. No Socket/local-GM
+communication is used in the formal CAM evidence.

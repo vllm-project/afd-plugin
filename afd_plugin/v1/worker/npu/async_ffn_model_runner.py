@@ -249,7 +249,13 @@ class AsyncNPUFFNModelRunner:
                 self.connector.graph_startup.phase("captured")
         except Exception as exc:
             self._failure = exc
-            self.connector.graph_startup.fail(exc)
+            try:
+                self.connector.graph_startup.fail(exc)
+            except Exception as publication_error:
+                exc.add_note(
+                    "AFD startup failure publication also failed: "
+                    f"{publication_error!r}"
+                )
             raise
         logger.info(
             "Async FFN requested=%s mode=%s",
@@ -410,7 +416,8 @@ class AsyncNPUFFNModelRunner:
     def _run_ffn_transaction(
         self, *, retained_tensors: list[torch.Tensor] | None = None
     ) -> torch.Tensor | None:
-        transaction = self._require_built_backend().execute_transaction(            retained_tensors=retained_tensors,
+        transaction = self._require_built_backend().execute_transaction(
+            retained_tensors=retained_tensors,
             on_payload=(
                 None if retained_tensors is None else self._retain_capture_payload
             ),
@@ -424,7 +431,7 @@ class AsyncNPUFFNModelRunner:
             self._graph_output = transaction.output
         return transaction.output
 
-    def _retain_capture_payload(self, payload: "AFDA2FTransferPayload") -> None:
+    def _retain_capture_payload(self, payload: AFDA2FTransferPayload) -> None:
         """Own the received payload before compute during a partial capture."""
         self._graph_payload = payload
 
@@ -490,16 +497,23 @@ class AsyncNPUFFNModelRunner:
         if self._is_shutdown:
             return
         backend_failure = (
-            self._compute_backend.failure
-            if self._compute_backend is not None
-            else None
+            self._compute_backend.failure if self._compute_backend is not None else None
         )
         failure = self._failure if self._failure is not None else backend_failure
-        if failure is not None:
-            raise RuntimeError(
-                "Failed graph startup retains resources"
-            ) from failure
-        if self.requires_ordered_shutdown and not self._graph_receiver_exited:
+        failed_service_start = (
+            self._compute_backend is not None
+            and self._compute_backend.startup_failed
+            and failure is self._compute_backend.failure
+        )
+        if failure is not None and not failed_service_start:
+            raise RuntimeError("Failed graph startup retains resources") from failure
+        # A failed backend start never reaches receiver-thread startup. It still
+        # requires verified final Stop before releasing its communication lease.
+        if (
+            self.requires_ordered_shutdown
+            and not self._graph_receiver_exited
+            and not failed_service_start
+        ):
             raise RuntimeError("Receiver has not exited; retain resources")
         from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 
