@@ -666,19 +666,14 @@ read through `FFNModel.get_mxfp_expert_layers()`); on 910C/A3 the layered
 GMM executor serves the push path and the MC2 executor serves
 `ffn_mega_moe`.
 
-The MegaFFN call chain is `Connector.prepare_megaffn_service()` →
-`MegaFFNServiceBinding` → `MegaFFNServiceBackend` → `MegaFfnRunner`. The
-backend builds inside the graph-startup negotiation try of
-`initialize_afd_connector()`, before formal connector initialization: the
-connector supplies a `MegaFFNServiceBinding` (communication windows, layer
-directory, group name, TopK and receive rank) through its
-`prepare_megaffn_service()` seam. A build failure becomes the negotiated
-`FFNGraphPlan.executor_error`, so every rank — including Attention — fails
-fast instead of waiting out the rendezvous timeout, and the failed backend
-retains its resources for shutdown diagnostics. A programmatic harness or the
-FaaS attach path may instead pre-build explicitly via
-`AsyncNPUFFNModelRunner._initialize_compute_backend()` before CAM startup;
-re-entry then only revalidates the layer directory.
+MegaFFN initialization has two phases. Before formal CAM initialization,
+`MegaFFNServiceBackend.build()` validates bundles and packs the WeightBank.
+Weight failures become `FFNGraphPlan.executor_error` during negotiation.
+After CAM registration, `start()` calls `prepare_megaffn_service()`, builds
+and starts the service graph against the registered allocation, then joins
+the Attention startup barrier. A graph/start failure is published through
+the existing startup error channel. FaaS may pre-pack explicitly; re-entry
+revalidates the layer directory without registering communication twice.
 
 This service binding is a different mechanism from the native Mega
 executor's `comm_args`, and the two must not be conflated. The native
@@ -687,7 +682,7 @@ executor's `comm_args`, and the two must not be conflated. The native
 and group name after connector initialization, before warmup/capture
 (`bind_communication()`), and runs MC2 communication operators inside the
 runner's transaction. The MegaFFN `MegaFFNServiceBinding` is instead
-prepared before formal connector initialization and stays opaque to AFD:
+prepared after formal connector initialization:
 its service graph owns DispatchRecv/CombineSend internally, so the F-side
 transaction only calls `submit_service()`.
 
@@ -715,15 +710,8 @@ ordering or the graph module's process-exit cleanup.
 
 MegaKernel must provide `CamServiceConfig`, `MegaFfnRunner` service methods and
 `build_service_weights`; it is loaded lazily and is not bundled with AFD.
-`tests/e2e/operators/megaffn_service_local.py` uses the MR837 local transport
-fixtures with real Device computation and deterministic per-layer expert weights.
-It requires the external fixture library, its verified build manifest and the
-Ascend950 BF16 connector support from PR #628. With that environment activated:
-
-```bash
-python tests/e2e/operators/megaffn_service_local.py \
-  --home "$MR837_TEST_OUTPUT" --layers 3 --output service-result.json
-```
-
-This harness is not a cross-card communication test or a `vllm serve` launcher.
-Production DR/CS bindings remain the communication operator team's responsibility.
+`tests/e2e/operators/megaffn_weights.py` checks the deterministic layer/expert
+WeightBank pack independently of transport. Socket/local-GM service harnesses
+have been retired. Real CAM service integration uses the initialized
+RegisteredBufferSession allocation; see the MegaFFN service recipe for its
+1A1F scope and current shutdown limitations.

@@ -363,6 +363,8 @@ class AsyncNPUFFNModelRunner:
     @torch.inference_mode()
     def execute_connector_driven_step(self, shutdown_requested: bool = False) -> bool:
         step_afd_npu_profiler(self.prof)
+        if self._compute_backend is not None and self._compute_backend.service_stopped:
+            return False
         if not self.session.keep_serving(shutdown_requested):
             return False
         if self._first_step:
@@ -373,6 +375,8 @@ class AsyncNPUFFNModelRunner:
         if self._graph is None:
             # Eager and graph modes use the same selected compute implementation.
             self._ffn_forward_connector_driven()
+            if self._require_built_backend().service_stopped:
+                return False
             self.session.after_step()
             return True
         if not self._service_announced:
@@ -477,6 +481,10 @@ class AsyncNPUFFNModelRunner:
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.model_config.max_model_len = max_model_len
+
+    def request_shutdown(self) -> None:
+        if self._compute_backend is not None:
+            self._compute_backend.request_service_stop()
 
     def shutdown(self) -> None:
         if self._is_shutdown:

@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from struct import Struct
 from time import monotonic
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -89,6 +90,7 @@ class RegisteredBufferSession(CAMSession):
     comm_id = 0
     comm_args = None
     allow_row_slicing = False
+    supports_megaffn_service = True
 
     def __init__(
         self,
@@ -99,6 +101,8 @@ class RegisteredBufferSession(CAMSession):
         capacity: int,
         tp: int,
         backend_rows: int,
+        *,
+        megaffn: bool = False,
     ):
         self.startup, self.topology = startup, topology
         self.hidden, self.topk, self.capacity, self.tp = hidden, topk, capacity, tp
@@ -113,6 +117,10 @@ class RegisteredBufferSession(CAMSession):
         )
         if self.window < 1:
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
+        self.megaffn = megaffn
+        self.service_leased = False
+        if megaffn and (topology.attn_size != 1 or topology.ffn_size != 1 or tp != 1):
+            raise ValueError("CAM MegaFFN currently supports only 1A1F with TP=1")
         self.backend_rows = backend_rows
         self.owner: AFDBuffer | None = None
         self.pending: SourceRound | None = None
@@ -131,7 +139,10 @@ class RegisteredBufferSession(CAMSession):
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
         from afd_plugin import __version__
 
-        return (_ABI_VERSION, __version__, self.window, self.backend_rows, hccl_mib)
+        return (
+            _ABI_VERSION, __version__, self.window, self.backend_rows,
+            hccl_mib, int(self.megaffn),
+        )
 
     def await_registration(self, timeout_seconds: int) -> None:
         self.startup.phase("afd_async-registered", timeout_seconds=timeout_seconds)
@@ -238,7 +249,7 @@ class RegisteredBufferSession(CAMSession):
             t.expert_per_rank * t.ffn_size,
             self.capacity,
             False,
-            _AIV_CORES,
+            8 if self.megaffn else _AIV_CORES,
             _TIMEOUT_SECONDS,
             _TIMEOUT_SECONDS,
             torch.npu.mem_get_info(self.device)[0],
@@ -252,8 +263,12 @@ class RegisteredBufferSession(CAMSession):
             self.sf = torch.empty(1, dtype=torch.int16, device=device)
             self.progress = torch.empty(0, dtype=torch.uint8, device=device)
         else:
-            q = self.window * t.attn_size
-            qa = (q + _EXPERT_ALIGNMENT - 1) // _EXPERT_ALIGNMENT * _EXPERT_ALIGNMENT
+            q = self.capacity * self.topk if self.megaffn else self.window * t.attn_size
+            qa = (
+                self.backend_rows
+                if self.megaffn
+                else (q + _EXPERT_ALIGNMENT - 1) // _EXPERT_ALIGNMENT * _EXPERT_ALIGNMENT
+            )
             o.prepare_recv(
                 q,
                 qa,
@@ -263,9 +278,10 @@ class RegisteredBufferSession(CAMSession):
             )
             o.prepare_ffn(False)
             self.sf = torch.empty((qa, 0), dtype=torch.int16, device=device)
-            o.compileFFNPollOnly(False)
-            o.compileFFNSchedulerOnly()
-            o.compileComputeReadyOnly()
+            if not self.megaffn:
+                o.compileFFNPollOnly(False)
+                o.compileFFNSchedulerOnly()
+                o.compileComputeReadyOnly()
         self.cfg = o.camConfig()
         cam_logger.info(
             "AFD_ASYNC AFD registered buffers: role=%s world_rank=%d schema=%s "
@@ -276,6 +292,50 @@ class RegisteredBufferSession(CAMSession):
             self.window,
             len(self.layout.layers),
         )
+
+    def prepare_megaffn_service(self, layer_ids, local_experts, device):
+        from blockrt.models.mega_ffn.cam_service import CamServiceConfig
+        from afd_plugin.connectors.npu.async_cam import MegaFFNServiceBinding
+
+        if (
+            not self.megaffn
+            or self.topology.world_rank < self.topology.attn_size
+            or self.device != device
+            or tuple(layer_ids) != self.layout.layers
+            or local_experts != self.topology.expert_per_rank
+        ):
+            raise ValueError("MegaFFN binding requires matching FFN registered resources")
+        if self.service_leased:
+            raise RuntimeError("MegaFFN registered resources are already leased")
+        allocation = self._registered_owner
+        cfg = dict(allocation.camConfig())
+        if cfg["num_hidden_bytes"] != self.hidden * allocation.recv_x.element_size():
+            raise ValueError("Registered BF16 hidden width differs from the model")
+        cfg["num_hidden"] = self.hidden
+        # MegaKernel's owner ABI uses cfg plus fixed Tensor fields. Keep the
+        # AFDBuffer itself alive too: Tensor references do not own its HCCL registration.
+        owner = SimpleNamespace(allocation=allocation, cfg=cfg, **{
+            name: getattr(allocation, name) for name in (
+                "payload", "control_buffer", "active", "execution_state", "context",
+                "recv_x", "recv_src_metadata", "combine_x", "completion",
+                "recv_workspace", "combine_send_workspace", "scheduler_workspace", "jetty_ptrs",
+            )
+        })
+        config = CamServiceConfig(
+            lanes=1, local_experts=local_experts, layer_ids=tuple(layer_ids),
+            max_tokens=cfg["recv_q"], max_padded=cfg["recv_q_alloc"],
+            task_slots=256, block_dim=cfg["num_vec_cores"] // 2,
+            aicpu_core_counts=(2, 2), batch_strategy="budget",
+        )
+        config.validate_owner(owner)
+        self.service_leased = True
+        return MegaFFNServiceBinding(
+            owner, config, self.group, self.topk, self.topology.role_rank, self.device
+        )
+
+    def release_megaffn_service(self):
+        # Called only before any launch or after verified Persistent stop.
+        self.service_leased = False
 
     def dispatch(
         self,
@@ -629,6 +689,8 @@ class RegisteredBufferSession(CAMSession):
         self.current_slice = None
 
     def prepare_close(self, initialized: bool) -> None:
+        if self.service_leased:
+            raise RuntimeError("MegaFFN still owns registered resources; stop Persistent first")
         if (
             self.pending is not None
             or self.current_slice is not None

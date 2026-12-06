@@ -24,6 +24,7 @@ from afd_plugin.connectors.base import FFNExecutionSession
 class FakeFFNSession(FFNExecutionSession):
     """Configurable host lifecycle seam, with no device behavior."""
 
+    supports_megaffn_service = True
     registered_work = None
 
     def __init__(

@@ -89,3 +89,69 @@ def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch, registered_r
         None, None, torch.zeros((3, 4)), torch.zeros((3, 1)), torch.ones((3, 1)), layout
     )
     assert observed == [2]
+
+
+@pytest.mark.parametrize("attn,ffn,tp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
+def test_megaffn_rejects_unverified_topologies(registered_runtime, attn, ffn, tp):
+    _, runtime = registered_runtime
+    with pytest.raises(ValueError, match="only 1A1F"):
+        runtime.RegisteredBufferSession(
+            None, SimpleNamespace(attn_size=attn, ffn_size=ffn),
+            64, 2, 32, tp, 1024, megaffn=True,
+        )
+
+
+def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_runtime):
+    torch, runtime = registered_runtime
+    from dataclasses import dataclass
+
+    @dataclass
+    class Config:
+        lanes: int
+        local_experts: int
+        layer_ids: tuple
+        max_tokens: int
+        max_padded: int
+        task_slots: int
+        block_dim: int
+        aicpu_core_counts: tuple
+        batch_strategy: str
+
+        def validate_owner(self, owner):
+            assert owner.recv_x.shape == (self.max_padded, 64)
+            assert owner.cfg["num_hidden"] == 64
+
+    monkeypatch.setitem(sys.modules, "blockrt.models.mega_ffn.cam_service",
+                        SimpleNamespace(CamServiceConfig=Config))
+    monkeypatch.setitem(sys.modules, "afd_plugin.connectors.npu.async_cam",
+                        SimpleNamespace(MegaFFNServiceBinding=lambda *values: values))
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=1, ffn_size=1, world_rank=1,
+                              expert_per_rank=2, role_rank=0),
+        64, 2, 32, 1, 128, megaffn=True,
+    )
+    session.device, session.group = torch.device("cpu"), "group"
+    session.layout = SimpleNamespace(layers=(0, 2))
+    storage = torch.empty((128, 64), dtype=torch.bfloat16)
+    owner = SimpleNamespace(**{name: storage for name in (
+        "payload", "control_buffer", "active", "execution_state", "context",
+        "recv_x", "recv_src_metadata", "combine_x", "completion",
+        "recv_workspace", "combine_send_workspace", "scheduler_workspace", "jetty_ptrs",
+    )})
+    owner.camConfig = lambda: {"recv_q": 64, "recv_q_alloc": 128, "num_vec_cores": 8,
+                               "num_hidden_bytes": 128}
+    owner.destroy = Mock()
+    session.owner = owner
+    binding = session.prepare_megaffn_service((0, 2), 2, session.device)
+    assert binding[0].allocation is owner
+    assert binding[0].recv_x is owner.recv_x
+    assert binding[0].combine_x is owner.combine_x
+    with pytest.raises(RuntimeError, match="already leased"):
+        session.prepare_megaffn_service((0, 2), 2, session.device)
+    with pytest.raises(RuntimeError, match="stop Persistent first"):
+        session.prepare_close(True)
+    owner.destroy.assert_not_called()
+    session.release_megaffn_service()
+    session.prepare_close(True)
+    owner.destroy.assert_called_once_with()
+    assert session.owner is None

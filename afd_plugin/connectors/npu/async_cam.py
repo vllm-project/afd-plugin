@@ -83,16 +83,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MegaFFNServiceBinding:
-    """One communication team's fixed resources for a MegaFFN service build.
+    """Fixed registered resources borrowed by a MegaFFN service graph.
 
-    A connector's ``prepare_megaffn_service`` returns this value before CAM
-    startup; the MegaFFN compute backend consumes it to build its persistent
-    service graph. ``owner`` is the communication window owner handed to
-    ``MegaFfnRunner.build_graph`` and stays opaque to AFD; ``config`` carries
-    the service geometry with ``groups`` already pooled across layers.
-    ``num_topk`` and ``recv_rank`` name what the legacy owner-carried ``cfg``
-    dict used to hide, so test harnesses no longer counterfeit owner
-    attributes. Production CAM does not provide this binding yet.
+    The owner retains the AFDBuffer and every Tensor used by the service.
+    Connector close is prohibited until the backend verifies Persistent stop
+    and releases this lease; no raw address outlives its registration.
     """
 
     owner: Any
@@ -339,6 +334,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.max_num_batched_tokens // self.tp_size,
                 self.tp_size,
                 cam_receive_capacity(),
+                megaffn=self.afd_config.ffn_compute_backend == "mega_ffn",
             )
         if backend is CAMBackend.PULL:
             return PullCAMSession(
@@ -377,15 +373,18 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         local_experts: int,
         device: torch.device,
     ) -> MegaFFNServiceBinding:
-        """Provide fixed communication resources before the service graph is built.
+        """Borrow the initialized FFN allocation until Persistent has stopped."""
+        if not self._initialized:
+            raise RuntimeError("Initialize CAM registered buffers before binding MegaFFN")
+        if not isinstance(self._session, RegisteredBufferSession):
+            raise NotImplementedError(
+                "CAM MegaFFN service communication binding is not available"
+            )
+        return self._session.prepare_megaffn_service(layer_ids, local_experts, device)
 
-        Called once after model load and before CAM startup; the returned
-        :class:`MegaFFNServiceBinding` carries the communication window owner,
-        pooled-layer service config, group name, top-k and receive rank. The
-        local-GM test connector implements this boundary. Real CAM service
-        bindings must be supplied by the communication integration.
-        """
-        raise NotImplementedError("CAM MegaFFN service communication binding is not available")
+    def release_megaffn_service(self) -> None:
+        assert isinstance(self._session, RegisteredBufferSession)
+        self._session.release_megaffn_service()
 
     def init_afd_connector(self) -> None:
         """Collectively initialize the CAM HCCL world and operator buffers.
@@ -414,6 +413,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         try:
             self._session.initialize(f"npu:{self.local_rank}", self.group_name)
             self._session.await_registration(self.extra_info.registration_timeout_s)
+            if (
+                self.afd_config.ffn_compute_backend == "mega_ffn"
+                and self.world_rank < self.attn_size
+            ):
+                self.graph_startup.phase("megaffn-ready", timeout_seconds=900)
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
