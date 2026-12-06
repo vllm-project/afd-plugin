@@ -1,315 +1,54 @@
 {
-  "schema_version": 1,
-  "scope": "Formal CAM 1A1F Eager shutdown evidence; not a general production compatibility guarantee.",
-  "afd": {
-    "pr": 707,
-    "reviewed_head": "fb3cca1391ce82db434b422d9c39691079101a97",
-    "validated_base_commit": "6769c9e99a92c56ef926b42b3a47761eddf9687d",
-    "validated_dirty": true,
-    "validated_worktree_diff_sha256": "unavailable",
-    "validated_source_hash_evidence": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/afd-two-phase-stop-evidence/two-phase-stop-source-sha.json",
-    "review_changes": "Local uncommitted work/pr707-review changes are separate from historical validation."
-  },
-  "megakernel": {
-    "validated_base_commit": "5fe0bc596174b7c25572d8bb12d6b289c7456304",
-    "validated_dirty": true,
-    "published_paired_commit": "49c38784e3523e677dbafd0f671a7cf54035c000",
-    "validated_worktree_diff_sha256": "unavailable",
-    "pre_contract_tracked_diff_sha256": "8ae1a5620d2bad73ca31a4140bf3f0fb8e5990fb8e2aaacc6c5318c44c3ddab5",
-    "contract_only_patch_sha256": "9c57774125a0967859cb045d7e2b3d8d0bcfe3e972da0db8bd3d012ef787d37c",
-    "published_tracked_diff_sha256": "068de659b7e632a39c93a2a2499c2ba2e9ba0219393e8b6d376b624406fb1507",
-    "provenance_note": "Validation used 5fe0bc5 plus uncommitted Poll/Stop changes, then Python contract correction. The pre-contract hash is NOT the final dirty diff. 49c3878 was committed afterwards. Paired production-file hashes below match the current published source; historical binaries are not a clean-commit build.",
-    "paired_source_files": {
-      "blade/builder/include/launch_plan/callback.h": "810fa42e23a15916fbb699265e01cb1984389cdd66587f6d6c0ef672c4b95ad2",
-      "blade/builder/include/launch_plan/session.h": "5e5ac7c258068e1b598c606a07aa2faefa06ff58178400d688da69c9e3816707",
-      "blade/builder/python/rt_bind.cpp": "f1358a742d93ff2048df7e301a67750498742040bd42739f0b5e9491f928655b",
-      "blade/builder/src/launch_plan/session.cpp": "9bb5d141969ba73a28175758a1ddbeca0068ef222b94426fa1a87526c579f0ec",
-      "blade/runtime/core/aicpu_manager.cpp": "294401c60b4afc0912c3e9ee52d66fa937ec557b63d94f8b1a4f13b326abd732",
-      "blade/runtime/core/megakernel.cpp": "b4c1d97bd7a177724b55e219edf825810ed5eba826a84d9ad0208acf1ddba6ad",
-      "blade/runtime/include/megakernel.h": "2a56d835fd51a79498131e63016a57fd11396d732c75e819d3d7044e8d54d7d6",
-      "blade/runtime/include/partition_control.h": "3133c8b67caadcc5579a4474ab4d057f117de328f437ff477dbcbc1127f8fb6f",
-      "blade/runtime/include/partition_stream.h": "1f04693d49da5bdcf54be18c7acb3ced5d1f93771a610c39bc5e89de420af496",
-      "blade/runtime/scheduler/poll_batch_schedule.h": "edd026554002b7197750f0c84de49b47fc9da292c057cffdb9eddfa3ca64c706",
-      "examples/callbacks/mega_ffn_callback/mega_ffn_callback.cpp": "fd18e85edc653f8186b49bc84edff9592a2d9d73fbd1c2f9bbf4bb18f794e616",
-      "examples/callbacks/mega_ffn_callback/mega_ffn_cam_policy.h": "3a10a11a53da1491be933c1f8a358bcf7b9072fad1e382ff0f2182a89f5fb34f",
-      "python/blockrt/models/mega_ffn/cam_service.py": "cdb3d4bbe550f2136d95949213b7053958b71ad9519969ba180601e29bf8f74d",
-      "python/blockrt/models/mega_ffn/ffn_runtime.py": "5ec1e874ab188eb6dd5c7fe3a9eb4fbc01f33df187a8f6ac525511a94506fb6c"
-    }
-  },
-  "python": "3.12.13 (main, Nov 13 2026, 08:38:53) [GCC 12.3.1 (openEuler 12.3.1-110.oe2403sp4)]",
-  "packages": {
+  "scope": "AFD PR #707 public MegaFFN service interface; limited real-CAM validation, not general production certification.",
+  "paired_versions": {
+    "afd": "PR #707 (base rfc/FULL_AFD)",
+    "megakernel": {
+      "mr": 873,
+      "commit": "981b036e1d2fff71a7dae42067a09efa5505ebb2",
+      "requirement": "Registered Owner + model_config service graph, two-phase Stop and ServiceStopResult contract; no local worktree dependency."
+    },
+    "vllm": {
+      "version": "0.34.0+empty",
+      "commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+    },
+    "vllm_ascend": {
+      "deployed_version": "0.34.0.dev0+g7dcdb690",
+      "full_source_commit": "unavailable"
+    },
+    "python": "3.12.13",
     "torch": "2.10.0+cpu",
-    "torch-npu": "2.10.0.post7",
-    "vllm": "0.34.0+empty",
-    "vllm-ascend": "0.34.0.dev0+g7dcdb690",
-    "deep_ep": "unavailable"
-  },
-  "vllm": {
-    "commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
-    "version": "0.34.0+empty"
-  },
-  "vllm_ascend": {
-    "deployed_version": "0.34.0.dev0+g7dcdb690",
-    "source_commit": "unavailable",
-    "wheel_filename": "vllm_ascend-0.34.0.dev0+g7dcdb690-py3-none-any.whl",
-    "wheel_sha256": "7172c61ae5dddf03e40c1f9b746af58cf76f3f38a0d76e140cf04b58b15e9d12",
-    "deployed_path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr702-board-build.uqIwkEwF/ascend/vllm_ascend/__init__.py",
-    "note": "Deployed directory lacks Git metadata; version suffix does not establish a full commit. Actual wheel hash corrects a typo in the old report."
-  },
-  "deepep_afd_buffer": {
-    "source_commit": "unavailable",
-    "extensions": [
-      {
-        "path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/phase4-1a1f-20261202/venv/lib/python3.12/site-packages/deep_ep/_C.cpython-312-x86_64-linux-gnu.so",
-        "sha256": "c5056dc0fd4d0210ee296cc271a3888d8b0eee0e4eb1980939c4e6643d931e79"
-      }
-    ],
-    "afd_libraries": [
-      {
-        "path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/adapt683-recovered/afd_plugin/_C_ascend.cpython-312-x86_64-linux-gnu.so",
-        "sha256": "5c84494821971a1802e617f2149527d68dbc6488e9b8f7c880b28433a53cf7e9"
-      },
-      {
-        "path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/adapt683-recovered/afd_plugin/_C_afd_async_mega.cpython-312-x86_64-linux-gnu.so",
-        "sha256": "5f233ad65f4431105e96aa9ebefc1382625aa8afa4c1123967a9c842b9fc3616"
-      },
-      {
-        "path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/adapt683-recovered/afd_plugin/_cann_ops_custom/vendors/afd-plugin/op_api/lib/libafd_async_opapi.so",
-        "sha256": "981bf232ea7acb375576bde5142e45e47ade09157614e0d08c283470c103b487"
-      }
-    ]
-  },
-  "cann": {
-    "version": "9.3.0",
-    "inner_version": "V100R001C13B060",
-    "path_in_container": "/usr/local/Ascend/cann-9.3.0",
-    "evidence": "x86_64-linux/ascend_toolkit_install.info",
-    "distribution_build_timestamp": "unavailable",
+    "torch_npu": "2.10.0.post7",
+    "cann": {
+      "version": "9.3.0",
+      "inner_version": "V100R001C13B060",
+      "distribution_timestamp": "unavailable"
+    },
     "soc": "Ascend950PR",
-    "build_soc": "ascend950",
-    "aicore_arch": "c310"
+    "afd_buffer": "Matching registered-buffer extension is required; exact public source revision unavailable. An old compact-CAM wheel is insufficient."
   },
-  "host_observed_20261206": {
-    "driver": "Version=25.7.rc1.9\nascendhal_version=7.35.23\naicpu_version=1.0\ntdt_version=1.0\nlog_version=1.0\nprof_version=2.0\ndvppkernels_version=1.1\ntsfw_version=1.0\nInnerversion=V100R001C10SPC109B220\ncompatible_version=[V100R001C22],[V100R001C23],[V100R001C25],[V100R001C10],[V100R001C11]\ncompatible_version_fw=[7.0.0,9.9.9]\npackage_version=25.7.rc1.9",
-    "firmware": "Version=9.0.0.109.221\nfirmware_version=1.0\npackage_version=25.7.rc1.9\ncompatible_version_drv=[23.0.rc3,23.0.rc3.],[23.0.0,23.0.0.],[24.0,24.0.],[24.1,24.1.],[25.0,25.7.]",
-    "historical_identity": "unavailable"
-  },
-  "megakernel_build": {
-    "profile": "ffn-service",
-    "home": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/megaffn-two-phase-stop-evidence/device-elf-rebuild-20261206/output",
-    "aicpu_overlay": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/megaffn-two-phase-stop-evidence/device-elf-rebuild-20261206/aicpu",
-    "manifest_sha256": "60029af8cc4e18259f16e5b54bab8725643226e811f7d02f846b96c1e1f6b598",
-    "files": [
-      {
-        "path": "examples/operators/dispatch_recv/dispatch_recv.o",
-        "bytes": 65016,
-        "sha256": "a7f0538f0bda0c49d9e08e71d7f8516430d2eb40ace9abedba54035000d07229"
-      },
-      {
-        "path": "examples/operators/dynamic_mx_quant/dynamic_mx_quant.o",
-        "bytes": 48632,
-        "sha256": "5846863bc0e74e9acc6032027bc6661e3eb04e612d69442e0d73976b595f74da"
-      },
-      {
-        "path": "examples/operators/cam_schedule_poll/cam_schedule_poll.o",
-        "bytes": 39000,
-        "sha256": "52b778ce55bf4ebb4cb8d7e3c9c9b0e7a2a02a020c8494a9d2260ea93282c115"
-      },
-      {
-        "path": "examples/operators/cam_grouped_matmul_swiglu_mxfp8/cam_grouped_matmul_swiglu_mxfp8.o",
-        "bytes": 148976,
-        "sha256": "c30b4fcb4a9a8c06109233887261527a4db80d98bca2119c6ec38c3741e78be7"
-      },
-      {
-        "path": "examples/operators/cam_grouped_matmul_down_mxfp8/cam_grouped_matmul_down_mxfp8.o",
-        "bytes": 117448,
-        "sha256": "ed9b7250de355f51d0c3135b6ca4dbb2281d637e325d7edc008b98b6808ca060"
-      },
-      {
-        "path": "examples/operators/combine_send/combine_send.o",
-        "bytes": 78784,
-        "sha256": "ea4795dd44063f4508bf88d241c19b26d11927b02f5962e8c9a582bb68829371"
-      },
-      {
-        "path": "examples/operators/cam_afd_ffn_poll_timestamp/cam_afd_ffn_poll_timestamp.o",
-        "bytes": 47424,
-        "sha256": "68b2216e66b603381bcfcf1389a94da4f6e3429cbbaaeb934dc5e910f1fbd385"
-      },
-      {
-        "path": "lib/libmk_cam_service_ops.so",
-        "bytes": 232064,
-        "sha256": "c00b9d2f2f0a990b0fab054fce3d09443441cfe3c7486038d1d7c11a631e9d87"
-      },
-      {
-        "path": "lib/libmk_system_builder.so",
-        "bytes": 719064,
-        "sha256": "baa270b03e23f599de85ee0c33170a48dd8432efc6d1f51e86b6d49bfe928014"
-      },
-      {
-        "path": "lib/libmega.so",
-        "bytes": 354712,
-        "sha256": "4547b9dce11f496455011440cbf79e65f76840aeb8d5e26f2d299ff6a94cb5f7"
-      },
-      {
-        "path": "lib/libbuildGraph.so",
-        "bytes": 229480,
-        "sha256": "d684d7eeccdaf3bf6f1829fe19157b107b9d652b827af0b257c11ce14e54ea3b"
-      },
-      {
-        "path": "provenance/main-callback.so",
-        "bytes": 468456,
-        "sha256": "d0f2635cc2025073d4073a84ec079b29a413b795d9fee3d11c74e38f729167d3"
-      },
-      {
-        "path": "provenance/libaicpu_manager.so",
-        "bytes": 492808,
-        "sha256": "9cd9309a90114215db7ce865899cd45ca98017634b2e899a194607a5bd1a0f32"
-      },
-      {
-        "path": "lib/ascendmk_rt.cpython-312-x86_64-linux-gnu.so",
-        "bytes": 426832,
-        "sha256": "56983b8169abcb64b9e595a6a00b1638582a9386623c45e1a2f747a22e9c71dc"
-      },
-      {
-        "path": "lib/ascendmk_dp.cpython-312-x86_64-linux-gnu.so",
-        "bytes": 393584,
-        "sha256": "0d1662f7d0194b88beeee975708f1ca01375a51245ee465fdce81a4b6e665f04"
-      }
-    ],
-    "device_elf": [
-      {
-        "op": "dispatch_recv",
-        "bytes": 65016,
-        "sha256": "a7f0538f0bda0c49d9e08e71d7f8516430d2eb40ace9abedba54035000d07229",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 13
-      },
-      {
-        "op": "dynamic_mx_quant",
-        "bytes": 48632,
-        "sha256": "5846863bc0e74e9acc6032027bc6661e3eb04e612d69442e0d73976b595f74da",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 11
-      },
-      {
-        "op": "cam_schedule_poll",
-        "bytes": 39000,
-        "sha256": "52b778ce55bf4ebb4cb8d7e3c9c9b0e7a2a02a020c8494a9d2260ea93282c115",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 11
-      },
-      {
-        "op": "cam_grouped_matmul_swiglu_mxfp8",
-        "bytes": 148976,
-        "sha256": "c30b4fcb4a9a8c06109233887261527a4db80d98bca2119c6ec38c3741e78be7",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 14
-      },
-      {
-        "op": "cam_grouped_matmul_down_mxfp8",
-        "bytes": 117448,
-        "sha256": "ed9b7250de355f51d0c3135b6ca4dbb2281d637e325d7edc008b98b6808ca060",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 12
-      },
-      {
-        "op": "combine_send",
-        "bytes": 78784,
-        "sha256": "ea4795dd44063f4508bf88d241c19b26d11927b02f5962e8c9a582bb68829371",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 13
-      },
-      {
-        "op": "cam_afd_ffn_poll_timestamp",
-        "bytes": 47424,
-        "sha256": "68b2216e66b603381bcfcf1389a94da4f6e3429cbbaaeb934dc5e910f1fbd385",
-        "elf_class": 64,
-        "machine": "0x1029",
-        "sections": 12
-      }
-    ],
-    "aicpu_load_evidence": "Overlay/package checksums and ASCEND_AICPU_PATH. Host maps does not prove Device library addresses.",
-    "aicpu_packages": [
-      {
-        "path": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/megaffn-two-phase-stop-evidence/device-elf-rebuild-20261206/aicpu/compat/Ascend-aicpu_pk.tar.gz",
-        "sha256": "954cf30c52e0bc17b99c55f35f64c93c8dd28e97e4c2298d79c6679074f105f1"
-      }
-    ]
-  },
-  "validated_configuration": {
-    "topology": "1A1F on same-server UB-connected physical NPUs 1 and 2",
+  "configuration": {
+    "topology": "same-server UB-connected 1A1F",
     "tp": 1,
     "ffn_ep": 1,
     "mode": "eager",
     "backend": "mega_ffn",
     "execution": "persistent",
-    "communication": "formal CAM RegisteredBufferSession; no socket/local-GM",
-    "model": "Real DeepSeek-V4 first 3 target layers, 256 experts/layer",
-    "weights": "MXFP4 to MXFP8 exact expansion, preserved E8M0 scales",
-    "swiglu_limit": 10,
-    "dynamicQuant": 0,
-    "hccl_buffer_size_mib": 256,
-    "max_num_batched_tokens": 32,
-    "max_num_seqs": 1
+    "transport": "formal CAM BF16 (dynamicQuant=0)",
+    "model": "DeepSeek-V4 first 3 target layers, 256 experts/layer",
+    "weights": "MXFP4 to MXFP8, E8M0 scales preserved",
+    "swiglu_limit": 10
   },
   "validation": {
-    "idle_stop_3_to_4": "passed historical formal CAM",
-    "idle_stop_51_to_52": "passed historical formal CAM: 3 startup + 48 HTTP FFN epochs",
-    "stop_verified": true,
-    "rank_exit_codes": {
-      "a_api": 0,
-      "a_engine": 0,
-      "f_api": 0,
-      "f_engine": 0
-    },
-    "outputs": "51 Combine tensors saved; before/after hashes unchanged. Not a numerical oracle or performance result.",
-    "inflight_stopped_drained": "pending hardware acceptance",
-    "multi_producer_multi_f": "unverified",
-    "full_graph_replay": "unverified; current A5 admission requires eager"
+    "idle_stop": "3-to-4 and 51-to-52 stopped_empty passed; verified Final Stop and resource release.",
+    "http": "Two requests returned 200 and eight tokens each. Latest rerun launcher/EngineCore exits 0; API output-handler EngineDeadError remains after EngineCore join.",
+    "inflight_drain": "Independent real-CAM Harness: generation=2, stage=4, inflight=52; stopped_drained with exactly one transaction; Combine max_abs_vs_reference=0; stop_verified=true; A/F exit 0/0 and resource unregister/destroy completed.",
+    "provenance": "Hardware used corresponding development snapshots before final publication; final AFD Head has targeted CPU tests, not an exact-Head hardware rerun. This commit reference is the deployment pair, not a claim of historical clean-commit builds."
   },
-  "evidence": {
-    "root": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/afd-two-phase-stop-evidence",
-    "report": "contract-fix-20261206/report.md",
-    "A": "hardware/A-contract-fixed/verified-result.json",
-    "B": "hardware/B-contract-fixed/verified-result.json",
-    "archive_sha256": "85f326d1abf44239d90ff48630314ab3a10a71e3e219527199190ce61fe4456b"
-  },
-  "current_review_validation": {
-    "source_head": "fb3cca1391ce82db434b422d9c39691079101a97",
-    "uncommitted": true,
-    "patch_sha256": "a6827527c5811b5e123e42f93d47675bf999b3dd576cb98997128b69cf1f29ff",
-    "patch_evidence": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr707-review-evidence/pre-format.patch",
-    "formal_cam_3_to_4": {
-      "result": "passed",
-      "physical_npus": [
-        1,
-        2
-      ],
-      "logical_npus": [
-        0,
-        1
-      ],
-      "evidence": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr707-review-evidence/hardware/A-review-matched-extension/exit.json"
-    },
-    "native_eager_current_and_base": {
-      "result": "blocked",
-      "reason": "AFDBuffer prepare_combine_recv: 2*num_vec_cores <= runtime->get_num_vec_cores() assertion",
-      "evidence": [
-        "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr707-review-evidence/hardware/native-reference-eager/analysis.json",
-        "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr707-review-evidence/hardware/native-base-eager/analysis.json"
-      ]
-    },
-    "stopped_drained": {
-      "result": "pending",
-      "reason": "Independent harness failed Persistent callback load (507018) before Dispatch; no in-flight stop assertion",
-      "evidence": "/mnt/share/d00893600/afd-megaffn/vllm-034/work/pr707-review-evidence/drained-harness/real-cam/rank1.failure.txt"
-    },
-    "patch_scope": "Functional uncommitted snapshot used by the hardware run, before subsequent mechanical Ruff formatting. It is not the final review diff hash."
-  }
+  "remaining_gates": [
+    "Native exact-build Eager control blocked in baseline and review by prepare_combine_recv AIV quota assertion.",
+    "Native FULL/Graph not admitted; no Graph Replay validation.",
+    "Hosted Pre-commit absent for this base; full pinned local Pre-commit incomplete.",
+    "Full vLLM in-flight shutdown and concurrent Drain stress unverified.",
+    "Multi-producer, multi-F EP, formal-CAM DBO/DSpark, full-model numerical parity and performance unverified."
+  ]
 }

@@ -31,7 +31,7 @@ flowchart TD
   Pack --> Plan[FFNGraphPlan startup negotiation]
   Plan --> Init[HCCL initialization and one AFDBuffer per rank]
   Init --> Bind[Connector.prepare_megaffn_service]
-  Bind --> Graph[Build service graph using borrowed fixed buffers]
+  Bind --> Graph[Build graph with registered IO and private workspace]
   Graph --> Start[Start Persistent once]
   Start --> Ready[A/F startup readiness barrier]
   Ready --> Run[Host submits service epochs]
@@ -74,35 +74,71 @@ The registered receive window reserves `capacity * topk` logical rows and
 incompatible capacities. The current service uses the verified four-AIC/eight-AIV
 partition, one source lane and 256 planner task slots.
 
-## Validation and current boundary
+## Paired runtime and shutdown
 
-The formal Registered Buffer binding and AFD two-phase shutdown are implemented.
-They require the paired MegaKernel Runtime with `request_service_stop()` and the
-`stopped_empty` / `stopped_drained` control-result contract. See
-[megaffn_cam_compatibility.json](megaffn_cam_compatibility.json) for exact source
-and artifact provenance; the hardware build was made from a dirty worktree, not
-from the subsequently published commit alone.
-
-Shutdown is ordered as follows:
+Use the public MegaKernel service API from MR [#873](https://open.codehub.huawei.com/innersource/Computing_Technology_Innovation_Hub_G/AI_Infra/megakernel/merge_requests/873),
+commit `981b036e1d2fff71a7dae42067a09efa5505ebb2`, or a subsequent version
+retaining the same API. The binding requires registered Owner resources and
+`build_graph(mode="service", persistent=True, owner=..., weights=...,
+model_config=..., group_name=...)`, `start_persistent()`, `submit_service()`,
+`request_service_stop()`, `stop_persistent()` and `service_lifecycle()`.
+Terminal `ServiceStopResult` values are control results, not FFN output Tensors.
+AFD supplies model layer IDs, local expert count and SwiGLU limit; MegaKernel
+owns service configuration and its private DR/CS workspace. Use the paired
+repository version instead of machine-specific worktree paths. See the compact
+[compatibility notes](megaffn_cam_compatibility.json) for the tested stack.
 
 ```text
 Worker shutdown event -> request_service_stop() -> Device Poll Exit / Drain
 -> terminal service result -> Receiver Join -> stop_persistent()
--> stop_verified=true -> Service Lease Release -> Connector Close
+-> stop_verified=true -> release Graph/Runner references
+-> Service Lease Release -> Connector Close
 ```
 
-Formal CAM, 1A1F, TP1, Eager on Ascend950PR / CANN 9.3 passed idle-Poll shutdown
-with three real DeepSeek-V4 target layers, 256 experts per layer, MXFP4-to-MXFP8
-weights and SwiGLU Limit=10. Both the 3-epoch / fourth empty Submit regression
-and 51 epochs / 52nd empty Submit returned `stopped_empty`. Receiver Join,
-verified final Stop, lease release and Connector Close completed in order;
-A/F API and EngineCore processes exited with code 0. The 51 epochs comprise
-three natural startup transactions and 48 transactions from two HTTP requests,
-not 51 HTTP requests. Saved outputs were unchanged across Stop; this is not an
-independent FFN numerical-accuracy oracle or a performance result.
+Request Stop does not release resources. Request, Join or Final Stop failure
+retains the service and registered allocation; cleanup must not proceed until
+Device exit is verified. F Host still submits service epochs; this is not an
+unbounded autonomous Device loop.
 
-In-flight GMM/Combine `stopped_drained` has CPU coverage but remains pending real
-hardware acceptance. Multiple producers, multi-F EP and FULL/Graph Replay are
-outside the verified MegaFFN scope. These limits prevent treating the current
-validation as general production-readiness certification. No Socket/local-GM
-communication is used in the formal CAM evidence.
+## Validation and current boundary
+
+Formal CAM on Ascend950PR / CANN 9.3, 1A1F, TP1, Eager and Persistent:
+
+- Real DeepSeek-V4 first three target layers, 256 experts per layer,
+  MXFP4-to-MXFP8 weights with E8M0 scales and SwiGLU Limit=10.
+- Idle stop: 3 epochs / fourth empty Submit and 51 epochs / 52nd empty Submit
+  returned `stopped_empty`, with Receiver Join, verified Final Stop, lease
+  release and Connector Close in order. The 51 epochs are three startup
+  transactions plus 48 transactions from two HTTP requests (both HTTP 200,
+  eight generated tokens each). Saved outputs were unchanged across Stop.
+- In-flight stop: an independent real-CAM Harness loaded the three-layer
+  WeightBank and executed one layer-1 transaction, two tokens, TopK=6. Stop was
+  triggered by a Device record at generation=2, stage=4, inflight=52,
+  seeded=88, completed=36, rather than a sleep. It returned `stopped_drained`,
+  submitted=true and completed_transactions=1. A CombineRecv output [2,4096]
+  was finite and had maximum absolute error 0 against the existing reference.
+  Persistent started/submitted/stopped once and reported stop_verified=true.
+  After verified Stop and releasing Graph/Runner references, both ranks logged
+  16 MemUnreg and 16 EndpointDestroy completions, exited 0, and left no test
+  processes. An earlier Harness run drained successfully but exited 139;
+  correcting Harness ownership-release order produced this 0/0 result.
+
+The in-flight result validates a single transaction and complete exit of the
+independent Harness, not in-flight shutdown of the complete vLLM HTTP server
+or a concurrent Drain stress test. The latest three-layer HTTP rerun had A/F
+launcher and EngineCore exit codes 0 and verified resource release, but logged
+API output-handler EngineDeadError after EngineCore join; it is not a
+log-error-free shutdown claim. The published final AFD Head has targeted CPU
+coverage; hardware evidence used the corresponding development snapshots,
+not a fresh exact-Head hardware rerun.
+
+Native A5 exact-build Eager control remains blocked in both baseline and review
+build by the AFDBuffer `prepare_combine_recv` AIV quota assertion; DS/CR was not
+reached. Native FULL/Graph was not run because current Ascend950 admission
+requires Eager. Native defaults remain unchanged; CPU coverage is not hardware
+compatibility certification. Hosted Pre-commit has no run for this PR's
+`rfc/FULL_AFD` base; the full pinned local Pre-commit run is incomplete.
+
+Multi-producer PA/DA, multi-F EP, DBO/DSpark on this formal-CAM path, FULL/Graph
+Replay, independent full-model numerical parity and performance are outside
+the verified scope. The formal CAM evidence uses no Socket/local-GM fallback.
