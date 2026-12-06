@@ -148,6 +148,7 @@ def test_router_logits_hooks_are_opt_in(model_utils):
         ("DeepseekV2ForCausalLM", "cuda"),
         ("DeepseekV2ForCausalLM", "npu"),
         ("DeepseekV4ForCausalLM", "cuda"),
+        ("DeepseekV41ForCausalLM", "npu"),
         ("Qwen3MoeForCausalLM", "cuda"),
         ("Qwen3MoeForCausalLM", "npu"),
         ("Qwen3_5MoeForConditionalGeneration", "cuda"),
@@ -267,3 +268,15 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     )
 
     model_utils.reject_unsupported_features(vllm_config, "Example")
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "cpu"])
+def test_model_config_rejects_deepseek_v41_outside_npu(model_utils, device_type):
+    hf_config = SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+    with pytest.raises(
+        ValueError, match="DeepSeek-V4.1 supports Ascend NPU execution only"
+    ):
+        model_utils.get_afd_model_config(
+            SimpleNamespace(hf_config=hf_config), device_type=device_type
+        )
+    assert hf_config.architectures == ["DeepseekV41ForCausalLM"]
