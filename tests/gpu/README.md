@@ -65,7 +65,7 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
   DeepGEMM. See
   [Installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
   in the connector guide.
-- The full suite has 33 cases (two of them need no GPU). DeepEP, Triton and
+- `test_deepep_m2n_gpu.py` has 30 cases (two of them need no GPU). DeepEP, Triton and
   DeepGEMM compile kernels on first use, once per topology, payload format and
   transport configuration, so a run with cold JIT caches is much slower than
   a rerun with warm ones.

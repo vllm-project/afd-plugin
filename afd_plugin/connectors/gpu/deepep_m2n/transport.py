@@ -73,8 +73,10 @@ class M2NReceiveResult(Protocol[HandleT_co]):
             routing weight of each row.
         recv_count_psum: Expert-major: ``[local experts]`` prefix sum of the
             rows per expert, each group padded to the expert alignment.
-        recv_counts_host: Expert-major: rows per local expert, read on the
-            host when the dispatch synced counts; otherwise not meaningful.
+        recv_counts_host: Expert-major: each local expert's group size in the
+            receive buffer (its rows rounded up to the expert alignment),
+            read on the host when the dispatch synced counts; otherwise not
+            meaningful.
         handle: The receipt ``worker_reply`` combines with.
     """
 
