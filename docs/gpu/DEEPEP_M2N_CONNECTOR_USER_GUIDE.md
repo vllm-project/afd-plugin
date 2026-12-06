@@ -85,9 +85,14 @@ handshake and every rank adopts the layout they read:
 | vLLM's DeepGEMM (`--moe-backend deep_gemm`) on block-FP8 (128x128) experts with plain SiLU, on Hopper (SM90) with fp32 scales | Expert-major: one row per (token, local expert), grouped per expert, each group starting at a multiple of DeepGEMM's 128-row M alignment, and one reply row each. The FFN runs DeepGEMM's grouped GEMMs on the receive buffer in place, skipping vLLM's permute and gather. |
 | Any other modular kernel (Triton, DeepGEMM on Blackwell with packed UE8M0 scales, ...) | Token-major: one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights, the input vLLM's experts kernels take, and one reply row per token, the token's weighted sum over the rank's experts. |
 
-World rank 0 logs the layout at startup (`DeepEP M2N receive layout: ...`),
-and every FFN rank logs the kernel each MoE layer runs (`Routed experts: N
-MoE layers (a..b) run <kernel class>`).
+vLLM's own log names the MoE backend each FFN worker picked (`Using
+DEEPGEMM Fp8 MoE backend out of potential backends: ...`). The plugin also
+logs the layout (`DeepEP M2N receive layout: ...`, world rank 0) and the
+kernel each MoE layer runs (`Routed experts: N MoE layers (a..b) run <kernel
+class>`, every FFN rank) at INFO under the `afd_plugin` loggers. vLLM's
+default logging configuration prints only its `vllm` loggers, so to see these
+lines add an `afd_plugin` logger to a logging configuration file passed with
+`VLLM_LOGGING_CONFIG_PATH`.
 
 Dispatch and combine are collectives over the whole AFD world: every rank
 takes part in every MoE layer and stage, including ranks with no tokens. An
