@@ -1,38 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""This FFN rank's routed experts, run by vLLM's modular experts kernels.
+"""This FFN rank's routed experts, run on vLLM's modular experts kernels.
 
-On a routed-experts FFN, Attention routes the tokens and the connector
-delivers the rows routed to this rank's experts. vLLM still builds every MoE
-layer and loads and processes its experts for the kernel ``--moe-backend``
-selects; this module runs that same kernel (``FusedMoEExpertsModular.apply``)
-on the delivered rows, without vLLM's router, prepare/finalize or
-all-to-all. The kernel that processed the weights at load is the kernel that
-reads them, so a backend that reorders weights cannot be misread.
+Attention routes the tokens; the connector delivers the rows routed to this
+rank's experts. vLLM builds every MoE layer and processes its weights for the
+kernel ``--moe-backend`` selects, and this module runs that kernel
+(``FusedMoEExpertsModular.apply``) on the delivered rows, without vLLM's
+router, prepare/finalize or all-to-all.
 
-- ``--moe-backend`` reaches vLLM unchanged and vLLM's oracle resolves
-  ``auto``. ``decomposed_routed_experts`` wraps the FFN model's construction:
-  every ``RoutedExperts`` vLLM builds then asks the oracle for a modular
-  kernel only (``require_decomposed_backend``), whatever the model, so a
-  monolithic kernel fails before the weights load.
-- ``FFNRoutedExperts`` runs after the load: it binds and checks every MoE
-  layer's kernel, describes the experts for the connector's handshake
-  (``spec``), reserves the kernel workspaces once (``reserve``) and returns
-  one ``LayerExperts`` callable per layer (``layer``). Any modular kernel vLLM
-  builds runs; AFD has parity evidence for ``TritonExperts`` (BF16 and block
-  FP8) and vLLM's DeepGEMM experts (block FP8) only.
+- ``decomposed_routed_experts`` wraps the FFN model's construction so every
+  ``RoutedExperts`` gets a modular kernel (``require_decomposed_backend``).
+- ``FFNRoutedExperts`` binds each MoE layer's kernel after the load,
+  describes the experts for the handshake (``spec``), reserves the
+  workspaces (``reserve``) and returns one ``LayerExperts`` per layer
+  (``layer``). Any modular kernel runs; AFD parity is GPU-tested for
+  ``TritonExperts`` (BF16, block FP8) and DeepGEMM (block FP8).
 
-Rows grouped per expert (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer
-take a grouped path: vLLM's grouped GEMM reads the connector's layout in
-place (DeepGEMM's prefix-sum layout, groups aligned to
-``spec.expert_alignment``) instead of ``apply``'s permute into its own layout
-and gather back. The kernels are vLLM's own
-(``m_grouped_fp8_gemm_nt_contiguous``,
-``silu_mul_per_token_group_quant_fp8_colmajor``); the routing weight scales
-the second GEMM's per-row fp32 input scales (the GEMM is linear in each row).
-Temporary: vLLM PR 71667 runs the same sequence inside
-``DeepGemmExperts.apply`` for ``ExpertTokensMetadata.expert_input_ends``;
-once the supported vLLM has it, the grouped path passes the ends there.
+Grouped rows (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer run vLLM's
+grouped GEMM on the connector's layout in place instead of ``apply``'s
+permute and gather (``m_grouped_fp8_gemm_nt_contiguous``,
+``silu_mul_per_token_group_quant_fp8_colmajor``), with the routing weight
+folded into the second GEMM's fp32 input scales. Temporary: once the
+supported vLLM has PR 71667 (``ExpertTokensMetadata.expert_input_ends``),
+pass the ends to ``DeepGemmExperts.apply`` instead.
 """
 
 from __future__ import annotations
@@ -106,15 +96,11 @@ FP8_BLOCK_SIZE: Final = 128
 
 
 class DecomposedRoutedExperts(RoutedExperts):
-    """vLLM's ``RoutedExperts`` that only accepts a modular experts kernel.
+    """vLLM's ``RoutedExperts`` that accepts only a modular experts kernel.
 
-    The FFN runs the layer's ``FusedMoEExpertsModular`` on rows Attention
-    already routed, so a monolithic kernel (router and experts fused, for
-    example FlashInfer TRT-LLM) cannot run here. vLLM's oracle skips those for
-    ``FusedMoEConfig.require_decomposed_backend``, which vLLM sets only for
-    its own reasons; this class sets it before the quantization method picks
-    the kernel, so an explicit monolithic ``--moe-backend`` fails in vLLM's
-    oracle at construction, before the weights load.
+    Sets ``FusedMoEConfig.require_decomposed_backend`` before the kernel is
+    picked, so vLLM's oracle skips monolithic kernels (router fused in) and
+    an explicit monolithic ``--moe-backend`` fails before the weights load.
     """
 
     # Patch reason: vLLM has no setting that makes the MoE oracle return a
@@ -183,12 +169,9 @@ class DecomposedRoutedExperts(RoutedExperts):
 def decomposed_routed_experts() -> Iterator[None]:
     """Build every ``RoutedExperts`` as ``DecomposedRoutedExperts`` meanwhile.
 
-    ``RoutedExperts`` is a vLLM ``PluggableLayer``: its constructor returns
-    the out-of-tree class registered under its name. Registering this
-    module's class for the FFN model's construction covers every model and
-    every MoE layer without a per-model hook (models construct the layer
-    through ``FusedMoEFactory`` or directly). The registration is removed
-    afterwards, so nothing else in the process is affected.
+    ``RoutedExperts`` is a vLLM ``PluggableLayer``, so an out-of-tree class
+    registered under its name covers every model and MoE layer. The
+    registration is removed on exit.
     """
     name = RoutedExperts.__name__
     if name in op_registry_oot:
@@ -279,15 +262,11 @@ def _reads_grouped_rows(
     w2: torch.Tensor,
     activation: MoEActivation,
 ) -> bool:
-    """The layer can run grouped rows on vLLM's grouped DeepGEMM in place.
-
-    That is the kernel ``DeepGemmExperts.apply`` runs after its permute, so
-    it needs the same weights: a DeepGEMM-capable kernel class on block-128
-    FP8 weights and dynamic block-128 FP8 input, plain SiLU (no clamp or
-    SwiGLU-OAI parameters). The routing weight is folded into the second
-    GEMM's fp32 input scales, so the scales must be fp32 (SM90 recipe), not
-    packed UE8M0 (SM100).
-    """
+    """The layer can run grouped rows on vLLM's grouped DeepGEMM in place:
+    a DeepGEMM kernel class with block-128 FP8 weights and input, plain SiLU,
+    weight dimensions aligned to DeepGEMM's M alignment, and fp32 scales
+    (SM90; SM100's packed UE8M0 scales cannot take the folded routing
+    weight)."""
     if not isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS):
         return False
     quant_config = fused_experts.quant_config
@@ -317,9 +296,7 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     """Validate one MoE layer's vLLM kernel (fails closed) and bind it."""
     where = f"MoE layer {layer_idx}"
     moe_kernel = routed_experts.quant_method.moe_kernel
-    # decomposed_routed_experts keeps monolithic kernels out at construction;
-    # this also covers a layer built outside it or an oracle path that
-    # bypasses vLLM's kernel checks.
+    # Backstop for a layer built outside decomposed_routed_experts.
     if moe_kernel is None or moe_kernel.is_monolithic:
         raise RuntimeError(
             f"{where}: vLLM built no modular experts kernel; the routed-experts "
@@ -388,11 +365,7 @@ def _fp8_input_needs_pow2_scales(kernel: _LayerKernel) -> bool | None:
 
 
 def _log_bound_kernels(kernels: dict[int, _LayerKernel]) -> None:
-    """Name the vLLM experts kernel each MoE layer runs, once per class.
-
-    Any modular kernel runs; the log shows which one ``--moe-backend``
-    resolved to, since only some have AFD parity evidence.
-    """
+    """Log the vLLM experts kernel each MoE layer runs, once per class."""
     layers_by_kernel: dict[str, list[int]] = {}
     for layer_idx, kernel in kernels.items():
         name = _qualified_name(type(kernel.fused_experts))
@@ -424,9 +397,8 @@ def _describe(kernel: _LayerKernel) -> dict[str, Any]:
 class FFNRoutedExperts:
     """This FFN rank's routed experts for every MoE layer, on vLLM's kernels.
 
-    Built after the model loads (and again after a weight reload). All
-    layers share one set of kernel workspaces: an FFN runs its layers'
-    experts one at a time on the caller's stream, also across micro-batches.
+    Built after each (re)load. All layers share one set of workspaces: they
+    run one at a time on the caller's stream, also across micro-batches.
     """
 
     def __init__(self, model: RoutedExpertsModel) -> None:
@@ -478,9 +450,8 @@ class FFNRoutedExperts:
     def _input_formats(self) -> tuple[frozenset[str], bool]:
         """Wire formats every layer accepts, and the FP8 scale rounding.
 
-        BF16 rows always work: a quantized kernel's input is quantized here
-        as vLLM's own prepare step would. FP8 rows feed the kernels directly,
-        so every layer must take FP8 block-128 input with the same scale
+        BF16 always works (quantized here as vLLM's prepare step would). FP8
+        needs every layer to take FP8 block-128 input with the same scale
         rounding.
         """
         kernels = self._kernels.values()
@@ -496,12 +467,9 @@ class FFNRoutedExperts:
         return frozenset({BF16_PAYLOAD_FORMAT}), False
 
     def reserve(self, max_rows: int, top_k: int) -> None:
-        """Allocate the kernels' workspaces for ``max_rows`` rows of ``top_k``.
-
-        Call before warm-up and CUDA-graph capture with the connector's
-        ``max_received_rows``. Every layer uses the largest set, so captured
-        graphs never allocate kernel workspaces.
-        """
+        """Allocate the workspaces for ``max_rows`` rows of ``top_k`` (the
+        connector's ``max_received_rows``), before warm-up and graph capture,
+        so captured graphs never allocate."""
         if not self._kernels or max_rows <= 0:
             return
         device = next(iter(self._kernels.values())).w1.device
@@ -657,14 +625,11 @@ class FFNRoutedExperts:
     def _run_grouped(
         self, kernel: _LayerKernel, rows: RoutedRows, out: torch.Tensor
     ) -> None:
-        """Grouped rows on vLLM's grouped DeepGEMM, in the connector's layout.
-
-        What ``DeepGemmExperts.apply`` runs between its permute and its
-        gather: GEMM, SiLU-mul with FP8 requant, GEMM, each over the groups
-        of ``rows.expert_ends`` (DeepGEMM's prefix-sum layout). Alignment
-        gaps and tail rows are neither read as live rows nor written in
-        ``out``.
-        """
+        """Grouped rows on vLLM's grouped DeepGEMM, in the connector's layout:
+        GEMM, SiLU-mul with FP8 requant, GEMM over the groups of
+        ``rows.expert_ends``, as ``DeepGemmExperts.apply`` runs between its
+        permute and gather. Alignment gaps and tail rows of ``out`` are not
+        written."""
         assert rows.expert_ends is not None and rows.topk_weights is not None
         assert self._workspace13 is not None and self._workspace2 is not None
         num_rows = rows.num_rows
@@ -686,9 +651,9 @@ class FFNRoutedExperts:
         activated = self._workspace13.view(FP8_DTYPE)[
             : num_rows * (gate_up_size // 2)
         ].view(num_rows, gate_up_size // 2)
-        # DeepGEMM's BLOCK_M cap is process-wide; the psum layout is padded to
-        # the agreed alignment, so pin the cap to it as DeepGemmExperts.apply
-        # does: a mismatch reads the wrong expert id (IMA under graph replay).
+        # DeepGEMM's BLOCK_M cap is process-wide; pin it to the agreed
+        # alignment as DeepGemmExperts.apply does (a mismatch reads the wrong
+        # expert id).
         with mk_alignment_scope(rows.expert_alignment):
             m_grouped_fp8_gemm_nt_contiguous(
                 (x, x_scale),

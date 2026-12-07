@@ -57,12 +57,11 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
 
     Routing (gate and top-k) runs on Attention. For each MoE layer and stage,
     in the same order as Attention, the FFN receives the rows routed to its
-    local experts, runs those experts on vLLM's experts kernel
-    (``FFNRoutedExperts``) and sends the weighted rows back just before that
-    stage's next receive. vLLM still builds the model and loads and places
-    the expert weights; its MoE layer forward (router, all-to-all) never
-    runs, so the P2P path's DP metadata setup is skipped; an empty forward
-    context is set for kernels that read it.
+    local experts, runs them on vLLM's experts kernel (``FFNRoutedExperts``)
+    and sends the weighted rows back just before that stage's next receive.
+    vLLM builds the model and loads the expert weights; its MoE layer forward
+    (router, all-to-all) never runs, so the P2P path's DP metadata setup is
+    skipped; an empty forward context is set for kernels that read it.
 
     The worker selects this runner for an ``AFDRoutedExpertsConnector``
     (DeepEP M2N).
@@ -94,13 +93,9 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         return self._receiver_exited
 
     def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
-        """Load with the native loader, then bind each MoE layer's experts.
-
-        vLLM builds every MoE layer with a modular experts kernel
-        (``decomposed_routed_experts``), whatever the model, since the FFN
-        runs that kernel on the rows Attention routed. Runs again on
-        ``reload_weights``, whose parameters replace the old ones.
-        """
+        """Load with the native loader inside ``decomposed_routed_experts``
+        (every MoE layer gets a modular experts kernel), then bind each
+        layer's kernel. Runs again on ``reload_weights``."""
         with decomposed_routed_experts():
             super().load_model(load_dummy_weights=load_dummy_weights, **kwargs)
         self._bind_experts(self.get_model())

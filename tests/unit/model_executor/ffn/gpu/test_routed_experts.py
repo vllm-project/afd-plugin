@@ -227,11 +227,9 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
     cpu_experts, topk_ids, weighted
 ):
     """``experts(rows, out)`` writes each row's routing-weighted sum over its
-    active local experts; ``-1`` routes contribute nothing. The kernel is on
-    no list: any modular kernel vLLM builds runs.
+    active local experts; ``-1`` routes add nothing.
 
-    Why: this is the result the connector's combine sends back to Attention;
-    a wrong slot remap or a lost weight changes every token's MoE output.
+    Why: this is what combine sends back to Attention.
     """
     experts, layer = cpu_experts
     ids = torch.tensor(topk_ids, dtype=torch.int32)
@@ -252,12 +250,11 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
 def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_path(
     cpu_experts,
 ):
-    """Rows grouped per slot with 4-row aligned groups (ends only, no slot
-    ids) on a kernel that cannot read them in place run through ``apply`` with
-    the slot ids the groups imply; alignment gaps and tail rows stay inactive.
+    """Aligned grouped rows (ends only) on a kernel without a grouped path run
+    through ``apply`` with the implied slot ids; gaps and tail rows stay
+    inactive.
 
-    Why: ``RoutedRows`` from any connector must run on every modular kernel,
-    not only DeepGEMM on SM90.
+    Why: ``RoutedRows`` must run on every modular kernel.
     """
     experts, layer = cpu_experts
     x = torch.randn(8, HIDDEN)
@@ -325,12 +322,11 @@ def _fp8_input_config(**overrides):
 
 
 def test_fp8_rows_reach_the_kernel_with_row_major_scales():
-    """FP8 rows whose scales arrive MN-major (as DeepEP returns them) reach
-    the kernel with the same scales laid out row-major.
+    """FP8 rows with MN-major scales (as DeepEP returns them) reach the kernel
+    with row-major scales.
 
-    Why: vLLM's DeepGEMM permute reads each row's scales as contiguous; fed
-    the transport's MN-major scales it mixed up the groups and every FP8
-    token came out garbage (GSM8K 0.0 on Qwen3-30B-A3B-FP8 over DeepEP M2N).
+    Why: vLLM's DeepGEMM permute reads each row's scales as contiguous; MN-
+    major scales gave GSM8K 0.0 on Qwen3-30B-A3B-FP8.
     """
     kernel = object.__new__(RecordingFP8Experts)
     kernel.quant_config = _fp8_input_config()
@@ -454,11 +450,9 @@ def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
 
 @pytest.mark.parametrize("moe_kernel", ["monolithic", "none"])
 def test_binding_rejects_a_layer_without_a_modular_kernel(moe_kernel):
-    """A monolithic kernel (router and experts fused) or none at all fails
-    at startup, naming --moe-backend.
+    """A monolithic kernel or none fails at startup, naming --moe-backend.
 
-    Why: the FFN runs the layer's modular kernel on rows Attention already
-    routed; a monolithic kernel would route them again.
+    Why: a monolithic kernel would route the already-routed rows again.
     """
     layer = _routed_experts(_cpu_experts(), monolithic=moe_kernel == "monolithic")
     if moe_kernel == "none":
@@ -492,15 +486,11 @@ def _build_routed_experts():
 def test_every_routed_experts_built_meanwhile_asks_for_a_modular_kernel(
     recorded_routed_experts,
 ):
-    """While ``decomposed_routed_experts`` is active, constructing vLLM's
-    ``RoutedExperts`` (as every model does, through ``FusedMoEFactory`` or
-    directly) builds ``DecomposedRoutedExperts``, whose config asks vLLM's
-    oracle for a modular kernel before the constructor picks one. Outside
-    it, ``RoutedExperts`` is vLLM's own again.
+    """Inside ``decomposed_routed_experts``, constructing ``RoutedExperts``
+    builds ``DecomposedRoutedExperts`` with ``require_decomposed_backend`` set
+    before the kernel is picked; outside it, vLLM's own class.
 
-    Why: without the flag vLLM's ``auto`` may pick a monolithic kernel the
-    FFN cannot run, found only after the full weight load; a per-model hook
-    would miss models added later.
+    Why: covers every model without a per-model hook.
     """
     with decomposed_routed_experts():
         _build_routed_experts()
@@ -689,16 +679,14 @@ def _grouped_experts(layer, max_rows=256):
 def test_grouped_rows_run_in_place_with_the_routing_weight_folded(
     monkeypatch, layout, wire, ue8m0
 ):
-    """Rows grouped per expert, groups aligned to 128 rows, run through
-    DeepGEMM's grouped GEMMs in place (no ``apply``): each live row is its
-    routing weight times its expert's output, whatever the gap and tail rows
-    hold, including empty groups at the start, the middle and the end. The
-    BF16 wire is quantized as vLLM's prepare step would for DeepGEMM
-    (MN-major scales, UE8M0 rounding as DeepGEMM uses it).
+    """Rows grouped per expert (128-row aligned, empty groups at the start,
+    middle and end) run through DeepGEMM's grouped GEMMs in place: each live
+    row is its routing weight times its expert's output. BF16 rows are
+    quantized as vLLM's prepare step would (MN-major scales, UE8M0 when
+    DeepGEMM uses it).
 
-    Why: this is the FP8 decode path; the weight is folded into the second
-    GEMM's input scales, so a wrong fold, group start or quantization recipe
-    changes every token's MoE output without an error.
+    Why: the FP8 decode path; a wrong weight fold, group start or quantization
+    changes the output silently.
     """
     deep_gemm = CPUDeepGemm(ue8m0=ue8m0)
     deep_gemm.install(monkeypatch, routed_experts)
@@ -724,13 +712,10 @@ def test_grouped_rows_run_in_place_with_the_routing_weight_folded(
 def test_grouped_rows_use_the_agreed_alignment_whatever_deepgemm_was_left_at(
     deep_gemm,
 ):
-    """The grouped GEMMs run with DeepGEMM's M alignment set to the agreed
-    group alignment, even if other code left the process-wide value
-    elsewhere, and the previous value is restored afterwards.
+    """The grouped GEMMs run with DeepGEMM's M alignment set to the agreed one,
+    and the previous value is restored.
 
-    Why: DeepGEMM finds each group's first row from that process-wide value;
-    a mismatch with the transport's padding reads the wrong expert (an
-    illegal memory access under CUDA-graph replay).
+    Why: a mismatch with the transport's padding reads the wrong expert.
     """
     layer = _fp8_layer()
     experts = _grouped_experts(layer)
@@ -758,12 +743,10 @@ def test_grouped_rows_use_the_agreed_alignment_whatever_deepgemm_was_left_at(
 def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
     deep_gemm, ends, num_rows, alignment, weighted
 ):
-    """Grouped rows the in-place path cannot take (row count not a multiple
-    of 128, a group alignment other than the agreed one, no routing weights)
-    run through the kernel's ``apply`` with the ids the groups imply.
+    """Grouped rows the in-place path cannot take (rows not a multiple of 128,
+    another alignment, no weights) run through ``apply``.
 
-    Why: the grouped activation kernel takes whole 128-row blocks and the
-    weight fold needs weights; such rows must still give the right output.
+    Why: they must still give the right output.
     """
     layer = _fp8_layer()
     experts = _grouped_experts(layer)
@@ -818,15 +801,12 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
 def test_layers_ask_for_aligned_groups_only_where_the_grouped_gemm_applies(
     monkeypatch, layer_overrides, device, reads_grouped
 ):
-    """The experts ask the connector for groups aligned to DeepGEMM's M
-    alignment (the expert-major receive) only for a DeepGEMM kernel on
-    block-128 FP8 weights with plain SiLU, fp32 scales on SM90 and every
-    weight dimension a multiple of the alignment; otherwise for none (the
-    token-major receive).
+    """The experts ask for DeepGEMM's M alignment (expert-major receive) only
+    for DeepGEMM on block-128 FP8 weights, plain SiLU, fp32 scales on SM90 and
+    aligned weight dimensions; otherwise 1 (token-major).
 
-    Why: the grouped path runs vLLM's grouped kernels directly; on any other
-    kernel, scale recipe or shape it would compute garbage or fault (the
-    activation kernel asserts whole 128-column blocks of the intermediate).
+    Why: on any other kernel, scales or shape the grouped path computes garbage
+    or faults.
     """
     if "scale_format" in device:
         device = {"scale_format": DeepGemmQuantScaleFMT[device["scale_format"]]}

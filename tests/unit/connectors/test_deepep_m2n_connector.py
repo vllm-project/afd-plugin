@@ -176,9 +176,15 @@ def test_config_defaults_and_round_trip():
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
         ({"transport": "nccl"}, "transport must be one of"),
-        # Removed: the error names what replaces them.
-        ({"expert_backend": "deepgemm"}, "expert_backend: select the FFN experts"),
-        ({"receive_layout": "expert"}, "receive_layout: the receive layout follows"),
+        # Not options: --moe-backend picks the kernel, the kernel the layout.
+        (
+            {"expert_backend": "deepgemm"},
+            "unknown DeepEPM2NAFDConnector options.*expert_backend",
+        ),
+        (
+            {"receive_layout": "expert"},
+            "unknown DeepEPM2NAFDConnector options.*receive_layout",
+        ),
         ({"payload_format": "fp4"}, "payload_format"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
         ({"num_lanes": 3}, "num_lanes"),
@@ -1125,13 +1131,11 @@ def _model_infos(
 def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
     payload_format, fp8_scale_pow2
 ):
-    """Two FFN ranks hold experts [0, 4) and [4, 8) of layers 1 and 3 on
-    kernels that accept the payload, and Attention dispatches the same
-    layers: the check passes and returns whether the FP8 payload's scales
-    must be powers of two.
+    """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 on kernels
+    that accept the payload pass the check, which returns the FP8 scale
+    rounding.
 
-    Why: this is the deployment DeepEP M2N routes for, and DeepGEMM in E8M0
-    mode misreads FP8 rows whose scales are not powers of two.
+    Why: DeepGEMM in E8M0 mode misreads FP8 scales that are not powers of two.
     """
     infos = _model_infos(
         payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
@@ -1278,12 +1282,10 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
 def test_agreed_expert_alignment_selects_the_afdep_comm_receive(
     monkeypatch, expert_alignment, do_expand
 ):
-    """The expert group alignment agreed with the FFN's experts selects the
-    receive: rows grouped per expert (DeepEP's ``do_expand``) padded to it
-    when the experts read groups in place (above 1), else token rows.
+    """The agreed alignment selects the receive: grouped rows (``do_expand``)
+    above 1, token rows at 1.
 
-    Why: every rank passes the same value to the collective dispatch, and the
-    FFN's experts kernel reads the received rows only in that layout.
+    Why: every rank must pass the same layout to the collective dispatch.
     """
     monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
     monkeypatch.setattr(afdep_comm_module, "Lanes", FakeLanes)
@@ -1627,12 +1629,10 @@ class _GroupedRowsLane(_FFNLane):
 
 
 def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
-    """Expert-major receive (the FFN's experts asked for aligned groups): the
-    experts get the rows, scales and weights as received plus the group ends
-    and alignment, and no slot ids (``RoutedRows.route_ids`` derives them).
+    """Expert-major: the experts get the rows, scales and weights as received,
+    the group ends and alignment, and no slot ids.
 
-    Why: DeepGEMM's grouped GEMM reads this layout in place; building slot
-    ids or counts per layer is the per-row work this layout removes.
+    Why: DeepGEMM's grouped GEMM reads this layout in place.
     """
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
     connector.expert_alignment = GROUPED_ROWS_ALIGNMENT
@@ -1670,13 +1670,11 @@ class _TokenRowsLane(_FFNLane):
 
 
 def test_ffn_experts_see_token_rows_with_the_transport_ids_and_weights(monkeypatch):
-    """Token-major receive: the experts get the received rows, local expert ids
-    and top-k weights as the transport returned them, and one output row per
-    received token goes back.
+    """Token-major: the experts get the rows, local expert ids and weights as
+    the transport returned them; one output row per token goes back.
 
-    Why: the ids and weights already are the experts' input; rebuilding or
-    reordering them would cost a pass over the receive buffer per layer, and
-    a mixed-up id or weight changes every token's MoE output.
+    Why: the ids and weights already are the experts' input; no per-layer
+    rebuild.
     """
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
     lane = _TokenRowsLane()
@@ -1712,15 +1710,11 @@ def test_ffn_token_major_receive_without_ids_fails(monkeypatch):
 
 @pytest.mark.parametrize("expert_alignment", [1, 128], ids=["token", "expert"])
 def test_ffn_reports_the_largest_receive(expert_alignment):
-    """Each Attention rank sends at most its capacity of tokens, each once to
-    this rank. Token-major (alignment 1): one row per token with top_k
-    routes. Expert-major (experts that read groups aligned to 128 rows): one
-    row per (token, local expert), at most min(top_k, experts per FFN rank)
-    rows per token, one route each, plus the padding of every group, rounded
-    up to the alignment.
+    """The receive bound: token-major, one row per token with top_k routes;
+    expert-major, up to min(top_k, experts per rank) rows per token plus each
+    group's padding, rounded up to the alignment.
 
-    Why: the experts reserve their workspaces for this bound once; a replay
-    that received more rows would have no workspace.
+    Why: the experts reserve their workspaces once for this bound.
     """
     topology = M2NTopology(ffn_size=2, attn_size=3)
     connector = _connector("ffn", 0, topology, {})

@@ -36,8 +36,8 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
 
     ``FFNEnvironmentBase`` owns the state, launcher checks, ownership flags,
     the EP-group check and close-state handling. This class adds the GPU
-    device, the F-only ``VllmConfig`` (AFD architecture and
-    validated MoE backend) and vLLM's GPU Worker distributed initializer.
+    device, the F-only ``VllmConfig`` (AFD architecture) and vLLM's GPU
+    Worker distributed initializer.
     """
 
     def __init__(self, settings: GPUFFNConfig) -> None:

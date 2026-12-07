@@ -157,13 +157,9 @@ def test_transport_and_vllm_experts(
     """Standard cases (even, uneven, decode, empty, mixed; with and without
     host sync) through dispatch, vLLM's experts and combine.
 
-    Why: the core claim, for several rank ratios, both payload formats and
-    both receive layouts. Pairwise: both formats on 2F2A, FP8 on 1F3A (one
-    FFN rank owning every expert, uneven Attention:FFN ratio), and on 2F2A
-    FP8 vLLM's DeepGEMM experts reading the expert-major receive in place
-    (groups aligned to DeepGEMM's M alignment, some empty) and running
-    ``apply`` on token rows; each new topology or format costs a cold JIT
-    compile of the DeepEP kernels.
+    Why: the core claim. Pairwise coverage: both formats on 2F2A, FP8 on 1F3A,
+    and DeepGEMM on 2F2A FP8 in both receive layouts; each new topology or
+    format costs a cold DeepEP JIT compile.
     """
     _run(
         M2NTopology(ffn_size, attn_size),

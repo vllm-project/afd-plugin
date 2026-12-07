@@ -43,28 +43,25 @@ model-side proxies, or role workers.
 
 `DeepEPM2NAFDConnector` extends the contract through
 `AFDRoutedExpertsConnector`: routing runs on Attention, FFN ranks receive the
-rows routed to their local experts, hand them to the layer's experts via
-`run_experts(payload, experts)` as `RoutedRows`, and send weighted rows back.
+rows routed to their local experts, run them with `run_experts(payload,
+experts)`, and send weighted rows back.
 `synchronize_lanes()` joins connector-forked streams at the end of each step.
 When reviewing changes here:
 
 - The FFN worker selects `GPUFFNRoutedExpertsModelRunner` from the connector
   class, not from the connector name; keep that selection type-based.
-- The FFN runs vLLM's own experts kernel (`FFNRoutedExperts`,
-  `model_executor/ffn/gpu/routed_experts.py`), so weight layout always matches
-  the kernel that processed it. The connector must not run experts itself.
-  Any modular kernel vLLM builds runs (the model loads inside
-  `decomposed_routed_experts()`, so vLLM never picks a monolithic one);
-  claiming AFD support for a kernel class beyond Triton and DeepGEMM needs a
-  GPU parity run on routed rows (inactive `-1` slots, `K = 1` and
-  `K = top_k`). The receive layout follows the experts' `expert_alignment`;
-  a change must not reintroduce a configured layout.
+- The FFN runs each layer's vLLM experts kernel (`FFNRoutedExperts`,
+  `model_executor/ffn/gpu/routed_experts.py`); the connector never runs
+  experts. Any modular kernel runs. Claiming AFD support for a kernel beyond
+  Triton and DeepGEMM needs a GPU parity run on routed rows (`-1` slots,
+  `K = 1` and `K = top_k`). The receive layout comes from the experts'
+  `expert_alignment`; do not reintroduce a layout setting.
 - Dispatch/combine are collectives over all ranks, including ranks with no
   tokens for a layer; a zero-length split is valid, an empty list is not.
 - Weight loading must report what each rank actually loaded through
-  `init_afd_connector(moe_layer_indices=, experts_spec=)`; skipping the
-  post-load check silently admits mismatched expert placement, a wire format
-  the kernels cannot read, or different kernels across FFN ranks.
+  `init_afd_connector(moe_layer_indices=, experts_spec=)`; without the
+  post-load check, mismatched expert placement, an unreadable wire format or
+  different kernels across FFN ranks go unnoticed.
 
 ## Vendored Ascend artifacts
 

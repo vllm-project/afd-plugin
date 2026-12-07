@@ -192,38 +192,30 @@ runs only its local experts. It extends the base rather than adding to it, so
 connectors without routed experts implement none of it.
 `DeepEPM2NAFDConnector` is the current implementation.
 
-The connector owns the receive layout and the runner owns the experts. They
-meet in three types from `metadata.py`: the connector turns each receive into
-`RoutedRows` (`[R, K]` local slot ids, `-1` inactive, with optional routing
-weights, FP8 scales and per-slot counts; `K = top_k` for token rows, the
-DeepEP M2N default, `K = 1` for rows grouped per expert, which may instead
-carry each group's end row, DeepGEMM's prefix-sum layout) and calls one layer's `LayerExperts`
-(`experts(rows, out)`); the runner describes its experts in an `ExpertsSpec`
-(expert ids per layer, accepted wire formats, FP8 scale rounding, a kernel
-descriptor, the row alignment its kernels want each expert group to start at)
-that the connector checks across ranks and adopts.
+The connector and the FFN's experts meet in three `metadata.py` types (see
+[Payload and metadata ownership](#payload-and-metadata-ownership)): the
+connector passes each receive as `RoutedRows` to one layer's `LayerExperts`,
+and the runner describes its experts in an `ExpertsSpec` that the connector
+checks across ranks.
 
 | Surface | Caller and current responsibility |
 | --- | --- |
-| `init_afd_connector(*, moe_layer_indices=None, experts_spec=None)` | Collective. Runners call it after weights load with the MoE layers they run and, on FFN, the `ExpertsSpec` of their experts; the handshake checks placement, wire format and kernels across ranks before any buffer exists. The keywords are optional, so calls through the base contract stay valid. |
-| `max_received_rows` | FFN, after `init_afd_connector`: the `(rows, top_k)` bound of every `RoutedRows`; the runner reserves its experts' workspaces for it before warm-up and graph capture. |
+| `init_afd_connector(*, moe_layer_indices=None, experts_spec=None)` | Collective. Runners call it after weights load with their MoE layers and, on FFN, their `ExpertsSpec`; the handshake checks placement, wire format and kernels across ranks. The keywords are optional, so calls through the base contract stay valid. |
+| `max_received_rows` | FFN, after `init_afd_connector`: the largest `(rows, top_k)` of any `RoutedRows`; the runner reserves workspaces for it before warm-up and graph capture. |
 | `send_attn_output(hidden_states, context, topk_ids=, topk_weights=)` | Attention dispatches the routed rows; the top-k tensors come from the model's Attention-side router. |
 | `recv_attn_output(ubatch_idx)` | FFN receives the rows routed to its local experts. An FFN rank may receive zero rows. |
-| `run_experts(payload, experts)` | FFN: waits for the rows, allocates the output, calls the layer's `LayerExperts` with the rows as `RoutedRows` on the caller's stream; the result is what `send_ffn_output()` sends back. |
+| `run_experts(payload, experts)` | FFN: runs the layer's `LayerExperts` on the received rows on the caller's stream and returns what `send_ffn_output()` sends. |
 | `synchronize_lanes()` | FFN runners join the connector's forked streams at the end of each step, before a CUDA-graph capture ends. |
 
 The FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the configured
 connector class is an `AFDRoutedExpertsConnector`. That runner keeps vLLM's
-model construction and expert-weight loading, never runs vLLM's MoE layer
-forward (router, all-to-all), and runs each layer's experts on the experts
-kernel vLLM built for it (`FFNRoutedExperts` in
-`model_executor/ffn/gpu/routed_experts.py`). It builds the model inside
-`decomposed_routed_experts()`, so vLLM's MoE oracle picks a modular kernel
-for every layer of any model from `--moe-backend` as given, and the kernel
-that processed the weights is the one that reads them. The experts'
-`ExpertsSpec` carries the row alignment they read groups at; the connector
-derives its receive layout from it (expert-major above 1, token-major at 1)
-rather than from configuration.
+model construction and weight loading, never runs vLLM's MoE layer forward
+(router, all-to-all), and runs each layer's vLLM experts kernel
+(`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`). It builds
+the model inside `decomposed_routed_experts()`, so vLLM picks a modular
+kernel for every layer from `--moe-backend`. The connector takes the receive
+layout from the `ExpertsSpec` alignment: expert-major above 1, token-major
+at 1.
 
 ## Payload and metadata ownership
 
@@ -238,9 +230,9 @@ The current plugin-owned objects are:
 | `AFDTransferState` | Empty base for backend-specific state such as CAMP2P handles or async CAM state. | **Draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88). |
 | `AFDA2FTransferPayload` | Attention-to-FFN hidden states, common metadata, and optional router logits, token-aligned input IDs, or the routed top-k (`topk_ids` with `topk_weights`). A quantized transport also carries `activation_scale`, the E8M0 MX scale, `(tokens, ceil(hidden / 32))`, that describes `hidden_states` row for row. | **Draft** and scheduled for state splitting in [#105](https://github.com/vllm-project/afd-plugin/issues/105). |
 | `AFDF2ATransferPayload` | Structured routed/shared FFN outputs where the backend needs both. | **Draft** with the transfer-state work. |
-| `RoutedRows` | The rows one routed receive delivered, as `[R, K]` local slot ids (`-1` inactive), optional fp32 routing weights, FP8 scales and per-slot device counts. Rows grouped per expert may give `expert_ends` (inclusive end row per slot) and `expert_alignment` instead of slot ids; `route_ids()` and `slot_counts()` derive those, skipping alignment gaps. A view over the connector's receive state. | **Draft**; used only by routed-experts connectors. |
-| `LayerExperts` | One MoE layer's experts, `experts(rows, out)`: writes each row's routing-weighted sum over its active local experts in BF16, on the caller's stream, graph capturable. | **Draft**; used only by routed-experts connectors. |
-| `ExpertsSpec` | What an FFN rank's experts are, for the handshake: expert ids per layer, accepted payload formats, whether FP8 scales must be powers of two, a kernel descriptor, and `expert_alignment` (the row alignment its kernels read grouped rows in place at; `1` otherwise). | **Draft**; used only by routed-experts connectors. |
+| `RoutedRows` | One receive: `[R, K]` local slot ids (`-1` inactive; `K = top_k` for token rows, `1` for grouped rows), optional fp32 routing weights, FP8 scales and per-slot device counts. Grouped rows may give `expert_ends` and `expert_alignment` instead of slot ids; `route_ids()` and `slot_counts()` derive those. A view over the connector's receive state. | **Draft**; used only by routed-experts connectors. |
+| `LayerExperts` | One MoE layer's experts, `experts(rows, out)`: writes each row's routing-weighted sum over its local experts in BF16 on the caller's stream; graph capturable. | **Draft**; used only by routed-experts connectors. |
+| `ExpertsSpec` | An FFN rank's experts, for the handshake: expert ids per layer, payload formats, whether FP8 scales are powers of two, a kernel descriptor, and `expert_alignment` (row alignment of grouped rows; `1` for token-major). | **Draft**; used only by routed-experts connectors. |
 | `AFDForwardContextMetadata` | Stage/slice information and a live connector reference used by model execution. | **Draft**; model-facing ownership is unresolved. |
 
 The control-plane codec serializes only plugin-owned primitive data: integer

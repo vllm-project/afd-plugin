@@ -59,14 +59,13 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.
 - vLLM with the plugin installed and afdEP-comm (the `afdep` extra). The FFN
-  ranks run vLLM's Triton experts kernel, and in the `deepgemm` cases vLLM's
-  DeepGEMM experts on the expert-major receive (grouped GEMM in place) and on
-  the token-major one; those cases skip where vLLM does not support
-  DeepGEMM. See
+  ranks run vLLM's Triton experts and, in the `deepgemm` cases, vLLM's
+  DeepGEMM experts on both receive layouts; those cases skip where vLLM does
+  not support DeepGEMM. See
   [Installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
   in the connector guide.
-- `test_deepep_m2n_gpu.py` has 30 cases (two of them need no GPU). DeepEP, Triton and
-  DeepGEMM compile kernels on first use, once per topology, payload format and
+- `test_deepep_m2n_gpu.py` has 30 cases (two of them need no GPU). DeepEP,
+  Triton and DeepGEMM compile kernels on first use, once per topology, payload format and
   transport configuration, so a run with cold JIT caches is much slower than
   a rerun with warm ones.
 
