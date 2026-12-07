@@ -1,8 +1,8 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 64
-single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 65
+single-deployment definitions (53 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
 MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
 plus 16 GPU multi-pod entries use model-local `cases.py` builders; CI selects
 16 unique node IDs across ready/merge (7) and weekly (9) gates.
@@ -25,6 +25,7 @@ Key environment variables:
 | `AFD_E2E_BACKEND` | `gpu` or `npu`. |
 | `AFD_E2E_DEVICES` | Comma-separated device IDs (default `0,1,2,3` for 4-device gates; 2A1F uses the first 3). |
 | `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
+| `AFD_GPU_E2E_FP8_MODEL` | Local `Qwen3-30B-A3B-FP8` path for the Qwen3 MoE Humming case; when unset, it downloads into `HF_HOME`. |
 | `HF_HOME` | Hugging Face cache root; set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` for offline runs. |
 | `AFD_GSM8K_LIMIT` / `AFD_GSM8K_THRESHOLD` | Local debug overrides (`all` runs all 1319 samples). Lowering either marks the run as debug and fails pytest acceptance. |
 | `AFD_E2E_API_PORT_BASE` / `AFD_E2E_AFD_PORT` | Offset API (default `8000`) and AFD rendezvous ports on shared hosts. |
@@ -107,6 +108,10 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md).
   DeepSeek-V2 has no FFN-only shell yet, so the service loads its role-aware
   AFD model.
+- **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_humming`) runs
+  `afd-deepep-m2n-humming-graph-2a2f`: the graph case with the FFN on vLLM's
+  Humming experts (`--moe-backend humming`) and the `fp8_block128_fp32`
+  payload. Needs humming-kernels in the image.
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
@@ -121,6 +126,7 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_humming
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n

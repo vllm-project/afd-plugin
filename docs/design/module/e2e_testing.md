@@ -78,7 +78,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-64 existing definitions: 52 CUDA and 12 NPU. Stable node IDs and the 16
+65 existing definitions: 53 CUDA and 12 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.

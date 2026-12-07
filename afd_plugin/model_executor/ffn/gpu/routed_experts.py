@@ -14,7 +14,14 @@ router, prepare/finalize or all-to-all.
   describes the experts for the handshake (``spec``), reserves the
   workspaces (``reserve``) and returns one ``LayerExperts`` per layer
   (``layer``). Any modular kernel runs; AFD parity is GPU-tested for
-  ``TritonExperts`` (BF16, block FP8) and DeepGEMM (block FP8).
+  ``TritonExperts`` (BF16, block FP8), DeepGEMM (block FP8) and Humming
+  (``HummingGroupedExperts``, ``HummingIndexedExperts``).
+
+Inactive routes (``-1``) reach most kernels as an extra slot ``E_local`` that
+a ``[E_local + 1]`` expert map sends to ``-1``. Humming's kernels size their
+permute scratch by the model's expert count, so they get the ``-1`` ids as
+they are, no expert map and that count; vLLM's permute places negative ids
+after the local experts.
 
 Grouped rows (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer run vLLM's
 grouped GEMM on the connector's layout in place instead of ``apply``'s
@@ -216,8 +223,10 @@ class _LayerKernel:
     num_local_experts: int
     # [E_local + 1] int32: slot -> slot, and the extra slot E_local -> -1, so
     # inactive routes read as experts held by another rank. None for Humming,
-    # whose permute takes -1 ids as they are and requires the model's count.
+    # which takes the -1 ids as they are.
     local_map: torch.Tensor | None
+    # The expert count the kernel sizes its routing by: E_local + 1, or the
+    # model's expert count for Humming.
     global_num_experts: int
     takes_fp8_input: bool
     takes_expert_counts: bool
@@ -339,6 +348,9 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         reduce = TopKWeightAndReduceContiguous()
     num_local_experts = routed_experts.local_num_experts
     device = routed_experts.w13_weight.device
+    # Humming's permute scratch has the model's expert count (vLLM v0.34.0
+    # HummingExpertsBase._get_permute_scratch); a shorter map fails its
+    # assert on the first FP8 row.
     if isinstance(fused_experts, HummingExpertsBase):
         local_map = None
         global_num_experts = moe_config.num_experts
@@ -546,7 +558,8 @@ class FFNRoutedExperts:
             self._run_grouped(kernel, rows, out)
             return
         # Inactive routes (-1) become the extra slot local_map sends to -1,
-        # the "expert on another rank" case every EP-capable kernel skips.
+        # the "expert on another rank" case every EP-capable kernel skips;
+        # Humming (no local_map) takes them as -1.
         topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
         if rows.topk_ids is not None:
             topk_ids.copy_(rows.topk_ids)

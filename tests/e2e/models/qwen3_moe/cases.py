@@ -42,6 +42,16 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
+# DeepEP M2N with the FFN on vLLM's Humming experts (`--moe-backend humming`)
+# and the FP8 payload. Humming runs only quantized experts, so these cases
+# load the block-FP8 checkpoint (Qwen3-30B-A3B-FP8), not the BF16 one.
+DEEPEP_M2N_HUMMING_SCENARIOS = ("afd-deepep-m2n-humming-graph-2a2f",)
+# Humming keeps BF16 activations unless told to take block-128 FP8 input,
+# which the FP8 payload delivers.
+HUMMING_INPUT_QUANT_CONFIG = (
+    '{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'
+)
+FP8_PAYLOAD_FORMAT = "fp8_block128_fp32"
 MULTI_POD_IDS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -104,11 +114,13 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
+        "afd-deepep-m2n-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
     }
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
+    humming = case_id in DEEPEP_M2N_HUMMING_SCENARIOS
+    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or humming
     deployment = execution.deployment(
         backend="gpu",
         attention=(a_dp, a_tp),
@@ -124,12 +136,24 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     )
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
+    if humming:
+        assert deployment.ffn is not None
+        deployment = replace(
+            deployment,
+            ffn=replace(deployment.ffn, vllm_args=("--moe-backend=humming",)),
+            connector_extra_config=(("payload_format", FP8_PAYLOAD_FORMAT),),
+        )
     return Case(
         id=case_id,
         model="Qwen3 MoE",
         served_model_name_prefix="qwen3-moe-afd",
         deployment=deployment,
         common_vllm_args=(f"--max-model-len={MAX_MODEL_LEN}",),
+        worker_environment=(
+            (("VLLM_HUMMING_INPUT_QUANT_CONFIG", HUMMING_INPUT_QUANT_CONFIG),)
+            if humming
+            else ()
+        ),
         phases=(
             Phase(
                 "evaluation",
@@ -161,6 +185,11 @@ if __name__ == "__main__":
     raise SystemExit(
         case_main(
             build_case,
-            (*SCENARIOS, *DEEPEP_M2N_SCENARIOS, *DEEPEP_M2N_FFN_SERVICE_SCENARIOS),
+            (
+                *SCENARIOS,
+                *DEEPEP_M2N_SCENARIOS,
+                *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+                *DEEPEP_M2N_HUMMING_SCENARIOS,
+            ),
         )
     )

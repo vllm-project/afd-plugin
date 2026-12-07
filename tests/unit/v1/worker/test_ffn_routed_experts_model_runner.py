@@ -124,20 +124,39 @@ def test_forward_with_one_stage_sends_each_layer_before_the_next_recv():
     ]
 
 
-def test_experts_run_inside_a_forward_context():
-    """Why: vLLM's Humming kernels read the forward context in ``apply`` and
-    assert when none is set."""
+class _ContextReadingConnector(FakeRoutedConnector):
+    """Records the forward context each expert pass sees."""
 
-    class ContextReadingConnector(FakeRoutedConnector):
-        def run_experts(self, payload, layer_experts):
-            get_forward_context()
-            return super().run_experts(payload, layer_experts)
+    def __init__(self) -> None:
+        super().__init__()
+        self.contexts: list[tuple[object, object]] = []
 
-    runner = _runner(ContextReadingConnector())
+    def run_experts(self, payload, layer_experts):
+        context = get_forward_context()
+        self.contexts.append((context.attn_metadata, context.dp_metadata))
+        return super().run_experts(payload, layer_experts)
 
-    runner._ffn_forward(dp_metadata_list={0: _dp(5)})
 
-    assert ("sync",) in runner.connector.events
+@pytest.mark.parametrize(
+    "handoff_capture", [False, True], ids=["dbo-order", "handoff-capture"]
+)
+def test_experts_run_inside_an_empty_forward_context(monkeypatch, handoff_capture):
+    """Every expert pass, in either layer order, sees an empty forward context.
+
+    Why: vLLM's Humming kernels read the forward context in ``apply`` and
+    assert when none is set; routing already ran on Attention, so it carries
+    no attention or DP metadata.
+    """
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: handoff_capture
+    )
+    connector = _ContextReadingConnector()
+    connector.combine_sm_handoff = handoff_capture
+    runner = _runner(connector)
+
+    runner._ffn_forward(dp_metadata_list={0: _dp(5), 1: _dp(3)})
+
+    assert connector.contexts == [(None, None)] * (len(MOE_LAYERS) * 2)
 
 
 @pytest.mark.parametrize(
