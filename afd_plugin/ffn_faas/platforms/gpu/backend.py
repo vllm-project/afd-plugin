@@ -22,9 +22,9 @@ from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.gpu.environment import GPUFFNEnvironment
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 from afd_plugin.ffn_faas.service import FFNService, ServicePhase
+from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
     GPUFFNRoutedExpertsModelRunner,
-    RoutedExpertsModel,
 )
 from afd_plugin.validation import validate_gpu_model_runner_v2_config
 
@@ -55,7 +55,7 @@ class DeepEPM2NFFNBackend:
         Runs on the host thread, in the order that lets a bad deployment fail
         before the expert weights are read:
 
-        1. build the F-only ``VllmConfig`` (AFD architecture, Triton MoE pin),
+        1. build the F-only ``VllmConfig`` (AFD architecture),
            which resolves ``--device-ids``, and admit the deployment with the
            Worker's GPU ModelRunnerV2 checks, which also resolve the CUDA
            graph policy; no device or weight is touched;
@@ -99,21 +99,18 @@ class DeepEPM2NFFNBackend:
             self.runner.load_model()
             model: RoutedExpertsModel = self.runner.get_model()
             self.model = model
+            assert self.runner.experts is not None
+            expert_ids = self.runner.experts.spec.expert_ids
             # vLLM's loader reports no per-expert progress; this rank's experts
             # are all loaded once it returns.
-            total_experts = sum(
-                len(self.runner.local_experts[layer_idx].expert_ids)
-                for layer_idx in self.runner.moe_layer_indices
-            )
+            total_experts = sum(len(ids) for ids in expert_ids.values())
             service.loading_progress(total_experts, total_experts)
             if not isinstance(model, torch.nn.Module):
                 raise TypeError(
                     f"FFN model must be a torch module, got {type(model).__name__}"
                 )
             parameter_bytes = parameter_storage_bytes(model)
-            local_expert_ids = self.runner.local_experts[
-                self.runner.moe_layer_indices[0]
-            ].expert_ids
+            local_expert_ids = expert_ids[self.runner.moe_layer_indices[0]]
             service.phase(
                 ServicePhase.CONNECTING,
                 model_loaded=True,

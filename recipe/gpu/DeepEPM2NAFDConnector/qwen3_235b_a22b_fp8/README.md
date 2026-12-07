@@ -23,6 +23,7 @@ prefill_decode_colocation/
 | `--max-model-len` | 4096 | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,12,16,24,32,48,64,96,128,192,256 | 8,16,32,64,96,128,192,256,384,512 |
 | `connector_extra_config` | `"payload_format": "fp8_block128_fp32"` | same |
+| FFN `--moe-backend` (`FFN_ARGS`) | `deep_gemm` | same |
 
 Common layouts:
 

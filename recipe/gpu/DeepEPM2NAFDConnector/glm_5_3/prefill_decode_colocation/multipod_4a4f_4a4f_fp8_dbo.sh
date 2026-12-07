@@ -15,6 +15,9 @@ LAYOUT=${LAYOUT:-4A4F,4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3}
 FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
 CONNECTOR_CONFIG='"payload_format": "fp8_block128_fp32"'   # FP8 payload
+# FFN only: its block-FP8 experts run vLLM's DeepGEMM grouped GEMMs (SM90).
+# A --moe-backend in FFN_ARGS overrides it.
+FFN_ARGS="--moe-backend deep_gemm ${FFN_ARGS:-}"
 MODE=${MODE:-graph}
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8,16,24,32,48,64,96,128}
 MAX_NUM_BATCHED_TOKENS=4096

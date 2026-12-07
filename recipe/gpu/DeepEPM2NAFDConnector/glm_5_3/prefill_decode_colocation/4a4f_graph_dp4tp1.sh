@@ -11,7 +11,9 @@ AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
 FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
-CONNECTOR_CONFIG='"expert_backend": "marlin"'   # MXFP4 experts, BF16 payload
+# MXFP4 experts on the BF16 payload: the FFN runs vLLM's W4A16 Marlin experts
+# kernel. A --moe-backend in FFN_ARGS overrides it.
+FFN_ARGS="--moe-backend marlin ${FFN_ARGS:-}"
 MODE=graph
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8,16,24,32,48,64}
 SERVE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --api-server-count 1

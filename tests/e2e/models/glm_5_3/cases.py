@@ -3,8 +3,8 @@
 """GLM-5.3 MXFP4xFP8 CUDA cases on one 8-GPU node; IDs only at import.
 
 The native baseline runs DP8 with expert parallelism; the AFD cases run
-DeepEP M2N 4A4F, the FFN executing the MXFP4 experts with vLLM's Marlin
-repack. Both use the Marlin MoE kernel, so the baseline is the control.
+DeepEP M2N 4A4F, the FFN running the MXFP4 experts on vLLM's Marlin experts
+kernel. Both use the Marlin MoE kernel, so the baseline is the control.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ GSM8K_SAMPLES = 50
 GSM8K_THRESHOLD = 0.85
 CAPTURE_SIZE = 16
 MAX_MODEL_LEN = 4096
+# --moe-backend=marlin: the baseline and the AFD FFN run the MXFP4 experts on
+# vLLM's W4A16 Marlin experts kernel (BF16 payload).
 COMMON_VLLM_ARGS = (
     f"--max-model-len={MAX_MODEL_LEN}",
     "--kv-cache-dtype=fp8",
@@ -38,8 +40,6 @@ COMMON_VLLM_ARGS = (
     "--enable-ep-weight-filter",
     "--api-server-count=1",
 )
-# The FFN reads vLLM's Marlin repack of the MXFP4 experts.
-M2N_EXTRA_CONFIG = (("expert_backend", "marlin"),)
 
 
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
@@ -61,12 +61,9 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         compute_gate_on_attention=not baseline,
         capture_size=CAPTURE_SIZE,
     )
-    deployment = (
+    if baseline:
         # The native baseline keeps vLLM's default prefill chunk.
-        replace(deployment, max_num_batched_tokens=None)
-        if baseline
-        else replace(deployment, connector_extra_config=M2N_EXTRA_CONFIG)
-    )
+        deployment = replace(deployment, max_num_batched_tokens=None)
     return Case(
         id=case_id,
         model="GLM-5.3",

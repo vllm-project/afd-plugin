@@ -23,8 +23,8 @@ The native vLLM control on the same node is
 
 | Checkpoint | Size | Routed experts on the FFN | Recipe |
 | --- | --- | --- | --- |
-| `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | MXFP4, `expert_backend: "marlin"` (W4A16 Marlin), BF16 payload; about 96 GB per FFN rank at 4 ranks | `4a4f_*` |
-| `zai-org/GLM-5.3` | 756 GB | block-128 FP8, DeepGEMM, FP8 payload; about 91 GB per FFN rank at 8 ranks | `multipod_4a4f_4a4f_fp8_graph.sh`, `multipod_4a4f_4a4f_fp8_dbo.sh` |
+| `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | MXFP4, FFN `--moe-backend marlin` (W4A16 Marlin), BF16 payload; about 96 GB per FFN rank at 4 ranks | `4a4f_*` |
+| `zai-org/GLM-5.3` | 756 GB | block-128 FP8, FFN `--moe-backend deep_gemm`, FP8 payload; about 91 GB per FFN rank at 8 ranks | `multipod_4a4f_4a4f_fp8_graph.sh`, `multipod_4a4f_4a4f_fp8_dbo.sh` |
 
 ## Defaults
 
@@ -45,11 +45,18 @@ The native vLLM control on the same node is
 - FFN ranks load the FFN-only `AFDGlmMoeDsaRoutedExperts`: the routed experts
   and routers of the 75 MoE layers, with no embedding, LM head, norms or
   attention.
-- The FFN pins `--moe-backend marlin` for MXFP4 experts (vLLM loads the
+- The FFN runs the experts kernel vLLM builds for its `--moe-backend` (the
+  recipes set it in `FFN_ARGS`). MXFP4 recipes use `marlin`: vLLM loads the
   compressed-tensors W4A8 experts with its MXFP4 method and repacks them for
-  Marlin). Marlin runs BF16 activations, as native vLLM does on Hopper, where
-  no MXFP4 MoE kernel takes the checkpoint's FP8 activations. Run the native
-  control with the same `--moe-backend marlin`.
+  its W4A16 Marlin kernel, which runs BF16 activations, as native vLLM does on
+  Hopper, where no MXFP4 MoE kernel takes the checkpoint's FP8 activations.
+  Run the native control with the same `--moe-backend marlin`. The FP8
+  recipes use `deep_gemm` (expert-major receive on Hopper).
+- GPU evidence for these recipes predates the move of the FFN to vLLM's
+  modular experts kernels; re-run the E2E harness before relying on them.
+- SM100 (GB200): the FP8 payload needs DeepGEMM's fp32 or power-of-two fp32
+  scales; with packed UE8M0 scales the FFN accepts only the BF16 payload, so
+  run the FP8 checkpoint with the default BF16 payload there.
 - The FP8 recipe needs DeepGEMM (see the connector guide). The MXFP4 recipes
   do not; leave vLLM's bundled DeepGEMM in place for the DSA indexer.
 - `vllm/vllm-openai:v0.34.0` ships an `nvidia-nccl-cu13` wheel that

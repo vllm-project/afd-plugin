@@ -439,7 +439,8 @@ class AFDGlmMoeDsaRoutedExperts(nn.Module):
 
     Builds only the native ``DeepseekV2MoE`` of each MoE layer at
     ``model.layers.<i>.mlp``, without shared experts. The MoE forward never
-    runs here; the connector reads the local expert parameter views directly.
+    runs here; the routed-experts runner binds each layer's vLLM modular
+    experts kernel (``FFNRoutedExperts``) and runs it on the received rows.
     No attention, indexer, dense MLP, norm, embedding or LM head is built.
     """
 

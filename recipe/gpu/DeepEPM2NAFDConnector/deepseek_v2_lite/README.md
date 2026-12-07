@@ -22,7 +22,7 @@ prefill_decode_colocation/
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64 |
-| Payload | BF16 (no `connector_extra_config`); the FFN runs DeepGEMM experts |
+| Payload | BF16 (no `connector_extra_config`); the FFN runs vLLM's Triton experts |
 
 These match the DeepSeek-V2-Lite DeepEP M2N E2E cases
 (`test_deepseek_v2_lite_deepep_m2n` in
