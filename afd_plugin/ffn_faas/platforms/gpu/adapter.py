@@ -125,7 +125,6 @@ class GPUDeepEPM2NAdapter:
             shutdown_timeout=settings.shutdown_timeout,
             backend_factory=partial(create_backend, settings, args),
             initial_status={
-                "payload_format": settings.payload_format,
                 "num_lanes": settings.num_lanes,
                 "graph_mode": settings.graph_mode,
                 "dbo": settings.dbo,
