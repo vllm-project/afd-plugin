@@ -24,7 +24,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import prod
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final
 
 import torch
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
@@ -67,6 +67,7 @@ from afd_plugin.connectors.metadata import (
     LayerExperts,
     RoutedRows,
 )
+from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -95,18 +96,6 @@ _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
 _MARLIN_QUANT_METHODS: Final = frozenset({"mxfp4", "gptq_marlin", "awq_marlin"})
 FP8_BLOCK_SIZE: Final = 128
 LEGACY_EXPERT_BACKEND_KEY: Final = "expert_backend"
-
-
-class RoutedExpertsModel(Protocol):
-    """What a routed-experts FFN reads from a model: MoE layers and their experts.
-
-    Implemented by the AFD CausalLM models the Worker path loads and by the
-    standalone FFN service's FFN-only model shells.
-    """
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]: ...
-
-    def get_routed_experts(self, layer_idx: int) -> RoutedExperts: ...
 
 
 def _auto_moe_backend(vllm_config: VllmConfig) -> str:
@@ -522,7 +511,6 @@ class FFNRoutedExperts:
 
 __all__ = [
     "FFNRoutedExperts",
-    "RoutedExpertsModel",
     "VALIDATED_EXPERTS",
     "select_ffn_moe_backend",
 ]

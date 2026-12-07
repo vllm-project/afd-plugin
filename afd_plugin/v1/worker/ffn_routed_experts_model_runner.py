@@ -16,10 +16,8 @@ from afd_plugin.connectors import (
     AFDRoutedExpertsConnector,
     AFDTransferContext,
 )
-from afd_plugin.model_executor.ffn.gpu.routed_experts import (
-    FFNRoutedExperts,
-    RoutedExpertsModel,
-)
+from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
+from afd_plugin.model_executor.ffn.gpu.routed_experts import FFNRoutedExperts
 from afd_plugin.v1.worker.cuda_graph import AFDCUDAGraphPolicy
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
 
