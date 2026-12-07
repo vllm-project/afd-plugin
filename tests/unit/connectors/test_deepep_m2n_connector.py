@@ -157,9 +157,8 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives the afdEP-comm transport, a BF16 payload, the
-    token-major receive and no deprecated expert backend, and survives
-    to_mapping/from_mapping unchanged.
+    """An empty config gives the afdEP-comm transport and a BF16 payload, and
+    survives to_mapping/from_mapping unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -167,9 +166,7 @@ def test_config_defaults_and_round_trip():
     config = DeepEPM2NConfig.from_mapping(None)
 
     assert config.transport == "afdep"
-    assert config.expert_backend is None
     assert config.payload_format == "bf16"
-    assert config.receive_layout == "token"
     assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
@@ -179,9 +176,10 @@ def test_config_defaults_and_round_trip():
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
         ({"transport": "nccl"}, "transport must be one of"),
-        ({"expert_backend": "cutlass"}, "expert_backend"),
+        # Removed: the error names what replaces them.
+        ({"expert_backend": "deepgemm"}, "expert_backend: select the FFN experts"),
+        ({"receive_layout": "expert"}, "receive_layout: the receive layout follows"),
         ({"payload_format": "fp4"}, "payload_format"),
-        ({"receive_layout": "rank"}, "receive_layout must be one of"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
         ({"num_lanes": 3}, "num_lanes"),
         ({"capacity_tokens_per_rank": 0}, "capacity_tokens_per_rank"),
@@ -570,7 +568,6 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
         ({(2, "transport"): "other"}, "disagree on transport"),
         ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
-        ({(3, "receive_layout"): "expert"}, "disagree on receive_layout"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
         ({(2, "sm"): [8, 0]}, "SM90 or newer"),
         # Protocol 1 ranks may still build a gloo control group.
@@ -1277,22 +1274,22 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     assert config["allow_hybrid_mode"] is True
 
 
-@pytest.mark.parametrize(
-    ("receive_layout", "do_expand"), [("token", False), ("expert", True)]
-)
-def test_receive_layout_selects_the_afdep_comm_receive(
-    monkeypatch, receive_layout, do_expand
+@pytest.mark.parametrize(("expert_alignment", "do_expand"), [(1, False), (128, True)])
+def test_agreed_expert_alignment_selects_the_afdep_comm_receive(
+    monkeypatch, expert_alignment, do_expand
 ):
-    """``receive_layout`` reaches afdEP-comm as DeepEP's ``do_expand``: token
-    rows for ``token``, rows grouped per expert for ``expert``.
+    """The expert group alignment agreed with the FFN's experts selects the
+    receive: rows grouped per expert (DeepEP's ``do_expand``) padded to it
+    when the experts read groups in place (above 1), else token rows.
 
     Why: every rank passes the same value to the collective dispatch, and the
-    connector reads the received rows in the layout it asked for.
+    FFN's experts kernel reads the received rows only in that layout.
     """
     monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
     monkeypatch.setattr(afdep_comm_module, "Lanes", FakeLanes)
     topology = M2NTopology(ffn_size=2, attn_size=2)
-    connector = _connector("ffn", 0, topology, {"receive_layout": receive_layout})
+    connector = _connector("ffn", 0, topology, {})
+    connector.expert_alignment = expert_alignment
     connector.transport_group = SimpleNamespace()
     connector.transport = plan_transport_layout(
         [RankPlacement(*topology.role(rank), "host:a") for rank in range(4)],
@@ -1305,6 +1302,7 @@ def test_receive_layout_selects_the_afdep_comm_receive(
     lanes = transport.build_lanes(connector._lane_build_context())
 
     assert lanes.config.kwargs["do_expand"] is do_expand
+    assert lanes.config.kwargs["expert_alignment"] == expert_alignment
 
 
 @pytest.mark.parametrize(
@@ -1607,32 +1605,37 @@ def test_single_lane_ffn_has_no_cross_stream_waits(monkeypatch):
     assert len([e for e in log if e[0] == "record"]) == 2 + 2
 
 
+GROUPED_ROWS_ALIGNMENT = 4
+GROUPED_ROWS_WEIGHTS = [0.5, 0.25, 7.0, 7.0, 1.0, 0.75, 0.125, 9.0]
+
+
 class _GroupedRowsLane(_FFNLane):
-    """Six received rows: slot 0 holds two, slot 1 none, slot 2 three, and
-    the last row is receive-buffer tail."""
+    """Eight received rows grouped per slot, groups starting at multiples of
+    four: slot 0 holds rows 0-1 (2-3 are alignment gap), slot 1 none, slot 2
+    rows 4-6, and row 7 is receive-buffer tail."""
 
     def worker_receive(self, *, bucket, read_host_counts):
         return SimpleNamespace(
-            recv_x=torch.randn(6, 4),
+            recv_x=torch.randn(8, 4),
             recv_scale=None,
             recv_topk_idx=None,
-            recv_topk_weights=torch.tensor([0.5, 0.25, 1.0, 0.75, 0.125, 9.0]),
-            recv_count_psum=torch.tensor([2, 2, 5], dtype=torch.int32),
+            recv_topk_weights=torch.tensor(GROUPED_ROWS_WEIGHTS),
+            recv_count_psum=torch.tensor([2, 4, 7], dtype=torch.int32),
             recv_counts_host=[],
-            handle=SimpleNamespace(recv_shape=(6, 4)),
+            handle=SimpleNamespace(recv_shape=(8, 4)),
         )
 
 
-def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypatch):
-    """Expert-major receive: the experts get every received row once with its
-    local slot, its routing weight and the per-slot counts; rows past the
-    last group are inactive.
+def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
+    """Expert-major receive (the FFN's experts asked for aligned groups): the
+    experts get the rows, scales and weights as received plus the group ends
+    and alignment, and no slot ids (``RoutedRows.route_ids`` derives them).
 
-    Why: the transport groups rows per local expert and reports only the
-    prefix sum; a wrong slot or weight changes every token's MoE output.
+    Why: DeepGEMM's grouped GEMM reads this layout in place; building slot
+    ids or counts per layer is the per-row work this layout removes.
     """
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
-    connector.token_major = False
+    connector.expert_alignment = GROUPED_ROWS_ALIGNMENT
     connector.lanes = [_GroupedRowsLane()]
     seen = []
     payload = connector.recv_attn_output(0)
@@ -1641,80 +1644,12 @@ def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypat
 
     (rows,) = seen
     assert rows.x is payload.hidden_states
-    assert rows.x_scale is None
-    assert rows.topk_ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1]
-    assert rows.topk_weights.view(-1).tolist() == [0.5, 0.25, 1.0, 0.75, 0.125, 9.0]
-    assert rows.expert_counts.tolist() == [2, 0, 3]
-    assert tuple(out.shape) == (6, 4)
-
-
-def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
-    """Expert-major receive with a negotiated group alignment: the experts get
-    the rows, scales and weights as received plus the group ends and
-    alignment, and no slot ids (``RoutedRows.route_ids`` derives them).
-
-    Why: DeepGEMM's grouped GEMM reads this layout in place; building slot
-    ids or counts per layer is the per-row work this layout removes.
-    """
-    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
-    connector.token_major = False
-    connector.expert_alignment = 128
-    connector.lanes = [_GroupedRowsLane()]
-    seen = []
-    payload = connector.recv_attn_output(0)
-
-    connector.run_experts(payload, lambda rows, out: seen.append(rows))
-
-    (rows,) = seen
-    assert rows.x is payload.hidden_states
     assert rows.topk_ids is None and rows.top_k == 1
-    assert rows.topk_weights.view(-1).tolist() == [0.5, 0.25, 1.0, 0.75, 0.125, 9.0]
-    assert rows.expert_ends.tolist() == [2, 2, 5]
-    assert rows.expert_alignment == 128
+    assert rows.topk_weights.view(-1).tolist() == GROUPED_ROWS_WEIGHTS
+    assert rows.expert_ends.tolist() == [2, 4, 7]
+    assert rows.expert_alignment == GROUPED_ROWS_ALIGNMENT
     assert rows.expert_counts is None
-
-
-def test_expert_major_alignment_comes_from_the_ffn_experts_not_the_config():
-    """Before the post-load handshake an expert-major FP8 connector packs
-    groups back to back; only the FFN experts' ExpertsSpec raises it.
-
-    Why: a kernel that cannot read aligned groups in place (Triton, SM100
-    DeepGEMM) must keep running expert-major FP8 rows through vLLM's apply.
-    """
-    connector = _connector(
-        "ffn",
-        0,
-        M2NTopology(ffn_size=2, attn_size=3),
-        {"receive_layout": "expert", "payload_format": "fp8_block128_fp32"},
-    )
-
-    assert connector.expert_alignment == 1
-
-
-def test_ffn_fp8_expert_major_receive_reserves_aligned_groups():
-    """Expert-major rows with a negotiated 128-row group alignment
-    (DeepGEMM's M alignment): the largest receive adds the padding of every
-    group.
-
-    Why: the experts reserve their workspaces for this bound once.
-    """
-    topology = M2NTopology(ffn_size=2, attn_size=3)
-    connector = _connector(
-        "ffn",
-        0,
-        topology,
-        {"receive_layout": "expert", "payload_format": "fp8_block128_fp32"},
-    )
-    connector._initialized = True
-    connector.capacity_tokens_per_rank = 64
-    connector.expert_alignment = 128
-    experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
-
-    rows, top_k = connector.max_received_rows
-
-    live = 3 * 64 * min(M2N_TOP_K, experts_per_rank)
-    assert top_k == 1 and rows % 128 == 0
-    assert live + 127 * experts_per_rank <= rows < live + 128 * (experts_per_rank + 1)
+    assert tuple(out.shape) == (8, 4)
 
 
 class _TokenRowsLane(_FFNLane):
@@ -1775,28 +1710,37 @@ def test_ffn_token_major_receive_without_ids_fails(monkeypatch):
         connector.run_experts(payload, lambda rows, out: None)
 
 
-@pytest.mark.parametrize("receive_layout", ["token", "expert"])
-def test_ffn_reports_the_largest_receive(receive_layout):
+@pytest.mark.parametrize("expert_alignment", [1, 128], ids=["token", "expert"])
+def test_ffn_reports_the_largest_receive(expert_alignment):
     """Each Attention rank sends at most its capacity of tokens, each once to
-    this rank: token-major, one row per token with top_k routes; expert-major,
-    one row per (token, local expert), at most min(top_k, experts per FFN
-    rank) rows per token, one route each.
+    this rank. Token-major (alignment 1): one row per token with top_k
+    routes. Expert-major (experts that read groups aligned to 128 rows): one
+    row per (token, local expert), at most min(top_k, experts per FFN rank)
+    rows per token, one route each, plus the padding of every group, rounded
+    up to the alignment.
 
     Why: the experts reserve their workspaces for this bound once; a replay
     that received more rows would have no workspace.
     """
     topology = M2NTopology(ffn_size=2, attn_size=3)
-    connector = _connector("ffn", 0, topology, {"receive_layout": receive_layout})
+    connector = _connector("ffn", 0, topology, {})
     connector._initialized = True
     connector.capacity_tokens_per_rank = 64
+    connector.expert_alignment = expert_alignment
     experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
 
-    expected = (
-        (3 * 64, M2N_TOP_K)
-        if receive_layout == "token"
-        else (3 * 64 * min(M2N_TOP_K, experts_per_rank), 1)
+    rows, top_k = connector.max_received_rows
+
+    if expert_alignment == 1:
+        assert (rows, top_k) == (3 * 64, M2N_TOP_K)
+        return
+    live = 3 * 64 * min(M2N_TOP_K, experts_per_rank)
+    assert top_k == 1 and rows % expert_alignment == 0
+    assert (
+        live + (expert_alignment - 1) * experts_per_rank
+        <= rows
+        < live + expert_alignment * (experts_per_rank + 1)
     )
-    assert connector.max_received_rows == expected
 
 
 @pytest.mark.parametrize(

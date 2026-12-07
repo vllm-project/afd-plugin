@@ -24,8 +24,7 @@ if TYPE_CHECKING:
 
 # The connector imports its transport's library lazily, so a missing package
 # would otherwise fail only after 27 GiB of experts were read; the preflight
-# imports it before loading weights. ``select_ffn_moe_backend`` (build_config)
-# does the same for DeepGEMM when the experts run on it.
+# imports it before loading weights.
 # Set by torchrun: rendezvous in its workers join the agent's TCP store.
 TORCHELASTIC_AGENT_STORE_ENV = "TORCHELASTIC_USE_AGENT_STORE"
 # vLLM's GPU Worker gives DBO two workspace slots.
@@ -102,18 +101,13 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         ``EngineArgs.from_cli_args`` and ``create_engine_config`` (with the
         AFD plugin's config patches, which accept DBO without a DeepEP
         all2all backend), then
-        re-asserts the ``external_launcher`` executor, swaps in the
+        re-asserts the ``external_launcher`` executor and swaps in the
         AFD architecture that ``AFDFFNWorker.init_device``
-        selects for this connector, and selects vLLM's MoE backend as
-        ``AFDFFNWorker._make_model_runner`` does. The selection must happen
-        before any FusedMoE is constructed: FusedMoE picks its experts kernel
-        and weight layout at construction, and the FFN runs that kernel.
+        selects for this connector. ``--moe-backend`` reaches vLLM as given;
+        the routed runner's ``load_model`` keeps the experts kernels modular.
         """
         from vllm.engine.arg_utils import EngineArgs
 
-        from afd_plugin.model_executor.ffn.gpu.routed_experts import (
-            select_ffn_moe_backend,
-        )
         from afd_plugin.model_executor.models.model_utils import get_afd_model_config
 
         config = EngineArgs.from_cli_args(args).create_engine_config()
@@ -125,7 +119,6 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
             device_type="cuda",
             routed_experts_connector=True,
         )
-        select_ffn_moe_backend(config, self.settings.connector_extra_config)
         return config
 
     def initialize_compute(self, config: VllmConfig) -> None:

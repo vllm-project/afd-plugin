@@ -740,6 +740,46 @@ def test_ffn_runner_cuda_graph_miss_falls_back_to_eager():
     ]
 
 
+def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
+    """A weight reload drops the CUDA graphs captured before it: a step
+    Attention replays then runs eagerly on the reloaded weights.
+
+    Why: captured graphs hold the old weights' and experts' workspace
+    addresses, which the reload may free; a replay would read freed memory.
+    """
+    model = _FakeModel()
+    runner = _runner_with_connector_and_model(model)
+    runner.use_cuda_graph = True
+    runner.load_config = SimpleNamespace()
+    runner.model_config = SimpleNamespace()
+    graph = _FakeGraph()
+    dp_metadata = {0: _FakeDPMetadata([1])}
+    runner._cuda_graphs = {make_ffn_graph_key(dp_metadata): {"graph": graph}}
+    reloaded = []
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "get_model_loader",
+        lambda load_config: SimpleNamespace(
+            load_weights=lambda model, model_config: reloaded.append(model)
+        ),
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+    metadata = _metadata()
+    runner.connector.attn_outputs.append(_payload("hidden", metadata))
+
+    runner.reload_weights()
+    runner.execute_model(dp_metadata_list=dp_metadata, is_graph_replaying=True)
+
+    assert reloaded == [model]
+    assert graph.replay_count == 0
+    assert graph.reset_count == 1
+    assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
+
+
 def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
     runner = _runner_with_connector_and_model(_FakeModel())
     runner.prof = _StepProfiler()

@@ -9,7 +9,6 @@ import json
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
@@ -440,11 +439,6 @@ is CUDA-graph capturable once its workspaces are reserved.
 BF16_PAYLOAD_FORMAT = "bf16"
 # FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
-# Deprecated DeepEP M2N ``expert_backend`` values -> the ``--moe-backend``
-# the FFN's experts run on, while that flag is ``auto``.
-LEGACY_EXPERT_BACKENDS: Mapping[str, str] = MappingProxyType(
-    {"deepgemm": "deep_gemm", "fused_experts": "triton"}
-)
 
 
 @dataclass(frozen=True)
@@ -688,7 +682,6 @@ __all__ = [
     "ExpertsSpec",
     "FP8_BLOCK128_PAYLOAD_FORMAT",
     "FP8_DTYPE",
-    "LEGACY_EXPERT_BACKENDS",
     "LayerExperts",
     "RoutedRows",
     "decode_control_payload",

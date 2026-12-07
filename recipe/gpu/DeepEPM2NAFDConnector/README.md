@@ -133,9 +133,13 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN keeps vLLM's default `--moe-backend auto`, which the plugin
-  resolves to a validated experts kernel: `triton` for BF16 checkpoints,
-  `deep_gemm` for block-FP8 checkpoints (`triton` without DeepGEMM).
+- `--moe-backend` reaches vLLM unchanged, and the FFN asks vLLM for a
+  modular experts kernel. BF16 recipes keep vLLM's default `auto` (Triton on
+  Hopper); the block-FP8 recipes set `--moe-backend deep_gemm` in the FFN's
+  `FFN_ARGS` (never in `SERVE_ARGS`: Attention builds unquantized remote
+  experts, which vLLM's `deep_gemm` rejects). On Hopper, DeepGEMM also gives
+  the expert-major receive the connector picks by itself; the FFN logs the
+  kernel and the layout at startup.
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the

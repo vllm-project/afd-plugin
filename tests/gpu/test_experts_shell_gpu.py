@@ -52,7 +52,7 @@ from afd_plugin.model_executor.ffn.experts_shell import (  # noqa: E402
     AFDFFNExpertsModel,
 )
 from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
-    select_ffn_moe_backend,
+    decomposed_routed_experts,
 )
 from afd_plugin.model_executor.models.deepseek_v2 import (  # noqa: E402
     AFDDeepseekV2ForCausalLM,
@@ -457,7 +457,6 @@ def _load_ffn_model(
     routed_experts_connector: bool,
 ) -> nn.Module:
     load_vllm_config = _build_ffn_vllm_config(model_dir)
-    select_ffn_moe_backend(load_vllm_config)
     afd_model_config = get_afd_model_config(
         load_vllm_config.model_config,
         device_type="cuda",
@@ -465,7 +464,8 @@ def _load_ffn_model(
     )
     load_vllm_config.model_config = afd_model_config
     loader = DefaultModelLoader(load_vllm_config.load_config)
-    with set_current_vllm_config(load_vllm_config):
+    # As the routed-experts FFN runner loads: modular experts kernels only.
+    with set_current_vllm_config(load_vllm_config), decomposed_routed_experts():
         return loader.load_model(
             vllm_config=load_vllm_config,
             model_config=afd_model_config,
@@ -556,7 +556,6 @@ def _run_experts_shell_parity(model_dir: str, case: ParityCase) -> None:
     register_afd()
 
     base_vllm_config = _build_ffn_vllm_config(model_dir)
-    select_ffn_moe_backend(base_vllm_config)
 
     device = torch.device("cuda", PARITY_RANK)
     torch.cuda.set_device(device)

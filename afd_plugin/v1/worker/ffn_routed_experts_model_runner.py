@@ -17,7 +17,10 @@ from afd_plugin.connectors import (
     AFDTransferContext,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
-from afd_plugin.model_executor.ffn.gpu.routed_experts import FFNRoutedExperts
+from afd_plugin.model_executor.ffn.gpu.routed_experts import (
+    FFNRoutedExperts,
+    decomposed_routed_experts,
+)
 from afd_plugin.v1.worker.cuda_graph import AFDCUDAGraphPolicy
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
 
@@ -93,9 +96,13 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
     def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
         """Load with the native loader, then bind each MoE layer's experts.
 
-        Runs again on ``reload_weights``, whose parameters replace the old ones.
+        vLLM builds every MoE layer with a modular experts kernel
+        (``decomposed_routed_experts``), whatever the model, since the FFN
+        runs that kernel on the rows Attention routed. Runs again on
+        ``reload_weights``, whose parameters replace the old ones.
         """
-        super().load_model(load_dummy_weights=load_dummy_weights, **kwargs)
+        with decomposed_routed_experts():
+            super().load_model(load_dummy_weights=load_dummy_weights, **kwargs)
         self._bind_experts(self.get_model())
 
     def _bind_experts(self, model: RoutedExpertsModel) -> None:

@@ -176,10 +176,8 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   name a model family.
 - `GPUFFNEnvironment` selects the GPU, preflights the transport, builds
   the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
-  DP = F ranks, TP 1, EP), selects
-  the FFN model (below), selects a validated vLLM MoE backend
-  (`select_ffn_moe_backend`, which also fails early when `deep_gemm` is not
-  supported) before any FusedMoE is built, and creates the F-only world through vLLM's
+  DP = F ranks, TP 1, EP; `--moe-backend` passes through unchanged),
+  selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
   and DeepSeek-V2 use the shared `AFDFFNExpertsModel` FFN-only shell
@@ -216,9 +214,9 @@ completes its release when Attention shuts down too. See the
 
 GPU and NPU FFN runners are independent, connector-driven owners. The CUDA
 FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the connector class
-is an `AFDRoutedExpertsConnector`, and selects a validated vLLM MoE backend
-(`select_ffn_moe_backend`; `auto` resolves per checkpoint, unvalidated
-backends are rejected) before the model is built. Ascend
+is an `AFDRoutedExpertsConnector`; `--moe-backend` reaches vLLM unchanged,
+and that runner keeps the experts kernels modular while it builds the model
+(see [Routed-experts forward](#routed-experts-forward)). Ascend
 selects the synchronous, Async or Mega runner in the FFN worker from the connector, with no
 MRV1 inheritance or fallback. Native model loading owns weight materialization and
 quantization postprocessing. The runner explicitly initializes Ascend MC2
@@ -539,32 +537,38 @@ then aggregated for each FFN rank.
 
 `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
 routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
-runner skips the DP metadata setup above and sets an empty forward context,
-which vLLM's Humming kernels read.
+runner skips the forward-context and DP metadata setup above.
 
-Before the load, the worker (or the standalone FFN service) calls
-`select_ffn_moe_backend`, which sets `--moe-backend` to a backend whose kernel
-the runner has validated: `auto` resolves to `triton` for BF16, `deep_gemm`
-for block FP8 (`triton` without DeepGEMM) and `marlin` for weight-only 4-bit
-experts; `humming` runs only when named, and other backends fail before any
-weight loads. The connector's
-deprecated `expert_backend` key maps to a backend while the flag is `auto`.
+`--moe-backend` reaches vLLM as the user set it. The runner builds the
+model inside `decomposed_routed_experts()`, which registers
+`DecomposedRoutedExperts` as vLLM's out-of-tree replacement for
+`RoutedExperts` (a `PluggableLayer`) for the duration of the load. Every
+MoE layer any model builds, through `FusedMoEFactory` or directly, then
+sets `FusedMoEConfig.require_decomposed_backend` before vLLM's MoE oracle
+picks its kernel, so `auto` is vLLM's own choice among modular kernels and
+an explicit monolithic backend fails with vLLM's error, before any weight
+loads. No model or builder needs a hook, including models added later. The
+FFN needs a modular kernel because Attention already routed the rows: a
+monolithic kernel fuses the router.
 
 After the native loader runs, the runner binds every MoE layer's experts
 kernel (`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`):
 the modular `FusedMoEExpertsModular` vLLM built and processed the weights
-for, failing closed on monolithic or unvalidated kernels. It passes the
+for, still failing closed on a monolithic kernel or none. Any modular
+kernel runs; the runner logs which one each layer binds. It passes the
 experts' `ExpertsSpec` and the MoE layer indices to the connector's collective
 `init_afd_connector()`, then reserves the kernels' workspaces for the
 connector's `max_received_rows`, once, shared by every layer and micro-batch,
 so CUDA-graph capture never allocates them. When every layer is block-FP8
-DeepGEMM with plain SiLU on SM90, the spec asks for DeepGEMM's M alignment
-(128): with `receive_layout: expert` the transport then starts each expert's
-rows at that alignment and the experts run vLLM's grouped DeepGEMM on the
-receive buffer in place (GEMM, SiLU-mul with FP8 requant, GEMM, the routing
+DeepGEMM with plain SiLU on SM90 (fp32 scales, every weight dimension a
+multiple of 128), the spec asks for DeepGEMM's M alignment (128): the
+connector then selects the expert-major receive (nothing configures it),
+the transport starts each expert's rows at that alignment, and the experts
+run vLLM's grouped DeepGEMM on the receive buffer in place, with DeepGEMM's
+process-wide M alignment pinned to the agreed one (GEMM, SiLU-mul with FP8 requant, GEMM, the routing
 weight folded into the second GEMM's fp32 input scales) instead of
 `DeepGemmExperts.apply`'s permute and gather. Other kernels ask for no
-alignment and run `apply`. This path is temporary until the supported vLLM
+alignment, get the token-major receive and run `apply`. This path is temporary until the supported vLLM
 takes producer expert ends in `DeepGemmExperts.apply` (vLLM PR 71667). For each MoE layer and stage, in
 Attention's order, it receives the routed rows, runs
 `connector.run_experts(payload, experts.layer(i))`, which calls vLLM's kernel

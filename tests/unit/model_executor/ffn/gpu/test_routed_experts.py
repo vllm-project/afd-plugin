@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """CPU tests for the routed-experts FFN executor on vLLM's modular kernels.
 
-vLLM's GPU kernels are replaced by a CPU kernel that implements the same
-``FusedMoEExpertsModular`` contract; GPU parity with the real kernels is in
+vLLM's GPU kernels are replaced by CPU kernels that implement the same
+``FusedMoEExpertsModular`` contract, and DeepGEMM's grouped entry points by
+``tests.unit.fakes.deep_gemm``; GPU parity with the real kernels is in
 ``tests/gpu``.
 """
 
@@ -16,8 +17,12 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.model_executor.custom_op import op_registry_oot  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (  # noqa: E402
+    DeepGemmExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (  # noqa: E402
     HummingExpertsBase,
@@ -26,16 +31,30 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import (  # noqa: E402
+    RoutedExperts,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (  # noqa: E402
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.quantization.fp8 import Fp8Config  # noqa: E402
+from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT  # noqa: E402
 
 from afd_plugin.connectors.metadata import RoutedRows  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu import routed_experts  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
+    DecomposedRoutedExperts,
     FFNRoutedExperts,
-    select_ffn_moe_backend,
+    decomposed_routed_experts,
+)
+from tests.unit.fakes.deep_gemm import (  # noqa: E402
+    DEEP_GEMM_M_ALIGNMENT,
+    CPUDeepGemm,
+    group_row_ranges,
+)
+from tests.unit.fakes.weights import (  # noqa: E402
+    dequantize_fp8_block128,
+    dequantize_fp8_rows,
+    quantize_fp8_block128,
 )
 
 HIDDEN = 8
@@ -45,6 +64,10 @@ NUM_LOCAL_EXPERTS = 3
 EXPERT_MAP = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
 NUM_EXPERTS = len(EXPERT_MAP)
 MOE_LAYER = 1
+FP8 = torch.float8_e4m3fn
+FP8_BLOCK = 128
+FP8_HIDDEN = 128
+FP8_INTERMEDIATE = 128
 
 
 class CPUExperts(FusedMoEExpertsModular):
@@ -166,8 +189,7 @@ def _model(layer):
 
 
 @pytest.fixture
-def cpu_experts(monkeypatch):
-    monkeypatch.setattr(routed_experts, "VALIDATED_EXPERTS", {"triton": (CPUExperts,)})
+def cpu_experts():
     layer = _routed_experts(_cpu_experts())
     experts = FFNRoutedExperts(_model(layer))
     experts.reserve(max_rows=8, top_k=2)
@@ -205,7 +227,8 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
     cpu_experts, topk_ids, weighted
 ):
     """``experts(rows, out)`` writes each row's routing-weighted sum over its
-    active local experts; ``-1`` routes contribute nothing.
+    active local experts; ``-1`` routes contribute nothing. The kernel is on
+    no list: any modular kernel vLLM builds runs.
 
     Why: this is the result the connector's combine sends back to Attention;
     a wrong slot remap or a lost weight changes every token's MoE output.
@@ -233,7 +256,7 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
     ids) on a kernel that cannot read them in place run through ``apply`` with
     the slot ids the groups imply; alignment gaps and tail rows stay inactive.
 
-    Why: expert-major receive must keep working on every validated kernel,
+    Why: ``RoutedRows`` from any connector must run on every modular kernel,
     not only DeepGEMM on SM90.
     """
     experts, layer = cpu_experts
@@ -255,9 +278,6 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
 
     active = (ids >= 0).view(-1)
     torch.testing.assert_close(out[active], _reference(explicit, layer)[active])
-
-
-FP8_HIDDEN = 256
 
 
 class RecordingFP8Experts(CPUExperts):
@@ -285,7 +305,26 @@ class RecordingFP8Experts(CPUExperts):
         output.zero_()
 
 
-def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
+def _fp8_input_config(**overrides):
+    return SimpleNamespace(
+        **{
+            "quant_dtype": FP8,
+            "weight_quant_dtype": FP8,
+            "block_shape": [FP8_BLOCK, FP8_BLOCK],
+            "per_act_token_quant": False,
+            "a1_scale": None,
+            "a2_scale": None,
+            "w1_scale": None,
+            "w2_scale": None,
+            "gemm1_clamp_limit": None,
+            "gemm1_alpha": None,
+            "gemm1_beta": None,
+            **overrides,
+        }
+    )
+
+
+def test_fp8_rows_reach_the_kernel_with_row_major_scales():
     """FP8 rows whose scales arrive MN-major (as DeepEP returns them) reach
     the kernel with the same scales laid out row-major.
 
@@ -293,25 +332,15 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
     the transport's MN-major scales it mixed up the groups and every FP8
     token came out garbage (GSM8K 0.0 on Qwen3-30B-A3B-FP8 over DeepEP M2N).
     """
-    monkeypatch.setattr(
-        routed_experts, "VALIDATED_EXPERTS", {"deep_gemm": (RecordingFP8Experts,)}
-    )
     kernel = object.__new__(RecordingFP8Experts)
-    kernel.quant_config = SimpleNamespace(
-        quant_dtype=torch.float8_e4m3fn,
-        weight_quant_dtype=torch.float8_e4m3fn,
-        block_shape=[128, 128],
-        per_act_token_quant=False,
-        a1_scale=None,
-        a2_scale=None,
-    )
+    kernel.quant_config = _fp8_input_config()
     kernel.inputs = []
     experts = FFNRoutedExperts(_model(_routed_experts(kernel, hidden=FP8_HIDDEN)))
     experts.reserve(max_rows=8, top_k=1)
-    num_rows, groups = 4, FP8_HIDDEN // 128
+    num_rows, groups = 4, FP8_HIDDEN // FP8_BLOCK
     mn_major_scale = torch.rand(groups, num_rows).t()
     rows = RoutedRows(
-        x=torch.zeros(num_rows, FP8_HIDDEN).to(torch.float8_e4m3fn),
+        x=torch.zeros(num_rows, FP8_HIDDEN).to(FP8),
         x_scale=mn_major_scale,
         topk_ids=torch.tensor([[0], [1], [2], [-1]], dtype=torch.int32),
         topk_weights=None,
@@ -359,9 +388,7 @@ class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
     [NUM_EXPERTS, NUM_LOCAL_EXPERTS],
     ids=["experts-on-other-ranks", "every-expert-local"],
 )
-def test_humming_takes_fp8_rows_with_inactive_ids_and_no_expert_map(
-    monkeypatch, num_experts
-):
+def test_humming_takes_fp8_rows_with_inactive_ids_and_no_expert_map(num_experts):
     """A Humming kernel gets FP8 rows with -1 for inactive routes, no expert
     map, and the model's expert count.
 
@@ -369,9 +396,6 @@ def test_humming_takes_fp8_rows_with_inactive_ids_and_no_expert_map(
     2 FFN ranks, failed on the first FP8 row), and vLLM's permute places
     negative ids after the local experts without a map.
     """
-    monkeypatch.setattr(
-        routed_experts, "VALIDATED_EXPERTS", {"humming": (RecordingHummingExperts,)}
-    )
     kernel = object.__new__(RecordingHummingExperts)
     kernel.quant_config = SimpleNamespace(
         quant_dtype=torch.float8_e4m3fn,
@@ -421,87 +445,394 @@ def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
     assert experts.spec.expert_ids == {MOE_LAYER: (3, 4, 5)}
     assert experts.spec.payload_formats == frozenset({"bf16"})
     assert experts.spec.fp8_scale_pow2 is False
-    # No in-place grouped path: expert-major groups are packed back to back.
+    # No in-place grouped path: the connector delivers token-major rows.
     assert experts.spec.expert_alignment == 1
     descriptor = experts.spec.descriptor[str(MOE_LAYER)]
     assert descriptor["experts"].endswith("CPUExperts")
     assert descriptor["reads_grouped_rows"] is False
 
 
-@pytest.mark.parametrize("monolithic", [False, True])
-def test_binding_rejects_kernels_that_are_not_validated(monkeypatch, monolithic):
-    """An unvalidated or monolithic kernel fails at startup, naming the
-    validated --moe-backend values.
+@pytest.mark.parametrize("moe_kernel", ["monolithic", "none"])
+def test_binding_rejects_a_layer_without_a_modular_kernel(moe_kernel):
+    """A monolithic kernel (router and experts fused) or none at all fails
+    at startup, naming --moe-backend.
 
-    Why: an unvalidated kernel may read the received rows wrongly and serve
-    wrong tokens without an error.
+    Why: the FFN runs the layer's modular kernel on rows Attention already
+    routed; a monolithic kernel would route them again.
     """
-    monkeypatch.setattr(
-        routed_experts,
-        "VALIDATED_EXPERTS",
-        {"triton": () if not monolithic else (CPUExperts,)},
-    )
-    layer = _routed_experts(_cpu_experts(), monolithic=monolithic)
+    layer = _routed_experts(_cpu_experts(), monolithic=moe_kernel == "monolithic")
+    if moe_kernel == "none":
+        layer.quant_method.moe_kernel = None
 
     with pytest.raises(RuntimeError, match="moe-backend"):
         FFNRoutedExperts(_model(layer))
 
 
-def _vllm_config(moe_backend, quant_config=None):
-    return SimpleNamespace(
-        kernel_config=SimpleNamespace(moe_backend=moe_backend),
-        quant_config=quant_config,
+# -- The decomposed RoutedExperts hook (every model) -------------------------
+
+
+@pytest.fixture
+def recorded_routed_experts(monkeypatch):
+    """vLLM's RoutedExperts constructor, recording the class built and the
+    flag the MoE oracle reads when the constructor picks the kernel."""
+    built = []
+
+    def record(self, layer_name, params_dtype, moe_config, *args, **kwargs):
+        built.append((type(self), moe_config.require_decomposed_backend))
+
+    monkeypatch.setattr(RoutedExperts, "__init__", record)
+    return built
+
+
+def _build_routed_experts():
+    config = SimpleNamespace(require_decomposed_backend=False)
+    RoutedExperts("model.layers.0.mlp.experts", torch.bfloat16, config, None, None)
+
+
+def test_every_routed_experts_built_meanwhile_asks_for_a_modular_kernel(
+    recorded_routed_experts,
+):
+    """While ``decomposed_routed_experts`` is active, constructing vLLM's
+    ``RoutedExperts`` (as every model does, through ``FusedMoEFactory`` or
+    directly) builds ``DecomposedRoutedExperts``, whose config asks vLLM's
+    oracle for a modular kernel before the constructor picks one. Outside
+    it, ``RoutedExperts`` is vLLM's own again.
+
+    Why: without the flag vLLM's ``auto`` may pick a monolithic kernel the
+    FFN cannot run, found only after the full weight load; a per-model hook
+    would miss models added later.
+    """
+    with decomposed_routed_experts():
+        _build_routed_experts()
+    _build_routed_experts()
+
+    assert recorded_routed_experts == [
+        (DecomposedRoutedExperts, True),
+        (RoutedExperts, False),
+    ]
+
+
+def test_decomposed_routed_experts_refuses_to_override_another_replacement(
+    monkeypatch,
+):
+    """Why: another plugin's RoutedExperts replacement would silently drop
+    either its own behavior or the modular-kernel guarantee."""
+
+    class OtherRoutedExperts(RoutedExperts):
+        pass
+
+    monkeypatch.setitem(op_registry_oot, RoutedExperts.__name__, OtherRoutedExperts)
+
+    with (
+        pytest.raises(RuntimeError, match="already replaced"),
+        decomposed_routed_experts(),
+    ):
+        pass
+    assert op_registry_oot[RoutedExperts.__name__] is OtherRoutedExperts
+
+
+# -- The grouped DeepGEMM path (T1, T2) --------------------------------------
+
+
+class CPUDeepGemmExperts(DeepGemmExperts):
+    """vLLM's DeepGEMM experts class on block-128 FP8 weights, with a CPU
+    ``apply`` over the dequantized FP8 rows that records that it ran."""
+
+    def finalize_weight_and_reduce_impl(self):
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_shapes(self, m, n, k, topk, global_e, local_e, meta, activation):
+        return (m, topk, n), (m, topk, n), (m, k)
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        self.calls.append("apply")
+        x = dequantize_fp8_rows(hidden_states, a1q_scale)
+        w13 = dequantize_fp8_block128(w1, self.w1_scale)
+        w2 = dequantize_fp8_block128(w2, self.w2_scale)
+        output.zero_()
+        for row in range(x.shape[0]):
+            for k in range(topk_ids.shape[1]):
+                expert = int(expert_map[topk_ids[row, k]])
+                if expert >= 0:
+                    output[row] += topk_weights[row, k] * _expert(
+                        x[row], w13[expert], w2[expert]
+                    )
+
+
+def _fp8_weights(generator, n, k, *, quantized=True):
+    w = torch.randn(NUM_LOCAL_EXPERTS, n, k, generator=generator) / k**0.5
+    if not quantized:
+        return w.to(torch.bfloat16), None
+    if n % FP8_BLOCK or k % FP8_BLOCK:
+        scale_shape = (NUM_LOCAL_EXPERTS, -(-n // FP8_BLOCK), -(-k // FP8_BLOCK))
+        return w.to(FP8), torch.ones(scale_shape)
+    return quantize_fp8_block128(w)
+
+
+def _fp8_layer(
+    *,
+    kernel_cls=CPUDeepGemmExperts,
+    hidden=FP8_HIDDEN,
+    intermediate=FP8_INTERMEDIATE,
+    activation=MoEActivation.SILU,
+    quantized=True,
+    **quant_overrides,
+):
+    """A block-FP8 MoE layer bound to ``kernel_cls``, as vLLM builds it."""
+    generator = torch.Generator().manual_seed(0)
+    w13, w13_scale = _fp8_weights(
+        generator, 2 * intermediate, hidden, quantized=quantized
     )
+    w2, w2_scale = _fp8_weights(generator, hidden, intermediate, quantized=quantized)
+    kernel = object.__new__(kernel_cls)
+    kernel.quant_config = _fp8_input_config(
+        w1_scale=w13_scale, w2_scale=w2_scale, **quant_overrides
+    )
+    kernel.calls = kernel.inputs = []
+    layer = _routed_experts(kernel, hidden=hidden)
+    layer.activation = activation
+    layer.w13_weight, layer.w2_weight = w13, w2
+    return layer
 
 
-def _block_fp8():
-    return Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+def _grouped_reference(layer, x, weights, ranges):
+    """fp32 output of each live row: its routing weight times its expert."""
+    fused = layer.quant_method.moe_kernel.fused_experts
+    w13 = dequantize_fp8_block128(layer.w13_weight, fused.w1_scale)
+    w2 = dequantize_fp8_block128(layer.w2_weight, fused.w2_scale)
+    out = torch.zeros(x.shape[0], x.shape[1])
+    for expert, rows in enumerate(ranges):
+        for row in rows:
+            out[row] = weights[row, 0] * _expert(x[row], w13[expert], w2[expert])
+    return out
+
+
+def _live_mask(num_rows, ranges):
+    live = torch.zeros(num_rows, dtype=torch.bool)
+    for rows in ranges:
+        live[rows.start : rows.stop] = True
+    return live
+
+
+# Groups starting at multiples of 128 rows (DeepGEMM's M alignment).
+GROUP_LAYOUTS = {
+    # Slot 0 empty, slot 1 rows 0-4, slot 2 empty: its aligned start (128)
+    # is past its end (5).
+    "empty-first-and-last": ([0, 5, 5], 128),
+    # Slot 0 rows 0-2, slot 1 empty, slot 2 rows 128-132; the rest is gap
+    # and receive-buffer tail.
+    "empty-middle": ([3, 3, 133], 256),
+}
+
+
+def _grouped_rows(ends, num_rows, *, wire, garbage):
+    """Grouped rows on the given wire, with garbage in gap and tail rows."""
+    generator = torch.Generator().manual_seed(1)
+    ranges = group_row_ranges(torch.tensor(ends), DEEP_GEMM_M_ALIGNMENT)
+    live = _live_mask(num_rows, ranges)
+    x = torch.randn(num_rows, FP8_HIDDEN, generator=generator)
+    x[~live] = garbage
+    weights = torch.rand(num_rows, 1, generator=generator)
+    if wire == "bf16":
+        x_wire, x_scale, x_value = x.to(torch.bfloat16), None, x.to(torch.bfloat16)
+    else:
+        x_wire = x.clamp(-400, 400).to(FP8)
+        x_scale = torch.ones(FP8_HIDDEN // FP8_BLOCK, num_rows).t()
+        x_value = x_wire
+    rows = RoutedRows(
+        x=x_wire,
+        x_scale=x_scale,
+        topk_ids=None,
+        topk_weights=weights,
+        expert_ends=torch.tensor(ends, dtype=torch.int32),
+        expert_alignment=DEEP_GEMM_M_ALIGNMENT,
+    )
+    return rows, x_value.float(), ranges
+
+
+@pytest.fixture
+def deep_gemm(monkeypatch):
+    fake = CPUDeepGemm()
+    fake.install(monkeypatch, routed_experts)
+    return fake
+
+
+def _grouped_experts(layer, max_rows=256):
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=max_rows, top_k=1)
+    return experts
+
+
+@pytest.mark.parametrize("layout", GROUP_LAYOUTS, ids=list(GROUP_LAYOUTS))
+@pytest.mark.parametrize(
+    ("wire", "ue8m0"),
+    [("fp8", False), ("bf16", False), ("bf16", True)],
+    ids=["fp8-wire", "bf16-wire", "bf16-wire-ue8m0"],
+)
+def test_grouped_rows_run_in_place_with_the_routing_weight_folded(
+    monkeypatch, layout, wire, ue8m0
+):
+    """Rows grouped per expert, groups aligned to 128 rows, run through
+    DeepGEMM's grouped GEMMs in place (no ``apply``): each live row is its
+    routing weight times its expert's output, whatever the gap and tail rows
+    hold, including empty groups at the start, the middle and the end. The
+    BF16 wire is quantized as vLLM's prepare step would for DeepGEMM
+    (MN-major scales, UE8M0 rounding as DeepGEMM uses it).
+
+    Why: this is the FP8 decode path; the weight is folded into the second
+    GEMM's input scales, so a wrong fold, group start or quantization recipe
+    changes every token's MoE output without an error.
+    """
+    deep_gemm = CPUDeepGemm(ue8m0=ue8m0)
+    deep_gemm.install(monkeypatch, routed_experts)
+    layer = _fp8_layer()
+    experts = _grouped_experts(layer)
+    ends, num_rows = GROUP_LAYOUTS[layout]
+    rows, x, ranges = _grouped_rows(ends, num_rows, wire=wire, garbage=1e4)
+    out = torch.full((num_rows, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    assert experts.spec.expert_alignment == DEEP_GEMM_M_ALIGNMENT
+    assert deep_gemm.calls == ["grouped_gemm", "silu_mul", "grouped_gemm"]
+    live = _live_mask(num_rows, ranges)
+    expected = _grouped_reference(layer, x, rows.topk_weights, ranges)
+    torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
+    if wire == "bf16":
+        assert deep_gemm.quantize_kwargs == [
+            {"column_major_scales": True, "use_ue8m0": ue8m0}
+        ]
+
+
+def test_grouped_rows_use_the_agreed_alignment_whatever_deepgemm_was_left_at(
+    deep_gemm,
+):
+    """The grouped GEMMs run with DeepGEMM's M alignment set to the agreed
+    group alignment, even if other code left the process-wide value
+    elsewhere, and the previous value is restored afterwards.
+
+    Why: DeepGEMM finds each group's first row from that process-wide value;
+    a mismatch with the transport's padding reads the wrong expert (an
+    illegal memory access under CUDA-graph replay).
+    """
+    layer = _fp8_layer()
+    experts = _grouped_experts(layer)
+    rows, x, ranges = _grouped_rows([3, 3, 133], 256, wire="fp8", garbage=0.0)
+    out = torch.full((256, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
+    deep_gemm.alignment = 64
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    live = _live_mask(256, ranges)
+    expected = _grouped_reference(layer, x, rows.topk_weights, ranges)
+    torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
+    assert deep_gemm.alignment == 64
 
 
 @pytest.mark.parametrize(
-    ("quant_config", "deep_gemm", "expected"),
+    ("ends", "num_rows", "alignment", "weighted"),
     [
-        (None, True, "triton"),
-        (_block_fp8, True, "deep_gemm"),
-        (_block_fp8, False, "triton"),
+        ([3, 3, 133], 192, 128, True),
+        ([3, 3, 67], 128, 64, True),
+        ([3, 3, 133], 256, 128, False),
     ],
-    ids=["bf16", "block-fp8", "block-fp8-without-deepgemm"],
+    ids=["rows-not-whole-blocks", "other-alignment", "unweighted"],
 )
-def test_auto_moe_backend_resolves_to_a_validated_backend(
-    monkeypatch, quant_config, deep_gemm, expected
+def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
+    deep_gemm, ends, num_rows, alignment, weighted
 ):
-    """Why: vLLM's own ``auto`` can pick a monolithic FlashInfer kernel the
-    FFN rejects only after a full weight load."""
-    monkeypatch.setattr(routed_experts, "is_deep_gemm_supported", lambda: deep_gemm)
-    vllm_config = _vllm_config(
-        "auto", quant_config() if quant_config is not None else None
+    """Grouped rows the in-place path cannot take (row count not a multiple
+    of 128, a group alignment other than the agreed one, no routing weights)
+    run through the kernel's ``apply`` with the ids the groups imply.
+
+    Why: the grouped activation kernel takes whole 128-row blocks and the
+    weight fold needs weights; such rows must still give the right output.
+    """
+    layer = _fp8_layer()
+    experts = _grouped_experts(layer)
+    ranges = group_row_ranges(torch.tensor(ends), alignment)
+    x = torch.randn(num_rows, FP8_HIDDEN).to(FP8)
+    weights = torch.rand(num_rows, 1)
+    rows = RoutedRows(
+        x=x,
+        x_scale=torch.ones(num_rows, FP8_HIDDEN // FP8_BLOCK),
+        topk_ids=None,
+        topk_weights=weights if weighted else None,
+        expert_ends=torch.tensor(ends, dtype=torch.int32),
+        expert_alignment=alignment,
     )
+    out = torch.full((num_rows, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
 
-    assert select_ffn_moe_backend(vllm_config) == expected
-    assert vllm_config.kernel_config.moe_backend == expected
+    experts.layer(MOE_LAYER)(rows, out)
 
-
-def test_explicit_unvalidated_moe_backend_fails_before_load():
-    with pytest.raises(RuntimeError, match="not validated"):
-        select_ffn_moe_backend(_vllm_config("flashinfer_cutlass"))
+    assert deep_gemm.calls == []
+    assert layer.quant_method.moe_kernel.fused_experts.calls == ["apply"]
+    live = _live_mask(num_rows, ranges)
+    reference_weights = weights if weighted else torch.ones(num_rows, 1)
+    expected = _grouped_reference(layer, x.float(), reference_weights, ranges)
+    torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize(
-    ("configured", "legacy", "expected"),
+    ("layer_overrides", "device", "reads_grouped"),
     [
-        ("auto", "fused_experts", "triton"),
-        ("auto", "deepgemm", "deep_gemm"),
-        ("triton", "deepgemm", "triton"),
+        ({}, {}, True),
+        ({}, {"scale_format": "UE8M0"}, False),
+        ({}, {"capability_family": 100}, False),
+        ({"gemm1_clamp_limit": 7.0}, {}, False),
+        ({"activation": MoEActivation.GELU}, {}, False),
+        ({"intermediate": 64}, {}, False),
+        ({"hidden": 192}, {}, False),
+        ({"kernel_cls": RecordingFP8Experts}, {}, False),
+        ({"quantized": False}, {}, False),
+    ],
+    ids=[
+        "deepgemm-sm90",
+        "ue8m0-packed-scales",
+        "sm100",
+        "clamped-gate",
+        "not-silu",
+        "intermediate-not-aligned",
+        "hidden-not-aligned",
+        "not-deepgemm",
+        "bf16-weights",
     ],
 )
-def test_deprecated_expert_backend_maps_only_while_moe_backend_is_auto(
-    monkeypatch, configured, legacy, expected
+def test_layers_ask_for_aligned_groups_only_where_the_grouped_gemm_applies(
+    monkeypatch, layer_overrides, device, reads_grouped
 ):
-    """Why: existing recipes set ``expert_backend``; an explicit
-    ``--moe-backend`` is the newer, engine-wide choice and wins."""
-    monkeypatch.setattr(routed_experts, "is_deep_gemm_supported", lambda: True)
-    vllm_config = _vllm_config(configured)
+    """The experts ask the connector for groups aligned to DeepGEMM's M
+    alignment (the expert-major receive) only for a DeepGEMM kernel on
+    block-128 FP8 weights with plain SiLU, fp32 scales on SM90 and every
+    weight dimension a multiple of the alignment; otherwise for none (the
+    token-major receive).
 
-    selected = select_ffn_moe_backend(vllm_config, {"expert_backend": legacy})
+    Why: the grouped path runs vLLM's grouped kernels directly; on any other
+    kernel, scale recipe or shape it would compute garbage or fault (the
+    activation kernel asserts whole 128-column blocks of the intermediate).
+    """
+    if "scale_format" in device:
+        device = {"scale_format": DeepGemmQuantScaleFMT[device["scale_format"]]}
+    CPUDeepGemm(**device).install(monkeypatch, routed_experts)
 
-    assert selected == expected
+    experts = FFNRoutedExperts(_model(_fp8_layer(**layer_overrides)))
+
+    expected = DEEP_GEMM_M_ALIGNMENT if reads_grouped else 1
+    assert experts.spec.expert_alignment == expected
