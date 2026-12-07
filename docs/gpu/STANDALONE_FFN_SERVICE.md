@@ -158,7 +158,8 @@ port; each rank prints its address at start).
 - `/status`: phase, `loaded_experts`/`total_experts` (this rank's experts over
   all layers; vLLM's loader reports no per-expert progress, so both values are
   reported together after loading), `parameter_bytes`, `local_expert_first`/
-  `local_expert_last`, `m2n_paired`, `attn_tp_size`,
+  `local_expert_last`, `payload_format` (as the connector parsed it, from the
+  end of loading), `m2n_paired`, `attn_tp_size`,
   `capacity_tokens_per_rank`, `num_buckets`, `network_hybrid`,
   `compute_ep_world_size`, `num_lanes`, `graph_mode`, `dbo` and
   `completed_batches` (one per control payload, including warmup, capture
