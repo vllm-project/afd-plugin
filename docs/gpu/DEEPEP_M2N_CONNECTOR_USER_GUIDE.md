@@ -254,7 +254,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. Block FP8: `deep_gemm`, which gives the expert-major receive on Hopper (`auto` may pick FlashInfer CUTLASS instead). BF16: `auto` (Triton) or `triton`; vLLM rejects `deep_gemm`. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8) and DeepGEMM (block FP8). |
+| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. Block FP8: `deep_gemm`, which gives the expert-major receive on Hopper. On Hopper, `auto` picks FlashInfer CUTLASS, which takes only BF16 input, so the FP8 payload fails the handshake. BF16: `auto` (Triton) or `triton`; vLLM rejects `deep_gemm`. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8) and DeepGEMM (block FP8). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
