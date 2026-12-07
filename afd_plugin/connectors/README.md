@@ -17,8 +17,10 @@ AFD connector implementations are grouped by backend:
       The connector hands the received rows (`RoutedRows`) to the FFN's
       experts in `model_executor/ffn/gpu/routed_experts.py`, which run
       vLLM's experts kernels.
-    - `async_nvshmem/`: NVSHMEM symmetric window and CUDA transport building
-      blocks (backed by the opt-in `_C_gpu_async` extension under `csrc/gpu/`).
+    - `async_nvshmem/`: NVSHMEM symmetric window, CUDA transport building
+      blocks, and the staged `GpuAsyncAFDConnector` implementation
+      (`connector.py`, backed by the opt-in `_C_gpu_async` extension under
+      `csrc/gpu/`; not yet wired into `AFDConnectorFactory`).
 - `npu/`: NPU-only connector implementations. `CAMP2pAFDConnector` is implemented
   by `afd_plugin.connectors.npu.camp2p`, `CAMAsyncAFDConnector` is implemented
   by `afd_plugin.connectors.npu.async_cam`, and `CAMAsyncMegaAFDConnector` (A5)
