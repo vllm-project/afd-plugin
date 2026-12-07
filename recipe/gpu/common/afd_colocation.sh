@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #
 # Shared launcher of the GPU prefill_decode_colocation recipes: placement
-# (LAYOUT/POD -> devices and DP flags), the AFD config and the two `vllm serve`
-# processes. A recipe sets the variables below, sources this file and calls
-# afd_colocation_serve "$@". See recipe/gpu/common/README.md.
+# (LAYOUT/POD -> devices and DP flags), the AFD config, the Attention
+# `vllm serve` and the FFN. The FFN runs as the standalone FFN service under
+# torchrun (FFN_LAUNCH=faas, the DeepEPM2NAFDConnector default) or as
+# `vllm serve` (FFN_LAUNCH=worker). A recipe sets the variables below, sources
+# this file and calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
 #
 # Set by the recipe:
 #   MODEL_PATH, AFD_CONNECTOR, LAYOUT   model, connector class, default layout
@@ -12,18 +14,26 @@
 #                                       CUDAGRAPH_CAPTURE_SIZES) or eager
 #   SERVE_ARGS                          array of model/tuning flags, both roles
 #   CONNECTOR_CONFIG                    optional connector_extra_config members
-# Run settings (environment): POD, ATTN_TP, FFN_TP, VLLM_ARGS, ATTN_ARGS,
-#   FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
-#   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, AFD_DRY_RUN.
+#   FFN_LAUNCH                          optional; worker where the service
+#                                       cannot run the recipe (FP8)
+# Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
+#   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
+#   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
 
 ATTN_PORT=18000 FFN_PORT=18001 AFD_PORT=6239 ATTN_DP_RPC_PORT=13345 FFN_DP_RPC_PORT=13355
+# The FFN service's torchrun (F-only) world meets next to the AFD rendezvous.
+FFN_MASTER_PORT=$((AFD_PORT + 1))
+# A stopping FFN service releases its DeepEP lanes together with Attention's
+# workers; without a shutdown timeout vLLM kills those workers at once.
+ATTN_SHUTDOWN_TIMEOUT_S=10
 
-# role_dp TP DP_HOST DP_RPC_PORT <ranks per pod>... -> TOTAL and this pod's DP
-# flags in DP. A role spread over pods is led by its first pod; the others run
-# headless from their start rank (the leader must omit it, or vLLM selects
-# hybrid load balancing and rejects the headless peers).
+# role_dp TP DP_HOST DP_RPC_PORT <ranks per pod>... -> TOTAL, this pod's DP
+# flags in DP, and in NODES and NODE_RANK the role's pod count and this pod's
+# index among them. A role spread over pods is led by its first pod; the
+# others run headless from their start rank (the leader must omit it, or vLLM
+# selects hybrid load balancing and rejects the headless peers).
 role_dp() {
-    local tp=$1 host=$2 port=$3 i pods=0 start=0 lead=-1
+    local tp=$1 host=$2 port=$3 i pods=0 start=0 lead=-1 before=0
     shift 3
     local n=("$@")
     TOTAL=0
@@ -31,9 +41,10 @@ role_dp() {
         ((n[i])) || continue
         ((n[i] % tp)) && { echo "TP $tp does not divide ${n[i]} ranks on pod $i" >&2; exit 1; }
         ((lead < 0)) && lead=$i
-        ((i < K)) && start=$((start + n[i]))
+        ((i < K)) && start=$((start + n[i])) before=$((before + 1))
         pods=$((pods + 1)) TOTAL=$((TOTAL + n[i]))
     done
+    NODES=$pods NODE_RANK=$before
     DP=(--tensor-parallel-size "$tp" --data-parallel-size $((TOTAL / tp)))
     ((pods > 1)) && DP+=(--data-parallel-size-local $((n[K] / tp))
         --data-parallel-address "$host" --data-parallel-rpc-port "$port")
@@ -50,15 +61,15 @@ afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
 JSON
 }
 
-# launch LOG FIRST_GPU NUM_GPUS <vllm serve args>...
+# launch LOG FIRST_GPU NUM_GPUS <command>...
 launch() {
     local log=$1 devices
     devices=$(seq "$2" $(($2 + $3 - 1)) | paste -sd, -)
     shift 3
     if [[ -n ${AFD_DRY_RUN:-} ]]; then
-        echo "CUDA_VISIBLE_DEVICES=$devices vllm serve $(printf '%q ' "$@")> $log"
+        echo "CUDA_VISIBLE_DEVICES=$devices $(printf '%q ' "$@")> $log"
     else
-        CUDA_VISIBLE_DEVICES=$devices vllm serve "$@" > "$log" 2>&1 &
+        CUDA_VISIBLE_DEVICES=$devices "$@" > "$log" 2>&1 &
     fi
 }
 
@@ -77,6 +88,21 @@ afd_colocation_serve() {
     # P2P routes on the FFN and takes no connector_extra_config.
     [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
     [[ -n $CONNECTOR_CONFIG ]] && CONNECTOR_CONFIG=", \"connector_extra_config\": {${CONNECTOR_CONFIG}}"
+
+    # The FFN service runs DeepEPM2NAFDConnector at FFN TP 1, so that is its
+    # default; any other connector keeps `vllm serve`.
+    local default_launch=worker
+    [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector ]] && default_launch=faas
+    FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
+    case $FFN_LAUNCH in
+        worker) ;;
+        faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector ]] || ((${FFN_TP:-1} != 1)); then
+                  echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector and" \
+                       "FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
+                  exit 1
+              fi ;;
+        *) echo "FFN_LAUNCH must be faas or worker, got '$FFN_LAUNCH'" >&2; exit 1 ;;
+    esac
 
     IFS=, read -ra PODS <<<"$LAYOUT"
     K=${POD:-AFD_0} && K=${K#AFD_}
@@ -97,20 +123,40 @@ afd_colocation_serve() {
         export PYTHONPATH=${AFD_REPO:-$PWD}${PYTHONPATH:+:$PYTHONPATH}
     fi
 
-    role_dp "${FFN_TP:-1}" "${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-dp-service}}" "$FFN_DP_RPC_PORT" "${NUM_F[@]}"
-    FFN_DP=("${DP[@]}") NUM_FFN=$TOTAL
+    local ffn_host=${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-dp-service}}
+    role_dp "${FFN_TP:-1}" "$ffn_host" "$FFN_DP_RPC_PORT" "${NUM_F[@]}"
+    FFN_DP=("${DP[@]}") NUM_FFN=$TOTAL FFN_NODES=$NODES FFN_NODE_RANK=$NODE_RANK
     role_dp "${ATTN_TP:-1}" "${ATTN_HEAD_HOST:-${HEAD_HOST:-vllm-attn-dp-service}}" "$ATTN_DP_RPC_PORT" "${NUM_A[@]}"
     ATTN_DP=("${DP[@]}") NUM_ATTN=$TOTAL
 
     # The roles can finish loading minutes apart, hence the 3600 s timeouts.
-    COMMON=(--enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600
-            "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}" --host "${SERVE_HOST:-127.0.0.1}")
+    ENGINE=(--enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600
+            "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}")
+    COMMON=("${ENGINE[@]}" --host "${SERVE_HOST:-127.0.0.1}")
 
     # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
-    local F=${NUM_F[K]} A=${NUM_A[K]}
-    ((F)) && launch ffn.log 0 "$F" "$MODEL_PATH" --additional-config "$(afd_json ffn)" \
-        "${COMMON[@]}" "${FFN_DP[@]}" "${ARGS[@]}" "${FFN_EXTRA[@]}" --port "$FFN_PORT"
-    ((A)) && launch attn.log "$F" "$A" "$MODEL_PATH" --additional-config "$(afd_json attention)" \
-        "${COMMON[@]}" "${ATTN_DP[@]}" "${ARGS[@]}" "${ATTN_EXTRA[@]}" --port "$ATTN_PORT"
+    local F=${NUM_F[K]} A=${NUM_A[K]} master=127.0.0.1
+    ATTN_STOP=()
+    if [[ $FFN_LAUNCH == faas ]]; then
+        ATTN_STOP=(--shutdown-timeout "$ATTN_SHUTDOWN_TIMEOUT_S")
+        # One torchrun node per pod with FFN GPUs; node 0 is the FFN head. The
+        # service parses vLLM's engine flags and serves its management API
+        # (/status, /ready, /health, /stop) on FFN_PORT + local rank. It stays
+        # on loopback unless FFN_STATUS_HOST opts in: SERVE_HOST opens the API
+        # servers to clients, and /stop stops the FFN.
+        ((FFN_NODES > 1)) && master=$ffn_host
+        FFN_CMD=(torchrun --nproc-per-node="$F" --nnodes="$FFN_NODES" --node-rank="$FFN_NODE_RANK"
+                 --master-addr="$master" --master-port="$FFN_MASTER_PORT"
+                 -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-deepep-m2n
+                 --additional-config "$(afd_json ffn)" "${ENGINE[@]}"
+                 --status-host "${FFN_STATUS_HOST:-127.0.0.1}" --tensor-parallel-size 1
+                 --data-parallel-size "$NUM_FFN" "${ARGS[@]}" "${FFN_EXTRA[@]}" --status-port "$FFN_PORT")
+    else
+        FFN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json ffn)"
+                 "${COMMON[@]}" "${FFN_DP[@]}" "${ARGS[@]}" "${FFN_EXTRA[@]}" --port "$FFN_PORT")
+    fi
+    ((F)) && launch ffn.log 0 "$F" "${FFN_CMD[@]}"
+    ((A)) && launch attn.log "$F" "$A" vllm serve "$MODEL_PATH" --additional-config "$(afd_json attention)" \
+        "${COMMON[@]}" "${ATTN_STOP[@]}" "${ATTN_DP[@]}" "${ARGS[@]}" "${ATTN_EXTRA[@]}" --port "$ATTN_PORT"
     wait
 }
