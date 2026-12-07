@@ -4,7 +4,7 @@
 
 from collections.abc import Iterable
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -26,10 +26,12 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-from afd_plugin.model_executor.models.model_utils import reject_unsupported_features
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from afd_plugin.model_executor.models.model_utils import (
+    AFDModelHooks,
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRoutedExpertsModelHooks,
+    reject_unsupported_features,
+)
 
 _NO_ROLES: frozenset[str] = frozenset()
 
@@ -305,7 +307,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
         "inputs_embeds": 0,
     }
 )
-class AFDQwen3_5Model(native.Qwen3_5Model):  # noqa: N801
+class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa: N801
     """Native Qwen model lifecycle with AFD role-aware decoder layers."""
 
     fall_back_to_pt_during_load = False
@@ -382,22 +384,12 @@ class AFDQwen3_5Model(native.Qwen3_5Model):  # noqa: N801
         # ### PATCH END
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(hidden_states)
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(range(self.start_layer, self.end_layer))
 
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """FFN only: the vLLM module holding one MoE layer's local experts."""
-        return self.layers[layer_idx].mlp.experts.routed_experts
-
 
 class AFDQwen3_5MoeForCausalLM(  # noqa: N801
+    AFDRoutedExpertsCausalLMHooks,
     native.Qwen3_5MoeForCausalLM,
 ):
     """Text-generation shell that owns the role-aware native Qwen model."""
@@ -464,21 +456,9 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
         )
         self.set_moe_parameters()
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.model.get_routed_experts(layer_idx)
-
 
 class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
+    AFDRoutedExpertsCausalLMHooks,
     native.Qwen3_5MoeForConditionalGeneration,
 ):
     """Qwen3.5/3.6 checkpoint wrapper for text-only AFD execution."""
@@ -561,18 +541,8 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         )
         self.set_moe_parameters()
 
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        return self.language_model.compute_ffn_output(hidden_states, layer_idx)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.language_model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.language_model.get_routed_experts(layer_idx)
+    def afd_inner_model(self) -> AFDModelHooks:
+        return self.language_model.afd_inner_model()
 
     # Patch reason: native loading allocates every Qwen checkpoint path locally.
     # Patch functionality: filter checkpoint paths to the owning AFD role.
