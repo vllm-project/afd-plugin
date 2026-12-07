@@ -222,7 +222,8 @@ python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py
 Defaults: API ports `19280`/`19281`, AFD port `6455`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_E2E_API_PORT`, `AFD_NPU_DSV4_E2E_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`). Build the 910C
-operators before running. For qualification runs, retain `git rev-parse HEAD`,
+operators before running. For operator-level round-trip numerical checks, see
+[operator checks](operators/README.md). For qualification runs, retain `git rev-parse HEAD`,
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
 

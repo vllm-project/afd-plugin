@@ -11,8 +11,13 @@ for A3 validation.
 Recipes are organized by hardware backend, connector, and model:
 
 - Hardware backend: `gpu` or `npu`.
-- Connector: the exact connector class name, such as `P2pNcclAFDConnector`,
-  `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector`, or `CAMAsyncAFDConnector`.
+- Connector: the exact connector class name, such as
+  [`P2pNcclAFDConnector`](gpu/P2pNcclAFDConnector/README.md),
+  [`DeepEPM2NAFDConnector`](gpu/DeepEPM2NAFDConnector/README.md),
+  `CAMP2pAFDConnector`, or `CAMAsyncAFDConnector`.
+- Shared GPU helpers: [`gpu/common/`](gpu/common/README.md) (shared colocation
+  launcher) and `gpu/baseline/` (vanilla vLLM benchmark baseline scripts; see
+  [decode-only benchmark](../tools/benchmarks/README.md)).
 - Model: the model family or variant in lowercase snake case, such as
   `deepseek_v2_lite` or `deepseek_v4_flash`.
 
@@ -26,7 +31,7 @@ Recipes are organized by hardware backend, connector, and model:
 | GPU (SM90+ for `DeepEPM2NAFDConnector`) | `DeepEPM2NAFDConnector` | Qwen3-235B-A22B-FP8 | Prefill / decode; decode-only benchmark | FP8-payload 2A2F eager, graph and DBO recipes, plus two-pod 4A1F DBO; H200-class FFN GPUs | [Graph, eager, DBO](gpu/DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3-30B-A3B | Prefill / decode; decode-only benchmark | 2A2F graph recipe with the DeepEP M2N recipe's settings, for connector comparison | [Graph](gpu/P2pNcclAFDConnector/qwen3_30b_a3b/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3-235B-A22B-FP8 | Prefill / decode; decode-only benchmark | 2A2F graph recipe with the DeepEP M2N recipe's settings, for connector comparison | [Graph](gpu/P2pNcclAFDConnector/qwen3_235b_a22b_fp8/README.md) |
-| GPU | `P2pNcclAFDConnector` | Qwen3.5-122B-A10B-FP8 | Decode | Three-pod graph recipe (`2A0F,2A0F,0A2F`); other layouts remain configurable through `LAYOUT` | [Graph](gpu/P2pNcclAFDConnector/qwen3_5_122b_a10b_fp8/prefill_decode_colocation/multipod_2a_2a_2f_graph.sh) |
+| GPU | `P2pNcclAFDConnector` | Qwen3.5-122B-A10B-FP8 | Decode | Three-pod graph recipe (`2A0F,2A0F,0A2F`); other layouts remain configurable through `LAYOUT` | [Graph](gpu/P2pNcclAFDConnector/qwen3_5_122b_a10b_fp8/README.md) |
 | Ascend NPU | `CAMAsyncAFDConnector` | DeepSeek-V4-Flash W4A8/W8A8 DSpark | Separate P / decode, or colocated | vLLM 0.34.0 recipe with layered FFN eager/FULL. A3 upgrade evidence covers W4A8 PD with target and draft decode graphs. See the recipe for earlier W4A8/W8A8 evidence and its limits. | [DSpark A/F](npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md) |
 
 Open the model-level README before running a recipe. It documents the required
