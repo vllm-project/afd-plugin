@@ -18,7 +18,8 @@ and DBO path.
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |
 
-The routed experts must divide evenly across the F ranks.
+The routed experts must divide evenly across the F ranks. One F rank, which
+holds every expert, also works; the DeepSeek-V2-Lite 2P1A1F recipes run one.
 
 ### Models
 
