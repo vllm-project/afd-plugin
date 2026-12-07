@@ -9,7 +9,7 @@ only; prefill/decode disaggregation recipes are out of scope -- see
 Every such recipe states its `MODEL_PATH`, default `LAYOUT`, mode, and serve
 flags, then sources the shared launcher,
 `recipe/gpu/common/afd_colocation.sh`. Treat the launcher as the execution
-contract: do not reconstruct or parse its `vllm serve` commands to determine
+contract: do not reconstruct or parse its role commands to determine
 Kubernetes resources.
 
 ## Model
@@ -62,10 +62,14 @@ lib_port() {
 }
 
 CLIENT_PORT="$(lib_port ATTN_PORT)"
+FFN_PORT="$(lib_port FFN_PORT)"
 AFD_CONNECTOR_PORT="$(lib_port AFD_PORT)"
 ATTN_DP_RPC_PORT="$(lib_port ATTN_DP_RPC_PORT)"
 FFN_DP_RPC_PORT="$(lib_port FFN_DP_RPC_PORT)"
 ```
+
+`FFN_PORT` is where the FFN service's local rank 0 answers `/ready`, the
+pod's FFN startup check under the launcher's default `FFN_LAUNCH=faas`.
 
 ## Other deployment values
 
