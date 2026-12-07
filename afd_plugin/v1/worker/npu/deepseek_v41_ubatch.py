@@ -23,9 +23,6 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
-from afd_plugin.model_executor.models.npu.deepseek_v41_state import (
-    AFDDeepseekV41ReplayState,
-)
 from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
 
@@ -121,7 +118,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 layers.row_buffers = [
                     replacements.get(id(buf), buf) for buf in layers.row_buffers
                 ]
-                stage.decoder_replay_state = AFDDeepseekV41ReplayState(
+                stage.decoder_replay_state = type(parent.decoder_replay_state)(
                     self.vllm_config, layers, self.device
                 )
                 stage.decoder_replay_state.keeps_rows = (

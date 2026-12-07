@@ -119,20 +119,13 @@ def _checkpoint_weight_roles(
             if tail[0] == "gate":
                 return _BOTH_ROLES
         return _FFN_ROLES
-    if mega:
-        # Every remaining decoder-layer weight follows the native Attention forward.
-        return _ATTENTION_ROLES
     if stage in (
         "attn_norm",
         "ffn_norm",
         "input_layernorm",
         "post_attention_layernorm",
-    ):
-        return _BOTH_ROLES
-    if stage.startswith("hc_"):
-        # Hyper-connection state surrounds both stages and is required by both
-        # role-local model instances.
-        return _BOTH_ROLES
+    ) or stage.startswith("hc_"):
+        return _ATTENTION_ROLES if mega else _BOTH_ROLES
     raise RuntimeError(f"unclassified DeepSeek-V4.1 checkpoint weight: {name}")
 
 
@@ -475,6 +468,7 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
         config = native.normalize_deepseek_v41_config(
             vllm_config.model_config.hf_config
         )
+        # ### PATCH START: native Mega Attention with stage-local decoder replay
         _validate_supported_config(vllm_config, afd_config, config)
         self.vllm_config = vllm_config
         self.afd_config = afd_config
@@ -500,6 +494,7 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
                     )
             return
         nn.Module.__init__(self)
+        # ### PATCH END: native Mega Attention with stage-local decoder replay
         quant_config = vllm_config.quant_config
         self.config = config
         # ### PATCH START: FFN role never builds Engram tables
@@ -730,9 +725,11 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
         # ### PATCH END: Attention-only Engram hash state
         self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
+        # ### PATCH START: disable decoder replay outside Mega Attention
         self.decoder_replay_start = self.end_layer
         self.decoder_replay_layers = None
         self.decoder_replay_layer_name = None
+        # ### PATCH END: disable decoder replay outside Mega Attention
 
     def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
         # Mega routes on Attention using this batch's token IDs. The native

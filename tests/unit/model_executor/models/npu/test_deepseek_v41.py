@@ -192,12 +192,13 @@ def test_vision_router_bias_stays_on_the_ffn_role(_checkpoint_weight_roles) -> N
     ) == frozenset({"ffn"})
 
 
-def test_unclassified_layer_paths_are_rejected(_checkpoint_weight_roles) -> None:
+@pytest.mark.parametrize("mega", [False, True])
+def test_unclassified_layer_paths_are_rejected(_checkpoint_weight_roles, mega) -> None:
     with pytest.raises(
         RuntimeError,
         match="unclassified DeepSeek-V4.1 checkpoint weight",
     ):
-        _checkpoint_weight_roles("model.layers.0.unexpected.weight")
+        _checkpoint_weight_roles("model.layers.0.unexpected.weight", mega=mega)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])

@@ -126,10 +126,13 @@ def create_engine_config(
 # NPU platform normalization sees the real backend, including cached Ascend
 # config revalidation, so SP graph filtering cannot observe temporary DeepEP.
 # Install Ascend patches before fresh child-process validation, even in eager mode.
+# V4.1 Mega Attention validates Engram against a single-batch config. For eager
+# text-only DBO it filters the native PCP and multimodal DBO rejection reasons.
 # Expansion exception: upstream VllmConfig.__post_init__ is a large validation
-# pipeline; keep narrow original-function delegation so this patch only owns
-# the AFD backend validation bypass.
-# Removal plan: remove when vLLM accepts connector-owned ubatching.
+# pipeline; delegate to it with the overrides scoped to this validation call.
+# Removal plan: remove the backend bypass when vLLM accepts connector-owned
+# ubatching, and the V4.1 overrides when upstream validates Engram and text-only
+# PCP with DBO natively.
 # Signature: matches upstream; no added parameters.
 def __post_init__(self):
     """Verify configs are valid & consistent with each other."""
@@ -139,6 +142,7 @@ def __post_init__(self):
     is_afd_npu = _apply_afd_npu_config_patches(self)
     # ### PATCH END: AFD child-process Ascend config ordering
 
+    # ### PATCH START: V4.1 Mega Engram and text-only DBO revalidation
     with ExitStack() as stack:
         if (
             is_afd_npu
@@ -162,7 +166,6 @@ def __post_init__(self):
             self._resolve_and_verify_engram_config = resolve_engram
             stack.callback(delattr, self, "_resolve_and_verify_engram_config")
 
-            # ### PATCH START: V4.1 text-only Mega DBO admission
             # AFD partitions each microbatch across PCP ranks. Upstream also
             # checks for the vision tower even when all image inputs are disabled.
             model = self.model_config
@@ -186,8 +189,8 @@ def __post_init__(self):
 
                 self._get_dbo_unsupported_features = get_dbo_unsupported_features
                 stack.callback(delattr, self, "_get_dbo_unsupported_features")
-            # ### PATCH END: V4.1 text-only Mega DBO admission
         return _validate_backend(self, is_afd_npu)
+    # ### PATCH END: V4.1 Mega Engram and text-only DBO revalidation
 
 
 def _validate_backend(self, is_afd_npu):

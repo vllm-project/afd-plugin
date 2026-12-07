@@ -38,6 +38,7 @@ validation_paths:
   - "tests/unit/package/test_mega_build_files.py"
   - "tests/unit/v1/worker/test_cuda_graph.py"
   - "tests/unit/v1/worker/test_dbo.py"
+  - "tests/unit/v1/worker/npu/test_deepseek_v41_ubatch.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_mla_graph.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
