@@ -91,14 +91,23 @@ def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch, registered_r
     assert observed == [2]
 
 
-@pytest.mark.parametrize("attn,ffn,tp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
-def test_megaffn_rejects_unverified_topologies(registered_runtime, attn, ffn, tp):
+@pytest.mark.parametrize("attn,ffn,tp", [
+    (1, 1, 1), (2, 2, 1), (4, 4, 1), (2, 4, 1),
+    (1, 2, 1), (2, 1, 1), (4, 2, 2),
+])
+@pytest.mark.parametrize("megaffn", [False, True])
+def test_backend_defers_topology_constraints_to_resource_owner(
+    registered_runtime, attn, ffn, tp, megaffn
+):
     _, runtime = registered_runtime
-    with pytest.raises(ValueError, match="only 1A1F"):
-        runtime.RegisteredBufferSession(
-            None, SimpleNamespace(attn_size=attn, ffn_size=ffn),
-            64, 2, 32, tp, 1024, megaffn=True,
-        )
+    # This constructs the session only. AFDBuffer/HCCL and MegaKernel still
+    # validate their rank domain, lane geometry and resource capacity at startup.
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=attn, ffn_size=ffn),
+        64, 2, 32, tp, 1024, megaffn=megaffn,
+    )
+    assert session.tp == tp
+    assert session.megaffn is megaffn
 
 
 def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_runtime):
