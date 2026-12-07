@@ -168,6 +168,11 @@ RECEIVE_LAYOUTS = (TOKEN_MAJOR, EXPERT_MAJOR)
 # Expert-major: the FFN's experts read each local expert's rows from wherever
 # the previous group ends, so the transport packs the groups without padding.
 EXPERT_ALIGNMENT = 1
+# Expert-major FP8 rows: each group starts at DeepGEMM's M alignment, so its
+# grouped GEMM reads the rows in place. Shortcut: assumes the FFN kernel is
+# DeepGEMM with this alignment (the FFN raises otherwise); upgrade: negotiate
+# it in the handshake from the FFN's ExpertsSpec.
+GROUPED_FP8_ALIGNMENT = 128
 # vLLM's all2all backend on the FFN. The connector already moved the rows, so
 # vLLM's own MoE all-to-all never runs; this backend allocates no buffers and
 # keeps vLLM's DeepEP out of the process.
@@ -956,6 +961,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.is_ffn = afd_config.role == "ffn"
         self.token_major = self.config.receive_layout == TOKEN_MAJOR
         self.is_fp8_payload = self.config.payload_format == FP8_PAYLOAD
+        self.expert_alignment = (
+            GROUPED_FP8_ALIGNMENT
+            if self.is_fp8_payload and not self.token_major
+            else EXPERT_ALIGNMENT
+        )
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
         if self.is_fp8_payload and self.hidden_size % FP8_GROUP_SIZE != 0:
             raise ValueError(f"FP8 payload needs hidden_size % {FP8_GROUP_SIZE} == 0")
@@ -1187,7 +1197,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             hidden_size=self.hidden_size,
             top_k=self.top_k,
             capacity_tokens_per_rank=self.capacity_tokens_per_rank,
-            expert_alignment=EXPERT_ALIGNMENT,
+            expert_alignment=self.expert_alignment,
             token_major=self.token_major,
             use_fp8_payload=self.is_fp8_payload,
             num_sms=self.config.num_sms,
@@ -1418,7 +1428,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         tokens = self.attn_size * self.capacity_tokens_per_rank
         if self.token_major:
             return tokens, self.top_k
-        return tokens * min(self.top_k, self.layout.experts_per_rank), 1
+        experts = self.layout.experts_per_rank
+        alignment = self.expert_alignment
+        # Every group may end with up to alignment - 1 padding rows.
+        rows = tokens * min(self.top_k, experts) + (alignment - 1) * experts
+        return -(-rows // alignment) * alignment, 1
 
     def run_experts(
         self, payload: AFDA2FTransferPayload, experts: LayerExperts
@@ -1634,12 +1648,22 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 topk_weights=state.recv_topk_weights,
             )
         num_rows = x.shape[0]
+        topk_weights = state.recv_topk_weights[:num_rows].float().view(num_rows, 1)
         group_ends = state.recv_count_psum
+        if self.expert_alignment > 1:
+            return RoutedRows(
+                x=x,
+                x_scale=state.recv_scale,
+                topk_ids=None,
+                topk_weights=topk_weights,
+                expert_ends=group_ends,
+                expert_alignment=self.expert_alignment,
+            )
         return RoutedRows(
             x=x,
             x_scale=state.recv_scale,
             topk_ids=grouped_topk_ids(group_ends, num_rows),
-            topk_weights=state.recv_topk_weights[:num_rows].float().view(num_rows, 1),
+            topk_weights=topk_weights,
             expert_counts=torch.diff(group_ends, prepend=group_ends[:1] * 0),
         )
 
