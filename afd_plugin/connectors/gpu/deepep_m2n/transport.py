@@ -65,6 +65,10 @@ class M2NReceiveResult(Protocol[HandleT_co]):
         recv_x: ``[rows, hidden]`` payload rows (BF16, or FP8 with
             ``recv_scale``).
         recv_scale: ``[rows, hidden / 128]`` fp32 scales of an FP8 payload.
+            The tensor may be a strided view (Attention may dispatch a
+            strided scale view); consumers that need a contiguous row-major
+            matrix, such as SM100 DeepGEMM's psum packer, call
+            ``contiguous()``.
         recv_topk_idx: Token-major: ``[rows, top_k]`` local expert ids,
             ``-1`` for experts on other ranks and for padding rows.
             Expert-major: ``None``.

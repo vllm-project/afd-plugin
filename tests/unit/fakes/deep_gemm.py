@@ -5,11 +5,12 @@
 DeepGEMM runs on SM90+ only. ``CPUDeepGemm`` implements the contracts of the
 grouped path (vLLM's ``m_grouped_fp8_gemm_nt_contiguous`` with the psum
 layout, ``silu_mul_per_token_group_quant_fp8_colmajor``,
-``per_token_group_quant_fp8``) in fp32, losslessly: "quantized" activations
-keep their fp32 values with unit scales, so tests compare against an fp32
-reference exactly. It checks what the FFN composes around the kernels (group
-ends, alignment, routing-weight folding, fallback); the kernels themselves are
-checked on a GPU in ``tests/gpu``.
+``silu_mul_quant_fp8_packed_triton`` and ``per_token_group_quant_fp8``) in
+fp32, losslessly: "quantized" activations keep their fp32 values with unit
+scales, so tests compare against an fp32 reference exactly. It checks what
+the FFN composes around the kernels (group ends, alignment, routing-weight
+placement, SM90 MN-major vs SM100 contiguous fp32 scales, fallback); the
+kernels themselves are checked on a GPU in ``tests/gpu``.
 
 Like DeepGEMM, the GEMM finds each group's first row from the process-wide M
 alignment (``mk_alignment_scope``), not from an argument.
@@ -76,6 +77,12 @@ class CPUDeepGemm:
     ) -> None:
         assert use_psum_layout, "the routed-experts FFN passes the psum layout"
         self.calls.append("grouped_gemm")
+        if self.capability_family == 100:
+            # DeepGEMM's SM100 psum UE8M0 packer requires the fp32 SFA to be a
+            # contiguous [rows, K/128] matrix (smxx_layout.hpp
+            # ``num_sf_batches == 1 and batched_sf.is_contiguous()``).
+            assert a[1].is_contiguous(), "SM100 SFA must be contiguous"
+            assert a[1].ndim == 2
         x = dequantize_fp8_rows(*a)
         weights = dequantize_fp8_block128(*b)
         for expert, rows in enumerate(group_row_ranges(expert_ends, self.alignment)):
@@ -99,6 +106,21 @@ class CPUDeepGemm:
             activated.shape[0], output.shape[1] // group_size
         )
 
+    def silu_mul_quant_fp8_packed_triton(
+        self,
+        input: torch.Tensor,
+        output_q: torch.Tensor,
+        group_size: int,
+        expert_ends: torch.Tensor,
+        expert_alignment: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.calls.append("silu_mul_packed")
+        gate, up = input.float().chunk(2, dim=-1)
+        activated = torch.nn.functional.silu(gate) * up
+        return activated, _unit_scales(
+            activated.shape[0], output_q.shape[1] // group_size
+        )
+
     def per_token_group_quant_fp8(
         self, x: torch.Tensor, group_size: int, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,11 +136,12 @@ class CPUDeepGemm:
             self.alignment = previous
 
     def install(self, monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> None:
-        """Stand in for DeepGEMM, its scale recipe and an SM90 device in
-        ``module``, which imported them by name."""
+        """Stand in for DeepGEMM, its scale recipe and the configured device
+        in ``module``, which imported them by name."""
         for name in (
             "m_grouped_fp8_gemm_nt_contiguous",
             "silu_mul_per_token_group_quant_fp8_colmajor",
+            "silu_mul_quant_fp8_packed_triton",
             "per_token_group_quant_fp8",
             "mk_alignment_scope",
         ):

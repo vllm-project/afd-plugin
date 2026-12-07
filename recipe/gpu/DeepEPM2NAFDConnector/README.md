@@ -135,8 +135,9 @@ the benchmark settings and running it against vanilla vLLM.
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
 - The FFN's `--moe-backend` selects its vLLM experts kernel (modular
   kernels only). BF16 recipes use `auto` (Triton); block-FP8 recipes set
-  `deep_gemm` in `FFN_ARGS`, which on Hopper also gives the expert-major
-  receive. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
+  `deep_gemm` in `FFN_ARGS`, which on Hopper and on Blackwell with UE8M0
+  scales also gives the expert-major receive. Never put it in `SERVE_ARGS`:
+  vLLM rejects `deep_gemm` for
   Attention's unquantized experts. vLLM logs the backend (`Using DEEPGEMM Fp8
   MoE backend ...`); for the plugin's layout and kernel lines see
   [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path).

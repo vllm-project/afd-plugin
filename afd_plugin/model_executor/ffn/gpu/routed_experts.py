@@ -20,7 +20,11 @@ Grouped rows (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer run vLLM's
 grouped GEMM on the connector's layout in place instead of ``apply``'s
 permute and gather (``m_grouped_fp8_gemm_nt_contiguous``,
 ``silu_mul_per_token_group_quant_fp8_colmajor``), with the routing weight
-folded into the second GEMM's fp32 input scales. Temporary: once the
+folded into the second GEMM's fp32 input scales. On SM100, where DeepGEMM
+reads packed UE8M0 scales, the FFN hands the kernel contiguous fp32 scales
+(the kernel packs live rows itself) and applies the routing weight to the
+BF16 rows after the second GEMM instead (packed int32 scales cannot carry a
+multiplier). Temporary: once the
 supported vLLM has PR 71667 (``ExpertTokensMetadata.expert_input_ends``),
 pass the ends to ``DeepGemmExperts.apply`` instead.
 """
@@ -66,6 +70,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     silu_mul_per_token_group_quant_fp8_colmajor,
+    silu_mul_quant_fp8_packed_triton,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -265,10 +270,12 @@ def _reads_grouped_rows(
 ) -> bool:
     """The layer can run grouped rows on vLLM's grouped DeepGEMM in place:
     a DeepGEMM kernel class with block-128 FP8 weights and input, plain SiLU,
-    weight dimensions aligned to DeepGEMM's M alignment, and fp32 scales
-    (SM90; SM100's packed UE8M0 scales cannot take the folded routing
-    weight). ``TritonOrDeepGemmExperts`` qualifies only for the shapes where
-    vLLM itself would run DeepGEMM."""
+    weight dimensions aligned to DeepGEMM's M alignment, and scales the
+    grouped GEMM reads on this device: fp32 on SM90, or UE8M0 on SM100 (the
+    FFN passes contiguous fp32 and DeepGEMM packs them; the routing weight
+    then goes on the BF16 rows, after the second GEMM).
+    ``TritonOrDeepGemmExperts`` qualifies only for the shapes where vLLM
+    itself would run DeepGEMM."""
     if not isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS):
         return False
     if (
@@ -279,6 +286,17 @@ def _reads_grouped_rows(
         return False
     quant_config = fused_experts.quant_config
     alignment = get_mk_alignment_for_contiguous_layout()[0]
+    scale_format = DeepGemmQuantScaleFMT.from_oracle()
+    # vLLM's DeepGemmExperts.apply keeps the psum layout (the one the
+    # connector's rows already are) on SM90 and on SM100 with UE8M0 scales;
+    # elsewhere it permutes into the contiguous layout instead.
+    grouped_scale_format = (
+        current_platform.is_device_capability_family(90)
+        and scale_format != DeepGemmQuantScaleFMT.UE8M0
+    ) or (
+        current_platform.is_device_capability_family(100)
+        and scale_format == DeepGemmQuantScaleFMT.UE8M0
+    )
     return (
         _takes_fp8_block128_input(fused_experts)
         and activation == MoEActivation.SILU
@@ -295,8 +313,7 @@ def _reads_grouped_rows(
         and w1.shape[2] % alignment == 0
         and w2.shape[1] % alignment == 0
         and w2.shape[2] % alignment == 0
-        and current_platform.is_device_capability_family(90)
-        and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
+        and grouped_scale_format
     )
 
 
@@ -356,13 +373,18 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
 
 
 def _fp8_input_needs_pow2_scales(kernel: _LayerKernel) -> bool | None:
-    """Scale rounding a DeepGEMM kernel needs on FP8 input; ``None`` if the
-    FP8 wire's fp32 scales cannot feed it at all (packed UE8M0)."""
+    """Scale rounding the FP8 wire needs for ``kernel``; ``None`` if the
+    wire's fp32 scales cannot feed it at all.
+
+    SM90 DeepGEMM reads the wire's fp32 scales (rounded to powers of two when
+    vLLM's E8M0 mode is on). SM100 DeepGEMM packs the grouped path's fp32
+    scales into UE8M0 itself; any other path cannot consume them.
+    """
     if not kernel.takes_expert_counts:
         return False
     scale_format = DeepGemmQuantScaleFMT.from_oracle()
     if scale_format == DeepGemmQuantScaleFMT.UE8M0:
-        return None
+        return True if kernel.reads_grouped_rows else None
     return scale_format == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
 
 
@@ -393,6 +415,11 @@ def _describe(kernel: _LayerKernel) -> dict[str, Any]:
         "w1": [str(kernel.w1.dtype), list(kernel.w1.shape)],
         "w2": [str(kernel.w2.dtype), list(kernel.w2.shape)],
         "reads_grouped_rows": kernel.reads_grouped_rows,
+        "deep_gemm_scale_format": (
+            DeepGemmQuantScaleFMT.from_oracle().name
+            if kernel.reads_grouped_rows
+            else None
+        ),
     }
 
 
@@ -425,6 +452,13 @@ class FFNRoutedExperts:
             get_mk_alignment_for_contiguous_layout()[0] if self._grouped else 1
         )
         self._fp8_ue8m0 = self._grouped and is_deep_gemm_e8m0_used()
+        # SM100's DeepGEMM reads packed int32 UE8M0 scales, not the SM90 fp32
+        # ones (which vLLM's E8M0 mode only rounds to powers of two). The FFN
+        # hands the kernel contiguous fp32 and lets it pack.
+        self._packed_ue8m0 = (
+            self._grouped
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+        )
         if self._grouped:
             logger.info(
                 "Routed experts read rows grouped per expert in place "
@@ -557,6 +591,15 @@ class FFNRoutedExperts:
                 raise ValueError(
                     f"{type(fused_experts).__name__} takes no FP8 block-128 input"
                 )
+            if self._packed_ue8m0:
+                # The SM100 FP8 contract here is the expert-major grouped
+                # receive: the FFN advertises the FP8 wire only then, and
+                # every grouped call is validated into the in-place path.
+                raise RuntimeError(
+                    "FP8 rows on SM100 reach DeepGEMM only through the "
+                    "expert-major grouped path (RoutedRows.expert_ends with "
+                    "routing weights)"
+                )
             # The transport may return the scales MN-major (DeepEP lays them out
             # for DeepGEMM's own GEMM), but vLLM's kernels take them as vLLM's
             # prepare step makes them, row-major: DeepGEMM's permute reads each
@@ -648,20 +691,36 @@ class FFNRoutedExperts:
         GEMM, SiLU-mul with FP8 requant, GEMM over the groups of
         ``rows.expert_ends``, as ``DeepGemmExperts.apply`` runs between its
         permute and gather. Alignment gaps and tail rows of ``out`` are not
-        written."""
+        written, except that SM100 weights every row after the second GEMM
+        (packed UE8M0 scales cannot carry the routing weight); those rows are
+        undefined and never read."""
         assert rows.expert_ends is not None and rows.topk_weights is not None
         assert self._workspace13 is not None and self._workspace2 is not None
         num_rows = rows.num_rows
         x, x_scale = rows.x, rows.x_scale
         if x_scale is None:
-            # BF16 wire: quantize as vLLM's prepare step would for DeepGEMM,
-            # with the scales MN-major (DeepGEMM's own layout).
-            x, x_scale = per_token_group_quant_fp8(
-                x,
-                FP8_BLOCK_SIZE,
-                column_major_scales=True,
-                use_ue8m0=self._fp8_ue8m0,
-            )
+            if self._packed_ue8m0:
+                # BF16 wire on SM100: quantize as vLLM's prepare step does,
+                # row-major; DeepGEMM's psum packer fills its UE8M0 SFA
+                # layout and skips the alignment gaps.
+                x, x_scale = per_token_group_quant_fp8(
+                    x, FP8_BLOCK_SIZE, use_ue8m0=self._fp8_ue8m0
+                )
+            else:
+                # BF16 wire on SM90: the scales are MN-major, the layout
+                # DeepGEMM reads without a transpose.
+                x, x_scale = per_token_group_quant_fp8(
+                    x,
+                    FP8_BLOCK_SIZE,
+                    column_major_scales=True,
+                    use_ue8m0=self._fp8_ue8m0,
+                )
+        elif self._packed_ue8m0:
+            # FP8 wire on SM100: Attention rounded the scales to powers of
+            # two, but the transport returns them MN-major. DeepGEMM's psum
+            # packer needs a contiguous row-major fp32 matrix; it casts the
+            # live rows to UE8M0 and skips the alignment gaps.
+            x_scale = x_scale.contiguous()
         fused_experts = kernel.fused_experts
         gate_up_size = kernel.w1.shape[1]
         gate_up = self._workspace2[: num_rows * gate_up_size].view(
@@ -681,18 +740,32 @@ class FFNRoutedExperts:
                 rows.expert_ends,
                 use_psum_layout=True,
             )
-            activated, activated_scale = silu_mul_per_token_group_quant_fp8_colmajor(
-                input=gate_up,
-                output=activated,
-                use_ue8m0=self._fp8_ue8m0,
-                group_size=FP8_BLOCK_SIZE,
-                expert_ends=rows.expert_ends,
-                expert_alignment=rows.expert_alignment,
-            )
-            # out[r] = w[r] * (q[r] * s[r]) @ W2^T: the second GEMM is linear
-            # in each row, so the routing weight scales the row's fp32 input
-            # scales instead of a pass over the BF16 rows.
-            activated_scale.mul_(rows.topk_weights)
+            if self._packed_ue8m0:
+                # vLLM's SM100 kernel writes DeepGEMM's packed UE8M0 layout;
+                # packed int32 scales cannot carry the routing weight, so it
+                # is applied to the BF16 rows after the second GEMM.
+                activated, activated_scale = silu_mul_quant_fp8_packed_triton(
+                    input=gate_up,
+                    output_q=activated,
+                    group_size=FP8_BLOCK_SIZE,
+                    expert_ends=rows.expert_ends,
+                    expert_alignment=rows.expert_alignment,
+                )
+            else:
+                activated, activated_scale = (
+                    silu_mul_per_token_group_quant_fp8_colmajor(
+                        input=gate_up,
+                        output=activated,
+                        use_ue8m0=self._fp8_ue8m0,
+                        group_size=FP8_BLOCK_SIZE,
+                        expert_ends=rows.expert_ends,
+                        expert_alignment=rows.expert_alignment,
+                    )
+                )
+                # out[r] = w[r] * (q[r] * s[r]) @ W2^T: the second GEMM is
+                # linear in each row, so the routing weight scales the row's
+                # fp32 input scales instead of a pass over the BF16 rows.
+                activated_scale.mul_(rows.topk_weights)
             m_grouped_fp8_gemm_nt_contiguous(
                 (activated, activated_scale),
                 (kernel.w2, fused_experts.w2_scale),
@@ -700,6 +773,11 @@ class FFNRoutedExperts:
                 rows.expert_ends,
                 use_psum_layout=True,
             )
+            if self._packed_ue8m0:
+                # Packed UE8M0 input scales cannot carry the routing weight
+                # (SM90 folds it in); weight the BF16 rows instead. Rows
+                # outside the live groups are undefined and are not read.
+                out.mul_(rows.topk_weights)
 
 
 __all__ = [

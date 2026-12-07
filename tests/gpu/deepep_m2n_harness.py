@@ -70,6 +70,13 @@ FP8_TOLERANCES = {
     "experts_rel_err": 4e-2,  # worst seen 2.84e-2
     "combine_rel_err": 9e-2,  # worst seen 6.87e-2
 }
+# SM100+: activations and weights carry packed power-of-two (UE8M0) scales,
+# which costs FP8 precision end to end (as in vLLM's own SM100 DeepGEMM MoE);
+# the kernel checks are unchanged.
+FP8_UE8M0_TOLERANCES = {
+    **FP8_TOLERANCES,
+    "combine_rel_err": 1.2e-1,  # worst seen 9.11e-2 (GB200)
+}
 FP8_BLOCK_SHAPE = [128, 128]
 # The FFN experts kernel a run builds (``run_ranks(experts=...)``): vLLM's
 # Triton experts (token-major receive), vLLM's DeepGEMM experts reading rows
@@ -647,7 +654,10 @@ def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExpe
         DeepGemmExperts,
     )
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        prepare_fp8_moe_layer_for_deepgemm,
+    )
+    from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT, is_deep_gemm_e8m0_used
 
     from afd_plugin.model_executor.ffn.gpu import routed_experts as routed_module
 
@@ -665,6 +675,27 @@ def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExpe
     weights, w13_ref, w2_ref = local_weights(
         experts, fp8, pow2_scales=deep_gemm and is_deep_gemm_e8m0_used()
     )
+    if (
+        deep_gemm
+        and weights.is_fp8
+        and is_deep_gemm_e8m0_used()
+        and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+    ):
+        # SM100: vLLM's weight processing requantizes the FP8 weights to
+        # power-of-two block scales and packs them for DeepGEMM; the
+        # hand-built harness weights need the same treatment. The fp32
+        # scales are mutated in place, so the references follow them.
+        w13_scale_fp32, w2_scale_fp32 = weights.w13_scale, weights.w2_scale
+        w13, w2, w13_scale, w2_scale = prepare_fp8_moe_layer_for_deepgemm(
+            weights.w13,
+            weights.w2,
+            weights.w13_scale,
+            weights.w2_scale,
+            tuple(FP8_BLOCK_SHAPE),
+        )
+        weights = ExpertWeights(w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale)
+        w13_ref = dequantize_fp8_block128(w13, w13_scale_fp32)
+        w2_ref = dequantize_fp8_block128(w2, w2_scale_fp32)
     quant_config = FusedMoEQuantConfig.make(
         torch.float8_e4m3fn if weights.is_fp8 else None,
         block_shape=FP8_BLOCK_SHAPE if weights.is_fp8 else None,
@@ -767,11 +798,16 @@ class Checker:
     """Per-rank verification state: references and worst observed errors."""
 
     def __init__(self, connector: Any) -> None:
+        from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
+
         self.connector = connector
         self.payload_format = connector.config.payload_format
-        self.tolerances = (
-            BF16_TOLERANCES if self.payload_format == "bf16" else FP8_TOLERANCES
-        )
+        if self.payload_format == "bf16":
+            self.tolerances = BF16_TOLERANCES
+        elif DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0:
+            self.tolerances = FP8_UE8M0_TOLERANCES
+        else:
+            self.tolerances = FP8_TOLERANCES
         self.worst: dict[str, float] = {}
         if connector.is_ffn:
             self.experts = connector.layout.expert_range(connector.role_rank)

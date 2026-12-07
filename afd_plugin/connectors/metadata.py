@@ -357,7 +357,10 @@ class RoutedRows:
             exceed the live rows (receive buffer or graph bucket); inactive
             rows may hold garbage.
         x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
-            scales.
+            scales, powers of two when the experts ask for them
+            (``ExpertsSpec.fp8_scale_pow2``). The tensor may be a strided
+            view; consumers that need a contiguous row-major matrix
+            (SM100 DeepGEMM) call ``contiguous()``.
         topk_ids: ``[R, K]`` int32 or int64 local expert slot
             (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
             another rank, tail or padding row). ``None`` for grouped rows that
@@ -432,7 +435,8 @@ workspaces are reserved.
 """
 
 BF16_PAYLOAD_FORMAT = "bf16"
-# FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
+# FP8 e4m3 rows with one fp32 scale per row and 128 channels (powers of two
+# when the FFN's DeepGEMM kernel reads E8M0/UE8M0 scales).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
 # Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
 FP8_BLOCK_SIZE = 128
@@ -448,7 +452,9 @@ class ExpertsSpec:
         payload_formats: Wire formats the experts accept as input
             (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
         fp8_scale_pow2: FP8 input scales must be powers of two (DeepGEMM
-            E8M0), so Attention rounds them up.
+            E8M0), so Attention rounds them up. On SM90 DeepGEMM reads them
+            as fp32; on SM100 the grouped path hands it contiguous fp32
+            scales and DeepGEMM packs them into UE8M0.
         descriptor: JSON-safe description of the kernels and weights; must be
             equal on every FFN rank.
         expert_alignment: Row alignment of each slot's group in grouped rows
