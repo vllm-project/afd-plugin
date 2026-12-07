@@ -32,6 +32,7 @@ depends_on:
 validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
+  - "tests/unit/recipe/test_gpu_colocation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
   - "tests/unit/v1/worker/test_async_ffn_graph.py"

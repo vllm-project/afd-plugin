@@ -10,6 +10,7 @@
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
+FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
 CONNECTOR_CONFIG='"expert_backend": "marlin"'   # MXFP4 experts, BF16 payload
 MODE=eager
 SERVE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --api-server-count 1
