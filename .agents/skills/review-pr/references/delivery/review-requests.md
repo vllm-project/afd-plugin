@@ -16,10 +16,11 @@ authorization for this PR or session.
 | `/csrc/npu/` | `@francisleely` |
 | `/tests/e2e/`, `/.agents/skills/run-e2e/`, `/.agents/skills/deploy-afd-k8s/` | `@ronenkat` |
 
-Design pages declare their own `owners` under `docs/design/module/`; most list
-`@hsliuustc0106` and `@jiangkuaixue123`, while `e2e_testing.md` is owned by
-`@yujuancao07` alone. Prefer the design page's owners for the *contract*, and
-CODEOWNERS for the *paths*; when they disagree, say which one you are
+Design pages declare their own `owners` under `docs/design/module/` and must
+include every `CODEOWNERS` owner matching their `primary_code_paths` (enforced
+by `tools/pre_commit/check_docs.py`; `e2e_testing.md` also lists
+`@yujuancao07`). Prefer the design page's owners for the *contract*, and
+CODEOWNERS for the *paths*; when they still disagree, say which one you are
 following.
 
 ## Procedure

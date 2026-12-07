@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -87,17 +88,18 @@ def _list_repo_files(root: Path = ROOT) -> set[str]:
     """Return POSIX relative paths for tracked and untracked non-ignored files."""
     if (root / ".git").exists():
         result = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=root,
             capture_output=True,
-            text=True,
             check=False,
         )
         if result.returncode == 0:
             files: set[str] = set()
-            for raw in result.stdout.splitlines():
-                rel = _normalize(raw.strip())
-                if rel and (root / rel).is_file():
+            for raw in result.stdout.split(b"\x00"):
+                if not raw:
+                    continue
+                rel = _normalize(os.fsdecode(raw))
+                if (root / rel).is_file():
                     files.add(rel)
             return files
 

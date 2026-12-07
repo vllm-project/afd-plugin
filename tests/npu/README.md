@@ -339,12 +339,17 @@ Both suites are A8W4 MSD on one side or the other, and that path may rewrite the
 activation buffer it was handed. Every invocation therefore gets its own clone;
 without it, whichever op runs first changes what the second sees.
 
-## Performance benchmarks
+## Performance
 
-Standalone timing harnesses (`afd_async_performance.py` for the four Async CAM
-communication operators and `gmm_layered_performance.py` for the layered W13/W2
-compute operators) and their measurement methodology are documented in
-[NPU operator benchmarks](OPERATOR_BENCHMARKS.md).
+For the standalone Async CAM communication benchmark (`afd_async_performance.py`,
+`send`/`recv`/`cycle` schedules, and latency metric definitions), see
+[Async CAM communication benchmark](OPERATOR_BENCHMARKS.md#async-cam-communication-benchmark).
+
+## Layered computation operator benchmark
+
+For the layered W13/W2 compute benchmark (`gmm_layered_performance.py`,
+geometry sweeps, eager vs. ACL graph methodology, and baseline validation), see
+[Layered computation operator benchmark](OPERATOR_BENCHMARKS.md#layered-computation-operator-benchmark).
 
 ## Hardware evidence still required
 

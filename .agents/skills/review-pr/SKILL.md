@@ -197,11 +197,12 @@ rather than assuming the changed hunk is the only path.
 Apply the reference set selected in step 3 and any matching repo-local skill.
 Read the exact module and feature pages in the frozen head, including status,
 owners, `primary_code_paths`, `depends_on`, `validation_paths`, and
-`last_reviewed`. Only `plugin_boundary.md` and `e2e_testing.md` are currently
-`normative`; every other page is `draft`, so its rules are questions, not
-blockers, unless current code, tests, or AGENTS.md enforce them. Inspect both
-sides of every config, registration, connector, rank-mapping, and patch
-boundary.
+`last_reviewed`. Only `index.md`, `plugin_boundary.md`, and `e2e_testing.md`
+are currently `normative` (their `INDEX-INV-*`, `ENTRY-INV-*`, `CFG-INV-*`, and
+`E2E-INV-*` invariants are blockers); every other module page is `draft`, so
+its rules are questions, not blockers, unless current code, tests, or AGENTS.md
+enforce them. Inspect both sides of every config, registration, connector,
+rank-mapping, and patch boundary.
 
 For every patch change — under `afd_plugin/compat/` and the patched methods in
 `afd_plugin/v1/worker/**` — enforce the AGENTS.md patch contract: pinned

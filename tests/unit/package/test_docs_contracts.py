@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from tools.pre_commit import check_docs
 
@@ -125,4 +129,35 @@ def test_check_design_contracts_detect_draft_rfc_and_codeowners_gap(
     assert any(
         "missing CODEOWNERS owner @bob" in err
         for err in check_docs.check_codeowners_alignment(tmp_path)
+    )
+
+
+def test_git_ls_files_preserves_special_filenames_and_respects_gitignore(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not available")
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    special_doc = "docs/guide \u00e9t\u00e9.md"
+    leading_space_doc = " leading.md"
+    _write(tmp_path, ".gitignore", "ignored_dir/\n")
+    _write(tmp_path, "README.md", "# Root\n")
+    _write(tmp_path, special_doc, "# Special\n\n[broken](missing.md)\n")
+    _write(tmp_path, leading_space_doc, "# Leading\n\n[broken](absent.md)\n")
+    _write(tmp_path, "docs/untracked.md", "# Untracked\n")
+    _write(tmp_path, "ignored_dir/ignored.md", "# Ignored\n\n[broken](nope.md)\n")
+    subprocess.run(
+        ["git", "add", "--", ".gitignore", "README.md", special_doc, leading_space_doc],
+        cwd=tmp_path,
+        check=True,
+    )
+
+    errors = check_docs.check_markdown_links(tmp_path)
+    assert any(f"{special_doc}: broken link 'missing.md'" in err for err in errors)
+    assert any(f"{leading_space_doc}: broken link 'absent.md'" in err for err in errors)
+    assert not any("ignored_dir/ignored.md" in err for err in errors)
+    assert any(
+        "docs/untracked.md: not reachable from README.md" in err
+        for err in check_docs.check_doc_navigation_and_headings(tmp_path)
     )
