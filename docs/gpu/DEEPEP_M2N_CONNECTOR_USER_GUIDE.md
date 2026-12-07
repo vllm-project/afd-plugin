@@ -212,6 +212,15 @@ Unknown keys are rejected. All keys are optional. There is no experts or
 layout setting: the FFN runs the kernel vLLM builds for `--moe-backend`, and
 that kernel decides the receive layout (see [Data path](#data-path)).
 
+Removed options: `expert_backend` is rejected as an unknown key. Remove it
+from both roles' configs and choose the FFN kernel with `--moe-backend` on
+the FFN: `deep_gemm` for a block-FP8 checkpoint (required with
+`payload_format: "fp8_block128_fp32"` on Hopper, where `auto` picks a kernel
+that takes only BF16 input and the handshake fails), `triton` in place of
+`fused_experts`, and `auto` (or nothing) in place of `deepgemm` on a BF16
+checkpoint. Restart every Attention and FFN rank together: the handshake
+rejects ranks on an older plugin version.
+
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |

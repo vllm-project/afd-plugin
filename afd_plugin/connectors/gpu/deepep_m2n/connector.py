@@ -131,6 +131,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (
 from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
+    FP8_BLOCK_SIZE,
     FP8_DTYPE,
     AFDA2FTransferPayload,
     AFDControlPayload,
@@ -159,10 +160,7 @@ logger = init_logger(__name__)
 # 7: the receive layout comes from the agreed ``expert_alignment``, not
 # from ``receive_layout``.
 PROTOCOL_VERSION = "deepep_m2n/7"
-BF16_PAYLOAD = BF16_PAYLOAD_FORMAT
-FP8_PAYLOAD = FP8_BLOCK128_PAYLOAD_FORMAT
-PAYLOAD_FORMATS = (BF16_PAYLOAD, FP8_PAYLOAD)
-FP8_GROUP_SIZE = 128
+PAYLOAD_FORMATS = (BF16_PAYLOAD_FORMAT, FP8_BLOCK128_PAYLOAD_FORMAT)
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
 # token-major receive. Above it selects the expert-major receive.
 DEFAULT_EXPERT_ALIGNMENT = 1
@@ -953,12 +951,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.attn_size = self.layout.attn_size
         self.ffn_size = self.layout.ffn_size
         self.is_ffn = afd_config.role == "ffn"
-        self.is_fp8_payload = self.config.payload_format == FP8_PAYLOAD
+        self.is_fp8_payload = self.config.payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
         # Agreed in init_afd_connector; selects the receive layout.
         self.expert_alignment = DEFAULT_EXPERT_ALIGNMENT
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
-        if self.is_fp8_payload and self.hidden_size % FP8_GROUP_SIZE != 0:
-            raise ValueError(f"FP8 payload needs hidden_size % {FP8_GROUP_SIZE} == 0")
+        if self.is_fp8_payload and self.hidden_size % FP8_BLOCK_SIZE != 0:
+            raise ValueError(f"FP8 payload needs hidden_size % {FP8_BLOCK_SIZE} == 0")
         self.world_rank = self.layout.world_rank(afd_config.role, role_rank)
         # The FFN runs without TP and learns the Attention TP size and the
         # resulting capacity in the handshake (``_handshake``).
@@ -1339,7 +1337,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             x, x_scale = hidden_states, None
             if self.is_fp8_payload:
                 x, x_scale = per_token_group_quant_fp8(
-                    hidden_states, FP8_GROUP_SIZE, use_ue8m0=self.fp8_scale_pow2
+                    hidden_states, FP8_BLOCK_SIZE, use_ue8m0=self.fp8_scale_pow2
                 )
             # The transport takes exact dtypes and contiguous tensors; the lane
             # raises if the stage's previous exchange was not collected.
@@ -1771,7 +1769,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         )
         x_scale = (
             torch.empty(
-                (0, self.hidden_size // FP8_GROUP_SIZE),
+                (0, self.hidden_size // FP8_BLOCK_SIZE),
                 dtype=torch.float32,
                 device=self.device,
             )

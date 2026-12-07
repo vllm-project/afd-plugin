@@ -272,18 +272,23 @@ ALIGNED_ENDS = (2, 4, 6)
 ALIGNED_IDS = [0, 0, -1, -1, 2, 2, -1, -1, -1, -1]
 
 
+@pytest.mark.parametrize("into_buffer", [False, True])
 @pytest.mark.parametrize("ends", [ALIGNED_ENDS, (2, 2, 6)], ids=["dense", "flat"])
-def test_aligned_grouped_ids_skip_alignment_gaps(ends):
+def test_aligned_grouped_ids_skip_alignment_gaps(ends, into_buffer):
     """Gap rows between aligned groups are inactive, whether an empty slot's
-    end is its aligned start or the previous end.
+    end is its aligned start or the previous end, also when written into the
+    caller's buffer.
 
     Why: otherwise an expert runs on garbage rows.
     """
     group_ends = torch.tensor(ends, dtype=torch.int32)
+    out = torch.full((10, 1), 99, dtype=torch.int32) if into_buffer else None
 
-    ids = grouped_topk_ids(group_ends, 10, alignment=4)
+    ids = grouped_topk_ids(group_ends, 10, out, alignment=4)
 
     assert ids.view(-1).tolist() == ALIGNED_IDS
+    if out is not None:
+        assert ids.data_ptr() == out.data_ptr()
     assert grouped_starts(group_ends, 4).tolist() == [0, 4, 4]
     assert grouped_counts(group_ends, 4).tolist() == [2, 0, 2]
 

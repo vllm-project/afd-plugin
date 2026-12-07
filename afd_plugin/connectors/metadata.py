@@ -434,6 +434,8 @@ workspaces are reserved.
 BF16_PAYLOAD_FORMAT = "bf16"
 # FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
+# Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
+FP8_BLOCK_SIZE = 128
 
 
 @dataclass(frozen=True)
@@ -498,20 +500,24 @@ def grouped_topk_ids(
 
     Slot ``e`` owns rows ``[align_up(group_ends[e - 1]), group_ends[e])``;
     alignment gaps and rows past ``group_ends[-1]`` get ``-1``. No host
-    read, so CUDA-graph capturable.
+    read, so CUDA-graph capturable. ``out`` (``[num_rows, 1]`` int32,
+    contiguous) receives the ids in place.
     """
     rows = torch.arange(num_rows, device=group_ends.device, dtype=group_ends.dtype)
-    ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
+    ids = torch.searchsorted(
+        group_ends,
+        rows,
+        right=True,
+        out_int32=True,
+        out=None if out is None else out.view(num_rows),
+    )
     num_slots = group_ends.shape[0]
     inactive = ids >= num_slots
     if alignment > 1:
         starts = grouped_starts(group_ends, alignment)
         inactive |= rows < starts[ids.clamp(max=num_slots - 1)]
     ids.masked_fill_(inactive, -1)
-    if out is None:
-        return ids.view(num_rows, 1)
-    out.view(num_rows).copy_(ids)
-    return out
+    return ids.view(num_rows, 1) if out is None else out
 
 
 def _to_int(value: object) -> int:
@@ -670,6 +676,7 @@ __all__ = [
     "BF16_PAYLOAD_FORMAT",
     "ExpertsSpec",
     "FP8_BLOCK128_PAYLOAD_FORMAT",
+    "FP8_BLOCK_SIZE",
     "FP8_DTYPE",
     "LayerExperts",
     "RoutedRows",
