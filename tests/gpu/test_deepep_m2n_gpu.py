@@ -240,8 +240,9 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(payload_format, tmp
     )
 
 
+@pytest.mark.parametrize("handoff", [False, True], ids=["dbo-order", "handoff"])
 @pytest.mark.parametrize("payload_format", PAYLOADS, ids=["bf16", "fp8"])
-def test_dbo_graph_capture_reuses_sent_rows(payload_format, tmp_path):
+def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
     """vLLM's DBO order captured in one graph per side and replayed with
     fresh inputs, every layer checked on both sides after each replay; then
     steps of 2 and 8 MoE layers captured with an FFN that drops each layer's
@@ -255,10 +256,19 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, tmp_path):
     every layer's rows stayed allocated and Qwen3-235B graph+DBO (94 MoE
     layers) ran out of FFN memory at startup. Reusing them early must still
     not let a lane overwrite rows the experts read.
+
+    ``handoff``: the same with ``combine_sm_handoff``, whose FFN captures each
+    lane's combine right after its experts and gates every later expert pass
+    on the other lane's combine kernel with a launch-started edge; an edge
+    that broke ordering or the graph would show up in these replays.
     """
     _run(
         M2NTopology(2, 2),
-        {"payload_format": payload_format, "num_lanes": 2},
+        {
+            "payload_format": payload_format,
+            "num_lanes": 2,
+            "combine_sm_handoff": handoff,
+        },
         tmp_path,
         scenario=dbo_pipeline_scenario,
         scenario_args={

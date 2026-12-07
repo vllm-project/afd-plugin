@@ -169,6 +169,7 @@ def test_config_defaults_and_round_trip():
     assert config.expert_backend is None
     assert config.payload_format == "bf16"
     assert config.receive_layout == "token"
+    assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
 
@@ -196,6 +197,7 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": -2}, "expert_num_sms"),
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
+        ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
@@ -1383,7 +1385,14 @@ class _LoggedStream:
         self._log.append(("wait_stream", self.name, other.name))
 
 
+COMBINE_SMS = 24
+
+
 class _FFNLane:
+    def __init__(self, index: int = 0, logical_domain=(1, 4)) -> None:
+        self.comm_stream = f"comm{index}"
+        self.logical_domain = logical_domain
+
     def worker_receive(self, *, bucket, read_host_counts):
         # afdEP-comm allocates the received rows on the caller's stream.
         rows = torch.empty((0, M2N_HIDDEN_SIZE))
@@ -1394,14 +1403,16 @@ class _FFNLane:
             recv_topk_weights=torch.zeros((0, M2N_TOP_K)),
             recv_count_psum=torch.zeros(0, dtype=torch.int32),
             recv_counts_host=[],
-            handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)),
+            handle=SimpleNamespace(
+                recv_shape=(0, M2N_HIDDEN_SIZE), num_sms=COMBINE_SMS
+            ),
         )
 
     def worker_reply(self, rows, receipt):
         return None
 
 
-def _logged_ffn_connector(monkeypatch, num_lanes: int):
+def _logged_ffn_connector(monkeypatch, num_lanes: int, capturing: bool = False):
     """FFN connector whose streams and events log every record and wait, and
     every allocation (with the stream it is made under) and keep-alive."""
     from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
@@ -1427,7 +1438,7 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: main)
     monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: _LoggedEvent(log))
     monkeypatch.setattr(torch.cuda, "stream", stream_context)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     monkeypatch.setattr(torch, "empty", logged_empty)
     monkeypatch.setattr(
         m2n,
@@ -1438,7 +1449,8 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int):
     connector = _connector("ffn", 0, M2NTopology(ffn_size=2, attn_size=2))
     connector.device = torch.device("cpu")
     connector._initialized = True
-    connector.lanes = [_FFNLane() for _ in range(num_lanes)]
+    connector.num_lanes = num_lanes
+    connector.lanes = [_FFNLane(i) for i in range(num_lanes)]
     connector.lane_streams = (
         [_LoggedStream(f"lane{i}", log) for i in range(num_lanes)]
         if num_lanes > 1
@@ -1691,6 +1703,170 @@ def test_ffn_reports_the_largest_receive(receive_layout):
         else (3 * 64 * min(M2N_TOP_K, experts_per_rank), 1)
     )
     assert connector.max_received_rows == expected
+
+
+@pytest.mark.parametrize(
+    ("configured", "num_lanes", "domain", "enabled"),
+    [
+        (True, 2, (1, 4), True),
+        (False, 2, (1, 4), False),
+        (True, 1, (1, 4), False),
+        (True, 2, (2, 5), False),
+    ],
+    ids=["dbo-one-domain", "not-configured", "one-lane", "two-domains"],
+)
+def test_combine_sm_handoff_turns_on_only_for_dbo_in_one_nvlink_domain(
+    monkeypatch, configured, num_lanes, domain, enabled
+):
+    """The option takes effect only with two lanes in one NVLink domain.
+
+    Why: with one lane there is no other lane's expert pass to hand SMs to, and
+    across NVLink domains afdEP-comm's FFN combine is not one kernel, so an edge
+    from the last kernel would not mean the combine holds its SMs.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=num_lanes)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=configured)
+    connector.num_lanes = num_lanes
+    connector.lanes = [_FFNLane(i, domain) for i in range(num_lanes)]
+
+    connector._init_combine_sm_handoff()
+
+    assert connector.combine_sm_handoff is enabled
+
+
+class _FFNLaneWithoutCombineStream(_FFNLane):
+    """A transport lane that does not expose its combine stream."""
+
+    def __init__(self, index: int = 0, logical_domain=(1, 4)) -> None:
+        self.logical_domain = logical_domain
+
+
+def test_combine_sm_handoff_stays_off_for_a_transport_without_a_combine_stream(
+    monkeypatch,
+):
+    """A transport whose lanes do not expose the combine's stream keeps the
+    option off.
+
+    Why: the handoff reads the combine kernel from that stream's capture tail;
+    the transport protocol leaves it optional (``CombineStreamLane``), so only
+    afdEP-comm-like lanes can support it.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=2)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=True)
+    connector.lanes = [_FFNLaneWithoutCombineStream(i) for i in range(2)]
+
+    connector._init_combine_sm_handoff()
+
+    assert connector.combine_sm_handoff is False
+
+
+def _handoff_ffn_connector(monkeypatch, *, capturing: bool, kernel_found: bool):
+    """A two-lane FFN connector with the handoff on, whose capture-edge calls
+    (device work) are logged; the combine kernel node is named after its
+    lane's communication stream."""
+    from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
+
+    connector, log, experts = _logged_ffn_connector(monkeypatch, 2, capturing=capturing)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=True)
+    connector._init_combine_sm_handoff()
+
+    def launched_kernel(stream, grid_x):
+        assert grid_x == COMBINE_SMS
+        return f"node-{stream}" if kernel_found else None
+
+    monkeypatch.setattr(m2n.capture_edges, "launched_kernel", launched_kernel)
+    monkeypatch.setattr(
+        m2n.capture_edges,
+        "gate_on_launch_started",
+        lambda stream, node, gate: log.append(("edge", stream.name, node)),
+    )
+    return connector, log, experts
+
+
+def _handoff_step(connector, experts, num_layers: int) -> None:
+    """The routed runner's captured handoff order: D, E, C per lane."""
+    for _layer in range(num_layers):
+        for stage in range(2):
+            payload = connector.recv_attn_output(stage)
+            out = connector.run_experts(payload, experts)
+            connector.send_ffn_output(out, payload.context)
+    connector.synchronize_lanes()
+
+
+def _edges_before_experts(log: list) -> list:
+    """For each expert pass, the edge just before it (``None`` if none)."""
+    edges = []
+    for i, entry in enumerate(log):
+        if entry[0] == "experts":
+            before = [e for e in log[:i] if e[0] in ("edge", "experts")]
+            edges.append(before[-1][2] if before and before[-1][0] == "edge" else None)
+    return edges
+
+
+def test_handoff_gates_each_expert_pass_on_the_other_lanes_combine(monkeypatch):
+    """While capturing, every expert pass after the step's first starts after a
+    launch-started edge from the other lane's preceding combine, on the
+    caller's stream, after it has joined the pass's own rows.
+
+    Why: the combine needs free SMs; without the edge the next expert pass
+    fills every SM first and the combine waits for all of it.
+    """
+    connector, log, experts = _handoff_ffn_connector(
+        monkeypatch, capturing=True, kernel_found=True
+    )
+
+    _handoff_step(connector, experts, num_layers=2)
+
+    assert _edges_before_experts(log) == [
+        None,
+        "node-comm0",
+        "node-comm1",
+        "node-comm0",
+    ]
+    edges = [i for i, e in enumerate(log) if e[0] == "edge"]
+    assert {log[i][1] for i in edges} == {"main"}
+    assert all(log[i - 1][:2] == ("wait_event", "main") for i in edges)
+
+
+@pytest.mark.parametrize(
+    ("capturing", "kernel_found"),
+    [(False, True), (True, False)],
+    ids=["eager", "combine-not-one-kernel"],
+)
+def test_handoff_adds_no_edge_outside_capture_or_without_one_combine_kernel(
+    monkeypatch, capturing, kernel_found
+):
+    """Eager steps, and a combine that is not one ``num_sms``-block kernel,
+    leave the expert passes ungated.
+
+    Why: eager steps have no graph to add an edge to, and an edge from another
+    kernel would not mean the combine holds its SMs.
+    """
+    connector, log, experts = _handoff_ffn_connector(
+        monkeypatch, capturing=capturing, kernel_found=kernel_found
+    )
+
+    _handoff_step(connector, experts, num_layers=2)
+
+    assert not [e for e in log if e[0] == "edge"]
+
+
+def test_handoff_does_not_carry_a_combine_into_the_next_step(monkeypatch):
+    """The first expert pass of a step is never gated on the previous step's
+    last combine.
+
+    Why: each step is its own graph (or an eager step); a node of another
+    capture cannot be a dependency.
+    """
+    connector, log, experts = _handoff_ffn_connector(
+        monkeypatch, capturing=True, kernel_found=True
+    )
+
+    _handoff_step(connector, experts, num_layers=1)
+    first = len(log)
+    _handoff_step(connector, experts, num_layers=1)
+
+    assert _edges_before_experts(log[first:]) == [None, "node-comm0"]
 
 
 def test_keep_alive_records_stream_uses_while_capturing(monkeypatch):

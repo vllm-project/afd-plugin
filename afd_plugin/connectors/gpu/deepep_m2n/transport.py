@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     import torch
@@ -153,6 +153,30 @@ class M2NLane(Protocol[HandleT]):
         """FFN: send each weighted output row back to its token's rank
         (token-major: the token's sum over this rank's experts)."""
         ...
+
+
+@runtime_checkable
+class CombineStreamLane(Protocol):
+    """Optional lane capability that ``combine_sm_handoff`` needs.
+
+    In one NVLink domain the lane's ``worker_reply`` captures its combine as
+    one cooperative kernel, the last node on ``comm_stream``, whose grid is
+    the receipt's ``num_sms`` (``CombineGridHandle``). The connector checks
+    the captured node and skips the handoff when it does not match.
+    """
+
+    @property
+    def comm_stream(self) -> Any:
+        """The stream ``worker_reply`` launches the combine on."""
+        ...
+
+
+@runtime_checkable
+class CombineGridHandle(Protocol):
+    """Optional receipt capability: the combine's grid size along x."""
+
+    @property
+    def num_sms(self) -> int: ...
 
 
 class M2NLanes(Protocol[HandleT]):
