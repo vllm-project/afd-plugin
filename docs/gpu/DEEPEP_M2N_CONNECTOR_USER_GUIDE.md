@@ -377,8 +377,9 @@ add `--moe-backend deep_gemm` on the FFN. For eager, DBO, Attention TP and
 FP8 examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite and text-only Qwen3.6-35B-A3B, the
-FFN side can instead run as the standalone FFN service
+For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite and text-only Qwen3.6-35B-A3B, and
+for Qwen3-30B-A3B-FP8 with `payload_format: fp8_block128_fp32`, the FFN side
+can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
 constructs no vLLM Worker; see the
 [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
@@ -397,7 +398,9 @@ constructs no vLLM Worker; see the
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
   graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the
   Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
-  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
+  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
+  a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
+  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways.
 
 ## Requirements and limitations
 

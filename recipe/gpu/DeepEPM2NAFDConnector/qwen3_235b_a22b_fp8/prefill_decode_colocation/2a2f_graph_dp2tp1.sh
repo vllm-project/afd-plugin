@@ -11,6 +11,7 @@ AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-2A2F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/Qwen3-235B-A22B-FP8}
 CONNECTOR_CONFIG='"payload_format": "fp8_block128_fp32"'   # FP8 payload
+FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service runs BF16 checkpoints only
 MODE=graph CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-8,12,16,24,32,48,64,96,128,192,256}   # ascending
 SERVE_ARGS=(--enable-ep-weight-filter --max-num-seqs 256 --max-num-batched-tokens 3072 --max-model-len 4096)
 # FFN only: vLLM rejects deep_gemm for Attention's unquantized experts.
