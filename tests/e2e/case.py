@@ -66,6 +66,8 @@ class Role:
     execution: str = EXECUTION_EAGER
     dbo: DboConfig | None = None
     vllm_args: tuple[str, ...] = ()
+    # Set only in this role's processes.
+    environment: tuple[tuple[str, str], ...] = ()
     additional_config: tuple[tuple[str, bool], ...] = ()
     compilation_config: tuple[tuple[str, str | int | tuple[int, ...]], ...] = ()
     data_parallel_rpc_port: int | None = None

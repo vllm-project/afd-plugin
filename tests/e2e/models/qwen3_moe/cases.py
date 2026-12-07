@@ -140,7 +140,13 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         assert deployment.ffn is not None
         deployment = replace(
             deployment,
-            ffn=replace(deployment.ffn, vllm_args=("--moe-backend=humming",)),
+            ffn=replace(
+                deployment.ffn,
+                vllm_args=("--moe-backend=humming",),
+                environment=(
+                    ("VLLM_HUMMING_INPUT_QUANT_CONFIG", HUMMING_INPUT_QUANT_CONFIG),
+                ),
+            ),
             connector_extra_config=(("payload_format", FP8_PAYLOAD_FORMAT),),
         )
     return Case(
@@ -149,11 +155,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         served_model_name_prefix="qwen3-moe-afd",
         deployment=deployment,
         common_vllm_args=(f"--max-model-len={MAX_MODEL_LEN}",),
-        worker_environment=(
-            (("VLLM_HUMMING_INPUT_QUANT_CONFIG", HUMMING_INPUT_QUANT_CONFIG),)
-            if humming
-            else ()
-        ),
         phases=(
             Phase(
                 "evaluation",

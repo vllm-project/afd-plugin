@@ -1152,3 +1152,31 @@ def test_pull_mega_acceptance_records_cleanup_failure(
     assert record["acceptance_passed"] is (outcome == "pass")
     assert record["cleanup"]["status"] == "failed"
     assert record["cleanup"]["errors"] == ["simulated cleanup failure"]
+
+
+def test_humming_input_quant_env_reaches_only_the_ffn(tmp_path, monkeypatch):
+    environment = CaseEnvironment(
+        model="/models/qwen3",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    case = qwen3_cases.build_case(
+        qwen3_cases.DEEPEP_M2N_HUMMING_SCENARIOS[0], environment
+    )
+    services = ServiceDeployment(
+        runner.deployment.resolve(case, environment), run_id="t"
+    )
+    seen = {}
+
+    def popen(command, *, env, **kwargs):
+        seen[env["AFD_E2E_PROCESS_ROLE"]] = env
+        raise StopIteration
+
+    monkeypatch.setattr(runner.deployment.subprocess, "Popen", popen)
+    for role in ("attention", "ffn"):
+        with pytest.raises(StopIteration):
+            services.start_role(role)
+    assert "VLLM_HUMMING_INPUT_QUANT_CONFIG" in seen["ffn"]
+    assert "VLLM_HUMMING_INPUT_QUANT_CONFIG" not in seen["attention"]
