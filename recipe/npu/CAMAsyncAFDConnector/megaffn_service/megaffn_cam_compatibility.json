@@ -1,11 +1,12 @@
 {
-  "scope": "AFD PR #707 public MegaFFN service interface; limited real-CAM validation, not general production certification.",
+  "scope": "Multi-F integration on merged PR #707; component admission is distinct from hardware validation.",
   "paired_versions": {
-    "afd": "PR #707 (base rfc/FULL_AFD)",
+    "afd": "PR #707 merged baseline plus pending Multi-F Support changes",
     "megakernel": {
       "mr": 873,
       "commit": "981b036e1d2fff71a7dae42067a09efa5505ebb2",
-      "requirement": "Registered Owner + model_config service graph, two-phase Stop and ServiceStopResult contract; no local worktree dependency."
+      "requirement": "Registered Owner + model_config service graph, two-phase Stop and ServiceStopResult contract; no local worktree dependency.",
+      "multif_requirement": "Pending Multi-F Support increment on MR #873: CONTROL, publication budget, lane reuse, Stop observation fix, Poll Snapshot ABI 3; base commit alone does not provide these capabilities."
     },
     "vllm": {
       "version": "0.34.0+empty",
@@ -27,28 +28,40 @@
     "afd_buffer": "Matching registered-buffer extension is required; exact public source revision unavailable. An old compact-CAM wheel is insufficient."
   },
   "configuration": {
-    "topology": "same-server UB-connected 1A1F",
-    "tp": 1,
-    "ffn_ep": 1,
+    "topology": "No AFD pair whitelist; tested same-server UB-connected 1A1F and 2A2F. Resource-owner constraints remain mandatory.",
+    "tp": "Hardware-tested TP1; F TP1 required by existing A5 expert-parallel path.",
     "mode": "eager",
     "backend": "mega_ffn",
     "execution": "persistent",
     "transport": "formal CAM BF16 (dynamicQuant=0)",
     "model": "DeepSeek-V4 first 3 target layers, 256 experts/layer",
     "weights": "MXFP4 to MXFP8, E8M0 scales preserved",
-    "swiglu_limit": 10
+    "swiglu_limit": 10,
+    "validated_ffn_ep": [
+      1,
+      2
+    ]
   },
   "validation": {
-    "idle_stop": "3-to-4 and 51-to-52 stopped_empty passed; verified Final Stop and resource release.",
-    "http": "Two requests returned 200 and eight tokens each. Latest rerun launcher/EngineCore exits 0; API output-handler EngineDeadError remains after EngineCore join.",
-    "inflight_drain": "Independent real-CAM Harness: generation=2, stage=4, inflight=52; stopped_drained with exactly one transaction; Combine max_abs_vs_reference=0; stop_verified=true; A/F exit 0/0 and resource unregister/destroy completed.",
-    "provenance": "Hardware used corresponding development snapshots before final publication; final AFD Head has targeted CPU tests, not an exact-Head hardware rerun. This commit reference is the deployment pair, not a claim of historical clean-commit builds."
+    "historical_idle_stop": "3-to-4 and 51-to-52 stopped_empty passed with verified Final Stop and release.",
+    "single_f_http": "Four HTTP 200/eight-token responses, 99 DS/CR and 96 business FFN comparisons/270 rows, idle Stop passed. Run preceded final multi-lane admission-budget fix.",
+    "single_f_drain": "Final build: stage=4/inflight=56, stopped_drained/one transaction, exact reference output, stop_verified=true, both ranks exited 0.",
+    "multif_http": "Final build: four HTTP 200/eight-token responses, 108 unique DS/CR pairs; 96 business FFN comparisons/270 rows passed; max_abs=0.001953125, max_relative_l2=0.000814264. F0/F1 each completed 108 departures and stopped_empty; zero-route publications 4/6.",
+    "multif_drain": "Both compute/CONTROL mirror directions: real stage=6/inflight=8 trigger; stopped_drained/two transactions on compute F, numerical comparison passed, stop_verified=true on both F, all four ranks exited 0 after cleanup.",
+    "source_skew": "Six real publications: A0 completed two before A1 first Dispatch; different layer orders, mixed and zero routes, lane reuse, numerical comparison and final release passed.",
+    "shutdown_boundary": "Workers and launchers exited 0. API output-handler EngineDeadError remains after EngineCore join; not an error-free full-server shutdown claim.",
+    "provenance": "Independent worktrees and coherent A5 build from MR873 baseline plus uncommitted Multi-F increments. Exact build/source hashes are retained in experiment evidence, not machine-specific deployment requirements."
   },
   "remaining_gates": [
     "Native exact-build Eager control blocked in baseline and review by prepare_combine_recv AIV quota assertion.",
     "Native FULL/Graph not admitted; no Graph Replay validation.",
     "Hosted Pre-commit absent for this base; full pinned local Pre-commit incomplete.",
     "Full vLLM in-flight shutdown and concurrent Drain stress unverified.",
-    "Multi-producer, multi-F EP, formal-CAM DBO/DSpark, full-model numerical parity and performance unverified."
-  ]
+    "PA/DA, topologies other than 1A1F/2A2F, formal-CAM DBO/DSpark, full-model numerical parity and performance unverified."
+  ],
+  "component_constraints": {
+    "communication": "Paired AFDBuffer/HCCL requires an even total rank count; rank identities and resources are validated by that library.",
+    "experts": "Even contiguous F expert shards; expert count divisible by F ranks.",
+    "capacity": "AFDBuffer and MegaKernel retain lane, task, directory, row and core limits. No duplicated AFD limits."
+  }
 }

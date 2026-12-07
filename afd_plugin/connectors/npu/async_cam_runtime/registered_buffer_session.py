@@ -119,8 +119,6 @@ class RegisteredBufferSession(CAMSession):
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.megaffn = megaffn
         self.service_leased = False
-        if megaffn and (topology.attn_size != 1 or topology.ffn_size != 1 or tp != 1):
-            raise ValueError("CAM MegaFFN currently supports only 1A1F with TP=1")
         self.backend_rows = backend_rows
         self.owner: AFDBuffer | None = None
         self.pending: SourceRound | None = None

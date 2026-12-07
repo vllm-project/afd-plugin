@@ -2,8 +2,10 @@
 
 This path uses real registered AFD buffers. There is no Socket/local-GM
 fallback. The supported integration scope is Ascend950, BF16 transport,
-1 Attention rank + 1 FFN rank, TP=1, eager execution and a Persistent service.
-Multi-producer PA/DA, multi-F EP and graph replay are not admitted here.
+eager execution and a Persistent service. AFD does not whitelist A/F rank-count
+pairs for this backend. The tested topologies are 1A1F and 2A2F with TP=1;
+accepting another configuration does not certify it on hardware. Graph replay
+is not admitted by the registered-buffer path.
 
 ```json
 {
@@ -19,7 +21,8 @@ Multi-producer PA/DA, multi-F EP and graph replay are not admitted here.
 ```
 
 These fields belong to `additional_config.afd`. Both roles must select the
-same backend and transport geometry. Native remains the default. This recipe
+same backend and transport geometry. For 2A2F, set both rank counts to 2.
+Native remains the default. This recipe
 requires the matching registered-buffer AFD extension, AFDBuffer and MegaKernel
 Poll/DR/CS build; an old compact-CAM wheel cannot supply this binding.
 
@@ -72,13 +75,38 @@ converter, layer-major WeightBank and model SwiGLU limit are reused.
 The registered receive window reserves `capacity * topk` logical rows and
 `cam_receive_capacity()` physical rows; the MegaKernel owner validator rejects
 incompatible capacities. The current service uses the verified four-AIC/eight-AIV
-partition, one source lane and 256 planner task slots.
+partition and 256 planner task slots; source lanes come from the registered
+owner. AFD maps Attention ranks first, followed by FFN ranks, and records each
+source lane's DP/TP member identity. Experts use contiguous, even F-rank shards.
+
+## Configuration constraints and validation scope
+
+- AFD retains the existing model/runtime checks: positive role sizes, valid
+  role-local rank, routed experts divisible by F ranks, linear expert placement,
+  and F TP=1. Attention TP must match `attn_ranks_per_dp`; its per-rank token
+  layout and capacity checks still apply. Wider Attention TP is not certified
+  by the TP1 regressions below.
+- The paired AFDBuffer/HCCL implementation requires an even communication-domain
+  rank count. Thus 1A2F cannot initialize with that library. Its constructor
+  also checks rank identities, expert geometry and memory/core budgets. These
+  checks remain in the resource owner, not a duplicate AFD topology whitelist.
+- AFDBuffer validates lane/transaction geometry and whole-expert row capacity.
+  MegaKernel validates its own lane, layer/expert-directory, task-slot and core
+  limits. Removing the AFD whitelist does not bypass any of these checks.
+- 4A4F, 2A4F and other configurations may proceed to component validation but
+  have not been tested here. PA/DA, DBO, DSpark and Graph remain outside this
+  Multi-F regression; no implementation was added for them.
 
 ## Paired runtime and shutdown
 
 Use the public MegaKernel service API from MR [#873](https://open.codehub.huawei.com/innersource/Computing_Technology_Innovation_Hub_G/AI_Infra/megakernel/merge_requests/873),
 commit `981b036e1d2fff71a7dae42067a09efa5505ebb2`, or a subsequent version
-retaining the same API. The binding requires registered Owner resources and
+retaining the same API for 1A1F. Multi-F additionally requires the accompanying
+MegaKernel Multi-F Support changes (not contained in that base commit): zero-row
+CONTROL admission, publication budgeting, cross-generation lane reuse and
+internal Poll Snapshot ABI 3. The Multi-F revision is pending publication; do
+not deploy this AFD change as a standalone assertion of Multi-F support.
+The binding requires registered Owner resources and
 `build_graph(mode="service", persistent=True, owner=..., weights=...,
 model_config=..., group_name=...)`, `start_persistent()`, `submit_service()`,
 `request_service_stop()`, `stop_persistent()` and `service_lifecycle()`.
@@ -98,7 +126,24 @@ Worker shutdown event -> request_service_stop() -> Device Poll Exit / Drain
 Request Stop does not release resources. Request, Join or Final Stop failure
 retains the service and registered allocation; cleanup must not proceed until
 Device exit is verified. F Host still submits service epochs; this is not an
-unbounded autonomous Device loop.
+unbounded autonomous Device loop. Managed Submit waits for a real completion
+without a fixed idle timeout. A peer disappearing does not itself cancel that
+wait: Worker shutdown must issue Request Stop. Runtime errors are propagated
+when the SDK/Device completion path reports them. A dead or nonresponsive
+Device can still prevent Submit/Final Stop from completing; retain resources
+in that case. This is not a watchdog or automatic fault-recovery mechanism.
+
+Multi-source epochs use a publication budget rather than waiting for every
+source. A real Ready with no local expert route is a CONTROL transaction: DR/CS
+complete its handshake without Quant/GMM. Retirement advances the actual
+source identities only after CS completion. Compatible sources may be grouped
+into one departure. `completed_transactions` counts those departures, not DS
+calls; sum source publications separately when comparing A/F ledgers.
+
+Poll Snapshot ABI 3 is internal to MegaKernel, not the AFD wire protocol. Build
+and deploy the matching Host, AICPU, callback and Device ELF together. The
+paired build verifier checks the snapshot-definition hash and bundle/overlay
+hashes before activation; do not mix ABI 2 and ABI 3 artifacts.
 
 ## Validation and current boundary
 
@@ -139,6 +184,43 @@ requires Eager. Native defaults remain unchanged; CPU coverage is not hardware
 compatibility certification. Hosted Pre-commit has no run for this PR's
 `rfc/FULL_AFD` base; the full pinned local Pre-commit run is incomplete.
 
-Multi-producer PA/DA, multi-F EP, DBO/DSpark on this formal-CAM path, FULL/Graph
+PA/DA, DBO/DSpark on this formal-CAM path, FULL/Graph
 Replay, independent full-model numerical parity and performance are outside
 the verified scope. The formal CAM evidence uses no Socket/local-GM fallback.
+
+## Multi-F regression
+
+The isolated A5/CANN 9.3 build passed formal 2A2F real three-layer inference:
+four HTTP 200 responses with eight generated tokens each, 108 matching DS/CR
+publications and 96 business FFN comparisons (270 rows). Maximum absolute
+FFN error was 0.001953125 and maximum relative L2 error was 0.000814264.
+F0 handled four zero-route CONTROL publications; F1 handled six. Both recorded
+108 departures in this rerun and stopped idle with `stop_verified=true`.
+
+Both mirrored in-flight Drain cases passed with 512 tokens per source: F0
+computes/F1 handles CONTROL, then the reverse. A real `stage=6, inflight=8`
+observation triggered Stop in each case. The compute F returned
+`stopped_drained` with two completed transactions, both CombineRecv outputs
+passed numerical comparison, and all four ranks exited 0 after final Stop,
+lease release, Connector close and Process Group destruction.
+
+The six-publication skew regression also passed: A0 completed two requests
+before A1's first Dispatch, with different layer orders, mixed routes and
+zero-route transactions. Both F ranks retired six departures, verified Final
+Stop and released their resources. This exercises source independence and
+cross-generation lane reuse, not a throughput benchmark.
+
+The 1A1F regression passed four HTTP requests, 99 DS/CR pairs, 96 business FFN
+comparisons and idle Stop. Its HTTP run preceded the final multi-lane admission
+budget fix; the final build separately passed 1A1F in-flight Drain with exact
+reference output and both ranks exiting 0. The budget regression covers the
+new multi-lane race; an unaffected 1A1F HTTP run was not repeated.
+
+In the earlier 2A2F run, F0 recorded 107 departures for 108 source publications:
+one departure combined two sources for the same layer/expert. This is a
+count-unit difference, not a missing completion. Keep both units in diagnostics.
+All results used development snapshots with uncommitted Multi-F changes, not a
+claim that the prerequisite commit alone contains this implementation. Shared
+cards were used for functional validation only. The previously noted vLLM API
+output-handler shutdown message remains separate from successful worker and
+resource teardown; no error-free whole-server or performance claim is made.

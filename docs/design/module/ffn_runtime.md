@@ -713,5 +713,11 @@ MegaKernel must provide `CamServiceConfig`, `MegaFfnRunner` service methods and
 `tests/e2e/operators/megaffn_weights.py` checks the deterministic layer/expert
 WeightBank pack independently of transport. Socket/local-GM service harnesses
 have been retired. Real CAM service integration uses the initialized
-RegisteredBufferSession allocation; see the MegaFFN service recipe for its
-1A1F scope and current shutdown limitations.
+RegisteredBufferSession allocation. AFD does not whitelist A/F rank-count pairs
+for this backend; configurations must still satisfy each component's rank,
+expert-sharding, TP and resource constraints. Formal CAM 1A1F and 2A2F have
+been validated on hardware with the paired implementations. Multi-F requires
+the companion MegaKernel Multi-F changes; the published MR873 baseline alone
+does not provide that contract. Other topologies remain unverified: admission
+is not hardware certification. See the [MegaFFN service recipe](../../../recipe/npu/CAMAsyncAFDConnector/megaffn_service/README.md)
+for paired-version requirements, validation evidence and shutdown limitations.
