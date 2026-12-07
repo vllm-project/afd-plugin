@@ -54,7 +54,7 @@ related_issues:
   - "#88"
   - "#105"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-11-10
 ---
 
 # Attention runtime
@@ -83,7 +83,7 @@ worker for the active platform when `worker_cls="auto"`.
 
 | Platform | Worker | Model runner | Current connectors |
 | --- | --- | --- | --- |
-| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector` |
+| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, experimental `GpuAsyncAFDConnector` |
 | NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `AFDNPUAttentionModelRunnerV2` (native V2 only) | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
 Common `--additional-config` fields, launch examples, and connector options
@@ -150,6 +150,10 @@ descriptor and metadata requirements. The CPU regression lives in
 [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py).
 
 Both platforms require V2 on Attention while FFN remains connector-driven.
+The experimental GPU async path skips native Attention DP coordination and
+uses the native MRV2 stage index to select a transport slot for each arrival.
+Its FFN runs independent arrivals rather than matching the Attention schedule.
+
 Deployment admission rules (parallelism, gate placement, DBO, graph modes, and
 excluded features) are owned by
 [plugin boundary](plugin_boundary.md#validation-and-worker-selection); tested
