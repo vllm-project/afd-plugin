@@ -386,7 +386,9 @@ constructs no vLLM Worker; see the
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
   graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the
   Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
-  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
+  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
+  a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
+  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways.
 
 ## Requirements and limitations
 
