@@ -8,8 +8,9 @@ technical review, before delivery.
 - GitHub Actions runs pre-commit only (check-yaml, merge-conflict, end-of-file,
   mixed-line-ending, trailing-whitespace, ruff check/format, typos,
   actionlint, markdownlint, mypy on changed files for 3.11 with 3.12/3.13
-  manual-only, shellcheck, SPDX headers, Buildkite YAML validation, DCO). Treat
-  lint findings as gate status, not review findings.
+  manual-only, shellcheck, SPDX headers, Buildkite YAML validation,
+  documentation/design-contract checks via `check-docs`, DCO). Treat lint
+  findings as gate status, not review findings.
 - Pre-commit only inspects files changed in the push/PR (`--from-ref/--to-ref`);
   a violation in an untouched file is not this PR's finding.
 - Buildkite image: `docker/Dockerfile.ci` builds on

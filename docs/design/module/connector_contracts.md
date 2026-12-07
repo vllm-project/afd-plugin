@@ -5,6 +5,7 @@ status: draft
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
+  - "@ronenkat"
 primary_code_paths:
   - "afd_plugin/connectors/**/*.py"
   - "afd_plugin/connectors/npu/bin/**"

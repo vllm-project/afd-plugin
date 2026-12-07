@@ -19,13 +19,13 @@ the ownership and status source of truth for the frozen head.
    page is an ownership gap — that is a finding, not a reason to route by
    guesswork.
 3. Read the matched page's `status`, `owners`, `depends_on`,
-   `validation_paths`, `upstream_refs`, and `last_reviewed`. Today only
-   `plugin_boundary.md` and `e2e_testing.md` are `normative`; every other page
-   is `draft`. `status: draft` means its boundaries and invariants are
-   candidates, not enforced contracts — treat them as questions, and raise a
-   blocking finding only when current code, tests, or AGENTS.md enforce them.
-   A `normative` page's `MUST`/`MUST NOT` invariants (`ENTRY-INV-*`,
-   `CFG-INV-*`, `E2E-INV-*`) are blockers.
+   `validation_paths`, `upstream_refs`, and `last_reviewed`. Today
+   `index.md`, `plugin_boundary.md`, and `e2e_testing.md` are `normative`;
+   every other module page is `draft`. `status: draft` means its boundaries
+   and invariants are candidates, not enforced contracts — treat them as
+   questions, and raise a blocking finding only when current code, tests, or
+   AGENTS.md enforce them. A `normative` page's `MUST`/`MUST NOT` invariants
+   (`INDEX-INV-*`, `ENTRY-INV-*`, `CFG-INV-*`, `E2E-INV-*`) are blockers.
 4. Prefer live code and tests over stale prose when they disagree; report the
    drift against the design page as a finding when the PR touches that area.
 5. Honor the declared dependency direction: role modules (attention/FFN/model
@@ -71,6 +71,8 @@ CODEOWNERS is no longer a single global rule. The global catch-all maps to
 `/docs/gpu/`, and `/.buildkite/cuda/` add `@ronenkat`; `/csrc/npu/` adds
 `@francisleely`; `/tests/e2e/`, `/.agents/skills/run-e2e/`, and
 `/.agents/skills/deploy-afd-k8s/` add `@ronenkat`. Design pages name their own
-`owners`; `e2e_testing.md` is owned by `@yujuancao07` alone. When a design page
-and CODEOWNERS disagree about who owns a contract, report the disagreement
+`owners` and must include every `CODEOWNERS` owner matching their
+`primary_code_paths` (enforced by `tools/pre_commit/check_docs.py`;
+`e2e_testing.md` also includes `@yujuancao07`). When a design page and
+CODEOWNERS still disagree about who owns a contract, report the disagreement
 rather than choosing one silently.

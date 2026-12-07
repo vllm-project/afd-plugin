@@ -7,7 +7,8 @@ direct engineering tone of its merged history — into comment craft.
 ## Recurring review behavior
 
 - Start from the changed contract, not style: pre-commit already owns ruff,
-  format, typos, SPDX, markdownlint, shellcheck, and DCO; never restate them.
+  format, typos, SPDX, markdownlint, check-docs, shellcheck, and DCO; never
+  restate them.
 - Protect the boundaries that make the plugin maintainable: patch fidelity
   against pinned refs, CPU-safe imports, role split, platform twins, the
   no-V1/ModelRunnerV2-only contract, AFD-off transparency, and E2E gate
@@ -19,7 +20,7 @@ direct engineering tone of its merged history — into comment craft.
   E2E gate impact — and nowhere else.
 - Address the owner who actually holds the contract. CODEOWNERS is no longer a
   single global rule: GPU paths add `@ronenkat`, `/csrc/npu/` adds
-  `@francisleely`, E2E paths add `@ronenkat`, and `e2e_testing.md` is owned by
+  `@francisleely`, E2E paths add `@ronenkat`, and `e2e_testing.md` also lists
   `@yujuancao07`. Use the design page's `owners` plus the path-matched
   CODEOWNERS entry, not a generic "PTAL".
 - Defer cleanup to follow-ups; do not block on debt the PR did not create.
