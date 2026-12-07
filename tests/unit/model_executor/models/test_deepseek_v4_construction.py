@@ -51,6 +51,7 @@ def _vllm_config(*, layer_count: int = 2):
             enable_jit_warmup=False,
             moe_backend="cutlass",
         ),
+        lora_config=None,
         model_config=SimpleNamespace(hf_config=config, dtype=torch.float16),
         parallel_config=SimpleNamespace(
             enable_eplb=False,
@@ -141,7 +142,9 @@ def test_v4_model_constructs_only_role_owned_decoder_stages(
     for layer in model.layers:
         if role == "attention":
             assert isinstance(layer.attn, DeepseekV4FlashMLAAttention)
-            assert isinstance(layer.ffn, adapter.RemoteDeepseekV4FFN)
+            assert isinstance(layer.ffn, _FakeMoE)
+            assert isinstance(layer.ffn.gate, adapter._FFNOwnedGate)
+            assert layer.ffn.shared_experts is None
             assert hasattr(layer, "hc_attn_fn")
         else:
             assert isinstance(layer.attn, _FakeMissingLayer)
@@ -177,8 +180,21 @@ def test_v4_model_rejects_native_and_flashinfer_mega_backends(
     vllm_config = _vllm_config()
     vllm_config.kernel_config.moe_backend = backend
 
-    with pytest.raises(RuntimeError, match="does not support MegaMoE"):
+    with pytest.raises(RuntimeError, match="does not support Mega"):
         _make_model(monkeypatch, role="ffn", vllm_config=vllm_config)
+
+
+def test_v4_model_rejects_lora_before_construction(monkeypatch):
+    monkeypatch.setattr(
+        adapter.native,
+        "current_platform",
+        SimpleNamespace(device_type="cuda"),
+    )
+    vllm_config = _vllm_config()
+    vllm_config.lora_config = SimpleNamespace()
+
+    with pytest.raises(RuntimeError, match="DeepSeek-V4 does not support LoRA"):
+        _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
 
 
 def test_v4_ffn_model_has_no_head_mhc_parameters(
@@ -259,31 +275,27 @@ def test_v4_finalizes_only_attention_owned_mhc_broadcast(
     torch.testing.assert_close(broadcast, expected * 1.5)
 
 
-def test_v4_attention_model_allocates_mtp_buffer_for_spec_decode(
-    monkeypatch,
-    construction_env,
+@pytest.mark.parametrize(
+    ("method", "expected_shape"),
+    [("mtp", (8, 16)), ("dspark", None)],
+)
+def test_v4_attention_model_mtp_buffer_matches_draft_method(
+    monkeypatch, construction_env, method, expected_shape
 ):
     vllm_config = _vllm_config()
+    # vLLM reports both methods through use_eagle().
     vllm_config.speculative_config = SimpleNamespace(
         use_eagle=lambda: True,
         uses_draft_model=lambda: False,
+        use_dspark=lambda: method == "dspark",
     )
-    afd_config = SimpleNamespace(
-        compute_gate_on_attention=False,
-        connector="P2pNcclAFDConnector",
-        role="attention",
-    )
-    monkeypatch.setattr(
-        adapter,
-        "parse_afd_config",
-        lambda *_args, **_kwargs: afd_config,
-    )
-    model = adapter.AFDDeepseekV4Model(vllm_config=vllm_config)
+    model = _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
 
     hidden_states = adapter.AFDDeepseekV4ForCausalLM.get_mtp_target_hidden_states(
         SimpleNamespace(model=model)
     )
-    assert hidden_states.shape == (8, 16)
+    shape = None if hidden_states is None else tuple(hidden_states.shape)
+    assert shape == expected_shape
 
 
 def test_v4_ffn_layer_passes_hash_layer_contract_to_moe(

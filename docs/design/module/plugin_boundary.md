@@ -22,8 +22,10 @@ related_code_paths:
 depends_on: []
 validation_paths:
   - "tests/unit/config/**"
+  - "tests/unit/package/test_docs_contracts.py"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
+  - "tests/unit/test_sync_attention_gate_validation.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
@@ -157,8 +159,8 @@ feature validation follows deployment admission.
 When `worker_cls="auto"`, config normalization selects the AFD worker from the
 active platform and configured role after upstream platform normalization.
 Role mismatches, unsupported platforms, non-standard Ascend workers, and
-incorrect explicit worker paths fail before device execution. CAM async always
-uses the NPU worker family.
+incorrect explicit worker paths fail before device execution. CAM async and
+CAM async Mega always use the NPU worker family.
 
 CUDA and Ascend require ModelRunnerV2. Role workers apply an additional
 CPU-safe deployment validator before
@@ -169,9 +171,13 @@ and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
 DBO or ubatching is enabled, it requires exactly two microbatches.
 See the [runtime matrix](../../support.md#tested-runtime-matrix) for
 tested configurations and known DeepSeek-V2-Lite DBO shutdown failures.
-Ascend V2 accepts synchronous `CAMP2pAFDConnector` or `CAMAsyncAFDConnector`.
-Async CAM requires async DP and Attention-side gating; the supported sync
-Attention-side gate has additional feature restrictions. Ascend native DBO
+Ascend V2 accepts synchronous `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`,
+or experimental Ascend A5 `CAMAsyncMegaAFDConnector`.
+Async CAM and Async Mega require `async_dp=true` and Attention-side gating;
+the supported sync Attention-side gate has additional feature restrictions.
+Async Mega is eager-only on both roles and admits Attention-only native DBO;
+see the [CAM async Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
+Ascend native DBO
 requires exactly two microbatches and no speculative decoding. CAMP2P DBO
 requires Attention DP > 1 and supports eager/graph execution; plain MLA graph
 DBO requires `FULL_DECODE_ONLY`. Async CAM supports eager Attention DBO at DP1
@@ -179,8 +185,8 @@ or DP > 1, including when FFN uses FULL. Its DSV4 Attention graph path has
 separate graph and DBO restrictions. FFN remains outside Attention's native
 DBO thread schedule.
 Sequence parallelism follows model policy; synchronous DeepSeek-V2/V3 SP is
-rejected, while Async CAM permits Attention-local model SP. Graph-mode details belong to
-[execution platforms](execution_platforms.md).
+rejected, while Async CAM and Async Mega permit Attention-local model SP.
+Graph-mode details belong to [execution platforms](execution_platforms.md).
 
 The following internal paths remain loadable for compatibility with existing
 commands:
@@ -188,7 +194,7 @@ commands:
 | Platform | Attention | FFN | Related runtime path |
 | --- | --- | --- | --- |
 | CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `afd_plugin.v1.worker.AFDFFNWorker` | `AFDAttentionModelRunnerV2` and connector-driven `GPUFFNModelRunner` are lazy exports; no GPU V1 fallback exists |
-| NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | Native `AFDNPUAttentionModelRunnerV2`; independent `AFDNPUFFNModelRunner` (sync) or `AsyncNPUFFNModelRunner` selected by connector; no MRV1 fallback |
+| NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | Native `AFDNPUAttentionModelRunnerV2`; independent `AFDNPUFFNModelRunner` (sync), `AsyncNPUFFNModelRunner`, or `MegaNPUFFNModelRunner` selected by connector; no MRV1 fallback |
 
 New commands should omit `--worker-cls`. These paths may change with the pinned
 runtime integration and are not stable third-party extension interfaces.
@@ -288,14 +294,16 @@ switch does not activate AFD or relax AFD validation.
 
 The following invariants are normative:
 
-- `ENTRY-INV-001`: top-level package, configuration, and validation imports are
-  safe without vLLM or a device backend installed.
-- `CFG-INV-001`: `additional_config["afd"]` is the canonical configuration
-  channel; aliases are compatibility inputs only.
-- `ENTRY-INV-002`: registration is idempotent within one process and model
-  registration is not reported complete after a required registration error.
-- `CFG-INV-002`: invalid role, topology, connector, endpoint, or worker-class
-  wiring fails before communication resources are initialized.
+- `ENTRY-INV-001`: Top-level package, configuration, and validation imports
+  MUST remain safe without vLLM or a device backend installed.
+- `CFG-INV-001`: `additional_config["afd"]` MUST remain the canonical
+  configuration channel; aliases MUST be accepted as compatibility inputs only
+  and MUST NOT be combined with their canonical keys.
+- `ENTRY-INV-002`: Registration MUST be idempotent within one process, and
+  model registration MUST NOT be reported complete after a required
+  registration error.
+- `CFG-INV-002`: Invalid role, topology, connector, endpoint, or worker-class
+  wiring MUST fail before communication resources are initialized.
 
 ## Upstream relationship and validation requirements
 
@@ -307,11 +315,11 @@ evidence.
 
 ## Limitations and open issues
 
-RFC [#89](https://github.com/JiusiServe/afd-plugin/issues/89) established the
+RFC [#89](https://github.com/vllm-project/afd-plugin/issues/89) established the
 current namespace-presence activation rule and connector-owned typed extra
 configuration. The hard-coded connector allow-list, factory extension surface,
 and optional registration failures are still not declared public extension
-contracts; see [#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+contracts; see [#129](https://github.com/vllm-project/afd-plugin/issues/129).
 
 The factory name allow-list and best-effort patch policy remain explicitly
 **draft** even though their current behavior is test-backed. Making this

@@ -24,8 +24,8 @@ import socket
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -1107,9 +1107,14 @@ def run_ffn_dbo_layers(
     *,
     retain: bool = True,
     stretch_cycles: int = 0,
+    handoff_order: bool = False,
 ) -> FFNPipelineStep:
     """FFN side in the routed runner's order: each stage's send waits until
     just before that stage's next receive, then the lanes join.
+
+    ``handoff_order`` sends each stage right after its own experts instead
+    (D0 E0 C0 D1 E1 C1), the routed runner's order for a capture with
+    ``combine_sm_handoff``.
 
     ``sleep_cycles`` stretches every E0 with a GPU sleep queued right after
     it on the caller stream, and records when C1 of the previous layer and
@@ -1148,12 +1153,15 @@ def run_ffn_dbo_layers(
             if stage == 1 and sleep_cycles and layer > 0:
                 prev_layer, _, prev_e0 = timings[-1]
                 timings[-1] = (prev_layer, c1_end, prev_e0)
-            pending[stage] = (out, payload.context)
+            if handoff_order:
+                connector.send_ffn_output(out, payload.context)
+            else:
+                pending[stage] = (out, payload.context)
             if retain:
                 payloads[layer][stage] = payload
                 outs[layer][stage] = out
             del payload, out
-    for stage in (0, 1):
+    for stage in sorted(pending):
         connector.send_ffn_output(*pending.pop(stage))
     connector.synchronize_lanes()
     return FFNPipelineStep(payloads=payloads, outs=outs, timings=timings, start=start)
@@ -1262,16 +1270,36 @@ def dbo_pipeline_scenario(
         outs = [[torch.empty_like(x) for x, _, _ in layer] for layer in inputs]
     cuda_graph = torch.cuda.CUDAGraph()
     ffn_step = None
+    # With combine_sm_handoff the FFN captures in the handoff order (its
+    # uncaptured warm-up keeps the DBO order, as the routed runner does) and
+    # must gate every expert pass after the first on the other lane's combine.
+    handoff = connector.is_ffn and connector.combine_sm_handoff
+    handoff_edges: list[int] = []
     for capture in (False, True):
         control_step(connector, stages, graph_mode=True)
         torch.cuda.synchronize()
         with torch.cuda.graph(cuda_graph) if capture else nullcontext():
             if connector.is_ffn:
-                ffn_step = run_ffn_dbo_layers(connector, weights, num_layers)
+                with (
+                    _count_handoff_edges(handoff_edges)
+                    if capture and handoff
+                    else nullcontext()
+                ):
+                    ffn_step = run_ffn_dbo_layers(
+                        connector,
+                        weights,
+                        num_layers,
+                        handoff_order=capture and handoff,
+                    )
             else:
                 assert inputs is not None and outs is not None
                 run_attention_dbo_layers(connector, inputs, outs)
         torch.cuda.synchronize()
+    if handoff and handoff_edges != [2 * num_layers - 1]:
+        raise RuntimeError(
+            f"combine_sm_handoff gated {handoff_edges} expert passes in a "
+            f"{num_layers}-layer two-lane capture, expected {2 * num_layers - 1}"
+        )
     for _ in range(args.get("replays", 3)):
         first_step = step + 1
         step += num_layers
@@ -1288,11 +1316,35 @@ def dbo_pipeline_scenario(
         torch.cuda.synchronize()
         check(first_step, ffn_step, inputs, outs, "dbo graph")
     result = checker.finish()
+    if handoff:
+        result["handoff_edges"] = handoff_edges[0]
     if args.get("growth_layers"):
         result["capture_pool_mib"] = _dbo_capture_growth(
             connector, stages, weights, fresh_inputs, args
         )
     return result
+
+
+@contextmanager
+def _count_handoff_edges(counts: list[int]) -> Iterator[None]:
+    """Append how many launch-started edges the connector adds inside."""
+    # Rank processes import the plugin lazily.
+    from afd_plugin.connectors.gpu.deepep_m2n import capture_edges
+
+    original = capture_edges.gate_on_launch_started
+    calls = 0
+
+    def counting(*args: Any) -> None:
+        nonlocal calls
+        calls += 1
+        original(*args)
+
+    capture_edges.gate_on_launch_started = counting
+    try:
+        yield
+    finally:
+        capture_edges.gate_on_launch_started = original
+        counts.append(calls)
 
 
 # The memory a capture whose FFN drops sent rows reserves (its graph pool) may
@@ -1333,6 +1385,7 @@ def _dbo_capture_growth(
                     layers,
                     retain=False,
                     stretch_cycles=args.get("stretch_cycles", 0),
+                    handoff_order=connector.combine_sm_handoff,
                 )
             else:
                 assert inputs is not None and outs is not None

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-# Description: Dispatcher and Meta tests for the 910C and 950 compact CAM extensions.
+# Description: Check compact CAM registration by SoC and 910C Meta kernels.
 # Create: 2026-09-21
 # Note: Meta tensors exercise dispatcher schemas and inference-time validation.
 # History: 2026-09-21 create
-"""Dispatcher and Meta tests for the 910C and 950 compact CAM extensions.
+"""Check the compact CAM dispatcher boundary and the 910C Meta kernels.
 
-Set SOC_VERSION to the build's target before running this file. Mega operators
-are tested on 910C only.
+Set SOC_VERSION to the target used to build the extension.
 No HCCL group or device kernel is launched. These tests do not qualify NPU
 communication, numerical correctness, synchronization, or the legacy connector.
 """
@@ -19,6 +18,13 @@ from types import ModuleType
 import pytest
 
 pytestmark = pytest.mark.npu
+
+COMPACT_CAM_OPERATORS = (
+    "afd_async_dispatch_send",
+    "afd_async_dispatch_recv",
+    "afd_async_combine_send",
+    "afd_async_combine_recv",
+)
 
 
 def _dispatch_recv(torch: ModuleType, *, dynamic_quant: int = 0, moe_rank_id: int = 2):
@@ -40,21 +46,18 @@ def _dispatch_recv(torch: ModuleType, *, dynamic_quant: int = 0, moe_rank_id: in
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    (
-        "afd_async_dispatch_send",
-        "afd_async_dispatch_recv",
-        "afd_async_combine_send",
-        "afd_async_combine_recv",
-    ),
-)
+@pytest.mark.parametrize("name", COMPACT_CAM_OPERATORS)
 def test_afd_async_dispatcher_registers_inference_and_meta_kernels(
-    afd_async_ops_runtime, name: str
+    ascend_ops_runtime, name: str
 ):
-    _assert_dispatch_keys(afd_async_ops_runtime, name)
-    schema = getattr(afd_async_ops_runtime.ops.afd_ascend, name).default._schema
+    _assert_dispatch_keys(ascend_ops_runtime, name)
+    schema = getattr(ascend_ops_runtime.ops.afd_ascend, name).default._schema
     assert {"comm_args", "group_name"} <= {arg.name for arg in schema.arguments}
+
+
+@pytest.mark.parametrize("name", COMPACT_CAM_OPERATORS)
+def test_950_extension_omits_compact_cam_operators(ascend950_ops_runtime, name: str):
+    assert not hasattr(ascend950_ops_runtime.ops.afd_ascend, name)
 
 
 @pytest.mark.parametrize("name", ("afd_mega_dispatch_send", "afd_mega_combine_recv"))
@@ -207,9 +210,9 @@ def test_pull_init_rejects_invalid_layer_map(ascend_ops_runtime, layers):
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 @pytest.mark.parametrize("dynamic_quant", [0, 1])
 def test_afd_async_four_phase_meta_contracts(
-    afd_async_ops_runtime, monkeypatch, dtype_name, dynamic_quant
+    ascend_ops_runtime, monkeypatch, dtype_name, dynamic_quant
 ):
-    torch = afd_async_ops_runtime
+    torch = ascend_ops_runtime
     monkeypatch.delenv("BATCH_SIZE_FACTOR", raising=False)
     dtype = getattr(torch, dtype_name)
     x = torch.empty((4, 64), device="meta", dtype=dtype)
@@ -310,10 +313,10 @@ def test_afd_async_four_phase_meta_contracts(
     [("0.5", 131072), ("0.000003814697265625", 1), ("invalid", 262144)],
 )
 def test_afd_async_receive_capacity_environment_contract(
-    afd_async_ops_runtime, monkeypatch, factor: str, expected_capacity: int
+    ascend_ops_runtime, monkeypatch, factor: str, expected_capacity: int
 ):
     monkeypatch.setenv("BATCH_SIZE_FACTOR", factor)
-    expanded, scales, _, _ = _dispatch_recv(afd_async_ops_runtime, dynamic_quant=1)
+    expanded, scales, _, _ = _dispatch_recv(ascend_ops_runtime, dynamic_quant=1)
 
     assert expanded.shape[0] == expected_capacity
     assert scales.shape[0] == expected_capacity
@@ -321,20 +324,20 @@ def test_afd_async_receive_capacity_environment_contract(
 
 @pytest.mark.parametrize("factor", ["0", "-0.5", "1.5", "nan", "1e-20"])
 def test_afd_async_receive_rejects_invalid_or_empty_capacity(
-    afd_async_ops_runtime, monkeypatch, factor
+    ascend_ops_runtime, monkeypatch, factor
 ):
     monkeypatch.setenv("BATCH_SIZE_FACTOR", factor)
     with pytest.raises(RuntimeError, match="BATCH_SIZE_FACTOR"):
-        _dispatch_recv(afd_async_ops_runtime)
+        _dispatch_recv(ascend_ops_runtime)
 
 
-def test_afd_async_receive_rejects_local_moe_rank_id(afd_async_ops_runtime):
+def test_afd_async_receive_rejects_local_moe_rank_id(ascend_ops_runtime):
     with pytest.raises(RuntimeError, match="global rank"):
-        _dispatch_recv(afd_async_ops_runtime, moe_rank_id=0)
+        _dispatch_recv(ascend_ops_runtime, moe_rank_id=0)
 
 
-def test_afd_async_combine_rejects_noncompact_batch_info_shape(afd_async_ops_runtime):
-    torch = afd_async_ops_runtime
+def test_afd_async_combine_rejects_noncompact_batch_info_shape(ascend_ops_runtime):
+    torch = ascend_ops_runtime
     with pytest.raises(RuntimeError, match="batch_info must be int64"):
         torch.ops.afd_ascend.afd_async_combine_send(
             torch.empty((8, 64), device="meta", dtype=torch.bfloat16),
@@ -354,8 +357,8 @@ def test_afd_async_combine_rejects_noncompact_batch_info_shape(afd_async_ops_run
         )
 
 
-def test_afd_async_send_rejects_autograd_inputs(afd_async_ops_runtime):
-    torch = afd_async_ops_runtime
+def test_afd_async_send_rejects_autograd_inputs(ascend_ops_runtime):
+    torch = ascend_ops_runtime
     with pytest.raises(RuntimeError, match="inference only"):
         torch.ops.afd_ascend.afd_async_dispatch_send(
             torch.empty(

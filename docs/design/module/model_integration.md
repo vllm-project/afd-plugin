@@ -20,15 +20,16 @@ depends_on:
   - "execution_platforms.md"
 validation_paths:
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py"
-  - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layout.py"
   - "tests/unit/model_executor/**"
   - "tests/unit/test_forward_context.py"
   - "tests/gpu/test_attention_routing.py"
+  - "tests/gpu/test_experts_shell_gpu.py"
   - "tests/e2e/models/**"
   - "tests/e2e/accuracy/**"
 upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.models.deepseek_v32.nvidia.model"
   - "vLLM vllm.model_executor.models.qwen3_moe"
@@ -38,16 +39,19 @@ upstream_refs:
 verified_platform_refs:
   - "DeepSeek V2 Lite GPU and NPU model E2E paths"
   - "DeepSeek V2 Lite DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, Attention TP2)"
+  - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
   - "CAM async NPU model E2E path"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
+  - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
 related_issues:
   - "#86"
   - "#88"
   - "#105"
   - "#129"
   - "#225"
-last_reviewed: 2026-11-09
+  - "#638"
+last_reviewed: 2026-11-26
 ---
 
 # Model integration
@@ -67,18 +71,19 @@ make a backend-specific worker class the shared model API.
 ## Shared FFN components
 
 `model_executor/models/` owns model structure and checkpoint policy.
-`model_executor/ffn/remote.py` contains the remote proxies shared by CUDA and
-Ascend models, and the Attention-role MoE runners built through vLLM's
-`FusedMoEFactory`, which its factory currently enables for CUDA P2P only.
-`model_executor/ffn/npu/` owns the NPU-specific Async CAM
-layout, quantized weight contracts and native compute implementations:
+`model_executor/ffn/remote.py` contains the shared remote proxies and CUDA
+MoE runners. Ascend CAM runners and their V4 gate logic live in
+`model_executor/ffn/npu/remote.py`. Each connector registers its runner and device
+with `AFDConnectorFactory`. At layer construction, `build_expert()` looks up
+the registered class and passes it to vLLM's `FusedMoEFactory`.
 
 | Component | Responsibility | Dependencies |
 | --- | --- | --- |
-| `remote.py` | Connector-independent dense/MoE proxies, routed TP padding, and the Attention-role MoE runners built through vLLM's `FusedMoEFactory` | Connector contracts, the plugin AFD config, public vLLM helpers, the native fused-MoE factory, runner and routed-experts classes, and package forward context; no CAM, concrete model or compute imports |
-| `npu/async_cam.py` | CAM model-side TP/SP layout conversion, padding, output restoration and native DBO receive handoff | Connector contracts and native DBO hooks; no concrete model or compute imports |
+| `experts_shell.py` | Shared experts-only FFN shell (`AFDFFNExpertsModel`), model-family spec (`FFNExpertsSpec`), routed-experts protocol (`RoutedExpertsModel`), and checkpoint weight filter (`is_routed_block_weight`) | Plugin AFD config, `_weight_utils.layer_weight_path`, and vLLM's `AutoWeightsLoader`/`WeightsMapper`; no concrete model or worker imports |
+| `remote.py` | Build remote experts, send and receive FFN results, and run CUDA P2P and DeepEP M2N | Connector registry, vLLM MoE factory and forward context |
+| `npu/remote.py` | CAMP2P, Async CAM and Async Mega runners, V4 gate routing and Ascend weightless experts | Shared remote runner, CAM layout and DBO helpers, Mega payload and receive helpers |
 | `npu/expert_weights.py` | Loaded `QuantizedExpertWeights`, Ascend quantized layout validation, geometry and graph signatures | Torch tensors with the Layered/Mega W4A8/W8A8 storage and scale contracts; no native operator lookup or workspace allocation |
-| `npu/compute.py` | Independent NPU Layered and Mega native implementations and their buffers | Expert weights and explicit configuration/communication arguments; no model internals |
+| `async_cam_runtime/async_cam_layered.py`, `async_cam_runtime/async_cam_mega.py` | Execute Layered or Mega work on FFN | Loaded expert weights, runtime configuration and communication state |
 
 ```mermaid
 flowchart TD
@@ -86,25 +91,23 @@ flowchart TD
     Runner --> Model[Concrete model adapter]
     Model --> Remote[ffn/remote.py]
     Remote --> Connector[Connector / Session]
-    Model --> CAM[ffn/npu/async_cam.py]
+    Remote -->|Ascend CAM| CAM[ffn/npu/remote.py]
     CAM --> Connector
     Model --> Weights[ffn/npu/expert_weights.py]
-    Runner --> Compute[ffn/npu/compute.py: Layered OR Mega]
+    Runner --> Compute[Async CAM Layered or Mega executor]
     Compute --> Weights
     Compute --> Native[Native NPU operators]
 ```
 
 DeepSeek V2, Qwen3, Qwen3.5 and CUDA/Ascend V4 use the shared remote components.
-The NPU CAM helpers adapt model tensors to remote FFN calls across Ascend
-model families. Their placement under `ffn/npu/` reflects the backend-specific
-CAM contract. The quantized weight contract is shared by Layered and Mega;
-its packed weights, encoded scales and graph signatures describe the Ascend
-layout rather than a cross-platform quantization interface. Connector/Session
-owns transport windows, pending work and Push/Pull protocol state. The shared
-remote module does not import `ffn/npu/`, and neither remote module imports
-compute.
-Gate, Hash routing, shared experts, dense-layer behavior and DSpark target/draft
-identities remain model-owned. The Async runner receives loaded weights through
+The pinned Ascend factory combines AFD's weightless expert class with its
+native routed-experts class at construction. CAM transport windows and pending work
+belong to the connector. Layered and Mega use the same packed weights,
+encoded scales and graph signatures on FFN.
+The model owns dense-layer behavior and, for V4, the gate weights, Hash table,
+shared experts and DSpark layer identities. On Attention, the CAMP2P and Async
+CAM runners use the V4 gate to select experts before dispatch.
+The Async FFN runner receives loaded weights through
 `get_quantized_expert_weights()` and selects one compute implementation. Mega
 neither constructs Layered nor keeps the connector; its live communication
 arguments are bound after connector initialization.
@@ -122,26 +125,71 @@ and RoPE buffer ownership live in `v1/worker/npu/attention_metadata.py`: the
 NPU ubatch runner owns stage isolation and stable FULL-graph buffer addresses.
 SFA/MLA/DSA-specific handling stays explicit inside that worker-side module.
 
+## Runner hook contract
+
+The AFD workers call a small set of hooks on the object returned by
+`ModelRunner.get_model()`. Mixins in `models/model_utils.py` declare that
+contract once. A base pair carries the hooks every adapter serves, and two
+opt-in pairs carry the hooks only some connector paths use:
+
+- `AFDModelHooks` is mixed into the inner model, the class that owns
+  `self.layers`. It forwards per-layer hooks to the target decoder layer.
+- `AFDCausalLMHooks` is mixed into the outer class returned by `get_model()`.
+  It forwards every hook to `afd_inner_model()` and declares the transport
+  flags the FFN runners read.
+- `AFDRoutedExpertsModelHooks` and `AFDRoutedExpertsCausalLMHooks` add
+  `get_routed_experts` for routed-experts connectors.
+- `AFDRouterLogitsModelHooks` and `AFDRouterLogitsCausalLMHooks` add
+  `compute_experts_output` and `get_experts_routing_spec` for a non-routed
+  connector with `compute_gate_on_attention`, where Attention sends router
+  logits.
+
+| Hook | Pair | Purpose |
+| --- | --- | --- |
+| `compute_ffn_output(hidden_states, layer_idx, **ffn_inputs)` | Base | Run one layer's FFN stage on the FFN role. `ffn_inputs` carries transport-specific tensors (`input_ids` on CUDA V4, `topk_ids`/`topk_weights` on NPU Attention-side routing, plus `activation_scale` for MXFP8 payloads); the mixin passes them through unchanged and each layer validates its own payload. |
+| `get_experts_layer_indices()` | Base | List the MoE layers. Every inner model overrides it. |
+| `get_routed_experts(layer_idx)` | Routed experts | Return one layer's vLLM `RoutedExperts` module, read by the routed-experts FFN runner. |
+| `compute_experts_output(hidden_states, layer_idx, router_logits)` | Router logits | Run one layer's routed experts from router logits sent by Attention, called by the GPU FFN runner. |
+| `get_experts_routing_spec(layer_idx)` | Router logits | Return the static router width and dtype the GPU FFN runner uses to size the router-logits receive. Each opting-in model implements it. |
+
+`AFDCausalLMHooks` also declares `afd_requires_input_ids = False` and
+`afd_requires_attention_routing = False`. A model that needs the transport to
+carry a tensor overrides the flag, and the GPU and NPU FFN runners read it as a
+plain attribute instead of probing with `getattr`.
+
+| Adapter | Pairs | Why |
+| --- | --- | --- |
+| DeepSeek V2 family | Base, routed experts, router logits | Serves routed-experts connectors and GPU P2P with the gate on Attention. |
+| Qwen3 MoE, Qwen3.5/3.6 | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
+| CUDA DeepSeek V4 | Base | Rejects `compute_gate_on_attention` and keeps its MoE under `layer.ffn`. |
+| Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
+
+Each adapter keeps only model-specific hooks (`get_experts_layer_indices`, a
+native `get_experts_routing_spec`, or a layer-specific
+`compute_experts_output`). NPU DSpark retains its own hook implementations and
+router payload.
+
 ## Implementation evidence
 
 | Area | Source | Focused validation |
 | --- | --- | --- |
 | Registration map | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
+| Runner hook contract | [`model_utils.py`](../../../afd_plugin/model_executor/models/model_utils.py) | [`test_model_utils.py`](../../../tests/unit/model_executor/models/test_model_utils.py), Qwen3.5 wrapper forwarding in [`test_qwen3_5_contract.py`](../../../tests/unit/model_executor/models/test_qwen3_5_contract.py), Ascend V4 receive mode in [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py) |
 | Role-aware model and weight loading | [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py), [`_weight_utils.py`](../../../afd_plugin/model_executor/models/_weight_utils.py) | [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), [`test_weight_utils.py`](../../../tests/unit/model_executor/models/test_weight_utils.py), model and accuracy E2E suites |
 | GLM-5.x CUDA DSA role boundary | [`deepseek_v32.py`](../../../afd_plugin/model_executor/models/deepseek_v32.py) | [`test_deepseek_v32_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v32_construction.py), [`test_deepseek_v32_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v32_weight_policy.py), [GLM-5.3 E2E](../../../tests/e2e/models/glm_5_3/test_glm_5_3.py) |
 | DeepSeek V4 CUDA role boundary | [`deepseek_v4.py`](../../../afd_plugin/model_executor/models/deepseek_v4.py) | [`test_deepseek_v4_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_construction.py), [`test_deepseek_v4_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_proxy.py), [`test_deepseek_v4_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_weight_policy.py) |
-| DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`npu/deepseek_v4_attention_gate.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_attention_gate.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
+| DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
 | Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_qwen3_moe_weight_policy.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_weight_policy.py) |
 | CUDA remote-experts boundary | [`ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py), [`gpu/p2p.py`](../../../afd_plugin/connectors/gpu/p2p.py) | [`test_remote.py`](../../../tests/unit/model_executor/ffn/test_remote.py), [`test_p2p_experts_contract.py`](../../../tests/unit/connectors/test_p2p_experts_contract.py), [`test_deepseek_v2_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_proxy.py), bit-exact native-kernel parity in [`test_attention_routing.py`](../../../tests/gpu/test_attention_routing.py) |
-| Qwen3 MoE FFN-only routed-experts shell | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py) |
+| Shared FFN-only routed-experts shell | [`ffn/experts_shell.py`](../../../afd_plugin/model_executor/ffn/experts_shell.py), [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py), [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py) | [`test_experts_shell.py`](../../../tests/unit/model_executor/ffn/test_experts_shell.py), [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), bit-exact GPU checkpoint expert-view parity in [`test_experts_shell_gpu.py`](../../../tests/gpu/test_experts_shell_gpu.py) |
 | Forward-context adapter | [`forward_context.py`](../../../afd_plugin/forward_context.py) | [`test_forward_context.py`](../../../tests/unit/test_forward_context.py) |
 | NPU Async CAM native DBO handoff | [`async_cam_dbo.py`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_dbo.py), [`npu/ubatch_runner.py`](../../../afd_plugin/v1/worker/npu/ubatch_runner.py) | [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py) |
-| Ascend DeepSeek V4 FFN W8A8 scales | [`deepseek_v4_weights.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_weights.py) | [`test_deepseek_v4_weights.py`](../../../tests/unit/model_executor/models/npu/test_deepseek_v4_weights.py) |
+| Ascend DeepSeek V4 FFN W8A8 post-load scales | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [`test_deepseek_v4_weights.py`](../../../tests/unit/model_executor/models/npu/test_deepseek_v4_weights.py) |
 | Ascend CAM dispatch layout | [`async_cam_layout.py`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_layout.py) | [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py) |
 | Ascend stage metadata and RoPE ownership | [`worker/npu/attention_metadata.py`](../../../afd_plugin/v1/worker/npu/attention_metadata.py) | [`test_attention_metadata.py`](../../../tests/unit/v1/worker/npu/test_attention_metadata.py) |
 | Ascend external-routing MoE execution | [`npu/deepseek_v4_external_routing_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_external_routing_moe.py) | [`test_deepseek_v4_external_routing_moe_cpu.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_external_routing_moe_cpu.py) |
-
-| Ascend CAM orchestration | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
+| Ascend CAM orchestration | [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py), [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [CAMP2P runner](../../../tests/unit/model_executor/models/test_camp2p_moe_runner.py), [Async CAM runner](../../../tests/unit/model_executor/models/test_deepseek_v4_cam_layout.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
+| DeepSeek V4.1 Ascend role boundary | [`npu/deepseek_v41.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41.py) | [`test_deepseek_v41.py`](../../../tests/unit/model_executor/models/npu/test_deepseek_v41.py) |
 
 ## Model registration
 
@@ -152,6 +200,7 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | --- | --- | --- |
 | `DeepseekForCausalLM` | `AFDDeepseekForCausalLM` | `AFDDeepseekForCausalLM` |
 | `DeepseekV2ForCausalLM` | `AFDDeepseekV2ForCausalLM` | `AFDDeepseekV2ForCausalLM` |
+| `DeepseekV2RoutedExperts` | `AFDDeepseekV2RoutedExperts` | `AFDDeepseekV2RoutedExperts` (internal FFN-only alias) |
 | `DeepseekV3ForCausalLM` | `AFDDeepseekV3ForCausalLM` | `AFDDeepseekV3ForCausalLM` |
 | `DeepseekV32ForCausalLM` | `AFDDeepseekV32ForCausalLM` | `AFDDeepseekV3ForCausalLM` |
 | `DeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` |
@@ -165,15 +214,19 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
 checkpoint architecture and resolve to vLLM's native model class.
-For CUDA FFN workers using a routed-experts connector, Qwen3 MoE selects the
-internal FFN-only shell alias instead of the CausalLM wrapper.
+For CUDA FFN workers and standalone GPU FFN services using a routed-experts
+connector, both Qwen3 MoE and DeepSeek V2 select their internal FFN-only shell
+alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts`, backed by
+`AFDFFNExpertsModel`) instead of the CausalLM wrapper.
 
 The DeepSeek and DeepSeek V2/V3/V3.2 aliases, and the GLM alias on NPU, share
-the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, Qwen3
-MoE, and Qwen3.5/3.6 each have a separate wrapper around their matching native
-architecture. These aliases
-express known compatible architecture families; they do not make any wrapper
-a generic MoE model API.
+the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, DeepSeek
+V4.1, Qwen3 MoE, and Qwen3.5/3.6 each have a separate wrapper around their
+matching native architecture. These aliases express known compatible
+architecture families; they do not make any wrapper a generic MoE model API.
+DeepSeek V4.1 has no native CUDA implementation, so its alias resolves only on
+Ascend NPU and model-config resolution rejects other device types before model
+loading.
 
 ## Role-aware module construction
 
@@ -187,7 +240,7 @@ needed by the split execution.
 | Attention module and KV-facing computation | Constructed and executed. | Not constructed. |
 | MoE with `compute_gate_on_attention=false` | CUDA constructs the native MoE shell without a gate; its experts are a `FusedMoEFactory` runner without expert weights that sends the hidden states. NPU sends after post-Attention normalization. | Native gate and experts are constructed and executed from connector input. |
 | MoE with `compute_gate_on_attention=true`, CUDA P2P | CUDA keeps the native gate on the shell and passes it to the `FusedMoEFactory` runner, which applies it and sends the router logits with the hidden states. | Expert MLP is constructed and consumes transferred router logits or routed payloads without rerunning the gate. |
-| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts; runs only the routed experts on the dispatched top-k IDs and weights. |
+| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, or Qwen3.5/3.6's full native block, whose gate and shared expert stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
 | Dense MLP, normal mode | Not constructed; output is sent after post-Attention normalization. | Constructed and executed from connector input. |
 | Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed and a dense-layer FFN compute request is rejected. |
 | Embedding, final norm, pipeline placeholders | Created according to the pinned pipeline-rank rules. | Same wrapper lifecycle rules; only role-required parameters are loaded. |
@@ -205,11 +258,24 @@ shared experts as native, and its routed experts send the routes, with the TP
 padding rows unrouted. FFN runs only the routed
 experts, and combine returns each token's weighted top-k sum, which the runner
 scales as native. CUDA Attention-side remote experts currently reject EPLB. On Ascend,
-the DeepSeek V2 family uses synchronous CAMP2P with the gate on FFN.
+DeepSeek V2/V2-Lite passes the decoder's 2D activation directly to the
+CAMP2P MoE runner. FFN runs the complete native MoE. Dense layers use
+`RemoteFFNProxy`. Ascend's remote experts keep the weightless AFD quantization
+method through post-load processing.
 
 The full AFD model remains decorated with vLLM's compile support. Backend-only
 helpers are imported inside the NPU path so CUDA model import does not require
 vLLM-Ascend.
+
+On CUDA, each model passes the vLLM features it doesn't support to
+`reject_unsupported_features()` in
+[`model_utils.py`](../../../afd_plugin/model_executor/models/model_utils.py),
+which rejects them before construction with the same message for every model:
+speculative decoding and LoRA for the DeepSeek V2/V3 family, Qwen3 MoE and
+Qwen3.5/3.6, and LoRA for DeepSeek V4, whose Attention keeps the MTP hidden
+states. `validate_gpu_model_runner_v2_config` already rejects pipeline
+parallelism, EPLB and the `use_sequence_parallel_moe` config flag for every GPU
+model at Worker startup, so the shared check leaves them out.
 
 ### GLM-5.x CUDA boundary
 
@@ -261,14 +327,16 @@ block-128 FP8 experts run on DeepGEMM with the FP8 payload.
 splits immediately around each decoder FFN. Attention owns Attention, all mHC
 residual-stream state and normalization, embeddings/finalization, auxiliary
 CUDA streams, and sparse-index buffers. It sends only the normalized
-two-dimensional FFN activation plus token-aligned `input_ids` through a
-parameter-free `RemoteDeepseekV4FFN`. FFN owns the complete native
+two-dimensional FFN activation plus token-aligned `input_ids` through the
+remote experts of vLLM's own `DeepseekV4MoE`. FFN owns the complete native
 `DeepseekV4MoE`, including its hash router, and returns the FFN activation.
 
-`RemoteDeepseekV4FFN` inherits the shared `RemoteFFNProxy` transport and keeps
-V4's token-ID validation and missing-context error. It accepts the native MoE
-call, so vLLM's own decoder-layer forward runs on Attention. The common
-implementation owns metadata creation, stage selection and send/yield/receive
+Attention builds the native `DeepseekV4MoE` while the module's
+`FusedMoEFactory` name is bound to `build_expert()`, and restores the name
+afterwards. The gate and the shared experts are then dropped, so the block
+keeps no parameters and vLLM's own decoder-layer and MoE forward run on
+Attention. `AFDRemoteMoERunner` owns metadata creation, stage selection and
+send/yield/receive
 ordering. mHC broadcast-weight finalization delegates to the native model on
 Attention; the FFN role skips it because it owns no mHC parameters.
 
@@ -277,7 +345,8 @@ other layer-local and mHC head parameters on Attention; common non-layer paths
 remain available to both roles for the native loader lifecycle. The adapter is
 CUDA-only and requires synchronous `P2pNcclAFDConnector`,
 `compute_gate_on_attention=false`, and pipeline-parallel size 1. It rejects
-sequence-parallel MoE, EPLB, and the `deep_gemm_mega_moe` backend. The P2P
+LoRA and the `deep_gemm_mega_moe` backend, and the GPU validator rejects
+sequence-parallel MoE and EPLB. The P2P
 connector validates one-dimensional `torch.int32` input IDs and preallocates
 their receive buffers for graph execution. See the
 [runtime matrix](../../support.md#tested-runtime-matrix) for tested
@@ -287,15 +356,24 @@ CUDA configurations and validation limits.
 
 [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py)
 wraps the native Ascend model independently of the CUDA adapter. Attention
-owns attention, mHC, normalization and finalization. Synchronous CAMP2P has two
-shapes, selected by the common `compute_gate_on_attention` field: with `false`
-the FFN role owns the native gate and MoE, and with `true` (DeepSeek-V4, TP 1; DBO or
-ubatching additionally requires Attention DP > 1 and exactly two microbatches) the
-router and shared experts run on Attention and FFN executes only the transported
-routed experts. The connector-local flag of the same name is
-kept for compatibility and does not select the mode. Async CAM keeps the
-Hash/top-k router and shared experts on Attention and sends only routed-expert
-work; `dynamicQuant=1` is required.
+owns attention, mHC, normalization and finalization. The MoE block creates
+the role-local gate and shared MLP at their checkpoint names. The connector
+selects the runner when the layer is built.
+
+| V4 configuration | Attention-side wire and completion |
+| --- | --- |
+| CAMP2P, gate on FFN | Every layer sends its normalized activation and rank-local token IDs, then receives the complete MoE output. |
+| CAMP2P, gate on Attention | Send the activation and top-k IDs/weights, run shared experts on the original rows, yield, receive on the sending stage, then add shared once. FFN runs external routing. Both roles use TP 1. DBO requires Attention DP > 1, two microbatches and speculative decoding disabled. |
+| Async CAM, gate on Attention | Dispatch rank-local rows and routes, run shared experts and yield. The owning microbatch restores the combined result's TP/SP layout before adding shared. The connector-driven FFN executor uses `dynamicQuant=1`. |
+
+The common `compute_gate_on_attention` field selects the placement.
+With the gate on Attention, both CAM runners project the local token rows in
+FP32 and select top-k before preparing the transfer. Hash layers look up the
+IDs for those same rows in the model's checkpoint table. The selector applies
+`routed_scaling_factor` to the weights once.
+On FFN, `process_weights_after_loading()` restores a missing
+`w13_weight_scale_fp32` from the canonical W8A8 scale for static experts
+after native quantization finalization.
 
 The DSpark adapter follows the same boundary. Native checkpoint names
 `mtp.0..2` and KV names are retained; its CAM layer IDs start at the target's
@@ -304,7 +382,7 @@ routing. F loads one set of target and draft expert shards before rendezvous,
 then serves both from its existing receive loop. Each native draft proposal
 installs its own AFD metadata and opts out of cross-DP synchronization; native
 sampling, rejection, heads and context-KV updates are inherited. The
-[0.32 recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md)
+[DSpark A/F recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md)
 describes A/F serving. In PD deployments, Prefill uses the upstream complete
 draft model and KV connector. Attention may use native graphs with or without
 PD and Attention-local FlashComm1/SP, with matching target/draft TP and DBO
@@ -330,6 +408,52 @@ an exact-answer smoke case; V4 true native DBO still requires model accuracy
 qualification. See
 [E2E testing](e2e_testing.md) and the [layered guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#w4a8-and-w8a8-layered-gmm).
 
+### DeepSeek V4.1 Ascend boundary
+
+[`npu/deepseek_v41.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41.py)
+wraps vLLM-Ascend's native `AscendDeepseekV41LLMForCausalLM`. V4.1 is a distinct
+architecture rather than a V4 variant: it adds source-shared hybrid attention
+state, candidate-index buffers, Engram n-gram memory, and bounded decoder
+replay. Attention therefore keeps the complete native decoder forward and only
+its FFN slot is replaced by a parameter-free `RemoteFFNProxy`. FFN constructs
+the native `DeepseekV41MoE`. This PR covers only synchronous CAMP2P with the
+gate on FFN; the Async CAM layered-extraction path is split out to a follow-up
+branch and is rejected at admission here.
+
+The router shell and CAM exchange are parameter-identical to DeepSeek V4, so
+the adapter subclasses
+`AFDDeepseekV4MoE` only to widen `forward` with the native
+`already_sequence_parallel` argument.
+gate-on-FFN reuses the V4 Hash-id proxy.
+
+Engram tables, candidate buffers, and shared attention state exist only on
+Attention. The FFN role declares `has_engram = False`, so the inherited native
+`load_weights` drops every `.engram.` path, and role filtering classifies
+`engram` paths as Attention-only. Decoder replay is disabled on the Attention
+role: its custom op cannot carry a cross-role CAM exchange, so each layer runs
+eagerly instead. Engram configurations still reject native DBO and
+microbatching, matching the upstream engine-level constraint.
+
+Checkpoint weights are filtered once by layer-stage path before the native
+loader runs. `attn`/`self_attn` and `engram` load on Attention;
+`ffn`/`mlp` parameters load on FFN except gate parameters, which follow
+`compute_gate_on_attention` and the vision-only `gate.bias_vl` bias, which is
+FFN-only; norms, `hc_*` state, and non-layer paths load on both roles;
+`vision.`, `aligner.`, `image_`, and `mtp.` paths are dropped after removing
+an optional `model.` prefix for classification. Original names reach the loader
+unchanged. An unclassified
+layer path raises instead of silently loading on both roles.
+
+This path requires Ascend NPU, text-only execution through
+`--language-model-only`, pipeline-parallel size 1, synchronous CAMP2P and
+`compute_gate_on_attention=false`. It rejects Async CAM/Async Mega, EPLB,
+prefill/decode context parallelism, speculative decoding, LoRA, and
+`cache_config.swa_bounded_replay` during construction. On A5 (4A4F, Engram on,
+`FULL_DECODE_ONLY` graph) the full GSM8K set scored 95.75 eager / 95.60 graph
+and the 128×8222/32 synthetic run reached 375,661 total token/s with zero failed
+requests. Numerical parity against the colocated native model and long stability
+runs remain unqualified.
+
 ### Qwen3 MoE CUDA boundary
 
 `AFDQwen3MoeModel` uses the native `decoder_layer_type` injection hook. The
@@ -347,28 +471,30 @@ sequence-parallel, as in DeepSeek's M2N row: each TP rank sends its slice of
 the tokens, with the padding rows unrouted, and the TP group then all-gathers
 the output. Native weight loading follows role-based filtering.
 
-Both paths are CUDA-only and reject the `use_sequence_parallel_moe` config
-flag, EPLB, pipeline parallelism, speculative decoding, and LoRA during
-construction.
+Both paths are CUDA-only and reject speculative decoding and LoRA during
+construction. The GPU validator rejects the `use_sequence_parallel_moe` config
+flag, EPLB and pipeline parallelism before that.
 
 ### Qwen3.5/3.6 MoE CUDA boundary
 
 `AFDQwen3_5MoeForConditionalGeneration` is a distinct wrapper around vLLM's
 native hybrid Qwen3.5/3.6 architecture. Attention owns embeddings, norms, and
-linear/full-attention state, then sends hidden states only: its MoE keeps the
-native `Qwen3NextSparseMoeBlock.forward`, with experts built by the same
-`FusedMoEFactory` runner as DeepSeek's gate-on-FFN path. FFN owns the native
-gate, routed experts, shared expert, and shared-expert gate.
+linear/full-attention state. Its MoE keeps the native
+`Qwen3NextSparseMoeBlock.forward`, with experts built through `build_expert()`
+as for DeepSeek. With P2P it sends hidden states only, and FFN owns the gate and
+all experts. With DeepEP M2N, as in DeepSeek's M2N row, Attention also builds
+the gate and the gated shared expert, sends the routes and runs the shared
+expert; FFN loads the gate and shared expert too but runs only routed experts.
 
 This path is CUDA-only, text-only, and requires `--language-model-only`,
-`compute_gate_on_attention=false`, and `pipeline_parallel_size=1`. It rejects
-multimodal execution, sequence-parallel MoE, EPLB, speculative decoding, and
-LoRA before language-model construction; NPU model-config resolution fails
+`compute_gate_on_attention=true` with DeepEP M2N and `false` otherwise, and
+`pipeline_parallel_size=1`. It rejects multimodal execution, speculative
+decoding, and LoRA before language-model construction, and the GPU validator
+rejects sequence-parallel MoE and EPLB; NPU model-config resolution fails
 before model loading. GDN DBO is unsupported under native hybrid/multimodal
 DBO validation; ordinary eager and graph execution remain supported. The
-2A1F suite keeps static EP and PP1. Attention-side router transport, async
-communication, multi-node, quantization, and performance remain outside the
-validated scope.
+2A1F suite keeps static EP and PP1. Async communication, multi-node,
+quantization, and performance remain outside the validated scope.
 
 ## Forward-context contract
 
@@ -390,15 +516,14 @@ Async CAM reuses native DBO child slices, attention metadata and execution. The 
 installs `afd_metadata` on the native child context; CAM transfer metadata and
 TP/SP layout conversion and the single-window receive hook share the
 model-side communication boundary in `connectors/npu/async_cam_runtime/async_cam_layout.py`. Metadata ownership and the live connector reference
-remain **draft** under [#88](https://github.com/JiusiServe/afd-plugin/issues/88)
-and [#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+remain **draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88)
+and [#105](https://github.com/vllm-project/afd-plugin/issues/105).
 
 ## Model execution flow
 
-On Ascend, DeepSeek V2 runs the native decoder forward. After Attention and
-normalization, the layer's `RemoteFFNProxy` sends hidden states through
-synchronous CAMP2P, yields when DBO is enabled, and receives the FFN result
-for that layer. The native model forward advances to the next layer.
+On Ascend, the DeepSeek V2/V2-Lite decoder calls the CAMP2P runner at MoE
+layers and `RemoteFFNProxy` at dense layers. Both send the normalized hidden
+states, yield for DBO and receive the completed FFN result for that stage.
 
 The FFN runner calls the causal-LM wrapper's `compute_ffn_output()`, which
 dispatches to the selected decoder layer. Normal mode executes that layer's
@@ -435,8 +560,8 @@ sequenceDiagram
 ```
 
 DeepSeek V4 Async CAM uses the same model forward for unsplit execution and
-native DBO children. Its MoE sends top-k payloads through `send_async_cam_remote_call()`;
-native peer receive hooks reclaim the single CAM window before another send.
+native DBO children. Its registered Async CAM runner sends top-k payloads through
+`send_async_cam_remote_call()`. Native peer receive hooks reclaim the single CAM window before another send.
 Only the resumed owner restores layout, performs TP collectives, and adds its
 shared output. Native DBO owns all microbatch boundaries.
 
@@ -458,8 +583,9 @@ filtering:
 - FFN loads the MLP/expert and required common parameters and skips unrelated
   Attention parameters. In gate-on-Attention mode it also skips dense MLP
   parameters because those layers execute on Attention.
-- With a routed-experts connector (DeepEP M2N), MoE `shared_experts`
+- With a routed-experts connector (DeepEP M2N), DeepSeek's MoE `shared_experts`
   parameters load on Attention only; FFN builds its MoE without shared experts.
+  Qwen3.5/3.6 loads its gate and gated shared expert on both roles instead.
 - Model-specific missing, fused, redundant, and pipeline parameters retain the
   upstream skip/mapping behavior instead of being treated as AFD errors.
 
@@ -513,8 +639,8 @@ The common metadata and transfer-state contracts remain DeepSeek-oriented.
 Qwen3 MoE reuses only their existing remote-experts boundary and does not expand
 them into a generic model API. Metadata ownership and transfer state decisions
 remain linked to
-[#88](https://github.com/JiusiServe/afd-plugin/issues/88) and
-[#105](https://github.com/JiusiServe/afd-plugin/issues/105).
+[#88](https://github.com/vllm-project/afd-plugin/issues/88) and
+[#105](https://github.com/vllm-project/afd-plugin/issues/105).
 
 The current `AFDForwardContextMetadata` shape, connector reference, native
 child-context adapters, and architecture aliases remain **draft**. They describe the working

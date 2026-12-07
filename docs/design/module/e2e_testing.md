@@ -3,6 +3,9 @@ title: E2E testing
 kind: module
 status: normative
 owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@ronenkat"
   - "@yujuancao07"
 primary_code_paths:
   - "tests/e2e/case.py"
@@ -75,7 +78,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-48 existing definitions: 38 CUDA and ten NPU. Stable node IDs and the 15
+64 existing definitions: 52 CUDA and 12 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -109,9 +112,11 @@ configuration, and `cleanup_profile`. Sync connectors start FFN then Attention;
 async CAM starts Attention then FFN. The NPU async profile alone keeps its
 scoped FFN process-ownership cleanup exception; other profiles are strict.
 `Deployment.ffn_service` replaces the FFN role's `vllm serve` with the
-standalone FFN service under `torchrun` on one host. Readiness adds every
-rank's `/ready`; a passing case ends with `/stop` on every rank, then
-Attention, and requires a clean launcher exit and released resources per rank.
+standalone FFN service, one `torchrun` node per host or pod holding FFN ranks.
+On one host, readiness adds every rank's `/ready`; multi-pod relies on the
+Attention leader's `/health`, as for `vllm serve`. A passing case ends with
+`/stop` on every rank, then Attention, and requires a clean launcher exit and
+released resources per rank.
 Its torchrun workers sit outside the launcher's process group, so cleanup also
 sweeps FFN processes by run environment.
 `Deployment.dbo` supplies a default, and an explicit `Role.dbo` overrides it.
@@ -125,14 +130,16 @@ the service CLI timeout. Existing worker environment overrides are retained and
 recorded in the effective configuration. Other profiles keep their declared
 shutdown budgets and do not gain this worker default.
 
-The ten existing GPU multi-pod entries use model-local distributed Cases.
+The 16 GPU multi-pod entries use model-local distributed Cases.
 `multi_pod` derives local RoleSlots and coordinates addresses, launch barriers,
 verdict and departure; `deployment.py` builds commands and owns local processes.
 The original distributed workload, liveness and cleanup checks are retained;
 no cross-pod MRV2/Hash evidence is added. Unsupported execution checks fail
 before launch rather than being silently dropped. Every pod records the actual
 evaluator configuration/results, its local outcome and cleanup. Qualification
-requires every pod's acceptance entry to pass.
+requires every pod's acceptance entry to pass. With the standalone FFN service,
+each pod holding FFN ranks runs one `torchrun` node, and every pod stops its
+service ranks before any pod stops Attention, as on one host.
 
 The two NPU multi-pod entries and older dedicated FFN/DSpark callers retain
 their legacy path. Remaining legacy CLI scenario configuration is NPU-only;
@@ -153,7 +160,7 @@ ordinary graph checks require FULL mode and request-window replay on every FFN
 rank. Implementation/collection does not establish device qualification: report
 host, same-host distributed and cross-node/device execution separately.
 
-On migrated Case paths (single-deployment entries, DSpark core Cases and ten GPU
+On migrated Case paths (single-deployment entries, DSpark core Cases and 16 GPU
 multi-pod entries), an existing-capability combination changes model
 declarations and IDs only.
 Changing Case fields, task/check behavior or deployment protocols is a shared
@@ -257,11 +264,12 @@ for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 1A1F, 2A1F and the local-only `afd-v2-graph-dbo-tp2`; its NPU selection
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
-cases each for DeepSeek and Qwen3 MoE, and a Qwen3 MoE standalone FFN service
-entry adds four. Unfiltered DeepSeek module collection
-includes its five DeepEP IDs even on NPU; NPU runs select the P2P entry or
+cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
+four each. Unfiltered DeepSeek module collection includes its nine DeepEP and
+FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
-ready/merge CI gate.
+ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
+add three GPU-only cases each.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
@@ -312,7 +320,7 @@ profiles check ten concurrent, nonempty, finished responses and service
 liveness; they do not check answer correctness. A5 keeps DBO off and still
 produces incorrect concurrent answers. A3 answer correctness remains
 unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
-the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-or-16-npus).
+the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 The async case retains its exact-answer check.
 
 CUDA DSV4 Flash has a separate suite in
@@ -376,9 +384,10 @@ recorded an FFN CUDA illegal memory access during a live two-ubatch decode
 split before v0.30. Neither historical record qualifies current GDN DBO support.
 Qwen3 MoE retains its graph+DBO case in
 [weekly E2E](../../../tests/e2e/README.md#weekly-gsm8k).
-Multimodal, NPU, `compute_gate_on_attention=true`, pipeline-parallel,
-asynchronous, and multi-node execution are outside this case; quantization is
-unverified.
+Separate local-only DeepEP M2N entries run `compute_gate_on_attention=true` on
+2A2F: eager, graph and Attention TP2 graph, each also with the FFN side on the
+standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
+multi-node execution are outside this case; quantization is unverified.
 
 ## Accuracy gate
 

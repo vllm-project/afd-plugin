@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from vllm.config import VllmConfig
@@ -25,6 +25,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.mxfp4_experts import (
     mxfp4_marlin_weights_from_vllm,
 )
 from afd_plugin.connectors.metadata import FP8_DTYPE
+from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 from afd_plugin.v1.worker.cuda_graph import AFDCUDAGraphPolicy
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
 
@@ -123,16 +124,22 @@ def local_experts_from_vllm(routed_experts: RoutedExperts) -> FFNLocalExperts:
     )
 
 
-class RoutedExpertsModel(Protocol):
-    """What the routed runner reads from a model: MoE layers and their experts.
+@runtime_checkable
+class CombineSMHandoffConnector(Protocol):
+    """A routed-experts connector that can gate each captured expert pass on
+    the other lane's combine starting (DeepEP M2N ``combine_sm_handoff``)."""
 
-    Implemented by the AFD CausalLM models the Worker path loads and by the
-    standalone FFN service's FFN-only model shells.
-    """
+    @property
+    def combine_sm_handoff(self) -> bool: ...
 
-    def get_experts_layer_indices(self) -> tuple[int, ...]: ...
 
-    def get_routed_experts(self, layer_idx: int) -> RoutedExperts: ...
+def _hands_off_combine_sms(connector: AFDRoutedExpertsConnector) -> bool:
+    """Whether this step is captured with the combine SM handoff on."""
+    return (
+        isinstance(connector, CombineSMHandoffConnector)
+        and connector.combine_sm_handoff
+        and torch.cuda.is_current_stream_capturing()
+    )
 
 
 def _require_routed(connector: AFDConnectorBase) -> AFDRoutedExpertsConnector:
@@ -236,6 +243,21 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         connector = self.routed_connector
         stage_ids = sorted(int(stage_idx) for stage_idx in dp_metadata_list) or [0]
         ffn_output = None
+        if _hands_off_combine_sms(connector):
+            # Captured with the combine SM handoff: each stage's combine right
+            # after its own experts, D0 E0 C0 D1 E1 C1 per layer, so the other
+            # stage's next expert pass can wait on the GPU for that combine to
+            # start (the connector adds the edge). Each lane keeps its D, C, D
+            # order; a replay issues nothing from the host, so the host-blocking
+            # concern below applies only to eager steps.
+            for layer_idx in self.moe_layer_indices:
+                weights = self.local_experts[layer_idx].weights
+                for stage_idx in stage_ids:
+                    payload = connector.recv_attn_output(ubatch_idx=stage_idx)
+                    ffn_output = connector.run_experts(payload, weights)
+                    connector.send_ffn_output(ffn_output, payload.context)
+            connector.synchronize_lanes()
+            return ffn_output
         # Each stage's combine waits until just before that stage's next
         # dispatch, matching Attention's DBO micro-batch order
         # D0(0) D1(0) C0(0) D0(1) C1(0) D1(1) ... C0(n) C1(n). Dispatch and
