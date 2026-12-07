@@ -50,12 +50,20 @@ from vllm.v1.worker.workspace import (  # noqa: E402
     reset_workspace_manager,
 )
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
+from afd_plugin.config import (  # noqa: E402
+    AFD_ASYNC_GPU_CONNECTOR,
+    DEEPEP_M2N_CONNECTOR,
+)
 from afd_plugin.connectors import AFDForwardContextMetadata  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v2 as adapter  # noqa: E402
 from afd_plugin.model_executor.models import qwen3_5 as qwen3_5_adapter  # noqa: E402
 from afd_plugin.model_executor.models import qwen3_moe as qwen3_adapter  # noqa: E402
 from tests.conftest import REPO_ROOT  # noqa: E402
+from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
+from tests.unit.fakes.deepseek_v4 import (  # noqa: E402
+    V4_PROXY_HIDDEN_SIZE,
+    build_attention_moe_layer,
+)
 
 pytestmark = pytest.mark.gpu
 
@@ -126,6 +134,39 @@ def test_qwen3_5_attention_moe_matches_native_moe_bit_for_bit(tmp_path):
     _run_parity_child(tmp_path, "_run_qwen3_5_attention_moe_parity", None)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="native hash routing needs CUDA"
+)
+def test_async_v4_native_hash_router_dispatches_token_selected_experts(monkeypatch):
+    events: list[tuple] = []
+    install_proxy_context(monkeypatch, events, stage_idx=1)
+    with torch.device("cuda"):
+        layer = build_attention_moe_layer(
+            monkeypatch, 0, connector=AFD_ASYNC_GPU_CONNECTOR
+        )
+        moe = layer.ffn
+        assert moe.shared_experts is None
+        moe.gate.tid2eid.data[:3].copy_(torch.tensor([[1, 2], [2, 3], [0, 3]]))
+        hidden_states = torch.ones(2, V4_PROXY_HIDDEN_SIZE)
+        input_ids = torch.tensor([2, 0], dtype=torch.int32)
+        weights, ids = moe.experts.router.select_experts(
+            hidden_states=hidden_states,
+            router_logits=torch.zeros((2, 4)),
+            topk_indices_dtype=torch.int32,
+            input_ids=input_ids,
+        )
+        moe.experts.routed_experts.forward_modular(hidden_states, weights, ids)
+
+        assert [event[0] for event in events] == ["send", "yield", "recv"]
+        assert events[0][2].metadata.stage_idx == events[2][2] == 1
+        torch.testing.assert_close(
+            events[0][3]["topk_ids"], torch.tensor([[0, 3], [1, 2]], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            events[0][3]["topk_weights"], torch.full((2, 2), 0.75)
+        )
+
+
 def _run_parity_child(tmp_path: Path, function: str, argument: object) -> None:
     """Run one parity check in a child process with its own vLLM rank."""
     program = (
@@ -154,6 +195,7 @@ class _LoopbackFFN:
         self.vllm_config = vllm_config
         self.internal_router_moe = internal_router_moe
         self.external_router_moe = external_router_moe
+        self.remote_shared = False
         self.expected_payload: set[str] = set()
         self.output: torch.Tensor | None = None
 
@@ -171,6 +213,9 @@ class _LoopbackFFN:
                     topk_ids=payload["topk_ids"],
                 )
                 assert isinstance(output, torch.Tensor)
+                if self.remote_shared:
+                    shared = self.external_router_moe.shared_experts(hidden_states)
+                    output = output + shared
                 self.output = output.clone()
             elif payload:
                 self.output = self.external_router_moe.experts(
@@ -235,6 +280,7 @@ def _check_attention_moe_parity(
         (2, "P2pNcclAFDConnector", False, set()),
         (3, "P2pNcclAFDConnector", True, {"router_logits"}),
         (4, DEEPEP_M2N_CONNECTOR, True, {"topk_ids", "topk_weights"}),
+        (5, AFD_ASYNC_GPU_CONNECTOR, True, {"topk_ids", "topk_weights"}),
     ):
         vllm_config.additional_config["afd"] = {
             "role": "attention",
@@ -250,14 +296,38 @@ def _check_attention_moe_parity(
                 vllm_config=vllm_config,
                 prefix=f"model.layers.{layer_idx}.mlp",
                 compute_gate_on_attention=gate_on_attention,
-                sends_routes=connector == DEEPEP_M2N_CONNECTOR,
+                connector=connector,
             ),
             vllm_config,
         )
         loopback.expected_payload = payload
+        loopback.remote_shared = connector == AFD_ASYNC_GPU_CONNECTOR
+        native_oracle: Callable[[torch.Tensor], torch.Tensor] = internal_router_moe
+        if loopback.remote_shared:
+            native_oracle = partial(
+                _async_gpu_native_output,
+                internal_router_moe,
+                float(hf_config.routed_scaling_factor),
+            )
         _assert_matches_native(
-            attention_moe, internal_router_moe, attention_context, vllm_config
+            attention_moe, native_oracle, attention_context, vllm_config
         )
+
+
+def _async_gpu_native_output(
+    moe: nn.Module,
+    routed_scaling_factor: float,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    logits, _ = moe.gate(hidden_states)
+    weights, ids = moe.experts.router.select_experts(hidden_states, logits)
+    routed = moe.experts.routed_experts.forward_modular(
+        x=hidden_states,
+        topk_weights=weights * routed_scaling_factor,
+        topk_ids=ids,
+    )
+    assert isinstance(routed, torch.Tensor)
+    return routed + moe.shared_experts(hidden_states)
 
 
 def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
@@ -356,7 +426,7 @@ def _attention_context(
 
 def _assert_matches_native(
     attention_moe: nn.Module,
-    native_moe: nn.Module,
+    native_moe: Callable[[torch.Tensor], torch.Tensor],
     attention_context: ForwardContext,
     vllm_config: VllmConfig,
 ) -> None:

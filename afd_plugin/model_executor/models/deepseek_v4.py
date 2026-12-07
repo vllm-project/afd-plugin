@@ -10,6 +10,8 @@ FFN activation is the sole FFN-to-Attention tensor.
 
 import threading
 from collections.abc import Iterable
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from typing import Any
 
 import torch
@@ -20,7 +22,8 @@ from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
-from afd_plugin.config import parse_afd_config
+from afd_plugin.config import AFD_ASYNC_GPU_CONNECTOR, parse_afd_config
+from afd_plugin.connectors.metadata import AFDF2ATransferPayload
 from afd_plugin.model_executor.ffn.remote import build_expert
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
@@ -36,7 +39,11 @@ from afd_plugin.model_executor.models.model_utils import (
 )
 
 
-def _checkpoint_weight_roles(name: str) -> frozenset[str]:
+def _checkpoint_weight_roles(
+    name: str,
+    *,
+    compute_gate_on_attention: bool = False,
+) -> frozenset[str]:
     """Classify a native DeepSeek-V4 checkpoint path by execution owner."""
     if name in {
         "hc_head_fn",
@@ -52,19 +59,15 @@ def _checkpoint_weight_roles(name: str) -> frozenset[str]:
         return BOTH_ROLES
     _, stage, _ = layer_path
     if stage == "ffn":
+        if compute_gate_on_attention and ".ffn.gate." in name:
+            return BOTH_ROLES
         return FFN_ROLE
     return ATTENTION_ROLE
 
 
-# FusedMoEFactory arguments of the native block that the Attention role drops:
-# the FFN role owns the gate, its routing tables and the shared experts, and
-# build_expert() fixes the rest.
-_FFN_OWNED_FACTORY_ARGS = (
-    "gate",
+# build_expert owns local execution settings and FFN owns the shared experts.
+_REMOTE_FACTORY_ARGS = (
     "shared_experts",
-    "e_score_correction_bias",
-    "hash_indices_table",
-    "bias_vl",
     "quant_config",
     "enable_eplb",
     "num_redundant_experts",
@@ -86,14 +89,12 @@ class _FFNOwnedGate(nn.Module):
 
 
 class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
-    """DeepSeek-V4 decoder layer with an FFN-boundary synchronous split."""
+    """DeepSeek-V4 decoder layer with an FFN-boundary role split."""
 
     # Patch reason: native DeepSeek-V4 always constructs Attention and FFN.
     # Patch functionality: allocate only the stage owned by the active AFD role
-    # and pin sequence parallelism off (the native derivation would enable SP
-    # for AFD DP>1 layouts, which the synchronous AFD boundary does not
-    # support). Attention uses AFD's subclass of the selected attention class,
-    # which skips attention on padding-only DBO stages. vLLM's own decoder-layer
+    # and shard tokens across TP ranks for async Attention. Use the guarded
+    # attention class to skip padding-only DBO stages. vLLM's own decoder-layer
     # forward then runs unchanged.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
@@ -109,9 +110,12 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         nn.Module.__init__(self)
         afd_config = parse_afd_config(vllm_config, validate=False)
         layer_idx = int(prefix.rsplit(".", maxsplit=1)[-1])
-        # Native derives SP from the EP/TP/DP layout; AFD splits roles across
-        # dedicated workers and requires full-token boundary payloads.
-        self.use_sequence_parallel = False
+        # Async TP ranks route disjoint native token and input-ID shards.
+        self.use_sequence_parallel = (
+            afd_config.role == "attention"
+            and afd_config.connector == AFD_ASYNC_GPU_CONNECTOR
+            and vllm_config.parallel_config.tensor_parallel_size > 1
+        )
         # ### PATCH END
 
         config = vllm_config.model_config.hf_config
@@ -127,6 +131,8 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 topk_indices_buffer=topk_indices_buffer,
                 aux_stream_list=aux_stream_list,
             )
+            if self.use_sequence_parallel:
+                self.attn.wo_b.reduce_results = False
             # vLLM's MoE block always builds local experts. For this one
             # constructor call its FusedMoEFactory name reaches build_expert()
             # (RFC #630, option B). This constructor owns the swap from reading
@@ -140,9 +146,17 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                     )
 
                 def remote_experts(**kwargs: Any) -> nn.Module:
-                    for name in _FFN_OWNED_FACTORY_ARGS:
+                    for name in _REMOTE_FACTORY_ARGS:
                         kwargs.pop(name, None)
-                    return build_expert(vllm_config, gate=None, **kwargs)
+                    if not afd_config.compute_gate_on_attention:
+                        kwargs["gate"] = None
+                        for name in (
+                            "e_score_correction_bias",
+                            "hash_indices_table",
+                            "bias_vl",
+                        ):
+                            kwargs.pop(name, None)
+                    return build_expert(vllm_config, **kwargs)
 
                 native.FusedMoEFactory = remote_experts
                 try:
@@ -154,20 +168,25 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                     )
                 finally:
                     native.FusedMoEFactory = native_factory
-            # The FFN role runs the gate and the shared experts.
-            self.ffn.gate = _FFNOwnedGate()
+            if not afd_config.compute_gate_on_attention:
+                self.ffn.gate = _FFNOwnedGate()
             self.ffn.shared_experts = None
         elif afd_config.role == "ffn":
             self.attn = native.PPMissingLayer()
-            self.ffn = native.DeepseekV4MoE(
-                vllm_config,
-                prefix=f"{prefix}.ffn",
-                use_sequence_parallel=self.use_sequence_parallel,
-                # Upstream 0.34 derives this from the layer schedule; the
-                # checkpoint's own num_hash_layers field is no longer read on
-                # this path (nvidia/model.py:614).
-                num_hash_layers=config.mlp_layer_types.count("hash_moe"),
-            )
+            expert_factory_scope: AbstractContextManager[None] = nullcontext()
+            if afd_config.connector == AFD_ASYNC_GPU_CONNECTOR:
+                from afd_plugin.model_executor.models.gpu.async_experts import (
+                    use_local_expert_factory,
+                )
+
+                expert_factory_scope = use_local_expert_factory(native)
+            with _FACTORY_SWAP_LOCK, expert_factory_scope:
+                self.ffn = native.DeepseekV4MoE(
+                    vllm_config,
+                    prefix=f"{prefix}.ffn",
+                    use_sequence_parallel=self.use_sequence_parallel,
+                    num_hash_layers=config.mlp_layer_types.count("hash_moe"),
+                )
         else:
             raise ValueError(f"unsupported AFD role {afd_config.role!r}")
         # ### PATCH END
@@ -263,10 +282,24 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         hidden_states: torch.Tensor,
         *,
         input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Execute the complete native V4 MoE, including its native router."""
+        group_list: torch.Tensor | None = None,
+        expand_x_shared: torch.Tensor | None = None,
+    ) -> torch.Tensor | AFDF2ATransferPayload:
+        """Execute complete synchronous MoE or pre-dispatched local experts."""
         if not isinstance(self.attn, native.PPMissingLayer):
             raise RuntimeError("DeepSeek-V4 FFN compute is FFN-role only")
+        if group_list is not None:
+            from afd_plugin.model_executor.models.gpu.async_experts import (
+                compute_local_experts,
+            )
+
+            return compute_local_experts(
+                self.ffn.experts.routed_experts,
+                hidden_states=hidden_states,
+                group_list=group_list,
+                shared_experts=self.ffn.shared_experts,
+                expand_x_shared=expand_x_shared,
+            )
         if input_ids is None:
             raise RuntimeError("DeepSeek-V4 FFN compute requires input_ids")
         return self.ffn(hidden_states, input_ids)
@@ -277,9 +310,7 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
 
     # Patch reason: native DeepSeek-V4 allocates every decoder stage and stream.
     # Patch functionality: build role-aware layers and Attention-only resources
-    # and pin sequence parallelism off (the native derivation would enable SP
-    # for AFD DP>1 layouts, which the synchronous AFD boundary does not
-    # support).
+    # and shard Attention tokens across TP ranks only for the async connector.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -289,13 +320,19 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         if native.current_platform.device_type != "cuda":
             raise RuntimeError("AFD DeepSeek-V4 supports CUDA only")
-        if self.afd_config.connector != "P2pNcclAFDConnector":
+        if self.afd_config.connector not in (
+            "P2pNcclAFDConnector",
+            AFD_ASYNC_GPU_CONNECTOR,
+        ):
             raise RuntimeError(
-                "AFD DeepSeek-V4 requires the synchronous P2pNcclAFDConnector",
+                "AFD DeepSeek-V4 requires P2pNcclAFDConnector or GpuAsyncAFDConnector",
             )
-        if self.afd_config.compute_gate_on_attention:
+        if (
+            self.afd_config.compute_gate_on_attention
+            and self.afd_config.connector != AFD_ASYNC_GPU_CONNECTOR
+        ):
             raise RuntimeError(
-                "AFD DeepSeek-V4 does not support compute_gate_on_attention",
+                "Synchronous AFD DeepSeek-V4 runs its gate on FFN",
             )
         # Attention owns any MTP hidden-state buffer required by the drafter.
         reject_unsupported_features(vllm_config, "DeepSeek-V4", "LoRA")
@@ -312,9 +349,12 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
         # ### PATCH START: MegaMoE has unproven role-local finalization semantics.
         if vllm_config.kernel_config.moe_backend in native.MEGA_MOE_BACKENDS:
             raise RuntimeError("AFD DeepSeek-V4 does not support MegaMoE")
-        # Native derives SP from the EP/TP/DP layout; AFD splits roles across
-        # dedicated workers and requires full-token boundary payloads.
-        self.use_sequence_parallel = False
+        # Async TP ranks route disjoint native token and input-ID shards.
+        self.use_sequence_parallel = (
+            self.afd_config.role == "attention"
+            and self.afd_config.connector == AFD_ASYNC_GPU_CONNECTOR
+            and vllm_config.parallel_config.tensor_parallel_size > 1
+        )
         # ### PATCH END
         self.vocab_size = config.vocab_size
         self.hc_eps = config.hc_eps
@@ -451,7 +491,12 @@ class AFDDeepseekV4ForCausalLM(AFDCausalLMHooks, native.DeepseekV4ForCausalLM):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(
             filter_role_weights(
-                weights, role=self.afd_role, classify=_checkpoint_weight_roles
+                weights,
+                role=self.afd_role,
+                classify=partial(
+                    _checkpoint_weight_roles,
+                    compute_gate_on_attention=self.afd_config.compute_gate_on_attention,
+                ),
             ),
         )
 
