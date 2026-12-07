@@ -24,8 +24,16 @@ changes again, report the churn and wait for a stable head.
 
 For a **trusted** head, materialize `head_sha` in an isolated detached worktree
 and run all reads, searches, and checks from that worktree (not the caller's
-checkout). Verify `HEAD == head_sha` and a clean worktree state before each
-validation group and before delivery.
+checkout). Before the first source read, record a pristine snapshot fingerprint
+outside the reviewed worktree covering `HEAD`, NUL-delimited index entries and
+blob IDs, and a NUL-safe manifest of every non-Git worktree entry (tracked,
+untracked, and ignored) with file type, mode, symlink target, and content hash.
+Before each validation group and before delivery, assert `HEAD == head_sha` and
+byte-compare the recomputed fingerprint; if any entry changed or was created,
+discard affected evidence and recreate a pristine snapshot rather than relying
+on `HEAD` and `git status` alone or cleaning in place. If an exact snapshot
+cannot be created, use SHA-addressed reads and report filesystem-dependent
+validation as a gap.
 
 ### Fork and untrusted-code boundary
 
@@ -52,9 +60,19 @@ git rev-parse HEAD
 git rev-parse <target-ref>
 git merge-base <target-base-sha> HEAD
 git diff --stat <comparison-commit>
+git diff --name-status <comparison-commit>
 git diff --binary <comparison-commit>
+git diff --cached --binary <comparison-commit>
+git diff --binary
 git ls-files --others --exclude-standard -z
 ```
+
+Freeze the exact bytes of every in-scope untracked file from the NUL-delimited
+list plus a NUL-safe path, file-type, mode, and content-hash manifest; also
+fingerprint `HEAD`, target/merge-base SHAs, porcelain status, and both staged
+(`--cached`) and unstaged worktree binary patches. Recording only untracked
+names is insufficient. Keep these snapshots outside the reviewed checkout and
+never mutate it during a read-only review.
 
 If no PR, branch, or usable worktree can be identified, ask for a PR URL/number
 or explicit base and head.
@@ -85,8 +103,11 @@ Preliminary findings: <brief early signal or none yet>
 
 ## Validation ladder
 
-Run from cheapest to most expensive on a trusted frozen snapshot, and bind each
-result to `head_sha`, command, result, Python/platform, and runtime versions:
+Every command must run against the verified `head_sha` plus matching snapshot
+fingerprint (or a recreated pristine snapshot); otherwise its output is not
+evidence. Run from cheapest to most expensive on a trusted frozen snapshot and
+bind each record to `repo`, `head_sha`, `snapshot_fingerprint`, `command`,
+`result`, `Python/platform`, and `dependency/runtime revisions`:
 
 1. **Import preflight (CPU):** verify `python -c "import afd_plugin"` and
    changed modules import without `torch`, `torch_npu`, or vLLM installed.

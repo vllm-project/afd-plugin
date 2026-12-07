@@ -169,7 +169,8 @@ Run the narrowest meaningful validation on a trusted frozen snapshot per
 (import preflight → targeted CPU unit tests / `check_docs.py` → targeted device
 tests only when hardware and trust allow). Stop once every changed semantic path
 has a supported finding or explicit no-issue conclusion. Re-verify the head SHA
-and snapshot before delivery; if either moved, restart from the new snapshot.
+and snapshot fingerprint before delivery; if either moved, mark the review stale
+and restart from the new snapshot.
 
 ### 6. Deliver read-only findings
 
