@@ -540,3 +540,37 @@ def test_dspark_requires_strict_model_type_even_with_dsv4_architecture(role):
     config.model_config.hf_text_config.model_type = "deepseek_v2"
     with pytest.raises(RuntimeError, match="DSpark supports only DeepSeek-V4"):
         _admit(config)
+
+
+def test_dsv41_sync_gate_on_attention_is_rejected_at_admission():
+    config = _vllm_config(
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=True,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    with pytest.raises(RuntimeError, match="DeepSeek-V4.1 does not implement"):
+        _admit(config)
+
+
+def test_dsv41_sync_gate_on_ffn_is_admitted():
+    config = _vllm_config(
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=False,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    _admit(config)
+
+
+def test_dsv41_async_cam_is_rejected_at_admission():
+    config = _vllm_config(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+        extra_config={"dynamicQuant": 1},
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    with pytest.raises(RuntimeError, match="synchronous CAMP2pAFDConnector"):
+        _admit(config)

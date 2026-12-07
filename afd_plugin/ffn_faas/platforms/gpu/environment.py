@@ -10,7 +10,6 @@ no per-step traffic.
 
 from __future__ import annotations
 
-import importlib
 import os
 from typing import TYPE_CHECKING
 
@@ -23,10 +22,9 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
 
-# afdEP-comm transport the connector runs; it and vLLM's bundled DeepGEMM are
-# imported lazily by the connector, so a missing package would otherwise fail
-# only after 27 GiB of experts were read.
-AFDEP_TRANSPORT_MODULE = "afdep.deepep"
+# The connector imports its transport's library and vLLM's bundled DeepGEMM
+# lazily, so a missing package would otherwise fail only after 27 GiB of
+# experts were read. The preflight checks both before loading weights.
 FUSED_EXPERTS_BACKEND = "fused_experts"
 # Set by torchrun: rendezvous in its workers join the agent's TCP store.
 TORCHELASTIC_AGENT_STORE_ENV = "TORCHELASTIC_USE_AGENT_STORE"
@@ -39,7 +37,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
 
     ``FFNEnvironmentBase`` owns the state, launcher checks, ownership flags,
     the EP-group check and close-state handling. This class adds the GPU
-    device, the F-only ``VllmConfig`` (AFD routed-experts architecture and
+    device, the F-only ``VllmConfig`` (AFD architecture and
     pinned MoE backend) and vLLM's GPU Worker distributed initializer.
     """
 
@@ -52,9 +50,11 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
 
         Requires the ``torchrun`` environment to still match the settings and
         no pre-initialized ``torch.distributed`` or vLLM model-parallel state,
-        so this process never adopts groups it does not own. Imports afdEP's
-        DeepEP transport and, for the DeepGEMM expert backend, the DeepGEMM
-        bundled with vLLM through the connector's own loader, so a missing
+        so this process never adopts groups it does not own. Parses the
+        connector options as the connector will and imports the selected
+        transport (``transport``, afdEP-comm by default) and, for the
+        DeepGEMM expert backend, the DeepGEMM bundled with vLLM, both through
+        the connector's own loaders, so an invalid option or a missing
         package fails before any weight is read. Maps ``LOCAL_RANK``
         to the visible GPU the way vLLM's GPU Worker does: first registers the
         ``--device-ids`` assignment that ``config`` resolved, then maps through
@@ -68,14 +68,18 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-        importlib.import_module(AFDEP_TRANSPORT_MODULE)
-        expert_backend = settings.connector_extra_config.get("expert_backend")
-        if expert_backend != FUSED_EXPERTS_BACKEND:
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import (
+            MIN_SM_MAJOR,
+            DeepEPM2NConfig,
+        )
+        from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
+
+        connector_config = DeepEPM2NConfig.from_mapping(settings.connector_extra_config)
+        load_transport(connector_config.transport)
+        if connector_config.expert_backend != FUSED_EXPERTS_BACKEND:
             from afd_plugin.connectors.gpu.deepep_m2n.deepgemm import load_deepgemm
 
             load_deepgemm()
-        # Importable only after the afdEP preflight above.
-        from afd_plugin.connectors.gpu.deepep_m2n.connector import MIN_SM_MAJOR
 
         # Same step as vLLM's GPU Worker.init_device: register --device-ids
         # before mapping the local rank to a device.
@@ -104,7 +108,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         AFD plugin's config patches, which accept DBO without a DeepEP
         all2all backend), then
         re-asserts the ``external_launcher`` executor, swaps in the
-        FFN-only routed-experts architecture that ``AFDFFNWorker.init_device``
+        AFD architecture that ``AFDFFNWorker.init_device``
         selects for this connector, and pins vLLM's MoE backend to Triton as
         ``AFDFFNWorker._make_model_runner`` does. The pin must happen before
         any FusedMoE is constructed: FusedMoE picks its weight layout at

@@ -42,6 +42,7 @@ def registration(monkeypatch, request):
         for name in (
             "DeepseekV2ForCausalLM",
             "DeepseekV4ForCausalLM",
+            "DeepseekV41ForCausalLM",
             "Qwen3MoeForCausalLM",
             "Qwen3_5MoeForConditionalGeneration",
         )
@@ -114,6 +115,7 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
     expected = {
         "AFDDeepseekForCausalLM": deepseek + "AFDDeepseekForCausalLM",
         "AFDDeepseekV2ForCausalLM": deepseek + "AFDDeepseekV2ForCausalLM",
+        "AFDDeepseekV2RoutedExperts": deepseek + "AFDDeepseekV2RoutedExperts",
         "AFDDeepseekV3ForCausalLM": deepseek + "AFDDeepseekV3ForCausalLM",
         "AFDDeepseekV32ForCausalLM": deepseek + "AFDDeepseekV3ForCausalLM",
         "AFDGlmMoeDsaForCausalLM": (
@@ -128,6 +130,10 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
             "afd_plugin.model_executor.models.npu.deepseek_v4:AFDDeepseekV4ForCausalLM"
             if registration.device == "npu"
             else "afd_plugin.model_executor.models.deepseek_v4:AFDDeepseekV4ForCausalLM"
+        ),
+        "AFDDeepseekV41ForCausalLM": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41:"
+            "AFDDeepseekV41ForCausalLM"
         ),
         "AFDDSparkDraftModel": (
             "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
@@ -171,7 +177,7 @@ def test_register_publishes_a5_vendor_before_runtime_setup(
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/native/vendor")
     observed = []
 
-    def check_version(*, strict, device_type):
+    def check_version(*, strict):
         observed.append(
             (
                 os.environ.get("AFD_CUST_OPAPI_LIB_PATH"),

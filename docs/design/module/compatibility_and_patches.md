@@ -61,25 +61,16 @@ patch modules must not become a general home for AFD-owned functionality.
 
 ## Supported upstream boundary
 
-Worker admission runs after child-process configuration setup and DBO/backend
-normalization. Common deployment rules live in `validation.py`; Ascend feature
-validation adds model/connector restrictions after them. Runner constructors
-and selection factories do not repeat that admission. No validation cache,
-new validation framework or additional monkey patch is used.
-
-The package extra pins vLLM `0.34.0` for the GPU backend.
-[`compat/vllm.py`](../../../afd_plugin/compat/vllm.py) uses the same release pin
-for CUDA and Ascend and accepts builds with development suffixes.
-Direct strict calls raise for a missing or different vLLM. Plugin registration
-calls the check with `strict=False` and continues after a warning. See the
+Worker admission placement is owned by
+[plugin boundary](plugin_boundary.md#validation-ownership).
+[`compat/vllm.py`](../../../afd_plugin/compat/vllm.py) checks the pinned vLLM
+release declared in [installation](../../installation.md) (accepting dev
+suffixes); strict calls raise on mismatch, while plugin registration checks
+with `strict=False` and logs a warning. See the
 [runtime matrix](../../support.md#tested-runtime-matrix) for hardware
-validation scope.
-
-The NPU implementation targets vLLM `0.34.0` (`62d4bc3c`) and
-vLLM-Ascend commit
-[`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20).
-The [A3 installation guide](../../installation.md#ascend-npu-installation)
-pins the official Ubuntu image for that source pair.
+validation scope and
+[Ascend installation](../../installation.md#ascend-npu-installation) for the
+pinned vLLM-Ascend commit and container image.
 
 ## Implementation evidence
 
@@ -140,7 +131,7 @@ not the package dependency policy.
 | [`npu/ascend_platform.py`](../../../afd_plugin/compat/patches/npu/ascend_platform.py): `NPUPlatform.check_and_update_config` | Snapshots AFD DBO state, runs upstream normalization, and restores configured `enable_dbo`, `ubatch_size`, and `all2all_backend` in `finally`; non-AFD behavior is unchanged. | Installed through the config facade during AFD NPU normalization and verified again by the worker runtime facade; no version guard. Saves the original on the class and uses a class sentinel. The runtime facade caches success only after the wrapper is installed, so an early missing vLLM-Ascend import remains retryable. | [`test_runtime.py`](../../../tests/unit/compat/test_runtime.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py). | Remove when vLLM-Ascend recognizes plugin-owned DBO workers or no longer clears these fields. |
 | [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves config identity, validation, singleton publication, and cache refresh. DP children install the factory before native Ascend initialization. | Installed by the NPU config facade; rebinds already-loaded aliases. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
 | [`v1/worker/npu/mla_graph.py`](../../../afd_plugin/v1/worker/npu/mla_graph.py): `UpdatableGraph.register_task` and `ModelAclGraphManager._updatable_graph_replay` | Capture tags each native provider with its ubatch ID. Replay supplies live per-ubatch Attention metadata to native task resolution. Ascend owns task handles, events, workspaces, and update order. | Bind the active graph instance during capture and the graph manager instance during replay. Each scope restores the prior method binding on exit. | [`test_npu_mla_graph.py`](../../../tests/unit/v1/worker/test_npu_mla_graph.py) covers equal-shape ubatches and restoration after a replay error. [Lite Graph + DBO E2E](../../../tests/npu/README.md) checks live two-stage replays on each A/F rank. | Remove when native capture and replay accept ubatch IDs and separate per-ubatch metadata. |
-| [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices/nested auxiliary outputs, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
+| [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 
@@ -207,9 +198,35 @@ For every new patch or upstream upgrade, reviewers must:
 6. assess hot-path, graph/compile, memory, and distributed-lifecycle impact;
 7. record an upstream contribution or concrete removal condition.
 
-When the pinned upstream version changes, copied bodies must be refreshed from
-that version before reapplying marked AFD deltas. Passing unit tests against a
-different signature is not sufficient compatibility evidence.
+### Verify patch sources during upgrades
+
+For a release upgrade, inventory copies, monkey patches, wrappers, and
+private-hook overrides for every runtime whose pin changes. Include unchanged
+files and adaptations in models, workers, runners, and services. For a rolling
+sync, cover the changed upstream contracts and new or affected AFD patches,
+including patches brought in by a merge or rebase without a conflict.
+
+For each retained entry, record the upstream repository, full target commit,
+file, symbol, and source comparison. Use the pin for the backend and runtime that
+actually reach the patch. Verify that the source annotation resolves to that
+commit, file, and symbol.
+
+- For a copy, compare the AFD implementation with the target definition and
+  account for each difference through the marked AFD changes. If it has drifted,
+  start from the target function and reapply the required AFD changes. Review
+  upstream changes inside those blocks too.
+- For a wrapper or override that delegates, check the actual target binding,
+  signature, and any ordering or state assumptions the adaptation relies on.
+- If the implementation already matches the target contract, refresh stale
+  source annotations after recording the comparison. For behavior changes,
+  validate the affected path with focused checks.
+
+Complete the source comparison before device validation. On the final AFD
+candidate, search the affected production paths for prior SHA prefixes and
+upstream source annotations, and reconcile hits with the inventory. Preserve
+historical references and the correct pins for deliberately supported older
+runtimes. Record the audited AFD commit and source evidence separately from
+signature and E2E test results.
 
 ## Failure visibility and resource ownership
 
@@ -263,6 +280,6 @@ The inventory covers current production patch files, but the document remains
 - owners have not approved the candidate invariants as normative contracts.
 
 Runtime refactor decisions in
-[#86](https://github.com/JiusiServe/afd-plugin/issues/86) may remove or relocate
+[#86](https://github.com/vllm-project/afd-plugin/issues/86) may remove or relocate
 patches. The documentation RFC remains tracked by
-[#129](https://github.com/JiusiServe/afd-plugin/issues/129).
+[#129](https://github.com/vllm-project/afd-plugin/issues/129).

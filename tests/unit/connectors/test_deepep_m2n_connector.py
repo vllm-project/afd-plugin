@@ -27,6 +27,23 @@ from afd_plugin.connectors import (  # noqa: E402
     AFDTransferMetadata,
 )
 from afd_plugin.connectors.base import AFDControlPlaneClosedError  # noqa: E402
+from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
+    connector as connector_module,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
+    DeepEPM2NConfig,
+    bucket_ladder,
+    expert_weight_format,
+    local_handshake_info,
+    local_model_info,
+    plan_stage,
+    precompile_buckets,
+    resolve_capacity_tokens_per_rank,
+    resolve_num_lanes,
+    tokens_per_attention_rank,
+    validate_handshake,
+    validate_model_infos,
+)
 from tests.unit.fakes.afdep import (  # noqa: E402
     FakeConfig,
     FakeLanes,
@@ -34,27 +51,13 @@ from tests.unit.fakes.afdep import (  # noqa: E402
     uninstall_fake_afdep,
 )
 
-# The connector module imports afdEP's transport when it loads, so the stand-in has to
-# exist for that import only. It is removed again on both paths: the bound names keep
-# working, and the rest of the session sees the package as absent.
+# Only the afdEP-comm transport module imports afdEP, so the stand-in has to exist for
+# that import only. It is removed again on both paths: the bound names keep working,
+# and the rest of the session sees the package as absent.
 install_fake_afdep()
 try:
     from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
-        connector as connector_module,
-    )
-    from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
-        DeepEPM2NConfig,
-        bucket_ladder,
-        expert_weight_format,
-        local_handshake_info,
-        local_model_info,
-        plan_stage,
-        precompile_buckets,
-        resolve_capacity_tokens_per_rank,
-        resolve_num_lanes,
-        tokens_per_attention_rank,
-        validate_handshake,
-        validate_model_infos,
+        afdep_comm as afdep_comm_module,
     )
 finally:
     uninstall_fake_afdep()
@@ -76,6 +79,9 @@ from afd_plugin.connectors.gpu.deepep_m2n.mxfp4_experts import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     NetworkConfig,
     RankTopology,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    load_transport,
 )
 from afd_plugin.connectors.metadata import (  # noqa: E402
     FFNLocalExperts,
@@ -176,8 +182,10 @@ def test_config_defaults_and_round_trip():
     """
     config = DeepEPM2NConfig.from_mapping(None)
 
+    assert config.transport == "afdep"
     assert config.expert_backend == "deepgemm"
     assert config.payload_format == "bf16"
+    assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
 
@@ -185,6 +193,7 @@ def test_config_defaults_and_round_trip():
     ("raw", "message"),
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
+        ({"transport": "nccl"}, "transport must be one of"),
         ({"expert_backend": "cutlass"}, "expert_backend"),
         ({"payload_format": "fp4"}, "payload_format"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
@@ -203,6 +212,7 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": -2}, "expert_num_sms"),
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
+        ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
@@ -278,10 +288,13 @@ def _experts_on(monkeypatch, capability: int):
         "requant_weight_ue8m0_inplace",
         lambda w, s, block: calls.append(f"requant{tuple(w.shape)}"),
     )
+
+    def pack_weight_scales(scale, n, k):
+        calls.append(f"pack{(n, k)}")
+        return scale.int()
+
     monkeypatch.setattr(
-        experts_module.deepgemm,
-        "pack_weight_scales",
-        lambda scale, n, k: calls.append(f"pack{(n, k)}") or scale.int(),
+        experts_module.deepgemm, "pack_weight_scales", pack_weight_scales
     )
     return experts_module.DeepEPM2NExperts("deepgemm", 128), calls
 
@@ -724,6 +737,7 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ("overrides", "message"),
     [
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
+        ({(2, "transport"): "other"}, "disagree on transport"),
         ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
         ({(1, "expert_alignment"): 64}, "expert_alignment"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
@@ -733,9 +747,9 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ],
 )
 def test_handshake_rejects_mismatches(overrides, message):
-    """One rank's record differs (hidden size, payload format, expert
-    alignment, role order, a pre-Hopper GPU, or the handshake protocol): the
-    handshake raises.
+    """One rank's record differs (hidden size, transport, payload format,
+    expert alignment, role order, a pre-Hopper GPU, or the handshake
+    protocol): the handshake raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1522,17 +1536,17 @@ def test_attention_init_rejects_local_experts_before_communicating():
 def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     monkeypatch, role, role_rank, hosts, ffn_ranks_per_domain
 ):
-    """The transport is afdEP-comm's ``Lanes`` on the transport group, one lane
-    per micro-batch, configured with the real expert count, both role sizes
-    and the transport's ``ffn_ranks_per_domain``.
+    """The default transport is afdEP-comm's ``Lanes`` on the transport group,
+    one lane per micro-batch, configured with the real expert count, both role
+    sizes and the transport's ``ffn_ranks_per_domain``.
 
     Why: afdEP-comm adds DeepEP's empty Attention expert blocks itself, so it
     takes the real expert count; ``ffn_ranks_per_domain`` tells it where the
     FFN ranks sit; and the stand-in fails on any field the real ``Config``
     would refuse.
     """
-    monkeypatch.setattr(connector_module, "Config", FakeConfig)
-    monkeypatch.setattr(connector_module, "Lanes", FakeLanes)
+    monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
+    monkeypatch.setattr(afdep_comm_module, "Lanes", FakeLanes)
     topology = M2NTopology(ffn_size=2, attn_size=4)
     connector = _connector(role, role_rank, topology, {"num_lanes": 2})
     connector.transport_group = SimpleNamespace()
@@ -1547,7 +1561,8 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     connector.capacity_tokens_per_rank = 64
     connector.expert_alignment = DEEPGEMM_ALIGNMENT
 
-    lanes = connector._new_lanes()
+    transport = load_transport(connector.config.transport)
+    lanes = transport.build_lanes(connector._lane_build_context())
 
     assert isinstance(lanes, FakeLanes)
     assert lanes.group is connector.transport_group
@@ -1586,7 +1601,7 @@ def test_lane_roles_must_match_the_layout(
         assert group is connector.bootstrap_group
         errors[connector.world_rank] = local_error
         if peer_error:
-            errors[0] = "afdEP-comm placed world rank 0 as attention 0"
+            errors[0] = "transport 'afdep' placed world rank 0 as attention 0"
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     if error_rank is None:
@@ -1667,7 +1682,14 @@ class _LoggedStream:
         self._log.append(("wait_stream", self.name, other.name))
 
 
+COMBINE_SMS = 24
+
+
 class _FFNLane:
+    def __init__(self, index: int = 0, logical_domain=(1, 4)) -> None:
+        self.comm_stream = f"comm{index}"
+        self.logical_domain = logical_domain
+
     def worker_receive(self, *, bucket, read_host_counts):
         # afdEP-comm allocates the received rows on the caller's stream.
         rows = torch.empty((0, M2N_HIDDEN_SIZE))
@@ -1677,14 +1699,16 @@ class _FFNLane:
             recv_topk_weights=torch.zeros(0),
             recv_count_psum=torch.zeros(0, dtype=torch.int32),
             recv_counts_host=[],
-            handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)),
+            handle=SimpleNamespace(
+                recv_shape=(0, M2N_HIDDEN_SIZE), num_sms=COMBINE_SMS
+            ),
         )
 
     def worker_reply(self, rows, receipt):
         return None
 
 
-def _logged_ffn_connector(monkeypatch, num_lanes: int):
+def _logged_ffn_connector(monkeypatch, num_lanes: int, capturing: bool = False):
     """FFN connector whose streams and events log every record and wait, and
     every allocation (with the stream it is made under) and keep-alive."""
     from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
@@ -1710,7 +1734,7 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: main)
     monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: _LoggedEvent(log))
     monkeypatch.setattr(torch.cuda, "stream", stream_context)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     monkeypatch.setattr(torch, "empty", logged_empty)
     monkeypatch.setattr(
         m2n,
@@ -1721,7 +1745,8 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int):
     connector = _connector("ffn", 0, M2NTopology(ffn_size=2, attn_size=2))
     connector.device = torch.device("cpu")
     connector._initialized = True
-    connector.lanes = [_FFNLane() for _ in range(num_lanes)]
+    connector.num_lanes = num_lanes
+    connector.lanes = [_FFNLane(i) for i in range(num_lanes)]
     connector.lane_streams = (
         [_LoggedStream(f"lane{i}", log) for i in range(num_lanes)]
         if num_lanes > 1
@@ -1853,6 +1878,170 @@ def test_single_lane_ffn_has_no_cross_stream_waits(monkeypatch):
     assert not [e for e in log if e[0] == "wait_event" and e[1] != "main"]
     # One ready event per receive and one done event per send; no experts event.
     assert len([e for e in log if e[0] == "record"]) == 2 + 2
+
+
+@pytest.mark.parametrize(
+    ("configured", "num_lanes", "domain", "enabled"),
+    [
+        (True, 2, (1, 4), True),
+        (False, 2, (1, 4), False),
+        (True, 1, (1, 4), False),
+        (True, 2, (2, 5), False),
+    ],
+    ids=["dbo-one-domain", "not-configured", "one-lane", "two-domains"],
+)
+def test_combine_sm_handoff_turns_on_only_for_dbo_in_one_nvlink_domain(
+    monkeypatch, configured, num_lanes, domain, enabled
+):
+    """The option takes effect only with two lanes in one NVLink domain.
+
+    Why: with one lane there is no other lane's expert pass to hand SMs to, and
+    across NVLink domains afdEP-comm's FFN combine is not one kernel, so an edge
+    from the last kernel would not mean the combine holds its SMs.
+    """
+    connector, _ = _logged_ffn_connector(monkeypatch, num_lanes=num_lanes)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=configured)
+    connector.num_lanes = num_lanes
+    connector.lanes = [_FFNLane(i, domain) for i in range(num_lanes)]
+
+    connector._init_combine_sm_handoff()
+
+    assert connector.combine_sm_handoff is enabled
+
+
+class _FFNLaneWithoutCombineStream(_FFNLane):
+    """A transport lane that does not expose its combine stream."""
+
+    def __init__(self, index: int = 0, logical_domain=(1, 4)) -> None:
+        self.logical_domain = logical_domain
+
+
+def test_combine_sm_handoff_stays_off_for_a_transport_without_a_combine_stream(
+    monkeypatch,
+):
+    """A transport whose lanes do not expose the combine's stream keeps the
+    option off.
+
+    Why: the handoff reads the combine kernel from that stream's capture tail;
+    the transport protocol leaves it optional (``CombineStreamLane``), so only
+    afdEP-comm-like lanes can support it.
+    """
+    connector, _ = _logged_ffn_connector(monkeypatch, num_lanes=2)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=True)
+    connector.lanes = [_FFNLaneWithoutCombineStream(i) for i in range(2)]
+
+    connector._init_combine_sm_handoff()
+
+    assert connector.combine_sm_handoff is False
+
+
+def _handoff_ffn_connector(monkeypatch, *, capturing: bool, kernel_found: bool):
+    """A two-lane FFN connector with the handoff on, whose capture-edge calls
+    (device work) are logged; the combine kernel node is named after its
+    lane's communication stream."""
+    from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
+
+    connector, log = _logged_ffn_connector(monkeypatch, 2, capturing=capturing)
+    connector.config = DeepEPM2NConfig(combine_sm_handoff=True)
+    connector._init_combine_sm_handoff()
+
+    def launched_kernel(stream, grid_x):
+        assert grid_x == COMBINE_SMS
+        return f"node-{stream}" if kernel_found else None
+
+    monkeypatch.setattr(m2n.capture_edges, "launched_kernel", launched_kernel)
+    monkeypatch.setattr(
+        m2n.capture_edges,
+        "gate_on_launch_started",
+        lambda stream, node, gate: log.append(("edge", stream.name, node)),
+    )
+    return connector, log
+
+
+def _handoff_step(connector, num_layers: int) -> None:
+    """The routed runner's captured handoff order: D, E, C per lane."""
+    for _layer in range(num_layers):
+        for stage in range(2):
+            payload = connector.recv_attn_output(stage)
+            out = connector.run_experts(payload, None)
+            connector.send_ffn_output(out, payload.context)
+    connector.synchronize_lanes()
+
+
+def _edges_before_experts(log: list) -> list:
+    """For each expert pass, the edge just before it (``None`` if none)."""
+    edges = []
+    for i, entry in enumerate(log):
+        if entry[0] == "experts":
+            before = [e for e in log[:i] if e[0] in ("edge", "experts")]
+            edges.append(before[-1][2] if before and before[-1][0] == "edge" else None)
+    return edges
+
+
+def test_handoff_gates_each_expert_pass_on_the_other_lanes_combine(monkeypatch):
+    """While capturing, every expert pass after the step's first starts after a
+    launch-started edge from the other lane's preceding combine, on the
+    caller's stream, after it has joined the pass's own rows.
+
+    Why: the combine needs free SMs; without the edge the next expert pass
+    fills every SM first and the combine waits for all of it.
+    """
+    connector, log = _handoff_ffn_connector(
+        monkeypatch, capturing=True, kernel_found=True
+    )
+
+    _handoff_step(connector, num_layers=2)
+
+    assert _edges_before_experts(log) == [
+        None,
+        "node-comm0",
+        "node-comm1",
+        "node-comm0",
+    ]
+    edges = [i for i, e in enumerate(log) if e[0] == "edge"]
+    assert {log[i][1] for i in edges} == {"main"}
+    assert all(log[i - 1][:2] == ("wait_event", "main") for i in edges)
+
+
+@pytest.mark.parametrize(
+    ("capturing", "kernel_found"),
+    [(False, True), (True, False)],
+    ids=["eager", "combine-not-one-kernel"],
+)
+def test_handoff_adds_no_edge_outside_capture_or_without_one_combine_kernel(
+    monkeypatch, capturing, kernel_found
+):
+    """Eager steps, and a combine that is not one ``num_sms``-block kernel,
+    leave the expert passes ungated.
+
+    Why: eager steps have no graph to add an edge to, and an edge from another
+    kernel would not mean the combine holds its SMs.
+    """
+    connector, log = _handoff_ffn_connector(
+        monkeypatch, capturing=capturing, kernel_found=kernel_found
+    )
+
+    _handoff_step(connector, num_layers=2)
+
+    assert not [e for e in log if e[0] == "edge"]
+
+
+def test_handoff_does_not_carry_a_combine_into_the_next_step(monkeypatch):
+    """The first expert pass of a step is never gated on the previous step's
+    last combine.
+
+    Why: each step is its own graph (or an eager step); a node of another
+    capture cannot be a dependency.
+    """
+    connector, log = _handoff_ffn_connector(
+        monkeypatch, capturing=True, kernel_found=True
+    )
+
+    _handoff_step(connector, num_layers=1)
+    first = len(log)
+    _handoff_step(connector, num_layers=1)
+
+    assert _edges_before_experts(log[first:]) == [None, "node-comm0"]
 
 
 def test_keep_alive_records_stream_uses_while_capturing(monkeypatch):

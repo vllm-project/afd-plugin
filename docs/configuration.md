@@ -30,8 +30,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the four connectors linked below. |
-| `async_dp` | `false` | Must be `true` for CAM async and `false` for synchronous connectors. |
+| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
@@ -61,9 +61,70 @@ Each guide owns its extra fields, topology rules and launch examples:
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   Attention-side routing and FFN TP1.
 - [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#afd-configuration): synchronous NPU;
-  both common and connector-local gate settings must be `false`.
+  `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
+  (omit the legacy connector-local `compute_gate_on_attention` key).
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
   requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
+- [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
+  Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
+  `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
+
+## Environment variables
+
+This section is the single reference for AFD-owned and AFD-required environment
+variables. Connector guides and build READMEs link here instead of repeating
+defaults.
+
+### Runtime and execution
+
+| Variable | Default | Scope | Meaning and constraint |
+| --- | --- | --- | --- |
+| `VLLM_USE_V2_MODEL_RUNNER` | unset | Both | Must be `1` on both Attention and FFN roles; ModelRunnerV2 is required. |
+| `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. |
+| `AFD_FORCE_SPAWN_MULTIPROCESSING` | unset | NPU | Set to `1` to force `multiprocessing` `spawn` start method on package import for affected CAM async recipes. |
+| `BATCH_SIZE_FACTOR` | `1` | NPU | Decimal in `(0, 1]` scaling native Async CAM receive capacity (`floor(262144 * BATCH_SIZE_FACTOR)` rows); must allocate at least one row and cover Push dispatch envelopes. |
+| `AFD_CUST_OPAPI_LIB_PATH` | auto-detected / `libopapi.so` | NPU | Path to the packaged AFD custom ACLNN `libcust_opapi.so` (or A5 `libafd_cust_opapi.so`) library; populated automatically by the AFD loader when installed. |
+| `NVSHMEM_HOME` | unset | CUDA | Explicit NVSHMEM root (`include/` and `lib/`) used at build time and runtime by the opt-in `_C_gpu_async` extension when not loading from the `nvidia.nvshmem` wheel. |
+
+### Diagnostics and routing simulation
+
+| Variable | Default | Scope | Meaning and constraint |
+| --- | --- | --- | --- |
+| `AFD_ASYNC_MOE_LAYOUT_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs shape-only parent token extent, CAM-local slice, padding, and TP gather state on Attention without device sync. |
+| `AFD_CAM_OP_IO_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs tensor shape, dtype, and device around Async CAM operator calls without reading device values; disable for performance runs. |
+| `AFD_FORCE_BALANCED_TOPK_IDS` | `0` | Both | Boolean (`1`/`true`/`yes`/`on`). Diagnostic balanced top-k routing override; disable for accuracy and performance runs. |
+| `VLLM_MOE_ROUTING_SIMULATION_STRATEGY` | unset | CUDA | Set to `afd_balanced` to select AFD's deterministic balanced routing simulator registered via vLLM's `RoutingSimulator` interface. |
+| `AFD_BENCHMARK_FORCE_LB_TOPN_PER_RANK` | `0` | CUDA | Optional non-negative integer limiting each rank's active expert pool when `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=afd_balanced` (`0` uses all local experts). |
+
+### Profiling
+
+AFD runners expose plugin-owned profiler controls under four role/backend
+prefixes:
+
+- CUDA: `AFD_GPU_ATTENTION_PROFILER_*` and `AFD_GPU_FFN_PROFILER_*`
+- Ascend NPU: `AFD_NPU_ATTENTION_PROFILER_*` and `AFD_NPU_FFN_PROFILER_*`
+
+| Suffix | CUDA default | NPU default | Meaning |
+| --- | --- | --- | --- |
+| `_ENABLE` | `false` | `false` | Boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) enabling the role profiler. |
+| `_WAIT` | `2500` | `2` | Schedule `wait` steps before warmup. |
+| `_WARMUP` | `1` | `1` | Schedule `warmup` steps. |
+| `_ACTIVE` | `10` | `10` (Attention), `20` (FFN) | Schedule `active` traced steps. |
+| `_REPEAT` | `1` | `1` | Number of profiler schedule cycles. |
+| `_SKIP_FIRST` | `0` | `1500` | Initial steps skipped before the first `wait`. |
+| `_DIR` | `./profiler_logs/{attn,ffn}` | `/tmp/profile/{attn,ffn}` | Trace output directory; falls back to `VLLM_TORCH_PROFILER_DIR` when unset. |
+| `_WITH_STACK` | — | `false` | NPU-only boolean enabling Python stack and module capture. |
+
+### Native build controls
+
+| Variable | Default | Scope | Meaning |
+| --- | --- | --- | --- |
+| `AFD_BUILD_ASCEND_OPS` | auto-detect | NPU | Force (`1`) or skip (`0`) building the Ascend custom ops and `_C_ascend` extension during install. |
+| `AFD_SKIP_ACLNN_BUILD` | `0` | NPU | Set to `1` to skip rebuilding the ACLNN operator run package while compiling `_C_ascend`. |
+| `SOC_VERSION` | `910c` | NPU | Target Ascend SoC for native builds (`910c` / `ascend910_93*` for A3; `ascend950` for A5). See [native Ascend builds](../csrc/npu/README.md). |
+| `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
+| `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
+| `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |
