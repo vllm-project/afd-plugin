@@ -33,6 +33,7 @@ from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
 from tests.e2e.multi_pod import runner as multi_pod_runner
 from tests.e2e.multi_pod.layout import PodLayout, Topology, plan
@@ -823,20 +824,42 @@ def test_async_cam_mega_selection_reaches_both_role_commands(tmp_path, case_id):
     assert case.phases[0].task == CompletionTask(check_answer=True)
 
 
-@pytest.mark.parametrize("case_id", qwen3_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS)
-def test_ffn_service_runs_the_probe_entry_for_graph_evidence(tmp_path, case_id):
+# The DeepEP M2N families with standalone FFN service twins, each with a model
+# path for the launch commands.
+FFN_SERVICE_FAMILIES = (
+    (qwen3_cases, "/models/qwen3"),
+    (v2_cases, "/models/deepseek-v2-lite"),
+    (qwen36_cases, "/models/qwen3_6"),
+)
+
+
+def _family(cases) -> str:
+    return cases.__name__.split(".")[-2]
+
+
+@pytest.mark.parametrize(
+    "cases, model, case_id",
+    [
+        pytest.param(cases, model, case_id, id=f"{_family(cases)}-{case_id}")
+        for cases, model in FFN_SERVICE_FAMILIES
+        for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS
+    ],
+)
+def test_ffn_service_runs_the_probe_entry_for_graph_evidence(
+    tmp_path, cases, model, case_id
+):
     environment = CaseEnvironment(
-        model="/models/qwen3",
+        model=model,
         vllm_bin="vllm",
         device_backend="gpu",
         devices=tuple(map(str, range(4))),
         output_path=tmp_path,
     )
-    case = qwen3_cases.build_case(case_id, environment)
+    case = cases.build_case(case_id, environment)
     _, record = runner.prepare_case(case, environment)
     checks = case.phases[0].checks
     probed = bool(checks)
-    assert probed == (case_id != "afd-deepep-m2n-faas-eager-2a2f")
+    assert probed == ("-graph-" in case_id)
     assert all(check.roles == ("attention", "ffn") for check in checks)
     ffn = record["commands"]["ffn"]
     module = ffn[ffn.index("-m", ffn.index("torch.distributed.run")) + 1]
@@ -845,6 +868,26 @@ def test_ffn_service_runs_the_probe_entry_for_graph_evidence(tmp_path, case_id):
     )
     assert "--worker-extension-cls" not in ffn
     assert ("--worker-extension-cls" in record["commands"]["attention"]) is probed
+
+
+def _twin(service_id: str) -> str:
+    return service_id.replace("-faas-", "-", 1)
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_FAMILIES],
+)
+def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
+    twins = [_twin(case_id) for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS]
+    assert sorted(twins) == sorted(cases.DEEPEP_M2N_SCENARIOS)
+
+
+def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():
+    ids = qwen3_cases.MULTI_POD_IDS
+    service = [case_id for case_id in ids if "-faas-" in case_id]
+    assert service
+    assert sorted(map(_twin, service)) == sorted(set(ids) - set(service))
 
 
 def test_ffn_service_status_ports_are_apart_from_the_prefill_and_proxy_ports(

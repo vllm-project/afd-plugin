@@ -5,7 +5,8 @@ routing parity, and the standalone GPU FFN service (`--backend gpu-deepep-m2n`).
 They run on real GPUs without full model checkpoints or a `vllm serve`
 deployment. PR/merge CI runs `test_attention_routing.py`
 (`.buildkite/cuda/test-{ready,merge}.yml`), and weekly CI runs the full DeepEP
-M2N suite on four H100 GPUs (`.buildkite/cuda/test-weekly.yml`).
+M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
+(`.buildkite/cuda/test-weekly.yml`).
 
 | File | Needs | Purpose |
 | --- | --- | --- |
