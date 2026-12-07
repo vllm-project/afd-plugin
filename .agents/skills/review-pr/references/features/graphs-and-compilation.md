@@ -32,19 +32,21 @@ Designs: `docs/design/module/attention_runtime.md`,
   behavior, not an accident of ordering. Async CAM explicitly has *no*
   automatic eager fallback: unsupported FULL configurations and mismatched
   transport parameters fail startup.
-- Graph-owned resources are bounded: async CAM FULL owns four private graph
-  pools and four graphs; FFN two-stream FULL owns its own pools per slot. State
-  resource implications (graph size, memory pools, capture counts) in the PR
-  description and the relevant user guide; a capture change that shifts memory
-  is a perf claim needing evidence.
+- Graph-owned resources are bounded: async CAM FULL owns a private graph pool
+  and captures one graph per FFN rank on one execution stream. State resource
+  implications (graph size, memory pools, capture counts) in the PR description
+  and the relevant user guide; a capture change that shifts memory is a perf
+  claim needing evidence.
 - Async CAM graph startup is a host-only handshake
-  (`afd_plugin/async_cam_startup.py`, `FFNGraphPlan`): the requested
-  eager/full mode, executor error, and signature must agree between roles
-  before HCCL creation, with `GRAPH_STARTUP_TIMEOUT_SECONDS` bounding the wait.
-  A change to those keys is a cross-role protocol change.
+  (`afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py`,
+  `FFNGraphPlan`): the requested eager/full mode, executor error, and signature
+  must agree between roles before HCCL creation, with
+  `GRAPH_STARTUP_TIMEOUT_SECONDS` bounding the wait. A change to those keys is
+  a cross-role protocol change.
 
 Test graph gating and metadata parity CPU-side where possible
 (`tests/unit/v1/worker/test_cuda_graph.py`, `test_npu_mla_graph.py`,
-`test_async_ffn_graph.py`, `tests/unit/connectors/test_async_cam_startup.py`);
+`test_async_ffn_graph.py`,
+`tests/unit/connectors/npu/test_async_cam_startup.py`);
 device behavior claims need the named GPU scenario (`afd-v2-graph-*`,
 `afd-v2-graph-dbo-*`) or the NPU run recorded per `tests/npu/README.md`.

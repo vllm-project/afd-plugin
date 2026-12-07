@@ -8,9 +8,9 @@ Use for `afd_plugin/v1/worker/` on both platforms: `AFDAttentionWorker` /
 Attention ModelRunnerV2 variants (`AFDAttentionModelRunnerV2`,
 `AFDNPUAttentionModelRunnerV2`), the FFN runners (`GPUFFNModelRunner`,
 `GPUFFNRoutedExpertsModelRunner`, `AFDNPUFFNModelRunner`,
-`AsyncNPUFFNModelRunner`), attention/FFN metadata builders, `cuda_graph.py`,
-`dbo.py`, `attention_metadata.py`, and the NPU `ubatch_runner.py`,
-`mla_graph.py`, `async_ffn_two_stream.py`, and `dspark_speculator.py`. Does
+`AsyncNPUFFNModelRunner`, `MegaNPUFFNModelRunner`), attention/FFN metadata
+builders, `cuda_graph.py`, `dbo.py`, `attention_metadata.py`, and the NPU
+`ubatch_runner.py`, `mla_graph.py`, and `dspark_speculator.py`. Does
 not own platform selection ([execution-platforms.md](execution-platforms.md)),
 connector transport, or model wrappers ([model-integration.md](model-integration.md)).
 
@@ -25,13 +25,14 @@ connector transport, or model wrappers ([model-integration.md](model-integration
   a V2 runner. `validate_gpu_model_runner_v2_config` and
   `validate_npu_model_runner_v2_config` enforce the flag; do not accept a
   change that turns the requirement into a warning or a silent default.
-- Keep the three FFN execution paths distinct and selected by contract, not by
+- Keep the FFN execution paths distinct and selected by contract, not by
   convenience:
   | Path | Selected by | Runner |
   | --- | --- | --- |
   | Control-plane-driven | `connector.control_plane is not None` | `GPUFFNModelRunner` / `AFDNPUFFNModelRunner` |
   | Routed experts | `issubclass(connector_cls, AFDRoutedExpertsConnector)` | `GPUFFNRoutedExpertsModelRunner` |
   | Async CAM (no control plane) | `CAMAsyncAFDConnector` on NPU | `AsyncNPUFFNModelRunner` |
+  | Async Mega (A5, no control plane) | `CAMAsyncMegaAFDConnector` on NPU | `MegaNPUFFNModelRunner` |
   A change that collapses two of these, or routes by connector *name*, is a
   finding.
 - Enforce the patch contract on every patched worker/runner method — the

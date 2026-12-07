@@ -41,5 +41,3 @@ rather than restating overlapping matrices or defaults:
 - [NPU runtime and operator tests](../tests/npu/README.md)
 - [Decode-only benchmark](../tools/benchmarks/README.md)
 - [NPU troubleshooting](npu/TROUBLESHOOTING.md)
-- Historical measurement: [Layered W13/W2 graph validation](reports/layered_w2_mdl_validation.md)
-  (environment, source revisions, and results retained with the report)

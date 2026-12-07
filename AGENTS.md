@@ -149,6 +149,85 @@ Exactly one module owns upstream signature alignment, as a single parametrized
 table covering patch functions. Inheritance alignment is mypy's job, not
 pytest's.
 
+## Documentation Conventions
+
+Documentation changes are part of the PR contract and are enforced by
+`tools/pre_commit/check_docs.py` (pre-commit hook `check-docs`) and
+`tests/unit/package/test_docs_contracts.py`.
+
+### Single source of truth
+
+Follow the canonical ownership table in
+[AFD documentation](docs/README.md#source-of-truth):
+
+- Runtime stack pins and installation: [docs/installation.md](docs/installation.md)
+- Supported models, connectors, and hardware evidence: [docs/support.md](docs/support.md)
+- `--additional-config` schema and environment variables:
+  [docs/configuration.md](docs/configuration.md)
+- Runnable launch scripts and multi-pod layouts: [recipe/README.md](recipe/README.md)
+- Module boundaries, production path ownership, and invariants:
+  [docs/design/module/index.md](docs/design/module/index.md)
+
+Link to the canonical document instead of duplicating overlapping support
+matrices, version pins, or environment-variable defaults across guides.
+
+### When a PR MUST update documentation
+
+Update the affected documentation in the same PR whenever a change:
+
+- **Adds, moves, or deletes shipped production files** (`afd_plugin/**/*.py`,
+  `csrc/**`, `setup.py`, `MANIFEST.in`, `pyproject.toml`): update the owning
+  `docs/design/module/*.md` `primary_code_paths` and the routing table in
+  `docs/design/module/index.md` (`INDEX-INV-001`).
+- **Adds, moves, or deletes unit tests** (`tests/unit/**/test_*.py`): ensure
+  every unit test file falls under an existing `validation_paths` entry in a
+  non-index `docs/design/module/*.md` page and remove dead or duplicate entries
+  (`INDEX-INV-002`).
+- **Changes `.github/CODEOWNERS`**: keep the matching `docs/design/module/*.md`
+  `owners` list aligned (`INDEX-INV-003`).
+- **Adds or changes user-facing behavior** (config keys, environment variables,
+  connector options, supported models, execution modes, or launch recipes):
+  update `docs/configuration.md`, `docs/support.md`, the affected
+  connector/service guide, and the relevant `recipe/` README.
+- **Changes E2E gate structure or pass criteria**: update
+  `docs/design/module/e2e_testing.md` (`E2E-INV-*`) and `tests/e2e/README.md`.
+- **Changes commands, paths, pins, or workflows referenced by `.agents/skills/**`**:
+  update the affected skill files in the same PR (skills are executable
+  instructions and are excluded from `markdownlint`).
+- **Removes a feature, flag, or backend path**: delete its obsolete
+  documentation and temporary migration notes in the same PR instead of leaving
+  dead references.
+
+### Structure, status, and evidence
+
+- Every non-hidden user Markdown file (except `CLAUDE.md`) MUST start with a
+  top-level `# ` heading (or `README.md` banner) and MUST be reachable via
+  relative links from `README.md` (no orphan documents).
+- Every `docs/design/**/*.md` file MUST include the standard YAML frontmatter;
+  backend deep dives under `docs/design/<backend>/` use `kind: design`, keep
+  `primary_code_paths: []`, and MUST be linked from
+  `docs/design/module/index.md`.
+- Only identified invariant blocks in `normative` design documents may use
+  standalone RFC contract keywords (`MUST`, `MUST NOT`, `SHOULD`); `draft`
+  design documents MUST NOT use them outside code spans (`INDEX-INV-004`).
+- Keep configuration acceptance separate from hardware qualification: CPU unit
+  tests do not establish GPU/NPU hardware support, and historical validation
+  records MUST retain their original version and commit scope rather than being
+  relabeled for a newer target.
+
+### Local verification
+
+Before opening or updating a PR that touches documentation, production paths,
+tests, or `CODEOWNERS`, run:
+
+```bash
+python tools/pre_commit/check_docs.py
+uv run pytest tests/unit/package/test_docs_contracts.py
+```
+
+Also run `pre-commit` on modified files to verify `markdownlint-cli2`, `typos`,
+and `check-docs`.
+
 ## Patching Requirement
 
 **Strict Review Required**: All new patches must undergo thorough architectural

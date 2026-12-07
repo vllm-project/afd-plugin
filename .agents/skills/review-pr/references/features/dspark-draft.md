@@ -15,17 +15,16 @@ guide: `recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md`.
 ## Scope
 
 DSpark is an Ascend-only draft model paired with a DeepSeek-V4 target under
-`CAMAsyncAFDConnector`. The attention role keeps native eager proposal; the FFN
-role may independently use layered eager or `FULL` graph execution. Supported
-combinations are listed in the [support matrix](../../../../../docs/support.md#tested-runtime-matrix); everything else is
+`CAMAsyncAFDConnector`. The attention role supports eager or native target/draft
+decode graph execution; the FFN role may independently use layered eager or
+`FULL` graph execution. Supported combinations are listed in the [support matrix](../../../../../docs/support.md#tested-runtime-matrix); everything else is
 excluded rather than best-effort.
 
 ## Feature checks
 
-- Respect the excluded set: DSpark does not support DBO or FFN two-stream, and
-  it does not extend to model families outside DeepSeek-V4. A PR that enables
-  either — even behind a flag — needs a design-page change and device evidence
-  first.
+- Respect the excluded set: DSpark does not support DBO, and it does not extend
+  to model families outside DeepSeek-V4. A PR that widens either — even behind
+  a flag — needs a design-page change and device evidence first.
 - The speculator patch (`AFDDSparkSpeculator.set_attn`, `.propose`) must follow
   the patch contract against the pinned vLLM-Ascend ref, including signature
   parity and `Patch reason:`/`Patch functionality:` comments.

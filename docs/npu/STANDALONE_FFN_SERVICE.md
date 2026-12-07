@@ -90,11 +90,9 @@ platform adapter module remains CPU-only. No serving engine is constructed.
 Use `--additional-config` for the existing AFD topology, connector and HCCL
 options. Engine capacities and compilation are passed through
 without rebuilding a second configuration. Only backend selection, management
-endpoints, status files and shutdown control add standalone options. The old
-`--full-graph`, `--attention-ranks`, `--attention-tp`, `--ffn-ranks`, `--devices`
-and standalone stream/budget flags have been removed; update launch scripts to
-the standard options above. Device selection uses the native `--device-ids`
-mapping or `ASCEND_RT_VISIBLE_DEVICES` plus the launcher's `LOCAL_RANK`.
+endpoints, status files and shutdown control add standalone options. Device
+selection uses the native `--device-ids` mapping or `ASCEND_RT_VISIBLE_DEVICES`
+plus the launcher's `LOCAL_RANK`.
 
 The external launcher's `WORLD_SIZE`, `--data-parallel-size` and
 `additional_config.afd.num_ffn_ranks` must agree. An omitted
@@ -117,9 +115,7 @@ and CAM.
 `--max-num-batched-tokens` must match A's dispatch envelope; it is not the
 maximum request context length. F allocates no request KV cache. To use eager,
 replace `--compilation-config` with `--enforce-eager`. FULL preserves paired
-warmup, private graph pools and device layer selection. FFN two-stream
-execution and its core-budget options were removed in #550; older launch
-commands must omit those options.
+warmup, private graph pools and device layer selection.
 
 ## Management and shutdown
 

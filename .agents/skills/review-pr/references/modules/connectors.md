@@ -3,16 +3,19 @@
 Primary design: `docs/design/module/connector_contracts.md` in the reviewed
 head; backend guides in `docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md`,
 `docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md`,
-`docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md`, and
-`docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md`.
+`docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md`,
+`docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md`, and
+`docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md`.
 
 Use for `afd_plugin/connectors/`: `AFDConnectorBase`,
 `AFDRoutedExpertsConnector`, `AFDControlPlane`, `ConnectorExtraInfo`,
 `AFDConnectorFactory`, and the concrete backends — `gpu/p2p.py` (NCCL P2P),
-`gpu/deepep_m2n/` (DeepEP routed-experts M2N), `npu/camp2p.py`
-(HCCL/CAM P2P), and `npu/async_cam.py` (async CAM). Connectors do not own
-process-group creation or rank mapping ([distributed-topology.md](distributed-topology.md)),
-model-side proxies, or role workers.
+`gpu/deepep_m2n/` (DeepEP routed-experts M2N), `gpu/async_nvshmem/` (staged
+`GpuAsyncAFDConnector`), `npu/camp2p/` (HCCL/CAM P2P), `npu/async_cam.py` +
+`npu/async_cam_runtime/` (async CAM), and `npu/async_mega/` (experimental A5
+`CAMAsyncMegaAFDConnector`). Connectors do not own process-group creation or
+rank mapping ([distributed-topology.md](distributed-topology.md)), model-side
+proxies, or role workers.
 
 ## Contract checks
 

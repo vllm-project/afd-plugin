@@ -24,8 +24,8 @@ vLLM engine/config ingress (--additional-config {"afd": ...})
   | Execution | eager, `FULL`, `FULL_DECODE_ONLY` graph |
   | Ubatching | DBO off, two native microbatches |
   | Topology | 1A1F, 2A1F, 2A2F, 4A2F, 4A4F, 2P1A1F, multi-pod |
-  | Connector | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector`, `CAMAsyncAFDConnector` |
-  | FFN execution | control-plane-driven, routed-experts, async layered GMM, FFN two-stream |
+  | Connector | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
+  | FFN execution | control-plane-driven, routed-experts, async layered GMM, Mega fused FFN |
   | Draft model | target-only, DSpark target + draft |
   | AFD | on, off (transparent passthrough) |
 
@@ -80,7 +80,7 @@ enforce them as review rules, not style nits:
 | Version/compat | The change breaks the current `TARGET_VLLM_VERSION` / vLLM-Ascend pin contract, or moves a pin without updating the version gate, `docker/Dockerfile.ci` base tag and its assertion, `pyproject.toml`, installation/support references, and design-page `upstream_refs` together. Read the pin from `afd_plugin/compat/vllm.py`, not from memory. |
 | Platform divergence | The GPU or NPU twin (worker/runner/model variant, sync vs async NPU FFN runner) is not updated and the change is not provably platform-neutral. |
 | CPU-safe imports | A new module-level import of torch/torch_npu/vLLM runtime breaks `pytest -m "not gpu and not vllm_runtime"` or plugin import on a CPU host. |
-| Concurrency/async | Async-DP busy loops, ubatching state machines, DBO yield, async CAM work items, or two-stream slots can deadlock, drop, reorder, or leak work items on abort/timeout. |
+| Concurrency/async | Async-DP busy loops, ubatching state machines, DBO yield, or async CAM work items can deadlock, drop, reorder, or leak work items on abort/timeout. |
 | Distributed/topology | Rank mapping is not bijective/validated, process groups are created outside the AFD owner, or teardown leaks groups across restarts. |
 | Lifecycle | Graph capture state leaks into eager paths, shutdown ordering between attention and FFN worlds hangs either side, or connector close leaves a transfer half-open. Known open failures (for example DeepSeek-V2-Lite DBO shutdown, NPU graceful exit) must be named as pre-existing context, not silently repaired by assertion changes. |
 | Security/validation | Untrusted `--additional-config`, `connector_extra_config`, env flags, or connector metadata are consumed without validation; host/port/rank inputs reach device code unchecked. |

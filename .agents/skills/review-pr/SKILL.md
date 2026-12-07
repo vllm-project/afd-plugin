@@ -95,7 +95,7 @@ drift.
 | Reference | Read when |
 | --- | --- |
 | [disaggregation-topologies.md](references/features/disaggregation-topologies.md) | 2A2F/2A1F/1A1F/4A2F/4A4F, colocation vs disaggregation, multi-pod placement, or recipe launch scripts change. |
-| [async-cam-ubatching.md](references/features/async-cam-ubatching.md) | The async CAM connector, layered W4A8/W8A8 FFN execution, FFN two-stream, or DSV3.2/DSV4 async CAM forward paths change. |
+| [async-cam-ubatching.md](references/features/async-cam-ubatching.md) | The async CAM connector, layered W4A8/W8A8 FFN execution, Mega fused FFN, or DSV4 async CAM forward paths change. |
 | [graphs-and-compilation.md](references/features/graphs-and-compilation.md) | CUDA graph, ACL graph, capture metadata, or graph/eager fallback behavior changes. |
 | [dspark-draft.md](references/features/dspark-draft.md) | DSpark draft-model speculation, its speculator patch, or target/draft layered FFN wiring changes. |
 
@@ -181,9 +181,9 @@ colocation/disaggregation, and AFD-on/AFD-off path, and the per-family variants
 that actually exist:
 
 - connector backend: CUDA P2P, DeepEP M2N (routed experts), Ascend CAMP2P,
-  Ascend CAM async;
+  Ascend CAM async, Ascend CAM async Mega (A5);
 - FFN execution: control-plane-driven, routed-experts, async layered GMM,
-  experimental FFN two-stream;
+  Mega fused FFN (Pull / A5);
 - draft model on/off (DSpark) where the suite supports it.
 
 There is no V1 fallback on either platform: both roles require

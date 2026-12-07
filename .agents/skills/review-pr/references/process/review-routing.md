@@ -30,7 +30,7 @@ protect; if none applies, use only the applicable evidence checks.
 | Overlay | Signals | Read |
 | --- | --- | --- |
 | Disaggregation topologies | 1A1F/2A1F/2A2F/4A2F/4A4F/2P1A1F, colocation vs disaggregation, multi-pod, `recipe/` launch scripts | [disaggregation-topologies.md](../features/disaggregation-topologies.md) |
-| Async CAM & layered FFN | `CAMAsyncAFDConnector`, layered W4A8/W8A8 GMM, FFN two-stream, DSV3.2/DSV4 async CAM forwards | [async-cam-ubatching.md](../features/async-cam-ubatching.md) |
+| Async CAM & layered FFN | `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector`, layered W4A8/W8A8 GMM, Mega fused FFN, DSV4 async CAM forwards | [async-cam-ubatching.md](../features/async-cam-ubatching.md) |
 | Graphs & compilation | CUDA graph, ACL graph, capture/replay metadata, eager fallback | [graphs-and-compilation.md](../features/graphs-and-compilation.md) |
 | DSpark draft | `AFDDSparkSpeculator`, `DSparkDraftModel`, target/draft layered FFN | [dspark-draft.md](../features/dspark-draft.md) |
 
