@@ -139,6 +139,18 @@ def test_ffn_args_reach_the_service_as_given() -> None:
     assert ffn.endswith("--max-num-seqs 8 --status-port 18001 ")
 
 
+def test_capture_size_in_vllm_args_reaches_the_service_as_given() -> None:
+    """Only the recipe's capture sizes stay off the service. One passed in
+    VLLM_ARGS reaches it unchanged, and the service doesn't use it."""
+    pod = commands(QWEN3_GRAPH, VLLM_ARGS="--max-cudagraph-capture-size 128")
+    ffn, attention = pod["ffn.log"], pod["attn.log"]
+
+    assert ffn.count("--max-cudagraph-capture-size") == 1
+    assert "--max-cudagraph-capture-size 128 " in ffn
+    assert "cudagraph_capture_sizes" not in ffn
+    assert attention.count("--max-cudagraph-capture-size") == 2
+
+
 @pytest.mark.parametrize("recipe", WORKER_RECIPES, ids=recipe_id)
 def test_fp8_and_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
     pod = commands(recipe, LAYOUT="2A2F")

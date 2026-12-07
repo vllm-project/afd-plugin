@@ -123,11 +123,13 @@ checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
 another connector or `FFN_TP` other than 1 stops with an error.
 
 The service takes the same engine flags as `vllm serve`, except Attention's
-request shaping. As in the E2E harness, the launcher keeps `--max-num-seqs`,
-`--max-num-batched-tokens` and `--max-model-len` (from `SERVE_ARGS` or
-`VLLM_ARGS`) and the graph capture sizes off it: the service plans every step
-and graph capture from Attention's control payloads. `FFN_ARGS` reach it as
-given.
+request shaping: it plans every step and graph capture from Attention's
+control payloads. As in the E2E harness, the launcher drops `--max-num-seqs`,
+`--max-num-batched-tokens` and `--max-model-len` from `SERVE_ARGS`,
+`VLLM_ARGS` and the command line, and leaves out the recipe's capture sizes
+(`CUDAGRAPH_CAPTURE_SIZES`). Everything else reaches the service as given,
+`FFN_ARGS` included. A capture size passed in `VLLM_ARGS` reaches it too, and
+the service ignores it.
 
 `torchrun` places the service's ranks, and each rank serves `/status`,
 `/ready` and `/health` on `127.0.0.1`, port `18001` plus its local rank. To
