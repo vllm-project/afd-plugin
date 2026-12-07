@@ -870,13 +870,18 @@ class Checker:
                 if not torch.equal(got_part, want_part):
                     raise AssertionError(f"{label}: received {name} differ from sent")
         plan = connector.stage_plans[state.lane]
+        # The host counts are each group's size in the receive buffer: its
+        # rows rounded up to the expert alignment (DeepEP's padding).
+        alignment = connector.expert_alignment
+        padded_counts = [-(-count // alignment) * alignment for count in got_counts]
         if (
             not connector.token_major
             and plan.do_cpu_sync
-            and state.recv_counts_host != got_counts
+            and state.recv_counts_host != padded_counts
         ):
             raise AssertionError(
-                f"{label}: host counts {state.recv_counts_host} != {got_counts}"
+                f"{label}: host counts {state.recv_counts_host} != {padded_counts}"
+                f" (rows {got_counts} padded to {alignment})"
             )
         got_xsum = torch.zeros_like(expected_xsum)
         got_xsum.index_add_(0, got_local, received[route_rows])
