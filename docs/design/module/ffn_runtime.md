@@ -555,7 +555,8 @@ After the native loader runs, the runner binds every MoE layer's experts
 kernel (`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`):
 the modular `FusedMoEExpertsModular` vLLM built and processed the weights
 for, still failing closed on a monolithic kernel or none. Any modular
-kernel runs; the runner logs which one each layer binds. It passes the
+kernel runs; the runner logs (`afd_plugin` logger, INFO) which one each
+layer binds. It passes the
 experts' `ExpertsSpec` and the MoE layer indices to the connector's collective
 `init_afd_connector()`, then reserves the kernels' workspaces for the
 connector's `max_received_rows`, once, shared by every layer and micro-batch,

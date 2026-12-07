@@ -138,8 +138,10 @@ the benchmark settings and running it against vanilla vLLM.
   Hopper); the block-FP8 recipes set `--moe-backend deep_gemm` in the FFN's
   `FFN_ARGS` (never in `SERVE_ARGS`: Attention builds unquantized remote
   experts, which vLLM's `deep_gemm` rejects). On Hopper, DeepGEMM also gives
-  the expert-major receive the connector picks by itself; the FFN logs the
-  kernel and the layout at startup.
+  the expert-major receive the connector picks by itself. The FFN's vLLM
+  log names the backend (`Using DEEPGEMM Fp8 MoE backend ...`); the
+  plugin's layout and kernel lines need an `afd_plugin` logger (see the
+  connector guide's data path section).
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the

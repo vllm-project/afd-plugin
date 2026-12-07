@@ -37,6 +37,7 @@ once the supported vLLM has it, the grouped path passes the ends there.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -44,7 +45,6 @@ from math import prod
 from typing import Any, Final
 
 import torch
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -98,9 +98,7 @@ from afd_plugin.connectors.metadata import (
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 
-# vLLM's logger: the stdlib root logger hides INFO in vLLM's workers, and
-# operators read which kernel each layer runs from this log.
-logger = init_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
