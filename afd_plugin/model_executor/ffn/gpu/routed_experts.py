@@ -31,6 +31,7 @@ import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from math import prod
 from typing import Any, Final
 
@@ -78,10 +79,12 @@ from vllm.utils.deep_gemm import (
 from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
+    FP8_BLOCK_SIZE,
     FP8_DTYPE,
     ExpertsSpec,
     LayerExperts,
     RoutedRows,
+    grouped_topk_ids,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 
@@ -89,7 +92,10 @@ logger = logging.getLogger(__name__)
 
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
-FP8_BLOCK_SIZE: Final = 128
+# TritonOrDeepGemmExperts runs Triton, not DeepGEMM, when the expert
+# intermediate size is at most this (vLLM v0.34.0 ``_valid_deep_gemm``,
+# skipped with E8M0 scales). The grouped path follows the same choice.
+_TRITON_MAX_INTERMEDIATE: Final = 512
 
 
 class DecomposedRoutedExperts(RoutedExperts):
@@ -261,8 +267,15 @@ def _reads_grouped_rows(
     a DeepGEMM kernel class with block-128 FP8 weights and input, plain SiLU,
     weight dimensions aligned to DeepGEMM's M alignment, and fp32 scales
     (SM90; SM100's packed UE8M0 scales cannot take the folded routing
-    weight)."""
+    weight). ``TritonOrDeepGemmExperts`` qualifies only for the shapes where
+    vLLM itself would run DeepGEMM."""
     if not isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS):
+        return False
+    if (
+        isinstance(fused_experts, TritonOrDeepGemmExperts)
+        and not is_deep_gemm_e8m0_used()
+        and w2.shape[2] <= _TRITON_MAX_INTERMEDIATE
+    ):
         return False
     quant_config = fused_experts.quant_config
     alignment = get_mk_alignment_for_contiguous_layout()[0]
@@ -435,6 +448,12 @@ class FFNRoutedExperts:
         self._workspace2: torch.Tensor | None = None
         self._topk_ids: torch.Tensor | None = None
         self._ones: torch.Tensor | None = None
+        # One callable per layer, built once: the runner asks for each layer
+        # on every step.
+        self._layers: dict[int, LayerExperts] = {
+            layer_idx: partial(self._run, kernel)
+            for layer_idx, kernel in self._kernels.items()
+        }
 
     def _input_formats(self) -> tuple[frozenset[str], bool]:
         """Wire formats every layer accepts, and the FP8 scale rounding.
@@ -463,12 +482,22 @@ class FFNRoutedExperts:
             return
         device = next(iter(self._kernels.values())).w1.device
         workspace13 = workspace2 = 0
-        dtype = torch.bfloat16
+        # The layers share the workspaces, so they must agree on their dtype.
+        dtypes = {
+            kernel.fused_experts.workspace_dtype(torch.bfloat16)
+            for kernel in self._kernels.values()
+        }
+        if len(dtypes) != 1:
+            raise RuntimeError(
+                "MoE layers need different workspace dtypes "
+                f"{sorted(map(str, dtypes))}; the routed-experts FFN shares one "
+                "set of workspaces"
+            )
+        dtype = dtypes.pop()
         for kernel in self._kernels.values():
             shape13, shape2, out_shape = kernel.workspace_shapes(max_rows, top_k)
             workspace13 = max(workspace13, prod(shape13), prod(out_shape))
             workspace2 = max(workspace2, prod(shape2))
-            dtype = kernel.fused_experts.workspace_dtype(torch.bfloat16)
             if kernel.reads_grouped_rows and top_k == 1:
                 # _run_grouped: BF16 gate/up rows in workspace2, the FP8
                 # activation (half the width) in workspace13's bytes.
@@ -485,12 +514,7 @@ class FFNRoutedExperts:
 
     def layer(self, layer_idx: int) -> LayerExperts:
         """MoE layer ``layer_idx``'s experts as ``experts(rows, out)``."""
-        kernel = self._kernels[layer_idx]
-
-        def run(rows: RoutedRows, out: torch.Tensor) -> None:
-            self._run(kernel, rows, out)
-
-        return run
+        return self._layers[layer_idx]
 
     def _run(self, kernel: _LayerKernel, rows: RoutedRows, out: torch.Tensor) -> None:
         num_rows, top_k = rows.num_rows, rows.top_k
@@ -513,7 +537,14 @@ class FFNRoutedExperts:
         # Inactive routes (-1) become the extra slot local_map sends to -1,
         # the "expert on another rank" case every EP-capable kernel skips.
         topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
-        topk_ids.copy_(rows.route_ids())
+        if rows.topk_ids is not None:
+            topk_ids.copy_(rows.topk_ids)
+        else:
+            # Grouped rows: derive the slot ids straight into the buffer.
+            assert rows.expert_ends is not None
+            grouped_topk_ids(
+                rows.expert_ends, num_rows, topk_ids, alignment=rows.expert_alignment
+            )
         topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
         topk_weights = (
             rows.topk_weights

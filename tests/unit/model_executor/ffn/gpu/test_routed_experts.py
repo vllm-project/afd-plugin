@@ -24,6 +24,9 @@ from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (  # noqa: E402
     DeepGemmExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (  # noqa: E402
+    TritonOrDeepGemmExperts,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -739,3 +742,55 @@ def test_layers_ask_for_aligned_groups_only_where_the_grouped_gemm_applies(
 
     expected = DEEP_GEMM_M_ALIGNMENT if reads_grouped else 1
     assert experts.spec.expert_alignment == expected
+
+
+class CPUTritonOrDeepGemmExperts(TritonOrDeepGemmExperts):
+    """vLLM's DeepGEMM-or-Triton experts class, bound without its sub-kernels."""
+
+    def finalize_weight_and_reduce_impl(self):
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_shapes(self, m, n, k, topk, global_e, local_e, meta, activation):
+        return (m, topk, n), (m, topk, n), (m, k)
+
+
+@pytest.mark.parametrize(
+    ("intermediate", "ue8m0", "reads_grouped"),
+    [(128, False, False), (512, False, False), (640, False, True), (128, True, True)],
+    ids=["n128-triton", "n512-triton", "n640-deepgemm", "n128-e8m0-deepgemm"],
+)
+def test_triton_or_deepgemm_reads_groups_only_where_vllm_runs_deepgemm(
+    monkeypatch, intermediate, ue8m0, reads_grouped
+):
+    """``TritonOrDeepGemmExperts`` asks for grouped rows only for an expert
+    intermediate size above 512, or with E8M0 scales.
+
+    Why: vLLM runs Triton for N <= 512 (faster on small GEMMs); the grouped
+    path must not switch those layers to DeepGEMM behind vLLM's back.
+    """
+    CPUDeepGemm(ue8m0=ue8m0).install(monkeypatch, routed_experts)
+
+    layer = _fp8_layer(kernel_cls=CPUTritonOrDeepGemmExperts, intermediate=intermediate)
+    experts = FFNRoutedExperts(_model(layer))
+
+    expected = DEEP_GEMM_M_ALIGNMENT if reads_grouped else 1
+    assert experts.spec.expert_alignment == expected
+
+
+def test_reserve_rejects_layers_with_different_workspace_dtypes(monkeypatch):
+    """Why: all MoE layers share one set of workspaces; a layer whose kernel
+    wants another dtype would read its workspace reinterpreted."""
+    first, second = _cpu_experts(), _cpu_experts()
+    monkeypatch.setattr(
+        second, "workspace_dtype", lambda act_dtype: torch.float32, raising=False
+    )
+    layers = {0: _routed_experts(first), 1: _routed_experts(second)}
+    experts = FFNRoutedExperts(
+        SimpleNamespace(
+            get_experts_layer_indices=lambda: tuple(layers),
+            get_routed_experts=layers.__getitem__,
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="different workspace dtypes"):
+        experts.reserve(max_rows=8, top_k=1)
