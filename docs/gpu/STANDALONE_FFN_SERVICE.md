@@ -194,3 +194,43 @@ A failure F detects itself (for example a DeepEP timeout in a step) reports
 `failed` with `resources_released=false` and exits non-zero. A restarted Attention needs a
 new M2N world, so restart F with it. Hot restart, reconnect and graceful
 in-flight drain are not supported.
+
+## Async NVSHMEM backend (`--backend gpu-async`)
+
+`GpuAsyncAFDConnector` also runs in standalone F-only processes with
+`--backend gpu-async`.
+
+- **Validated configuration**: `DeepSeek-V2-Lite` (`DeepseekV2ForCausalLM`,
+  single-node validated; two-node service qualification is pending).
+  `DeepseekV3ForCausalLM` and `DeepseekV4ForCausalLM` are admitted by the
+  backend settings contract but have not yet been validated on the standalone
+  service. Requires `async=true`, `compute_gate_on_attention=true`,
+  F `TP=1` with `--enable-expert-parallel`, linear expert placement, modular
+  MoE backends, and `--enforce-eager` or `FULL_DECODE_ONLY` padded expert graphs
+  (with or without `--enable-dbo`). Speculative decoding is rejected.
+- **Pre-rendezvous graph capture**: `AsyncGPUFFNBackend` loads the model, enters
+  `WARMUP` to run `GPUAsyncFFNModelRunner.prepare_for_serving()`, and only
+  then joins the cross-role NVSHMEM rendezvous in `initialize_afd_connector()`.
+- **Launch example (2 FFN ranks)**:
+
+```bash
+export VLLM_PLUGINS=afd VLLM_USE_V2_MODEL_RUNNER=1
+torchrun --nproc-per-node=2 --master-addr=127.0.0.1 --master-port=29500 \
+  -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-async \
+  --data-parallel-size 2 --tensor-parallel-size 1 --enable-expert-parallel \
+  --additional-config '{"afd":{"role":"ffn","connector":"GpuAsyncAFDConnector",
+      "async":true,"compute_gate_on_attention":true,"host":"127.0.0.1",
+      "port":6281,"num_attention_ranks":2,"num_ffn_ranks":2}}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --enable-dbo --status-port 29700
+```
+
+- **Shutdown and drain.** By default the async host allows
+  `afd.afd_process_group_timeout_s` for drain, one
+  `connector_extra_config.recv_poll_timeout_ms` receive poll, and a 5 s grace
+  period before isolating the process. Set `--receiver-shutdown-timeout` to
+  override the total in seconds. Stop Attention first (or signal F via `POST /stop` alongside stopping
+  Attention) so F's `receiver_exited()` can run `drain()` and
+  `session.finish_receiver()` until every Attention rank publishes its
+  shutdown terminal before releasing graphs, NVSHMEM windows, and compute
+  groups.

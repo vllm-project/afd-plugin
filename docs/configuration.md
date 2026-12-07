@@ -30,8 +30,8 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
-| `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
+| `connector` | `P2pNcclAFDConnector` | One of the connectors linked below. |
+| `async_dp` | `false` | Must be `true` for CAM async, CAM async Mega, or GPU async, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
@@ -60,6 +60,17 @@ Each guide owns its extra fields, topology rules and launch examples:
   extra config must be empty.
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   Attention-side routing and FFN TP1.
+- [GPU async](design/async_gpu_cross_node_research.md): experimental CUDA,
+  direct peer writes locally and NVSHMEM RMA remotely. Cross-node use requires
+  the [optional GPU extension](../csrc/gpu/README.md). Requires `async_dp=true`,
+  `compute_gate_on_attention=true`, static EP and FFN TP1.
+  Set `connector_extra_config.reply_timeout_s` to a positive number of whole
+  seconds (default 120) to bound the Attention GPU's wait for an FFN reply,
+  including during CUDA Graph replay. Allow for the longest expected FFN
+  computation or profiling pause. Expiry triggers a device trap. Restart all
+  Attention and FFN processes together. Use `afd_process_group_timeout_s`
+  separately for rendezvous and shutdown.
+  Hardware evidence is limited to H20/DeepSeek-V2-Lite-Chat.
 - [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#afd-configuration): synchronous NPU;
   `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
   (omit the legacy connector-local `compute_gate_on_attention` key).

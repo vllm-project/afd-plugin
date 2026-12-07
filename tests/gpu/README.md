@@ -13,9 +13,9 @@ M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
 | `test_deepep_m2n_gpu.py` | pytest, up to 4 SM90+ GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
 | `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
 | `deepep_m2n_harness.py` | - | Multi-process harness: rank spawning, deterministic inputs, references, checks, scenarios, and benchmark scenarios |
-| `test_attention_routing.py` | pytest, 1+ GPU, vLLM | Bit-for-bit parity between AFD's Attention-side CUDA MoE output and native vLLM across DeepSeek-V2, Qwen3 MoE, and Qwen3.5/3.6 |
+| `test_attention_routing.py` | pytest, 1+ GPU, vLLM | Bit-for-bit parity between AFD's Attention-side CUDA MoE output and native vLLM across DeepSeek-V2, Qwen3 MoE, and Qwen3.5/3.6. DeepSeek-V4 checks the expert IDs and weights sent from its native CUDA hash router. |
 | `test_ffn_faas_gpu.py` | pytest, 4 SM90+ GPUs, safetensors | End-to-end GPU smoke test for `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n` against synthetic Attention ranks, including eager, CUDA graph, `/stop`, and peer-crash teardown |
-| `test_async_gpu.py` | pinned CUDA vLLM/Torch, NVSHMEM 3.4.5, up to 4 NVLink GPUs | Ten transport/startup cases plus four missing-reply deadline cases: stages, replay, bounded header memory, mapping, precision and independent producers |
+| `test_async_gpu.py` | pinned CUDA vLLM/Torch, NVSHMEM 3.4.5, up to 4 NVLink GPUs, plus `AFD_BUILD_GPU_ASYNC_OPS=1` for the two native NVSHMEM deadline cases | Ten transport/startup cases plus four missing-reply deadline cases: stages, replay, bounded header memory, mapping, precision and independent producers |
 | `run_async_gpu_multinode.py` | CUDA/NVSHMEM extension, two nodes with two GPUs each | The same affine oracle over remote RMA: graph counters, precision, independent producers and collective close |
 | `__init__.py` | - | Package marker |
 
@@ -27,11 +27,16 @@ The async GPU tests need no DeepEP or DeepGEMM. Run inside a four-GPU allocation
 python -m pytest -s -v tests/gpu/test_async_gpu.py
 ```
 
-All fourteen cases must pass with zero skips in a four-GPU allocation. The four
-deadline cases use disposable processes because a device timeout deliberately
-traps the CUDA context. They cover mapped and native NVSHMEM waits, both eager
-and graph replay. With two GPUs, only the three/four-GPU transport cases skip.
-The transport cases use real CUDA transport and an affine expert oracle.
+All fourteen cases must pass with zero skips in a four-GPU allocation when the
+optional [CUDA/NVSHMEM extension](../../csrc/gpu/README.md) is built
+(`AFD_BUILD_GPU_ASYNC_OPS=1`). The four deadline cases use disposable processes
+because a device timeout deliberately traps the CUDA context. They cover mapped
+and native NVSHMEM waits (the two native NVSHMEM cases require
+`AFD_BUILD_GPU_ASYNC_OPS=1`), both eager and graph replay. With two GPUs, only
+the three/four-GPU transport cases skip.
+The transport cases use real CUDA transport and
+an affine expert oracle; model kernels and accuracy are covered separately in
+the [single-node validation record](../../docs/design/async_gpu_cross_node_research.md).
 Startup checks hide the optional bridge without changing the installed files:
 local peers still replay graphs, while an injected unmapped peer on one rank
 forces every rank to free/finalize NVSHMEM before rejecting the configuration.
@@ -52,7 +57,9 @@ The default 2A2F run uses two GPUs per node. For hybrid local/remote graph
 replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 `varying` or `cross_rank_precision`. To exercise 1A1F, pass
 `--attention-ranks 1 --ffn-ranks 1` with `--mode eager`, `graph` or
-`precision`. Each case prints `passed` once per rank. These are correctness tests, not benchmarks.
+`precision`. Each case prints `passed` once per rank. See the
+[two-node record](../../docs/design/async_gpu_cross_node_research.md#4-本轮硬件证据)
+for the tested runtime and limits. These are correctness tests, not benchmarks.
 
 ## DeepEP M2N requirements
 
