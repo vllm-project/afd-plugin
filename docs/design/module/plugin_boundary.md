@@ -22,8 +22,10 @@ related_code_paths:
 depends_on: []
 validation_paths:
   - "tests/unit/config/**"
+  - "tests/unit/package/test_docs_contracts.py"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
+  - "tests/unit/test_sync_attention_gate_validation.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
@@ -292,14 +294,16 @@ switch does not activate AFD or relax AFD validation.
 
 The following invariants are normative:
 
-- `ENTRY-INV-001`: top-level package, configuration, and validation imports are
-  safe without vLLM or a device backend installed.
-- `CFG-INV-001`: `additional_config["afd"]` is the canonical configuration
-  channel; aliases are compatibility inputs only.
-- `ENTRY-INV-002`: registration is idempotent within one process and model
-  registration is not reported complete after a required registration error.
-- `CFG-INV-002`: invalid role, topology, connector, endpoint, or worker-class
-  wiring fails before communication resources are initialized.
+- `ENTRY-INV-001`: Top-level package, configuration, and validation imports
+  MUST remain safe without vLLM or a device backend installed.
+- `CFG-INV-001`: `additional_config["afd"]` MUST remain the canonical
+  configuration channel; aliases MUST be accepted as compatibility inputs only
+  and MUST NOT be combined with their canonical keys.
+- `ENTRY-INV-002`: Registration MUST be idempotent within one process, and
+  model registration MUST NOT be reported complete after a required
+  registration error.
+- `CFG-INV-002`: Invalid role, topology, connector, endpoint, or worker-class
+  wiring MUST fail before communication resources are initialized.
 
 ## Upstream relationship and validation requirements
 
