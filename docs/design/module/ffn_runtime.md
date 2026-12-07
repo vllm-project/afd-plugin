@@ -172,13 +172,15 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
 - `GPUDeepEPM2NAdapter` reuses the shared native engine CLI and F-only
   launcher checks of `ffn_faas/platforms/launch.py`; with `GPUFFNConfig` it
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
-  the FULL_DECODE_ONLY or eager mode, a qualified payload (`bf16`, or
-  `fp8_block128_fp32` for block-FP8 weights) and lane parity with
-  `--enable-dbo`. The adapter resolves the model path but does not parse or
-  name a model family.
-- `GPUFFNEnvironment` selects the GPU, preflights the transport, builds
-  the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
-  DP = F ranks, TP 1, EP; `--moe-backend` as given),
+  the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
+  adapter resolves the model path but does not parse or name a model family.
+  Like the `vllm serve` FFN, it leaves `payload_format` to the connector:
+  `DeepEPM2NConfig` rejects an unknown format, and the M2N handshake rejects
+  one that does not match the checkpoint's expert weights.
+- `GPUFFNEnvironment` parses the connector options as the connector does
+  (before any weight is read), selects the GPU, preflights the transport,
+  builds the F-only `VllmConfig` with `EngineArgs.from_cli_args`
+  (`external_launcher`, DP = F ranks, TP 1, EP; `--moe-backend` as given),
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
