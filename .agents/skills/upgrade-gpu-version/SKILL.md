@@ -218,7 +218,8 @@ authority and documentation as supporting evidence. Cover at least:
 For every patched or copied function, record AFD target, current upstream source
 and symbol, exact signature, marker blocks, preserved invariant, state/lifecycle
 owner, direct consumers, focused AFD and non-AFD tests, and removal/upstream
-plan.
+plan. Use the [patch source audit](../../../docs/design/module/compatibility_and_patches.md#verify-patch-sources-during-upgrades)
+to record target comparisons and reconcile the inventory after integration.
 
 Freeze the current supported feature matrix. Discover all represented runner
 generations, models, connectors, eager/graph modes, DBO/uBatch cells, gate
@@ -327,10 +328,10 @@ explicitly approved a new boundary. Preserve native model forward, loading, and
 runtime behavior wherever the target provides a usable seam. Do not change
 shared runtime code to conceal an incomplete GPU adaptation.
 
-For each retained patch, copy the target function, match its exact signature,
-mark only AFD differences, test selected and non-AFD branches, and document
-performance and removal/upstream plans. Remove an obsolete patch only after
-proving target upstream absorbed the behavior.
+For each retained patch, apply the source audit to copied and delegated paths.
+Match the exact target signature, mark only AFD differences, test selected and
+non-AFD branches, and document performance and removal/upstream plans. Remove
+an obsolete patch only after proving target upstream absorbed the behavior.
 
 After each coherent adaptation passes focused checks and independent review,
 inspect the staged diff and create a signed-off local commit when commits are in
@@ -348,7 +349,8 @@ points and run their actual commands. Cover:
   ABI consistency;
 - a clean AFD package build and import for every plugin-owned compiled GPU
   extension that exists in the target tree;
-- exact patch signatures, decorators, return types, comments, and markers;
+- patch source audit, including exact signatures, decorators, return types,
+  source annotations, and markers;
 - affected focused tests, then the complete CPU/unit suite;
 - model construction and weight policy, worker/runner contracts, connector
   ordering/topology, graph/DBO helpers, cleanup, and non-AFD isolation;
@@ -449,9 +451,10 @@ required changes instead of editing them.
 
 Audit version pins, source annotations, patch inventory, support matrices,
 package/release metadata, recipes, GPU documentation, CI, test discovery, and
-historical branch notes. Confirm every retained patch has focused AFD and
-non-AFD coverage plus a removal/upstream plan. Reconcile every public support
-claim with an exact validation cell and list all exclusions.
+historical branch notes. Reconcile the patch inventory with the final candidate,
+including patches added during integration. Confirm every retained patch has
+focused AFD and non-AFD coverage plus a removal/upstream plan. Reconcile every
+public support claim with an exact validation cell and list all exclusions.
 
 Report CPU-safe and GPU evidence separately. Shared-code unit evidence is not a
 GPU hardware claim; GPU evidence is not an NPU claim. Performance claims require
