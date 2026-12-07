@@ -197,6 +197,12 @@ Update the affected documentation in the same PR whenever a change:
 - **Removes a feature, flag, or backend path**: delete its obsolete
   documentation and temporary migration notes in the same PR instead of leaving
   dead references.
+- **Invalidates or makes any existing documentation stale**: whenever code
+  changes cause existing prose, examples, file paths, symbol names, limits, or
+  skill instructions to become outdated, search for affected references across
+  `docs/`, `recipe/`, `tests/`, `csrc/`, `README.md`, and `.agents/skills/` and
+  fix or delete the stale content in the same PR. Do not leave known doc drift
+  for a later cleanup PR.
 
 ### Structure, status, and evidence
 
