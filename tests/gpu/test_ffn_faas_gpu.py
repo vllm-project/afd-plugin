@@ -11,7 +11,7 @@ combined output of every layer against the harness's dense MoE reference:
 that covers the FFN-only model, vLLM's loader and EP weight filter, expert
 placement, the M2N handshake, eager steps and a captured CUDA graph. The
 ``graph-fp8`` case stores the experts in block FP8 (Qwen's FP8 checkpoint
-layout) and sends the FP8 payload.
+layout), runs them on DeepGEMM and sends the FP8 payload.
 
 Teardown: a ``/stop`` on an idle FFN service cancels its control receive;
 the service releases its DeepEP lanes together with Attention (a lane's
@@ -73,6 +73,10 @@ GRAPH_REPLAYS = 3
 HOST = "127.0.0.1"
 EXTRA_CONFIG = {"capacity_tokens_per_rank": CAPACITY}
 FP8_PAYLOAD = "fp8_block128_fp32"
+# The FP8 payload needs FFN experts that take FP8 input. On H100, `auto` picks
+# FlashInfer CUTLASS for block-FP8 weights, which takes BF16 input only, so the
+# M2N handshake would reject the payload; the FP8 recipes pin DeepGEMM too.
+FP8_MOE_BACKEND = "deep_gemm"
 # Short DeepEP and rendezvous timeouts for the Attention-first failure case.
 PEER_EXIT_EXTRA_CONFIG = {**EXTRA_CONFIG, "cpu_timeout_s": 10, "gpu_timeout_s": 10}
 PEER_EXIT_AFD_TIMEOUT_S = 30
@@ -354,8 +358,13 @@ def _start_ffn_service(
     graph: bool,
     extra_config: dict[str, Any],
     afd_timeout_s: int,
+    moe_backend: str | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Launch both FFN service ranks with torchrun, as an operator would."""
+    """Launch both FFN service ranks with torchrun, as an operator would.
+
+    ``moe_backend`` is passed as ``--moe-backend``; ``None`` leaves vLLM's
+    default (``auto``).
+    """
     env = {
         **os.environ,
         "CUDA_VISIBLE_DEVICES": _ffn_devices(),
@@ -412,6 +421,7 @@ def _start_ffn_service(
             if graph
             else ["--enforce-eager"]
         ),
+        *(["--moe-backend", moe_backend] if moe_backend else []),
     ]
     with log_path.open("wb") as log:
         return subprocess.Popen(
@@ -525,6 +535,7 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
         graph=graph,
         extra_config=extra_config,
         afd_timeout_s=STARTUP_TIMEOUT_S,
+        moe_backend=FP8_MOE_BACKEND if fp8 else None,
     )
     attention = _start_attention(
         attention_args, extra_config, (group_port, afd_port), tmp_path

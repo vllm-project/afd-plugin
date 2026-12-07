@@ -13,12 +13,10 @@ AFD connector implementations are grouped by backend:
         - `layout.py`: rank ordering and expert ownership over the AFD world.
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
-        - `experts.py`: FFN expert execution with the `deepgemm` or
-          `fused_experts` backend.
-        - `deepgemm.py`: the DeepGEMM grouped GEMMs, imported from the copy
-          bundled in vLLM (`vllm.third_party.deep_gemm`).
-        - `fp8_quant.py`: the fused SiLU, top-k weight and FP8 block-128
-          requantization step between the two FP8 expert GEMMs.
+
+      The connector hands the received rows (`RoutedRows`) to the FFN's
+      experts in `model_executor/ffn/gpu/routed_experts.py`, which run
+      vLLM's experts kernels.
     - `async_nvshmem/`: NVSHMEM symmetric window, CUDA transport building
       blocks, and the staged `GpuAsyncAFDConnector` implementation
       (`connector.py`, backed by the opt-in `_C_gpu_async` extension under
@@ -38,10 +36,10 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
 
 - `base.py`: `AFDConnectorBase`, `AFDControlPlane`, and
   `AFDRoutedExpertsConnector`, the abstract subclass for connectors whose FFN
-  receives routed (token, local expert) rows and runs only its local experts.
+  receives rows already routed to its local experts.
 - `metadata.py`: payloads, transfer metadata and context, the control-plane
-  codec, and the routed-experts weight types `LocalExpertWeights` and
-  `FFNLocalExperts`.
+  codec, and the routed-experts contract types `RoutedRows`, `LayerExperts`
+  and `ExpertsSpec`.
 - `factory.py`: connector registration and construction.
 
 User guides:
