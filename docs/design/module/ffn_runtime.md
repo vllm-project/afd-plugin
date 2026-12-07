@@ -32,6 +32,7 @@ depends_on:
 validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
+  - "tests/unit/recipe/test_gpu_colocation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
   - "tests/unit/v1/worker/test_async_ffn_graph.py"
@@ -171,12 +172,15 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
 - `GPUDeepEPM2NAdapter` reuses the shared native engine CLI and F-only
   launcher checks of `ffn_faas/platforms/launch.py`; with `GPUFFNConfig` it
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
-  the FULL_DECODE_ONLY or eager mode, the BF16 payload and lane parity with
-  `--enable-dbo`. The adapter resolves the model path but does not parse or
-  name a model family.
-- `GPUFFNEnvironment` selects the GPU, preflights the transport, builds
-  the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
-  DP = F ranks, TP 1, EP; `--moe-backend` as given),
+  the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
+  adapter resolves the model path but does not parse or name a model family.
+  Like the `vllm serve` FFN, it leaves `payload_format` to the connector:
+  `DeepEPM2NConfig` rejects an unknown format, and the M2N handshake rejects
+  one that does not match the checkpoint's expert weights.
+- `GPUFFNEnvironment` parses the connector options as the connector does
+  (before any weight is read), selects the GPU, preflights the transport,
+  builds the F-only `VllmConfig` with `EngineArgs.from_cli_args`
+  (`external_launcher`, DP = F ranks, TP 1, EP; `--moe-backend` as given),
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
@@ -233,7 +237,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 25 recipes,
-53 single-deployment cases and 16 multi-pod cases. Each recipe and case
+55 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -249,20 +253,19 @@ On GPU, the standalone FFN service runs only over DeepEP M2N, so only this
 table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
-- **W**: FFN Worker only; no service case yet.
-- **F**: FP8, FFN Worker only; see [gaps](#gaps).
+- **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 
 | Model | Layout | Eager | Graph | Graph + DBO | Sources |
 | --- | --- | --- | --- | --- | --- |
 | Qwen3-30B-A3B | 2A2F | S | S | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
-| Qwen3-30B-A3B | 2A2F, Attention TP2 | W | S | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | F | – | `afd-deepep-m2n-humming-graph-2a2f` |
 | Qwen3-235B-A22B-FP8 | 2A2F | F | F | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
 | Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
-| DeepSeek-V2-Lite | 2A2F, Attention TP2 | W | S | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 
@@ -306,8 +309,8 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 ### Gaps
 
 - **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
-  `fp8_block128_fp32` payload, but the service accepts only BF16 checkpoints
-  and the BF16 payload, so its four M2N recipes run on the FFN Worker only.
+  `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
+  that payload too, but no recipe or E2E case runs FP8 on it yet.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not

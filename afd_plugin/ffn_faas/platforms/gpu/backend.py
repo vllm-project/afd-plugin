@@ -114,6 +114,8 @@ class DeepEPM2NFFNBackend:
             service.phase(
                 ServicePhase.CONNECTING,
                 model_loaded=True,
+                # The connector parsed and validated it; report the value in use.
+                payload_format=connector.config.payload_format,
                 parameter_bytes=parameter_bytes,
                 local_expert_first=local_expert_ids[0],
                 local_expert_last=local_expert_ids[-1],

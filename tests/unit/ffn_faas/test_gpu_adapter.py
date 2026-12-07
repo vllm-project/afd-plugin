@@ -96,7 +96,6 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert launch.model_path == str((tmp_path / "model").resolve())
     assert launch.backend_name == "DeepEPM2NAFDConnector"
     assert launch.initial_status == {
-        "payload_format": "bf16",
         "num_lanes": 2,
         "graph_mode": "FULL_DECODE_ONLY",
         "dbo": True,
@@ -146,12 +145,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
             {"connector_extra_config": {"num_lanes": 2}},
             "num_lanes",
         ),
-        (
-            {},
-            ("--enforce-eager",),
-            {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}},
-            "payload_format='bf16'",
-        ),
     ],
     ids=[
         "world-size",
@@ -160,7 +153,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         "tensor-parallel",
         "connector",
         "lanes-vs-dbo",
-        "fp8-payload",
     ],
 )
 def test_invalid_launch_is_rejected(

@@ -39,6 +39,7 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-2a2f",
     "afd-deepep-m2n-faas-graph-2a2f",
     "afd-deepep-m2n-faas-graph-dbo-2a2f",
+    "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
@@ -113,6 +114,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-eager-2a2f": (False, False, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
+        "afd-deepep-m2n-faas-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
         "afd-deepep-m2n-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
     }

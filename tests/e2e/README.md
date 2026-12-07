@@ -96,18 +96,17 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 | --- | --- | --- |
 | `afd-deepep-m2n-eager-2a2f` | DP2 x TP1 | Eager |
 | `afd-deepep-m2n-graph-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph |
-| `afd-deepep-m2n-graph-dbo-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph + DBO (weekly CI for Qwen3 MoE) |
+| `afd-deepep-m2n-graph-dbo-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph + DBO (weekly CI for Qwen3 MoE, with its service twin) |
 | `afd-deepep-m2n-eager-tp2-2a2f` | DP1 x TP2 | Eager |
 | `afd-deepep-m2n-graph-tp2-2a2f` | DP1 x TP2 | `FULL_DECODE_ONLY` graph |
 
 - **Qwen3-30B-A3B** (`test_qwen3_moe_deepep_m2n`) and **DeepSeek-V2-Lite**
   (`test_deepseek_v2_lite_deepep_m2n`) cover all five scenarios;
   `test_qwen3_moe_deepep_m2n_ffn_service` and
-  `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the eager, graph,
-  graph+DBO, and graph-tp2 twins (`afd-deepep-m2n-faas-*-2a2f`) on the
-  [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md).
-  DeepSeek-V2 has no FFN-only shell yet, so the service loads its role-aware
-  AFD model.
+  `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the same five as twins
+  (`afd-deepep-m2n-faas-*-2a2f`) on the
+  [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md),
+  which loads each model's FFN-only shell.
 - **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_humming`) runs
   `afd-deepep-m2n-humming-graph-2a2f`: the graph case with the FFN on vLLM's
   Humming experts (`--moe-backend humming`) and the `fp8_block128_fp32`
@@ -122,6 +121,10 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   [`.agents/skills/run-e2e/resources/k8-multi-pod.md`](../../.agents/skills/run-e2e/resources/k8-multi-pod.md).
   For connector-only device tests without a model, see [GPU device tests](../gpu/README.md).
 
+Every scenario has a service twin. The `vllm serve` cases stay for comparison
+until the GPU FFN Worker path is removed
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+
 ```bash
 export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n
@@ -130,6 +133,7 @@ python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
+python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
 ```
 
 ### DeepSeek-V2-Lite 2A1F and full GPU MRV2 matrix
@@ -150,7 +154,8 @@ scope and known DeepSeek-V2-Lite DBO shutdown limitations.
 
 ### Weekly GSM8K
 
-Weekly CI runs 9 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py`:
+Weekly CI runs 10 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py` and
+`tests/gpu/test_ffn_faas_gpu.py`:
 
 ```bash
 # Qwen3 MoE P2P (4 cases: baseline-graph, afd-{eager,graph,graph-dbo}-2a1f)
@@ -159,10 +164,12 @@ python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_
 # Qwen3.6 MoE P2P text-only (3 cases: baseline-graph, afd-{eager,graph}-2a1f; GDN DBO unsupported)
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6
 
-# DeepSeek-V2-Lite 2A1F graph+DBO and Qwen3 MoE DeepEP M2N graph+DBO
+# DeepSeek-V2-Lite 2A1F graph+DBO, and Qwen3 MoE DeepEP M2N graph+DBO on
+# `vllm serve` and on the FFN service
 python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-graph-dbo-2a1f]" \
-  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n[afd-deepep-m2n-graph-dbo-2a2f]"
+  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n[afd-deepep-m2n-graph-dbo-2a2f]" \
+  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service[afd-deepep-m2n-faas-graph-dbo-2a2f]"
 ```
 
 Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.
