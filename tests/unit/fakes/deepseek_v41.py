@@ -94,7 +94,11 @@ class NativeModel(nn.Module):
             self.decoder_layer_cls(vllm_config, f"{prefix}.layers.{i}")
             for i in range(self.config.num_hidden_layers)
         )
-        self.decoder_replay_layers = SimpleNamespace(window=self.config.sliding_window)
+        self.decoder_replay_layers = (
+            None
+            if vllm_config.parallel_config.use_ubatching
+            else SimpleNamespace(window=self.config.sliding_window)
+        )
         self.shared_attention_state = object()
         self._init_routing_input_ids_cache(vllm_config)
 
@@ -216,12 +220,19 @@ def config_for_role(role="attention", *, small=False, engram=False):
         hc_eps=1e-6,
         sliding_window=128,
         kv_source_layer_ids=[2, 8, 14, 20],
-        engram_layer_ids=[1, 14],
+        engram_layer_ids=[1] if small else [1, 14],
     )
     config.model_config.hf_config = text
     config.model_config.hf_text_config = text
     config.model_config.enforce_eager = True
     config.cache_config = SimpleNamespace(swa_bounded_replay=True)
+    config.model_config.multimodal_config = None
+    config.model_config.model = "dummy"
+    config.model_config.dtype = torch.bfloat16
+    config.load_config = SimpleNamespace(load_format="dummy")
+    config.lora_config = None
+    config.compilation_config.max_cudagraph_capture_size = 0
+    config.compilation_config.static_forward_context = {}
     config.quant_config = None
     config.engram_config = SimpleNamespace(dp_shared_memory=True) if engram else None
     config.scheduler_config = SimpleNamespace(
@@ -248,7 +259,22 @@ def load_adapter(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
         return module
 
-    stub("vllm.config", VllmConfig=SimpleNamespace, CUDAGraphMode=GraphMode)
+    stub(
+        "vllm.config",
+        VllmConfig=SimpleNamespace,
+        ModelConfig=SimpleNamespace,
+        CUDAGraphMode=GraphMode,
+    )
+    stub(
+        "vllm.forward_context",
+        get_forward_context=lambda: SimpleNamespace(input_ids=None),
+    )
+    stub("afd_plugin.model_executor.models.npu.deepseek_v4", AFDDeepseekV4MoE=nn.Module)
+    stub(
+        "afd_plugin.model_executor.models.model_utils",
+        AFDCausalLMHooks=type("AFDCausalLMHooks", (), {}),
+        AFDModelHooks=type("AFDModelHooks", (), {}),
+    )
     stub(
         "vllm.model_executor.layers", fused_moe=SimpleNamespace(FusedMoEFactory=object)
     )
@@ -270,7 +296,17 @@ def load_adapter(monkeypatch):
             count,
             nn.ModuleList(factory(prefix=f"{prefix}.{i}") for i in range(count)),
         ),
-        current_platform=SimpleNamespace(device_type="cpu"),
+        current_platform=SimpleNamespace(device_type="npu"),
+        get_pp_group=lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        OProjBufferPool=object,
+        support_torch_compile=lambda **kwargs: lambda cls: cls,
+        get_rotation_path=lambda config: None,
+        get_ascend_config=lambda: SimpleNamespace(multistream_engram_overlap=False),
+        make_decoder_replay=lambda model, config: (
+            None
+            if config.parallel_config.enable_dbo
+            else SimpleNamespace(window=model.config.sliding_window)
+        ),
         _engram_enabled_for_runtime=lambda config, vllm_config: (
             vllm_config.engram_config is not None
         ),
@@ -281,13 +317,19 @@ def load_adapter(monkeypatch):
         "afd_plugin.model_executor.ffn.remote",
         build_expert=lambda *a, **kw: nn.Identity(),
     )
-    load_host_module(
-        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_weights"
+    mega = load_host_module(
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_mega"
     )
     adapter = load_host_module(
         monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41"
     )
-    return SimpleNamespace(adapter=adapter, native=native)
+
+    # Construct the FFN rotation buffer on the CPU/meta test device.
+    host_torch = ModuleType("torch")
+    host_torch.__dict__.update(vars(torch))
+    host_torch.__dict__["eye"] = lambda n, **kw: torch.eye(n)
+    adapter.torch = host_torch
+    return SimpleNamespace(adapter=adapter, native=native, mega=mega)
 
 
 def load_replay(monkeypatch):

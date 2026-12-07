@@ -148,6 +148,7 @@ def test_router_logits_hooks_are_opt_in(model_utils):
         ("DeepseekV2ForCausalLM", "cuda"),
         ("DeepseekV2ForCausalLM", "npu"),
         ("DeepseekV4ForCausalLM", "cuda"),
+        ("DeepseekV41ForCausalLM", "npu"),
         ("Qwen3MoeForCausalLM", "cuda"),
         ("Qwen3MoeForCausalLM", "npu"),
         ("Qwen3_5MoeForConditionalGeneration", "cuda"),
@@ -269,21 +270,16 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     model_utils.reject_unsupported_features(vllm_config, "Example")
 
 
-@pytest.mark.parametrize("device_type", ["npu", "cuda"])
+@pytest.mark.parametrize("device_type", ["cuda", "cpu"])
 @pytest.mark.parametrize(
-    "architecture", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
+    "arch", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
 )
-def test_v41_alias_is_local_to_npu_afd_config(monkeypatch, device_type, architecture):
-    module = load_host_module(
-        monkeypatch, "afd_plugin.model_executor.models.model_utils"
-    )
-    text = SimpleNamespace(architectures=[architecture])
-    original = SimpleNamespace(hf_config=text, hf_text_config=text)
-    if device_type == "cuda":
-        with pytest.raises(ValueError, match="NPU backend"):
-            module.get_afd_model_config(original, device_type=device_type)
-    else:
-        selected = module.get_afd_model_config(original, device_type=device_type)
-        assert selected.hf_config.architectures == ["AFDDeepseekV41ForCausalLM"]
-        assert selected.hf_config is selected.hf_text_config
-    assert original.hf_config.architectures == [architecture]
+def test_model_config_rejects_deepseek_v41_outside_npu(model_utils, device_type, arch):
+    hf_config = SimpleNamespace(architectures=[arch])
+    with pytest.raises(
+        ValueError, match="DeepSeek-V4.1 supports Ascend NPU execution only"
+    ):
+        model_utils.get_afd_model_config(
+            SimpleNamespace(hf_config=hf_config), device_type=device_type
+        )
+    assert hf_config.architectures == [arch]

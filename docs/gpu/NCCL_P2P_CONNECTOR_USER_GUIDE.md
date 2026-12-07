@@ -155,7 +155,9 @@ CUDA_VISIBLE_DEVICES=1 vllm serve /path/to/model \
 
 The HTTP ports (`18000` / `18001` above) are vLLM service ports and are separate from the AFD NCCL rendezvous base port (`6239`). Use distinct CUDA devices for the two roles.
 
-For complete `1A1F`, `2A2F`, `4A4F`, eager, DBO, and CUDA graph examples, see `recipe/gpu/P2pNcclAFDConnector/deepseek_v2_lite`.
+For complete `1A1F`, `2A2F`, `4A4F`, eager, DBO, and CUDA graph examples, see
+the [P2pNcclAFDConnector recipes](../../recipe/gpu/P2pNcclAFDConnector/README.md)
+and `recipe/gpu/P2pNcclAFDConnector/deepseek_v2_lite`.
 
 ## ModelRunnerV2
 

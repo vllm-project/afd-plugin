@@ -3,6 +3,9 @@ title: E2E testing
 kind: module
 status: normative
 owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@ronenkat"
   - "@yujuancao07"
 primary_code_paths:
   - "tests/e2e/case.py"

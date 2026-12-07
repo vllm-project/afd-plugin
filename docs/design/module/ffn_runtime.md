@@ -30,7 +30,7 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
-  - "tests/unit/ffn_faas/test_*.py"
+  - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
@@ -443,7 +443,9 @@ The Mega connector uses neither path: the worker calls
 without waiting for completion. Once the queue is full, it polls the oldest
 event and reuses it for the next call when that slot is free. The stream runs
 the calls in order. Each call scans DP publication flags and selects its layer
-when it starts on the device.
+when it starts on the device. At shutdown a queued call can remain waiting for
+publication after Attention stops. If the device drain times out, close reports
+an error and retains the communication windows until the worker process exits.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer
