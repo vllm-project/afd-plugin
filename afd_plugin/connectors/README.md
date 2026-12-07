@@ -19,8 +19,10 @@ AFD connector implementations are grouped by backend:
           bundled in vLLM (`vllm.third_party.deep_gemm`).
         - `fp8_quant.py`: the fused SiLU, top-k weight and FP8 block-128
           requantization step between the two FP8 expert GEMMs.
-    - `async_nvshmem/`: NVSHMEM symmetric window and CUDA transport building
-      blocks (backed by the opt-in `_C_gpu_async` extension under `csrc/gpu/`).
+    - `async_nvshmem/`: NVSHMEM symmetric window, CUDA transport building
+      blocks, and the staged `GpuAsyncAFDConnector` implementation
+      (`connector.py`, backed by the opt-in `_C_gpu_async` extension under
+      `csrc/gpu/`; not yet wired into `AFDConnectorFactory`).
 - `npu/`: NPU-only connector implementations. `CAMP2pAFDConnector` is implemented
   by `afd_plugin.connectors.npu.camp2p`, `CAMAsyncAFDConnector` is implemented
   by `afd_plugin.connectors.npu.async_cam`, and `CAMAsyncMegaAFDConnector` (A5)
