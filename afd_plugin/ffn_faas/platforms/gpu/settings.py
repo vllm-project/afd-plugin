@@ -4,8 +4,8 @@
 
 vLLM's native engine CLI and ``additional_config["afd"]`` own the engine, AFD
 topology and connector options; ``GPUFFNConfig`` keeps only the launcher and
-shutdown facts plus the options the FFN service itself fixes (payload format,
-execution mode and lane count). Connector option values stay with
+shutdown facts plus the options the FFN service itself fixes (qualified payload
+formats, execution mode and lane count). Connector option values stay with
 ``DeepEPM2NConfig``.
 """
 
@@ -19,8 +19,13 @@ from typing import Any
 
 from afd_plugin.ffn_faas.platforms.launch import validate_ffn_rank_settings
 
-# The only qualified payload: BF16 rows against BF16 expert weights.
+# The qualified payloads: BF16 rows against BF16 expert weights, and FP8 rows
+# (fp32 scales per 128 channels) against block-FP8 (128x128) expert weights.
+# The connector checks the checkpoint's format against the payload when it
+# pairs with Attention.
 BF16_PAYLOAD = "bf16"
+FP8_PAYLOAD = "fp8_block128_fp32"
+PAYLOAD_FORMATS = (BF16_PAYLOAD, FP8_PAYLOAD)
 SINGLE_LANE = 1
 # DBO runs two micro-batches, one DeepEP lane each.
 DBO_LANES = 2
@@ -47,10 +52,11 @@ class GPUFFNConfig:
         """Reject launches no Attention peer could pair with, on the CPU.
 
         Checks this rank, the shutdown timeout, and the two connector options
-        the service fixes: ``payload_format`` must be ``bf16`` and an explicit
-        ``num_lanes`` must equal the lane count ``--enable-dbo`` implies (1
-        without, 2 with). Every other connector option is validated by
-        ``DeepEPM2NConfig.from_mapping`` once the backend runs.
+        the service fixes: ``payload_format`` must be a qualified payload
+        (``PAYLOAD_FORMATS``) and an explicit ``num_lanes`` must equal the lane
+        count ``--enable-dbo`` implies (1 without, 2 with). Every other
+        connector option is validated by ``DeepEPM2NConfig.from_mapping`` once
+        the backend runs.
         """
         validate_ffn_rank_settings(
             ffn_ranks=self.ffn_ranks,
@@ -58,11 +64,10 @@ class GPUFFNConfig:
             local_rank=self.local_rank,
             shutdown_timeout=self.shutdown_timeout,
         )
-        payload_format = self.connector_extra_config.get("payload_format", BF16_PAYLOAD)
-        if payload_format != BF16_PAYLOAD:
+        if self.payload_format not in PAYLOAD_FORMATS:
             raise ValueError(
-                f"GPU standalone FFN supports only payload_format={BF16_PAYLOAD!r}, "
-                f"got {payload_format!r}"
+                f"GPU standalone FFN supports payload_format in {PAYLOAD_FORMATS}, "
+                f"got {self.payload_format!r}"
             )
         num_lanes = self.connector_extra_config.get("num_lanes")
         if num_lanes is not None and num_lanes != self.num_lanes:
@@ -71,6 +76,11 @@ class GPUFFNConfig:
                 f"{'--enable-dbo' if self.dbo else 'no --enable-dbo'} "
                 f"({self.num_lanes} lane(s))"
             )
+
+    @property
+    def payload_format(self) -> str:
+        """Dispatch wire format; BF16 unless the connector config names one."""
+        return self.connector_extra_config.get("payload_format", BF16_PAYLOAD)
 
     @property
     def num_lanes(self) -> int:
