@@ -5,6 +5,8 @@ status: draft
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
+  - "@ronenkat"
+  - "@francisleely"
 primary_code_paths:
   - "afd_plugin/compat/profiler.py"
   - "afd_plugin/compat/npu/forward_context.py"
