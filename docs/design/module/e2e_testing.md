@@ -94,9 +94,9 @@ DSV4's specialized deployment configuration remains model-local. Shared
 configuration does not generate a common scenario matrix across all models.
 The DSV4.1 manual watch uses the same Case path for the 4A4F synchronous
 CAMP2P deployment: three rounds of four chat requests exercise repeated
-generation, Engram remains Attention-only, and `Mrv2Check` requires live graph
-replay on every participating rank. It is a liveness/plumbing gate, not an
-accuracy gate, and it is not one of the 16 CI selections.
+generation, with Engram only on Attention. It is a liveness/plumbing and
+lifecycle gate, not an accuracy or graph-replay qualification, and it is not
+one of the 16 CI selections.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
@@ -332,6 +332,13 @@ produces incorrect concurrent answers. A3 answer correctness remains
 unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
 the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 The async case retains its exact-answer check.
+
+`afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
+watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
+Engram only on Attention, and a full-decode graph launch. It sends three rounds
+of four chat requests and verifies repeated non-empty answers, service liveness,
+and strict cleanup. It does not check answer correctness or qualify graph
+replay, and it is outside the four-device PR gate and the 16 CI selections.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair

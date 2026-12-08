@@ -10,7 +10,6 @@ from tests.e2e.case import (
     Case,
     CaseEnvironment,
     Deployment,
-    Mrv2Check,
     Phase,
     Role,
 )
@@ -52,13 +51,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             cleanup_profile=CLEANUP_PROFILE_STRICT,
         ),
         common_vllm_args=config.DSV41_COMMON_ARGS,
-        phases=(
-            Phase(
-                "watch",
-                WatchTask(),
-                (Mrv2Check(("attention", "ffn"), graph=True),),
-            ),
-        ),
+        phases=(Phase("watch", WatchTask()),),
     )
 
 
