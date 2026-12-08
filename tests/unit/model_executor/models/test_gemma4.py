@@ -34,6 +34,71 @@ TOP_K = 8
 HIDDEN_SIZE = 16
 MOE_INTERMEDIATE_SIZE = 8
 CHECKPOINT_LAYER = "model.language_model.layers.3"
+VISION_LAYER = "model.vision_tower.encoder.layers.0"
+
+# One tensor of each of the 42 name patterns of google/gemma-4-26B-A4B-it
+# (revision 4d7ae498, 1013 tensors), by the role that loads it.
+CHECKPOINT_PATTERNS: dict[str | None, tuple[str, ...]] = {
+    "attention": (
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.norm.weight",
+        *(
+            f"{CHECKPOINT_LAYER}.{name}"
+            for name in (
+                "input_layernorm.weight",
+                "layer_scalar",
+                "mlp.down_proj.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "post_attention_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+                "post_feedforward_layernorm_1.weight",
+                "post_feedforward_layernorm_2.weight",
+                "pre_feedforward_layernorm.weight",
+                "pre_feedforward_layernorm_2.weight",
+                "router.per_expert_scale",
+                "router.proj.weight",
+                "router.scale",
+                "self_attn.k_norm.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.o_proj.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.q_proj.weight",
+                "self_attn.v_proj.weight",
+            )
+        ),
+    ),
+    "ffn": (
+        f"{CHECKPOINT_LAYER}.experts.down_proj",
+        f"{CHECKPOINT_LAYER}.experts.gate_up_proj",
+    ),
+    # The vision tower, which vLLM's text model drops.
+    None: (
+        "model.embed_vision.embedding_projection.weight",
+        "model.vision_tower.patch_embedder.input_proj.weight",
+        "model.vision_tower.patch_embedder.position_embedding_table",
+        "model.vision_tower.std_bias",
+        "model.vision_tower.std_scale",
+        *(
+            f"{VISION_LAYER}.{name}"
+            for name in (
+                "input_layernorm.weight",
+                "mlp.down_proj.linear.weight",
+                "mlp.gate_proj.linear.weight",
+                "mlp.up_proj.linear.weight",
+                "post_attention_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+                "pre_feedforward_layernorm.weight",
+                "self_attn.k_norm.weight",
+                "self_attn.k_proj.linear.weight",
+                "self_attn.o_proj.linear.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.q_proj.linear.weight",
+                "self_attn.v_proj.linear.weight",
+            )
+        ),
+    ),
+}
 
 
 def _text_config() -> Gemma4TextConfig:
@@ -166,6 +231,29 @@ def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
     layer = model.model.layers[3]
     assert torch.equal(layer.router.proj.weight, router)
     assert torch.equal(layer.pre_feedforward_layernorm_2.weight, norm)
+
+
+def test_real_checkpoint_tensors_split_between_the_roles():
+    """Over every tensor-name pattern of the real checkpoint, Attention keeps
+    each text tensor but the experts, the FFN only the experts, and neither
+    the vision tower.
+
+    Why: a tensor both roles load wastes memory, and one neither loads leaves
+    a parameter unset.
+    """
+    attention = adapter.AFDGemma4ForCausalLM.hf_to_vllm_mapper
+    ffn = adapter.AFDGemma4RoutedExperts.experts_spec.is_routed_expert_weight
+    roles = {(True, False): "attention", (False, True): "ffn", (False, False): None}
+
+    owners = {
+        name: roles.get((attention.map_name(name) is not None, ffn(name)), "both")
+        for names in CHECKPOINT_PATTERNS.values()
+        for name in names
+    }
+
+    assert owners == {
+        name: owner for owner, names in CHECKPOINT_PATTERNS.items() for name in names
+    }
 
 
 def test_attention_restores_vllm_experts_factory_when_construction_fails(
