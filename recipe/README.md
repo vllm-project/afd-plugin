@@ -51,4 +51,7 @@ recipe can be moved or linked as one unit.
 GPU `prefill_decode_colocation` recipes are short scripts on the shared
 [colocation launcher](gpu/common/README.md): a recipe sets its model,
 connector, default `LAYOUT` and `vllm serve` flags, and the launcher handles
-placement across GPUs and pods. Start a new one from an existing recipe.
+placement across GPUs and pods. Start a new one from an existing recipe. The
+GPU `prefill_decode_disaggregation` recipes run on the
+[disaggregation launcher](gpu/common/README.md#prefilldecode-disaggregation)
+the same way.

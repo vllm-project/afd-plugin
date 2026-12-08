@@ -26,7 +26,9 @@ server (no prefill split) through the shared
 [colocation launcher](../common/README.md), which documents the layout,
 settings, ports, and how to run a recipe directly or in a pod. Recipes under
 `prefill_decode_disaggregation/` add a separate prefill stage and a proxy in
-front of it -- see the caveat in "Deploying on Kubernetes" below.
+front of it, through the shared
+[disaggregation launcher](../common/README.md#prefilldecode-disaggregation)
+-- see the caveat in "Deploying on Kubernetes" below.
 
 ## Running on a local host
 

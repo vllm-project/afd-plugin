@@ -1,4 +1,4 @@
-# Shared launcher for the GPU colocation recipes
+# Shared launchers for the GPU recipes
 
 Every GPU `prefill_decode_colocation` recipe (`DeepEPM2NAFDConnector` and
 `P2pNcclAFDConnector`) is a short script that states a model, a connector, a
@@ -7,6 +7,9 @@ default layout and its `vllm serve` flags, and then hands over to
 recipes share: the placement (`LAYOUT` and `POD` to GPUs and data-parallel
 flags), the `afd` additional config, the decode-only benchmark hook, the
 override variables, and the two role processes (see [FFN launch](#ffn-launch)).
+The `prefill_decode_disaggregation` recipes hand over to
+[`afd_disaggregation.sh`](afd_disaggregation.sh) the same way; see
+[Prefill/decode disaggregation](#prefilldecode-disaggregation).
 
 ## Writing a recipe
 
@@ -187,3 +190,20 @@ A recipe needs `afd_colocation.sh` next to it. Ship both files and point
 - **An image with this repository** (`docker/Dockerfile.ci` puts it in
   `/opt/afd-plugin`): run the recipe in place, as the image's copy finds its
   launcher: `bash /opt/afd-plugin/recipe/gpu/<connector>/<model>/prefill_decode_colocation/<recipe>.sh`.
+
+## Prefill/decode disaggregation
+
+The GPU `prefill_decode_disaggregation` recipes run on
+[`afd_disaggregation.sh`](afd_disaggregation.sh), on one host. It starts
+`NUM_PREFILL` prefill `vllm serve` servers (NIXL KV producers), then a 1A1F
+decode pair built by `afd_colocation.sh` (so the recipe variables, settings and
+[FFN launch](#ffn-launch) above apply, with Attention as the NIXL KV
+consumer), then vLLM's NIXL proxy. Process `i` in that order runs on GPU `i`,
+with HTTP port `18301 + i` and NIXL side channel `5601 + i`; the proxy, the
+client endpoint, takes the next port. With two prefill servers: prefill
+`18301` and `18302`, Attention `18303`, FFN `18304`, proxy `18305`. The decode
+pair meets on AFD port `6269`.
+
+Ctrl-C, SIGTERM, or any process exiting stops the rest in this order: `POST
+/stop` to the FFN service, Attention (the service then exits; a `vllm serve`
+FFN stops with it), the prefill servers, the proxy.
