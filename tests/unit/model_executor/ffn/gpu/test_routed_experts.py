@@ -10,6 +10,7 @@ vLLM's GPU kernels are replaced by CPU kernels that implement the same
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -598,23 +599,44 @@ def _grouped_experts(layer, max_rows=256):
 
 @pytest.mark.parametrize("layout", GROUP_LAYOUTS, ids=list(GROUP_LAYOUTS))
 @pytest.mark.parametrize(
-    ("wire", "ue8m0"),
-    [("fp8", False), ("bf16", False), ("bf16", True)],
-    ids=["fp8-wire", "bf16-wire", "bf16-wire-ue8m0"],
+    ("wire", "device"),
+    [
+        ("fp8", {}),
+        ("bf16", {}),
+        ("bf16", {"ue8m0": True}),
+        ("fp8", {"capability_family": 100}),
+        ("bf16", {"capability_family": 100}),
+    ],
+    ids=[
+        "fp8-wire",
+        "bf16-wire",
+        "bf16-wire-ue8m0",
+        "fp8-wire-sm100",
+        "bf16-wire-sm100",
+    ],
 )
 def test_grouped_rows_run_in_place_with_the_routing_weight_folded(
-    monkeypatch, layout, wire, ue8m0
+    monkeypatch, layout, wire, device
 ):
     """Rows grouped per expert (128-row aligned, empty groups at the start,
     middle and end) run through DeepGEMM's grouped GEMMs in place: each live
     row is its routing weight times its expert's output. BF16 rows are
-    quantized as vLLM's prepare step would (MN-major scales, UE8M0 when
-    DeepGEMM uses it).
+    quantized as vLLM's prepare step would (MN-major fp32 scales on SM90,
+    contiguous row-major fp32 that DeepGEMM packs to UE8M0 on SM100), and the
+    routing weight lands on the BF16 rows after the second GEMM on SM100,
+    where packed scales cannot carry it.
 
-    Why: the FP8 decode path; a wrong weight fold, group start or quantization
-    changes the output silently.
+    Why: the FP8 decode path; a wrong weight placement, group start or
+    quantization changes the output silently.
     """
-    deep_gemm = CPUDeepGemm(ue8m0=ue8m0)
+    packed = device.get("capability_family") == 100
+    if packed:
+        device = {
+            **device,
+            "ue8m0": True,
+            "scale_format": DeepGemmQuantScaleFMT.UE8M0,
+        }
+    deep_gemm = CPUDeepGemm(**device)
     deep_gemm.install(monkeypatch, routed_experts)
     layer = _fp8_layer()
     experts = _grouped_experts(layer)
@@ -625,14 +647,138 @@ def test_grouped_rows_run_in_place_with_the_routing_weight_folded(
     experts.layer(MOE_LAYER)(rows, out)
 
     assert experts.spec.expert_alignment == DEEP_GEMM_M_ALIGNMENT
-    assert deep_gemm.calls == ["grouped_gemm", "silu_mul", "grouped_gemm"]
+    expected_calls = {
+        ("fp8", False): ["grouped_gemm", "silu_mul", "grouped_gemm"],
+        ("bf16", False): ["grouped_gemm", "silu_mul", "grouped_gemm"],
+        ("fp8", True): ["grouped_gemm", "silu_mul_packed", "grouped_gemm"],
+        ("bf16", True): ["grouped_gemm", "silu_mul_packed", "grouped_gemm"],
+    }[(wire, packed)]
+    assert deep_gemm.calls == expected_calls
     live = _live_mask(num_rows, ranges)
     expected = _grouped_reference(layer, x, rows.topk_weights, ranges)
     torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
     if wire == "bf16":
-        assert deep_gemm.quantize_kwargs == [
-            {"column_major_scales": True, "use_ue8m0": ue8m0}
-        ]
+        assert deep_gemm.quantize_kwargs == (
+            [{"use_ue8m0": True}]
+            if packed
+            else [
+                {
+                    "column_major_scales": True,
+                    "use_ue8m0": device.get("ue8m0", False),
+                }
+            ]
+        )
+
+
+def test_sm100_fp8_wire_scales_are_contiguous_for_the_grouped_gemm(monkeypatch):
+    """The transport may return MN-major (strided) fp32 scales; DeepGEMM's
+    SM100 psum packer requires a contiguous row-major matrix.
+
+    Why: afdep hands the FFN a strided scale view, and the real packer
+    asserts ``num_sf_batches == 1 and batched_sf.is_contiguous()``.
+    """
+    deep_gemm = CPUDeepGemm(
+        ue8m0=True,
+        scale_format=DeepGemmQuantScaleFMT.UE8M0,
+        capability_family=100,
+    )
+    deep_gemm.install(monkeypatch, routed_experts)
+    layer = _fp8_layer()
+    experts = _grouped_experts(layer)
+    ends, num_rows = GROUP_LAYOUTS["empty-middle"]
+    rows, x, ranges = _grouped_rows(ends, num_rows, wire="fp8", garbage=1e4)
+    padded = torch.ones(num_rows, 2 * (FP8_HIDDEN // FP8_BLOCK))
+    strided = padded[:, ::2]
+    assert not strided.is_contiguous()
+    rows = replace(rows, x_scale=strided)
+    out = torch.full((num_rows, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    live = _live_mask(num_rows, ranges)
+    expected = _grouped_reference(layer, x, rows.topk_weights, ranges)
+    torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
+
+
+def test_sm100_packed_ue8m0_accepts_the_fp8_wire(monkeypatch):
+    """SM100's grouped path accepts the wire's power-of-two fp32 scales and
+    DeepGEMM packs them, so the FFN advertises the FP8 payload and asks
+    Attention to round its scales.
+
+    Why: without this, SM100 deployments silently fall back to BF16 rows.
+    """
+    CPUDeepGemm(
+        ue8m0=True,
+        scale_format=DeepGemmQuantScaleFMT.UE8M0,
+        capability_family=100,
+    ).install(monkeypatch, routed_experts)
+
+    experts = FFNRoutedExperts(_model(_fp8_layer()))
+
+    assert experts.spec.payload_formats == frozenset({"bf16", "fp8_block128_fp32"})
+    assert experts.spec.fp8_scale_pow2 is True
+    assert experts.spec.expert_alignment == DEEP_GEMM_M_ALIGNMENT
+    descriptor = experts.spec.descriptor[str(MOE_LAYER)]
+    assert descriptor["reads_grouped_rows"] is True
+    assert descriptor["deep_gemm_scale_format"] == "UE8M0"
+
+
+@pytest.mark.parametrize(
+    ("capability_family", "layer_overrides", "takes_fp8"),
+    [
+        (100, {"intermediate": 64}, True),
+        (100, {"activation": MoEActivation.GELU}, False),
+        (120, {}, False),
+    ],
+    ids=["sm100-silu", "sm100-not-silu", "sm120"],
+)
+def test_ue8m0_token_major_takes_the_fp8_wire_only_on_the_psum_layout(
+    monkeypatch, capability_family, layer_overrides, takes_fp8
+):
+    """A UE8M0 layer on the token-major receive advertises the FP8 payload
+    (with power-of-two scales) only where vLLM's ``DeepGemmExperts.apply``
+    permutes fp32 scales into the psum layout DeepGEMM packs: SM100 with
+    SiLU. Other activations and SM120 advertise BF16 only.
+
+    Why: the handshake offers FP8 where vLLM's own FP8 dispatch feeds the
+    same kernel, and must not promise a payload the kernel would misread.
+    """
+    CPUDeepGemm(
+        ue8m0=True,
+        scale_format=DeepGemmQuantScaleFMT.UE8M0,
+        capability_family=capability_family,
+    ).install(monkeypatch, routed_experts)
+
+    experts = FFNRoutedExperts(_model(_fp8_layer(**layer_overrides)))
+
+    formats = {"bf16", "fp8_block128_fp32"} if takes_fp8 else {"bf16"}
+    assert experts.spec.payload_formats == frozenset(formats)
+    assert experts.spec.fp8_scale_pow2 is takes_fp8
+    assert experts.spec.expert_alignment == 1
+
+
+def test_sm100_fp8_rows_require_the_grouped_path(monkeypatch):
+    """SM100 FP8 rows take the expert-major grouped path; a token-major
+    caller fails loudly instead of taking an unvalidated route.
+
+    Why: only grouped rows carry the routing weights and alignment the SM100
+    contract is validated for.
+    """
+    CPUDeepGemm(
+        ue8m0=True,
+        scale_format=DeepGemmQuantScaleFMT.UE8M0,
+        capability_family=100,
+    ).install(monkeypatch, routed_experts)
+    experts = _grouped_experts(_fp8_layer(), max_rows=4)
+    rows = RoutedRows(
+        x=torch.zeros(4, FP8_HIDDEN).to(FP8),
+        x_scale=torch.ones(4, FP8_HIDDEN // FP8_BLOCK),
+        topk_ids=torch.zeros(4, 1, dtype=torch.int32),
+        topk_weights=None,
+    )
+
+    with pytest.raises(RuntimeError, match="expert-major grouped path"):
+        experts.layer(MOE_LAYER)(rows, torch.empty(4, FP8_HIDDEN, dtype=torch.bfloat16))
 
 
 def test_grouped_rows_use_the_agreed_alignment_whatever_deepgemm_was_left_at(
@@ -705,6 +851,11 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
         ({}, {}, True),
         ({}, {"scale_format": "UE8M0"}, False),
         ({}, {"capability_family": 100}, False),
+        (
+            {},
+            {"capability_family": 100, "ue8m0": True, "scale_format": "UE8M0"},
+            True,
+        ),
         ({"gemm1_clamp_limit": 7.0}, {}, False),
         ({"activation": MoEActivation.GELU}, {}, False),
         ({"intermediate": 64}, {}, False),
@@ -716,6 +867,7 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
         "deepgemm-sm90",
         "ue8m0-packed-scales",
         "sm100",
+        "sm100-ue8m0",
         "clamped-gate",
         "not-silu",
         "intermediate-not-aligned",
@@ -728,14 +880,19 @@ def test_layers_ask_for_aligned_groups_only_where_the_grouped_gemm_applies(
     monkeypatch, layer_overrides, device, reads_grouped
 ):
     """The experts ask for DeepGEMM's M alignment (expert-major receive) only
-    for DeepGEMM on block-128 FP8 weights, plain SiLU, fp32 scales on SM90 and
-    aligned weight dimensions; otherwise 1 (token-major).
+    for DeepGEMM on block-128 FP8 weights, plain SiLU, scales the grouped
+    GEMM reads on this device (MN-major fp32 on SM90, contiguous fp32 that
+    DeepGEMM packs to UE8M0 on SM100) and aligned weight dimensions;
+    otherwise 1 (token-major).
 
     Why: on any other kernel, scales or shape the grouped path computes garbage
     or faults.
     """
     if "scale_format" in device:
-        device = {"scale_format": DeepGemmQuantScaleFMT[device["scale_format"]]}
+        device = {
+            **device,
+            "scale_format": DeepGemmQuantScaleFMT[device["scale_format"]],
+        }
     CPUDeepGemm(**device).install(monkeypatch, routed_experts)
 
     experts = FFNRoutedExperts(_model(_fp8_layer(**layer_overrides)))

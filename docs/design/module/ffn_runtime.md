@@ -562,15 +562,23 @@ are logged at INFO on the `afd_plugin` logger.
 
 The kernels set the receive layout:
 
-- Every layer on block-FP8 DeepGEMM with plain SiLU on SM90 (fp32 scales,
-  weight dimensions multiples of 128): the spec asks for 128-row alignment,
-  the connector uses the expert-major receive, and the experts run vLLM's
-  grouped DeepGEMM on the receive buffer in place (GEMM, SiLU-mul with FP8
-  requant, GEMM, with the routing weight folded into the second GEMM's input
-  scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
+- Every layer on block-FP8 DeepGEMM with plain SiLU and scales the grouped
+  GEMM reads on the device (MN-major fp32 on SM90, contiguous row-major fp32
+  that DeepGEMM packs to UE8M0 on SM100), weight dimensions multiples of
+  128: the spec asks for 128-row alignment, the connector uses the
+  expert-major receive, and the experts run vLLM's grouped DeepGEMM on the
+  receive buffer in place (GEMM, SiLU-mul with FP8 requant, GEMM, with
+  DeepGEMM's M alignment pinned to the agreed one). On SM90 the routing
+  weight is folded into the second GEMM's fp32 input scales; on SM100 it is
+  applied to the BF16 rows after the second GEMM, because packed UE8M0 scales
+  cannot carry a multiplier. This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`.
+- Otherwise: the token-major receive and the kernel's `apply`. With UE8M0
+  scales on SM100, SiLU layers there still take the FP8 wire: `apply`
+  permutes the row-major fp32 scales into the layout DeepGEMM packs, as it
+  does for vLLM's own FP8 dispatch. Other activations, and SM120, take BF16
+  rows only.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
