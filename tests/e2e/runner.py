@@ -1356,7 +1356,13 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
             services.ensure_alive()
             services.finish()
         record["execution"] = {"status": "passed"}
-        record["acceptance_passed"] = record["configuration"]["eligible"]
+        graceful_ok = (
+            not effective.require_graceful_shutdown
+            or record.get("shutdown", {}).get("status") == "graceful"
+        )
+        record["acceptance_passed"] = (
+            record["configuration"]["eligible"] and graceful_ok
+        )
         return record
     except BaseException as exc:
         record["execution"] = {

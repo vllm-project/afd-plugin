@@ -1,12 +1,18 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 65
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 73
 single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
-MoE, 8 DSV4 Flash; 13 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
-1 DSV4.1 sync watch) plus 16 GPU multi-pod entries use model-local `cases.py`
-builders; CI selects 16 existing node IDs across ready/merge (7) and weekly (9)
-gates, while the DSV4.1 watch is a manual/periodic gate.
+MoE, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
+1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use
+model-local Case builders; CI selects 16 existing node IDs across ready/merge
+(7) and weekly (9) gates, while the DSV4.1 watch is a manual/periodic gate.
+
+A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+`models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
+See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
+TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
+These opt-in cases await A5 qualification and are outside the current CI gates.
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
