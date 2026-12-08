@@ -384,6 +384,10 @@ can instead run as the standalone FFN service
 constructs no vLLM Worker; see the
 [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
 
+For prefill/decode disaggregation (2P1A1F, with the FFN on the service), see
+the DeepSeek-V2-Lite
+[disaggregation recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v2_lite/README.md#prefilldecode-disaggregation).
+
 ## Validation
 
 - CPU unit tests:

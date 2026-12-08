@@ -11,7 +11,14 @@ prefill_decode_colocation/
 ├── 2a2f_graph_dp2tp1.sh       # graph, FFN DP2/TP1, Attention DP2/TP1
 ├── 2a2f_graph_dbo_dp2tp1.sh   # graph + DBO, FFN DP2/TP1, Attention DP2/TP1
 └── 2a2f_eager_dp1tp2.sh       # eager, FFN DP2/TP1, Attention DP1/TP2
+prefill_decode_disaggregation/
+├── 2p1a1f_eager_dbo.sh        # 2P1A1F, eager + DBO
+└── 2p1a1f_graph_dbo.sh        # 2P1A1F, graph + DBO
 ```
+
+The defaults and notes below are for the colocation recipes; see
+[Prefill/decode disaggregation](#prefilldecode-disaggregation) for the 2P1A1F
+recipes.
 
 ## Defaults
 
@@ -37,6 +44,38 @@ These match the DeepSeek-V2-Lite DeepEP M2N E2E cases
 - With Attention TP each TP rank routes and dispatches its slice of the
   tokens and runs the shared experts on that slice with replicated weights;
   the TP group all-gathers the result.
+
+## Prefill/decode disaggregation
+
+`prefill_decode_disaggregation/` holds the
+[P2pNcclAFDConnector 2P1A1F recipes](../../P2pNcclAFDConnector/deepseek_v2_lite/README.md)
+on this connector, with the same settings (`--max-num-seqs 64`,
+`--max-num-batched-tokens 64`, graph capture size 64, DBO thresholds 2 and 12).
+They don't use the colocation launcher: each script starts five processes on
+four GPUs.
+
+| GPU | Process | Port |
+| --- | --- | --- |
+| 0, 1 | Prefill `vllm serve`, NIXL KV producer, no AFD | 18301, 18302 |
+| 2 | Decode Attention `vllm serve`, NIXL KV consumer | 18303 |
+| 3 | Decode FFN: the [standalone FFN service](../../../../docs/gpu/STANDALONE_FFN_SERVICE.md) (`FFN_LAUNCH=faas`, the default) or `vllm serve` (`FFN_LAUNCH=worker`) | 18304 |
+| – | NIXL proxy (`tools/proxy_server.py`) | 18305 |
+
+Only the decode Attention rank pulls KV, so the FFN takes no part in the
+disaggregation: it pairs with that one Attention rank over the AFD port
+`6269` (the service's `torchrun` world uses `6270`) and holds all 64 routed
+experts. The prefill stage needs [NIXL](https://github.com/ai-dynamo/nixl),
+which the `vllm/vllm-openai` image already includes. Run from the repository
+root, and send traffic to the proxy once `afd_prefill0.log`,
+`afd_prefill1.log` and `attn.log` print `Application startup complete`:
+
+```bash
+export MODEL_PATH=/path/model_weights/DeepSeek-V2-Lite
+bash recipe/gpu/DeepEPM2NAFDConnector/deepseek_v2_lite/prefill_decode_disaggregation/2p1a1f_graph_dbo.sh
+```
+
+To stop the FFN service cleanly, `curl -X POST http://127.0.0.1:18304/stop`,
+then stop the other processes. No E2E case covers this layout.
 
 ## Limitations
 
