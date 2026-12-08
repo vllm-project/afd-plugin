@@ -24,7 +24,9 @@ folded into the second GEMM's fp32 input scales. On SM100, where DeepGEMM
 reads packed UE8M0 scales, the FFN hands the kernel contiguous fp32 scales
 (the kernel packs live rows itself) and applies the routing weight to the
 BF16 rows after the second GEMM instead (packed int32 scales cannot carry a
-multiplier). Temporary: once the
+multiplier). FP8 token rows reach ``apply`` with row-major fp32 scales; on
+SM100 its permute lays them out the same way for SiLU, so those layers take
+the FP8 wire on the token-major receive too. Temporary: once the
 supported vLLM has PR 71667 (``ExpertTokensMetadata.expert_input_ends``),
 pass the ends to ``DeepGemmExperts.apply`` instead.
 """
@@ -101,6 +103,13 @@ _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
 # intermediate size is at most this (vLLM v0.34.0 ``_valid_deep_gemm``,
 # skipped with E8M0 scales). The grouped path follows the same choice.
 _TRITON_MAX_INTERMEDIATE: Final = 512
+# Activations vLLM v0.34.0's ``DeepGemmExperts.apply`` runs on the psum
+# layout on SM100 with UE8M0 scales (its ``use_psum_layout``), where DeepGEMM
+# packs contiguous fp32 activation scales to UE8M0 itself.
+_PSUM_LAYOUT_ACTIVATIONS: Final = (
+    MoEActivation.SILU,
+    MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+)
 
 
 class DecomposedRoutedExperts(RoutedExperts):
@@ -377,14 +386,21 @@ def _fp8_input_needs_pow2_scales(kernel: _LayerKernel) -> bool | None:
     wire's fp32 scales cannot feed it at all.
 
     SM90 DeepGEMM reads the wire's fp32 scales (rounded to powers of two when
-    vLLM's E8M0 mode is on). SM100 DeepGEMM packs the grouped path's fp32
-    scales into UE8M0 itself; any other path cannot consume them.
+    vLLM's E8M0 mode is on). SM100 DeepGEMM packs contiguous fp32 scales into
+    UE8M0 itself on the psum layout: the grouped path hands it the wire's
+    scales in place, and on token rows ``apply`` permutes them into that
+    layout, as it does for vLLM's own FP8 dispatch. The other SM100
+    activations and SM120 run another layout, not validated for the wire.
     """
     if not kernel.takes_expert_counts:
         return False
     scale_format = DeepGemmQuantScaleFMT.from_oracle()
     if scale_format == DeepGemmQuantScaleFMT.UE8M0:
-        return True if kernel.reads_grouped_rows else None
+        psum_layout = (
+            current_platform.is_device_capability_family(100)
+            and kernel.activation in _PSUM_LAYOUT_ACTIVATIONS
+        )
+        return True if psum_layout else None
     return scale_format == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
 
 

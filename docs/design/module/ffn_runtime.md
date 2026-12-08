@@ -571,7 +571,11 @@ The kernels set the receive layout:
   cannot carry a multiplier. This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`.
+- Otherwise: the token-major receive and the kernel's `apply`. With UE8M0
+  scales on SM100, SiLU layers there still take the FP8 wire: `apply`
+  permutes the row-major fp32 scales into the layout DeepGEMM packs, as it
+  does for vLLM's own FP8 dispatch. Other activations, and SM120, take BF16
+  rows only.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the

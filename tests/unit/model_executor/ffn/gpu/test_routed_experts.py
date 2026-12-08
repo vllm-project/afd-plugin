@@ -723,23 +723,37 @@ def test_sm100_packed_ue8m0_accepts_the_fp8_wire(monkeypatch):
     assert descriptor["deep_gemm_scale_format"] == "UE8M0"
 
 
-def test_sm100_packed_ue8m0_keeps_fp8_off_without_the_grouped_path(monkeypatch):
-    """A layer the grouped path cannot take (here: not plain SiLU) still
-    advertises BF16 only, because its token path cannot consume the wire's
-    fp32 scales on SM100.
+@pytest.mark.parametrize(
+    ("capability_family", "layer_overrides", "takes_fp8"),
+    [
+        (100, {"intermediate": 64}, True),
+        (100, {"activation": MoEActivation.GELU}, False),
+        (120, {}, False),
+    ],
+    ids=["sm100-silu", "sm100-not-silu", "sm120"],
+)
+def test_ue8m0_token_major_takes_the_fp8_wire_only_on_the_psum_layout(
+    monkeypatch, capability_family, layer_overrides, takes_fp8
+):
+    """A UE8M0 layer on the token-major receive advertises the FP8 payload
+    (with power-of-two scales) only where vLLM's ``DeepGemmExperts.apply``
+    permutes fp32 scales into the psum layout DeepGEMM packs: SM100 with
+    SiLU. Other activations and SM120 advertise BF16 only.
 
-    Why: the handshake must not promise a payload the kernel would fault on.
+    Why: the handshake offers FP8 where vLLM's own FP8 dispatch feeds the
+    same kernel, and must not promise a payload the kernel would misread.
     """
     CPUDeepGemm(
         ue8m0=True,
         scale_format=DeepGemmQuantScaleFMT.UE8M0,
-        capability_family=100,
+        capability_family=capability_family,
     ).install(monkeypatch, routed_experts)
 
-    experts = FFNRoutedExperts(_model(_fp8_layer(activation=MoEActivation.GELU)))
+    experts = FFNRoutedExperts(_model(_fp8_layer(**layer_overrides)))
 
-    assert experts.spec.payload_formats == frozenset({"bf16"})
-    assert experts.spec.fp8_scale_pow2 is False
+    formats = {"bf16", "fp8_block128_fp32"} if takes_fp8 else {"bf16"}
+    assert experts.spec.payload_formats == frozenset(formats)
+    assert experts.spec.fp8_scale_pow2 is takes_fp8
     assert experts.spec.expert_alignment == 1
 
 
