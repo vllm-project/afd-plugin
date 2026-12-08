@@ -24,8 +24,8 @@ uv sync --group dev --extra vllm
 
 The optional GPU extra pins `vllm==0.34.0`.
 
-`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm). Its
-DeepGEMM experts use the DeepGEMM bundled in vLLM CUDA builds; see
+`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm).
+Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds; see
 [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation) in
 the connector guide.
 
@@ -71,7 +71,9 @@ python -m pip install -v --no-build-isolation --no-deps -e .
 
 `--no-deps` preserves the matched runtime; `--no-build-isolation` uses its
 CANN/torch-npu toolchain. `AFD_BUILD_ASCEND_OPS=1` forces the native build;
-`0` skips it. When unset, setup detects the Ascend environment. See the
+`0` skips it. When unset, setup detects the Ascend environment. Both
+`SOC_VERSION=910c` and specific A3 SoC names such as `ascend910_9391` select
+the Ascend 910C/A3 build. See the
 [native build guide](../csrc/npu/README.md) for build controls and artifacts.
 
 On the Ubuntu A3 image, expose the installed AFD vendor before launching a

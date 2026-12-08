@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -345,52 +345,179 @@ class AFDForwardContextMetadata:
         return cloned
 
 
-@dataclass(frozen=True)
-class LocalExpertWeights:
-    """This FFN rank's experts, in vLLM ``FusedMoE`` layout.
+@dataclass(frozen=True, slots=True)
+class RoutedRows:
+    """Rows one ``recv_attn_output`` delivered to this FFN rank.
+
+    A view over the connector's receive state (no copy): one row per token
+    with ``K = top_k``, or one row per (token, local expert) with ``K = 1``.
 
     Attributes:
-        w13: ``[E_local, 2 * I, H]`` gate and up projections (gate first),
-            BF16 or FP8.
-        w2: ``[E_local, H, I]`` down projection, same dtype as ``w13``.
-        w13_scale: FP8 only: ``[E_local, 2 * I / 128, H / 128]`` fp32 block
-            scales (vLLM ``w13_weight_scale_inv``).
-        w2_scale: FP8 only: ``[E_local, H / 128, I / 128]`` fp32 block scales.
+        x: ``[R, H]`` BF16 rows, or FP8 e4m3 rows on the FP8 wire. ``R`` may
+            exceed the live rows (receive buffer or graph bucket); inactive
+            rows may hold garbage.
+        x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
+            scales.
+        topk_ids: ``[R, K]`` int32 or int64 local expert slot
+            (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
+            another rank, tail or padding row). ``None`` for grouped rows that
+            give ``expert_ends`` instead (``route_ids`` derives the ids).
+        topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
+            unweighted result (``K`` must be 1; the caller weights later).
+        expert_counts: Optional ``[E_local]`` int32 device count of active
+            rows per slot, so kernels that count rows can skip that pass.
+            Never read on the host.
+        expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32 end
+            row (exclusive) of each slot's group, DeepGEMM's prefix-sum
+            layout. Slot ``e`` owns rows ``[align_up(expert_ends[e - 1],
+            expert_alignment), expert_ends[e])``; other rows are inactive.
+        expert_alignment: Row alignment of each group's start (``1``:
+            packed).
     """
 
-    w13: torch.Tensor
-    w2: torch.Tensor
-    w13_scale: torch.Tensor | None = None
-    w2_scale: torch.Tensor | None = None
+    x: torch.Tensor
+    x_scale: torch.Tensor | None
+    topk_ids: torch.Tensor | None
+    topk_weights: torch.Tensor | None
+    expert_counts: torch.Tensor | None = None
+    expert_ends: torch.Tensor | None = None
+    expert_alignment: int = 1
 
     def __post_init__(self) -> None:
-        if self.w13.dtype != self.w2.dtype:
-            raise ValueError("w13 and w2 must have the same dtype")
-        if self.is_fp8 != (self.w13_scale is not None and self.w2_scale is not None):
+        if self.topk_ids is None and self.expert_ends is None:
+            raise ValueError("RoutedRows needs topk_ids or expert_ends")
+        if self.expert_alignment < 1:
             raise ValueError(
-                "FP8 expert weights need both block scales (and BF16 none)"
+                f"expert_alignment must be positive, got {self.expert_alignment}"
             )
+        if (
+            self.expert_ends is not None
+            and self.topk_ids is not None
+            and self.topk_ids.shape[1] != 1
+        ):
+            raise ValueError("grouped rows (expert_ends) have one route each")
 
     @property
-    def num_experts(self) -> int:
-        return int(self.w13.shape[0])
+    def num_rows(self) -> int:
+        return int(self.x.shape[0])
 
     @property
-    def is_fp8(self) -> bool:
-        return self.w13.dtype == FP8_DTYPE
+    def top_k(self) -> int:
+        return 1 if self.topk_ids is None else int(self.topk_ids.shape[1])
+
+    def route_ids(self) -> torch.Tensor:
+        """``[R, K]`` int32 slot ids: ``topk_ids``, or derived from the groups."""
+        if self.topk_ids is not None:
+            return self.topk_ids
+        assert self.expert_ends is not None
+        return grouped_topk_ids(
+            self.expert_ends, self.num_rows, alignment=self.expert_alignment
+        )
+
+    def slot_counts(self) -> torch.Tensor | None:
+        """``[E_local]`` int32 active rows per slot on the device, if known."""
+        if self.expert_counts is not None or self.expert_ends is None:
+            return self.expert_counts
+        return grouped_counts(self.expert_ends, self.expert_alignment)
+
+
+LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
+"""One MoE layer's experts on this FFN rank.
+
+``experts(rows, out)`` writes ``out[r] = sum_k topk_weights[r, k] *
+expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k`` (weight 1 when
+``topk_weights`` is ``None``); inactive rows of ``out`` are undefined. Runs on
+the caller's stream without host reads; CUDA-graph capturable once its
+workspaces are reserved.
+"""
+
+BF16_PAYLOAD_FORMAT = "bf16"
+# FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
+FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
+# Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
+FP8_BLOCK_SIZE = 128
 
 
 @dataclass(frozen=True)
-class FFNLocalExperts:
-    """One MoE layer's experts on this FFN rank, as vLLM loaded them.
+class ExpertsSpec:
+    """What a routed-experts connector checks across ranks in its handshake.
 
     Attributes:
-        expert_ids: Global ids of the experts in ``weights``, in slot order.
-        weights: The same experts in the executor's layout.
+        expert_ids: MoE layer -> global ids of this rank's experts, in slot
+            order.
+        payload_formats: Wire formats the experts accept as input
+            (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
+        fp8_scale_pow2: FP8 input scales must be powers of two (DeepGEMM
+            E8M0), so Attention rounds them up.
+        descriptor: JSON-safe description of the kernels and weights; must be
+            equal on every FFN rank.
+        expert_alignment: Row alignment of each slot's group in grouped rows
+            (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
+            M alignment (expert-major receive); ``1`` selects token-major.
     """
 
-    expert_ids: tuple[int, ...]
-    weights: LocalExpertWeights
+    expert_ids: Mapping[int, tuple[int, ...]]
+    payload_formats: frozenset[str]
+    fp8_scale_pow2: bool = False
+    descriptor: Mapping[str, Any] = field(default_factory=dict)
+    expert_alignment: int = 1
+
+    def to_mapping(self) -> dict[str, Any]:
+        """A picklable, JSON-safe form for the handshake."""
+        return {
+            "expert_ids": {
+                int(layer_idx): list(ids) for layer_idx, ids in self.expert_ids.items()
+            },
+            "payload_formats": sorted(self.payload_formats),
+            "fp8_scale_pow2": self.fp8_scale_pow2,
+            "descriptor": dict(self.descriptor),
+            "expert_alignment": self.expert_alignment,
+        }
+
+
+def grouped_starts(group_ends: torch.Tensor, alignment: int = 1) -> torch.Tensor:
+    """``[E_local]`` first row of each slot's group: the previous group's end
+    rounded up to ``alignment`` (DeepGEMM's prefix-sum layout)."""
+    previous = torch.cat((group_ends.new_zeros(1), group_ends[:-1]))
+    if alignment == 1:
+        return previous
+    return (previous + alignment - 1) // alignment * alignment
+
+
+def grouped_counts(group_ends: torch.Tensor, alignment: int = 1) -> torch.Tensor:
+    """``[E_local]`` active rows per slot of grouped rows, on the device."""
+    return (group_ends - grouped_starts(group_ends, alignment)).clamp_min_(0)
+
+
+def grouped_topk_ids(
+    group_ends: torch.Tensor,
+    num_rows: int,
+    out: torch.Tensor | None = None,
+    *,
+    alignment: int = 1,
+) -> torch.Tensor:
+    """``[num_rows, 1]`` int32 slot ids of rows grouped per slot.
+
+    Slot ``e`` owns rows ``[align_up(group_ends[e - 1]), group_ends[e])``;
+    alignment gaps and rows past ``group_ends[-1]`` get ``-1``. No host
+    read, so CUDA-graph capturable. ``out`` (``[num_rows, 1]`` int32,
+    contiguous) receives the ids in place.
+    """
+    rows = torch.arange(num_rows, device=group_ends.device, dtype=group_ends.dtype)
+    ids = torch.searchsorted(
+        group_ends,
+        rows,
+        right=True,
+        out_int32=True,
+        out=None if out is None else out.view(num_rows),
+    )
+    num_slots = group_ends.shape[0]
+    inactive = ids >= num_slots
+    if alignment > 1:
+        starts = grouped_starts(group_ends, alignment)
+        inactive |= rows < starts[ids.clamp(max=num_slots - 1)]
+    ids.masked_fill_(inactive, -1)
+    return ids.view(num_rows, 1) if out is None else out
 
 
 def _to_int(value: object) -> int:
@@ -546,11 +673,18 @@ __all__ = [
     "AFDForwardContextMetadata",
     "AFDA2FTransferPayload",
     "AFDSingleDPMetadata",
-    "FFNLocalExperts",
+    "BF16_PAYLOAD_FORMAT",
+    "ExpertsSpec",
+    "FP8_BLOCK128_PAYLOAD_FORMAT",
+    "FP8_BLOCK_SIZE",
     "FP8_DTYPE",
-    "LocalExpertWeights",
+    "LayerExperts",
+    "RoutedRows",
     "decode_control_payload",
     "encode_control_payload",
+    "grouped_counts",
+    "grouped_starts",
+    "grouped_topk_ids",
     "recv_control_payload",
     "send_control_payload",
 ]

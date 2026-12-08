@@ -54,6 +54,9 @@ class AfdepCommTransport(M2NTransport):
             attention_ranks=context.attention_ranks,
             ffn_ranks_per_domain=context.transport_layout.ffn_ranks_per_domain,
             expert_alignment=context.expert_alignment,
+            # DeepEP's dispatch argument: False receives token-major rows
+            # (afdEP-comm 1.3.0); their replies stay BF16.
+            do_expand=not context.token_major,
             payload=(
                 AFDEP_FP8_PAYLOAD if context.use_fp8_payload else AFDEP_BF16_PAYLOAD
             ),

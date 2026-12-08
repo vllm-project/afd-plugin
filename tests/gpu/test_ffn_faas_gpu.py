@@ -9,7 +9,9 @@ checkpoint. The checkpoint's experts are the harness's deterministic expert
 weights (Qwen3-30B-A3B sizes, two layers), so each Attention rank checks the
 combined output of every layer against the harness's dense MoE reference:
 that covers the FFN-only model, vLLM's loader and EP weight filter, expert
-placement, the M2N handshake, eager steps and a captured CUDA graph.
+placement, the M2N handshake, eager steps and a captured CUDA graph. The
+``graph-fp8`` case stores the experts in block FP8 (Qwen's FP8 checkpoint
+layout), runs them on DeepGEMM and sends the FP8 payload.
 
 Teardown: a ``/stop`` on an idle FFN service cancels its control receive;
 the service releases its DeepEP lanes together with Attention (a lane's
@@ -57,6 +59,7 @@ from tests.unit.fakes.vllm_config import (  # noqa: E402
     M2N_TOP_K,
     M2NTopology,
 )
+from tests.unit.fakes.weights import quantize_fp8_block128  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -69,6 +72,11 @@ EAGER_STEPS = 2
 GRAPH_REPLAYS = 3
 HOST = "127.0.0.1"
 EXTRA_CONFIG = {"capacity_tokens_per_rank": CAPACITY}
+FP8_PAYLOAD = "fp8_block128_fp32"
+# The FP8 payload needs FFN experts that take FP8 input. On H100, `auto` picks
+# FlashInfer CUTLASS for block-FP8 weights, which takes BF16 input only, so the
+# M2N handshake would reject the payload; the FP8 recipes pin DeepGEMM too.
+FP8_MOE_BACKEND = "deep_gemm"
 # Short DeepEP and rendezvous timeouts for the Attention-first failure case.
 PEER_EXIT_EXTRA_CONFIG = {**EXTRA_CONFIG, "cpu_timeout_s": 10, "gpu_timeout_s": 10}
 PEER_EXIT_AFD_TIMEOUT_S = 30
@@ -86,18 +94,26 @@ def _skip_without_gpus() -> None:
         pytest.skip("DeepEP M2N needs SM90+")
 
 
-def write_qwen3_m2n_checkpoint(root: Path) -> Path:
-    """A BF16 Qwen3 MoE checkpoint whose experts are the harness weights.
+def write_qwen3_m2n_checkpoint(root: Path, *, fp8: bool = False) -> Path:
+    """A Qwen3 MoE checkpoint whose experts are the harness weights.
 
     Every layer holds the same experts, as the harness's dense reference
     assumes. HF names: ``experts.<e>.{gate,up,down}_proj``; the harness's
     ``w13`` is ``[gate; up]``. The MoE gate is zero: F builds it, never runs it.
+    BF16 experts, or with ``fp8`` block-FP8 experts plus their 128x128
+    ``weight_scale_inv``, quantized as the harness's FP8 reference does.
     """
     from safetensors.torch import save_file
 
     root.mkdir(parents=True, exist_ok=True)
     w13, w2 = make_expert_weights(range(M2N_NUM_EXPERTS))
-    w13, w2 = w13.cpu(), w2.cpu()
+    # Tensor name suffix -> the (w13, w2) values stored under it, quantized on
+    # the GPU as the harness's FP8 reference is.
+    stored = {"weight": (w13, w2)}
+    if fp8:
+        (w13_q, s13), (w2_q, s2) = quantize_fp8_block128(w13), quantize_fp8_block128(w2)
+        stored = {"weight": (w13_q, w2_q), "weight_scale_inv": (s13, s2)}
+    stored = {key: (t13.cpu(), t2.cpu()) for key, (t13, t2) in stored.items()}
     tensors: dict[str, Any] = {}
     for layer in range(NUM_LAYERS):
         prefix = f"model.layers.{layer}.mlp"
@@ -105,11 +121,12 @@ def write_qwen3_m2n_checkpoint(root: Path) -> Path:
             M2N_NUM_EXPERTS, M2N_HIDDEN_SIZE, dtype=torch.bfloat16
         )
         for expert in range(M2N_NUM_EXPERTS):
-            gate, up = w13[expert].chunk(2, dim=0)
             name = f"{prefix}.experts.{expert}"
-            tensors[f"{name}.gate_proj.weight"] = gate.clone()
-            tensors[f"{name}.up_proj.weight"] = up.clone()
-            tensors[f"{name}.down_proj.weight"] = w2[expert].clone()
+            for suffix, (t13, t2) in stored.items():
+                gate, up = t13[expert].chunk(2, dim=0)
+                tensors[f"{name}.gate_proj.{suffix}"] = gate.clone()
+                tensors[f"{name}.up_proj.{suffix}"] = up.clone()
+                tensors[f"{name}.down_proj.{suffix}"] = t2[expert].clone()
     save_file(tensors, str(root / "model.safetensors"), metadata={"format": "pt"})
     config = {
         "architectures": ["Qwen3MoeForCausalLM"],
@@ -134,6 +151,13 @@ def write_qwen3_m2n_checkpoint(root: Path) -> Path:
         "rope_theta": 1000000.0,
         "tie_word_embeddings": False,
     }
+    if fp8:
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+        }
     (root / "config.json").write_text(json.dumps(config))
     return root
 
@@ -143,6 +167,15 @@ def checkpoint(tmp_path_factory):
     """One synthetic checkpoint (about 2.3 GB) shared by this module's tests."""
     _skip_without_gpus()
     return write_qwen3_m2n_checkpoint(tmp_path_factory.mktemp("qwen3-m2n"))
+
+
+@pytest.fixture(scope="module")
+def fp8_checkpoint(tmp_path_factory):
+    """The same experts in block FP8 (about 1.2 GB)."""
+    _skip_without_gpus()
+    return write_qwen3_m2n_checkpoint(
+        tmp_path_factory.mktemp("qwen3-m2n-fp8"), fp8=True
+    )
 
 
 def _send_control(connector: Any, tokens: tuple[int, ...], **flags: bool) -> None:
@@ -325,8 +358,13 @@ def _start_ffn_service(
     graph: bool,
     extra_config: dict[str, Any],
     afd_timeout_s: int,
+    moe_backend: str | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Launch both FFN service ranks with torchrun, as an operator would."""
+    """Launch both FFN service ranks with torchrun, as an operator would.
+
+    ``moe_backend`` is passed as ``--moe-backend``; ``None`` leaves vLLM's
+    default (``auto``).
+    """
     env = {
         **os.environ,
         "CUDA_VISIBLE_DEVICES": _ffn_devices(),
@@ -383,6 +421,7 @@ def _start_ffn_service(
             if graph
             else ["--enforce-eager"]
         ),
+        *(["--moe-backend", moe_backend] if moe_backend else []),
     ]
     with log_path.open("wb") as log:
         return subprocess.Popen(
@@ -471,10 +510,18 @@ def _kill(service: subprocess.Popen[bytes], attention: list[Any]) -> None:
         proc.join(timeout=30)
 
 
-@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.parametrize(
+    ("graph", "fp8"),
+    [(False, False), (True, False), (True, True)],
+    ids=["eager", "graph", "graph-fp8"],
+)
 def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
-    checkpoint, tmp_path, graph
+    request, tmp_path, graph, fp8
 ):
+    checkpoint = request.getfixturevalue("fp8_checkpoint" if fp8 else "checkpoint")
+    extra_config: dict[str, Any] = (
+        {**EXTRA_CONFIG, "payload_format": FP8_PAYLOAD} if fp8 else EXTRA_CONFIG
+    )
     attention_args = {"eager_steps": EAGER_STEPS, "graph": graph, "exit_early": False}
     group_port, afd_port, master_port = free_ports(3)
     status_file = tmp_path / "ffn.json"
@@ -486,11 +533,12 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
         status_file=status_file,
         log_path=log_path,
         graph=graph,
-        extra_config=EXTRA_CONFIG,
+        extra_config=extra_config,
         afd_timeout_s=STARTUP_TIMEOUT_S,
+        moe_backend=FP8_MOE_BACKEND if fp8 else None,
     )
     attention = _start_attention(
-        attention_args, EXTRA_CONFIG, (group_port, afd_port), tmp_path
+        attention_args, extra_config, (group_port, afd_port), tmp_path
     )
     try:
         _wait_for(
@@ -530,6 +578,7 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
             status = _status(port)
             assert status["phase"] == "ready"
             assert status["m2n_paired"] is True
+            assert status["payload_format"] == (FP8_PAYLOAD if fp8 else "bf16")
             assert status["compute_ep_world_size"] == TOPOLOGY.ffn_size
             assert status["capacity_tokens_per_rank"] == CAPACITY
             assert status["attn_tp_size"] == 1

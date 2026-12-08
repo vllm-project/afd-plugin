@@ -4,9 +4,9 @@
 
 vLLM's native engine CLI and ``additional_config["afd"]`` own the engine, AFD
 topology and connector options; ``GPUFFNConfig`` keeps only the launcher and
-shutdown facts plus the options the FFN service itself fixes (payload format,
-execution mode and lane count). Connector option values stay with
-``DeepEPM2NConfig``.
+shutdown facts plus the options the FFN service itself fixes (execution mode
+and lane count). Connector option values, including ``payload_format``, stay
+with ``DeepEPM2NConfig``.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ from typing import Any
 
 from afd_plugin.ffn_faas.platforms.launch import validate_ffn_rank_settings
 
-# The only qualified payload: BF16 rows against BF16 expert weights.
-BF16_PAYLOAD = "bf16"
 SINGLE_LANE = 1
 # DBO runs two micro-batches, one DeepEP lane each.
 DBO_LANES = 2
@@ -46,11 +44,12 @@ class GPUFFNConfig:
     def __post_init__(self) -> None:
         """Reject launches no Attention peer could pair with, on the CPU.
 
-        Checks this rank, the shutdown timeout, and the two connector options
-        the service fixes: ``payload_format`` must be ``bf16`` and an explicit
-        ``num_lanes`` must equal the lane count ``--enable-dbo`` implies (1
-        without, 2 with). Every other connector option is validated by
-        ``DeepEPM2NConfig.from_mapping`` once the backend runs.
+        Checks this rank, the shutdown timeout, and the connector option the
+        service fixes: an explicit ``num_lanes`` must equal the lane count
+        ``--enable-dbo`` implies (1 without, 2 with). Every other connector
+        option, including ``payload_format``, is validated by
+        ``DeepEPM2NConfig.from_mapping`` when ``GPUFFNEnvironment`` initializes
+        the device, before any weight is read, as on the ``vllm serve`` FFN.
         """
         validate_ffn_rank_settings(
             ffn_ranks=self.ffn_ranks,
@@ -58,12 +57,6 @@ class GPUFFNConfig:
             local_rank=self.local_rank,
             shutdown_timeout=self.shutdown_timeout,
         )
-        payload_format = self.connector_extra_config.get("payload_format", BF16_PAYLOAD)
-        if payload_format != BF16_PAYLOAD:
-            raise ValueError(
-                f"GPU standalone FFN supports only payload_format={BF16_PAYLOAD!r}, "
-                f"got {payload_format!r}"
-            )
         num_lanes = self.connector_extra_config.get("num_lanes")
         if num_lanes is not None and num_lanes != self.num_lanes:
             raise ValueError(
