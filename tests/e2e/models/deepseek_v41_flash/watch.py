@@ -51,12 +51,16 @@ class WatchTask:
         url = f"{base_url}/v1/chat/completions"
         records: list[dict[str, JsonValue]] = []
 
-        async def one_request(index: int) -> None:
+        async def one_request(round_index: int, index: int) -> None:
             prompt = (
                 f"Compute {WATCH_FIRST_OPERAND + index} + "
                 f"{WATCH_SECOND_OPERAND}. Reply with just the number."
             )
-            record: dict[str, JsonValue] = {"index": index, "prompt": prompt}
+            record: dict[str, JsonValue] = {
+                "round": round_index,
+                "index": index,
+                "prompt": prompt,
+            }
             try:
                 async with httpx.AsyncClient(timeout=self.timeout_s) as client:
                     response = await client.post(
@@ -82,34 +86,46 @@ class WatchTask:
                 IndexError,
                 TypeError,
                 ValueError,
+                RuntimeError,
             ) as exc:
                 record["error"] = f"{type(exc).__name__}: {exc}"
-            records.append(record)
+            finally:
+                records.append(record)
 
-        for round_index in range(self.rounds):
-            start = len(records)
-            asyncio.run(
-                asyncio.gather(
-                    *(one_request(index) for index in range(self.requests_per_round))
+        async def run_rounds() -> None:
+            for round_index in range(self.rounds):
+                await asyncio.gather(
+                    *(
+                        one_request(round_index, index)
+                        for index in range(self.requests_per_round)
+                    )
                 )
-            )
-            round_records = records[start:]
-            errors = [item["error"] for item in round_records if "error" in item]
-            if errors:
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(
-                    json.dumps(records, ensure_ascii=False, indent=2),
+                answered = sum(
+                    1
+                    for record in records
+                    if record["round"] == round_index and "error" not in record
                 )
-                raise RuntimeError(
-                    f"watch round {round_index} failed: " + "; ".join(errors),
+                print(
+                    f"watch round {round_index}: "
+                    f"{answered}/{self.requests_per_round} answered",
                 )
-            print(
-                f"watch round {round_index}: "
-                f"{len(round_records)}/{self.requests_per_round} answered",
-            )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(records, ensure_ascii=False, indent=2))
+        try:
+            asyncio.run(run_rounds())
+        finally:
+            # Keep the per-request diagnostics even when a round raises.
+            output_path.write_text(
+                json.dumps(records, ensure_ascii=False, indent=2),
+            )
+
+        errors = [
+            f"round {record['round']} request {record['index']}: {record['error']}"
+            for record in records
+            if "error" in record
+        ]
+        if errors:
+            raise RuntimeError("watch requests failed:\n" + "\n".join(errors))
         return {
             "rounds": self.rounds,
             "requests_per_round": self.requests_per_round,
