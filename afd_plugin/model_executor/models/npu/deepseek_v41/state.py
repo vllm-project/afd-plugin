@@ -27,6 +27,8 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
 
+    from .ubatch import DeepseekV41UBatchRunner
+
 
 class AFDDeepseekV41ReplayState(DecoderReplayState):
     # Set only on DBO stages, indexed by persistent request slot. Both stages
@@ -166,6 +168,12 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
 
 
 class AFDDeepseekV41ModelState(EngramModelState):
+    @staticmethod
+    def get_afd_ubatch_runner_cls() -> type[DeepseekV41UBatchRunner]:
+        from .ubatch import DeepseekV41UBatchRunner
+
+        return DeepseekV41UBatchRunner
+
     # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # models/deepseek_v41/engram/model_state.py::EngramModelState.__init__.
     # Patch reason: EngramModelState hardcodes DecoderReplayState construction.

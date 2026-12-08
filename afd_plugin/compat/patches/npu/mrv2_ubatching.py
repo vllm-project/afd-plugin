@@ -38,7 +38,6 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.config import is_afd_async_dp, parse_afd_config
-from afd_plugin.validation import is_v41_mega_attention
 
 if TYPE_CHECKING:
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
@@ -134,13 +133,8 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
         ):
             return None
         afd = parse_afd_config(vllm_config)
-        runner_cls = NPUUBatchRunner
-        if is_v41_mega_attention(vllm_config, afd):
-            from afd_plugin.model_executor.models.npu.deepseek_v41.ubatch import (
-                DeepseekV41UBatchRunner,
-            )
-
-            runner_cls = DeepseekV41UBatchRunner
+        get_runner_cls = getattr(model_state, "get_afd_ubatch_runner_cls", None)
+        runner_cls = NPUUBatchRunner if get_runner_cls is None else get_runner_cls()
         return runner_cls(
             vllm_config,
             device,

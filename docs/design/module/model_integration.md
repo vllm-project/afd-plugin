@@ -408,8 +408,10 @@ runs remain unqualified.
 With Async Mega, Attention owns the shared experts and `gate.bias_vl`. Its
 active router and the native FFN loader both receive normal gate weights. Layer
 norms and HC stay on Attention. Each Attention DP plans its own bounded
-replay. The model supplies the text gate, Hash IDs and shared experts to the
-Mega runner. FFN loads the local routed experts and exports their layer-indexed
+replay. When ubatching is enabled, its model state selects the V4.1 runner
+that prepares replay, Engram and PCP metadata for each microbatch. The model
+supplies the text gate, Hash IDs and shared experts to the Mega runner. FFN
+loads the local routed experts and exports their layer-indexed
 MXFP4 weights through `get_mega_expert_weights(rank)`.
 See the [V4.1 Flash recipe](../../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
 for the eager Attention DP2/PCP2 and FFN EP4 configuration.
