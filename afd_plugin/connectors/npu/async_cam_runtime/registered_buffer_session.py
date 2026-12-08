@@ -63,6 +63,40 @@ _TRANSPORT_RESERVE = 256 << 20
 _TRANSFER_DONE = [2, 0]
 
 
+def megaffn_source_window(capacity: int, topk: int, local_experts: int,
+                         physical_rows: int) -> int:
+    """Largest whole source publication safe for every legal expert routing.
+
+    Dispatch deduplicates transport records by destination rank, not expert
+    references. Each token contributes at most min(topk, local_experts) rows.
+    Managed BatchSchedule splits sources into departures, never within one
+    source; therefore each source must fit Q and expert-padded Q_alloc alone.
+    Q = capacity * topk already bounds logical rows for window <= capacity.
+    """
+    if any(type(n) is not int or n <= 0
+           for n in (capacity, topk, local_experts, physical_rows)):
+        raise ValueError("MegaFFN source geometry must contain positive integers")
+    alignment = _EXPERT_ALIGNMENT
+    low, high = 0, capacity
+    while low < high:
+        window = (low + high + 1) // 2
+        routes = window * min(topk, local_experts)
+        groups = min(local_experts, routes)
+        # A positive group costs one route for its first aligned block, then
+        # alignment routes per extra block; no expert can exceed window rows.
+        blocks = min(
+            groups * ((window + alignment - 1) // alignment),
+            groups + (routes - groups) // alignment,
+        )
+        if blocks * alignment <= physical_rows:
+            low = window
+        else:
+            high = window - 1
+    if low == 0:
+        raise ValueError("MegaFFN receive capacity cannot fit one source token")
+    return low
+
+
 @dataclass(slots=True)
 class RegisteredBufferSlice(AFDTransferState):
     transaction: int
@@ -110,11 +144,16 @@ class RegisteredBufferSession(CAMSession):
             raise ValueError(
                 f"CombineRecv admits 1..{AFD_ASYNC_MAX_SOURCE_ROWS} source rows"
             )
-        self.window = min(
-            capacity,
-            (backend_rows // _EXPERT_ALIGNMENT * _EXPERT_ALIGNMENT)
-            // topology.attn_size,
-        )
+        if megaffn:
+            self.window = megaffn_source_window(
+                capacity, topk, topology.expert_per_rank, backend_rows,
+            )
+        else:
+            self.window = min(
+                capacity,
+                (backend_rows // _EXPERT_ALIGNMENT * _EXPERT_ALIGNMENT)
+                // topology.attn_size,
+            )
         if self.window < 1:
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.megaffn = megaffn
@@ -380,7 +419,11 @@ class RegisteredBufferSession(CAMSession):
         self.pending = SourceRound(
             context, hidden, idx, weight, mask, task, output, ready, sent, rows, rounds
         )
-        self.sequence = (self.sequence + 1) % (1 << 32)
+        # MegaFFN's source identity reserves 16 bits for microbatch_idx.
+        # dispatch rejects a leased slot above; only successful CombineRecv
+        # clears pending, so a wrapped ID cannot publish before its predecessor
+        # has returned. Native AFD retains its existing 32-bit sequence domain.
+        self.sequence = (self.sequence + 1) % (1 << (16 if self.megaffn else 32))
         with torch.npu.stream(self.send_stream):
             self.send_stream.wait_event(ready)
             n = hidden.size(0)

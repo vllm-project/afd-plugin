@@ -721,3 +721,18 @@ the companion MegaKernel Multi-F changes; the published MR873 baseline alone
 does not provide that contract. Other topologies remain unverified: admission
 is not hardware certification. See the [MegaFFN service recipe](../../../recipe/npu/CAMAsyncAFDConnector/megaffn_service/README.md)
 for paired-version requirements, validation evidence and shutdown limitations.
+
+## Managed MegaFFN global layer domain
+
+The registered layer directory maps global IDs to local WeightBank slots; its
+length is not model depth. Pass explicit model_total_layers to the registered
+owner factory. For the current budget-scheduled service it denotes the configured
+global ID domain: full V4 target43; target plus three DSpark IDs43..45 uses46.
+DSpark exports its configured MTP start plus configured MTP depth through
+get_ffn_layer_id_limit(), so filtering local slots does not change that domain.
+This does not establish mixed Target/Draft SLO-progress semantics: SLO uses the
+same legacy field differently, and the registered factory selects budget mode.
+
+Startup wiring tests verify43/46 propagation; MegaFFN's real owner-factory tests
+verify full and noncontiguous/partitioned directories and reject an undersized
+domain. Hardware accuracy and graceful teardown are separate acceptance gates.
