@@ -300,9 +300,8 @@ Over DeepEP M2N, Attention keeps the gate, including the hash table, and the
 shared experts: vLLM's runner routes the hash layers by token ID, its router
 scales the top-k weights as native, and the routes replace the token IDs in
 the send. Attention TP must be 1, because AFD keeps V4's sequence parallelism
-off. The M2N FFN runs the routed experts on the kernel vLLM builds for
-`--moe-backend`, which applies V4's SwiGLU clamp; V4-Flash's MXFP4 experts
-run on `marlin`.
+off. The FFN runs the routed experts as for any M2N model; see
+[routed-experts forward](ffn_runtime.md#routed-experts-forward).
 
 Role-aware weight filtering keeps layer `.ffn` parameters on FFN (over DeepEP
 M2N, the gate and the shared experts on both roles) and all other layer-local

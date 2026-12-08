@@ -22,8 +22,8 @@ from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
-from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
-from afd_plugin.model_executor.ffn.remote import build_expert
+from afd_plugin.config import DEEPEP_M2N_CONNECTORS, parse_afd_config
+from afd_plugin.model_executor.ffn.remote import BUILD_EXPERT_FIXED_ARGS, build_expert
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -34,16 +34,12 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.model_utils import (
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
+    connector_routes_on_attention,
     reject_unsupported_features,
 )
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-
-def _routes_on_attention(afd_config: AFDConfig) -> bool:
-    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
-    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def _checkpoint_weight_roles(
@@ -80,13 +76,6 @@ def _checkpoint_weight_roles(
     return ATTENTION_ROLE
 
 
-# FusedMoEFactory arguments of the native block that build_expert() sets itself.
-_BUILD_EXPERT_ARGS = (
-    "quant_config",
-    "enable_eplb",
-    "num_redundant_experts",
-    "is_sequence_parallel",
-)
 # Over P2P the Attention role also drops the gate, its routing tables and the
 # shared experts, which the FFN role owns.
 _FFN_OWNED_FACTORY_ARGS = (
@@ -95,7 +84,7 @@ _FFN_OWNED_FACTORY_ARGS = (
     "e_score_correction_bias",
     "hash_indices_table",
     "bias_vl",
-    *_BUILD_EXPERT_ARGS,
+    *BUILD_EXPERT_FIXED_ARGS,
 )
 # Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
 _FACTORY_SWAP_LOCK = threading.RLock()
@@ -160,7 +149,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
             # vLLM's factory until restoring it; other Attention constructors
             # wait. Over DeepEP M2N, Attention keeps the gate, its routing
             # tables and the shared experts, and sends the routes.
-            routes_on_attention = _routes_on_attention(afd_config)
+            routes_on_attention = connector_routes_on_attention(afd_config)
             with _FACTORY_SWAP_LOCK:
                 native_factory = native.FusedMoEFactory
                 if native_factory is not fused_moe.FusedMoEFactory:
@@ -170,11 +159,12 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
 
                 def remote_experts(**kwargs: Any) -> nn.Module:
                     if routes_on_attention:
-                        for name in _BUILD_EXPERT_ARGS:
+                        for name in BUILD_EXPERT_FIXED_ARGS:
                             kwargs.pop(name, None)
                         # As native: the router scales the top-k weights.
-                        kwargs.setdefault("apply_routed_scale_to_output", False)
-                        return build_expert(vllm_config, **kwargs)
+                        return build_expert(
+                            vllm_config, apply_routed_scale_to_output=False, **kwargs
+                        )
                     for name in _FFN_OWNED_FACTORY_ARGS:
                         kwargs.pop(name, None)
                     return build_expert(vllm_config, gate=None, **kwargs)
@@ -325,11 +315,9 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         if native.current_platform.device_type != "cuda":
             raise RuntimeError("AFD DeepSeek-V4 supports CUDA only")
-        routes_on_attention = _routes_on_attention(self.afd_config)
-        if (
-            not routes_on_attention
-            and self.afd_config.connector != "P2pNcclAFDConnector"
-        ):
+        connector = self.afd_config.connector
+        routes_on_attention = connector_routes_on_attention(self.afd_config)
+        if connector not in ("P2pNcclAFDConnector", *DEEPEP_M2N_CONNECTORS):
             raise RuntimeError(
                 "AFD DeepSeek-V4 requires the synchronous P2pNcclAFDConnector "
                 f"or {' or '.join(DEEPEP_M2N_CONNECTORS)}",
@@ -346,8 +334,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
             and vllm_config.parallel_config.tensor_parallel_size != 1
         ):
             raise RuntimeError(
-                f"AFD DeepSeek-V4 with {self.afd_config.connector} requires "
-                "tensor_parallel_size=1",
+                f"AFD DeepSeek-V4 with {connector} requires tensor_parallel_size=1",
             )
         # Attention owns any MTP hidden-state buffer required by the drafter.
         reject_unsupported_features(vllm_config, "DeepSeek-V4", "LoRA")
@@ -517,7 +504,7 @@ class AFDDeepseekV4ForCausalLM(
                 role=self.afd_role,
                 classify=partial(
                     _checkpoint_weight_roles,
-                    routes_on_attention=_routes_on_attention(self.afd_config),
+                    routes_on_attention=connector_routes_on_attention(self.afd_config),
                 ),
             ),
         )

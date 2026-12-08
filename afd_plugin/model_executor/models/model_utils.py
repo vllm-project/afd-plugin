@@ -12,7 +12,11 @@ from afd_plugin import (
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    DEEPEP_M2N_CONNECTORS,
+    parse_afd_config,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -20,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+    from afd_plugin.config import AFDConfig
     from afd_plugin.connectors.metadata import AFDExpertRoutingSpec
 
 
@@ -43,6 +48,11 @@ def reject_unsupported_features(
         raise RuntimeError(f"AFD {model_name} does not support speculative decoding")
     if "LoRA" in unsupported and vllm_config.lora_config is not None:
         raise RuntimeError(f"AFD {model_name} does not support LoRA")
+
+
+def connector_routes_on_attention(afd_config: AFDConfig) -> bool:
+    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
+    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def has_afd_model_registration(model_config: ModelConfig) -> bool:
@@ -180,8 +190,8 @@ class AFDRoutedExpertsModelHooks(AFDModelHooks):
         """Return the vLLM module holding one MoE layer's local experts.
 
         Connectors that route on Attention run these experts themselves. The
-        FFN never applies ``routed_scaling_factor``: Attention's runner scales
-        the combined output.
+        FFN never applies ``routed_scaling_factor``: Attention does, on the
+        combined output, or in the router's top-k weights for DeepSeek V4.
         """
         return self.layers[layer_idx].mlp.experts.routed_experts
 

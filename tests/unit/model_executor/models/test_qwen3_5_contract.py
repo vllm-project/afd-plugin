@@ -11,9 +11,6 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.config.multimodal import MultiModalConfig  # noqa: E402
-from vllm.model_executor.layers.fused_moe.runner import (  # noqa: E402
-    moe_runner as native_moe_runner,
-)
 from vllm.model_executor.models import qwen3_5 as native  # noqa: E402
 from vllm.model_executor.models import utils as native_utils  # noqa: E402
 from vllm.model_executor.models.utils import StageMissingLayer  # noqa: E402
@@ -22,7 +19,10 @@ from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import qwen3_5 as adapter  # noqa: E402
 from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
-from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
+from tests.unit.fakes.platform import (  # noqa: E402
+    run_moe_runner_on_host,
+    use_cpu_moe_factory,
+)
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 QWEN_LAYER_IDX = 7
@@ -209,25 +209,11 @@ def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
         connector=DEEPEP_M2N_CONNECTOR, tp_size=tp_size
     ).layer.mlp
     runner = moe.experts
-    # vLLM's MoE custom op and top-k kernel run only on CUDA: call the
-    # runner's _forward_impl directly, without DP metadata (Attention DP1, as
-    # in the TP2 E2E case), and route by token number. The token split stays
-    # vLLM's sequence_parallel_chunk.
-    monkeypatch.setattr(
-        native_moe_runner,
-        "get_forward_context",
-        lambda: SimpleNamespace(dp_metadata=None),
-    )
-    monkeypatch.setattr(
+    # Without DP metadata (Attention DP1, as in the TP2 E2E case), routed by
+    # token number. The token split stays vLLM's sequence_parallel_chunk.
+    run_moe_runner_on_host(
+        monkeypatch,
         runner,
-        "_forward_entry",
-        lambda states, logits, shared_input, input_ids, *_: runner._forward_impl(
-            states, logits, shared_input, input_ids
-        ),
-    )
-    monkeypatch.setattr(
-        runner.router,
-        "select_experts",
         lambda hidden_states, **_: (
             torch.full((hidden_states.shape[0], 2), 0.5),
             _token_routes(hidden_states[:, 0]),

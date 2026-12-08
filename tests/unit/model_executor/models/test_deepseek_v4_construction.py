@@ -216,17 +216,13 @@ def test_v4_model_rejects_lora_before_construction(monkeypatch):
     ],
     ids=["other-connector", "p2p-attention-gate", "m2n-ffn-gate", "m2n-tp2"],
 )
+@pytest.mark.usefixtures("construction_env")
 def test_v4_model_rejects_unsupported_connector_settings(
     monkeypatch, role, connector, compute_gate_on_attention, tp_size, message
 ):
     """Why: DeepEP M2N routes on Attention, so it needs the gate there, and
     with AFD's V4 sequence parallelism off every Attention TP rank would send
     all the tokens. P2P routes on the FFN."""
-    monkeypatch.setattr(
-        adapter.native,
-        "current_platform",
-        SimpleNamespace(device_type="cuda"),
-    )
     vllm_config = _vllm_config()
     vllm_config.parallel_config.tensor_parallel_size = tp_size
 

@@ -21,19 +21,7 @@ from tests.unit.fakes.weights import OneShotWeights as _OneShotWeights  # noqa: 
 
 
 @pytest.mark.parametrize(
-    "name",
-    [
-        "layers.0.ffn.gate.weight",
-        "layers.1.ffn.experts.0.w1.weight",
-        "model.layers.2.ffn.shared_experts.w2.weight",
-    ],
-)
-def test_v4_raw_checkpoint_ffn_paths_are_ffn_owned(name):
-    assert _checkpoint_weight_roles(name) == frozenset(("ffn",))
-
-
-@pytest.mark.parametrize(
-    ("name", "roles"),
+    ("name", "m2n_roles"),
     [
         ("layers.0.ffn.gate.weight", ("attention", "ffn")),
         ("layers.0.ffn.gate.tid2eid", ("attention", "ffn")),
@@ -42,10 +30,15 @@ def test_v4_raw_checkpoint_ffn_paths_are_ffn_owned(name):
         ("layers.1.ffn.experts.0.w1.weight", ("ffn",)),
     ],
 )
-def test_v4_m2n_gate_and_shared_experts_load_on_both_roles(name, roles):
-    """Why: under DeepEP M2N Attention runs the gate and the shared experts;
-    FFN's native block needs them but never runs them."""
-    assert _checkpoint_weight_roles(name, routes_on_attention=True) == frozenset(roles)
+def test_v4_raw_checkpoint_ffn_paths_are_ffn_owned(name, m2n_roles):
+    """Over P2P the FFN owns every ``ffn`` path.
+
+    Why: under DeepEP M2N Attention runs the gate and the shared experts, so
+    they load on both roles; FFN's native block needs them but never runs them.
+    """
+    assert _checkpoint_weight_roles(name) == frozenset(("ffn",))
+    m2n = _checkpoint_weight_roles(name, routes_on_attention=True)
+    assert m2n == frozenset(m2n_roles)
 
 
 @pytest.mark.parametrize(

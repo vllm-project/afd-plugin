@@ -13,14 +13,12 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
-from vllm.model_executor.layers.fused_moe.runner import (  # noqa: E402
-    moe_runner as native_moe_runner,
-)
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
 from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
+from tests.unit.fakes.platform import run_moe_runner_on_host  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 HIDDEN_SIZE = 8
@@ -205,22 +203,8 @@ def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
         return torch.zeros_like(states)
 
     monkeypatch.setattr(moe.shared_experts, "forward", shared_experts)
-    # vLLM's MoE custom op, gate GEMM and top-k kernel run only on CUDA: call
-    # the runner's _forward_impl directly, without DP metadata, skip the gate
-    # GEMM and route by fixed routes.
-    monkeypatch.setattr(
-        native_moe_runner,
-        "get_forward_context",
-        lambda: SimpleNamespace(dp_metadata=None),
-    )
+    # The gate GEMM runs only on CUDA; fixed routes stand in for it.
     monkeypatch.setattr(moe.gate, "forward", lambda states: (states, None))
-    monkeypatch.setattr(
-        runner,
-        "_forward_entry",
-        lambda states, logits, shared_input, input_ids, *_: runner._forward_impl(
-            states, logits, shared_input, input_ids
-        ),
-    )
     topk_weights = torch.full((2, 2), 0.5)
     topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     routed_ids: list = []
@@ -229,7 +213,7 @@ def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
         routed_ids.append(input_ids)
         return topk_weights, topk_ids
 
-    monkeypatch.setattr(runner.router, "select_experts", select_experts)
+    run_moe_runner_on_host(monkeypatch, runner, select_experts)
     hidden_states = torch.full((2, HIDDEN_SIZE), 8.0)
     input_ids = torch.tensor([11, 13], dtype=torch.int32)
 
