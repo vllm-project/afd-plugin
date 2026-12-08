@@ -318,31 +318,27 @@ def test_v4_finalizes_only_attention_owned_mhc_broadcast(
     torch.testing.assert_close(broadcast, expected * 1.5)
 
 
-def test_v4_attention_model_allocates_mtp_buffer_for_spec_decode(
-    monkeypatch,
-    construction_env,
+@pytest.mark.parametrize(
+    ("method", "expected_shape"),
+    [("mtp", (8, 16)), ("dspark", None)],
+)
+def test_v4_attention_model_mtp_buffer_matches_draft_method(
+    monkeypatch, construction_env, method, expected_shape
 ):
     vllm_config = _vllm_config()
+    # vLLM reports both methods through use_eagle().
     vllm_config.speculative_config = SimpleNamespace(
         use_eagle=lambda: True,
         uses_draft_model=lambda: False,
+        use_dspark=lambda: method == "dspark",
     )
-    afd_config = SimpleNamespace(
-        compute_gate_on_attention=False,
-        connector="P2pNcclAFDConnector",
-        role="attention",
-    )
-    monkeypatch.setattr(
-        adapter,
-        "parse_afd_config",
-        lambda *_args, **_kwargs: afd_config,
-    )
-    model = adapter.AFDDeepseekV4Model(vllm_config=vllm_config)
+    model = _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
 
     hidden_states = adapter.AFDDeepseekV4ForCausalLM.get_mtp_target_hidden_states(
         SimpleNamespace(model=model)
     )
-    assert hidden_states.shape == (8, 16)
+    shape = None if hidden_states is None else tuple(hidden_states.shape)
+    assert shape == expected_shape
 
 
 def test_v4_ffn_layer_passes_hash_layer_contract_to_moe(

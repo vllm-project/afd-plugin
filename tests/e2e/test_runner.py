@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +33,11 @@ from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
+from tests.e2e.multi_pod import runner as multi_pod_runner
+from tests.e2e.multi_pod.layout import PodLayout, Topology, plan
+from tests.e2e.multi_pod.rendezvous import Rendezvous
 
 CONCURRENT_REQUESTS = 10
 
@@ -819,20 +824,42 @@ def test_async_cam_mega_selection_reaches_both_role_commands(tmp_path, case_id):
     assert case.phases[0].task == CompletionTask(check_answer=True)
 
 
-@pytest.mark.parametrize("case_id", qwen3_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS)
-def test_ffn_service_runs_the_probe_entry_for_graph_evidence(tmp_path, case_id):
+# The DeepEP M2N families with standalone FFN service twins, each with a model
+# path for the launch commands.
+FFN_SERVICE_FAMILIES = (
+    (qwen3_cases, "/models/qwen3"),
+    (v2_cases, "/models/deepseek-v2-lite"),
+    (qwen36_cases, "/models/qwen3_6"),
+)
+
+
+def _family(cases) -> str:
+    return cases.__name__.split(".")[-2]
+
+
+@pytest.mark.parametrize(
+    "cases, model, case_id",
+    [
+        pytest.param(cases, model, case_id, id=f"{_family(cases)}-{case_id}")
+        for cases, model in FFN_SERVICE_FAMILIES
+        for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS
+    ],
+)
+def test_ffn_service_runs_the_probe_entry_for_graph_evidence(
+    tmp_path, cases, model, case_id
+):
     environment = CaseEnvironment(
-        model="/models/qwen3",
+        model=model,
         vllm_bin="vllm",
         device_backend="gpu",
         devices=tuple(map(str, range(4))),
         output_path=tmp_path,
     )
-    case = qwen3_cases.build_case(case_id, environment)
+    case = cases.build_case(case_id, environment)
     _, record = runner.prepare_case(case, environment)
     checks = case.phases[0].checks
     probed = bool(checks)
-    assert probed == (case_id != "afd-deepep-m2n-faas-eager-2a2f")
+    assert probed == ("-graph-" in case_id)
     assert all(check.roles == ("attention", "ffn") for check in checks)
     ffn = record["commands"]["ffn"]
     module = ffn[ffn.index("-m", ffn.index("torch.distributed.run")) + 1]
@@ -841,6 +868,26 @@ def test_ffn_service_runs_the_probe_entry_for_graph_evidence(tmp_path, case_id):
     )
     assert "--worker-extension-cls" not in ffn
     assert ("--worker-extension-cls" in record["commands"]["attention"]) is probed
+
+
+def _twin(service_id: str) -> str:
+    return service_id.replace("-faas-", "-", 1)
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_FAMILIES],
+)
+def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
+    twins = [_twin(case_id) for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS]
+    assert sorted(twins) == sorted(cases.DEEPEP_M2N_SCENARIOS)
+
+
+def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():
+    ids = qwen3_cases.MULTI_POD_IDS
+    service = [case_id for case_id in ids if "-faas-" in case_id]
+    assert service
+    assert sorted(map(_twin, service)) == sorted(set(ids) - set(service))
 
 
 def test_ffn_service_status_ports_are_apart_from_the_prefill_and_proxy_ports(
@@ -862,6 +909,7 @@ def test_ffn_service_status_ports_are_apart_from_the_prefill_and_proxy_ports(
     def port(command):
         return int(command[command.index("--port") + 1])
 
+    assert case.deployment.ffn is not None
     ports = [
         port(resolved.command("attention")),
         port(resolved.command("prefill")),
@@ -890,11 +938,147 @@ def test_ffn_service_status_ports_miss_the_afd_and_torchrun_ports(tmp_path, afd_
         next(a for a in service if a.startswith("--master-port=")).split("=")[1]
     )
     first = int(service[service.index("--status-port") + 1])
+    assert case.deployment.ffn is not None
     status_ports = [first + rank for rank in range(case.deployment.ffn.rank_count)]
     assert status_ports == [
         resolved.ffn_service_status_port(rank) for rank in range(len(status_ports))
     ]
     assert not {afd_port, master_port, *range(8000, 8004)} & set(status_ports)
+
+
+@pytest.mark.parametrize(
+    "layout,ffn_pods",
+    [
+        # pod index: (--nproc-per-node, --nnodes, --node-rank, global FFN ranks)
+        ("2A0F,0A2F", {1: ("2", "1", "0", [0, 1])}),
+        ("1A1F,1A1F", {0: ("1", "2", "0", [0]), 1: ("1", "2", "1", [1])}),
+    ],
+)
+def test_ffn_service_runs_one_torchrun_node_per_pod_with_ffn_ranks(
+    tmp_path, layout, ffn_pods
+):
+    environment = CaseEnvironment(
+        model="/models/qwen3",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=("0", "1"),
+        output_path=tmp_path,
+    )
+    case = qwen3_cases.build_multi_pod_case(
+        "afd-deepep-m2n-faas-graph-2a2f", environment
+    )
+    addresses = ["pod-0.afd", "pod-1.afd"]
+    # The first pod holding FFN ranks is torchrun node 0 and the M2N
+    # rendezvous host, which every Attention rank must name too.
+    first_ffn_pod = addresses[min(ffn_pods)]
+    for pod in plan(Topology.from_case(case), PodLayout.parse(layout), addresses):
+        effective, record = runner.prepare_case(case, environment, slots=pod.slots)
+        commands = record["commands"]
+        assert ("ffn" in commands) is (pod.index in ffn_pods)
+        for command in commands.values():
+            afd = json.loads(command[command.index("--additional-config") + 1])
+            assert afd["afd"]["host"] == first_ffn_pod
+        if "ffn" not in commands:
+            continue
+        ffn = commands["ffn"]
+        launcher = ffn[: ffn.index("-m", ffn.index("torch.distributed.run"))]
+        placement = dict(arg[2:].split("=", 1) for arg in launcher if "=" in arg)
+        nproc, nnodes, node_rank, ranks = ffn_pods[pod.index]
+        assert placement["nproc-per-node"] == nproc
+        assert placement["nnodes"] == nnodes
+        assert placement["node-rank"] == node_rank
+        assert placement["master-addr"] == first_ffn_pod
+        resolved = runner.deployment.resolve(effective, environment, slots=pod.slots)
+        assert list(resolved.ffn_service_ranks) == ranks
+
+
+STORE_OWNER_POD = r"""
+import json
+import sys
+
+from tests.e2e.multi_pod.rendezvous import Rendezvous
+from tests.e2e.multi_pod.runner import leave_rendezvous
+
+port, departure_timeout_s = int(sys.argv[1]), float(sys.argv[2])
+store = Rendezvous(
+    host="127.0.0.1", port=port, pod_index=0, num_pods=2, poll_interval_s=0.05
+)
+store.set("pod-0/leaving", "1")
+leave_rendezvous(store, departure_timeout_s)
+print(json.dumps({key: store.get(key) for key in ("abort/1", "phase/1/cleanup")}))
+"""
+
+
+def test_store_outlives_a_slow_ffn_service_stop_on_a_peer_pod(tmp_path, monkeypatch):
+    """Role-split teardown: pod 0 holds only Attention and leaves the store first.
+
+    The FFN pod's launcher exits after the departure wait a Case without the
+    service would get. The FFN pod must still publish its stop error and its
+    cleanup and depart before pod 0 closes the store.
+    """
+    environment = CaseEnvironment(
+        model="/models/qwen3",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=("0", "1"),
+        output_path=tmp_path,
+    )
+    case = qwen3_cases.build_multi_pod_case(
+        "afd-deepep-m2n-faas-graph-2a2f", environment
+    )
+    service = case.deployment.ffn_service
+    assert service is not None
+    # Seconds instead of minutes: the stop takes 2.5 s, longer than termination
+    # plus grace (1 s) and within the budget with the stop timeout (5 s).
+    monkeypatch.setattr(multi_pod_runner, "DEPARTURE_GRACE_S", 0.5)
+    case = replace(
+        case,
+        deployment=replace(
+            case.deployment,
+            termination_timeout_s=0.5,
+            ffn_service=replace(service, stop_timeout_s=4.0),
+        ),
+    )
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    store_owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            STORE_OWNER_POD,
+            str(port),
+            str(multi_pod_runner.case_departure_timeout(case)),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ffn_pod = Rendezvous(
+            host="127.0.0.1",
+            port=port,
+            pod_index=1,
+            num_pods=2,
+            connect_timeout_s=30,
+            poll_interval_s=0.05,
+        )
+        ffn_pod.wait_for_key("pod-0/leaving", 30)
+        time.sleep(2.5)  # the FFN launcher's slow exit after /stop
+        ffn_pod.publish_abort("pod 1: FFN service did not stop")
+        ffn_pod.set("phase/1/cleanup", "ok")
+        ffn_pod.depart()
+        output, errors = store_owner.communicate(timeout=30)
+    finally:
+        if store_owner.poll() is None:
+            store_owner.kill()
+            store_owner.wait()
+    assert store_owner.returncode == 0, errors
+    assert "closing the store before" not in output
+    assert json.loads(output.splitlines()[-1]) == {
+        "abort/1": "pod 1: FFN service did not stop",
+        "phase/1/cleanup": "ok",
+    }
 
 
 @pytest.mark.parametrize(

@@ -102,20 +102,19 @@ class AFDFFNWorker(Worker):
         super().init_device()
         torch.accelerator.empty_cache()
 
-    # Upstream: vLLM 62d4bc32, gpu_worker.py::Worker._make_model_runner.
-    # Select the connector-driven runner before native model loading; routed
-    # executors also require the Triton expert-weight layout. The native factory
-    # returns the native V2 runner, while AFD returns a connector-driven runner.
+    # Upstream source: vllm/v1/worker/gpu_worker.py, Worker._make_model_runner;
+    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # Select the connector-driven runner before native model loading. The
+    # native factory returns the native V2 runner, while AFD returns a
+    # connector-driven runner.
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the connector-driven runner via the native factory hook."""
         afd_config = parse_afd_config(self.vllm_config, expected_role="ffn")
         if _uses_routed_experts_connector(afd_config):
             from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
                 GPUFFNRoutedExpertsModelRunner,
-                select_routed_moe_backend,
             )
 
-            select_routed_moe_backend(self.vllm_config)
             return GPUFFNRoutedExpertsModelRunner(
                 self.vllm_config,
                 self.device,

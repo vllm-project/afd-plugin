@@ -3,6 +3,9 @@ title: E2E testing
 kind: module
 status: normative
 owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@ronenkat"
   - "@yujuancao07"
 primary_code_paths:
   - "tests/e2e/case.py"
@@ -39,6 +42,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_dspark_graph_checker.py"
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -75,7 +79,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-64 existing definitions: 52 CUDA and 12 NPU. Stable node IDs and the 16
+65 existing definitions: 52 CUDA and 13 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -88,6 +92,11 @@ comparison sequence-budget override. Presets select neither model IDs nor
 scenarios and own no workload, threshold, evidence or cleanup requirements.
 DSV4's specialized deployment configuration remains model-local. Shared
 configuration does not generate a common scenario matrix across all models.
+The DSV4.1 manual watch uses the same Case path for the 4A4F synchronous
+CAMP2P deployment: three rounds of four chat requests exercise repeated
+generation, with Engram only on Attention. It is a liveness/plumbing and
+lifecycle gate, not an accuracy or graph-replay qualification, and it is not
+one of the 16 CI selections.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
@@ -109,9 +118,11 @@ configuration, and `cleanup_profile`. Sync connectors start FFN then Attention;
 async CAM starts Attention then FFN. The NPU async profile alone keeps its
 scoped FFN process-ownership cleanup exception; other profiles are strict.
 `Deployment.ffn_service` replaces the FFN role's `vllm serve` with the
-standalone FFN service under `torchrun` on one host. Readiness adds every
-rank's `/ready`; a passing case ends with `/stop` on every rank, then
-Attention, and requires a clean launcher exit and released resources per rank.
+standalone FFN service, one `torchrun` node per host or pod holding FFN ranks.
+On one host, readiness adds every rank's `/ready`; multi-pod relies on the
+Attention leader's `/health`, as for `vllm serve`. A passing case ends with
+`/stop` on every rank, then Attention, and requires a clean launcher exit and
+released resources per rank.
 Its torchrun workers sit outside the launcher's process group, so cleanup also
 sweeps FFN processes by run environment.
 `Deployment.dbo` supplies a default, and an explicit `Role.dbo` overrides it.
@@ -125,14 +136,16 @@ the service CLI timeout. Existing worker environment overrides are retained and
 recorded in the effective configuration. Other profiles keep their declared
 shutdown budgets and do not gain this worker default.
 
-The ten existing GPU multi-pod entries use model-local distributed Cases.
+The 16 GPU multi-pod entries use model-local distributed Cases.
 `multi_pod` derives local RoleSlots and coordinates addresses, launch barriers,
 verdict and departure; `deployment.py` builds commands and owns local processes.
 The original distributed workload, liveness and cleanup checks are retained;
 no cross-pod MRV2/Hash evidence is added. Unsupported execution checks fail
 before launch rather than being silently dropped. Every pod records the actual
 evaluator configuration/results, its local outcome and cleanup. Qualification
-requires every pod's acceptance entry to pass.
+requires every pod's acceptance entry to pass. With the standalone FFN service,
+each pod holding FFN ranks runs one `torchrun` node, and every pod stops its
+service ranks before any pod stops Attention, as on one host.
 
 The two NPU multi-pod entries and older dedicated FFN/DSpark callers retain
 their legacy path. Remaining legacy CLI scenario configuration is NPU-only;
@@ -153,7 +166,7 @@ ordinary graph checks require FULL mode and request-window replay on every FFN
 rank. Implementation/collection does not establish device qualification: report
 host, same-host distributed and cross-node/device execution separately.
 
-On migrated Case paths (single-deployment entries, DSpark core Cases and ten GPU
+On migrated Case paths (single-deployment entries, DSpark core Cases and 16 GPU
 multi-pod entries), an existing-capability combination changes model
 declarations and IDs only.
 Changing Case fields, task/check behavior or deployment protocols is a shared
@@ -215,7 +228,8 @@ cleanup. Production code does not depend on the E2E harness.
   AFD gate topology **MUST** match the selected suite: DeepSeek-V2-Lite
   defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F. Weekly CI also
   selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case and the Qwen3
-  MoE DeepEP M2N 2A2F Graph + DBO case.
+  MoE DeepEP M2N 2A2F Graph + DBO case, with the FFN role on `vllm serve` and
+  on the standalone FFN service.
 - `E2E-INV-003` — Cases sharing devices or ports **MUST** run sequentially,
   remain order-independent, and release owned process groups before the next
   case.
@@ -258,11 +272,14 @@ for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
 cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
-four each. Unfiltered DeepSeek module collection includes its nine DeepEP and
+five each. Unfiltered DeepSeek module collection includes its ten DeepEP and
 FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
-add three GPU-only cases each.
+add three GPU-only cases each. Every DeepEP M2N case has a standalone FFN
+service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
+comparison until the GPU FFN Worker path is removed
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
@@ -315,6 +332,13 @@ produces incorrect concurrent answers. A3 answer correctness remains
 unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
 the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 The async case retains its exact-answer check.
+
+`afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
+watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
+Engram only on Attention, and a full-decode graph launch. It sends three rounds
+of four chat requests and verifies repeated non-empty answers, service liveness,
+and strict cleanup. It does not check answer correctness or qualify graph
+replay, and it is outside the four-device PR gate and the 16 CI selections.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
@@ -392,7 +416,7 @@ multi-node execution are outside this case; quantization is unverified.
 | Samples | first 7 for ordinary cases; default DBO floors at 24; V2 DP2 eager/DBO comparison defaults to 128 | first 7; all DBO cases floor at 24 |
 | Metric | GSM8K exact match | GSM8K exact match |
 | Minimum accuracy | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 |
-| Cases | seven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f` and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` |
+| Cases | seven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f`, and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` and `afd-deepep-m2n-faas-graph-dbo-2a2f` |
 
 An accuracy of `0.27` requires at least 2 correct answers out of 7, 7 out of
 24, or 35 out of 128. The DeepSeek smoke threshold of `0.25` requires 6 out

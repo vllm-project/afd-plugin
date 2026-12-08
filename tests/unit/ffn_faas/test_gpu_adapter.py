@@ -96,7 +96,6 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert launch.model_path == str((tmp_path / "model").resolve())
     assert launch.backend_name == "DeepEPM2NAFDConnector"
     assert launch.initial_status == {
-        "payload_format": "bf16",
         "num_lanes": 2,
         "graph_mode": "FULL_DECODE_ONLY",
         "dbo": True,
@@ -146,12 +145,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
             {"connector_extra_config": {"num_lanes": 2}},
             "num_lanes",
         ),
-        (
-            {},
-            ("--enforce-eager",),
-            {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}},
-            "payload_format='bf16'",
-        ),
     ],
     ids=[
         "world-size",
@@ -160,7 +153,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         "tensor-parallel",
         "connector",
         "lanes-vs-dbo",
-        "fp8-payload",
     ],
 )
 def test_invalid_launch_is_rejected(
@@ -203,3 +195,25 @@ def test_cli_reports_a_bad_launch_as_a_usage_error(tmp_path):
     )
     assert result.returncode == 2
     assert "must agree" in result.stderr
+
+
+def test_one_ffn_rank_leaves_the_data_parallel_rank_to_vllm(monkeypatch, configure):
+    """A 2P1A1F-style single FFN rank: vLLM reads an explicit DP rank as
+    external DP load balancing and refuses that at DP 1."""
+    for key, value in {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}.items():
+        monkeypatch.setenv(key, value)
+    launch, args = configure(
+        *GRAPH,
+        "--enable-dbo",
+        afd={"num_attention_ranks": 1, "num_ffn_ranks": 1},
+        data_parallel_size="1",
+    )
+
+    assert (launch.rank, launch.local_rank) == (0, 0)
+    assert launch.initial_status["num_lanes"] == 2
+    # vLLM selects external load balancing from these two engine arguments.
+    from vllm.engine.arg_utils import EngineArgs
+
+    engine_args = EngineArgs.from_cli_args(args)
+    assert engine_args.data_parallel_rank is None
+    assert not engine_args.data_parallel_external_lb

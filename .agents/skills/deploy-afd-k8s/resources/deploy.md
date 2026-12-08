@@ -135,9 +135,10 @@ deploy_pod() {
 
   TEMPLATE_IMAGE="$AFD_PLUGIN_IMAGE" TEMPLATE_MODEL="$MODEL_ID" TEMPLATE_POD="$pod_name" \
   TEMPLATE_GPU="$gpu" TEMPLATE_PVC="$PVC_NAME" TEMPLATE_FSGROUP="$FS_GROUP" \
-  TEMPLATE_CLIENT_PORT="$CLIENT_PORT" TEMPLATE_ATTN_ROLE="$attn_role" TEMPLATE_FFN_ROLE="$ffn_role" \
+  TEMPLATE_CLIENT_PORT="$CLIENT_PORT" TEMPLATE_FFN_PORT="$FFN_PORT" \
+  TEMPLATE_ATTN_ROLE="$attn_role" TEMPLATE_FFN_ROLE="$ffn_role" \
   TEMPLATE_EXTRA_ENV="$extra_env" \
-  envsubst '${TEMPLATE_IMAGE} ${TEMPLATE_MODEL} ${TEMPLATE_POD} ${TEMPLATE_GPU} ${TEMPLATE_PVC} ${TEMPLATE_FSGROUP} ${TEMPLATE_CLIENT_PORT} ${TEMPLATE_ATTN_ROLE} ${TEMPLATE_FFN_ROLE} ${TEMPLATE_EXTRA_ENV}' \
+  envsubst '${TEMPLATE_IMAGE} ${TEMPLATE_MODEL} ${TEMPLATE_POD} ${TEMPLATE_GPU} ${TEMPLATE_PVC} ${TEMPLATE_FSGROUP} ${TEMPLATE_CLIENT_PORT} ${TEMPLATE_FFN_PORT} ${TEMPLATE_ATTN_ROLE} ${TEMPLATE_FFN_ROLE} ${TEMPLATE_EXTRA_ENV}' \
     < templates/pod.yaml | kubectl apply -f -
 }
 ```
@@ -215,4 +216,7 @@ pod becoming ready doesn't imply the others did.
 
 Startup markers are keyed on the launcher's fixed log names (`attn.log`,
 `ffn.log`) -- see `templates/pod.yaml`'s `ready_marker()` for the exact
-lines.
+lines. The FFN service (the launcher's default for the BF16
+`DeepEPM2NAFDConnector` recipes) logs no marker; `log_ready()` counts it as
+up once its local rank 0 answers `/ready` on the launcher's FFN port
+(`FFN_PORT`), after pairing with Attention.

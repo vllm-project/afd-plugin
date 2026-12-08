@@ -1,7 +1,7 @@
 ---
 title: AFD module design index
 kind: module
-status: draft
+status: normative
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
@@ -25,7 +25,7 @@ verified_platform_refs:
   - "Ascend: current target in docs/installation.md; V2-Lite and DSV4 Flash W4A8 evidence in docs/support.md; older environments remain historical"
 related_issues:
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-07
 ---
 
 # AFD module design
@@ -100,6 +100,17 @@ and design documents are outside the production ownership inventory.
 The repository-level test contract is owned separately by
 [E2E testing](e2e_testing.md).
 
+## Backend design deep dives
+
+Backend-specific design documents under `docs/design/<backend>/` use
+`kind: design` and `primary_code_paths: []`. They deepen contracts owned by a
+module document without duplicating primary production ownership:
+
+| Document | Supplements | Scope |
+| --- | --- | --- |
+| [Async FFN runtime](../npu/async_ffn_runtime.md) | [FFN runtime](ffn_runtime.md), [Connector contracts](connector_contracts.md) | MRV2 Async CAM FFN eager/FULL capture, Push/Pull sessions, and shutdown |
+| [Routed CAM operators](../npu/cam_async_routed_ops.md) | [Execution platforms](execution_platforms.md), [Connector contracts](connector_contracts.md) | Ascend 910C routed-only CAM compact protocol and native operator contract |
+
 ## Document status
 
 | Status | Meaning |
@@ -107,5 +118,29 @@ The repository-level test contract is owned separately by
 | `draft` | Boundaries or evidence still require owner review. Statements describe current intent and are not stable contracts. |
 | `normative` | Owners have approved the boundary, invariants, upstream references, and enforcement evidence. |
 
-Only identified invariant blocks in a `normative` document may use `MUST`,
-`MUST NOT`, or `SHOULD` as contract terms.
+To promote a `draft` module document to `normative`, its owners verify that:
+(1) `primary_code_paths`, `validation_paths`, and `owners` match the live tree
+and `.github/CODEOWNERS`; (2) `upstream_refs` reflect the current pinned
+runtime; and (3) every enforceable requirement is written as a numbered
+invariant block with matching test evidence.
+
+## Governance invariants
+
+The following invariants are normative and enforced automatically by
+`tools/pre_commit/check_docs.py` and `tests/unit/package/test_docs_contracts.py`:
+
+- `INDEX-INV-001`: Every shipped production file (`afd_plugin/**/*.py`,
+  `csrc/**`, `setup.py`, `MANIFEST.in`, `pyproject.toml`) MUST be owned by
+  exactly one `docs/design/module/*.md` document via `primary_code_paths`, and
+  the production path routing table in this index MUST match those frontmatter
+  declarations.
+- `INDEX-INV-002`: Every `validation_paths` pattern in `docs/design/` MUST
+  resolve to at least one existing file with no duplicates per document, and
+  every unit test file under `tests/unit/**/test_*.py` MUST fall under at least
+  one non-index module document's `validation_paths`.
+- `INDEX-INV-003`: Every owner listed in `.github/CODEOWNERS` for a file
+  matched by a module document's `primary_code_paths` MUST appear in that
+  document's `owners` frontmatter list.
+- `INDEX-INV-004`: Only identified invariant blocks in a `normative` document
+  may use `MUST`, `MUST NOT`, or `SHOULD` as contract terms; `draft` design
+  documents MUST NOT use standalone RFC contract keywords outside code spans.

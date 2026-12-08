@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR
 from afd_plugin.ffn_faas.interfaces import FFNLaunch
 from afd_plugin.ffn_faas.platforms.gpu.settings import (
-    BF16_PAYLOAD,
     FFN_GRAPH_MODE,
     GPUFFNConfig,
 )
@@ -126,7 +125,6 @@ class GPUDeepEPM2NAdapter:
             shutdown_timeout=settings.shutdown_timeout,
             backend_factory=partial(create_backend, settings, args),
             initial_status={
-                "payload_format": BF16_PAYLOAD,
                 "num_lanes": settings.num_lanes,
                 "graph_mode": settings.graph_mode,
                 "dbo": settings.dbo,
