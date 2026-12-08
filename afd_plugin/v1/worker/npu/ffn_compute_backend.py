@@ -64,6 +64,7 @@ class FFNModel(Protocol):
     """Loaded FFN-role model surface consumed by compute backends."""
 
     def get_experts_layer_indices(self) -> tuple[int, ...]: ...
+    def get_ffn_layer_id_limit(self) -> int: ...
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]: ...
     def get_mxfp_expert_layers(self) -> dict[int, Any]: ...
     def get_quantized_expert_weights(
@@ -340,6 +341,15 @@ class MegaFFNServiceBackend:
         self._service = MegaFfnRunner(service_args, device_id=self.device.index)
         self._weights = weights
         self._local_experts = local_experts
+        # Managed CAM uses budget scheduling. Its model-wide layer domain must
+        # include configured draft IDs, independently of local registration.
+        # This is not a Target/Draft SLO progress estimate.
+        self._model_total_layers = connector.vllm_config.model_config.hf_config.num_hidden_layers
+        if draft_model is not None:
+            draft_limit = draft_model.get_ffn_layer_id_limit()
+            if type(draft_limit) is not int or draft_limit <= 0:
+                raise ValueError("Draft FFN layer domain must be a positive integer")
+            self._model_total_layers = max(self._model_total_layers, draft_limit)
         self._layer_ids = tuple(layer_ids)
         self._signature = (
             f"megaffn_service:{self._layer_ids}:{weights.hidden}:"
@@ -372,6 +382,7 @@ class MegaFFNServiceBackend:
                 weights=self._weights,
                 model_config={
                     "layer_ids": self._layer_ids,
+                    "model_total_layers": self._model_total_layers,
                     "local_experts": self._local_experts,
                     "swiglu_limit": self._swiglu_limit,
                 },

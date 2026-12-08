@@ -794,6 +794,10 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
             and isinstance(layer.mlp, native.DeepseekV4MoE)
         }
 
+    def get_ffn_layer_id_limit(self) -> int:
+        """Return model-wide depth, independently of local pipeline slots."""
+        return self.config.num_hidden_layers
+
     def get_expert_weight_bundles(self) -> "dict[int, ExpertWeightBundle]":
         """Export loaded routed experts as backend-agnostic bundles.
 

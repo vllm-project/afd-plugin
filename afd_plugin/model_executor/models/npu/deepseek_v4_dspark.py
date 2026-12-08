@@ -273,6 +273,10 @@ class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(int(index) for index in self.model.layers)
 
+    def get_ffn_layer_id_limit(self) -> int:
+        """Configured global domain, unchanged when local layers are partitioned."""
+        return self.model.mtp_start_layer_idx + self.model.num_dspark_layers
+
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]:
         """Export DSpark MTP routed experts as backend-agnostic bundles.
 

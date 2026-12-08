@@ -451,3 +451,27 @@ Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.m
 [CAM async guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md),
 [CAM async Mega (A5) guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md), and
 [connector overview](../../../afd_plugin/connectors/README.md).
+
+## Registered MegaFFN source capacity and sequence lifetime
+
+Dispatch deduplicates transport payloads per destination rank, but local expert
+references still expand TopK. For source window W, local experts R and TopK K,
+logical rows are at most W*min(K,R). With alignment B=32, S=W*min(K,R) and
+m=min(R,S), the exact worst padded bound is
+B*min(m*ceil(W/B), m+floor((S-m)/B)). Every positive expert costs one route for
+its first block and B routes for each additional block; no expert receives more
+than W rows because duplicate TopK expert IDs are rejected.
+
+Choose the largest W<=capacity whose padded bound fits recv_q_alloc. Since
+recv_q=capacity*K, this also bounds logical rows. Different A sources have
+separate registered windows. The managed scheduler packs whole sources into
+capacity-checked departures; aggregate traffic from all A need not fit one
+compute departure. This reasoning depends on that whole-source split contract.
+
+MegaFFN source microbatch IDs occupy16 bits in the packed source identity.
+Reuse follows successful CombineRecv and source completion synchronization;
+failed returns retain the pending lease and prevent a new dispatch. Native
+non-MegaFFN sequence behavior remains32-bit. CPU tests in
+`tests/unit/connectors/npu/async_cam_runtime/test_afd_async_session.py` cover
+padding-boundary oracles, topology-independent source geometry and pending/error
+reuse. Device completion visibility and multi-host reuse require real E2E tests.
