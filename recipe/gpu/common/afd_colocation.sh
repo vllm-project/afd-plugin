@@ -13,6 +13,7 @@
 #   MODE                                graph (FULL_DECODE_ONLY CUDA graphs of
 #                                       CUDAGRAPH_CAPTURE_SIZES) or eager
 #   SERVE_ARGS                          array of model/tuning flags, both roles
+#                                       (the FFN service gets no request shaping)
 #   CONNECTOR_CONFIG                    optional connector_extra_config members
 #   FFN_LAUNCH                          optional; worker where the service
 #                                       cannot run the recipe (FP8)
@@ -61,6 +62,23 @@ afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
 JSON
 }
 
+# service_flags <flag>... -> FLAGS: the flags without Attention's request
+# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len). The FFN
+# service plans every step and graph capture from Attention's control
+# payloads, so, as in the E2E harness (tests/e2e/deployment.py), it gets none.
+service_flags() {
+    FLAGS=()
+    while (($#)); do
+        case $1 in
+            --max-num-seqs|--max-num-batched-tokens|--max-model-len) shift ;;  # and its value
+            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*) ;;
+            *) FLAGS+=("$1") ;;
+        esac
+        (($#)) && shift
+    done
+    return 0
+}
+
 # launch LOG FIRST_GPU NUM_GPUS <command>...
 launch() {
     local log=$1 devices
@@ -78,8 +96,10 @@ afd_colocation_serve() {
     local p
     case ${MODE:-} in
         graph) MODE_ARGS=(--max-cudagraph-capture-size "${CUDAGRAPH_CAPTURE_SIZES##*,}"
-                          --compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [${CUDAGRAPH_CAPTURE_SIZES}]}") ;;
-        eager) MODE_ARGS=(--enforce-eager) ;;
+                          --compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [${CUDAGRAPH_CAPTURE_SIZES}]}")
+               # The FFN service captures the sizes Attention's payloads ask for.
+               SERVICE_MODE_ARGS=(--compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\"}") ;;
+        eager) MODE_ARGS=(--enforce-eager) SERVICE_MODE_ARGS=(--enforce-eager) ;;
         *) echo "MODE must be graph or eager, got '${MODE:-}'" >&2; exit 1 ;;
     esac
 
@@ -130,8 +150,8 @@ afd_colocation_serve() {
     ATTN_DP=("${DP[@]}") NUM_ATTN=$TOTAL
 
     # The roles can finish loading minutes apart, hence the 3600 s timeouts.
-    ENGINE=(--enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600
-            "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}")
+    BASE=(--enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600)
+    ENGINE=("${BASE[@]}" "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}")
     COMMON=("${ENGINE[@]}" --host "${SERVE_HOST:-127.0.0.1}")
 
     # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
@@ -145,12 +165,18 @@ afd_colocation_serve() {
         # on loopback unless FFN_STATUS_HOST opts in: SERVE_HOST opens the API
         # servers to clients, and /stop stops the FFN.
         ((FFN_NODES > 1)) && master=$ffn_host
+        # Attention's request shaping stays off the service; FFN_ARGS reach it
+        # as given.
+        service_flags "${BASE[@]}" "${SERVE_ARGS[@]}" "${SERVICE_MODE_ARGS[@]}"
+        local service_engine=("${FLAGS[@]}")
+        service_flags "${ARGS[@]}"
+        local service_extra=("${FLAGS[@]}")
         FFN_CMD=(torchrun --nproc-per-node="$F" --nnodes="$FFN_NODES" --node-rank="$FFN_NODE_RANK"
                  --master-addr="$master" --master-port="$FFN_MASTER_PORT"
                  -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-deepep-m2n
-                 --additional-config "$(afd_json ffn)" "${ENGINE[@]}"
+                 --additional-config "$(afd_json ffn)" "${service_engine[@]}"
                  --status-host "${FFN_STATUS_HOST:-127.0.0.1}" --tensor-parallel-size 1
-                 --data-parallel-size "$NUM_FFN" "${ARGS[@]}" "${FFN_EXTRA[@]}" --status-port "$FFN_PORT")
+                 --data-parallel-size "$NUM_FFN" "${service_extra[@]}" "${FFN_EXTRA[@]}" --status-port "$FFN_PORT")
     else
         FFN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json ffn)"
                  "${COMMON[@]}" "${FFN_DP[@]}" "${ARGS[@]}" "${FFN_EXTRA[@]}" --port "$FFN_PORT")
