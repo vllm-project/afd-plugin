@@ -53,6 +53,7 @@ validation_paths:
   - "tests/e2e/models/qwen3_moe/test_qwen3_moe.py"
   - "tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py"
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
+  - "tests/e2e/models/gemma4/test_gemma4.py"
 upstream_refs:
   - "vLLM 0.34.0 CUDA serving, MRV2 execution and shutdown interfaces"
   - "vLLM 0.34.0 Ascend serving and shutdown interfaces"
@@ -81,7 +82,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-65 existing definitions: 52 CUDA and 13 NPU. Stable node IDs and the 16
+69 existing definitions: 56 CUDA and 13 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -228,7 +229,8 @@ cleanup. Production code does not depend on the E2E harness.
   behavior not already covered by an existing case.
 - `E2E-INV-002` — A PR case **MUST NOT** use more than four unique devices.
   AFD gate topology **MUST** match the selected suite: DeepSeek-V2-Lite
-  defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F. Weekly CI also
+  defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F; Gemma 4 MoE, DeepEP
+  M2N only, uses 2A2F. Weekly CI also
   selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case and the Qwen3
   MoE DeepEP M2N 2A2F Graph + DBO case, with the FFN role on `vllm serve` and
   on the standalone FFN service.
@@ -278,7 +280,9 @@ five each. Unfiltered DeepSeek module collection includes its ten DeepEP and
 FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
-add three GPU-only cases each. Every DeepEP M2N case has a standalone FFN
+add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
+controls and two GPU-only standalone FFN service cases, with no `vllm serve`
+M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
 ([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).

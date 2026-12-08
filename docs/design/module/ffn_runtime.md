@@ -183,13 +183,15 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   (`external_launcher`, DP = F ranks, TP 1, EP; `--moe-backend` as given),
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
-- The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
-  and DeepSeek-V2 use the shared `AFDFFNExpertsModel` FFN-only shell
-  (`AFDQwen3MoeRoutedExperts` and `AFDDeepseekV2RoutedExperts`) for both
-  standalone `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell
-  builds only the MoE layers' native sparse blocks at `model.layers.<i>.mlp`
-  (leaving dense layers empty and omitting shared experts, embedding, final
-  norm, and LM head) and loads through vLLM's `DefaultModelLoader`, so the EP
+- The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
+  DeepSeek-V2 and Gemma 4 use the shared `AFDFFNExpertsModel` FFN-only shell
+  (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts` and
+  `AFDGemma4RoutedExperts`) for both standalone `ffn_faas` and the DeepEP M2N
+  `AFDFFNWorker` path. Each shell builds only the MoE layers' native sparse
+  blocks at `model.layers.<i>.mlp` (Gemma 4: only the experts, at
+  `model.layers.<i>.experts`). It leaves dense layers empty, omits shared
+  experts, embedding, final norm and LM head, and loads through vLLM's
+  `DefaultModelLoader`, so the EP
   weight filter, FusedMoE expert loading, and strict loaded-weights check run
   unchanged. Qwen3.5/3.6 has no shell, so F loads
   `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
@@ -237,7 +239,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 27 recipes,
-54 single-deployment cases and 16 multi-pod cases. Each recipe and case
+58 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -253,6 +255,7 @@ On GPU, the standalone FFN service runs only over DeepEP M2N, so only this
 table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
+- **V**: service only: a `faas` case with no FFN Worker case.
 - **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
@@ -270,8 +273,10 @@ table marks service cases.
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
+| Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 
-Qwen3.6 has no DBO rows because GDN DBO is unsupported.
+Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
+Attention TP2 rows because its adapter rejects both.
 
 ### P2P
 
@@ -305,6 +310,7 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | DeepSeek-V2-Lite | DP4 | graph | `baseline-graph` |
 | Qwen3-30B-A3B | DP4 | graph | `baseline-graph` |
 | Qwen3.6-35B-A3B | DP4 | graph | `baseline-graph` |
+| Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
 

@@ -32,6 +32,7 @@ upstream_refs:
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.model_executor.models.qwen3_moe"
+  - "vLLM vllm.model_executor.models.gemma4"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
   - "vLLM vllm.forward_context.ForwardContext"
   - "vLLM vllm.model_executor.model_loader"
@@ -39,6 +40,7 @@ verified_platform_refs:
   - "DeepSeek V2 Lite GPU and NPU model E2E paths"
   - "DeepSeek V2 Lite DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, Attention TP2)"
   - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
+  - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph) on the standalone FFN service, with TRITON_ATTN"
   - "CAM async NPU model E2E path"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
@@ -101,7 +103,8 @@ flowchart TD
     Compute --> Native[Native NPU operators]
 ```
 
-DeepSeek V2, Qwen3, Qwen3.5 and CUDA/Ascend V4 use the shared remote components.
+DeepSeek V2, Qwen3, Qwen3.5, Gemma 4 and CUDA/Ascend V4 use the shared remote
+components.
 The pinned Ascend factory combines AFD's weightless expert class with its
 native routed-experts class at construction. CAM transport windows and pending work
 belong to the connector. Layered and Mega use the same packed weights,
@@ -149,7 +152,7 @@ opt-in pairs carry the hooks only some connector paths use:
 | Hook | Pair | Purpose |
 | --- | --- | --- |
 | `compute_ffn_output(hidden_states, layer_idx, **ffn_inputs)` | Base | Run one layer's FFN stage on the FFN role. `ffn_inputs` carries transport-specific tensors (`input_ids` on CUDA V4, `topk_ids`/`topk_weights` on NPU Attention-side routing, plus `activation_scale` for MXFP8 payloads); the mixin passes them through unchanged and each layer validates its own payload. |
-| `get_experts_layer_indices()` | Base | List the MoE layers. Every inner model overrides it. |
+| `get_experts_layer_indices()` | Base | List the MoE layers. Every inner model overrides it; Gemma 4 keeps vLLM's inner model and overrides it on the CausalLM. |
 | `get_routed_experts(layer_idx)` | Routed experts | Return one layer's vLLM `RoutedExperts` module, read by the routed-experts FFN runner. |
 | `compute_experts_output(hidden_states, layer_idx, router_logits)` | Router logits | Run one layer's routed experts from router logits sent by Attention, called by the GPU FFN runner. |
 | `get_experts_routing_spec(layer_idx)` | Router logits | Return the static router width and dtype the GPU FFN runner uses to size the router-logits receive. Each opting-in model implements it. |
@@ -163,6 +166,7 @@ plain attribute instead of probing with `getattr`.
 | --- | --- | --- |
 | DeepSeek V2 family | Base, routed experts, router logits | Serves routed-experts connectors and GPU P2P with the gate on Attention. |
 | Qwen3 MoE, Qwen3.5/3.6 | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
+| Gemma 4 | Base, on the CausalLM | DeepEP M2N only; Attention keeps vLLM's inner model, and the FFN role is the experts-only shell, which serves the routed experts itself. |
 | CUDA DeepSeek V4 | Base | Rejects `compute_gate_on_attention` and keeps its MoE under `layer.ffn`. |
 | Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
 
@@ -181,6 +185,7 @@ router payload.
 | DeepSeek V4 CUDA role boundary | [`deepseek_v4.py`](../../../afd_plugin/model_executor/models/deepseek_v4.py) | [`test_deepseek_v4_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_construction.py), [`test_deepseek_v4_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_proxy.py), [`test_deepseek_v4_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_weight_policy.py) |
 | DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
 | Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_qwen3_moe_weight_policy.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_weight_policy.py) |
+| Gemma 4 CUDA role boundary | [`gemma4.py`](../../../afd_plugin/model_executor/models/gemma4.py) | [`test_gemma4.py`](../../../tests/unit/model_executor/models/test_gemma4.py) |
 | CUDA routed-experts kernels | [`ffn/gpu/routed_experts.py`](../../../afd_plugin/model_executor/ffn/gpu/routed_experts.py) | [`test_routed_experts.py`](../../../tests/unit/model_executor/ffn/gpu/test_routed_experts.py), FFN expert output vs fp32 math in [`test_deepep_m2n_gpu.py`](../../../tests/gpu/test_deepep_m2n_gpu.py) |
 | CUDA remote-experts boundary | [`ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py), [`gpu/p2p.py`](../../../afd_plugin/connectors/gpu/p2p.py) | [`test_remote.py`](../../../tests/unit/model_executor/ffn/test_remote.py), [`test_p2p_experts_contract.py`](../../../tests/unit/connectors/test_p2p_experts_contract.py), [`test_deepseek_v2_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_proxy.py), bit-exact native-kernel parity in [`test_attention_routing.py`](../../../tests/gpu/test_attention_routing.py) |
 | Shared FFN-only routed-experts shell | [`ffn/experts_shell.py`](../../../afd_plugin/model_executor/ffn/experts_shell.py), [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py), [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py) | [`test_experts_shell.py`](../../../tests/unit/model_executor/ffn/test_experts_shell.py), [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), bit-exact GPU checkpoint expert-view parity in [`test_experts_shell_gpu.py`](../../../tests/gpu/test_experts_shell_gpu.py) |
@@ -207,6 +212,8 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `DeepseekV32ForCausalLM` | `AFDDeepseekV32ForCausalLM` | `AFDDeepseekV3ForCausalLM` |
 | `DeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` |
 | `DSparkDraftModel` | Unsupported | `AFDDSparkDeepseekV4ForCausalLM` (Async CAM: eager/native decode Graph A, eager/FULL F) |
+| `Gemma4ForCausalLM` (through `--hf-overrides`) | `AFDGemma4ForCausalLM` | `AFDGemma4ForCausalLM` |
+| `Gemma4RoutedExperts` | `AFDGemma4RoutedExperts` | `AFDGemma4RoutedExperts` (internal FFN-only alias) |
 | `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` |
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
@@ -216,13 +223,14 @@ Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
 checkpoint architecture and resolve to vLLM's native model class.
 For CUDA FFN workers and standalone GPU FFN services using a routed-experts
-connector, both Qwen3 MoE and DeepSeek V2 select their internal FFN-only shell
-alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts`, backed by
-`AFDFFNExpertsModel`) instead of the CausalLM wrapper.
+connector, Qwen3 MoE, DeepSeek V2 and Gemma 4 select their internal FFN-only
+shell alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts` /
+`AFDGemma4RoutedExperts`, backed by `AFDFFNExpertsModel`) instead of the
+CausalLM wrapper.
 
 The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
-V2-derived implementation. DeepSeek V4, DeepSeek V4.1, Qwen3 MoE, and
-Qwen3.5/3.6 each have a separate wrapper around their matching native
+V2-derived implementation. DeepSeek V4, DeepSeek V4.1, Qwen3 MoE,
+Qwen3.5/3.6 and Gemma 4 each have a separate wrapper around their matching native
 architecture. These aliases express known compatible architecture families;
 they do not make any wrapper a generic MoE model API. DeepSeek V4.1 has no
 native CUDA implementation, so its alias resolves only on Ascend NPU and
@@ -451,6 +459,26 @@ before model loading. GDN DBO is unsupported under native hybrid/multimodal
 DBO validation; ordinary eager and graph execution remain supported. The
 2A1F suite keeps static EP and PP1. Async communication, multi-node,
 quantization, and performance remain outside the validated scope.
+
+### Gemma 4 MoE CUDA boundary
+
+`AFDGemma4ForCausalLM` serves the text model of Gemma 4 MoE checkpoints, whose
+config names the multimodal class: every role and the native control run with
+`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`. Each native
+decoder layer runs the dense MLP and the MoE branch side by side, and its
+router reads the residual, not the experts' input. Attention therefore keeps
+vLLM's whole model, constructor and forward. While vLLM's `Gemma4ForCausalLM`
+constructor runs, `gemma4.FusedMoEFactory` builds the experts through
+`build_expert()` without a gate (`model_computes_router_logits`): they pick
+the top-k from the router's logits and send the routes. The FFN role builds
+only the experts (`AFDGemma4RoutedExperts`, `gelu_tanh`) and loads the fused
+3-D expert tensors. On Attention, `hf_to_vllm_mapper` maps those tensors to
+`None`, so vLLM's loader skips them and loads everything else.
+
+This path is CUDA-only and DeepEP M2N only, with Attention TP1: the native MoE
+branch has no sequence-parallel split. It rejects P2P, DBO and ubatching,
+quantized checkpoints, the dense Gemma 4 sizes, speculative decoding and LoRA
+during construction.
 
 ## Forward-context contract
 

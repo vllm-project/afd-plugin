@@ -32,6 +32,10 @@ Supported models:
   them, with replicated weights, on the token slice it dispatches.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
+- Gemma 4 MoE (`Gemma4ForCausalLM`, through
+  `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
+  at Attention TP1 and without DBO. Attention runs the dense MLP and the
+  router of every layer.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -377,8 +381,8 @@ add `--moe-backend deep_gemm` on the FFN. For eager, DBO, Attention TP and
 FP8 examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite and text-only Qwen3.6-35B-A3B, and
-for Qwen3-30B-A3B-FP8 with `payload_format: fp8_block128_fp32`, the FFN side
+For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite, text-only Qwen3.6-35B-A3B and
+text-only Gemma 4 26B-A4B, and for Qwen3-30B-A3B-FP8 with `payload_format: fp8_block128_fp32`, the FFN side
 can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
 constructs no vLLM Worker; see the
@@ -404,13 +408,15 @@ the DeepSeek-V2-Lite
   Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
   cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
-  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways.
+  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways. Gemma 4
+  26B-A4B has eager and graph cases on the standalone FFN service only.
 
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only Gemma 4 MoE at
+  Attention TP1 without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

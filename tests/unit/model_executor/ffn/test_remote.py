@@ -128,22 +128,35 @@ def _hidden_states(num_tokens: int):
 
 
 @pytest.mark.parametrize(
-    "compute_gate_on_attention", [False, True], ids=["ffn-gate", "attention-gate"]
+    ("connector", "compute_gate_on_attention", "model_computes_router_logits"),
+    [
+        ("P2pNcclAFDConnector", False, False),
+        ("P2pNcclAFDConnector", True, False),
+        (DEEPEP_M2N_CONNECTOR, True, True),
+    ],
+    ids=["ffn-gate", "attention-gate", "model-router-logits"],
 )
 def test_factory_registers_native_runner_without_expert_weights(
-    monkeypatch, compute_gate_on_attention
+    monkeypatch, connector, compute_gate_on_attention, model_computes_router_logits
 ):
     """The runner registers like a native MoE layer and holds no expert weights.
 
     Why: the Attention role must allocate no expert memory; the only
-    parameters its MoE may hold are those of the model's own gate.
+    parameters its MoE may hold are those of the model's own gate. A model
+    that computes its router logits itself (Gemma 4) passes no gate.
     """
     config = attention_moe_vllm_config(
-        compute_gate_on_attention=compute_gate_on_attention
+        connector=connector, compute_gate_on_attention=compute_gate_on_attention
     )
-    gate = _gate() if compute_gate_on_attention else None
+    takes_gate = compute_gate_on_attention and not model_computes_router_logits
+    gate = _gate() if takes_gate else None
 
-    runner = _build_runner(monkeypatch, config, gate=gate)
+    runner = _build_runner(
+        monkeypatch,
+        config,
+        gate=gate,
+        model_computes_router_logits=model_computes_router_logits,
+    )
 
     assert config.compilation_config.static_forward_context == {PREFIX: runner}
     assert config.compilation_config.static_all_moe_layers == [PREFIX]
@@ -236,23 +249,32 @@ def test_factory_builds_the_runner_its_connector_registers(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "compute_gate_on_attention", [False, True], ids=["ffn-gate", "attention-gate"]
+    ("compute_gate_on_attention", "model_computes_router_logits", "passes_gate"),
+    [(False, False, True), (True, False, False), (True, True, True)],
+    ids=["ffn-gate", "attention-gate", "model-router-logits"],
 )
 def test_factory_rejects_gate_that_contradicts_gate_placement(
-    monkeypatch, compute_gate_on_attention
+    monkeypatch, compute_gate_on_attention, model_computes_router_logits, passes_gate
 ):
-    """The model passes its gate exactly when Attention computes the gate.
+    """The model passes its gate exactly when Attention computes the gate and
+    the model does not compute its router logits itself.
 
     Why: the gate decides whether the FFN receives router logits; a mismatch
-    would send a payload the FFN role does not expect.
+    would send a payload the FFN role does not expect. Next to the model's own
+    logits, a gate would route from the experts' input instead.
     """
     config = attention_moe_vllm_config(
         compute_gate_on_attention=compute_gate_on_attention
     )
-    gate = None if compute_gate_on_attention else _gate()
+    gate = _gate() if passes_gate else None
 
     with pytest.raises(ValueError, match="gate if and only if"):
-        _build_runner(monkeypatch, config, gate=gate)
+        _build_runner(
+            monkeypatch,
+            config,
+            gate=gate,
+            model_computes_router_logits=model_computes_router_logits,
+        )
 
     assert config.compilation_config.static_forward_context == {}
 

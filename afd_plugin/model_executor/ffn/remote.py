@@ -360,6 +360,7 @@ def build_expert(
     *,
     gate: nn.Module | None,
     shared_experts: nn.Module | None = None,
+    model_computes_router_logits: bool = False,
     **moe_kwargs: Any,
 ) -> MoERunner:
     """Build an Attention-role MoE ``experts`` module through native
@@ -367,7 +368,10 @@ def build_expert(
 
     ``moe_kwargs`` are the native model's ``FusedMoEFactory`` arguments. Pass
     the model's gate exactly when ``compute_gate_on_attention`` is set; the
-    runner then applies it. Pass the shared experts when Attention runs them
+    runner then applies it. A model whose native block computes the router
+    logits itself and passes them to the runner (Gemma 4, under DeepEP M2N)
+    sets ``model_computes_router_logits`` and passes no gate: the runner
+    routes from those logits. Pass the shared experts when Attention runs them
     (DeepEP M2N). The configured connector's registration names the runner
     class, imported here. This function fixes the arguments that describe
     local experts: the runner registers like a native MoE layer but allocates
@@ -384,10 +388,14 @@ def build_expert(
             f"unsupported Attention remote MoE configuration: {placement!r}",
         )
     runner_module, runner_class = runner_path
-    if (gate is not None) != afd_config.compute_gate_on_attention:
+    takes_gate = (
+        afd_config.compute_gate_on_attention and not model_computes_router_logits
+    )
+    if (gate is not None) != takes_gate:
         raise ValueError(
             "Attention remote MoE takes the model's gate if and only if "
-            "compute_gate_on_attention is set",
+            "compute_gate_on_attention is set and the model does not compute "
+            "its own router logits",
         )
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_eplb:
