@@ -318,10 +318,10 @@ def load_adapter(monkeypatch):
         build_expert=lambda *a, **kw: nn.Identity(),
     )
     mega = load_host_module(
-        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_mega"
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.mega_moe"
     )
     adapter = load_host_module(
-        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41"
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.model"
     )
 
     # Construct the FFN rotation buffer on the CPU/meta test device.
@@ -353,7 +353,7 @@ def load_replay(monkeypatch):
     )
     stub("vllm_ascend.worker.v2.model_states.default", AscendModelState=BaseModelState)
     return load_host_module(
-        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_state"
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.state"
     )
 
 

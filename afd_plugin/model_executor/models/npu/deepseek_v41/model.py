@@ -46,7 +46,7 @@ from afd_plugin.model_executor.models.npu.deepseek_v4 import AFDDeepseekV4MoE
 try:
     from vllm_ascend.models.deepseek_v41 import model as native
 
-    from afd_plugin.model_executor.models.npu.deepseek_v41_mega import (
+    from afd_plugin.model_executor.models.npu.deepseek_v41.mega_moe import (
         AFDDeepseekV41AttentionGateRemoteMoE,
     )
 except ImportError as exc:  # pragma: no cover - only reachable off Ascend.
@@ -789,7 +789,7 @@ class AFDDeepseekV41ForCausalLM(
             or self.afd_role != _ATTENTION_ROLE
         ):
             return super().get_model_state_cls()
-        from afd_plugin.model_executor.models.npu.deepseek_v41_state import (
+        from afd_plugin.model_executor.models.npu.deepseek_v41.state import (
             AFDDeepseekV41ModelState,
         )
 

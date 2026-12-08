@@ -22,8 +22,8 @@ def weight_policy():
     # Match the V4 harness: execute the real pure helpers and constants,
     # without importing the native model or duplicating its prefix policy.
     path = (
-        Path(__file__).resolve().parents[5]
-        / "afd_plugin/model_executor/models/npu/deepseek_v41.py"
+        Path(__file__).resolve().parents[6]
+        / "afd_plugin/model_executor/models/npu/deepseek_v41/model.py"
     )
     names = {"_checkpoint_weight_roles"}
     tree = ast.parse(path.read_text(encoding="utf-8"))

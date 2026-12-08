@@ -99,7 +99,7 @@ def runtime(monkeypatch):
     )
     stub("afd_plugin.v1.worker.npu.ubatch_runner", NPUUBatchRunner=HostRunner)
     module = load_host_module(
-        monkeypatch, "afd_plugin.v1.worker.npu.deepseek_v41_ubatch"
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.ubatch"
     )
     runner = module.DeepseekV41UBatchRunner()
     runner.device = "cpu"

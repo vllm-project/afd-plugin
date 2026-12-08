@@ -136,7 +136,7 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
         afd = parse_afd_config(vllm_config)
         runner_cls = NPUUBatchRunner
         if is_v41_mega_attention(vllm_config, afd):
-            from afd_plugin.v1.worker.npu.deepseek_v41_ubatch import (
+            from afd_plugin.model_executor.models.npu.deepseek_v41.ubatch import (
                 DeepseekV41UBatchRunner,
             )
 
