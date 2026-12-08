@@ -206,4 +206,6 @@ pair meets on AFD port `6269`.
 
 Ctrl-C, SIGTERM, or any process exiting stops the rest in this order: `POST
 /stop` to the FFN service, Attention (the service then exits; a `vllm serve`
-FFN stops with it), the prefill servers, the proxy.
+FFN stops with it), the prefill servers, the proxy. Each step waits up to
+`STOP_TIMEOUT_S` seconds (default 60). A process still running after that gets
+SIGKILL, and the script names it and exits 1.
