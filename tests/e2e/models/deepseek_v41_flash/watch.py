@@ -110,13 +110,16 @@ class WatchTask:
                     f"{answered}/{self.requests_per_round} answered",
                 )
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.mkdir(parents=True, exist_ok=True)
+        requests_path = output_path / "requests.json"
         try:
             asyncio.run(run_rounds())
         finally:
-            # Keep the per-request diagnostics even when a round raises.
-            output_path.write_text(
+            # Keep the per-request diagnostics even when a round raises. The
+            # phase output path is a directory shared with the MRV2 evidence.
+            requests_path.write_text(
                 json.dumps(records, ensure_ascii=False, indent=2),
+                encoding="utf-8",
             )
 
         errors = [
