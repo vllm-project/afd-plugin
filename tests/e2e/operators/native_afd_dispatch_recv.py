@@ -17,6 +17,7 @@ TOPK = 6
 STORAGE_EXPERTS = 512
 ACTIVE_EXPERTS = 256
 CAPACITY = 2048
+COMPILED_CAPACITIES = (CAPACITY, 32 * 1024)
 ALIGNMENT = 32
 SCALE_GROUP = 128
 WORKSPACE_BYTES = 10 * 1024 * 1024
@@ -115,9 +116,9 @@ def activation_bits(tokens, source, fp8):
     return bf16, None
 
 
-def prepare(world, rank, fp8, geometry):
+def prepare(world, rank, fp8, geometry, source_capacity=CAPACITY):
     layout = token_layout(fp8)
-    records = np.zeros((world, CAPACITY), dtype=layout)
+    records = np.zeros((world, source_capacity), dtype=layout)
     blocks = source_records(world, rank, geometry)
     receive_counts = np.zeros(world, dtype=np.int32)
     experts_per_f = STORAGE_EXPERTS // world
@@ -151,7 +152,7 @@ def prepare(world, rank, fp8, geometry):
         n = tokens.size
         receive_counts[source] = n
         block = records[source, :n]
-        source_id = source * CAPACITY + tokens
+        source_id = source * source_capacity + tokens
         metadata[base : base + n, -2] = source_id
         block["topk"] = routes
         block["source_id"] = source_id
@@ -185,7 +186,7 @@ def prepare(world, rank, fp8, geometry):
     )
 
 
-def verify_fixture(expected, world, fp8, geometry):
+def verify_fixture(expected, world, fp8, geometry, source_capacity=CAPACITY):
     layout = token_layout(fp8)
     expected_offsets = (
         {"x": 0, "sf": 4096, "topk": 4224, "weights": 4288, "source_id": 4312}
@@ -194,7 +195,7 @@ def verify_fixture(expected, world, fp8, geometry):
     )
     assert {name: field[1] for name, field in layout.fields.items()} == expected_offsets
     assert layout.itemsize == (4320 if fp8 else 8288)
-    assert expected.buffer.size == world * CAPACITY * layout.itemsize
+    assert expected.buffer.size == world * source_capacity * layout.itemsize
     assert int(expected.rank_prefix[-1]) == expected.metadata.shape[0]
     if geometry == "tiny":
         source_ids = [
@@ -206,9 +207,9 @@ def verify_fixture(expected, world, fp8, geometry):
                     offset=slot * layout.itemsize + expected_offsets["source_id"],
                 )[0]
             )
-            for slot in (0, 1, CAPACITY)
+            for slot in (0, 1, source_capacity)
         ]
-        assert source_ids == [1, 0, CAPACITY + 5]
+        assert source_ids == [1, 0, source_capacity + 5]
         np.testing.assert_array_equal(expected.rank_prefix, [2] + [3] * (world - 1))
         np.testing.assert_array_equal(expected.expert_prefix[:4], [3, 36, 65, 96])
         np.testing.assert_array_equal(
@@ -216,7 +217,7 @@ def verify_fixture(expected, world, fp8, geometry):
             [
                 [0, -1, 1, 32, -1, -1, 1, 3],
                 [33, 2, -1, -1, -1, -1, 0, 1],
-                [34, 35, 64, -1, -1, -1, CAPACITY + 5, 2],
+                [34, 35, 64, -1, -1, -1, source_capacity + 5, 2],
             ],
         )
     else:
@@ -266,7 +267,9 @@ def verify_device(args, expected, rank, fp8):
     expert_prefix = torch.from_numpy(expected.expert_prefix).to(device)
     sources = args.physical_ranks // 2
     expert_capacity = STORAGE_EXPERTS // args.physical_ranks
-    row_capacity = sources * CAPACITY * TOPK + expert_capacity * (ALIGNMENT - 1)
+    row_capacity = sources * args.source_capacity * TOPK + expert_capacity * (
+        ALIGNMENT - 1
+    )
     physical_rows = int(expected.x.shape[0])
 
     def launch():
@@ -354,6 +357,13 @@ def main():
     parser.add_argument("--dtype", choices=("bf16", "fp8", "both"), default="both")
     parser.add_argument("--geometry", choices=("tiny", "formal"), default="tiny")
     parser.add_argument(
+        "--source-capacity",
+        type=int,
+        choices=COMPILED_CAPACITIES,
+        default=CAPACITY,
+        help="Per-source window capacity of the loaded DR provider.",
+    )
+    parser.add_argument(
         "--verify-only",
         action="store_true",
         help="Validate the NumPy fixture without Torch or NPU.",
@@ -380,8 +390,12 @@ def main():
     dtypes = ("bf16", "fp8") if args.dtype == "both" else (args.dtype,)
     for dtype in dtypes:
         fp8 = dtype == "fp8"
-        expected = prepare(args.physical_ranks, rank, fp8, args.geometry)
-        verify_fixture(expected, args.physical_ranks, fp8, args.geometry)
+        expected = prepare(
+            args.physical_ranks, rank, fp8, args.geometry, args.source_capacity
+        )
+        verify_fixture(
+            expected, args.physical_ranks, fp8, args.geometry, args.source_capacity
+        )
         if not args.verify_only:
             verify_device(args, expected, rank, fp8)
         print(
@@ -393,6 +407,7 @@ def main():
                     "rank": rank,
                     "dtype": dtype,
                     "geometry": args.geometry,
+                    "source_capacity": args.source_capacity,
                     "records": int(expected.rank_prefix[-1]),
                     "valid_rows": int(expected.counts.sum()),
                     "physical_rows": expected.x.shape[0],
