@@ -84,6 +84,9 @@ class NativeA5Session(RegisteredBufferSession):
     """The Flash eager solver uses one full source batch and one F slice."""
 
     requires_drain = True
+    # Native allocates fixed-size source windows. PA and DA can have different
+    # vLLM scheduling limits while their registered allocation agrees.
+    shares_scheduler_batch_limit = False
     signature_prefix = "native_a5_single_batch:"
 
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:

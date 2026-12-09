@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the afd-plugin project
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Selectable FFN compute backends behind the Async CAM model runner.
 
 The runner owns model loading, connector startup and graph capture; which
@@ -219,7 +219,7 @@ class MegaFFNServiceBackend:
         self._started = False
         self._startup_failed = False
         self._service_stopped = False
-        self._connector = None
+        self._connector: CAMAsyncAFDConnector | None = None
 
     def build(
         self,
@@ -385,10 +385,8 @@ class MegaFFNServiceBackend:
                 try:
                     connector.release_megaffn_service()
                     self._connector = None
-                except Exception as release_error:
-                    exc.add_note(
-                        f"MegaFFN lease release also failed: {release_error!r}"
-                    )
+                except Exception:
+                    logger.exception("MegaFFN lease release also failed")
             raise
         # Launch can fail after Device work begins. Treat the attempt as live
         # until Runtime verifies final Stop, including readiness-barrier failure.
@@ -455,6 +453,7 @@ class MegaFFNServiceBackend:
             service.stop_persistent()
             if not service.service_lifecycle()["stop_verified"]:
                 raise RuntimeError("MegaFFN stop is unverified; retain resources")
+            assert self._connector is not None
             self._connector.release_megaffn_service()
             self._connector = None
             self._started = False

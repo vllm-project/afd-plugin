@@ -468,8 +468,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             str(self.activation_dtype),
             self.dynamic_quant,
             self.tp_size,
-            self.max_num_batched_tokens,
         )
+        if self._session.shares_scheduler_batch_limit:
+            geometry += (self.max_num_batched_tokens,)
         hccl_mib = self.hccl_buffer_size_mb or os.environ.get("HCCL_BUFFSIZE", "")
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
