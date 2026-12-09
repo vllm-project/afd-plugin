@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""V4.1 stage layout and Mega handoffs on CPU, with native runtime seams stubbed."""
+
+import sys
+from collections import namedtuple
+from contextlib import nullcontext
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+
+from tests.unit.fakes.async_ffn import load_host_module
+
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
+from tests.unit.fakes.deepseek_v41 import CpuGpuBuffer, ReplayState  # noqa: E402
+
+
+@dataclass
+class Slice:
+    request_slice: slice
+    token_slice: slice
+
+    @property
+    def num_tokens(self):
+        return self.token_slice.stop - self.token_slice.start
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    def stub(name, **attrs):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+
+    current = SimpleNamespace(ubatch_idx=0)
+
+    cached = torch.full((10,), -1)
+
+    def slice_batch(batch, part, *_):
+        positions = batch.positions[part.token_slice]
+        lens = np.array([len(positions)])
+        return SimpleNamespace(
+            positions=positions,
+            input_ids=positions,
+            num_reqs=1,
+            num_tokens=len(positions),
+            num_tokens_after_padding=len(positions),
+            is_padding=False,
+            num_scheduled_tokens=lens,
+            seq_lens_np=lens,
+            prefill_len_np=lens,
+        )
+
+    class HostRunner:
+        def _make_forward_contexts(self, parts, metadata, mappings, padding):
+            return [
+                SimpleNamespace(
+                    attn_metadata=m, additional_kwargs={}, no_compile_layers={}
+                )
+                for m in metadata
+            ]
+
+        def begin_capturable_run(self, forward, inputs, state, for_capture):
+            outputs = []
+            for i in range(len(state.slices)):
+                current.ubatch_idx = i
+                outputs.append(forward(**inputs))
+            return outputs
+
+    utils = SimpleNamespace(
+        create_ubatch_slices=lambda batch, count: batch.parts,
+        _slice_input_batch=slice_batch,
+        UBatchState=namedtuple("UBatchState", ["slices", "contexts"]),
+    )
+    stub("vllm.forward_context", get_forward_context=lambda: current)
+    stub("vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
+    stub("vllm.v1.worker.gpu", ubatch_utils=utils)
+    stub(
+        "vllm.v1.worker.gpu.attn_utils",
+        build_slot_mappings_by_layer=lambda slots, config: slots,
+    )
+    stub("vllm.v1.worker.ubatch_utils", UBatchSlice=Slice)
+    stub(
+        "vllm_ascend.ops.rope_dsv4",
+        get_cos_and_sin_dsa=lambda positions, *, use_cache: (
+            (positions.clone(), -positions) if not use_cache else (cached, cached)
+        ),
+    )
+    stub(
+        "vllm_ascend.worker.v2.attn_utils",
+        build_attn_state=lambda *args: None,
+        initialize_kernel_block_table_buffers=None,
+    )
+    stub("vllm_ascend.worker.v2.pcp_manager", AscendPCPManager=object)
+    stub("vllm_ascend.worker.v2.utils", prepare_v41_source_rope=lambda groups: None)
+    stub(
+        "afd_plugin.compat.patches.npu.mrv2_ubatching",
+        use_npu_input_batch_slicing=nullcontext,
+    )
+    stub("afd_plugin.v1.worker.npu.ubatch_runner", NPUUBatchRunner=HostRunner)
+    module = load_host_module(
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.ubatch"
+    )
+    runner = module.DeepseekV41UBatchRunner()
+    runner.device = "cpu"
+    runner.num_ubatches = 2
+    runner.ubatch_query_start_loc = runner.ubatch_seq_lens = [None, None]
+    runner.attn_groups = []
+    runner.stage_attn_groups = [[], []]
+    runner.kv_cache_config = None
+    runner.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2)
+    )
+
+    def prepare_attn(batch, *_):
+        rows = cached[: len(batch.positions)]
+        rows.copy_(batch.positions)
+        return {"layer": SimpleNamespace(cos=rows, sin=rows, num_prefills=0)}
+
+    buf = SimpleNamespace(gpu=cached)
+    runner.model_state = SimpleNamespace(
+        pcp_manager=None,
+        decoder_replay_state=None,
+        _replay_start=buf,
+        _global_replay_start=buf,
+        prepare_attn=prepare_attn,
+    )
+    return module, runner
+
+
+@pytest.fixture
+def pcp_run(runtime):
+    _, runner = runtime
+    parent = runner.model_state
+    batch = SimpleNamespace(
+        is_dummy=False,
+        positions=torch.arange(10),
+        parts=[Slice(slice(0, 1), slice(0, 4)), Slice(slice(1, 2), slice(4, 10))],
+    )
+    parent.pcp_manager = SimpleNamespace(
+        global_batch=batch, build_attention_context=lambda *args: None
+    )
+    parent._engram_inputs = {}
+    parent.prepare_engram = lambda: {
+        "engram_lookups": {
+            "layer": batch.positions[parent._engram_inputs["token_indices"]]
+        },
+        "engram_mask": torch.ones(
+            parent._engram_inputs["padded_tokens"], dtype=torch.bool
+        ),
+    }
+    runner.stages = []
+    # Native per-stage layout on rank 0: first/last token of stage 0;
+    # first and last two tokens of stage 1. Rank 1 owns the intervening tokens.
+    for gather, restore in (([0, 3], [0, 2, 3, 1]), ([0, 4, 5], [0, 3, 4, 5, 1, 2])):
+
+        def partition(b, desc, ids=gather):
+            b.positions = b.positions[ids]
+            b.input_ids = b.input_ids[ids]
+            b.num_tokens = b.num_tokens_after_padding = len(ids)
+            return b
+
+        pcp = SimpleNamespace(
+            _local_gather_idx=torch.tensor(gather),
+            _hidden_restore_idx=torch.tensor(restore),
+            partition_batch=partition,
+            prepare_attn=lambda b: ((), None),
+        )
+        runner.stages.append(
+            SimpleNamespace(
+                pcp_manager=pcp,
+                decoder_replay_state=None,
+                prepare_attn=parent.prepare_attn,
+            )
+        )
+    runner.layer_maps = [{}, {}]
+    state = runner.prepare(batch, (), None, SimpleNamespace(cg_mode=None))
+    lookups = runner.begin_capturable_run(
+        lambda engram_lookups, **kwargs: engram_lookups["layer"], {}, state
+    )
+    return parent.pcp_manager, lookups
+
+
+def test_sampling_restores_rank_major_outputs_to_global_token_order(pcp_run):
+    manager, _ = pcp_run
+    gathered = torch.tensor([0, 3, 4, 8, 9, 1, 2, 5, 6, 7])
+    assert gathered[manager._hidden_restore_idx].tolist() == list(range(10))
+
+
+def test_engram_lookups_use_parent_token_offsets_for_each_stage(pcp_run):
+    _, lookups = pcp_run
+    assert [rows.tolist() for rows in lookups] == [[0, 3], [4, 8, 9]]
+
+
+@pytest.mark.parametrize("has_ids", [False, True])
+def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(runtime, has_ids):
+    module, _ = runtime
+    messages = []
+    hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
+    positions = torch.arange(3)
+    ids = positions if has_ids else None
+
+    def handoff(layer):
+        return lambda x, input_ids: messages.append(
+            (layer, x.shape, None if input_ids is None else input_ids.shape)
+        )
+
+    model = SimpleNamespace(
+        decoder_replay_start=1,
+        end_layer=3,
+        aux_hidden_state_layers=(0, 2),
+        layers=[SimpleNamespace(mlp=handoff(i)) for i in range(3)],
+    )
+    layers = SimpleNamespace(
+        write_batch_kv=lambda *args: messages.append(("kv", *args))
+    )
+    result = module._empty_replay(model, layers, hidden, pre_mix, positions, ids)
+    id_shape = (0,) if has_ids else None
+    kv, *handoffs = messages
+    assert kv[0] == "kv"
+    torch.testing.assert_close(kv[1:], (hidden, pre_mix, positions, ids))
+    assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
+    assert [x.shape for x in result] == [hidden.shape, pre_mix.shape, (3, 4)]
+    assert all(x.count_nonzero() == 0 for x in result)
+
+
+def test_stage_one_replay_and_attention_share_only_their_own_rows(runtime):
+    _, runner = runtime
+    rows = torch.tensor([11])
+    shared = SimpleNamespace(rows=rows)
+    attn = SimpleNamespace(v41_layer_name="attn", shared_state=shared)
+    layers = SimpleNamespace(row_buffers=[rows])
+    model = SimpleNamespace(
+        shared_attention_state=shared,
+        layers=[SimpleNamespace(self_attn=attn)],
+        decoder_replay_layer_name="replay",
+        decoder_replay_layers=layers,
+    )
+    parent = runner.model_state
+    parent.model = SimpleNamespace(model=model)
+    parent.decoder_replay_state = ReplayState(runner.vllm_config, layers, runner.device)
+    runner._init_stages()
+    stage0, stage1 = runner.layer_maps
+    first, second = (stage.decoder_replay_state for stage in runner.stages)
+    assert type(second) is type(first) is type(parent.decoder_replay_state)
+    assert first is not second
+    parent.decoder_replay_state.keeps_rows[0] = True
+    assert first.keeps_rows[0] and second.keeps_rows[0]
+    stage1["attn"].shared_state.rows.fill_(22)
+    assert stage1["replay"].row_buffers[0].item() == 22
+    assert stage0["replay"].row_buffers[0].item() == attn.shared_state.rows.item() == 11
+
+
+def test_pcp1_decode_preserves_rope_positions_across_stages(runtime):
+    _, runner = runtime
+    runner.stages = [runner.model_state, runner.model_state]
+    runner.layer_maps = [{}, {}]
+    positions = torch.tensor([17, 31])
+    batch = SimpleNamespace(
+        is_dummy=False,
+        positions=positions,
+        parts=[Slice(slice(i, i + 1), slice(i, i + 1)) for i in range(2)],
+    )
+    state = runner.prepare(batch, (), positions[None, :], SimpleNamespace(cg_mode=None))
+    for ctx, expected in zip(
+        state.contexts, (positions[:1], positions[1:]), strict=True
+    ):
+        entry = ctx.attn_metadata["layer"]
+        assert torch.equal(entry.cos, expected)
+        assert torch.equal(entry.sin, -expected)

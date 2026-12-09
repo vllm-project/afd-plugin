@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 from afd_plugin.config import (
@@ -17,6 +18,15 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 FLASHINFER_ALL2ALLV_BACKEND = "flashinfer_all2allv"
+
+
+def v41_single_batch_config(config: VllmConfig) -> VllmConfig:
+    """Run native Engram validation or construct native replay for one stage."""
+    child = copy(config)
+    child.parallel_config = copy(config.parallel_config)
+    child.parallel_config.enable_dbo = False
+    child.parallel_config.ubatch_size = 0
+    return child
 
 
 def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:

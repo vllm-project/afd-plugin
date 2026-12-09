@@ -1,7 +1,7 @@
 # CAM Async Mega Connector User Guide (Ascend A5)
 
 `CAMAsyncMegaAFDConnector` is an experimental asynchronous Ascend A5 connector
-for DeepSeek-V4-Flash (MXFP4 routed experts). It separates Attention dispatch
+for DeepSeek-V4-Flash and DeepSeek-V4.1-Flash (MXFP4 routed experts). It separates Attention dispatch
 and combine from a fused FFN operator that receives, computes routed experts,
 and sends results back within one shared communication window.
 
@@ -40,20 +40,24 @@ Pass settings through `--additional-config` under `afd` (see the
 - `async_dp`: `true`
 - `compute_gate_on_attention`: `true`
 - `num_attention_ranks`, `num_ffn_ranks`: equal on both roles; each role's
-  `DP x TP` must match its configured rank count.
-- `connector_extra_config.attn_ranks_per_dp` (optional `int`): Attention TP
-  width per DP replica.
+  `DP x TP x PCP` must match its configured rank count (FFN uses PCP1).
+- `connector_extra_config.attn_ranks_per_dp` (optional `int`): the number of Attention ranks
+  in one DP replica (TP for V4, prefill CP for V4.1 with TP1).
 
 Required vLLM / Ascend settings:
 
 - `VLLM_USE_V2_MODEL_RUNNER=1` and `--enforce-eager` on both roles (no graphs,
   MTP, or EPLB).
 - `enable_fused_mc2=0`, static EP (contiguous FFN EP in one MTE supernode),
-  BF16 activations, and native MXFP4 DeepSeek-V4-Flash checkpoint.
-- Plain TP partitions replicated token rows and gathers combined outputs;
+  BF16 activations, and a native MXFP4 checkpoint.
+- On V4, plain TP partitions replicated token rows and gathers combined outputs;
   Attention `--max-num-batched-tokens` must be divisible by Attention TP.
   Attention-local SP is supported; disable SP on FFN. FFN TP may differ from
   Attention TP when static EP assigns complete local experts per rank.
+
+The [V4.1 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) uses text-only
+eager execution with TP1, PP1 and decode CP1. Attention can use prefill CP,
+bounded decoder replay and Engram with two DBO microbatches. FFN uses PCP1.
 
 ### Native DBO
 
@@ -67,7 +71,7 @@ FFN work overlaps ubatch 1's Attention work.
 ## Architecture and protocol
 
 - **Model boundary**: `get_mega_model_spec()` in
-  `afd_plugin/model_executor/models/npu/deepseek_v4_mega.py` handles V4-Flash
+  `afd_plugin/model_executor/models/npu/deepseek_v4_mega.py` handles V4 and V4.1 Flash
   admission and weight extraction. `AFDAsyncMegaMoERunner` in
   `afd_plugin/model_executor/ffn/npu/remote.py` runs Attention-side routing,
   shared experts, and send/yield/receive orchestration;
@@ -84,7 +88,7 @@ FFN work overlaps ubatch 1's Attention work.
   Attention DP advances a sequence ring `1..SPLIT_SEQUENCE_MAX` (currently 32)
   with half-ring ordering and `PUBLISHED`/`TAKEN`/`READY`/`CONSUMED`
   handshakes. The single FFN lane scans DPs round-robin and claims a task once
-  all TP peers publish the next generation.
+  all Attention ranks in that DP publish the next generation.
 - **Startup failure propagation**: FFN weight conversion runs before transport
   setup. Caught failures are published to the Store (30-minute startup
   allowance, 30-second acknowledgement timeout) so all A/F ranks raise the same

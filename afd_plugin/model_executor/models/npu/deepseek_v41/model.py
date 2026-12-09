@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# Copyright contributors to the vLLM project
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 """DeepSeek V4.1 AFD model wrapper for the Ascend native implementation.
 
 The Ascend DSV4.1 implementation is not a DeepSeek V2 layer with different
@@ -8,19 +10,18 @@ hyper-connection (HC) state transitions around attention and FFN, and optional
 Engram n-gram lookup tables.  This adapter therefore keeps the native layer
 forward path on the Attention role and replaces only the FFN module with the
 AFD remote proxy.  The FFN role constructs the native ``DeepseekV41MoE`` block
-and exposes it through the runner-facing ``compute_ffn_output`` hook. This PR
-covers the synchronous CAMP2P gate-on-FFN path only; Async CAM is split out.
+and exposes it through the runner-facing ``compute_ffn_output`` hook. Async Mega
+computes the gate and shared experts on Attention and exposes the rank-local
+routed expert weights on FFN.
 
 Engram tables, candidate buffers, and decoder replay belong to the Attention
 role: only that role executes the backbone forward.  The FFN role declares
 ``has_engram = False`` and drops every ``engram`` checkpoint path.
 
-The router shell and the CAM exchange are parameter-identical to DeepSeek V4,
-so this adapter reuses ``AFDDeepseekV4SharedExperts`` and the V4 Attention-side
-routing helpers instead of duplicating them.
 """
 
 from collections.abc import Iterable
+from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,7 +31,8 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
 
-from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
+from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+from afd_plugin.config import CAMP2P_CONNECTOR, MEGA_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
@@ -43,13 +45,17 @@ from afd_plugin.model_executor.models.npu.deepseek_v4 import AFDDeepseekV4MoE
 
 try:
     from vllm_ascend.models.deepseek_v41 import model as native
+
+    from afd_plugin.model_executor.models.npu.deepseek_v41.mega_moe import (
+        AFDDeepseekV41AttentionGateRemoteMoE,
+    )
 except ImportError as exc:  # pragma: no cover - only reachable off Ascend.
     raise ImportError(
         "DSV4.1 AFD support requires the vLLM-Ascend native DSV4.1 model"
     ) from exc
 
 if TYPE_CHECKING:
-    pass
+    from afd_plugin.connectors.npu.async_mega.mega_layers import LayerWeights
 
 
 _ATTENTION_ROLE = "attention"
@@ -76,6 +82,7 @@ def _checkpoint_weight_roles(
     name: str,
     *,
     attention_owns_engram: bool = False,
+    mega: bool = False,
 ) -> frozenset[str]:
     """Return the AFD owner for a DeepSeek-V4.1 checkpoint path.
 
@@ -83,9 +90,8 @@ def _checkpoint_weight_roles(
     model exposes ``self_attn``/``mlp``.  The native loader performs that name
     conversion later, so filtering must understand both spellings here.
 
-    This PR only has the synchronous gate-on-FFN path: Attention owns the
-    attention/Engram tensors, FFN owns the complete native MoE (gate, vision
-    bias, shared and routed experts), and norms/HC stay on both roles.
+    CAMP2P keeps the complete MoE on FFN. Mega puts the active gate and
+    shared experts on Attention, while the native FFN loader retains its gate.
 
     ``attention_owns_engram`` is False on the FFN role, which never allocates
     the n-gram tables; the FFN role must not receive their checkpoint paths.
@@ -101,24 +107,25 @@ def _checkpoint_weight_roles(
     if layer_path is None:
         return _BOTH_ROLES
 
-    _, stage, _ = layer_path
+    _, stage, tail = layer_path
     if stage in ("attn", "self_attn"):
         return _ATTENTION_ROLES
     if stage == "engram":
         return _ATTENTION_ROLES if attention_owns_engram else _NO_ROLES
     if stage in ("ffn", "mlp"):
+        if mega and tail:
+            if tail[0] == "shared_experts" or tail == ("gate", "bias_vl"):
+                return _ATTENTION_ROLES
+            if tail[0] == "gate":
+                return _BOTH_ROLES
         return _FFN_ROLES
     if stage in (
         "attn_norm",
         "ffn_norm",
         "input_layernorm",
         "post_attention_layernorm",
-    ):
-        return _BOTH_ROLES
-    if stage.startswith("hc_"):
-        # Hyper-connection state surrounds both stages and is required by both
-        # role-local model instances.
-        return _BOTH_ROLES
+    ) or stage.startswith("hc_"):
+        return _ATTENTION_ROLES if mega else _BOTH_ROLES
     raise RuntimeError(f"unclassified DeepSeek-V4.1 checkpoint weight: {name}")
 
 
@@ -130,28 +137,66 @@ def _validate_supported_config(
     """Reject DeepSeek-V4.1 modes outside the initial Ascend AFD contract."""
     if native.current_platform.device_type != "npu":
         raise RuntimeError("AFD DeepSeek-V4.1 currently supports Ascend NPU only")
-    if afd_config.connector != CAMP2P_CONNECTOR:
+    mega = afd_config.connector == MEGA_CONNECTOR
+    if not mega and afd_config.connector != CAMP2P_CONNECTOR:
         raise RuntimeError(
             "AFD DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
-            "with FFN-side routing",
+            "with FFN-side routing or CAMAsyncMegaAFDConnector with "
+            "Attention-side routing",
         )
     model_config = cast(ModelConfig, vllm_config.model_config)
     multimodal_config = model_config.multimodal_config
     if (
         multimodal_config is not None
         and multimodal_config.language_model_only is not True
+        and not (
+            mega
+            and multimodal_config.get_limit_per_prompt("image") == 0
+            and not multimodal_config.enable_mm_embeds
+        )
     ):
         raise RuntimeError(
             "AFD DeepSeek-V4.1 currently supports text-only execution only; "
             "pass --language-model-only",
         )
-    if afd_config.compute_gate_on_attention:
+    if mega and not afd_config.compute_gate_on_attention:
+        raise ValueError("DSV4.1 Mega requires Attention-side routing")
+    if not mega and afd_config.compute_gate_on_attention:
         raise RuntimeError(
             "AFD DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
             "with FFN-side routing",
         )
 
     parallel_config = vllm_config.parallel_config
+    if mega:
+        if (
+            parallel_config.tensor_parallel_size != 1
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.decode_context_parallel_size != 1
+            or parallel_config.use_sequence_parallel_moe
+            or (
+                afd_config.role == _FFN_ROLE
+                and (
+                    parallel_config.prefill_context_parallel_size != 1
+                    or parallel_config.use_ubatching
+                    or parallel_config.enable_dbo
+                )
+            )
+        ):
+            raise ValueError(
+                "DSV4.1 Mega requires TP1, PP1 and DCP1; FFN requires PCP1 and no DBO"
+            )
+        if not model_config.enforce_eager:
+            raise ValueError("DSV4.1 Mega requires eager execution on both roles")
+        if (
+            afd_config.role == _ATTENTION_ROLE
+            and native._engram_enabled_for_runtime(config, vllm_config)
+            and native.get_engram_dp_size() > 1
+            and not vllm_config.engram_config.dp_shared_memory
+        ):
+            raise ValueError(
+                "Async DSV4.1 Attention requires Engram dp_shared_memory or EDP1"
+            )
     if parallel_config.use_sequence_parallel_moe:
         raise RuntimeError(
             "AFD DeepSeek-V4.1 does not support sequence-parallel MoE with "
@@ -163,7 +208,7 @@ def _validate_supported_config(
         raise RuntimeError(
             "AFD DeepSeek-V4.1 does not support pipeline parallelism",
         )
-    if parallel_config.prefill_context_parallel_size != 1:
+    if not mega and parallel_config.prefill_context_parallel_size != 1:
         raise RuntimeError(
             "AFD DeepSeek-V4.1 does not support prefill context parallelism",
         )
@@ -177,12 +222,16 @@ def _validate_supported_config(
         )
     if vllm_config.lora_config is not None:
         raise RuntimeError("AFD DeepSeek-V4.1 does not support LoRA")
-    if bool(getattr(vllm_config.cache_config, "swa_bounded_replay", False)):
+    if not mega and bool(
+        getattr(vllm_config.cache_config, "swa_bounded_replay", False)
+    ):
         raise RuntimeError(
             "AFD DeepSeek-V4.1 does not support SWA bounded replay",
         )
-    if vllm_config.engram_config is not None and (
-        bool(parallel_config.enable_dbo) or bool(parallel_config.use_ubatching)
+    if (
+        not mega
+        and vllm_config.engram_config is not None
+        and (bool(parallel_config.enable_dbo) or bool(parallel_config.use_ubatching))
     ):
         # vLLM states this constraint during engine config creation. AFD binds
         # its DBO connector settings in the worker, after that check, so restate
@@ -276,12 +325,17 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.afd_role = afd_config.role
         self.is_moe_layer = True
         # ### PATCH END: AFD decoder metadata
+        self.engram: native.AscendEngram | None
         self.layer_idx = layer_idx
         self.norm_eps = config.rms_norm_eps
         self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
 
         # ### PATCH START: role-local Attention and remote experts
-        self.mlp: AFDDeepseekV41MoE | native.DeepseekV41MoE
+        self.mlp: (
+            AFDDeepseekV41MoE
+            | AFDDeepseekV41AttentionGateRemoteMoE
+            | native.DeepseekV41MoE
+        )
         if afd_config.role == _ATTENTION_ROLE:
             self.self_attn = self.attention_cls(
                 vllm_config=vllm_config,
@@ -293,24 +347,41 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                 topk_indices_buffer=topk_indices_buffer,
                 reduce_results=not self.use_sequence_parallel_moe,
             )
-            self.mlp = AFDDeepseekV41MoE(
-                config=config,
-                layer_idx=self.layer_idx,
-                prefix=f"{prefix}.mlp",
-                vllm_config=vllm_config,
-                compute_gate_on_attention=False,
-                is_draft_layer=is_draft_layer,
-            )
+            if afd_config.connector == MEGA_CONNECTOR:
+                self.mlp = AFDDeepseekV41AttentionGateRemoteMoE(
+                    config=config,
+                    layer_idx=self.layer_idx,
+                    prefix=f"{prefix}.mlp",
+                    vllm_config=vllm_config,
+                )
+            else:
+                self.mlp = AFDDeepseekV41MoE(
+                    config=config,
+                    layer_idx=self.layer_idx,
+                    prefix=f"{prefix}.mlp",
+                    vllm_config=vllm_config,
+                    compute_gate_on_attention=False,
+                    is_draft_layer=is_draft_layer,
+                )
         elif afd_config.role == _FFN_ROLE:
             self.self_attn = native.PPMissingLayer()
             _refresh_ascend_fused_moe()
+            moe_config = config
+            if afd_config.connector == MEGA_CONNECTOR:
+                moe_config = copy(config)
+                # The native FFN omits shared experts only for None.
+                object.__setattr__(moe_config, "n_shared_experts", None)
+                object.__setattr__(moe_config, "vision_n_layers", 0)
             self.mlp = native.DeepseekV41MoE(
-                config=config,
+                config=moe_config,
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
                 is_draft_layer=is_draft_layer,
             )
+            if afd_config.connector == MEGA_CONNECTOR:
+                self.engram = None
+                return
         else:  # pragma: no cover - parse_afd_config validates role values.
             raise ValueError(f"Unsupported AFD role: {afd_config.role!r}")
         # ### PATCH END: role-local Attention and remote experts
@@ -343,7 +414,6 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             afd_config.role == _ATTENTION_ROLE
             and native._engram_enabled_for_runtime(config, vllm_config)
         )
-        self.engram: native.AscendEngram | None
         if (
             has_engram
             and not is_draft_layer
@@ -377,6 +447,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
 )
 class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
     has_engram: bool
+    decoder_replay_layer_name: str | None
     """DSV4.1 model with role-local Attention/FFN/Engram allocations."""
 
     fall_back_to_pt_during_load = False
@@ -386,24 +457,45 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
     # vllm_ascend/models/deepseek_v41/model.py::DeepseekV41Model.__init__.
     # Patch reason: construct role-local decoder layers and keep Engram,
     # candidate buffers, and decoder replay on the executing Attention role.
-    # Patch functionality: initialize the target SP/PP/HC/Engram model contract
-    # without allocating the native unsplit model through super().__init__.
+    # Mega Attention uses native Engram storage and replay with role-local decoder
+    # layers. The other paths initialize only their role-local state here.
     # Signature: matches upstream; no added parameters.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: initialize role-local model
         afd_config = parse_afd_config(vllm_config, validate=False)
-        nn.Module.__init__(self)
         # ### PATCH END: initialize role-local model
 
         config = native.normalize_deepseek_v41_config(
             vllm_config.model_config.hf_config
         )
+        # ### PATCH START: native Mega Attention with stage-local decoder replay
         _validate_supported_config(vllm_config, afd_config, config)
-        quant_config = vllm_config.quant_config
-        # ### PATCH START: AFD model metadata
         self.vllm_config = vllm_config
         self.afd_config = afd_config
-        # ### PATCH END: AFD model metadata
+        if (
+            afd_config.connector == MEGA_CONNECTOR
+            and afd_config.role == _ATTENTION_ROLE
+        ):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            if (
+                vllm_config.parallel_config.use_ubatching
+                and vllm_config.cache_config.swa_bounded_replay
+            ):
+                # Native replay skips ubatching. Each Mega stage has its own
+                # compact batch and can use the native single-batch replay.
+                self.decoder_replay_layers = native.make_decoder_replay(
+                    self, v41_single_batch_config(vllm_config)
+                )
+                if self.decoder_replay_layers is not None:
+                    name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
+                    self.decoder_replay_layer_name = name
+                    vllm_config.compilation_config.static_forward_context[name] = (
+                        self.decoder_replay_layers
+                    )
+            return
+        nn.Module.__init__(self)
+        # ### PATCH END: native Mega Attention with stage-local decoder replay
+        quant_config = vllm_config.quant_config
         self.config = config
         # ### PATCH START: FFN role never builds Engram tables
         self.has_engram = (
@@ -633,13 +725,17 @@ class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
         # ### PATCH END: Attention-only Engram hash state
         self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
+        # ### PATCH START: disable decoder replay outside Mega Attention
         self.decoder_replay_start = self.end_layer
-        # ### PATCH START: decoder replay stays outside the AFD role split
-        # Replay re-executes the late layers inside one custom op, which cannot
-        # host the cross-role CAM exchange. Attention runs those layers eagerly.
         self.decoder_replay_layers = None
-        self.decoder_replay_layer_name: str | None = None
-        # ### PATCH END: decoder replay stays outside the AFD role split
+        self.decoder_replay_layer_name = None
+        # ### PATCH END: disable decoder replay outside Mega Attention
+
+    def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
+        # Mega routes on Attention using this batch's token IDs. The native
+        # ALLGATHER cache expects local experts with an internal router.
+        if self.afd_config.connector != MEGA_CONNECTOR:
+            super()._init_routing_input_ids_cache(vllm_config)
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
@@ -664,20 +760,12 @@ class AFDDeepseekV41ForCausalLM(
     model_cls = AFDDeepseekV41Model
     model: AFDDeepseekV41Model
 
-    # DSV4.1 routes Hash layers by token identity and looks up Engram n-grams by
-    # token ids. The FFN role holds neither, so the connector must transport ids
-    # and the FFN runner installs them before the FFN compute.
+    # Synchronous FFN consumes token IDs for Hash routing. Mega routes on Attention.
     afd_requires_input_ids = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
-        if self.afd_config.compute_gate_on_attention:
-            raise RuntimeError(
-                "DeepSeek-V4.1 currently supports synchronous CAMP2pAFDConnector "
-                "with FFN-side routing",
-            )
-        self.afd_requires_attention_routing = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -689,10 +777,35 @@ class AFDDeepseekV41ForCausalLM(
             classify=partial(
                 _checkpoint_weight_roles,
                 attention_owns_engram=bool(self.model.has_engram),
+                mega=self.afd_config.connector == MEGA_CONNECTOR,
             ),
         )
         loaded = super().load_weights(role_weights)
         return loaded
+
+    def get_model_state_cls(self):
+        if (
+            self.afd_config.connector != MEGA_CONNECTOR
+            or self.afd_role != _ATTENTION_ROLE
+        ):
+            return super().get_model_state_cls()
+        from afd_plugin.model_executor.models.npu.deepseek_v41.state import (
+            AFDDeepseekV41ModelState,
+        )
+
+        return AFDDeepseekV41ModelState
+
+    def get_mega_expert_weights(self, rank: int) -> dict[int, "LayerWeights"]:
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            extract_mega_expert_weights,
+        )
+
+        return extract_mega_expert_weights(
+            self.model.layers,
+            rank,
+            self.config.hidden_size,
+            self.config.moe_intermediate_size,
+        )
 
 
 __all__ = [

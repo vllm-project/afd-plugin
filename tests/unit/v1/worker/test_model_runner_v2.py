@@ -218,9 +218,12 @@ def _capture_descriptor(num_reqs: int, num_tokens: int, num_ubatches: int = 1):
     )
 
 
-@pytest.mark.parametrize("real_tokens, expected", [(7, [4, 3]), (3, [3, 0])])
+@pytest.mark.parametrize(
+    "real_tokens, stage_rows, expected",
+    [(7, None, [4, 3]), (3, None, [3, 0]), (4, [1, 3], [1, 3])],
+)
 def test_mrv2_stage_sidecars_preserve_native_slices_and_isolate_mutation(
-    real_tokens, expected
+    real_tokens, stage_rows, expected
 ):
     runner = _runner_for_metadata([])
     # The second request straddles the token boundary, as in native MRV2.
@@ -238,6 +241,9 @@ def test_mrv2_stage_sidecars_preserve_native_slices_and_isolate_mutation(
         )
         for stage_idx in range(len(slices))
     ]
+    if stage_rows is not None:
+        for context, count in zip(contexts, stage_rows, strict=True):
+            context.additional_kwargs["afd_valid_rows"] = count
     runner.install_mrv2_ubatch_metadata(slices, contexts, real_tokens)
     stages = [c.additional_kwargs["afd_metadata"] for c in contexts]
     assert [m.stage_idx for m in stages] == [0, 1]
