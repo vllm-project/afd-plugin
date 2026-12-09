@@ -152,15 +152,16 @@ class AFDNPUProfilerSession:
         factory: Callable[[str | None], AFDNPUProfiler],
         *,
         selected: bool = True,
+        start_on_first_step: bool = True,
     ) -> None:
         self._factory = factory
         self._selected = selected
         self._lock = threading.Lock()
         self._owner: int | None = None
-        self._requested = True
+        self._requested = start_on_first_step
         self._prefix: str | None = None
         self._request_id = 0
-        self._applied_id: int | None = None
+        self._applied_id: int | None = None if start_on_first_step else 0
         self._running = False
         self._closed = False
         self._error: BaseException | None = None
@@ -308,7 +309,10 @@ def _create_rank_profiler(
 
 
 def create_deferred_afd_npu_profiler(
-    role: AFDNPUProfilerRole, *, role_rank: int = 0
+    role: AFDNPUProfilerRole,
+    *,
+    role_rank: int = 0,
+    start_on_first_step: bool = True,
 ) -> AFDNPUProfilerSession | None:
     """Freeze enabled/rank settings without importing or starting torch-npu."""
     config = afd_npu_profiler_config(role)
@@ -319,6 +323,7 @@ def create_deferred_afd_npu_profiler(
     return AFDNPUProfilerSession(
         partial(_create_rank_profiler, role, config, role_rank),
         selected=config.ranks is None or role_rank in config.ranks,
+        start_on_first_step=start_on_first_step,
     )
 
 

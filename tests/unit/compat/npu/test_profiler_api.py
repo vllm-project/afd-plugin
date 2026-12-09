@@ -15,7 +15,7 @@ pytest.importorskip("httpx")
 from fastapi import FastAPI
 
 from afd_plugin.compat.npu.profiler_api import PROFILER_RPC_TIMEOUT_SECONDS
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR, WINDOW_CONNECTOR
 from tests.unit.fakes.profiler_api import (
     ProfilerEndpointEntryPoint,
     make_profiler_api_case,
@@ -69,6 +69,30 @@ def test_request_is_accepted_before_execution_owner_applies_it(role):
         False,
         False,
     )
+
+
+def test_window_ffn_accepts_control_while_the_execution_owner_is_idle():
+    case = make_profiler_api_case(role="ffn", connector=WINDOW_CONNECTOR)
+    session = case.profiles[0].session
+
+    response = profiler_http_request(
+        case.app, "POST", json={"is_start": True, "profile_prefix": "window"}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"accepted": True, "role": "ffn"}
+    status = profiler_http_request(case.app, "GET").json()["workers"][0]
+    assert status["requested"] and status["pending"] and not status["applied"]
+    assert status["profile_prefix"] == "window"
+
+    session.before_step()
+    response = profiler_http_request(case.app, "POST", json={"is_start": False})
+    assert response.status_code == 200
+    status = profiler_http_request(case.app, "GET").json()["workers"][0]
+    assert not status["requested"] and status["pending"] and status["applied"]
+
+    session.before_step()
+    status = profiler_http_request(case.app, "GET").json()["workers"][0]
+    assert not status["pending"] and not status["applied"]
 
 
 def test_restart_prefix_reaches_the_existing_session_without_creating_a_backend():
@@ -177,11 +201,19 @@ def test_endpoint_initialization_rejects_incompatible_runtime(
         asyncio.run(case.plugin.init_state(engine, case.app.state, case.args))
 
 
-@pytest.mark.parametrize("role", ["attention", "ffn"])
-@pytest.mark.parametrize("connector", [CAMP2P_CONNECTOR, AFD_ASYNC_CONNECTOR])
-def test_endpoint_initialization_rejects_non_hccl_connector(role, connector):
+@pytest.mark.parametrize(
+    "role,connector",
+    [
+        ("attention", CAMP2P_CONNECTOR),
+        ("ffn", CAMP2P_CONNECTOR),
+        ("attention", AFD_ASYNC_CONNECTOR),
+        ("ffn", AFD_ASYNC_CONNECTOR),
+        ("attention", WINDOW_CONNECTOR),
+    ],
+)
+def test_endpoint_initialization_rejects_unsupported_connector_role(role, connector):
     case = make_profiler_api_case(role=role, connector=connector, initialize=False)
-    with pytest.raises(ValueError, match="requires NPU HCCL"):
+    with pytest.raises(ValueError, match="requires NPU HCCL or Window FFN"):
         asyncio.run(case.plugin.init_state(case.engine, case.app.state, case.args))
     assert case.engine.requests == []
 

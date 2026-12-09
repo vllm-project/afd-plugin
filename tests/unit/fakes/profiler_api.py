@@ -12,7 +12,7 @@ import httpx
 from fastapi import FastAPI
 
 from afd_plugin.compat.npu.profiler_api import AFDNPUProfilerEndpointPlugin
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, HCCL_P2P_CONNECTOR
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, HCCL_P2P_CONNECTOR, WINDOW_CONNECTOR
 from tests.unit.fakes.profiler import make_profiler_session_case
 from tests.unit.fakes.vllm_config import npu_vllm_config
 
@@ -65,12 +65,15 @@ def make_profiler_api_case(
     config = npu_vllm_config(
         role=role,
         connector=connector,
-        async_dp=connector == AFD_ASYNC_CONNECTOR,
+        async_dp=connector in (AFD_ASYNC_CONNECTOR, WINDOW_CONNECTOR),
     )
     config.device_config = SimpleNamespace(device_type="npu")
     config.profiler_config = None
     profiles = tuple(
-        make_profiler_session_case(selected=selection) for selection in selected
+        make_profiler_session_case(
+            selected=selection, start_on_first_step=connector != WINDOW_CONNECTOR
+        )
+        for selection in selected
     )
     engine = ProfilerEngineClient(config, tuple(item.session for item in profiles))
     app = FastAPI()

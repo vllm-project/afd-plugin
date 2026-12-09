@@ -20,7 +20,12 @@ from typing import TypeVar
 import pytest
 
 from afd_plugin.compat.npu.profiler_control import FfnProfilerControlError
-from afd_plugin.config import CAMP2P_CONNECTOR, HCCL_P2P_CONNECTOR
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    CAMP2P_CONNECTOR,
+    HCCL_P2P_CONNECTOR,
+    WINDOW_CONNECTOR,
+)
 from tests.unit.fakes.executor import (
     MultiprocProfilerSubclass,
     NonMultiprocProfilerExecutor,
@@ -40,6 +45,7 @@ class _EngineShutdownState(IntEnum):
 
 
 class _EngineCoreRequestType(Enum):
+    ADD = b"\x00"
     UTILITY = b"\x03"
     EXECUTOR_FAILED = b"\x04"
     WAKEUP = b"\x05"
@@ -89,6 +95,9 @@ def _install_fake_vllm_core(monkeypatch: pytest.MonkeyPatch):
         def get_supported_tasks(self):
             return self.model_executor.supported_tasks
 
+        def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+            self.model_executor.profile(is_start, profile_prefix)
+
         def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
             return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
@@ -116,13 +125,17 @@ def _install_fake_vllm_core(monkeypatch: pytest.MonkeyPatch):
             # The fake exposes the management request/response seam only.
             # Device requests and native socket/serialization paths stay out.
             while not self.input_queue.empty():
-                request_type, payload = self.input_queue.get_nowait()
-                if request_type is _EngineCoreRequestType.EXECUTOR_FAILED:
-                    raise RuntimeError("Executor failed.")
-                if request_type is _EngineCoreRequestType.UTILITY:
-                    call_id, method = payload
-                    result = getattr(self, method)()
-                    self.output_queue.put_nowait((call_id, result))
+                self._handle_client_request(*self.input_queue.get_nowait())
+
+        def _handle_client_request(self, request_type, payload):
+            if request_type is _EngineCoreRequestType.EXECUTOR_FAILED:
+                raise RuntimeError("Executor failed.")
+            if request_type is _EngineCoreRequestType.UTILITY:
+                call_id, method, *args = payload
+                result = getattr(self, method)(*args)
+                self.output_queue.put_nowait((call_id, result))
+            if request_type is _EngineCoreRequestType.ADD:
+                pytest.fail("The connector-driven FFN core received an inference job")
 
         def _maybe_publish_request_counts(self):
             if not getattr(self, "publish_dp_lb_stats", False):
@@ -228,6 +241,7 @@ def _install_fake_vllm_core(monkeypatch: pytest.MonkeyPatch):
     core_module.EngineCoreProc = EngineCoreProc
     core_module.DPEngineCoreProc = DPEngineCoreProc
     core_module.EngineShutdownState = _EngineShutdownState
+    core_module.EngineCoreRequestType = _EngineCoreRequestType
     core_module.VLLM_VERSION = "0.30.0"
     core_module.logger = logging.getLogger("fake-vllm-core")
     core_module.logger.info_once = lambda *args, **kwargs: None
@@ -362,16 +376,25 @@ def profiler_rpc_case(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    "role,connector",
+    [
+        ("attention", HCCL_P2P_CONNECTOR),
+        ("ffn", HCCL_P2P_CONNECTOR),
+        ("ffn", WINDOW_CONNECTOR),
+    ],
+)
 @pytest.mark.parametrize("method", ["profile", "afd_profiler_status"])
 @pytest.mark.parametrize(
     "failure_type", [TimeoutError, RuntimeError, KeyboardInterrupt]
 )
 def test_failed_profiler_rpc_rejects_late_reply_and_execution(
-    profiler_rpc_case, role, method, failure_type
+    profiler_rpc_case, role, connector, method, failure_type
 ):
     case = profiler_rpc_case
-    case.engine.vllm_config.additional_config["afd"]["role"] = role
+    case.engine.vllm_config.additional_config["afd"].update(
+        {"role": role, "connector": connector, "async": connector == WINDOW_CONNECTOR}
+    )
     failure = failure_type("original profiler failure")
     case.executor.failure = failure
     with pytest.raises(failure_type) as caught:
@@ -471,11 +494,14 @@ def test_multiproc_subclass_failure_notifies_native_fatal_queue(profiler_rpc_cas
         case.engine._process_input_queue()
 
 
+@pytest.mark.parametrize("connector", [HCCL_P2P_CONNECTOR, WINDOW_CONNECTOR])
 def test_failed_ffn_profiler_shutdown_does_not_send_stop_rpc(
-    profiler_rpc_case, monkeypatch
+    profiler_rpc_case, monkeypatch, connector
 ):
     case = profiler_rpc_case
-    case.engine.vllm_config.additional_config["afd"]["role"] = "ffn"
+    case.engine.vllm_config.additional_config["afd"].update(
+        {"role": "ffn", "connector": connector, "async": connector == WINDOW_CONNECTOR}
+    )
     monkeypatch.setattr(
         sys.modules["vllm.v1.engine.core"],
         "cleanup_dist_env_and_memory",
@@ -838,7 +864,7 @@ def hccl_engine(monkeypatch):
             self.messages.append(method)
             if method in ("profile", "afd_profiler_status"):
                 return self.profiler.collective_rpc(method, timeout, args, kwargs)
-            if method == "start_ffn_server_loop":
+            if method in ("start_ffn_server_loop", "raise_ffn_loop_error_if_any"):
                 if self.start_error is not None:
                     raise self.start_error
                 return None
@@ -852,6 +878,11 @@ def hccl_engine(monkeypatch):
             if isinstance(reply, BaseException):
                 raise reply
             return reply
+
+        def profile(self, is_start, profile_prefix):
+            self.collective_rpc(
+                "profile", kwargs={"is_start": is_start, "profile_prefix": profile_prefix}
+            )
 
         def shutdown(self):
             if self.shutdown_error is not None:
@@ -1134,6 +1165,37 @@ def test_hccl_engine_answers_management_utility_requests(hccl_engine):
         "supported-task-query",
         ("generate",),
     )
+
+
+@pytest.mark.parametrize("connector", [WINDOW_CONNECTOR, AFD_ASYNC_CONNECTOR])
+def test_async_npu_ffn_replies_to_idle_profiler_rpc(hccl_engine, monkeypatch, connector):
+    engine = hccl_engine
+    config = engine.vllm_config
+    config.device_config.device_type = "npu"
+    config.afd_config = replace(config.afd_config, connector=connector, async_dp=True)
+    engine.input_queue.put_nowait((_EngineCoreRequestType.ADD, None))
+    engine.input_queue.put_nowait(
+        (_EngineCoreRequestType.UTILITY, ("profile-stop", "profile", False))
+    )
+    engine.input_queue.put_nowait(
+        (_EngineCoreRequestType.UTILITY, ("profile-start", "profile", True, "trace"))
+    )
+
+    from afd_plugin.compat.patches import engine_core as engine_core_patch
+
+    def request_shutdown(_seconds):
+        engine.shutdown_state = _EngineShutdownState.REQUESTED
+
+    monkeypatch.setattr(engine_core_patch.time, "sleep", request_shutdown)
+
+    with pytest.raises(SystemExit):
+        engine.run_busy_loop()
+
+    assert engine.output_queue.get_nowait() == ("profile-stop", None)
+    assert engine.output_queue.get_nowait() == ("profile-start", None)
+    (status,) = engine.collective_rpc("afd_profiler_status")
+    assert status["pending"] and not status["applied"]
+    assert status["profile_prefix"] == "trace"
 
 
 def test_hccl_engine_propagates_executor_failure_from_input(hccl_engine):
