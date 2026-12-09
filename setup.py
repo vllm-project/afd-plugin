@@ -77,6 +77,7 @@ class BuildNativeOps(build_ext):
             subprocess.check_call(
                 ["bash", "csrc/npu/build_aclnn.sh", str(ROOT), soc_version],
                 cwd=ROOT,
+                env={**os.environ, "AFD_NATIVE_AFD_ONLY": "0"},
             )
         return super().run()
 

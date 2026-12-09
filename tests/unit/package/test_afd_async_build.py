@@ -238,3 +238,32 @@ def test_skipping_aclnn_build_still_passes_soc_to_binding_build(
     assert f"-DAFD_SOC_VERSION={soc or '910c'}" in calls[0]
     assert calls[1][:3] == ["cmake", "--build", "."]
     assert calls[2] == ["cmake", "--install", "."]
+
+
+def test_wheel_build_keeps_standard_opp_when_v2_is_requested(monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("SOC_VERSION", "ascend950")
+    monkeypatch.setenv("AFD_BUILD_ASCEND_OPS", "1")
+    monkeypatch.setenv("AFD_ENABLE_NATIVE_AFD", "1")
+    monkeypatch.setenv("AFD_NATIVE_AFD_ONLY", "1")
+    monkeypatch.delenv("AFD_SKIP_ACLNN_BUILD", raising=False)
+    setup_options = {}
+    monkeypatch.setattr(
+        setuptools, "setup", lambda **kwargs: setup_options.update(kwargs)
+    )
+    runpy.run_path(str(root / "setup.py"))
+    command = setup_options["cmdclass"]["build_ext"](setuptools.Distribution())
+    command.extensions = setup_options["ext_modules"]
+    builds = []
+
+    def record_opp_build(args, *, cwd, env):
+        builds.append((args, cwd, env["AFD_NATIVE_AFD_ONLY"]))
+
+    monkeypatch.setattr(subprocess, "check_call", record_opp_build)
+    monkeypatch.setattr(build_ext, "run", lambda self: None)
+
+    command.run()
+
+    assert builds == [
+        (["bash", "csrc/npu/build_aclnn.sh", str(root), "ascend950"], root, "0")
+    ]

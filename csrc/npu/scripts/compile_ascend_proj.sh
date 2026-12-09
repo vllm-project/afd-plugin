@@ -165,9 +165,13 @@ build_ascend_proj() {
     # Copy cmake_files/cmake (custom build functions replacing the msopgen defaults)
     cp -rf "${src_path}/ascend_kernels/cmake_files/cmake" "${build_root}/${proj_name}/"
 
+    local vendor_name=afd-plugin
+    if [[ "${AFD_NATIVE_AFD_ONLY:-0}" == 1 ]]; then
+        vendor_name=afd-plugin-v2
+    fi
     # Set build_type/vendor_name in CMakePresets.json (after msopgen has run)
     python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/set_conf.py" \
-        "${build_root}/${proj_name}/CMakePresets.json" "$build_type" True afd-plugin
+        "${build_root}/${proj_name}/CMakePresets.json" "$build_type" True "$vendor_name"
 
     # CANN package path: try ASCEND_HOME_PATH / ASCEND_CANN_PACKAGE_PATH, then
     # derive from ASCEND_TOOLKIT_HOME, else fall back to the default location.
