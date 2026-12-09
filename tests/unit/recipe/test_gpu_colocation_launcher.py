@@ -46,6 +46,13 @@ SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
 SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
 ATTENTION_STOP = "--shutdown-timeout 10 "
+REQUEST_SHAPING = (
+    "--max-num-seqs",
+    "--max-num-batched-tokens",
+    "--max-model-len",
+    "--max-cudagraph-capture-size",
+    "cudagraph_capture_sizes",
+)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
@@ -112,6 +119,38 @@ def test_bf16_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
+@pytest.mark.parametrize("recipe", BF16_M2N_RECIPES, ids=recipe_id)
+def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
+    """As in the E2E harness: Attention's control payloads drive every FFN step
+    and graph capture, so the batch, length and capture budgets stay there."""
+    pod = commands(recipe, VLLM_ARGS="--max-num-seqs 32 --max-model-len=2048")
+    ffn, attention = pod["ffn.log"], pod["attn.log"]
+
+    assert "--max-num-seqs 32 --max-model-len=2048 " in attention
+    assert not [flag for flag in REQUEST_SHAPING if flag in ffn]
+    assert ("--enable-ep-weight-filter" in ffn) == (
+        "--enable-ep-weight-filter" in attention
+    )
+
+
+def test_ffn_args_reach_the_service_as_given() -> None:
+    ffn = commands(QWEN3_GRAPH, FFN_ARGS="--max-num-seqs 8")["ffn.log"]
+
+    assert ffn.endswith("--max-num-seqs 8 --status-port 18001 ")
+
+
+def test_capture_size_in_vllm_args_reaches_the_service_as_given() -> None:
+    """Only the recipe's capture sizes stay off the service. One passed in
+    VLLM_ARGS reaches it unchanged, and the service doesn't use it."""
+    pod = commands(QWEN3_GRAPH, VLLM_ARGS="--max-cudagraph-capture-size 128")
+    ffn, attention = pod["ffn.log"], pod["attn.log"]
+
+    assert ffn.count("--max-cudagraph-capture-size") == 1
+    assert "--max-cudagraph-capture-size 128 " in ffn
+    assert "cudagraph_capture_sizes" not in ffn
+    assert attention.count("--max-cudagraph-capture-size") == 2
+
+
 @pytest.mark.parametrize("recipe", WORKER_RECIPES, ids=recipe_id)
 def test_fp8_and_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
     pod = commands(recipe, LAYOUT="2A2F")
@@ -127,6 +166,8 @@ def test_worker_launch_keeps_vllm_serve_for_m2n() -> None:
     assert pod["ffn.log"].startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
     assert pod["ffn.log"].endswith("--port 18001 ")
     assert "--shutdown-timeout" not in pod["attn.log"]
+    # A `vllm serve` FFN still gets every flag Attention gets.
+    assert all(flag in pod["ffn.log"] for flag in REQUEST_SHAPING)
 
 
 @pytest.mark.parametrize(

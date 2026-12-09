@@ -1,11 +1,18 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 65
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 74
 single-deployment definitions (53 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
-MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
-plus 16 GPU multi-pod entries use model-local `cases.py` builders; CI selects
-16 unique node IDs across ready/merge (7) and weekly (9) gates.
+MoE, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
+1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use
+model-local Case builders; CI selects 16 existing node IDs across ready/merge
+(7) and weekly (9) gates, while the DSV4.1 watch is a manual/periodic gate.
+
+A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+`models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
+See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
+TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
+These opt-in cases await A5 qualification and are outside the current CI gates.
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
@@ -283,6 +290,30 @@ python -m pytest -q -s \
 
 Defaults: API ports `19380`/`19381`, AFD port `6456`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_SYNC_E2E_API_PORT`, `AFD_NPU_DSV4_SYNC_E2E_AFD_PORT`,
+`AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
+
+## DeepSeek-V4.1 sync CAMP2P watch (local A5, 8 NPUs)
+
+`tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py` is a repeated
+end-to-end watch for the DeepSeek-V4.1 synchronous `CAMP2pAFDConnector` path.
+It starts Attention DP4/TP1 + FFN DP4/TP1 with the gate on FFN, `FULL_DECODE_ONLY`
+graph, Engram on Attention only, 9216 context, 64 sequences, 3072 batch tokens,
+and `--no-swa-bounded-replay`, then sends three rounds of four chat requests.
+Each round requires non-empty answers; this is a liveness/plumbing watch, not an
+accuracy oracle.
+
+The case requires the plugin branch carrying the V4.1 registration (#693) and an
+official/MXFP checkpoint:
+
+```bash
+export AFD_E2E_BACKEND=npu
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4.1-Flash
+AFD_E2E_DEVICES=0,1,2,3,4,5,6,7 python -m pytest -q -s \
+  tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py
+```
+
+Defaults: API port `19380`, AFD port `6456`, startup timeout `1800s` (override
+via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
 
 ## DSV4 Flash DSpark core cases (local A3)

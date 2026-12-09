@@ -222,6 +222,7 @@ class Case:
     common_vllm_args: tuple[str, ...] = ()
     worker_extension: str | None = None
     worker_environment: tuple[tuple[str, str], ...] = ()
+    require_graceful_shutdown: bool = False
 
     def __post_init__(self) -> None:
         if not self.id or not self.phases:

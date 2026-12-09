@@ -61,6 +61,7 @@ CONNECTOR_PROTOCOLS = (
     ("gpu", "DeepEPM2NAFDConnector", ("ffn", "attention")),
     ("npu", "CAMP2pAFDConnector", ("ffn", "attention")),
     ("npu", "CAMAsyncAFDConnector", ("attention", "ffn")),
+    ("npu", "CAMAsyncMegaAFDConnector", ("attention", "ffn")),
 )
 DEPLOYMENT_ARGUMENTS = frozenset(
     (
@@ -227,7 +228,7 @@ class ResolvedDeployment:
             "num_attention_ranks": profile.attention.rank_count,
             "num_ffn_ranks": profile.ffn.rank_count,
         }
-        if profile.connector == "CAMAsyncAFDConnector":
+        if profile.connector in ("CAMAsyncAFDConnector", "CAMAsyncMegaAFDConnector"):
             afd["async"] = True
         if profile.compute_gate_on_attention:
             afd["compute_gate_on_attention"] = True

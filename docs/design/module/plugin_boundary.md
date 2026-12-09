@@ -164,9 +164,10 @@ CAM async Mega always use the NPU worker family.
 
 CUDA and Ascend require ModelRunnerV2. Role workers apply an additional
 CPU-safe deployment validator before
-communication resources are created. Both roles must use PP/PCP/DCP size 1,
-role ranks equal to DP x TP, static EP, and a registered AFD model; elastic EP
-and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
+communication resources are created. Both roles require PP and DCP size 1,
+role ranks equal to DP x TP x PCP, static EP, and a registered AFD model.
+PCP greater than 1 is supported only on text-only DeepSeek V4.1 Async Mega
+Attention. Elastic EP and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
 `DeepEPM2NAFDConnector`, with connector-specific gate and topology rules. When
 DBO or ubatching is enabled, it requires exactly two microbatches.
 See the [runtime matrix](../../support.md#tested-runtime-matrix) for
@@ -208,11 +209,11 @@ device initialization. ModelRunner constructors and the NPU FFN selection
 factory consume that admission; they do not repeat the deployment checklist.
 Standalone runtime harnesses explicitly perform the same applicable admission.
 
-`validation.py` owns common MRV2, PP/CP, role DP x TP, static EP, execution mode
+`validation.py` owns common MRV2, PP/CP, role DP x TP x PCP, static EP, execution mode
 and DBO constraints. NPU Attention normalizes Async CAM DBO; both NPU Workers
 apply the all2all backend correction before common admission and the rules in
 `compat/npu/feature_validation.py`. That module keeps DSV4/DSpark restrictions,
-connector extras, Attention TP matching, expert divisibility and Push/Pull
+connector extras, Attention replica width, expert divisibility and Push/Pull
 envelopes. DBO's threshold guard stays at the mutation point. A model alias or
 DBO normalization does not justify running the entire checklist again when
 the inputs to those rules remain unchanged.

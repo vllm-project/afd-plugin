@@ -12,6 +12,7 @@ worker when ``worker_cls`` was left as ``"auto"``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 import vllm.config.vllm as config_module
@@ -23,6 +24,7 @@ from afd_plugin.compat.vllm import (
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.validation import (
     afd_worker_qualname_for_platform_default,
+    is_v41_mega_attention,
 )
 
 if TYPE_CHECKING:
@@ -124,10 +126,13 @@ def create_engine_config(
 # NPU platform normalization sees the real backend, including cached Ascend
 # config revalidation, so SP graph filtering cannot observe temporary DeepEP.
 # Install Ascend patches before fresh child-process validation, even in eager mode.
+# V4.1 Mega Attention validates Engram against a single-batch config. For eager
+# text-only DBO it filters the native PCP and multimodal DBO rejection reasons.
 # Expansion exception: upstream VllmConfig.__post_init__ is a large validation
-# pipeline; keep narrow original-function delegation so this patch only owns
-# the AFD backend validation bypass.
-# Removal plan: remove when vLLM accepts connector-owned ubatching.
+# pipeline; delegate to it with the overrides scoped to this validation call.
+# Removal plan: remove the backend bypass when vLLM accepts connector-owned
+# ubatching, and the V4.1 overrides when upstream validates Engram and text-only
+# PCP with DBO natively.
 # Signature: matches upstream; no added parameters.
 def __post_init__(self):
     """Verify configs are valid & consistent with each other."""
@@ -136,6 +141,59 @@ def __post_init__(self):
     # ### PATCH START: AFD child-process Ascend config ordering
     is_afd_npu = _apply_afd_npu_config_patches(self)
     # ### PATCH END: AFD child-process Ascend config ordering
+
+    # ### PATCH START: V4.1 Mega Engram and text-only DBO revalidation
+    with ExitStack() as stack:
+        if (
+            is_afd_npu
+            and self.parallel_config.use_ubatching
+            and is_v41_mega_attention(self, parse_optional_afd_config(self))
+        ):
+            from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+
+            def resolve_engram():
+                from vllm.config import EngramConfig
+
+                child = v41_single_batch_config(self)
+                # Ascend supplies this default later via a class-level call.
+                if child.engram_config is None and getattr(
+                    child.model_config.hf_text_config, "engram_layer_ids", None
+                ):
+                    child.engram_config = EngramConfig()
+                type(self)._resolve_and_verify_engram_config(child)
+                self.engram_config = child.engram_config
+
+            self._resolve_and_verify_engram_config = resolve_engram
+            stack.callback(delattr, self, "_resolve_and_verify_engram_config")
+
+            # AFD partitions each microbatch across PCP ranks. Upstream also
+            # checks for the vision tower even when all image inputs are disabled.
+            model = self.model_config
+            mm = model.multimodal_config
+            text_only = mm is None or (
+                mm.get_limit_per_prompt("image") == 0 and not mm.enable_mm_embeds
+            )
+            if model.enforce_eager and text_only and not model.is_encoder_decoder:
+                native_dbo_checks = self._get_dbo_unsupported_features
+
+                def get_dbo_unsupported_features() -> list[str]:
+                    supported = (
+                        "dual batch overlap with prefill context parallelism",
+                        "dual batch overlap with multimodal models",
+                    )
+                    return [
+                        reason
+                        for reason in native_dbo_checks()
+                        if reason not in supported
+                    ]
+
+                self._get_dbo_unsupported_features = get_dbo_unsupported_features
+                stack.callback(delattr, self, "_get_dbo_unsupported_features")
+        return _validate_backend(self, is_afd_npu)
+    # ### PATCH END: V4.1 Mega Engram and text-only DBO revalidation
+
+
+def _validate_backend(self, is_afd_npu):
     if not _should_relax_vllm_config_backend(self):
         return _original_vllm_config_post_init(self)
 

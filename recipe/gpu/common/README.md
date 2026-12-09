@@ -39,7 +39,7 @@ afd_colocation_serve "$@"
 | `LAYOUT` | Default placement; see [Layout](#layout). |
 | `MODEL_PATH` | Default weights directory or HF id. |
 | `MODE` | `graph` (`FULL_DECODE_ONLY` CUDA graphs of `CUDAGRAPH_CAPTURE_SIZES`, the largest being the maximum capture size) or `eager` (`--enforce-eager`). |
-| `SERVE_ARGS` | Array of model and tuning flags passed to both roles (DBO, `--enable-ep-weight-filter`, batch limits, dtype, ...). |
+| `SERVE_ARGS` | Array of model and tuning flags passed to both roles (DBO, `--enable-ep-weight-filter`, batch limits, dtype, ...); the FFN service gets them without the request shaping (see [FFN launch](#ffn-launch)). |
 | `CONNECTOR_CONFIG` | Optional `connector_extra_config` members, for example `'"payload_format": "fp8_block128_fp32"'`. |
 
 The launcher always adds `--enable-expert-parallel`, `--trust-remote-code`,
@@ -122,10 +122,19 @@ the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
 checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
 another connector or `FFN_TP` other than 1 stops with an error.
 
-The service takes the same engine flags as `vllm serve`; `torchrun` places its
-ranks, and each rank serves `/status`, `/ready` and `/health` on
-`127.0.0.1`, port `18001` plus its local rank. To stop it cleanly,
-`POST /stop` to every FFN rank from its pod, then stop Attention. Under `faas` the launcher gives Attention `--shutdown-timeout 10`
+The service takes the same engine flags as `vllm serve`, except Attention's
+request shaping: it plans every step and graph capture from Attention's
+control payloads. As in the E2E harness, the launcher drops `--max-num-seqs`,
+`--max-num-batched-tokens` and `--max-model-len` from `SERVE_ARGS`,
+`VLLM_ARGS` and the command line, and leaves out the recipe's capture sizes
+(`CUDAGRAPH_CAPTURE_SIZES`). Everything else reaches the service as given,
+`FFN_ARGS` included. A capture size passed in `VLLM_ARGS` reaches it too, and
+the service ignores it.
+
+`torchrun` places the service's ranks, and each rank serves `/status`,
+`/ready` and `/health` on `127.0.0.1`, port `18001` plus its local rank. To
+stop it cleanly, `POST /stop` to every FFN rank from its pod, then stop
+Attention. Under `faas` the launcher gives Attention `--shutdown-timeout 10`
 so its workers can release the DeepEP lanes with the FFN.
 
 ## Running directly

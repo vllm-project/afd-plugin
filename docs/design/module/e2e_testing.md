@@ -32,6 +32,8 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
+  - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/mega_cases.py"
   - "tests/e2e/test_runner.py"
   - "tests/e2e/test_deploy_dsv4_flash_async_skill.py"
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
@@ -42,6 +44,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_dspark_graph_checker.py"
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -78,7 +81,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-65 existing definitions: 53 CUDA and 12 NPU. Stable node IDs and the 16
+66 existing definitions: 53 CUDA and 13 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -91,6 +94,11 @@ comparison sequence-budget override. Presets select neither model IDs nor
 scenarios and own no workload, threshold, evidence or cleanup requirements.
 DSV4's specialized deployment configuration remains model-local. Shared
 configuration does not generate a common scenario matrix across all models.
+The DSV4.1 manual watch uses the same Case path for the 4A4F synchronous
+CAMP2P deployment: three rounds of four chat requests exercise repeated
+generation, with Engram only on Attention. It is a liveness/plumbing and
+lifecycle gate, not an accuracy or graph-replay qualification, and it is not
+one of the 16 CI selections.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
@@ -326,6 +334,13 @@ produces incorrect concurrent answers. A3 answer correctness remains
 unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
 the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 The async case retains its exact-answer check.
+
+`afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
+watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
+Engram only on Attention, and a full-decode graph launch. It sends three rounds
+of four chat requests and verifies repeated non-empty answers, service liveness,
+and strict cleanup. It does not check answer correctness or qualify graph
+replay, and it is outside the four-device PR gate and the 16 CI selections.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
