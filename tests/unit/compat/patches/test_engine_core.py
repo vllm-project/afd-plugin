@@ -347,6 +347,7 @@ def _config(role: str, *, async_dp: bool = False):
         model_config=model_config,
         speculative_config=None,
         ec_transfer_config=None,
+        kv_transfer_config=None,
         max_concurrent_batches=1,
         compilation_config=SimpleNamespace(
             compilation_time=0.0,

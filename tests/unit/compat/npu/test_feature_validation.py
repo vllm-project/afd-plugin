@@ -164,16 +164,23 @@ def v41_full_candidate():
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
-@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize(
+    ("dp_size", "rank", "routed_experts"),
+    [(2, 0, 128), (2, 1, 128), (4, 0, 384), (4, 3, 384)],
+)
 def test_ep_full_candidate_preserves_native_dp_and_a_owned_engram(
-    monkeypatch, v41_full_candidate, role, rank
+    monkeypatch, v41_full_candidate, role, dp_size, rank, routed_experts
 ):
-    source = configure_hccl_ep(v41_full_candidate(role=role), dp_rank=rank)
+    source = configure_hccl_ep(
+        v41_full_candidate(role=role), dp_size=dp_size, dp_rank=rank
+    )
+    source.model_config.hf_text_config.n_routed_experts = routed_experts
     original = deepcopy(source)
     config = get_npu_ffn_config(source) if role == "ffn" else source
     monkeypatch.setenv("AFD_DSV41_FULL_QUALIFICATION", "1")
     fail_if_unsupported_npu_afd_features(config)
     assert source == original
+    assert config.parallel_config.data_parallel_size == dp_size
     assert config.parallel_config.data_parallel_rank == rank
     assert config.parallel_config.enable_expert_parallel
     assert (
@@ -183,6 +190,16 @@ def test_ep_full_candidate_preserves_native_dp_and_a_owned_engram(
             config.engram_config.cpu_offload and config.engram_config.dp_shared_memory
         )
     )
+
+
+def test_ep_full_candidate_rejects_uneven_expert_shards(
+    monkeypatch, v41_full_candidate
+):
+    config = configure_hccl_ep(v41_full_candidate(), dp_size=3)
+    config.model_config.hf_text_config.n_routed_experts = 128
+    monkeypatch.setenv("AFD_DSV41_FULL_QUALIFICATION", "1")
+    with pytest.raises(ValueError, match="routed experts must divide evenly"):
+        fail_if_unsupported_npu_afd_features(config)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])

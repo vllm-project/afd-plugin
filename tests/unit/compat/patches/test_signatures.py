@@ -33,6 +33,14 @@ import pytest
         "attention-profile",
         "attention-shutdown",
         "dspark-pd-sampling",
+        "native-dspark-pd-moe-key",
+        "native-dspark-pd-worker-init_device",
+        "native-dspark-pd-worker-shutdown",
+        "native-dspark-pd-runner-load_model",
+        "native-dspark-pd-runner-_dummy_run",
+        "native-dspark-pd-runner-initialize_kv_cache",
+        "native-dspark-pd-runner-execute_model",
+        "native-dspark-pd-runner-sample_tokens",
         "npu-model-loader",
         "npu-dspark-weight-sharing",
         "npu-kv-zeroing",
@@ -325,12 +333,17 @@ def test_scoped_patch_preserves_upstream_signature(hook):  # long-test: shared t
 
         from afd_plugin.v1.worker.npu.hccl_v41_execution import HcclV41Execution
         from tests.unit.fakes.deepseek_v41 import ParentEngramState
+        from tests.unit.fakes.vllm_config import npu_vllm_config
 
         target = object.__new__(UBatchRunner)
         # Keep a stable bound-method alias so restoration can use the table's
         # identity assertion as well as its exact signature comparison.
         target.prepare = target.prepare
-        owner = SimpleNamespace(model_state=ParentEngramState({}), ubatch_runner=target)
+        owner = SimpleNamespace(
+            model_state=ParentEngramState({}),
+            ubatch_runner=target,
+            vllm_config=npu_vllm_config(connector="P2pHcclAFDConnector"),
+        )
         symbol = "prepare"
         scope = HcclV41Execution(
             owner,
@@ -446,6 +459,35 @@ def test_scoped_patch_preserves_upstream_signature(hook):  # long-test: shared t
             "_init_kv_zero_meta",
         )
         scope = patch.object(target, symbol, replacement)
+    elif hook == "native-dspark-pd-moe-key":
+        pytest.importorskip("torch_npu")
+        pytest.importorskip("vllm_ascend")
+        from vllm_ascend.ops.fused_moe import moe_comm_method
+
+        from afd_plugin.v1.worker.npu.dsv41_native_worker import (
+            _use_dspark_moe_config_key,
+        )
+
+        target, symbol = moe_comm_method, "_moe_config_key"
+        scope = _use_dspark_moe_config_key()
+    elif hook.startswith("native-dspark-pd-"):
+        pytest.importorskip("torch_npu")
+        pytest.importorskip("vllm_ascend")
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.worker import NPUWorker
+
+        from afd_plugin.v1.worker.npu.dsv41_native_worker import (
+            DSV41NativeEPDSparkPDProducerWorker,
+            DSV41NativeEPDSparkPDRunner,
+        )
+
+        kind, symbol = hook.removeprefix("native-dspark-pd-").split("-", 1)
+        target, adapter = (
+            (NPUWorker, DSV41NativeEPDSparkPDProducerWorker)
+            if kind == "worker"
+            else (NPUModelRunner, DSV41NativeEPDSparkPDRunner)
+        )
+        scope = patch.object(target, symbol, getattr(adapter, symbol))
     elif hook == "dspark-pd-sampling":
         pytest.importorskip("torch_npu")
         pytest.importorskip("vllm_ascend")

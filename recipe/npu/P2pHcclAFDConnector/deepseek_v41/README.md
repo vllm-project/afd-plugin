@@ -94,12 +94,14 @@ Set `DSV41_MODE` and `DSV41_SPEC_TOKENS` identically in both A/F shells.
 | --- | --- |
 | `eager-u1` | Eager with a single microbatch |
 | `graph-u1` | `FULL_DECODE_ONLY` with a single microbatch |
-| `eager-u2` | DBO with two serial HCCL stages |
-| `graph-u2` | `FULL_DECODE_ONLY` with two serial HCCL stages when the batch admits U2 |
+| `eager-u2` | DBO with two HCCL stages |
+| `graph-u2` | `FULL_DECODE_ONLY` with two HCCL stages when the batch admits U2 |
 
 `DSV41_SPEC_TOKENS` accepts `0` for disabled or a fixed `1`, `2` or `5`.
 DSpark uses eager draft execution and leaves the draft model on Attention.
-The EP recipe uses serial U2 with stream overlap disabled.
+The recipe defaults to serial U2. Set `DSV41_STREAM_OVERLAP=1` on both
+roles of an EP4 U2 run to select the pipeline. Graph/U2 then uses
+`cross_layer_v1`. Use the serial configuration as a correctness control.
 The A5 functional evidence for the development snapshot covers the four
 standalone modes at `N=0`. Verify DSpark and PD combinations on the target
 image and this delivery commit before relying on them. Device utilization,
@@ -151,3 +153,23 @@ curl -fsS http://127.0.0.1:18030/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"dsv41-afd","prompt":"The capital of France is","max_tokens":16,"temperature":0}'
 ```
+
+### Native Prefill and EP2 AFD Decode
+
+Use the same V4.1 checkpoint on P and D, with routed expert counts divisible
+by two. Choose a checkpoint and runtime combination that fits both native P
+workers. For a single-host layout, reserve devices 0–1 for native P, 4–5 for
+D Attention and 6–7 for D FFN. Set `KV_IP` to a reachable local address in
+both environments. Start with `DSV41_SPEC_TOKENS=0`; use the same setting on
+both sides. The DSpark path uses a native P worker with draft KV publication.
+
+```bash
+# Native P, one shell. No FFN process is needed for P.
+DSV41_EP_SIZE=2 DSV41_NATIVE_PREFILL=1 ATTENTION_DEVICES=0,1   bash recipe/npu/P2pHcclAFDConnector/deepseek_v41/afd_prefill.sh
+```
+
+On D, use `DSV41_EP_SIZE=2 DSV41_PD_ROLE=consumer DSV41_MODE=eager-u1`,
+`DSV41_PORT_OFFSET=1000 ATTENTION_DEVICES=4,5 FFN_DEVICES=6,7`, and
+the separate Attention and FFN launch commands above. Use the same proxy
+workflow. Qualify KV handoff, DSpark draft activity, and clean shutdown on
+the deployment image.

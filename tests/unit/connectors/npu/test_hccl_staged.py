@@ -92,11 +92,17 @@ def test_ep_factory_binds_global_world_rank_to_dp_role_and_local_device(
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize("graph", [False, True])
-def test_ep_u2_normal_entry_uses_serial_settings_with_default_environment(
-    runtime, role, graph
+@pytest.mark.parametrize("dp_size,overlap", [(4, True), (4, False), (2, True)])
+def test_ep_u2_normal_entry_selects_overlap_for_dp4_when_configured(
+    runtime, role, graph, dp_size, overlap
 ):
-    configure_hccl_ep(runtime)
+    configure_hccl_ep(runtime, dp_size=dp_size)
     runtime.additional_config["afd"]["role"] = role
+    enabled = dp_size == 4 and overlap
+    order = "cross_layer_v1" if graph and enabled else "stage_serial"
+    runtime.additional_config["afd"]["connector_extra_config"] = {
+        "graph_exchange_order": order
+    }
     runtime.parallel_config.num_ubatches = 2
     runtime.parallel_config.enable_dbo = runtime.parallel_config.use_ubatching = True
     runtime.model_config.enforce_eager = not graph
@@ -104,7 +110,14 @@ def test_ep_u2_normal_entry_uses_serial_settings_with_default_environment(
         CUDAGraphMode.FULL_DECODE_ONLY if graph else CUDAGraphMode.NONE
     )
     settings = HcclOverlapSettings.from_environment(
-        {STAGE_DIAGNOSTICS_ENV: "1", FFN_COMPUTE_SYNC_DIAGNOSTICS_ENV: "1"},
+        {
+            **{
+                name: str(int(overlap))
+                for name in HcclOverlapSettings().effective_settings()
+            },
+            STAGE_DIAGNOSTICS_ENV: "1",
+            FFN_COMPUTE_SYNC_DIAGNOSTICS_ENV: "1",
+        },
         num_stages=2,
     )
     connector = adapter_module.create_npu_runtime_connector(
@@ -119,15 +132,15 @@ def test_ep_u2_normal_entry_uses_serial_settings_with_default_environment(
     assert caps.expert_parallel
     assert caps.max_stages == 2
     assert caps.graph_execution_version == int(graph)
-    assert caps.eager_pipeline_version == 0
-    assert caps.graph_exchange_order == "stage_serial"
+    assert caps.eager_pipeline_version == int(enabled and not graph)
+    assert caps.graph_exchange_order == order
     assert connector.overlap_settings == HcclOverlapSettings(
-        eager_u2_stream_overlap=False,
-        graph_u2_compute_overlap=False,
-        graph_u2_hybrid_dag=False,
-        graph_u2_attention_three_stream=False,
-        graph_u2_ffn_recv_stream=False,
-        graph_u2_ffn_cross_layer=False,
+        eager_u2_stream_overlap=enabled,
+        graph_u2_compute_overlap=enabled,
+        graph_u2_hybrid_dag=enabled,
+        graph_u2_attention_three_stream=enabled,
+        graph_u2_ffn_recv_stream=enabled,
+        graph_u2_ffn_cross_layer=enabled,
         stage_diagnostics=True,
         ffn_compute_sync_diagnostics=True,
     )
@@ -325,6 +338,7 @@ def test_session_configuration_exports_negotiated_identity_and_all_settings(
         "local_device": 0,
         "snapshot_present": True,
         "negotiated.graph_execution_version": int(graph),
+        "negotiated.graph_exchange_order": "stage_serial",
         "negotiated.eager_pipeline_version": int(enabled and not graph),
         "negotiated.native_tp_size": 2,
         "negotiated.attention_size": 2,

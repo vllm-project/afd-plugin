@@ -144,9 +144,10 @@ def validate_deepseek_v41_speculation(vllm_config: VllmConfig) -> None:
     if speculative.rejection_sample_method == "synthetic":
         raise ValueError("V4.1 HCCL DSpark requires real acceptance/rejection")
     parallel = vllm_config.parallel_config
+    afd_config = parse_optional_afd_config(vllm_config)
     ep = (
         parallel.enable_expert_parallel
-        and parse_afd_config(vllm_config).connector == HCCL_P2P_CONNECTOR
+        and (afd_config is None or afd_config.connector == HCCL_P2P_CONNECTOR)
     )
     if ep and (
         speculative.enforce_eager is not True

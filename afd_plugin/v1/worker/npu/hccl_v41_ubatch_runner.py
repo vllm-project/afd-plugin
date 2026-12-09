@@ -100,7 +100,7 @@ class HcclV41UBatchRunner(NPUUBatchRunner):
         transport: HcclStagedTransport,
         graph_owner: HcclV41GraphOwner | None = None,
     ):
-        # ### PATCH START: admit explicit synchronous U2 construction
+        # ### PATCH START: admit staged HCCL U2 construction
         afd_config = parse_afd_config(vllm_config)
         parallel = vllm_config.parallel_config
         if (
@@ -154,14 +154,11 @@ class HcclV41UBatchRunner(NPUUBatchRunner):
                 or parallel.data_parallel_size != capabilities.ffn_size
                 or parallel.data_parallel_rank != transport.role_rank
                 or parallel.rank != 0
-                or capabilities.eager_pipeline_version != 0
                 or capabilities.graph_execution_version != int(graph_owner is not None)
-                or graph_owner is not None
-                and capabilities.graph_exchange_order != "stage_serial"
             ):
                 raise ValueError(
-                    "V4.1 staged HCCL EP requires serial U2 and "
-                    "matching TP1/DP role coordinates"
+                    "V4.1 staged HCCL EP requires matching mode and TP1/DP role "
+                    "coordinates"
                 )
         elif parallel.data_parallel_size != 1 or parallel.data_parallel_rank != 0:
             raise ValueError("V4.1 staged HCCL construction requires DP1 rank zero")
@@ -195,7 +192,7 @@ class HcclV41UBatchRunner(NPUUBatchRunner):
         if not ep and parallel.rank != transport.role_rank:
             raise ValueError("V4.1 staged HCCL native rank does not match role_rank")
         self.transport = transport
-        # ### PATCH END: admit explicit synchronous U2 construction
+        # ### PATCH END: admit staged HCCL U2 construction
         super().__init__(
             vllm_config,
             device,

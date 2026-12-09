@@ -422,6 +422,12 @@ class HcclV41GraphService:
                 aclgraph_runtime_mode=CUDAGraphMode.FULL,
                 input_ids=ids,
             ) as context:
+                if bank.capabilities.expert_parallel and len(bank.stage_rows) > 1:
+                    # Ascend's context hook rewrites a shared reserved MC2
+                    # mask. Snapshot this stage before constructing the next.
+                    mask = context.additional_kwargs.get("mc2_mask")
+                    if mask is not None:
+                        context.additional_kwargs["mc2_mask"] = mask.clone()
                 # Like native ModelWithContext, this flag belongs to the
                 # selected context, never a process-global phase variable.
                 _EXTRA_CTX.capturing = decision.phase == "capture"

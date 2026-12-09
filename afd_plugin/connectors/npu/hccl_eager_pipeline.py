@@ -26,7 +26,6 @@ from afd_plugin.connectors.npu.hccl_diagnostics import (
     HcclStageDiagnosticRun,
 )
 from afd_plugin.connectors.npu.hccl_transport import HcclLayerInputs
-from afd_plugin.distributed.hccl_plan import PAIRED_NATIVE_TP_SIZES
 
 if TYPE_CHECKING:
     from afd_plugin.connectors.npu.hccl_staged_transport import HcclStagedTransport
@@ -75,13 +74,10 @@ def validate_eager_topology(transport: HcclStagedTransport) -> None:
     """Config/DP/PP/CP/SP eligibility remains the caller's separate obligation."""
     caps = transport.negotiated_capabilities
     caps.validate()
-    if not (
-        caps.attention_size == caps.ffn_size == caps.native_tp_size
-        and caps.native_tp_size in PAIRED_NATIVE_TP_SIZES
-        and caps.max_stages == 2
-    ):
+    if not caps.supports_u2_overlap:
         raise ValueError(
-            "eager pipeline requires paired native TP1/TP2/TP4 and U2 capacity"
+            "eager pipeline requires U2 with paired native TP1/TP2/TP4 "
+            "or symmetric TP1/DP4/EP4"
         )
 
 
@@ -108,8 +104,9 @@ class HcclEagerPipeline:
             raise RuntimeError("eager pipeline requires an accepted target U2 parent")
         if plan.graph_execution is not None and plan.graph_execution.phase != "eager":
             raise RuntimeError("eager pipeline cannot execute a graph phase")
-        plan.validate(transport.negotiated_capabilities)
-        if any(
+        caps = transport.negotiated_capabilities
+        plan.validate(caps)
+        if not caps.expert_parallel and any(
             len(set(stage.attention_valid_tokens)) != 1
             or len(set(stage.attention_padded_tokens)) != 1
             for stage in plan.stages
@@ -555,6 +552,10 @@ class HcclEagerPipeline:
         try:
             with use_npu_current_stream(producer_stream):
                 self._retain((output, *retain), producer_stream)
+                # A native MoE workspace may be reused by the next compute.
+                # Publish the stage-owned copy before either stream proceeds.
+                slot.output.record_stream(producer_stream)
+                slot.output.copy_(output)
                 produced = torch.npu.Event()
                 produced.record(producer_stream)
             slot.events.append(produced)
@@ -564,7 +565,6 @@ class HcclEagerPipeline:
             with use_npu_current_stream(self.send_stream):
                 produced.wait(self.send_stream)
                 self._retain(slot.tensors, self.send_stream)
-                slot.output.copy_(output)
                 peer = self.plan.stages[ticket.stage_idx].for_ffn(
                     self.transport.role_rank
                 )[0]

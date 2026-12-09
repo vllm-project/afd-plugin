@@ -542,11 +542,15 @@ class AFDMooncakeConnectorScheduler(MooncakeConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # ### PATCH START: request-owned DSpark declarations
         self._dspark_enabled = uses_deepseek_v41_dspark_pd(vllm_config)
-        self._dspark_schema = (
-            draft_schema_digest(vllm_config, kv_cache_config)
-            if self._dspark_enabled
-            else None
-        )
+        self._dspark_schema = None
+        if self._dspark_enabled:
+            # EngineCore attests the worker configs before the scheduler
+            # reduces uniform groups to a representative spec.
+            self._dspark_schema = getattr(
+                kv_cache_config, "afd_dspark_schema_digest", None
+            )
+            if self._dspark_schema is None:
+                self._dspark_schema = draft_schema_digest(vllm_config, kv_cache_config)
         self._dspark_original: dict[str, tuple[int, str, str]] = {}
         self._dspark_sources: dict[str, DsparkPdSourceRequest] = {}
         self._dspark_allocations: dict[str, KVCacheBlocks] = {}
@@ -691,6 +695,7 @@ class AFDMooncakeConnectorScheduler(MooncakeConnectorScheduler):
 
     # Native 7e37e29a:1630-1656, exact signature. Delegate the unchanged native
     # batch construction and add typed P/D records to the resulting metadata.
+    # The first D step consumes the uncomputed prompt tail before drafting.
     # Delegation exception: preserve the complete native receive/send batch.
     # Remove when native transports typed ready/cancel generations itself.
     def build_connector_meta(
@@ -710,6 +715,26 @@ class AFDMooncakeConnectorScheduler(MooncakeConnectorScheduler):
                 self._dspark_failed = True
                 raise RuntimeError("DSpark PD does not resume a preempted source")
         # ### PATCH END: preemption invalidates the in-progress projection
+        # ### PATCH START: execute the verified remote prompt tail first
+        for request in scheduler_output.scheduled_new_reqs:
+            request_id = request.req_id
+            source = self._dspark_remote_sources.get(request_id)
+            if (
+                source is None
+                or request.num_computed_tokens != source.computed_prefix_tokens
+            ):
+                continue
+            drafts = scheduler_output.scheduled_spec_decode_tokens.get(request_id)
+            if (
+                drafts
+                # Native schedule uses -1 for a slot with no draft proposal.
+                and all(token == -1 for token in drafts)
+                and scheduler_output.num_scheduled_tokens[request_id] == 1 + len(drafts)
+            ):
+                scheduler_output.scheduled_spec_decode_tokens.pop(request_id)
+                scheduler_output.num_scheduled_tokens[request_id] = 1
+                scheduler_output.total_num_scheduled_tokens -= len(drafts)
+        # ### PATCH END: execute the verified remote prompt tail first
         native = super().build_connector_meta(scheduler_output)
         if not self._dspark_enabled:
             return native

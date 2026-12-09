@@ -32,8 +32,8 @@ from tests.unit.fakes.npu_stream import HostStream
 
 
 class EagerFFNContractModel(StagedFFNContractModel):
-    def __init__(self, context, plan, role_rank, runtime):
-        super().__init__(context, plan, role_rank)
+    def __init__(self, context, plan, role_rank, runtime, *, expert_parallel=False):
+        super().__init__(context, plan, role_rank, expert_parallel=expert_parallel)
         self.runtime = runtime
         self.observations = []
         self.layers = plan.layer_indices
@@ -76,23 +76,31 @@ def make_ffn_eager_case(
     tp=1,
     role_rank=0,
     open_parent=True,
+    ep_stages=(),
 ):
     pair = make_eager_pair(
-        monkeypatch, owner_module, transport_module, rows=rows, valid=valid, tp=tp
+        monkeypatch,
+        owner_module,
+        transport_module,
+        rows=rows,
+        valid=valid,
+        tp=tp,
+        ep_stages=ep_stages,
     )
+    role_size = pair.caps.ffn_size
     if role_rank:
         pair.ffn = ScriptedStagedControlPeer(
             "ffn",
             role_rank,
             pair.caps,
             {
-                tp: [
+                role_size: [
                     HcclPlanMessage("FORWARD", plan=pair.plan),
                     HcclPlanMessage(
                         "ACCEPT",
                         transaction_id=pair.plan.transaction_id,
                         plan_digest=pair.plan.digest,
-                        world_rank=tp,
+                        world_rank=role_size,
                     ),
                     HcclPlanMessage(
                         "COMPLETE",
@@ -104,8 +112,16 @@ def make_ffn_eager_case(
         )
         pair.ffn.data_groups = [EagerHostGroup(i, role_rank) for i in range(2)]
         pair.ffn.control_group = "host-control"
-    if open_parent:
+    if open_parent and not ep_stages:
         _, owner = open_eager_pair(pair)
+    elif open_parent:
+        pair.ffn.warmup_eager_pipeline(parent_stream=pair.runtime.parent)
+        assert pair.ffn.receive_forward() == pair.plan
+        owner = pair.ffn.open_eager_pipeline(
+            parent_stream=pair.runtime.parent,
+            send_stream=pair.runtime.send,
+            receive_stream=pair.runtime.receive,
+        )
     else:
         # This fixture covers the runner's receive/open boundary. Session
         # construction/prepare is separately tested with indexed host streams.
@@ -121,8 +137,16 @@ def make_ffn_eager_case(
             pair.runtime.receive,
         )
         owner._initialized = True
-    staged = make_staged_ffn_case(runner_type, pair.plan, role_rank=role_rank)
-    model = EagerFFNContractModel(staged.context, pair.plan, role_rank, pair.runtime)
+    staged = make_staged_ffn_case(
+        runner_type, pair.plan, role_rank=role_rank, expert_parallel=bool(ep_stages)
+    )
+    model = EagerFFNContractModel(
+        staged.context,
+        pair.plan,
+        role_rank,
+        pair.runtime,
+        expert_parallel=bool(ep_stages),
+    )
     staged.runner.model = model
     if not open_parent:
         staged.runner.hccl_v41_eager_session = owner
@@ -142,14 +166,13 @@ def make_ffn_eager_case(
     inputs = {}
     for layer in pair.plan.layer_indices:
         for stage in pair.plan.stages:
-            count = stage.attention_padded_tokens[role_rank]
+            peer = stage.for_ffn(role_rank)[0]
+            count = peer.padded_tokens
             if not count:
                 continue
-            payload = eager_payload(
-                count, valid=stage.attention_valid_tokens[role_rank]
-            )
+            payload = eager_payload(count, valid=peer.valid_tokens)
             inputs[layer, stage.stage_idx] = payload
-            group = EagerHostGroup(stage.stage_idx, tp + role_rank)
+            group = EagerHostGroup(stage.stage_idx, peer.attention_world_rank)
             for tensor in payload:
                 pair.backend.isend(tensor, group=group, group_dst=role_rank)
     return SimpleNamespace(

@@ -79,8 +79,12 @@ class HcclStagedAFDConnector(AFDConnectorBase):
         if overlap_settings is not None:
             if not isinstance(overlap_settings, HcclOverlapSettings):
                 raise ValueError("staged HCCL requires immutable overlap settings")
-            if caps.expert_parallel and caps.max_stages == MAX_HCCL_STAGES:
-                # Both native roles consume this snapshot and enter EP in stage order.
+            if (
+                caps.expert_parallel
+                and caps.max_stages == MAX_HCCL_STAGES
+                and not caps.supports_u2_overlap
+            ):
+                # Other EP widths keep their existing serial U2 schedule.
                 overlap_settings = replace(
                     overlap_settings,
                     eager_u2_stream_overlap=False,
@@ -151,6 +155,7 @@ class HcclStagedAFDConnector(AFDConnectorBase):
             "local_device": transport.local_device,
             "snapshot_present": self.overlap_settings is not None,
             "negotiated.graph_execution_version": caps.graph_execution_version,
+            "negotiated.graph_exchange_order": caps.graph_exchange_order,
             "negotiated.eager_pipeline_version": caps.eager_pipeline_version,
             "negotiated.native_tp_size": caps.native_tp_size,
             "negotiated.attention_size": caps.attention_size,

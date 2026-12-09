@@ -31,6 +31,7 @@ HCCL_PLAN_PROTOCOL_VERSION = 3
 # Paired roles preserve the native TP coordinate: A[tp + r] <-> F[r].
 # TP4 uses the same per-coordinate packets; native MoE owns its TP reduction.
 PAIRED_NATIVE_TP_SIZES = (1, 2, 4)
+EP_U2_OVERLAP_ROLE_SIZE = 4
 EP_TARGET_QUERY_LENGTHS = (1, *(steps + 1 for steps in DSV41_HCCL_DSPARK_STEPS))
 MAX_ROLE_RANKS = 1_024
 MAX_CONTROL_MESSAGE_BYTES = 65_536
@@ -111,8 +112,23 @@ class HcclPlanCapabilities:
     target_query_len: int = 1
     # Select a session family; this is not a downgradeable support flag.
     eager_pipeline_version: int = 0
-    # Native TP1/DP/EP is a separate, peer-agreed eager/U1 session family.
+    # Native TP1/DP/EP is a separate, peer-agreed session family.
     expert_parallel: bool = False
+
+    @property
+    def supports_u2_overlap(self) -> bool:
+        """Return whether this topology has a U2 overlap schedule."""
+        if self.max_stages != MAX_HCCL_STAGES:
+            return False
+        if self.expert_parallel:
+            return (
+                self.native_tp_size == 1
+                and self.attention_size == self.ffn_size == EP_U2_OVERLAP_ROLE_SIZE
+            )
+        return (
+            self.attention_size == self.ffn_size == self.native_tp_size
+            and self.native_tp_size in PAIRED_NATIVE_TP_SIZES
+        )
 
     def validate(self) -> None:
         _integer("hidden_size", self.hidden_size, minimum=1)
@@ -141,22 +157,18 @@ class HcclPlanCapabilities:
             self.native_tp_size == 1
             and self.attention_size == self.ffn_size
             and self.local_counts_version == 1
-            and self.eager_pipeline_version == 0
             and self.target_query_len in EP_TARGET_QUERY_LENGTHS
         ):
             raise ValueError(
                 "expert_parallel requires symmetric TP1/DP roles, local counts v1 "
-                "and U1/U2 without eager pipeline execution, with Q=1/2/3/6"
+                "and U1/U2 with Q=1/2/3/6"
             )
         if self.eager_pipeline_version == 1 and not (
-            self.graph_execution_version == 0
-            and self.max_stages == MAX_HCCL_STAGES
-            and self.attention_size == self.ffn_size == self.native_tp_size
-            and self.native_tp_size in PAIRED_NATIVE_TP_SIZES
+            self.graph_execution_version == 0 and self.supports_u2_overlap
         ):
             raise ValueError(
                 "eager_pipeline_version=1 requires Graph v0, U2 "
-                "and paired native TP1/TP2/TP4"
+                "and either paired native TP1/TP2/TP4 or symmetric TP1/DP4/EP4"
             )
         if self.target_query_len > 1 and not (
             self.local_counts_version == self.graph_execution_version == 1
@@ -183,14 +195,11 @@ class HcclPlanCapabilities:
                 "graph_exchange_order must be stage_serial, bulk_v1 or cross_layer_v1"
             )
         if self.graph_exchange_order != "stage_serial" and (
-            self.graph_execution_version != 1
-            or self.max_stages != 2
-            or self.expert_parallel
-            or self.native_tp_size not in PAIRED_NATIVE_TP_SIZES
+            self.graph_execution_version != 1 or not self.supports_u2_overlap
         ):
             raise ValueError(
                 f"{self.graph_exchange_order} requires Graph v1, U2 "
-                "and paired TP1/TP2/TP4"
+                "and either paired native TP1/TP2/TP4 or symmetric TP1/DP4/EP4"
             )
         if (
             self.local_counts_version == 1

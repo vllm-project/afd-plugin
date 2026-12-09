@@ -4,7 +4,7 @@
 
 Session construction, matched communicator warmup, stream allocation, request
 selection and worker shutdown belong to the caller. Native MoE owns shared
-experts and TP reduction; this consumer adds neither a reduction nor a mask.
+experts and TP/EP communication. Each rank preserves layer-major MoE order.
 Failure retains the owner and its storage for external session supervision.
 """
 
@@ -20,7 +20,6 @@ from afd_plugin.connectors.metadata import AFDForwardContextMetadata
 from afd_plugin.connectors.npu.hccl_diagnostics import HcclStageDiagnosticRun
 from afd_plugin.connectors.npu.hccl_eager_pipeline import HcclEagerPipeline
 from afd_plugin.connectors.npu.hccl_staged_transport import HcclStagedTransport
-from afd_plugin.distributed.hccl_plan import PAIRED_NATIVE_TP_SIZES
 from afd_plugin.v1.worker.ffn_metadata import _set_moe_layer_index
 
 if TYPE_CHECKING:
@@ -91,25 +90,21 @@ def execute_hccl_v41_eager_parent(
                 )
             parallel = runner.vllm_config.parallel_config
             caps = transport.negotiated_capabilities
+            ep = caps.expert_parallel
             if (
-                parallel.data_parallel_size != 1
-                or parallel.data_parallel_rank != 0
+                parallel.enable_expert_parallel != ep
+                or parallel.data_parallel_size != (caps.ffn_size if ep else 1)
+                or parallel.data_parallel_rank != (transport.role_rank if ep else 0)
                 or parallel.pipeline_parallel_size != 1
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.decode_context_parallel_size != 1
                 or parallel.use_sequence_parallel_moe
-                or parallel.tensor_parallel_size not in PAIRED_NATIVE_TP_SIZES
-                or not (
-                    caps.attention_size
-                    == caps.ffn_size
-                    == caps.native_tp_size
-                    == parallel.tensor_parallel_size
-                )
-                or parallel.rank != transport.role_rank
+                or parallel.tensor_parallel_size != caps.native_tp_size
+                or parallel.rank != (0 if ep else transport.role_rank)
             ):
                 raise ValueError(
-                    "eager FFN requires paired native TP1/TP2/TP4, matching rank, "
-                    "DP1/PP1/CP1 and non-SP"
+                    "eager FFN requires paired native TP1/TP2/TP4 or TP1/DP4/EP4, "
+                    "matching rank, PP1/CP1 and non-SP"
                 )
             plan.validate(caps)
             if not any(any(stage.attention_padded_tokens) for stage in plan.stages):
@@ -122,6 +117,18 @@ def execute_hccl_v41_eager_parent(
                 raise ValueError(
                     "eager FFN requires the complete native MoE layer layout"
                 )
+            dp_token_counts = tuple(
+                torch.tensor(
+                    stage.ffn_padded_tokens
+                    if ep
+                    else (stage.ffn_padded_tokens[transport.role_rank],),
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+                for stage in plan.stages
+            )
+            # All F ranks issue native MoE on one compute stream in this exact
+            # order. Only a globally empty stage skips EP, never an idle rank.
             for layer_idx in plan.layer_indices:
                 for stage in plan.stages:
                     if not any(stage.attention_padded_tokens):
@@ -148,7 +155,7 @@ def execute_hccl_v41_eager_parent(
                             afd_metadata=metadata,
                             model_instance=model,
                             num_tokens=rows,
-                            num_tokens_across_dp=torch.tensor([rows]),
+                            num_tokens_across_dp=dp_token_counts[stage.stage_idx],
                             in_profile_run=False,
                             input_ids=payload.input_ids,
                         ) as forward_context,

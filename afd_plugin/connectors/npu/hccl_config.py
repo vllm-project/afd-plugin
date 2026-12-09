@@ -269,14 +269,14 @@ def _validate_hccl_runtime(
 
     parallel = vllm_config.parallel_config
     ep = staged and parallel.enable_expert_parallel
-    ep_serial_u2 = parallel.use_ubatching and parallel.num_ubatches == MAX_HCCL_STAGES
+    ep_u2 = parallel.use_ubatching and parallel.num_ubatches == MAX_HCCL_STAGES
     if ep and (
         parallel.tensor_parallel_size != 1
         or parallel.data_parallel_size != role_size
         or parallel.data_parallel_rank != role_rank
         or parallel.rank != 0
         or (
-            not ep_serial_u2
+            not ep_u2
             and (
                 parallel.enable_dbo
                 or parallel.use_ubatching
@@ -286,7 +286,7 @@ def _validate_hccl_runtime(
     ):
         raise ValueError(
             "HCCL EP requires TP1, DP equal to role size, matching DP rank "
-            "and either U1 or serial U2"
+            "and either U1 or U2"
         )
     if type(
         parallel.tensor_parallel_size

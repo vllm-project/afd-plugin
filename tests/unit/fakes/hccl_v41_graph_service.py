@@ -44,6 +44,8 @@ class GraphServiceAPI:
         self.events, self.graphs = events, []
         self.body_flags = []
         self.body_dp_counts = []
+        self.body_mc2_masks = []
+        self.mc2_mask = None
         self.capturing = False
         self.fail_capture = self.fail_replay = self.fail_body = self.fail_sync = False
 
@@ -84,6 +86,11 @@ class GraphServiceAPI:
             },
         )
         context.input_ids = kwargs["input_ids"]
+        if self.mc2_mask is not None:
+            rows = kwargs["num_tokens"]
+            self.mc2_mask[:rows] = True
+            self.mc2_mask[rows:] = False
+            context.additional_kwargs["mc2_mask"] = self.mc2_mask[:rows]
         with override_forward_context(context):
             yield context
 
@@ -203,6 +210,10 @@ class ServiceGraphBody:
                 self.api.body_dp_counts.append(
                     context.additional_kwargs["num_tokens_across_dp"].tolist()
                 )
+                if self.api.mc2_mask is not None:
+                    self.api.body_mc2_masks.append(
+                        context.additional_kwargs["mc2_mask"].tolist()
+                    )
 
 
 @dataclass(frozen=True)

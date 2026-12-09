@@ -196,6 +196,7 @@ def v41_eager_qualification_config(
     config.model_config.quantization = "deepseek_v4_fp8"
     config.model_config.max_model_len = 1024
     config.model_config.hf_config.num_hidden_layers = 40
+    config.model_config.hf_text_config.n_routed_experts = 384
     config.quant_config = SimpleNamespace(get_name=lambda: "deepseek_v4_fp8")
     config.load_config = SimpleNamespace(load_format="safetensors")
     config.scheduler_config.max_num_seqs = 1

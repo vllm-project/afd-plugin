@@ -82,6 +82,28 @@ def test_ep_ffn_graph_capture_uses_every_dp_rank_even_with_no_valid_rows(monkeyp
     assert "capture-exit" in case.events
 
 
+def test_ep_cross_layer_draft_target_keeps_stage_specific_native_context(monkeypatch):
+    case = make_graph_service_case(
+        service_module,
+        monkeypatch,
+        rows=(12, 6),
+        target_query_len=6,
+        expert_parallel_size=4,
+        role_rank=3,
+        exchange_order="cross_layer_v1",
+        overlap_settings=HcclOverlapSettings(),
+    )
+    case.api.mc2_mask = torch.empty(12, dtype=torch.bool)
+    for phase in ("capture", "replay"):
+        case.transport.queue_parent(phase, identifier=phase, valid=(0, 0))
+        assert case.service.execute_step()
+
+    assert case.api.body_dp_counts == [[12] * 4, [6] * 4]
+    assert case.api.body_mc2_masks == [[True] * 12, [True] * 6]
+    assert case.events.count("tensor-body") == 1
+    assert "graph-replay" in case.events
+
+
 @pytest.mark.parametrize(
     "rows,compute", [((4,), False), ((2, 2), False), ((2, 2), True)]
 )

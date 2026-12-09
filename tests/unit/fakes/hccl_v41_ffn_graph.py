@@ -16,7 +16,7 @@ from afd_plugin.model_executor.models.npu.deepseek_v41 import (
 from afd_plugin.v1.worker.npu.hccl_v41_ffn_graph import HcclV41FFNGraph
 from tests.unit.fakes.hccl import staged_ffn_expected_output
 from tests.unit.fakes.hccl_graph_stage import StageGraphEndpoint, make_graph_stage_bank
-from tests.unit.fakes.vllm_config import hccl_vllm_config
+from tests.unit.fakes.vllm_config import configure_hccl_ep, hccl_vllm_config
 
 
 class FFNGraphEndpoint(StageGraphEndpoint):
@@ -165,6 +165,8 @@ def make_ffn_graph_case(
         tensor_parallel_size=native_tp_size,
     )
     config.parallel_config.rank = role_rank
+    if expert_parallel_size is not None:
+        configure_hccl_ep(config, dp_size=expert_parallel_size, dp_rank=role_rank)
     pipeline = pipeline_factory(bank) if pipeline_factory is not None else None
     driver = (
         HcclV41FFNGraph(

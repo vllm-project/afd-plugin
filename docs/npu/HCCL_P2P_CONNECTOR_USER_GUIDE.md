@@ -23,8 +23,10 @@ sampling and native Engram and KV state.
 
 - Use the same eager or Graph mode on both ends. The recipe configures
   `FULL_DECODE_ONLY` for Graph with eager execution where required.
-- With DBO on the EP recipe, Attention and FFN process the two HCCL
-  stages serially. Both roles use the same stage settings.
-- Prefill/Decode transfers KV between the two Attention services using
-  the AFD `MooncakeHybridConnector` adapter. Each of P and D has its
-  own A/F HCCL group.
+- With DBO, the recipe defaults to two serial HCCL stages. EP4 can
+  opt in to overlap on both roles using `DSV41_STREAM_OVERLAP=1`.
+  Graph/U2 with overlap uses the `cross_layer_v1` exchange order.
+- Prefill/Decode transfers KV between services using the AFD
+  `MooncakeHybridConnector` adapter. The EP2 recipe can run native
+  Prefill, with a producer-side worker adapter when DSpark is enabled,
+  and a separate A/F HCCL group on Decode.

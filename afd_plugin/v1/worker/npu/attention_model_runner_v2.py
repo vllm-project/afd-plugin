@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from types import MethodType
@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
-from vllm.distributed import get_tp_group
-from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
@@ -35,11 +33,6 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
 
 from afd_plugin.compat.npu import fail_if_unsupported_npu_afd_features
-from afd_plugin.compat.npu.dspark_pd import (
-    DsparkPdPrefixConsumer,
-    DsparkPdSourceRequest,
-    DsparkPdWriteReport,
-)
 from afd_plugin.compat.npu.profiler import (
     AFDNPUProfilerSession,
     afd_npu_profiler_execute,
@@ -90,6 +83,7 @@ from afd_plugin.v1.worker.attention_model_runner_v2 import (
     _use_afd_capture_input_preparation,
     _use_afd_ubatch_preparation,
 )
+from afd_plugin.v1.worker.npu.dspark_pd_runner import DsparkPdRunnerMixin
 from afd_plugin.v1.worker.npu.hccl_v41_diagnostics import HcclV41DiagnosticBinding
 from afd_plugin.v1.worker.npu.hccl_v41_eager import HcclV41EagerSession
 from afd_plugin.v1.worker.npu.hccl_v41_eager_bootstrap import HcclV41EagerBootstrap
@@ -108,7 +102,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 
-    from afd_plugin.compat.npu.kv_layout_connector import MooncakeHybridConnector
     from afd_plugin.v1.worker.npu.hccl_v41_graph_coordinator import (
         HcclV41GraphCoordinator,
     )
@@ -398,7 +391,9 @@ def _use_camp2p_dp_padding(attention_size: int, ffn_size: int) -> Iterator[None]
         v2_model_runner.dispatch_cg_and_sync_dp = original_dispatch
 
 
-class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
+class AFDNPUAttentionModelRunnerV2(
+    AFDMetadataProviderMixin, DsparkPdRunnerMixin, NPUModelRunnerV2
+):
     """Thin AFD seam over native vLLM-Ascend ModelRunnerV2.
 
     Native V2 retains request state, input preparation, Attention/KV handling,
@@ -416,14 +411,11 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     hccl_v41_graph_bootstrap: HcclV41AttentionGraphBootstrap | None = None
     hccl_v41_eager_bootstrap: HcclV41EagerBootstrap | None = None
     hccl_v41_diagnostics: HcclV41DiagnosticBinding | None = None
-    dspark_pd_consumer: DsparkPdPrefixConsumer | None = None
     _afd_shutdown_prepared = False
     _afd_staged_stop_completed = False
     _hccl_graph_load_started = False
     _hccl_eager_load_started = False
     _hccl_configuration_logged = False
-    _dspark_pd_load_started = False
-    _dspark_pd_pending_scheduler: SchedulerOutput | None
 
     # Upstream: NPUModelRunner.__init__, vllm_ascend/worker/v2/model_runner.py
     # at 7e37e29a7803d6897a7113088e2b771f83205bc0.
@@ -527,7 +519,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             self._hccl_eager_load_started = False
             self.dspark_pd_consumer = None
             self._dspark_pd_load_started = False
-            self._dspark_pd_pending_scheduler: SchedulerOutput | None = None
             if isinstance(connector, HcclStagedAFDConnector):
                 self.bind_hccl_v41_transport(connector.transport)
         except BaseException:
@@ -536,67 +527,6 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     connector.close()
             finally:
                 super().shutdown()
-            raise
-
-    def _agree_dspark_pd_batch(
-        self, report: DsparkPdWriteReport
-    ) -> tuple[DsparkPdWriteReport, ...]:
-        """All TP ranks decide publication after their actual local writes."""
-        group = get_tp_group()
-        if group.world_size == 1:
-            return (report,)
-        reports = [report for _ in range(group.world_size)]
-        torch.distributed.all_gather_object(reports, report, group=group.cpu_group)
-        return tuple(reports)
-
-    def _get_dspark_pd_connector(self) -> MooncakeHybridConnector:
-        # Lazy worker-local PD dependency: ordinary AFD workers need not import
-        # the optional Mooncake connector and its transfer-engine module.
-        from afd_plugin.compat.npu.kv_layout_connector import MooncakeHybridConnector
-
-        connector = get_kv_transfer_group()
-        if type(connector) is not MooncakeHybridConnector:
-            raise RuntimeError(
-                "DSpark prefix ownership requires its exact PD connector"
-            )
-        return connector
-
-    @contextmanager
-    def _dspark_pd_execution(
-        self,
-        scheduler_output: SchedulerOutput,
-        *,
-        dummy_run: bool,
-        is_profile: bool,
-    ) -> Iterator[None]:
-        """Retain one native P parent until its sampling writes have finished."""
-        consumer = self.dspark_pd_consumer
-        if consumer is None:
-            yield
-            return
-        if consumer.terminal:
-            raise RuntimeError("DSpark prefix consumer is terminal")
-        if self._dspark_pd_pending_scheduler is not None:
-            consumer.fail()
-            raise RuntimeError("DSpark prefix publication is pending native sampling")
-        consumer.reap_finished(scheduler_output.finished_req_ids)
-        transfer = self.vllm_config.kv_transfer_config
-        assert transfer is not None
-        publish_step = (
-            not dummy_run
-            and not is_profile
-            and bool(scheduler_output.total_num_scheduled_tokens)
-            and transfer.kv_role == "kv_producer"
-        )
-        try:
-            yield
-            if publish_step:
-                self._dspark_pd_pending_scheduler = scheduler_output
-        except BaseException:
-            # Successful peers now retain their parent, rather than entering a
-            # write-report collective here. Native RPC timeout/process ownership
-            # handles a failed execute; do not introduce a mismatched collective.
-            consumer.fail()
             raise
 
     def _afd_num_tokens_for_context(self, forward_context: ForwardContext) -> int:
@@ -855,20 +785,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             # ### PATCH END: native DSpark TP4 packed Attention
             # ### PATCH START: AFD connector rendezvous
             if dspark_pd:
-                group = get_tp_group()
-                assert self.speculator is not None
-                transfer = self.vllm_config.kv_transfer_config
-                assert transfer is not None
-                self.dspark_pd_consumer = DsparkPdPrefixConsumer(
-                    self.vllm_config,
-                    self.speculator,
-                    target_model=self.model,
-                    device=self.device,
-                    source_engine_id=str(transfer.engine_id),
-                    tp_rank=group.rank_in_group,
-                    tp_size=group.world_size,
-                    agree_batch=self._agree_dspark_pd_batch,
-                )
+                self._bind_dspark_pd_model()
             if transport is not None:
                 if not transport.initialized:
                     transport.initialize()
@@ -973,17 +890,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         if eager_bootstrap is not None:
             eager_bootstrap.begin_kv_init()
         try:
-            if self.dspark_pd_consumer is not None:
-                pd_connector = self._get_dspark_pd_connector()
-                worker = pd_connector.connector_worker
-                if worker is None or worker.kv_cache_config is not kv_cache_config:
-                    raise RuntimeError("DSpark PD must bind the native KV config owner")
-                pd_connector.bind_dspark_model(self.dspark_pd_consumer)
-                # This is the native optional field consumed before Ascend's
-                # deepcopy/apply_layerwise_kv_cache_plan; preserve every KV group.
-                kv_cache_config.dspark_draft_layer_names = frozenset(
-                    self.dspark_pd_consumer.binding.draft_layer_names
-                )
+            self._bind_dspark_pd_cache(kv_cache_config)
             if (
                 binding is not None
                 and binding.negotiated_capabilities.graph_execution_version == 1
@@ -1242,7 +1149,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     dummy_run=dummy_run,
                     diagnostics=self.hccl_v41_diagnostics,
                 )
-                with execution.scope():
+                with execution.scope(scheduler_output=scheduler_output):
                     return super().execute_model(
                         scheduler_output,
                         intermediate_tensors,
@@ -1352,60 +1259,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     # native sampling exposes a quiescent PD publication/failure callback.
     def sample_tokens(self, grammar_output):
         # ### PATCH START: retain failed DSpark PD sampling owners.
-        consumer = self.dspark_pd_consumer
-        scheduler_output = (
-            None if consumer is None else self._dspark_pd_pending_scheduler
-        )
-        state = self.execute_model_state
-        if (
-            consumer is not None
-            and consumer.terminal
-            and (state is not None or scheduler_output is not None)
-        ):
-            raise RuntimeError("DSpark prefix consumer is terminal")
-        report_started = False
-        try:
-            output = super().sample_tokens(grammar_output)
-            if scheduler_output is not None:
-                assert consumer is not None
-                connector = None
-                sources: tuple[DsparkPdSourceRequest, ...] = ()
-                source_error: Exception | None = None
-                try:
-                    connector = self._get_dspark_pd_connector()
-                    sources = connector.get_dspark_prefill_sources(
-                        scheduler_output.kv_connector_metadata
-                    )
-                except Exception as exc:
-                    source_error = exc
-                # Native sample cleared its execute_model_state and advanced
-                # req_states; projection must use this original parent batch and
-                # auxiliary rows. Its existing stream sync follows proposal/post.
-                report_started = True
-                ready = consumer.consume_prefill(
-                    scheduler_output, state, sources, source_error=source_error
-                )
-                assert connector is not None
-                connector.publish_dspark_ready(ready)
-                self._dspark_pd_pending_scheduler = None
-            return output
-        except BaseException as exc:
-            if consumer is not None:
-                if (
-                    isinstance(exc, Exception)
-                    and scheduler_output is not None
-                    and not report_started
-                ):
-                    # Peers that finished native sampling enter this same final
-                    # report. Preserve the first error if reporting also fails.
-                    # A poisoned/stuck native group still needs its own timeout
-                    # and process supervision; this is not an abort protocol.
-                    with suppress(BaseException):
-                        consumer.consume_prefill(
-                            scheduler_output, None, (), source_error=exc
-                        )
-                consumer.fail()
-            raise
+        with self._dspark_pd_sampling():
+            return super().sample_tokens(grammar_output)
         # ### PATCH END: retain failed DSpark PD sampling owners.
 
     def prepare_shutdown(self) -> None:
@@ -1414,14 +1269,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         Only a wholly successful preparation is idempotent. A failed STOP,
         graph reset or export retains native resources for worker supervision.
         """
-        if (
-            self.dspark_pd_consumer is not None
-            and self._dspark_pd_pending_scheduler is not None
-        ):
-            self.dspark_pd_consumer.fail()
-            raise RuntimeError("DSpark prefix publication is pending native sampling")
-        if self.dspark_pd_consumer is not None and self.dspark_pd_consumer.terminal:
-            raise RuntimeError("DSpark prefix consumer is terminal")
+        self._check_dspark_pd_quiescent()
         if isinstance(self.prof, AFDNPUProfilerSession):
             # Reject foreign/failed owners before changing any peer state.
             self.prof.require_owner()
