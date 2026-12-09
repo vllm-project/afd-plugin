@@ -95,6 +95,23 @@ from afd_plugin.model_executor.ffn.gpu.expert_ids import globalize_topk_ids
 
 logger = logging.getLogger(__name__)
 
+# vLLM's experts kernels in the Standard format (not PaddedStandard) that the
+# FFN runs on received rows, on vLLM's Standard contract (every id a valid
+# expert, see _id_space). vLLM's DeepEP V2 pairs only PaddedStandard kernels;
+# any other Standard kernel fails at load. Qualified names, so the FFN imports
+# no optional kernel package.
+_FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
+_STANDARD_EXPERTS: Final = frozenset(
+    f"{_FUSED_MOE_EXPERTS}.{name}"
+    for name in (
+        "marlin_moe.MarlinExperts",
+        "cutlass_moe.CutlassExpertsFp8",
+        "cutlass_moe.CutlassExpertsFp4",
+        "cutlass_moe.CutlassExpertsMxfp4",
+        "cutlass_moe.CutlassExpertsW4A8Fp8",
+        "flashinfer_cutlass_moe.FlashInferExperts",
+    )
+)
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
 # TritonOrDeepGemmExperts runs Triton, not DeepGEMM, when the expert
@@ -312,6 +329,15 @@ def _reads_grouped_rows(
     )
 
 
+def _is_standard_experts(kernel_cls: type[FusedMoEExpertsModular]) -> bool:
+    """A ``Standard``-format kernel the FFN runs: on the allow-list, by
+    exact class (a subclass may change what it reads)."""
+    return (
+        kernel_cls.activation_format() == FusedMoEActivationFormat.Standard
+        and _qualified_name(kernel_cls) in _STANDARD_EXPERTS
+    )
+
+
 def _id_space(
     where: str,
     routed_experts: RoutedExperts,
@@ -366,10 +392,18 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     fused_experts = moe_kernel.fused_experts
     assert isinstance(fused_experts, FusedMoEExpertsModular)
     kernel_cls = type(fused_experts)
-    if not kernel_cls.activation_format().is_superset(
-        FusedMoEActivationFormat.Standard
-    ):
-        raise RuntimeError(f"{where}: {kernel_cls.__name__} takes no flat rows")
+    activation_format = kernel_cls.activation_format()
+    takes_padded_rows = activation_format.is_superset(
+        FusedMoEActivationFormat.PaddedStandard
+    )
+    if not takes_padded_rows and not _is_standard_experts(kernel_cls):
+        standard = sorted(name.rsplit(".", 1)[1] for name in _STANDARD_EXPERTS)
+        raise RuntimeError(
+            f"{where}: {kernel_cls.__name__} takes {activation_format.name} "
+            "rows; the routed-experts FFN runs kernels that take padded rows "
+            "(vLLM's PaddedStandard format, as vLLM's DeepEP V2 pairs them) "
+            f"and the Standard kernels {standard}"
+        )
     if routed_experts.apply_router_weight_on_input:
         raise RuntimeError(
             f"{where}: router weights applied on the input are not supported"
@@ -389,9 +423,7 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     rank_expert_offset, global_num_experts, expert_map, inactive_id = _id_space(
         where,
         routed_experts,
-        takes_padded_rows=kernel_cls.activation_format().is_superset(
-            FusedMoEActivationFormat.PaddedStandard
-        ),
+        takes_padded_rows=takes_padded_rows,
         device=device,
     )
     w1 = triton_weight(routed_experts, "w13_weight")

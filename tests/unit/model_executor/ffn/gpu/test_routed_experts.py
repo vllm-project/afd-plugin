@@ -152,6 +152,17 @@ class CPUStandardExperts(CPUExperts):
         super().apply(output, hidden_states, w1, w2, topk_weights, topk_ids, *args)
 
 
+@pytest.fixture
+def standard_experts_allowed(monkeypatch):
+    """Put the CPU ``Standard`` kernel on the FFN's Standard allow-list."""
+    name = f"{CPUStandardExperts.__module__}.{CPUStandardExperts.__qualname__}"
+    monkeypatch.setattr(
+        routed_experts,
+        "_STANDARD_EXPERTS",
+        routed_experts._STANDARD_EXPERTS | {name},
+    )
+
+
 def _local_slot(expert_map, expert_id):
     """The local slot of a global id, as vLLM's kernels skip routes: negative
     ids and ids the map sends to -1 run nowhere."""
@@ -360,7 +371,9 @@ def test_padded_kernels_get_global_ids_the_layer_map_and_the_received_prefix_sum
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
 
 
-def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one():
+def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one(
+    standard_experts_allowed,
+):
     """A ``Standard`` kernel (Marlin, CUTLASS) gets vLLM's ``Standard``
     contract: every id a valid expert, the map marking the ones held
     elsewhere. Inactive routes and padding rows become expert ``E``, which one
@@ -399,7 +412,7 @@ def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one():
     ids=["padded", "standard"],
 )
 def test_a_single_ffn_rank_runs_without_an_expert_map(
-    kernel_cls, expected_ids, expected_map
+    standard_experts_allowed, kernel_cls, expected_ids, expected_map
 ):
     """One FFN rank holds every expert and vLLM builds no expert map: global
     ids equal the slots; a ``Standard`` kernel still gets its sentinel map.
@@ -420,6 +433,58 @@ def test_a_single_ffn_rank_runs_without_an_expert_map(
     assert (None if expert_map is None else expert_map.tolist()) == expected_map
     assert experts.spec.expert_ids == {MOE_LAYER: (0, 1, 2)}
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
+
+
+class CPUBatchedExperts(CPUExperts):
+    @staticmethod
+    def activation_format() -> FusedMoEActivationFormat:
+        return FusedMoEActivationFormat.BatchedExperts
+
+
+class CPUOtherStandardExperts(CPUStandardExperts):
+    """A Standard kernel off the allow-list (a subclass of an allowed one)."""
+
+
+@pytest.mark.parametrize(
+    ("kernel_cls", "binds"),
+    [
+        (CPUExperts, True),
+        (CPUStandardExperts, True),
+        (CPUOtherStandardExperts, False),
+        (CPUBatchedExperts, False),
+    ],
+    ids=["padded", "allowed-standard", "other-standard", "batched"],
+)
+def test_layers_bind_padded_kernels_and_only_the_listed_standard_ones(
+    standard_experts_allowed, kernel_cls, binds
+):
+    """Kernels that take padded rows bind, as vLLM's DeepEP V2 pairs them;
+    a ``Standard`` kernel binds only from the allow-list (Marlin, CUTLASS,
+    FlashInfer CUTLASS), by exact class; batched kernels never.
+
+    Why: received rows are padded; only those kernels are known to run on
+    them correctly.
+    """
+    layer = _routed_experts(_cpu_experts(kernel_cls))
+
+    if binds:
+        FFNRoutedExperts(_model(layer))
+    else:
+        with pytest.raises(RuntimeError, match="PaddedStandard"):
+            FFNRoutedExperts(_model(layer))
+
+
+def test_the_standard_allow_list_names_vllm_kernel_classes():
+    """Why: a renamed or moved vLLM class would silently drop off the list."""
+    import importlib
+
+    for name in routed_experts._STANDARD_EXPERTS:
+        module, cls_name = name.rsplit(".", 1)
+        try:
+            kernel_cls = getattr(importlib.import_module(module), cls_name)
+        except ImportError as error:
+            pytest.skip(f"{module} needs an optional package: {error}")
+        assert kernel_cls.activation_format() == FusedMoEActivationFormat.Standard, name
 
 
 @pytest.mark.parametrize("received", [True, False], ids=["padded", "exact"])
