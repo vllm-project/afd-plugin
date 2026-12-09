@@ -17,9 +17,11 @@ from afd_plugin.model_executor.ffn.gpu.expert_ids import (  # noqa: E402
     globalize_topk_ids,
 )
 
-SLOTS = [[0, 2], [-1, 1], [1, -1], [2, 0]]
+# Slot 3 is beyond the 3 local experts: inactive like -1.
+SLOTS = [[0, 2], [-1, 1], [1, 3], [2, 0]]
 
 
+@pytest.mark.parametrize("in_place", [False, True])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize(
     ("live_rows", "inactive_id", "expected"),
@@ -32,16 +34,18 @@ SLOTS = [[0, 2], [-1, 1], [1, -1], [2, 0]]
     ids=["all-live", "padding-row", "sentinel", "none-live"],
 )
 def test_live_slots_get_the_rank_offset_and_the_rest_the_inactive_id(
-    dtype, live_rows, inactive_id, expected
+    dtype, in_place, live_rows, inactive_id, expected
 ):
-    """Live routes become ``slot + offset``; routes elsewhere and every route
-    of a row at or past ``psum[-1]`` become the inactive id.
+    """Live routes become ``slot + offset``; routes elsewhere, slots beyond
+    the local experts and every route of a row at or past ``psum[-1]`` become
+    the inactive id (``-1``, or the Standard wire's sentinel expert).
 
     Why: vLLM's DeepEP V2 rule; padding rows keep stale slots that would
-    otherwise run as real tokens.
+    otherwise run as real tokens, and an out-of-range slot must never become
+    another rank's expert.
     """
     local = torch.tensor(SLOTS, dtype=dtype)
-    out = torch.empty(local.shape, dtype=torch.int32)
+    out = local if in_place else torch.empty(local.shape, dtype=torch.int32)
     psum = (
         None if live_rows is None else torch.tensor([1, live_rows], dtype=torch.int32)
     )
@@ -57,16 +61,8 @@ def test_live_slots_get_the_rank_offset_and_the_rest_the_inactive_id(
 
     assert result is out
     assert out.tolist() == expected
-    assert local.tolist() == SLOTS
-
-
-def test_slots_beyond_the_local_experts_are_inactive():
-    """Why: an out-of-range slot must never become another rank's expert."""
-    local = torch.tensor([[3, 1]], dtype=torch.int32)
-
-    globalize_topk_ids(local, local, rank_expert_offset=0, num_local_experts=3)
-
-    assert local.tolist() == [[-1, 1]]
+    if not in_place:
+        assert local.tolist() == SLOTS
 
 
 def test_mismatched_shapes_are_rejected():

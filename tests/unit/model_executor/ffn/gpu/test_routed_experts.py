@@ -36,7 +36,6 @@ from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import ( 
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
-    FusedMoEKernel,
     FusedMoEKernelModularImpl,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import (  # noqa: E402
@@ -62,9 +61,7 @@ from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
     decomposed_routed_experts,
 )
 from afd_plugin.model_executor.ffn.gpu.wires import (  # noqa: E402
-    WIRES,
     DeepEPV2WorkerPrepareAndFinalize,
-    StandardWorkerPrepareAndFinalize,
     deep_v2,
 )
 from tests.unit.fakes.deep_gemm import (  # noqa: E402
@@ -405,95 +402,70 @@ def _live_reference(rows, layer):
     return _reference(live, layer)[:LIVE_TOKEN_ROWS]
 
 
-def test_padded_kernels_get_global_ids_the_layer_map_and_the_received_prefix_sum(
-    cpu_experts,
+@pytest.mark.parametrize(
+    ("kernel_cls", "expert_map", "expected_ids", "expected_map"),
+    [
+        (
+            CPUExperts,
+            EXPERT_MAP,
+            [[3, 5], [-1, 4], [4, -1], [-1, -1]],
+            EXPERT_MAP.tolist(),
+        ),
+        (
+            CPUStandardExperts,
+            EXPERT_MAP,
+            [[3, 5], [6, 4], [4, 6], [6, 6]],
+            [*EXPERT_MAP.tolist(), -1],
+        ),
+        (CPUExperts, None, [[0, 2], [-1, 1], [1, -1], [-1, -1]], None),
+        (CPUStandardExperts, None, [[0, 2], [3, 1], [1, 3], [3, 3]], [0, 1, 2, -1]),
+    ],
+    ids=["padded", "standard", "padded-one-rank", "standard-one-rank"],
+)
+def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
+    standard_experts_allowed, kernel_cls, expert_map, expected_ids, expected_map
 ):
-    """A ``PaddedStandard`` kernel gets what vLLM's DeepEP V2 receive hands
-    it: global ids (local slot + the rank's first expert), ``-1`` for routes
-    elsewhere and for rows past the received count, the layer's own expert map
-    and expert count, and the prefix sum in ``ExpertTokensMetadata``.
+    """Each layer runs as vLLM's ``FusedMoEKernel`` of its own kernel on the
+    wire of the kernel's format, and gets the received prefix sum in
+    ``ExpertTokensMetadata``:
+
+    - ``PaddedStandard`` (vLLM's DeepEP V2 receive): global ids (local slot +
+      the rank's first expert), ``-1`` for routes elsewhere and rows past the
+      received count, the layer's own expert map and expert count.
+    - ``Standard`` (Marlin, CUTLASS): every id a valid expert; inactive routes
+      and padding rows go to a sentinel expert ``E``, which one extra map entry
+      sends to ``-1``.
+    - One FFN rank (2A1F, no EP): vLLM builds no map; global ids equal the
+      slots, and a ``Standard`` kernel still gets its sentinel map.
 
     Why: vLLM's kernels then run on M2N rows exactly as under native DP+EP;
-    padding rows with stale ids would otherwise run as real tokens.
+    padding rows with stale ids would otherwise run as real tokens, and
+    ``Standard`` kernels are not specified for ``-1`` ids.
     """
-    experts, layer = cpu_experts
+    layer = _routed_experts(_cpu_experts(kernel_cls), expert_map=expert_map)
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=2)
     rows = _token_rows()
     out = torch.full((4, HIDDEN), float("nan"))
 
     experts.layer(MOE_LAYER)(rows, out)
 
+    # The layer's own kernel (vLLM's forward path) is the one that ran.
     (call,) = layer.quant_method.moe_kernel.fused_experts.calls
-    assert call["topk_ids"].tolist() == [[3, 5], [-1, 4], [4, -1], [-1, -1]]
-    assert call["global_num_experts"] == len(EXPERT_MAP)
-    assert call["expert_map"].tolist() == EXPERT_MAP.tolist()
+    assert call["topk_ids"].tolist() == expected_ids
+    if expected_map is None:
+        assert call["expert_map"] is None
+        assert call["global_num_experts"] == NUM_LOCAL_EXPERTS
+    else:
+        assert call["expert_map"].tolist() == expected_map
+        assert call["global_num_experts"] == len(expected_map)
     meta = call["expert_tokens_meta"]
     assert meta.psum_recv_per_rank is rows.psum_recv_per_rank
     assert meta.expert_num_tokens is None
-    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
-
-
-def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one(
-    standard_experts_allowed,
-):
-    """A ``Standard`` kernel (Marlin, CUTLASS) gets vLLM's ``Standard``
-    contract: every id a valid expert, the map marking the ones held
-    elsewhere. Inactive routes and padding rows become expert ``E``, which one
-    extra map entry sends to ``-1``.
-
-    Why: these kernels are not specified for ``-1`` ids; correctness must not
-    rest on how they happen to treat them.
-    """
-    layer = _routed_experts(_cpu_experts(CPUStandardExperts))
-    experts = FFNRoutedExperts(_model(layer))
-    experts.reserve(max_rows=8, top_k=2)
-    rows = _token_rows()
-    out = torch.full((4, HIDDEN), float("nan"))
-
-    experts.layer(MOE_LAYER)(rows, out)
-
-    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
-    sentinel = len(EXPERT_MAP)
-    assert call["topk_ids"].tolist() == [
-        [3, 5],
-        [sentinel, 4],
-        [4, sentinel],
-        [sentinel, sentinel],
-    ]
-    assert call["global_num_experts"] == sentinel + 1
-    assert call["expert_map"].tolist() == [*EXPERT_MAP.tolist(), -1]
-    assert experts.spec.wires == frozenset({"standard"})
-    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
-
-
-@pytest.mark.parametrize(
-    ("kernel_cls", "expected_ids", "expected_map"),
-    [
-        (CPUExperts, [[0, 2], [-1, 1], [1, -1], [-1, -1]], None),
-        (CPUStandardExperts, [[0, 2], [3, 1], [1, 3], [3, 3]], [0, 1, 2, -1]),
-    ],
-    ids=["padded", "standard"],
-)
-def test_a_single_ffn_rank_runs_without_an_expert_map(
-    standard_experts_allowed, kernel_cls, expected_ids, expected_map
-):
-    """One FFN rank holds every expert and vLLM builds no expert map: global
-    ids equal the slots; a ``Standard`` kernel still gets its sentinel map.
-
-    Why: 2A1F deployments have no EP on the FFN.
-    """
-    layer = _routed_experts(_cpu_experts(kernel_cls), expert_map=None)
-    experts = FFNRoutedExperts(_model(layer))
-    experts.reserve(max_rows=8, top_k=2)
-    rows = _token_rows()
-    out = torch.full((4, HIDDEN), float("nan"))
-
-    experts.layer(MOE_LAYER)(rows, out)
-
-    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
-    assert call["topk_ids"].tolist() == expected_ids
-    expert_map = call["expert_map"]
-    assert (None if expert_map is None else expert_map.tolist()) == expected_map
-    assert experts.spec.expert_ids == {MOE_LAYER: (0, 1, 2)}
+    first = 0 if expert_map is None else 3
+    assert experts.spec.expert_ids == {MOE_LAYER: (first, first + 1, first + 2)}
+    wire = "standard" if kernel_cls is CPUStandardExperts else "deepep_v2"
+    assert experts.spec.wires == frozenset({wire})
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
 
 
@@ -504,41 +476,35 @@ class CPUBatchedExperts(CPUExperts):
 
 
 @pytest.mark.parametrize(
-    ("kernel_cls", "wire"),
+    ("kernel", "message"),
     [
-        (CPUExperts, DeepEPV2WorkerPrepareAndFinalize),
-        (CPUStandardExperts, StandardWorkerPrepareAndFinalize),
-        (CPUOtherStandardExperts, None),
-        (CPUBatchedExperts, None),
+        ("other-standard", "PaddedStandard rows .*--moe-backend"),
+        ("batched", "PaddedStandard rows .*--moe-backend"),
+        ("monolithic", "moe-backend"),
+        ("none", "moe-backend"),
     ],
-    ids=["padded", "allowed-standard", "other-standard", "batched"],
 )
-def test_layers_bind_padded_kernels_and_only_the_listed_standard_ones(
-    standard_experts_allowed, kernel_cls, wire
+def test_layers_without_a_kernel_for_received_rows_fail_naming_the_backend(
+    standard_experts_allowed, kernel, message
 ):
-    """Each layer runs as vLLM's ``FusedMoEKernel`` of its kernel and the
-    wire it pairs with: kernels that take padded rows on vLLM's DeepEP V2
-    receive, a ``Standard`` kernel only from the allow-list (Marlin, CUTLASS,
-    FlashInfer CUTLASS), by exact class, on vLLM's Standard contract. Other
-    kernels fail at startup, naming the backends that work.
+    """A ``Standard`` kernel off the allow-list (matched by exact class), a
+    batched kernel, a monolithic kernel or none fails at startup, naming
+    ``--moe-backend``.
 
-    Why: received rows are padded; only those kernels are known to run on
-    them correctly.
+    Why: received rows are padded, and only the kernels that take padded
+    rows or are listed are known to run on them correctly; a monolithic
+    kernel would route the already-routed rows again.
     """
-    layer = _routed_experts(_cpu_experts(kernel_cls))
+    kernel_cls = {
+        "other-standard": CPUOtherStandardExperts,
+        "batched": CPUBatchedExperts,
+    }.get(kernel, CPUExperts)
+    layer = _routed_experts(_cpu_experts(kernel_cls), monolithic=kernel == "monolithic")
+    if kernel == "none":
+        layer.quant_method.moe_kernel = None
 
-    if wire is None:
-        with pytest.raises(RuntimeError, match="PaddedStandard rows .*--moe-backend"):
-            FFNRoutedExperts(_model(layer))
-        return
-    experts = FFNRoutedExperts(_model(layer))
-    bound = experts._bound[MOE_LAYER]
-    assert isinstance(bound.kernel, FusedMoEKernel)
-    assert type(bound.prepare_finalize) is wire
-    # The layer's own kernel (vLLM's forward path) is left as vLLM built it.
-    fused_experts = layer.quant_method.moe_kernel.fused_experts
-    assert bound.kernel.fused_experts is fused_experts
-    assert bound.fused_experts is fused_experts
+    with pytest.raises(RuntimeError, match=message):
+        FFNRoutedExperts(_model(layer))
 
 
 def test_the_standard_allow_list_names_vllm_kernel_classes():
@@ -552,31 +518,15 @@ def test_the_standard_allow_list_names_vllm_kernel_classes():
         assert kernel_cls.activation_format() == FusedMoEActivationFormat.Standard, name
 
 
-def test_spec_reports_the_wire_the_layers_read():
-    """The FFN reports its wire, the activation format vLLM paired the
-    kernels by, and where it applies the routing weights; the wire is a
-    registered one.
-
-    Why: the connector checks them against what it delivers, so an FFN
-    reading the rows as another wire fails the handshake instead of computing
-    garbage.
-    """
-    experts = FFNRoutedExperts(_model(_routed_experts(_cpu_experts())))
-
-    spec = experts.spec
-    assert spec.wires == frozenset({"deepep_v2"})
-    assert all(WIRES[wire] is DeepEPV2WorkerPrepareAndFinalize for wire in spec.wires)
-    assert spec.weight_application == "finalize"
-    mapping = spec.to_mapping()
-    assert mapping["wires"] == ["deepep_v2"]
-    assert mapping["weight_application"] == spec.weight_application
-
-
-def test_prepare_reads_only_the_rows_it_is_bound_to(cpu_experts):
+def test_prepare_reads_only_the_rows_it_is_bound_to():
     """Why: a prepare step outside ``receiving`` would read another layer's or
     micro-batch's rows."""
-    experts, _ = cpu_experts
-    prepare_finalize = experts._bound[MOE_LAYER].prepare_finalize
+    prepare_finalize = DeepEPV2WorkerPrepareAndFinalize(
+        rank_expert_offset=0,
+        num_local_experts=NUM_LOCAL_EXPERTS,
+        num_experts=NUM_LOCAL_EXPERTS,
+        buffers=deep_v2.ReceiveBuffers(),
+    )
     rows = _token_rows()
 
     with pytest.raises(RuntimeError, match="only inside receiving"):
@@ -654,6 +604,8 @@ def test_a_tensor_wide_input_scale_reduces_over_the_received_rows_only(
     Why: padding rows hold unspecified values; one huge stale value would
     flush every real row's FP8 input to zero.
     """
+    # vLLM's masked_amax_scale is a Triton kernel (GPU tensors only), so the
+    # CPU test checks the rows it is handed; tests/gpu checks the outcome.
     kernel = _cpu_experts()
     kernel.quant_config.quant_dtype = FP8
     kernel.quant_config.act_scale_is_tensor_wide = lambda scale: scale is None
@@ -783,33 +735,26 @@ def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
         experts.layer(MOE_LAYER)(rows, torch.empty(9, HIDDEN))
 
 
-def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
-    """Why: the connector's handshake checks the placement against DeepEP's
-    routing and the wire format against what the kernels accept."""
+def test_spec_reports_the_payload_wire_and_kernels_of_bf16_experts(cpu_experts):
+    """Why: the connector's handshake checks the payload format against what
+    the kernels accept, and the wires and weight placement against what it
+    delivers, so an FFN reading the rows another way fails the handshake
+    instead of computing garbage."""
     experts, _ = cpu_experts
 
-    assert experts.spec.expert_ids == {MOE_LAYER: (3, 4, 5)}
-    assert experts.spec.payload_formats == frozenset({"bf16"})
-    assert experts.spec.fp8_use_ue8m0 is False
+    spec = experts.spec
+    assert spec.payload_formats == frozenset({"bf16"})
+    assert spec.fp8_use_ue8m0 is False
     # No in-place grouped path: the connector delivers token-major rows.
-    assert experts.spec.expert_alignment == 1
-    descriptor = experts.spec.descriptor[str(MOE_LAYER)]
+    assert spec.expert_alignment == 1
+    assert spec.weight_application == "finalize"
+    descriptor = spec.descriptor[str(MOE_LAYER)]
     assert descriptor["experts"].endswith("CPUExperts")
+    assert descriptor["wire"] == "deepep_v2"
     assert descriptor["reads_grouped_rows"] is False
-
-
-@pytest.mark.parametrize("moe_kernel", ["monolithic", "none"])
-def test_binding_rejects_a_layer_without_a_modular_kernel(moe_kernel):
-    """A monolithic kernel or none fails at startup, naming --moe-backend.
-
-    Why: a monolithic kernel would route the already-routed rows again.
-    """
-    layer = _routed_experts(_cpu_experts(), monolithic=moe_kernel == "monolithic")
-    if moe_kernel == "none":
-        layer.quant_method.moe_kernel = None
-
-    with pytest.raises(RuntimeError, match="moe-backend"):
-        FFNRoutedExperts(_model(layer))
+    mapping = spec.to_mapping()
+    assert mapping["wires"] == ["deepep_v2"]
+    assert mapping["weight_application"] == "finalize"
 
 
 # -- The decomposed RoutedExperts hook (every model) -------------------------
