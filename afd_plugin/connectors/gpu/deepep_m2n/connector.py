@@ -164,14 +164,13 @@ logger = init_logger(__name__)
 # for the expert-major receive layout.
 # 7: the receive layout comes from the agreed ``expert_alignment``, not
 # from ``receive_layout``.
-# 8: the FFN's experts run on global expert ids (vLLM's DeepEP V2 receive);
-# ``payload_format: auto`` and ``ExpertsSpec.fp8_use_ue8m0`` (vLLM's FP8
-# scale rounding on the FFN) replace ``fp8_scale_pow2``.
-# 9: the FFN runs each layer as vLLM's FusedMoEKernel of the wire's
-# prepare/finalize; its ExpertsSpec carries ``wires`` (one per layer: vLLM's
-# DeepEP V2 or Standard contract) and ``weight_application``, which the
-# connector checks against what it delivers.
-PROTOCOL_VERSION = "deepep_m2n/9"
+# 8: the FFN runs each layer as vLLM's FusedMoEKernel of the wire's
+# prepare/finalize, on global expert ids; its ExpertsSpec carries ``wires``
+# (one per layer: vLLM's DeepEP V2 or Standard contract) and
+# ``weight_application``, which the connector checks against what it
+# delivers. ``payload_format: auto`` and ``ExpertsSpec.fp8_use_ue8m0``
+# (vLLM's FP8 scale rounding on the FFN) replace ``fp8_scale_pow2``.
+PROTOCOL_VERSION = "deepep_m2n/8"
 PAYLOAD_FORMATS = (
     AUTO_PAYLOAD_FORMAT,
     BF16_PAYLOAD_FORMAT,
@@ -1022,11 +1021,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.attn_size = self.layout.attn_size
         self.ffn_size = self.layout.ffn_size
         self.is_ffn = afd_config.role == "ffn"
-        if (
-            self.config.payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
-            and self.hidden_size % FP8_BLOCK_SIZE != 0
-        ):
-            raise ValueError(f"FP8 payload needs hidden_size % {FP8_BLOCK_SIZE} == 0")
+        self._check_fp8_hidden_size(self.config.payload_format)
         # Agreed in init_afd_connector: the wire format in use (``auto``
         # resolved from the FFN's experts) and the receive layout.
         self.payload_format = BF16_PAYLOAD_FORMAT
@@ -1210,11 +1205,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         )
         # Same infos on every rank: all agree on the wire and the layout
         # before the lanes are built.
-        if (
-            agreed.payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
-            and self.hidden_size % FP8_BLOCK_SIZE != 0
-        ):
-            raise ValueError(f"FP8 payload needs hidden_size % {FP8_BLOCK_SIZE} == 0")
+        self._check_fp8_hidden_size(agreed.payload_format)
         self.payload_format = agreed.payload_format
         self.is_fp8_payload = self.payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
@@ -1344,11 +1335,14 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def is_initialized(self) -> bool:
         return self._initialized
 
-    @property
-    def do_expand(self) -> bool:
-        """vLLM's ``deepep_v2_do_expand``: the FFN receives rows grouped per
-        local expert (expert-major) instead of one row per token."""
-        return not self.token_major
+    def _check_fp8_hidden_size(self, payload_format: str) -> None:
+        """FP8 block-128 rows need whole scale blocks: checked for an
+        explicit format at construction and again for the agreed one."""
+        if (
+            payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
+            and self.hidden_size % FP8_BLOCK_SIZE != 0
+        ):
+            raise ValueError(f"FP8 payload needs hidden_size % {FP8_BLOCK_SIZE} == 0")
 
     @property
     def token_major(self) -> bool:

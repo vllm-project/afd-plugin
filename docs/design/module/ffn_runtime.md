@@ -568,8 +568,9 @@ allow-list (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer CUTLASS). A wire is a
 (`model_executor/ffn/gpu/wires/`): vLLM's prepare/finalize contract for rows
 the connector already received. Its `prepare` reads the rows bound with
 `receiving(rows)` and ignores vLLM's `a1` and routing arguments, never reads
-the forward context or device values on the host, and its `finalize` weights
-and reduces into the output with no communication. Each layer
+the forward context or device values on the host; its `finalize` is vLLM's
+local one (`MoEPrepareAndFinalizeNoDPEPModular`, the base), which weights and
+reduces into the output with no communication. Each layer
 reads the rows as the wire its kernel pairs with.
 `DeepEPV2WorkerPrepareAndFinalize` (`deepep_v2`), for kernels that take
 padded rows, hands the kernel what

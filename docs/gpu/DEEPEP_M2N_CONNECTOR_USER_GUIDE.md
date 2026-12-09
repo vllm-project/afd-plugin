@@ -145,9 +145,9 @@ the Attention ranks.
 The handshake also compares a protocol version, which changes whenever the
 handshake or wire contract does (`deepep_m2n/3` added `transport`;
 `deepep_m2n/7` takes the receive layout from the FFN's experts kernel;
-`deepep_m2n/8` runs the experts on global ids and adds `payload_format:
-auto`; `deepep_m2n/9` runs them as vLLM's `FusedMoEKernel` and checks the
-FFN's wires and routing-weight placement). Ranks
+`deepep_m2n/8` runs the experts as vLLM's `FusedMoEKernel` on global ids,
+checks the FFN's wires and routing-weight placement, and adds
+`payload_format: auto`). Ranks
 whose plugin versions use different protocols fail with `ranks disagree on
 protocol`, even when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN

@@ -15,14 +15,16 @@ is the wire format: one subclass of ``AFDWorkerPrepareAndFinalize`` per wire.
 The FFN runs each layer as vLLM's ``FusedMoEKernel`` of that class and the
 layer's vLLM experts kernel.
 
-Contract for subclasses:
+The base is vLLM's local (no DP/EP) prepare/finalize: its ``finalize`` is
+the top-k weight-and-reduce into ``output``, and it has no dispatchers, rank
+capacity or index dtype of its own. Contract for subclasses:
 
-- ``prepare`` reads the rows bound with ``receiving(rows)``. It ignores
+- ``prepare`` (overridden) reads the rows bound with ``receiving(rows)``. It ignores
   ``a1``, ``topk_ids`` and ``topk_weights``: the FFN routes nothing itself.
   It never reads vLLM's forward context; the connector's bucket ladder sizes
   the rows.
-- ``finalize`` writes ``output``, the rows the connector sends back, and
-  communicates nothing.
+- ``finalize`` (vLLM's) writes ``output``, the rows the connector sends
+  back, and communicates nothing.
 - Neither reads device values on the host: both run inside captured CUDA
   graphs.
 """
@@ -34,13 +36,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import ClassVar
 
-import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+    MoEPrepareAndFinalizeNoDPEPModular,
+)
 
 from afd_plugin.connectors.metadata import WEIGHTS_IN_FINALIZE, RoutedRows
 
 
-class AFDWorkerPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular, ABC):
+class AFDWorkerPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular, ABC):
     """An M2N wire format's receive on the FFN, as vLLM's prepare/finalize."""
 
     # Name the FFN reports in the handshake (ExpertsSpec.wires).
@@ -79,21 +83,15 @@ class AFDWorkerPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular, ABC):
     def activation_format(self) -> mk.FusedMoEActivationFormat:
         return self.FORMAT
 
-    def topk_indices_dtype(self) -> torch.dtype | None:
-        # The FFN routes nothing; the received ids keep the transport's dtype.
-        return None
-
-    def max_num_tokens_per_rank(self) -> int | None:
-        # The connector's capacity bounds the rows, not vLLM's dp metadata.
-        return None
-
-    def num_dispatchers(self) -> int:
-        return 1
-
     def output_is_reduced(self) -> bool:
         # Each FFN rank's rows are final for its experts; Attention's combine
         # sums the FFN ranks' rows per token.
         return True
+
+    def supports_deferred_moe_finalize(self) -> bool:
+        # The connector sends ``output`` back right after finalize; no consumer
+        # may take the top-k reduction over.
+        return False
 
 
 __all__ = ["AFDWorkerPrepareAndFinalize"]
