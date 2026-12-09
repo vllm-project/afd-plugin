@@ -10,6 +10,11 @@ device, a multi-rank launch, or only a host Python environment.
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
+| `mega_precision.py`, `mega_performance.py` | A5, torchrun, 4 or 8 ranks | Bundled three-operator Mega precision and timing |
+| `mega_common.py`, `mega_reference.py` | - | Mega execution and independent CPU expert reference |
+| `mega_device_guard.py` | Linux, npu-smi | Reserved-card monitoring and benchmark invalidation |
+| `mega_report.py` | CPU | Formal-round summaries with matching reservation evidence |
+| `test_mega_harness.py` | CPU; reference needs optional torch | Mega CLI, guard, report, and reference unit checks |
 | `gmm_layered_performance.py` | 1 process, 1 device | Layered W13/W2 latency under eager and ACL graph |
 | `test_afd_async_{harness,performance,golden}.py` | CPU; golden needs optional torch | Harness planning, reporting, and reference numerics |
 | `test_gmm_layered_performance.py` | CPU | Benchmark geometry, case selection, statistics, and reports |
@@ -32,6 +37,10 @@ hardware follow-up:
 [issue #369](https://github.com/vllm-project/afd-plugin/issues/369).
 They use the compact routed-only protocol and do not use the external CAM
 connector, model weights, or shared-expert tensors.
+
+The bundled A5 Mega qualification uses its own harness and model E2E matrix.
+See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for precision
+budgets, rank layouts, timing boundaries and reservation commands.
 
 The second group covers the layered routed-expert operators,
 `gmm_swiglu_quant_v2_layered` (W13) and `grouped_matmul_layered` (W2), which

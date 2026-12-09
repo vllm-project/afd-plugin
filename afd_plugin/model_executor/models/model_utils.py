@@ -82,14 +82,17 @@ def get_afd_model_config(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
                 f"got device_type={device_type!r}",
             )
+        if (
+            model_arch.removeprefix("AFD") in _DEEPSEEK_V41_MODEL_REGISTRATIONS
+            and device_type != "npu"
+        ):
+            raise ValueError(
+                "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
+                f"got device_type={device_type!r}",
+            )
         if model_arch in _MODEL_REGISTRATIONS:
             if model_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
-            if model_arch in _DEEPSEEK_V41_MODEL_REGISTRATIONS and device_type != "npu":
-                raise ValueError(
-                    "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
-                    f"got device_type={device_type!r}",
-                )
             # deepcopy preserves aliasing within the copied object graph, so
             # the pure-text identity hf_text_config is hf_config is retained
             # automatically. vLLM Ascend uses that identity to distinguish

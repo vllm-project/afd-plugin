@@ -35,8 +35,8 @@ Supported models:
 - DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the
   gate, including the hash layers' routing by token ID, and the shared
   experts. On the FFN, set `--moe-backend marlin`, which runs V4-Flash's MXFP4
-  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which fails
-  on the FFN). Attention warms up for minutes, so raise
+  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which has
+  not been run with DeepSeek-V4). Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. No recipe or E2E case runs it yet.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
@@ -269,7 +269,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. Block FP8: `deep_gemm`, which gives the expert-major receive on Hopper. On Hopper, `auto` picks FlashInfer CUTLASS, which takes only BF16 input, so the FP8 payload fails the handshake. BF16: `auto` (Triton) or `triton`; vLLM rejects `deep_gemm`. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8) and DeepGEMM (block FP8). |
+| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. Block FP8: `deep_gemm`, which gives the expert-major receive on Hopper. On Hopper, `auto` picks FlashInfer CUTLASS, which takes only BF16 input, so the FP8 payload fails the handshake. BF16: `auto` (Triton) or `triton`; vLLM rejects `deep_gemm`. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. On Hopper, `auto` also picks Humming ahead of Marlin for weight-only 4-bit experts when humming-kernels is installed. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the FP8 payload fails the handshake. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8) and Humming (block FP8, weight-only 4-bit). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |

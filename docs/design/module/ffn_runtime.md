@@ -237,7 +237,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 27 recipes,
-54 single-deployment cases and 16 multi-pod cases. Each recipe and case
+55 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -253,6 +253,7 @@ On GPU, the standalone FFN service runs only over DeepEP M2N, so only this
 table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
+- **V**: service case only, no FFN Worker case.
 - **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
@@ -263,6 +264,7 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
 | Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
@@ -319,9 +321,8 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
   in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
-  kernel (`--moe-backend marlin`). `auto` picks Humming on Hopper, whose
-  kernel reads vLLM's forward context and fails on the FFN. No recipe or case
-  runs it yet.
+  kernel (`--moe-backend marlin`). `auto` picks Humming on Hopper, which has
+  not been run with DeepSeek-V4. No recipe or case runs it yet.
 
 ## Initialization and empty KV cache
 
@@ -386,7 +387,7 @@ the optional `connector.control_plane` interface:
 
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
-| Mega runner | `CAMAsyncMegaAFDConnector` | Poll the completion event and submit a fused receive/compute/send call when the previous call has completed. The device operator selects a ready DP/layer. All ubatches share one FFN lane, stream and completion event, with at most one fused call in flight. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
+| Mega runner | `CAMAsyncMegaAFDConnector` | Queue up to eight fused receive/compute/send calls per FFN rank on one stream shared by all ubatches. Each call selects a ready DP and layer on the device. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
 | `control_plane is not None` | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
 | `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
 
@@ -449,11 +450,13 @@ loop. For each layer, the runner:
 
 The Mega connector uses neither path: the worker calls
 `MegaNPUFFNModelRunner.execute_connector_driven_step()`, which calls
-`connector.execute_next_experts()`. If the previous completion event is ready,
-the connector submits one fused receive/compute/send call. Otherwise it briefly
-backs off before the next poll. The device operator scans DP publication flags
-and selects the layer; returning from the host step only records submission.
-The next submission waits for the completion event.
+`connector.execute_next_experts()`. The connector submits the first eight calls
+without waiting for completion. Once the queue is full, it polls the oldest
+event and reuses it for the next call when that slot is free. The stream runs
+the calls in order. Each call scans DP publication flags and selects its layer
+when it starts on the device. At shutdown a queued call can remain waiting for
+publication after Attention stops. If the device drain times out, close reports
+an error and retains the communication windows until the worker process exits.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer
@@ -547,7 +550,8 @@ then aggregated for each FFN rank.
 
 `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
 routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
-runner skips the forward-context and DP metadata setup above.
+runner skips the DP metadata setup above and sets an empty forward context
+around the layers, which vLLM's Humming kernels read in `apply`.
 
 The runner builds the model inside `decomposed_routed_experts()`, which
 registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`
@@ -576,7 +580,11 @@ The kernels set the receive layout:
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
 - Otherwise: the token-major receive and the kernel's `apply`, which also
-  applies a layer's SwiGLU clamp (DeepSeek-V4's `swiglu_limit`).
+  applies a layer's SwiGLU clamp (DeepSeek-V4's `swiglu_limit`). Inactive
+  routes (`-1`) reach the kernel as an extra slot that an `[E_local + 1]`
+  expert map sends to `-1`; Humming kernels instead get the `-1` ids with no
+  expert map and the model's expert count, the size of their permute
+  scratch.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the

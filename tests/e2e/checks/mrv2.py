@@ -226,7 +226,7 @@ class Mrv2Session:
                     role_layouts=layouts,
                     backend=self.case.deployment.backend,
                     asynchronous=self.case.deployment.connector
-                    == "CAMAsyncAFDConnector",
+                    in ("CAMAsyncAFDConnector", "CAMAsyncMegaAFDConnector"),
                 )
             else:
                 samples = assert_hash_inputs(

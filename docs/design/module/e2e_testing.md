@@ -32,6 +32,8 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
+  - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/mega_cases.py"
   - "tests/e2e/test_runner.py"
   - "tests/e2e/test_deploy_dsv4_flash_async_skill.py"
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
@@ -79,7 +81,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-65 existing definitions: 52 CUDA and 13 NPU. Stable node IDs and the 16
+66 existing definitions: 53 CUDA and 13 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.

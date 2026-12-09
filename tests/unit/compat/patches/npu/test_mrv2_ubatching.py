@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -13,11 +14,14 @@ from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
 torch = pytest.importorskip("torch")
 from torch import Tensor  # noqa: E402
+
+from tests.unit.fakes.deepseek_v41 import config_for_role, load_replay  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 RUNNER_PATH = REPO_ROOT / "afd_plugin/v1/worker/npu/attention_model_runner_v2.py"
@@ -57,6 +61,49 @@ def _load_functions(path, names, namespace):
         ),
         namespace,
     )
+
+
+@pytest.mark.parametrize("use_ubatching", [False, True])
+@pytest.mark.parametrize("v41", [False, True], ids=["v4", "v41"])
+def test_npu_factory_selects_the_model_state_runner(monkeypatch, use_ubatching, v41):
+    from afd_plugin.config import is_afd_async_dp, parse_afd_config
+
+    config = config_for_role()
+    config.parallel_config.use_ubatching = use_ubatching
+    if not v41:
+        config.model_config.hf_text_config.model_type = "deepseek_v4"
+
+    # Exercise the V4.1 state's real hook; device runner construction is stubbed.
+    generic, specialized = Mock(), Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.v1.worker.npu.ubatch_runner",
+        SimpleNamespace(NPUUBatchRunner=generic),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.model_executor.models.npu.deepseek_v41.ubatch",
+        SimpleNamespace(DeepseekV41UBatchRunner=specialized),
+    )
+    state = (
+        object.__new__(load_replay(monkeypatch).AFDDeepseekV41ModelState)
+        if v41
+        else SimpleNamespace()
+    )
+
+    native = SimpleNamespace(maybe_build_ubatch_runner=None)
+    ns = dict(
+        contextmanager=contextmanager,
+        model_runner=native,
+        ubatch_utils=SimpleNamespace(create_sm_control_context=None),
+        parse_afd_config=parse_afd_config,
+        is_afd_async_dp=is_afd_async_dp,
+    )
+    _load_functions(PATCH_PATH, {"use_npu_ubatch_factory"}, ns)
+    with ns["use_npu_ubatch_factory"](SimpleNamespace(kernel_block_sizes=[])):
+        selected = native.maybe_build_ubatch_runner(config, None, state, [], None, 1)
+    expected = specialized.return_value if v41 else generic.return_value
+    assert selected is (expected if use_ubatching else None)
 
 
 @pytest.fixture
