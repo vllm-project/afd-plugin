@@ -82,8 +82,23 @@ post-load handshake and every rank uses it:
 | DeepGEMM (`--moe-backend deep_gemm`) on block-FP8 experts, Hopper (SM90) | Expert-major: rows grouped per local expert, each group aligned to 128 rows. DeepGEMM reads the receive buffer in place, without vLLM's permute and gather. |
 | Any other kernel, including DeepGEMM on Blackwell | Token-major: one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights; one reply row per token. |
 
+These are vLLM's two DeepEP V2 receive layouts (`do_expand=True` and
+`do_expand=False`), and the FFN hands its kernel what vLLM's DeepEP V2
+receive would hand it under DP+EP: global expert ids with the layer's
+`expert_map`, `-1` for routes to other ranks and for padding rows past the
+received count, and `ExpertTokensMetadata` (the received-row prefix sum, or
+the per-expert counts of grouped rows).
+
+The FFN runs the kernels vLLM's DeepEP V2 pairs with (`PaddedStandard`
+format: Triton, DeepGEMM, Humming) and, from an explicit list, the
+`Standard`-format kernels Marlin, CUTLASS (FP8, FP4, MXFP4, W4A8) and
+FlashInfer CUTLASS. These get vLLM's `Standard` contract: every id is a
+valid expert, and routes to other ranks and padding rows use one extra
+expert that the expert map sends to `-1`. Any other kernel fails when the
+FFN loads.
+
 vLLM logs the chosen backend (`Using DEEPGEMM Fp8 MoE backend ...`). The
-plugin logs the layout (`DeepEP M2N receive layout: ...`) and each layer's
+plugin logs the wire and layout (`DeepEP M2N wire: ...`) and each layer's
 kernel (`Routed experts: ...`) at INFO on the `afd_plugin` logger, which
 vLLM's default logging configuration hides; add that logger in a file passed
 with `VLLM_LOGGING_CONFIG_PATH` to see them.
@@ -120,7 +135,9 @@ the Attention ranks.
 
 The handshake also compares a protocol version, which changes whenever the
 handshake or wire contract does (`deepep_m2n/3` added `transport`;
-`deepep_m2n/7` takes the receive layout from the FFN's experts kernel). Ranks
+`deepep_m2n/7` takes the receive layout from the FFN's experts kernel;
+`deepep_m2n/8` runs the experts on global ids and adds `payload_format:
+auto`). Ranks
 whose plugin versions use different protocols fail with `ranks disagree on
 protocol`, even when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN
@@ -214,17 +231,16 @@ that kernel decides the receive layout (see [Data path](#data-path)).
 
 Removed options: `expert_backend` is rejected as an unknown key. Remove it
 from both roles' configs and choose the FFN kernel with `--moe-backend` on
-the FFN: `deep_gemm` for a block-FP8 checkpoint (required with
-`payload_format: "fp8_block128_fp32"` on Hopper, where `auto` picks a kernel
-that takes only BF16 input and the handshake fails), `triton` in place of
-`fused_experts`, and `auto` (or nothing) in place of `deepgemm` on a BF16
-checkpoint. Restart every Attention and FFN rank together: the handshake
+the FFN: `deep_gemm` for a block-FP8 checkpoint (required for an FP8 wire on
+Hopper, where vLLM's `auto` picks a kernel that takes only BF16 input),
+`triton` in place of `fused_experts`, and `auto` (or nothing) in place of
+`deepgemm` on a BF16 checkpoint. Restart every Attention and FFN rank together: the handshake
 rejects ranks on an older plugin version.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
-| `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). Every FFN experts kernel accepts `bf16`. `fp8_block128_fp32` needs a kernel that takes FP8 block-128 input: `deep_gemm` or `triton` on a block-FP8 checkpoint (`weight_block_size=[128, 128]`); the handshake rejects other kernels. With DeepGEMM E8M0 scales, Attention rounds the scales up to powers of two. |
+| `payload_format` | `str` | `"auto"` | Dispatch wire format. `"auto"` chooses it from the FFN's experts kernels after the weights load, as vLLM's DeepEP V2 does: `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels) when every MoE layer's kernel takes block-FP8 input (`deep_gemm` or `triton` on a block-FP8 checkpoint, `weight_block_size=[128, 128]`), else `"bf16"`. Set `"bf16"` or `"fp8_block128_fp32"` to force one; every FFN experts kernel accepts `bf16`, and the post-load check rejects `fp8_block128_fp32` for kernels that do not take it. FP8 scales are rounded up to powers of two when vLLM's quantization rounds them on the FFN (DeepGEMM E8M0, `VLLM_USE_DEEP_GEMM_E8M0`), for every block-FP8 kernel, as in native vLLM. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
 | `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |

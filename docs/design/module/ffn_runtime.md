@@ -175,8 +175,9 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
   adapter resolves the model path but does not parse or name a model family.
   Like the `vllm serve` FFN, it leaves `payload_format` to the connector:
-  `DeepEPM2NConfig` rejects an unknown format, and the M2N handshake rejects
-  one that does not match the checkpoint's expert weights.
+  `DeepEPM2NConfig` rejects an unknown format, `auto` resolves from the
+  experts kernels after the load, and the M2N handshake rejects a forced
+  format the kernels do not take.
 - `GPUFFNEnvironment` parses the connector options as the connector does
   (before any weight is read), selects the GPU, preflights the transport,
   builds the F-only `VllmConfig` with `EngineArgs.from_cli_args`
@@ -556,7 +557,17 @@ FFN needs a modular kernel because its rows are already routed.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
 binds each MoE layer's `FusedMoEExpertsModular` and fails on a monolithic
-kernel or none. The runner passes the experts' `ExpertsSpec` and the MoE
+kernel or none. It pairs kernels as vLLM's DeepEP V2 does (`PaddedStandard`
+format), plus an explicit list of `Standard` kernels (Marlin, CUTLASS,
+FlashInfer CUTLASS), and fails on any other. Each call hands the kernel what
+vLLM's DeepEP V2 receive would: global expert ids (one launch,
+`expert_ids.globalize_topk_ids`, vLLM's `_globalize_recv_topk_idx` rule)
+with the layer's own `expert_map` and expert count, `-1` for routes to other
+ranks and rows past the received count (`RoutedRows.psum_recv_per_rank`),
+`ExpertTokensMetadata` with that prefix sum, and BF16 rows quantized as
+vLLM's prepare step does (a tensor-wide scale over the received rows only).
+`Standard` kernels get vLLM's `Standard` contract instead: inactive routes
+use a sentinel expert `E` that one extra expert-map entry sends to `-1`. The runner passes the experts' `ExpertsSpec` and the MoE
 layer indices to the collective `init_afd_connector()`, then reserves one set
 of kernel workspaces for the connector's `max_received_rows`, shared by all
 layers and micro-batches, so graph capture allocates none. The bound kernels

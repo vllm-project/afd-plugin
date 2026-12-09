@@ -161,7 +161,10 @@ logger = init_logger(__name__)
 # for the expert-major receive layout.
 # 7: the receive layout comes from the agreed ``expert_alignment``, not
 # from ``receive_layout``.
-PROTOCOL_VERSION = "deepep_m2n/7"
+# 8: the FFN's experts run on global expert ids (vLLM's DeepEP V2 receive);
+# ``payload_format: auto`` and ``ExpertsSpec.fp8_use_ue8m0`` (vLLM's FP8
+# scale rounding on the FFN) replace ``fp8_scale_pow2``.
+PROTOCOL_VERSION = "deepep_m2n/8"
 PAYLOAD_FORMATS = (
     AUTO_PAYLOAD_FORMAT,
     BF16_PAYLOAD_FORMAT,
@@ -1194,13 +1197,14 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.expert_alignment = agreed.expert_alignment
         if self.world_rank == 0:
             logger.info(
-                "DeepEP M2N wire: %s (payload_format=%s)%s; receive layout: %s",
+                "DeepEP M2N wire: %s (payload_format=%s)%s; receive: %s",
                 self.payload_format,
                 self.config.payload_format,
                 ", UE8M0 scales" if self.fp8_use_ue8m0 else "",
-                "token-major"
+                "do_expand=False (token-major)"
                 if self.token_major
-                else f"expert-major, groups aligned to {self.expert_alignment} rows",
+                else "do_expand=True (expert-major, expert_input_alignment="
+                f"{self.expert_alignment})",
             )
         # Never the lanes' bootstrap group: the control plane's close() aborts
         # this group to cancel a pending receive.
@@ -1314,6 +1318,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     @property
     def is_initialized(self) -> bool:
         return self._initialized
+
+    @property
+    def do_expand(self) -> bool:
+        """vLLM's ``deepep_v2_do_expand``: the FFN receives rows grouped per
+        local expert (expert-major) instead of one row per token."""
+        return not self.token_major
 
     @property
     def token_major(self) -> bool:

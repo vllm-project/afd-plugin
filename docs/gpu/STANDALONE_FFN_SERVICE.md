@@ -13,7 +13,7 @@ and DBO path.
 | Supported | Rejected at startup |
 | --- | --- |
 | A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
-| `DeepEPM2NAFDConnector` with `payload_format: bf16` for BF16 weights, or `fp8_block128_fp32` for block-FP8 weights | P2P, afdEP-direct, flexible placement, a payload that doesn't match the weights |
+| `DeepEPM2NAFDConnector` with `payload_format: auto` (default), or `bf16` for BF16 weights and `fp8_block128_fp32` for block-FP8 weights | P2P, afdEP-direct, flexible placement, a payload that doesn't match the weights |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |
@@ -159,8 +159,9 @@ port; each rank prints its address at start).
 - `/status`: phase, `loaded_experts`/`total_experts` (this rank's experts over
   all layers; vLLM's loader reports no per-expert progress, so both values are
   reported together after loading), `parameter_bytes`, `local_expert_first`/
-  `local_expert_last`, `payload_format` (as the connector parsed it, from the
-  end of loading), `m2n_paired`, `attn_tp_size`,
+  `local_expert_last`, `payload_format` (as configured from the end of
+  loading, then the wire in use once paired, with `auto` resolved),
+  `m2n_paired`, `attn_tp_size`,
   `capacity_tokens_per_rank`, `num_buckets`, `network_hybrid`,
   `compute_ep_world_size`, `num_lanes`, `graph_mode`, `dbo` and
   `completed_batches` (one per control payload, including warmup, capture
