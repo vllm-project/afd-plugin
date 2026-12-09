@@ -83,6 +83,39 @@ npu_op_kernel_sources(ascendc_kernels
     KERNEL_DIR ./
 )
 
+set(NATIVE_AFD_COMPILE_OPTS ${KERNEL_COMPILE_OPTS}
+    -I${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include/adv_api
+    -mllvm -enable-hiipu-vf-loop-unroll
+    -mllvm -cce-aicore-dcpreload-args=false)
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_native_ffn_piece_plan.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdNativeFfnPiecePlan OPTIONS ${NATIVE_AFD_COMPILE_OPTS})
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_native_ffn_scheduler.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdNativeFfnScheduler OPTIONS ${NATIVE_AFD_COMPILE_OPTS})
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_async_dispatch_recv_v2.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdAsyncDispatchRecvV2 OPTIONS ${NATIVE_AFD_COMPILE_OPTS})
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_async_dispatch_send_v2.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdAsyncDispatchSendV2 OPTIONS ${NATIVE_AFD_COMPILE_OPTS}
+        -I${CMAKE_CURRENT_SOURCE_DIR}/native_afd_send)
+endif()
+foreach (combine_dir IN ITEMS send recv)
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_async_combine_${combine_dir}_v2.cpp")
+        if (combine_dir STREQUAL "send")
+            set(combine_type AfdAsyncCombineSendV2)
+            # Keep the Native metadata loop and its unroll hint. Bisheng can
+            # report a missed transform for the AOT specialization.
+            set(combine_options -Wno-error=pass-failed)
+        else()
+            set(combine_type AfdAsyncCombineRecvV2)
+            set(combine_options)
+        endif()
+        npu_op_kernel_options(ascendc_kernels ${combine_type} OPTIONS ${NATIVE_AFD_COMPILE_OPTS}
+            -I${CMAKE_CURRENT_SOURCE_DIR}/native_afd_combine ${combine_options})
+    endif()
+endforeach()
+
 # Compile AscendC kernels and link with tiling library
 npu_op_kernel_library(ascendc_kernels
     SRC_BASE ${CMAKE_CURRENT_SOURCE_DIR}/

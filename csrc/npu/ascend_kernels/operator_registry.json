@@ -22,7 +22,15 @@
       "afd_async_combine_recv_arch35",
       "afd_async_atten_send_arch35",
       "afd_async_mega_ffn_arch35",
-      "afd_async_atten_recv_arch35"
+      "afd_async_atten_recv_arch35",
+      "afd_async_dispatch_send_v2",
+      "afd_async_dispatch_recv_v2",
+      "afd_async_combine_send_v2",
+      "afd_async_combine_recv_v2",
+      "afd_native_ffn_poll",
+      "afd_native_ffn_scheduler",
+      "afd_native_ffn_piece_plan",
+      "afd_native_ffn_queue_audit"
     ]
   },
   "operator_meta": {
@@ -64,6 +72,38 @@
     },
     "afd_async_atten_recv_arch35": {
       "requires_shmem": false
+    },
+    "afd_async_dispatch_send_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_dispatch_recv_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_combine_send_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_combine_recv_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_native_ffn_poll": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_native_ffn_scheduler": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_native_ffn_piece_plan": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_native_ffn_queue_audit": {
+      "requires_shmem": false,
+      "experimental": true
     }
   }
 }

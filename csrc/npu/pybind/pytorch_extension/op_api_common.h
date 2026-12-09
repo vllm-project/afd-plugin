@@ -107,6 +107,23 @@ constexpr aclDataType kATenScalarTypeToAclDataTypeTable
 #undef DEFINE_ENUM
 };
 
+inline aclDataType GetAclScalarType(at::ScalarType type) {
+#ifdef AFD_NATIVE_AFD_PROVIDER
+  switch (type) {
+    case at::ScalarType::UInt64: return ACL_UINT64;
+    case at::ScalarType::Float8_e4m3fn: return ACL_FLOAT8_E4M3FN;
+    case at::ScalarType::Float8_e5m2: return ACL_FLOAT8_E5M2;
+    case at::ScalarType::Float8_e8m0fnu: return ACL_FLOAT8_E8M0;
+    case at::ScalarType::Float4_e2m1fn_x2: return ACL_FLOAT4_E2M1;
+    default: break;
+  }
+#endif
+  if (type >= at::ScalarType::Undefined) {
+    return ACL_DT_UNDEFINED;
+  }
+  return kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(type)];
+}
+
 #define GET_OP_API_FUNC(apiName) \
   reinterpret_cast<_##apiName>(GetOpApiFuncAddr(#apiName))
 
@@ -132,7 +149,11 @@ inline bool IsOpInputBaseFormat(const at::Tensor &tensor)
 inline const char *GetOpApiLibName(void) { return "libopapi.so"; }
 
 inline const char *GetCustOpApiLibName(void) {
+#ifdef AFD_NATIVE_AFD_PROVIDER
+  const char *lib_path = std::getenv("AFD_NATIVE_CUST_OPAPI_LIB_PATH");
+#else
   const char *lib_path = std::getenv("AFD_CUST_OPAPI_LIB_PATH");
+#endif
   if (lib_path == nullptr || lib_path[0] == '\0') {
     return nullptr;
   }
@@ -238,7 +259,7 @@ inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
   }
   at::ScalarType scalar_data_type = at_tensor.scalar_type();
   aclDataType acl_data_type =
-      kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(scalar_data_type)];
+      GetAclScalarType(scalar_data_type);
   TORCH_CHECK(
       acl_data_type != ACL_DT_UNDEFINED,
       std::string(c10::toString(scalar_data_type)) + " has not been supported")
@@ -283,6 +304,24 @@ inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
                            const_cast<void *>(aclInput.storage().data()));
   }
 
+#ifdef AFD_NATIVE_AFD_PROVIDER
+  if (acl_data_type == ACL_FLOAT4_E2M1) {
+    TORCH_CHECK(IsOpInputBaseFormat(at_tensor) && dimNum > 0 && at_tensor.is_contiguous(),
+                "packed FLOAT4_E2M1 requires contiguous ND storage");
+    constexpr int64_t values_per_byte = 2;
+    auto logical_sizes = at_tensor.sizes().vec();
+    auto logical_strides = at_tensor.strides().vec();
+    logical_sizes.back() *= values_per_byte;
+    for (size_t dim = 0; dim + 1 < dimNum; ++dim) {
+      logical_strides[dim] *= values_per_byte;
+    }
+    storageDims.back() *= values_per_byte;
+    return aclCreateTensor(
+        logical_sizes.data(), dimNum, acl_data_type, logical_strides.data(),
+        at_tensor.storage_offset() * values_per_byte, format, storageDims.data(),
+        storageDims.size(), const_cast<void *>(at_tensor.storage().data()));
+  }
+#endif
   auto acl_tensor = aclCreateTensor(
       at_tensor.sizes().data(), at_tensor.sizes().size(), acl_data_type,
       at_tensor.strides().data(), at_tensor.storage_offset(), format,
@@ -299,7 +338,7 @@ inline aclScalar *ConvertType(const at::Scalar &at_scalar) {
 
   at::ScalarType scalar_data_type = at_scalar.type();
   aclDataType acl_data_type =
-      kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(scalar_data_type)];
+      GetAclScalarType(scalar_data_type);
   TORCH_CHECK(
       acl_data_type != ACL_DT_UNDEFINED,
       std::string(c10::toString(scalar_data_type)) + " has not been supported")
@@ -400,7 +439,7 @@ inline aclScalar *ConvertType(const c10::optional<at::Scalar> &opt_scalar) {
 }
 
 inline aclDataType ConvertType(const at::ScalarType scalarType) {
-  return kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(scalarType)];
+  return GetAclScalarType(scalarType);
 }
 
 template <typename T>

@@ -116,6 +116,7 @@ def main():
         default=None,
         help="semicolon-separated operator list; omit to compile the full SOC set",
     )
+    parser.add_argument("--enable-experimental", action="store_true")
     args = parser.parse_args()
 
     registry = load_registry(args.registry)
@@ -130,6 +131,16 @@ def main():
             op.removesuffix("_arch35") if op in directories else op for op in user_ops
         ]
         validate_user_ops(user_ops, soc_list)
+
+    if not args.enable_experimental:
+        experimental = {
+            op
+            for op in soc_list
+            if registry["operator_meta"].get(op, {}).get("experimental")
+        }
+        if user_ops and experimental.intersection(user_ops):
+            die("experimental operators require --enable-experimental")
+        soc_list = [op for op in soc_list if op not in experimental]
 
     final_ops = resolve(registry, soc_list, args.shmem == "1", user_ops)
 

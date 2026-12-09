@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Stage the pinned Native AIV dispatch path with the synchronous AFD DS seams."""
+
+import argparse
+import difflib
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+NATIVE_REVISION = "f5ea3045ba7f5c181b10f804f1eabd572db7b431"
+NATIVE_ROOT = "deep_ep/include/"
+NATIVE_DS = "deep_ep/impls/ep/dispatch.hpp"
+NATIVE_DS_BLOB = "0f52d48571c5d101958faf6084354561afc6bea5"
+NATIVE_INCLUDE = re.compile(rb"^\s*#include\s*<(deep_ep/[^>]+)>", re.M)
+MANIFEST_NAME = "native_ep_ds_sources.json"
+DIFF_NAME = "native_ep_ds_source.diff"
+
+
+def read_native(source: Path, name: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "-C", str(source), "show", f"{NATIVE_REVISION}:{NATIVE_ROOT}{name}"]
+    )
+
+
+def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
+    """Require one match per seam and reverse every edit back to exact Git bytes."""
+    staged = original
+    edits: list[tuple[str, bytes, bytes]] = []
+
+    def replace(name: str, old: bytes, new: bytes) -> None:
+        nonlocal staged
+        if staged.count(old) != 1:
+            raise RuntimeError(
+                f"Pinned Native dispatch seam {name!r} did not match exactly once"
+            )
+        staged = staged.replace(old, new)
+        edits.append((name, old, new))
+
+    def replace_span(name: str, first: bytes, following: bytes, new: bytes) -> None:
+        if staged.count(first) != 1 or staged.count(following) != 1:
+            raise RuntimeError(
+                f"Pinned Native dispatch span {name!r} has ambiguous anchors"
+            )
+        start = staged.index(first)
+        end = staged.index(following)
+        if start >= end:
+            raise RuntimeError(
+                f"Pinned Native dispatch span {name!r} has reversed anchors"
+            )
+        replace(name, staged[start:end], new)
+
+    replace(
+        "control_plane_include",
+        b"#include <deep_ep/common/simt.hpp>\n",
+        b"#include <deep_ep/common/simt.hpp>\n#include "
+        b'"afd_native_dispatch_protocol.hpp"\n',
+    )
+    replace(
+        "source_worker_signature",
+        b"void simt_persistent_worker(\n"
+        b"    const layout::EPWorkspaceLayout workspace_layout, const "
+        b"layout::EPWorkspaceLayout host_workspace_layout,\n"
+        b"    __ubuf__ ub_layout_t* ub_layout,\n"
+        b"    __gm__ const uint8_t* x, __gm__ const uint8_t* metadata_send_buffer,\n"
+        b"    __gm__ const layout::DeviceContext* device_context,\n"
+        b"    __gm__ const int64_t* topk_idx,\n"
+        b"    __gm__ int* cumulative_local_expert_recv_stats,\n"
+        b"    __gm__ int* psum_num_recv_tokens_per_rank,\n"
+        b"    __gm__ int* psum_num_recv_tokens_per_expert, __gm__ int* "
+        b"num_unaligned_recv_tokens_per_expert,\n",
+        b"void simt_persistent_worker(\n"
+        b"    const layout::EPWorkspaceLayout workspace_layout,\n"
+        b"    __ubuf__ ub_layout_t* ub_layout,\n"
+        b"    __gm__ const uint8_t* x, __gm__ const uint8_t* metadata_send_buffer,\n"
+        b"    __gm__ const layout::DeviceContext* device_context,\n"
+        b"    __gm__ const int64_t* topk_idx,\n"
+        b"    __gm__ afd::AfdDispatchControl* dispatch_control,\n",
+    )
+    replace(
+        "validate_afd_route_before_narrowing",
+        b"                if (group_lane_idx < kNumTopk)\n"
+        b"                    dst_expert_idx = static_cast<int>(topk_idx[token_idx * "
+        b"kNumTopk + group_lane_idx]);\n",
+        b"""                if (group_lane_idx < kNumTopk) {
+                    const int64_t expert_idx = topk_idx[token_idx * kNumTopk + group_lane_idx];
+                    if (expert_idx != -1 and (expert_idx < kNumExperts / 2 or expert_idx >= kNumExperts))
+                        record_error_and_trap_simt(error_status, layout::kInvalidCommMetadata);
+                    else
+                        dst_expert_idx = static_cast<int>(expert_idx);
+                }
+""",  # noqa: E501
+    )
+    replace(
+        "split_aiv_and_peer_tables",
+        b"    if (thread_idx < kNumRanks and thread_idx != rank_idx)\n"
+        b"        handle::HcommPeerInfo::load_peer_info(ub_layout->peer_info + "
+        b"thread_idx, device_context->scaleup_jetties,\n"
+        b"                              thread_idx < rank_idx ? thread_idx : "
+        b"thread_idx - 1, error_status);\n",
+        b"    if (thread_idx >= kNumRanks / 2 and thread_idx < kNumRanks)\n"
+        b"        handle::HcommPeerInfo::load_peer_info(ub_layout->peer_info + "
+        b"thread_idx, device_context->scaleup_jetties,\n"
+        b"            afd::kAfdPeerTableOffset + (thread_idx < rank_idx ? thread_idx : "
+        b"thread_idx - 1), error_status);\n",
+    )
+    replace_span(
+        "source_token_counts",
+        b"    if constexpr (not kCachedMode) {\n        // scatter rank counts to "
+        b"remote ranks\n",
+        b"    // Write SQEs\n",
+        b"""    // Use the Native AIV that owns the completed prefix for each physical F.
+    for (int peer_idx = vec_core_idx + thread_idx * kNumVecCores; peer_idx < kNumRanks; peer_idx += kNumVecCores * kNumThreads) {
+        if (peer_idx < kNumRanks / 2)
+            continue;
+        auto* count = layout::get_sym_ptr(
+            workspace_layout.get_barrier_signals(), *device_context,
+            &dispatch_control->source[rank_idx].token_count.value, peer_idx);
+        asc_stcg(count, static_cast<uint32_t>(ub_layout->rank_psum[peer_idx]));
+        asc_threadfence();
+    }
+
+""",  # noqa: E501
+    )
+    replace_span(
+        "source_expert_counts",
+        b"    if constexpr (kCachedMode)\n        return;\n\n    // Expert reduction: "
+        b"wait for all vector cores",
+        b"    // Expert reduction: wait for all ranks' arrival\n",
+        b"""    // Preserve Native's per-AIV histogram and local reduction. Each A owns
+    // its source row at F, so complete counts, including zero, overwrite it.
+    if (vec_core_idx == 0 and thread_idx < kNumExperts) {
+        const auto status = reduction::simt::wait_ready(
+            workspace_layout.get_local_expert_histogram_ptr(thread_idx), kNumVecCores);
+        const auto dst_rank_idx = thread_idx / kNumExpertsPerRank;
+        if (dst_rank_idx >= kNumRanks / 2) {
+            const auto dst_expert_idx = thread_idx - dst_rank_idx * kNumExpertsPerRank;
+            auto* count = layout::get_sym_ptr(
+                workspace_layout.get_barrier_signals(), *device_context,
+                &dispatch_control->source[rank_idx].expert_counts.value[dst_expert_idx], dst_rank_idx);
+            asc_stcg(count, static_cast<uint32_t>(reduction::get_reduction_value(status)));
+            asc_threadfence();
+        }
+        *workspace_layout.get_local_expert_histogram_ptr(thread_idx) = 0;
+    }
+
+""",  # noqa: E501
+    )
+    replace_span(
+        "move_receiver_fold_out_of_ds",
+        b"    // Expert reduction: wait for all ranks' arrival\n",
+        b"}\n\ntemplate <int kNumRanks, int kNumExperts, int kNumTopk,\n",
+        b"    // F computes the transaction-specific receiver prefixes after selected "
+        b"A sources arrive.\n",
+    )
+    replace(
+        "aot_callable_signature",
+        b"__global__ __vector__ void dispatch_impl(\n"
+        b"    __gm__ void* x, __gm__ sf_pack_t* sf,\n"
+        b"    __gm__ int64_t* topk_idx, __gm__ float* topk_weights,\n"
+        b"    __gm__ uint8_t* metadata_send_buffer,\n"
+        b"    __gm__ int* cumulative_local_expert_recv_stats,\n"
+        b"    __gm__ int* psum_num_recv_tokens_per_rank,\n"
+        b"    __gm__ int* psum_num_recv_tokens_per_expert, __gm__ int* "
+        b"num_unaligned_recv_tokens_per_expert,\n"
+        b"    __gm__ int* dst_buffer_slot_idx, __gm__ int* dst_gsge_idx,\n"
+        b"    __gm__ void* buffer, __gm__ void* workspace, __gm__ void* "
+        b"host_workspace,\n"
+        b"    __gm__ void* device_context_ptr,\n"
+        b"    const int rank_idx,\n",
+        b"__aicore__ __forceinline__ void afd_dispatch_send_impl(\n"
+        b"    __gm__ void* x, __gm__ sf_pack_t* sf,\n"
+        b"    __gm__ int64_t* topk_idx, __gm__ float* topk_weights,\n"
+        b"    __gm__ uint8_t* metadata_send_buffer,\n"
+        b"    __gm__ int* dst_buffer_slot_idx, __gm__ int* dst_gsge_idx,\n"
+        b"    __gm__ void* buffer, __gm__ void* workspace,\n"
+        b"    __gm__ void* device_context_ptr,\n"
+        b"    __gm__ afd::AfdDispatchControl* dispatch_control,\n"
+        b"    const uint64_t generation,\n"
+        b"    const uint32_t model_layer,\n"
+        b"    const uint64_t pa_base_generation, const uint64_t pa_round_index,\n"
+        b"    const uint64_t pa_microbatch_tokens, const uint64_t pa_round_tokens,\n"
+        b"    const int rank_idx,\n",
+    )
+    replace(
+        "afd_scope_contract",
+        b"    EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);\n"
+        b"    EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0);\n",
+        b"    EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);\n"
+        b"    EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0);\n"
+        b"    EP_STATIC_ASSERT(kNumRanks == afd::kAfdMinPhysicalRanks or kNumRanks == "
+        b"afd::kAfdMaxPhysicalRanks);\n"
+        b"    EP_STATIC_ASSERT(kNumExperts / kNumRanks <= "
+        b"afd::kAfdMaxExpertsPerRank);\n"
+        b"    EP_STATIC_ASSERT(not kCachedMode and not kDoCPUSync and not "
+        b"kDoBarrier);\n"
+        b"    EP_DEVICE_ASSERT(0 <= rank_idx and rank_idx < kNumRanks / 2);\n"
+        b"    EP_DEVICE_ASSERT(dispatch_control != nullptr and generation != 0);\n",
+    )
+    replace(
+        "remove_host_workspace",
+        b"    const auto host_workspace_layout = "
+        b"layout::EPWorkspaceLayout(host_workspace);\n",
+        b"    // AFD count publication uses the symmetric device control plane.\n",
+    )
+    replace_span(
+        "skip_native_interrank_entry_barrier",
+        b"    // Barrier before dispatch\n",
+        b"    // Do notify, SQE writes and local copy pipeline using a SIMT persistent "
+        b"worker\n",
+        b"    // Independent A ranks do not rendezvous before posting this "
+        b"dispatch.\n\n",
+    )
+    replace(
+        "pass_device_control_to_worker",
+        b"            workspace_layout, host_workspace_layout, ub_layout,\n"
+        b"            static_cast<__gm__ const uint8_t*>(x), metadata_send_buffer,\n"
+        b"            device_context,\n"
+        b"            topk_idx, cumulative_local_expert_recv_stats,\n"
+        b"            psum_num_recv_tokens_per_rank, psum_num_recv_tokens_per_expert, "
+        b"num_unaligned_recv_tokens_per_expert,\n",
+        b"            workspace_layout, ub_layout,\n"
+        b"            static_cast<__gm__ const uint8_t*>(x), metadata_send_buffer,\n"
+        b"            device_context,\n"
+        b"            topk_idx, dispatch_control,\n",
+    )
+    replace(
+        "drain_and_publish",
+        b"        jetty.ring_doorbell();\n"
+        b"    }\n"
+        b"\n"
+        b"    // benchmark only: wait for all urma traffic to measure URMA latency\n"
+        b"    if constexpr (kDoBarrier)\n"
+        b"        comm::scalar::barrier<\n"
+        b"            kNumRanks, kNumRanks, kNumTimeoutCycles, true, true, true, "
+        b"kNumVecCores, kNumJetties>(\n"
+        b"                workspace_layout.get_barrier_signals(), *device_context, "
+        b"vec_core_idx, rank_idx);\n",
+        b"""        jetty.ring_doorbell();
+        jetty.template drain<kNumTimeoutCycles>();
+    }
+
+    // Order this AIV's count writes before the local join. The strong-order
+    // tail CQE also makes this AIV's posted payload complete before Ready.
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SyncAll<true>();
+    if (vec_core_idx == 0) {
+        // The same Ready release orders the model layer, counts and payload.
+        // Publish even for a source with no routes to a particular F.
+        __gm__ uint64_t* ready[kNumRanks / 2];
+        #pragma unroll
+        for (int peer_idx = kNumRanks / 2; peer_idx < kNumRanks; ++peer_idx) {
+            auto* remote = layout::get_sym_ptr(
+                workspace_layout.get_barrier_signals(), *device_context,
+                &dispatch_control->source[rank_idx].ready, peer_idx);
+            AscendC::WriteGmByPassDCache(&remote->model_layer, static_cast<uint64_t>(model_layer));
+            if (pa_base_generation != 0) {
+                AscendC::WriteGmByPassDCache(&remote->pa_base_generation, pa_base_generation);
+                AscendC::WriteGmByPassDCache(&remote->pa_round_index, pa_round_index);
+                AscendC::WriteGmByPassDCache(&remote->pa_microbatch_tokens, pa_microbatch_tokens);
+                AscendC::WriteGmByPassDCache(&remote->pa_round_tokens, pa_round_tokens);
+            }
+            ready[peer_idx - kNumRanks / 2] = &remote->generation;
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        for (int peer_idx = kNumRanks / 2; peer_idx < kNumRanks; ++peer_idx) {
+            AscendC::WriteGmByPassDCache(ready[peer_idx - kNumRanks / 2], generation);
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    }
+""",  # noqa: E501
+    )
+
+    replace(
+        "share_aiv_token_bound_with_native_simt",
+        b"                                   kNumVecCores, kNumThreads, "
+        b"kNumSGEPairsPerSQE, kNumTimeoutCycles>>(\n",
+        b"                                   kNumVecCores, kNumThreads, "
+        b"kNumSGEPairsPerSQE, kNumTimeoutCycles,\n"
+        b"                                   kNumExperts / kNumRanks, "
+        b"kNumMaxTokensPerVecCore>>(\n",
+    )
+    replace(
+        "check_repartitioned_aiv_token_bound",
+        b"    EP_DEVICE_ASSERT(0 <= num_tokens and num_tokens <= "
+        b"kNumMaxTokensPerRank);\n",
+        b"    EP_DEVICE_ASSERT(0 <= num_tokens and num_tokens <= kNumMaxTokensPerRank "
+        b"and\n"
+        b"                     num_tokens <= kNumMaxTokensPerVecCore * "
+        b"kNumVecCores);\n",
+    )
+
+    restored = staged
+    for name, old, new in reversed(edits):
+        if restored.count(new) != 1:
+            raise RuntimeError(
+                f"AFD dispatch seam {name!r} cannot be reversed uniquely"
+            )
+        restored = restored.replace(new, old)
+    if restored != original:
+        raise RuntimeError(
+            "Reverse DS transformation changed the original Native source"
+        )
+    return staged, [name for name, _, _ in edits]
+
+
+def stage_dispatch(source: Path, output: Path) -> None:
+    if any((output / name).exists() for name in ("deep_ep", MANIFEST_NAME, DIFF_NAME)):
+        raise FileExistsError("Stage Native DS into a fresh include directory")
+
+    todo = [NATIVE_DS]
+    original_headers: dict[str, bytes] = {}
+    while todo:
+        name = todo.pop()
+        if name in original_headers:
+            continue
+        original_headers[name] = read_native(source, name)
+        todo.extend(
+            match.decode("ascii")
+            for match in NATIVE_INCLUDE.findall(original_headers[name])
+        )
+
+    original = original_headers[NATIVE_DS]
+    blob = hashlib.sha1(
+        f"blob {len(original)}\x00".encode("ascii") + original
+    ).hexdigest()
+    if blob != NATIVE_DS_BLOB:
+        raise RuntimeError(
+            f"Pinned Native dispatch blob did not match {NATIVE_DS_BLOB}"
+        )
+    dispatch, edits = transform_dispatch(original)
+
+    metadata = {}
+    for name, before in sorted(original_headers.items()):
+        after = dispatch if name == NATIVE_DS else before
+        destination = output / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(after)
+        metadata[name] = {
+            "original_sha256": hashlib.sha256(before).hexdigest(),
+            "staged_sha256": hashlib.sha256(after).hexdigest(),
+        }
+
+    unified_diff = difflib.diff_bytes(
+        difflib.unified_diff,
+        original.splitlines(keepends=True),
+        dispatch.splitlines(keepends=True),
+        fromfile=f"a/{NATIVE_DS}".encode(),
+        tofile=f"b/{NATIVE_DS}".encode(),
+    )
+    (output / DIFF_NAME).write_bytes(b"".join(unified_diff))
+    (output / MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "revision": NATIVE_REVISION,
+                "dispatch_blob": blob,
+                "edits": edits,
+                "headers": metadata,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source",
+        type=Path,
+        required=True,
+        help="Repository containing the fixed Native Git object",
+    )
+    parser.add_argument(
+        "--output", type=Path, required=True, help="Fresh AFD DS include directory"
+    )
+    options = parser.parse_args()
+    stage_dispatch(options.source, options.output)
