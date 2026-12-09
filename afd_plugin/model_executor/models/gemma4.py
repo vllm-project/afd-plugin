@@ -127,6 +127,8 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     # decoder layer passes its router logits to the experts, so the remote
     # runner takes no gate. The rest is vLLM's own model.
     # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/gemma4.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)

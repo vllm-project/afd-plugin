@@ -280,6 +280,34 @@ def test_factory_rejects_gate_that_contradicts_gate_placement(
 
 
 @pytest.mark.parametrize(
+    ("connector", "compute_gate_on_attention"),
+    [
+        ("P2pNcclAFDConnector", False),
+        ("P2pNcclAFDConnector", True),
+        (DEEPEP_M2N_CONNECTOR, False),
+    ],
+    ids=["p2p-ffn-gate", "p2p-attention-gate", "m2n-ffn-gate"],
+)
+def test_factory_rejects_model_router_logits_where_attention_does_not_route(
+    monkeypatch, connector, compute_gate_on_attention
+):
+    """A model may compute its own router logits only where Attention routes.
+
+    Why: the P2P runner sends the experts' input, or its own gate's logits,
+    never the model's logits, so the FFN role would route from the wrong
+    tensor. Gemma 4's router reads the residual, not the experts' input.
+    """
+    config = attention_moe_vllm_config(
+        connector=connector, compute_gate_on_attention=compute_gate_on_attention
+    )
+
+    with pytest.raises(ValueError, match="model_computes_router_logits requires"):
+        _build_runner(monkeypatch, config, model_computes_router_logits=True)
+
+    assert config.compilation_config.static_forward_context == {}
+
+
+@pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
         ("parallel_config.enable_eplb", True, "Attention-local EPLB"),

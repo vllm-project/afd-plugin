@@ -371,11 +371,12 @@ def build_expert(
     runner then applies it. A model whose native block computes the router
     logits itself and passes them to the runner (Gemma 4, under DeepEP M2N)
     sets ``model_computes_router_logits`` and passes no gate: the runner
-    routes from those logits. Pass the shared experts when Attention runs them
-    (DeepEP M2N). The configured connector's registration names the runner
-    class, imported here. This function fixes the arguments that describe
-    local experts: the runner registers like a native MoE layer but allocates
-    no expert weights and runs no expert kernel.
+    routes from those logits. That needs ``compute_gate_on_attention`` and a
+    connector whose runner routes on Attention. Pass the shared experts when
+    Attention runs them (DeepEP M2N). The configured connector's registration
+    names the runner class, imported here. This function fixes the arguments
+    that describe local experts: the runner registers like a native MoE layer
+    but allocates no expert weights and runs no expert kernel.
     """
     afd_config = parse_afd_config(vllm_config, validate=False)
     device_type = current_platform.device_type
@@ -388,6 +389,7 @@ def build_expert(
             f"unsupported Attention remote MoE configuration: {placement!r}",
         )
     runner_module, runner_class = runner_path
+    runner_cls = getattr(importlib.import_module(runner_module), runner_class)
     takes_gate = (
         afd_config.compute_gate_on_attention and not model_computes_router_logits
     )
@@ -396,6 +398,17 @@ def build_expert(
             "Attention remote MoE takes the model's gate if and only if "
             "compute_gate_on_attention is set and the model does not compute "
             "its own router logits",
+        )
+    # Only vLLM's routing runner reads the model's logits. The P2P runner
+    # sends the experts' input, or its own gate's logits, so the FFN role
+    # would route from the wrong tensor.
+    if model_computes_router_logits and not (
+        afd_config.compute_gate_on_attention
+        and issubclass(runner_cls, AFDRoutedExpertsMoERunner)
+    ):
+        raise ValueError(
+            "model_computes_router_logits requires compute_gate_on_attention "
+            "and a connector whose Attention runner routes (DeepEP M2N)",
         )
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_eplb:
@@ -434,7 +447,7 @@ def build_expert(
         "tp_size": 1,
         "dp_size": 1,
         "pcp_size": 1,
-        "runner_cls": getattr(importlib.import_module(runner_module), runner_class),
+        "runner_cls": runner_cls,
         "runner_args": None,
         "routed_experts_cls": AFDRemoteRoutedExperts,
         "routed_experts_args": None,
