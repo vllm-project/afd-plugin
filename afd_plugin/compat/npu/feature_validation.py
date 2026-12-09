@@ -209,8 +209,13 @@ def _fail_if_unsupported_npu_afd_async_features(
         if architectures not in (
             ["DeepseekV4ForCausalLM"],
             ["AFDDeepseekV4ForCausalLM"],
+            ["DeepseekV41ForCausalLM"],
+            ["AFDDeepseekV41ForCausalLM"],
         ):
-            raise RuntimeError("Ascend 950 Async CAM requires DeepseekV4ForCausalLM")
+            raise RuntimeError(
+                "Ascend 950 Async CAM requires DeepseekV4ForCausalLM "
+                "or DeepseekV41ForCausalLM"
+            )
         if afd_config.is_ffn_server and parallel_config.tensor_parallel_size != 1:
             raise RuntimeError(
                 "Ascend 950 Async CAM requires F TP=1 with static expert parallelism"

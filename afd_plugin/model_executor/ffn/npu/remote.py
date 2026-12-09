@@ -206,6 +206,7 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
         *,
         attention_gate: ReplicatedLinear | None = None,
         shared_experts: nn.Module | None = None,
+        attention_routing: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         from afd_plugin.connectors.npu.async_cam_runtime.async_cam_dbo import (
             send_async_cam_remote_call,
@@ -215,10 +216,14 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
             restore_cam_dispatch_output,
         )
 
-        assert attention_gate is not None, "Async CAM requires an Attention gate"
-        topk_weights, topk_ids = _cam_gate_topk(
-            self.routed_experts, attention_gate, router_logits, input_ids
-        )
+        if attention_routing is None:
+            assert attention_gate is not None, "Async CAM requires an Attention gate"
+            topk_weights, topk_ids = _cam_gate_topk(
+                self.routed_experts, attention_gate, router_logits, input_ids
+            )
+        else:
+            # V4.1 keeps native text/image routing; transport consumes its routes.
+            topk_weights, topk_ids = attention_routing
         dispatch_payload = prepare_cam_dispatch_payload(
             hidden_states,
             topk_weights,

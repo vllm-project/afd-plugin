@@ -131,7 +131,7 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
         **ASYNC_CAM,
     )
     config.model_config.hf_config.architectures = [
-        "DeepseekV4ForCausalLM" if change != "target" else "DeepseekV41ForCausalLM"
+        "DeepseekV4ForCausalLM" if change != "target" else "UnsupportedForCausalLM"
     ]
     config.model_config.dtype = "fp16" if change == "dtype" else a5_bf16
     config.model_config.enforce_eager = change != "graph"
@@ -157,6 +157,21 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
             fail_if_unsupported_npu_afd_features(config)
     else:
         fail_if_unsupported_npu_afd_features(config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    "architecture", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
+)
+def test_a5_v41_eager_admission(a5_bf16, role, architecture):
+    config = _config_with(
+        role=role,
+        model={"dtype": a5_bf16},
+        extra_config={"dynamicQuant": 0},
+        **ASYNC_CAM,
+    )
+    config.model_config.hf_config.architectures = [architecture]
+    fail_if_unsupported_npu_afd_features(config)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
