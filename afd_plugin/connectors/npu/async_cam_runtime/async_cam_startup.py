@@ -23,6 +23,7 @@ class FFNGraphPlan:
     executor_error: str = ""
     signature: str = ""
     layer_ids: tuple[int, ...] = ()
+    requires_service_start: bool = False
 
 
 def resolve_ffn_mode(plans: list[FFNGraphPlan]) -> str:
@@ -38,6 +39,10 @@ def resolve_ffn_mode(plans: list[FFNGraphPlan]) -> str:
     if mode not in ("eager", "full"):
         raise ValueError("Unknown Async FFN execution mode")
     execution = "FULL" if mode == "full" else "eager"
+    if len({plan.requires_service_start for plan in plans}) != 1:
+        raise ValueError("Async FFN service startup requirements differ across ranks")
+    if plans[0].requires_service_start and mode != "eager":
+        raise ValueError("MegaFFN registered transport requires eager startup")
     if len({plan.signature for plan in plans}) > 1:
         raise ValueError(
             f"Async FFN {execution} is unsupported: "
@@ -62,6 +67,7 @@ class AsyncCAMGraphStartup:
         self.warmup_layer_id: int | None = None
         self.layer_ids: tuple[int, ...] = ()
         self.session_epoch = 0
+        self.requires_service_start = False
         self._store: Store | None = None
         self._prefix = ""
         self._shared_errors = False
@@ -153,6 +159,7 @@ class AsyncCAMGraphStartup:
             self.mode = resolve_ffn_mode(plans)
             ffn_plan = plans[0]
             self.layer_ids = ffn_plan.layer_ids
+            self.requires_service_start = ffn_plan.requires_service_start
             validate_transport = self.mode == "full" or any(
                 entry["transport"].startswith(("pull_v1:", "afd_async_v2:"))
                 for entry in entries
@@ -172,5 +179,10 @@ class AsyncCAMGraphStartup:
         self.check_failure()
         self._publish("service")
 
-    def wait_service_ready(self) -> None:
-        self._wait(self._keys("service", range(self.attn_size, self.world_size)))
+    def wait_service_ready(
+        self, *, timeout_seconds: float = GRAPH_STARTUP_TIMEOUT_SECONDS
+    ) -> None:
+        self._wait(
+            self._keys("service", range(self.attn_size, self.world_size)),
+            timeout_seconds,
+        )

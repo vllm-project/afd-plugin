@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Sequential PA-to-DA Flash pilot with one set of shared FFN model weights."""
+
+from __future__ import annotations
+
+import os
+from time import monotonic, monotonic_ns
+from typing import TYPE_CHECKING
+
+import torch
+
+from afd_plugin.connectors.metadata import (
+    AFDA2FTransferPayload,
+    AFDTransferContext,
+    AFDTransferMetadata,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.native_a5_session import (
+    EXPERT_ALIGNMENT,
+    NATIVE_ACTIVE_EXPERTS,
+    NATIVE_SOURCE_ROWS,
+    NATIVE_TIMEOUT_SECONDS,
+    NativeA5Session,
+    NativeAfdSourceMode,
+    NativeSlice,
+    NativeSource,
+    cam_logger,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import LayerRows
+from afd_plugin.distributed.native_pd import (
+    DA_SOURCE_MASK,
+    PA_SOURCE_MASK,
+    NativePDRole,
+)
+
+if TYPE_CHECKING:
+    from afd_plugin._C_ascend_native_afd import NativeAfdOwner
+    from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+        AsyncCAMGraphStartup,
+    )
+
+# Byte offsets asserted by the PA build's afd_native_ffn_active.hpp. Read
+# transaction control only after the stream which owns the update completes.
+_ACTIVE = 9 * 1024 * 1024
+_PIECE = _ACTIVE + 128
+_PIECE_PHYSICAL_ROWS = _PIECE + 72
+_RETIRED = 3
+_MATERIALIZED = 5
+_NEXT_PIECE = 6
+_PA = "pa"
+_DA = "da"
+
+
+def _control_view(
+    workspace: torch.Tensor, byte_offset: int, size: int, dtype: torch.dtype
+) -> torch.Tensor:
+    return workspace[byte_offset : byte_offset + size].view(dtype)
+
+
+def _reference_capacity(source_rows: int, topk: int, ffn_ranks: int) -> int:
+    # Source groups have PA0 and PA1. Capacity is the aligned 1.2x balanced
+    # routing approximation. The PA planner still checks actual per-expert padding.
+    numerator = 2 * source_rows * topk * 6
+    denominator = ffn_ranks * 5 * EXPERT_ALIGNMENT
+    return (numerator + denominator - 1) // denominator * EXPERT_ALIGNMENT
+
+
+class NativeA5PDSession(NativeA5Session):
+    """Run fixed PA and DA owners on the same eager connector stream."""
+
+    signature_prefix = "native_a5_single_batch:pd_v1:"
+
+    def __init__(
+        self,
+        startup: AsyncCAMGraphStartup,
+        topology: AFDAsyncTopology,
+        hidden: int,
+        topk: int,
+        capacity: int,
+        tp: int,
+        backend_rows: int,
+        *,
+        pd_role: NativePDRole,
+    ) -> None:
+        super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
+        self.pd_role = pd_role
+        self._trace_enabled = os.environ.get("AFD_NATIVE_A5_PD_TRACE") == "1"
+        self.device_layered = os.environ.get("AFD_NATIVE_A5_DEVICE_LAYERED") == "1"
+        self.pa_round_tokens = int(
+            os.environ.get("AFD_NATIVE_A5_PA_ROUND_TOKENS", str(NATIVE_SOURCE_ROWS))
+        )
+        minimum_rows = topk * EXPERT_ALIGNMENT
+        default_rows = min(
+            self.qalloc,
+            max(
+                minimum_rows,
+                _reference_capacity(self.pa_round_tokens, topk, topology.ffn_size),
+            ),
+        )
+        self.pa_rows = int(os.environ.get("AFD_NATIVE_A5_PA_QALLOC", str(default_rows)))
+        if not 1 <= self.pa_round_tokens <= NATIVE_SOURCE_ROWS:
+            raise ValueError(
+                "PA round tokens must be in the configured Native source window"
+            )
+        if (
+            not minimum_rows <= self.pa_rows <= self.qalloc
+            or self.pa_rows % EXPERT_ALIGNMENT
+        ):
+            raise ValueError(
+                "PA Q_alloc must fit one token's aligned routes "
+                "and the eager FFN budget"
+            )
+        self._pa_span = (
+            NATIVE_SOURCE_ROWS + self.pa_round_tokens - 1
+        ) // self.pa_round_tokens
+        self._owners: dict[str, NativeAfdOwner] = {}
+        self._pa_shadow_written = False
+        self._arenas: dict[str, dict[str, torch.Tensor]] = {}
+        self._pa_selection: tuple[int, torch.Tensor] | None = None
+        self._slice_path: str | None = None
+
+    def initialize(self, device: str, group_name: str) -> None:
+        if self.startup.mode != "eager":
+            raise ValueError("Native A5 PD requires eager execution")
+        from afd_plugin import _C_ascend_native_afd
+
+        provider = os.environ.get("AFD_NATIVE_CUST_OPAPI_LIB_PATH", "")
+        if not os.path.isfile(provider):
+            raise RuntimeError(
+                "AFD_NATIVE_CUST_OPAPI_LIB_PATH must point "
+                "to the native-only PD provider"
+            )
+        self.device = torch.device(device)
+        self.ops = torch.ops.afd_ascend
+        self.comm_ops = torch.ops.afd_async_op_lib
+        self.stream = torch.npu.current_stream(device)
+        self.store = self.startup._store
+        if self.store is None or not self.startup.layer_ids:
+            raise RuntimeError(
+                "Native A5 PD requires a negotiated store and layer table"
+            )
+        self.layers = self.startup.layer_ids
+        self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
+        t = self.topology
+        # All eight ranks create/release both owners in the same order. The
+        # initial request uses DA slot 0; DA slot 1 remains independent storage.
+        for path, windows, pa_mode, mask in (
+            (_PA, 1, True, PA_SOURCE_MASK),
+            (_DA, 2, False, 0),
+        ):
+            owner = _C_ascend_native_afd.NativeAfdOwner.create(
+                self.store,
+                f"flash-pd-{self.startup.session_epoch}-{path}",
+                t.world_rank,
+                t.world_size,
+                False,
+                NATIVE_TIMEOUT_SECONDS,
+                False,
+                windows,
+                1,
+                pa_mode,
+                mask,
+            )
+            self._owners[path] = owner
+            owner.wait_peer_ready(self.store)
+            audit = owner.audit()
+            if audit["network_layer"] != 1 or audit["capacity"] != NATIVE_SOURCE_ROWS:
+                raise RuntimeError(f"Native A5 PD owner geometry mismatch: {audit}")
+            self._arenas[path] = owner.tensors(slot=0)
+            if path == _DA and self.da_dual_enabled:
+                self._bind_da_arenas(owner, self._arenas[path], audit)
+            cam_logger.info(
+                "Native A5 PD transport registered path=%s role=%s rank=%d "
+                "physical_device=%d network_layer=%d",
+                path,
+                self.pd_role,
+                t.world_rank,
+                audit["physical_device"],
+                audit["network_layer"],
+            )
+        pa, da = (self._arenas[path] for path in (_PA, _DA))
+        if (
+            pa["buffer"].data_ptr() == da["buffer"].data_ptr()
+            or pa["workspace"].data_ptr() == da["workspace"].data_ptr()
+        ):
+            raise RuntimeError("Native A5 PD owners overlap")
+        active = _PA if self.pd_role == "pa" else _DA
+        self.owner, self.arena = self._owners[active], self._arenas[active]
+        self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
+
+    @property
+    def source_uses_da_windows(self) -> bool:
+        return self.da_dual_enabled and self.pd_role == _DA
+
+    def _check_owner(self) -> None:
+        for path, owner in self._owners.items():
+            if status := owner.last_error():
+                raise RuntimeError(
+                    f"Native A5 PD {path} failed with device status {status}"
+                )
+
+    def dispatch(
+        self,
+        context: AFDTransferContext,
+        x: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        valid_rows: int,
+    ) -> None:
+        if self.pd_role == "da":
+            super().dispatch(context, x, indices, weights, valid_rows)
+            return
+        if self.pd_role != "pa" or self._native_pending is not None:
+            raise RuntimeError("Native A5 PD cannot dispatch this PA source invocation")
+        rows = x.size(0)
+        if (
+            x.shape != (rows, self.hidden)
+            or x.dtype != torch.bfloat16
+            or not 0 <= valid_rows <= rows <= self.capacity
+        ):
+            raise ValueError("Invalid Native A5 PA activation matrix or source extent")
+        if indices.shape != (rows, self.topk) or weights.shape != indices.shape:
+            raise ValueError("Native A5 PA routes must match the source rows")
+        current = torch.npu.current_stream(self.device)
+        if current != self.stream:
+            self.stream.wait_stream(current)
+        with torch.npu.stream(self.stream):
+            if valid_rows:
+                x_input = x[:valid_rows].contiguous()
+                active = indices[:valid_rows]
+                topk = torch.where(active >= 0, active + NATIVE_ACTIVE_EXPERTS, active)
+                weights = weights[:valid_rows].contiguous()
+            else:
+                x_input = x.new_zeros((1, self.hidden))
+                topk = indices.new_full((1, self.topk), -1)
+                weights = weights.new_zeros((1, self.topk))
+            t, a = self.topology, self.arena
+            generation = 1 + self.sequence * self._pa_span
+            scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
+                x_input,
+                self.sf,
+                topk,
+                weights,
+                a["buffer"],
+                a["workspace"],
+                a["device_context"],
+                a["control"],
+                a["slot_credit"],
+                t.world_size,
+                t.world_rank,
+                valid_rows,
+                generation,
+                self.layer_slot[context.metadata.layer_idx],
+                self.pa_round_tokens,
+            )
+            self._native_pending = NativeSource(
+                context, x_input, topk, weights, scratch, generation, valid_rows, rows
+            )
+            self.sequence += 1
+
+    def _trace_source(self, path: str, pending: NativeSource) -> None:
+        if self._trace_enabled:
+            quantum = self.pa_round_tokens if path == _PA else NATIVE_SOURCE_ROWS
+            rounds = 1 + max(0, pending.logical_rows - 1) // quantum
+            cam_logger.info(
+                "Native A5 PD trace source_done role=%s rank=%d generation=%d "
+                "rows=%d rounds=%d at_ns=%d",
+                path,
+                self.topology.world_rank,
+                pending.generation,
+                pending.logical_rows,
+                rounds,
+                monotonic_ns(),
+            )
+
+    def combine(self, stage: int, context: AFDTransferContext | None) -> torch.Tensor:
+        if self.pd_role == "da":
+            da_source = self._source_for_combine(stage, context)
+            output = super().combine(stage, context)
+            self._trace_source(_DA, da_source)
+            return output
+        pending = self._native_pending
+        if (
+            pending is None
+            or pending.context.metadata.stage_idx != stage
+            or (context is not None and pending.context is not context)
+        ):
+            raise RuntimeError("Native A5 PD return has no matching PA source batch")
+        t, a = self.topology, self.arena
+        with torch.npu.stream(self.stream):
+            values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
+                pending.indices,
+                a["buffer"],
+                a["device_context"],
+                a["return_control"],
+                a["slot_credit"],
+                t.world_size,
+                t.world_rank,
+                pending.logical_rows,
+                (1 << t.ffn_size) - 1,
+                pending.generation,
+                self.pa_round_tokens,
+            )
+            if pending.output_rows == pending.logical_rows:
+                output = values[: pending.output_rows]
+            else:
+                output = values.new_zeros((pending.output_rows, self.hidden))
+                output[: pending.logical_rows].copy_(values[: pending.logical_rows])
+            self.stream.synchronize()
+            self._check_owner()
+            self._native_pending = None
+        current = torch.npu.current_stream(self.device)
+        if current != self.stream:
+            current.wait_stream(self.stream)
+        self._trace_source(_PA, pending)
+        shadow = os.environ.get("AFD_NATIVE_PD_SHADOW_DIR")
+        if (
+            shadow
+            and not self._pa_shadow_written
+            and os.path.isfile(os.path.join(shadow, "trace.enabled"))
+        ):
+            import numpy as np
+
+            rows = pending.logical_rows
+            np.savez(
+                os.path.join(shadow, f"A{t.world_rank}-g{pending.generation}.npz"),
+                x=pending.x[:rows].view(torch.uint16).cpu().numpy(),
+                topk=pending.indices[:rows].cpu().numpy(),
+                weights=pending.weights[:rows].cpu().numpy(),
+                output=output[:rows].view(torch.uint16).cpu().numpy(),
+                generation=pending.generation,
+                model_layer=pending.context.metadata.layer_idx,
+            )
+            self._pa_shadow_written = True
+        return output
+
+    def _select(self) -> tuple[str, int, torch.Tensor, str] | None:
+        if self._pa_selection is not None:
+            return (_PA, *self._pa_selection, "")
+        t = self.topology
+        for path, mask, rows in (
+            (_DA, DA_SOURCE_MASK, self.qalloc),
+            (_PA, PA_SOURCE_MASK, 0),
+        ):
+            if path == _DA:
+                mask = self._da_mask(mask)
+            a = self._arenas[path]
+            observation = self.ops.afd_native_ffn_poll(a["control"], t.world_size)
+            picked, model_layer = self.ops.afd_native_ffn_scheduler_layered(
+                a["control"],
+                a["workspace"],
+                observation,
+                t.world_size,
+                t.world_rank,
+                mask,
+                rows,
+                len(self.layers),
+            )
+            generation, selected, _, status = picked.tolist()
+            if status == 1:
+                if generation <= 0 or selected == 0 or selected & ~mask:
+                    raise RuntimeError(
+                        f"Native A5 PD {path} returned invalid source membership"
+                    )
+                if path == _PA:
+                    # The PA layer stays frozen across pieces. Keep a device
+                    # tensor independent of the Scheduler's output allocation.
+                    self._pa_selection = (generation, model_layer.clone())
+                    return (_PA, *self._pa_selection, "")
+                return (
+                    path,
+                    generation,
+                    model_layer,
+                    self._trace_dual_members(a, selected),
+                )
+            if status not in (0, -2):
+                raise RuntimeError(
+                    f"Native A5 PD {path} scheduler returned status {status}"
+                )
+        return None
+
+    def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
+        if self.pd_role != "shared_ffn" or self.current_slice is not None:
+            raise RuntimeError("Native A5 PD receive requires an idle shared FFN slice")
+        t = self.topology
+        deadline = monotonic() + NATIVE_TIMEOUT_SECONDS
+        with torch.npu.stream(self.stream):
+            while True:
+                self.startup.check_failure()
+                selection = self._select()
+                if selection is not None:
+                    break
+                if not wait:
+                    return None
+                if monotonic() >= deadline:
+                    raise TimeoutError(
+                        "Native A5 PD timed out waiting for either Attention role"
+                    )
+            path, generation, index, members = selection
+            a = self._arenas[path]
+            rank_prefix = torch.empty(
+                t.world_size, device=self.device, dtype=torch.int32
+            )
+            expert_prefix = torch.empty(
+                t.expert_per_rank, device=self.device, dtype=torch.int32
+            )
+            args = (
+                a["buffer"],
+                a["workspace"],
+                rank_prefix,
+                expert_prefix,
+                a["device_context"],
+                a["control"],
+            )
+            if path == _PA:
+                groups = torch.empty(
+                    t.expert_per_rank, device=self.device, dtype=torch.int64
+                )
+                x, _, weights, metadata = (
+                    self.comm_ops.afd_async_dispatch_recv_arch35_v2(
+                        *args,
+                        groups,
+                        t.world_size,
+                        t.world_rank,
+                        self.pa_rows,
+                        False,
+                        NativeAfdSourceMode.PREFILL,
+                    )
+                )
+                active_generation, _, phase = _control_view(
+                    a["workspace"], _ACTIVE, 24, torch.int64
+                ).tolist()
+                if (active_generation, phase) != (generation, _MATERIALIZED):
+                    raise RuntimeError(
+                        f"Native A5 PD PA DR failed to materialize "
+                        f"generation {generation}"
+                    )
+                rows = int(
+                    _control_view(
+                        a["workspace"], _PIECE_PHYSICAL_ROWS, 4, torch.int32
+                    ).item()
+                )
+                row_budget = self.pa_rows
+            else:
+                x, _, weights, metadata = (
+                    self.comm_ops.afd_async_dispatch_recv_arch35_v2(
+                        *args,
+                        None,
+                        t.world_size,
+                        t.world_rank,
+                        self.qalloc,
+                        False,
+                        NativeAfdSourceMode.DECODE,
+                    )
+                )
+                ends = (
+                    (expert_prefix.to(torch.int64) + EXPERT_ALIGNMENT - 1)
+                    // EXPERT_ALIGNMENT
+                    * EXPERT_ALIGNMENT
+                )
+                groups = torch.diff(ends, prepend=ends.new_zeros((1,)))
+                rows, row_budget = int(ends[-1].item()), self.qalloc
+            self._check_owner()
+            if not 0 <= rows <= row_budget:
+                raise RuntimeError(
+                    f"Native A5 PD {path} returned an invalid physical row extent"
+                )
+            if self.device_layered:
+                layer = -1
+                state = NativeSlice(
+                    generation,
+                    0,
+                    (),
+                    rank_prefix,
+                    weights,
+                    metadata,
+                    index,
+                    groups,
+                    members,
+                )
+            else:
+                layer = self.layers[int(index.item())]
+                grouped = (LayerRows(layer, 0, tuple(groups.tolist())),) if rows else ()
+                state = NativeSlice(
+                    generation, 0, grouped, rank_prefix, weights, metadata
+                )
+            self._slice_path = path
+            self.current_slice = AFDTransferContext(
+                AFDTransferMetadata(layer, 0, [rows]), state
+            )
+            return AFDA2FTransferPayload(x[:rows], self.current_slice)
+
+    def send_ffn(self, result: torch.Tensor, context: AFDTransferContext) -> None:
+        state = context.states
+        path = self._slice_path
+        if (
+            context is not self.current_slice
+            or not isinstance(state, NativeSlice)
+            or path not in (_PA, _DA)
+        ):
+            raise RuntimeError("Native A5 PD CS has no matching frozen slice")
+        rows = context.metadata.total_tokens
+        if result.shape != (rows, self.hidden) or result.dtype != torch.bfloat16:
+            raise ValueError("Expected BF16 rows for the Native A5 PD return")
+        current = torch.npu.current_stream(self.device)
+        if current != self.stream:
+            self.stream.wait_stream(current)
+        t, a = self.topology, self._arenas[path]
+        with torch.npu.stream(self.stream):
+            weighted = result.new_empty(
+                (self.pa_rows if path == _PA else self.qalloc, self.hidden)
+            )
+            weighted[:rows] = (result.float() * state.weights[:rows, None]).bfloat16()
+            trace_sources = ""
+            if self._trace_enabled and not (path == _DA and self.da_dual_enabled):
+                _, mask, _ = _control_view(
+                    a["workspace"], _ACTIVE, 24, torch.int64
+                ).tolist()
+                # offsetof(AfdFfnActive, da_source_generations) == 64 in build-30.
+                source_epochs = (
+                    [state.transaction] * t.attn_size
+                    if path == _PA
+                    else _control_view(
+                        a["workspace"], _ACTIVE + 64, 32, torch.int64
+                    ).tolist()
+                )
+                trace_sources = ",".join(
+                    f"{source}:{source_epochs[source]}"
+                    for source in range(t.attn_size)
+                    if mask & (1 << source)
+                )
+            trace_final = True
+            args = (
+                weighted,
+                state.weights,
+                state.metadata,
+                state.rank_prefix,
+                a["buffer"],
+                a["workspace"],
+                a["device_context"],
+                a["return_control"],
+                t.world_size,
+                t.world_rank,
+            )
+            if path == _PA:
+                self.comm_ops.afd_async_combine_send_arch35_v2(
+                    *args, NativeAfdSourceMode.PREFILL
+                )
+                active_generation, _, phase = _control_view(
+                    a["workspace"], _ACTIVE, 24, torch.int64
+                ).tolist()
+                if active_generation != state.transaction or phase not in (
+                    _RETIRED,
+                    _NEXT_PIECE,
+                ):
+                    raise RuntimeError(
+                        f"Native A5 PD PA CS failed to commit "
+                        f"generation {state.transaction}"
+                    )
+                trace_final = phase == _RETIRED
+                if trace_final:
+                    self._pa_selection = None
+            else:
+                self.comm_ops.afd_async_combine_send_arch35_v2(
+                    *args, NativeAfdSourceMode.DECODE
+                )
+            self.stream.synchronize()
+            self._check_owner()
+        if path == _DA and state.da_members and self.da_dual_trace:
+            assert state.device_layer_index is not None
+            cam_logger.info(
+                "Native A5 DA ffn_done rank=%d layer_slot=%d "
+                "selected=%s rows=%d at_ns=%d",
+                self.topology.world_rank,
+                state.device_layer_index.item(),
+                state.da_members,
+                rows,
+                monotonic_ns(),
+            )
+        if (
+            self._trace_enabled
+            and trace_final
+            and not (path == _DA and self.da_dual_enabled)
+        ):
+            cam_logger.info(
+                "Native A5 PD trace ffn_done role=%s rank=%d "
+                "sources=%s rows=%d at_ns=%d",
+                path,
+                t.world_rank,
+                trace_sources,
+                rows,
+                monotonic_ns(),
+            )
+        self._slice_path = None
+        self.current_slice = None
+
+    def keep_serving(self, shutdown_requested: bool) -> bool:
+        return self._pa_selection is not None or super().keep_serving(
+            shutdown_requested
+        )
+
+    def finish_receiver(self) -> None:
+        if self._pa_selection is not None:
+            raise RuntimeError(
+                "Outstanding PA pieces during Native A5 PD receiver shutdown"
+            )
+        super().finish_receiver()
+
+    def prepare_close(self, initialized: bool) -> None:
+        if not self._owners:
+            return
+        if (
+            self.has_pending_attention
+            or self.current_slice is not None
+            or self._pa_selection is not None
+        ):
+            raise RuntimeError("Outstanding Native A5 PD transaction during shutdown")
+        t = self.topology
+        if initialized and t.world_rank < t.attn_size:
+            self.stream.synchronize()
+            self._check_owner()
+            self.startup._publish("native_a5_source_quiet")
+            self.startup._wait(
+                self.startup._keys(
+                    "native_a5_receiver_stopped", range(t.attn_size, t.world_size)
+                )
+            )
+        elif initialized and not self.receiver_finished:
+            raise RuntimeError("Native A5 PD receiver must exit before owner shutdown")
+        for arena in self._da_arenas:
+            arena.clear()
+        self._da_arenas = ()
+        for arena in self._arenas.values():
+            arena.clear()
+        for path in (_DA, _PA):
+            owner = self._owners.get(path)
+            if owner is not None:
+                owner.close(self.store)
+                del self._owners[path]
+        self.owner = None
+        cam_logger.info("Native A5 PD both owners released rank=%d", t.world_rank)

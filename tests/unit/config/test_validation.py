@@ -177,6 +177,39 @@ def test_async_cam_target_graph_accepts_independent_attention_dps(
     )
 
 
+@pytest.mark.parametrize(
+    "pd_role,role,dp_size,tp_size,attention_ranks,error",
+    [
+        ("pa", "attention", 1, 2, 4, None),
+        ("da", "attention", 1, 2, 4, None),
+        ("shared_ffn", "ffn", 4, 1, 4, None),
+        ("pa", "attention", 2, 2, 4, "requires role=attention, DP=1, TP=2"),
+        ("da", "attention", 1, 2, 2, "requires four global Attention"),
+    ],
+)
+def test_native_pd_validates_role_local_world_size(
+    monkeypatch, mrv2_config, pd_role, role, dp_size, tp_size, attention_ranks, error
+):
+    monkeypatch.setenv("AFD_NATIVE_A5_FLASH", "1")
+    config = mrv2_vllm_config(
+        role=role,
+        num_attention_ranks=attention_ranks,
+        num_ffn_ranks=4,
+        data_parallel_size=dp_size,
+        tensor_parallel_size=tp_size,
+    )
+    config.additional_config["afd"].update(
+        connector="CAMAsyncAFDConnector",
+        **{"async": True},
+        compute_gate_on_attention=True,
+        connector_extra_config={"native_pd_role": pd_role},
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        validate_npu_model_runner_v2_config(
+            config, expected_role=role, device_type="npu"
+        )
+
+
 @pytest.mark.parametrize("draft_eager", [True, False])
 def test_async_cam_target_graph_accepts_dspark_tp4(
     monkeypatch, mrv2_config, draft_eager

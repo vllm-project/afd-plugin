@@ -630,6 +630,9 @@ class NativeCAMComputeBackend:
         from afd_plugin.compat.npu.afd_async_mxfp_stack import (
             load_afd_async_ffn_extension,
         )
+        from afd_plugin.connectors.npu.async_cam_runtime.native_a5_session import (
+            NativeA5Session,
+        )
         from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
             AfdAsyncMXFPExecutor,
         )
@@ -641,6 +644,10 @@ class NativeCAMComputeBackend:
         if session.registered_work is None:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
+            )
+        if isinstance(session, NativeA5Session) and session.device_layered:
+            raise ValueError(
+                "The standalone Native AFD MXFP4 executor requires host-selected layers"
             )
         if not isinstance(model, AFDDeepseekV4ForCausalLM):
             raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")

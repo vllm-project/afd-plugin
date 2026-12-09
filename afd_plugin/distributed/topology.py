@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from afd_plugin.config import AFDConfig
+from afd_plugin.distributed.native_pd import native_pd_placement
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -90,6 +91,13 @@ def resolve_role_rank(vllm_config: VllmConfig, config: AFDConfig) -> int:
         tp_rank = 0
 
     role_rank = (dp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+    placement = native_pd_placement(vllm_config, config)
+    if placement is not None:
+        if not 0 <= role_rank < placement.local_ranks:
+            raise ValueError(
+                f"Invalid local AFDPD rank {role_rank} for {placement.role}"
+            )
+        role_rank += placement.rank_offset
     if config.role == "attention":
         role_size = config.num_attention_ranks
     elif config.role == "ffn":
