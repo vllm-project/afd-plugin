@@ -183,3 +183,34 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     )
 
     model_utils.reject_unsupported_features(vllm_config, "Example")
+
+
+def test_v41_registration_preserves_nested_native_config(monkeypatch):
+    utils = load_host_module(
+        monkeypatch, "afd_plugin.model_executor.models.model_utils"
+    )
+    text = SimpleNamespace(model_type="deepseek_v41_text", engram_layer_ids=[1, 14])
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"], text_config=text
+        ),
+        hf_text_config=text,
+    )
+    assert utils.has_afd_model_registration(config)
+    mapped = utils.get_afd_model_config(config, device_type="npu")
+    assert mapped.hf_config.architectures == ["AFDDeepseekV41ForCausalLM"]
+    assert mapped.hf_config.text_config is mapped.hf_text_config
+    assert mapped.hf_text_config.engram_layer_ids == [1, 14]
+    assert config.hf_config.architectures == ["DeepseekV41ForCausalLM"]
+
+
+@pytest.mark.parametrize(
+    "arch", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
+)
+def test_v41_registration_rejects_cuda(monkeypatch, arch):
+    utils = load_host_module(
+        monkeypatch, "afd_plugin.model_executor.models.model_utils"
+    )
+    config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
+    with pytest.raises(ValueError, match="V4.1.*NPU"):
+        utils.get_afd_model_config(config, device_type="cuda")
