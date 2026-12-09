@@ -482,3 +482,77 @@ def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     assert cfg.parallel_config.ubatch_size == 2
     assert cfg.parallel_config.all2all_backend == "allgather_reducescatter"
     assert args.all2all_backend == "allgather_reducescatter"
+
+
+@pytest.mark.vllm_runtime
+@pytest.mark.parametrize(
+    "connector,image_limit,lora,rejection",
+    [
+        ("CAMAsyncMegaAFDConnector", 0, False, None),
+        ("CAMAsyncMegaAFDConnector", 1, False, "multimodal models"),
+        ("CAMP2pAFDConnector", 0, False, "prefill context parallelism"),
+        ("CAMAsyncMegaAFDConnector", 0, True, "with LoRA"),
+    ],
+)
+def test_v41_dbo_revalidation_uses_native_runner_checks(
+    monkeypatch, connector, image_limit, lora, rejection
+):
+    native = pytest.importorskip("vllm.config.vllm")
+    # Run the pinned validator that rejects PCP/multimodal DBO. Isolate the
+    # rest of engine startup so the test needs neither weights nor an NPU.
+    config = object.__new__(native.VllmConfig)
+    config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="deepseek_v41"),
+        enforce_eager=True,
+        is_encoder_decoder=False,
+        is_multimodal_model=True,
+        is_hybrid=False,
+        multimodal_config=SimpleNamespace(
+            get_limit_per_prompt=lambda modality: image_limit,
+            enable_mm_embeds=False,
+            mm_encoder_only=False,
+        ),
+    )
+    config.parallel_config = SimpleNamespace(
+        use_ubatching=True,
+        prefill_context_parallel_size=2,
+        pipeline_parallel_size=1,
+        distributed_executor_backend="mp",
+        all2all_backend="flashinfer_all2allv",
+    )
+    config.lora_config = object() if lora else None
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=native.CUDAGraphMode.NONE
+    )
+    config.additional_config = {
+        "afd": {
+            "role": "attention",
+            "connector": connector,
+            "async": connector == "CAMAsyncMegaAFDConnector",
+        }
+    }
+    _install_fake_vllm_config(monkeypatch)
+    _set_fake_platform(is_cuda=False, device_type="npu")
+    monkeypatch.setattr(
+        native,
+        "current_platform",
+        SimpleNamespace(uses_standalone_cpu_model_runner=lambda: False),
+    )
+    monkeypatch.setattr(
+        npu_compat, "apply_afd_ascend_config_patch_if_needed", lambda: None
+    )
+    patch = _load_patch_module()
+    monkeypatch.setattr(
+        patch,
+        "_original_vllm_config_post_init",
+        native.VllmConfig._validate_model_runner,
+    )
+    for _ in range(2):
+        if rejection:
+            with pytest.raises(ValueError, match=rejection):
+                patch.__post_init__(config)
+        else:
+            patch.__post_init__(config)
+        assert config.parallel_config.all2all_backend == "flashinfer_all2allv"
+        assert "_get_dbo_unsupported_features" not in vars(config)
+        assert "_resolve_and_verify_engram_config" not in vars(config)

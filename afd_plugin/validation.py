@@ -87,6 +87,15 @@ def cam_receive_capacity() -> int:
     return capacity
 
 
+def is_v41_mega_attention(config: VllmConfig, afd: AFDConfig | None) -> bool:
+    if afd is None or afd.connector != MEGA_CONNECTOR or afd.role != "attention":
+        return False
+    return (
+        getattr(config.model_config.hf_text_config, "model_type", None)
+        == "deepseek_v41"
+    )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (
@@ -104,10 +113,14 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         if afd_config.is_attention_server
         else afd_config.num_ffn_ranks
     )
-    distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    distributed = (
+        parallel.data_parallel_size
+        * parallel.tensor_parallel_size
+        * parallel.prefill_context_parallel_size
+    )
     if configured != distributed:
         raise RuntimeError(
-            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "
+            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP * PCP: "
             f"configured={configured}, distributed={distributed}",
         )
 
@@ -241,7 +254,13 @@ def validate_npu_model_runner_v2_config(
     # live in feature_validation and run from both workers before this point.
 
     parallel = vllm_config.parallel_config
-    validate_no_pp_or_cp(vllm_config)
+    if not is_v41_mega_attention(vllm_config, afd_config):
+        validate_no_pp_or_cp(vllm_config)
+    elif (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise RuntimeError("DeepSeek V4.1 Mega requires PP1 and DCP1")
     validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel

@@ -22,8 +22,8 @@ def weight_policy():
     # Match the V4 harness: execute the real pure helpers and constants,
     # without importing the native model or duplicating its prefix policy.
     path = (
-        Path(__file__).resolve().parents[5]
-        / "afd_plugin/model_executor/models/npu/deepseek_v41.py"
+        Path(__file__).resolve().parents[6]
+        / "afd_plugin/model_executor/models/npu/deepseek_v41/model.py"
     )
     names = {"_checkpoint_weight_roles"}
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -192,12 +192,13 @@ def test_vision_router_bias_stays_on_the_ffn_role(_checkpoint_weight_roles) -> N
     ) == frozenset({"ffn"})
 
 
-def test_unclassified_layer_paths_are_rejected(_checkpoint_weight_roles) -> None:
+@pytest.mark.parametrize("mega", [False, True])
+def test_unclassified_layer_paths_are_rejected(_checkpoint_weight_roles, mega) -> None:
     with pytest.raises(
         RuntimeError,
         match="unclassified DeepSeek-V4.1 checkpoint weight",
     ):
-        _checkpoint_weight_roles("model.layers.0.unexpected.weight")
+        _checkpoint_weight_roles("model.layers.0.unexpected.weight", mega=mega)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
@@ -237,3 +238,38 @@ def test_outer_wrapper_exposes_the_ffn_runner_flags() -> None:
     # This PR only supports the synchronous CAMP2P gate-on-FFN path, so the
     # runner must not wait for a routing tensor.
     assert wrapper.afd_requires_attention_routing is False
+
+
+@pytest.mark.parametrize(
+    "path,roles",
+    [
+        ("layers.14.engram.embed.weight", {"attention"}),
+        ("model.layers.20.self_attn.wo_a.scale", {"attention"}),
+        ("layers.0.ffn_norm.weight", {"attention"}),
+        ("layers.39.hc_ffn_base", {"attention"}),
+        ("layers.2.ffn.shared_experts.w1.weight", {"attention"}),
+        ("model.layers.2.mlp.shared_experts.down_proj.weight", {"attention"}),
+        ("layers.2.ffn.experts.383.w1.scale", {"ffn"}),
+        ("model.layers.2.mlp.experts.47.w2.weight", {"ffn"}),
+        ("layers.0.ffn.gate.tid2eid", {"attention", "ffn"}),
+        ("layers.2.ffn.gate.bias", {"attention", "ffn"}),
+        ("layers.0.ffn.gate.bias_vl", {"attention"}),
+        ("model.layers.2.mlp.gate.bias_vl", {"attention"}),
+        ("embed.weight", {"attention", "ffn"}),
+        ("head.weight", {"attention", "ffn"}),
+        ("aligner.w1.weight", set()),
+        ("model.aligner.gate_up_proj.weight", set()),
+        ("vision.layers.0.attn.qkv.weight", set()),
+        ("model.vision.layers.0.attn.qkv.weight", set()),
+        ("image_newline", set()),
+        ("model.image_embedding.weight", set()),
+        ("mtp.0.ffn.experts.0.w1.weight", set()),
+        ("model.mtp.0.ffn.experts.0.w1.weight", set()),
+    ],
+)
+def test_checkpoint_paths_follow_role_before_native_name_remapping(
+    _checkpoint_weight_roles, path, roles
+):
+    assert _checkpoint_weight_roles(
+        path, attention_owns_engram=True, mega=True
+    ) == frozenset(roles)
