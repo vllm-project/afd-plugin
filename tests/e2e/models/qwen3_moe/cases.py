@@ -43,10 +43,11 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
-# DeepEP M2N with the FFN on vLLM's Humming experts (`--moe-backend humming`)
-# and the FP8 payload. Humming runs only quantized experts, so these cases
-# load the block-FP8 checkpoint (Qwen3-30B-A3B-FP8), not the BF16 one.
-DEEPEP_M2N_HUMMING_SCENARIOS = ("afd-deepep-m2n-humming-graph-2a2f",)
+# DeepEP M2N with the FFN service on vLLM's Humming experts
+# (`--moe-backend humming`) and the FP8 payload. Humming runs only quantized
+# experts, so these cases load the block-FP8 checkpoint (Qwen3-30B-A3B-FP8),
+# not the BF16 one.
+DEEPEP_M2N_HUMMING_SCENARIOS = ("afd-deepep-m2n-faas-humming-graph-2a2f",)
 # Humming keeps BF16 activations unless told to take block-128 FP8 input,
 # which the FP8 payload delivers.
 HUMMING_INPUT_QUANT_CONFIG = (
@@ -116,13 +117,13 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
-        "afd-deepep-m2n-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-faas-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
     }
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
-    ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
     humming = case_id in DEEPEP_M2N_HUMMING_SCENARIOS
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or humming
+    ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS or humming
+    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
     deployment = execution.deployment(
         backend="gpu",
         attention=(a_dp, a_tp),

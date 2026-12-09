@@ -115,7 +115,7 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md),
   which loads each model's FFN-only shell.
 - **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_humming`) runs
-  `afd-deepep-m2n-humming-graph-2a2f`: the graph case with the FFN on vLLM's
+  `afd-deepep-m2n-faas-humming-graph-2a2f`: the graph case with the FFN service on vLLM's
   Humming experts (`--moe-backend humming`) and the `fp8_block128_fp32`
   payload. Needs humming-kernels in the image.
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
