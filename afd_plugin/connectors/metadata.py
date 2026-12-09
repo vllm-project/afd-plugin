@@ -453,6 +453,14 @@ FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
 # Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
 FP8_BLOCK_SIZE = 128
 
+# What ``RoutedRows`` mean to the FFN's experts kernel: vLLM's DeepEP V2
+# receive (``DeepEPV2PrepareAndFinalize``). The FFN turns the rows into vLLM's
+# prepare result with the prepare/finalize class of this name.
+DEEPEP_V2_WIRE = "deepep_v2"
+# Top-k routing weights are applied on the FFN, in the prepare/finalize's
+# finalize; the combine then only sums the rows it receives per token.
+WEIGHTS_IN_FINALIZE = "finalize"
+
 
 @dataclass(frozen=True)
 class ExpertsSpec:
@@ -472,6 +480,12 @@ class ExpertsSpec:
         expert_alignment: Row alignment of each slot's group in grouped rows
             (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
             M alignment (expert-major receive); ``1`` selects token-major.
+        wire: The receive contract the FFN's prepare/finalize implements
+            (``DEEPEP_V2_WIRE``); the connector must deliver that one.
+        activation_format: vLLM ``FusedMoEActivationFormat`` name of the
+            FFN's prepare/finalize, which its experts kernels pair with.
+        weight_application: Where the top-k routing weights are applied
+            (``WEIGHTS_IN_FINALIZE``); the connector's combine must match.
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
@@ -479,6 +493,9 @@ class ExpertsSpec:
     fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
+    wire: str = DEEPEP_V2_WIRE
+    activation_format: str = "PaddedStandard"
+    weight_application: str = WEIGHTS_IN_FINALIZE
 
     def to_mapping(self) -> dict[str, Any]:
         """A picklable, JSON-safe form for the handshake."""
@@ -490,6 +507,9 @@ class ExpertsSpec:
             "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
+            "wire": self.wire,
+            "activation_format": self.activation_format,
+            "weight_application": self.weight_application,
         }
 
 
@@ -692,12 +712,14 @@ __all__ = [
     "AFDA2FTransferPayload",
     "AFDSingleDPMetadata",
     "BF16_PAYLOAD_FORMAT",
+    "DEEPEP_V2_WIRE",
     "ExpertsSpec",
     "FP8_BLOCK128_PAYLOAD_FORMAT",
     "FP8_BLOCK_SIZE",
     "FP8_DTYPE",
     "LayerExperts",
     "RoutedRows",
+    "WEIGHTS_IN_FINALIZE",
     "decode_control_payload",
     "encode_control_payload",
     "grouped_counts",

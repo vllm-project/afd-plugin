@@ -89,13 +89,14 @@ receive would hand it under DP+EP: global expert ids with the layer's
 received count, and `ExpertTokensMetadata` (the received-row prefix sum, or
 the per-expert counts of grouped rows).
 
-The FFN runs the kernels vLLM's DeepEP V2 pairs with (`PaddedStandard`
-format: Triton, DeepGEMM, Humming) and, from an explicit list, the
-`Standard`-format kernels Marlin, CUTLASS (FP8, FP4, MXFP4, W4A8) and
-FlashInfer CUTLASS. These get vLLM's `Standard` contract: every id is a
-valid expert, and routes to other ranks and padding rows use one extra
-expert that the expert map sends to `-1`. Any other kernel fails when the
-FFN loads.
+The FFN runs each MoE layer as vLLM's `FusedMoEKernel` of the layer's
+experts kernel and a prepare/finalize for the M2N wire (vLLM's DeepEP V2
+receive). It therefore runs the kernels vLLM's DeepEP V2 pairs with
+(`PaddedStandard` format: Triton, DeepGEMM, Humming), and vLLM's backend
+oracle picks among them as it does for native DeepEP V2: `auto` on block-FP8
+experts picks DeepGEMM. `Standard`-format kernels (Marlin, CUTLASS,
+FlashInfer CUTLASS) and batched kernels are not supported; an explicit
+`--moe-backend` naming one fails when the FFN loads.
 
 vLLM logs the chosen backend (`Using DEEPGEMM Fp8 MoE backend ...`). The
 plugin logs the wire and layout (`DeepEP M2N wire: ...`) and each layer's
@@ -137,7 +138,8 @@ The handshake also compares a protocol version, which changes whenever the
 handshake or wire contract does (`deepep_m2n/3` added `transport`;
 `deepep_m2n/7` takes the receive layout from the FFN's experts kernel;
 `deepep_m2n/8` runs the experts on global ids and adds `payload_format:
-auto`). Ranks
+auto`; `deepep_m2n/9` runs them as vLLM's `FusedMoEKernel` and checks the
+FFN's wire, activation format and routing-weight placement). Ranks
 whose plugin versions use different protocols fail with `ranks disagree on
 protocol`, even when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN

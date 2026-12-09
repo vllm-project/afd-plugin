@@ -135,7 +135,9 @@ class CPUDeepGemm:
             SimpleNamespace(
                 is_device_capability_family=lambda family: (
                     family == self.capability_family
-                )
+                ),
+                # The real platform still decides where workspaces come from.
+                is_cpu=module.current_platform.is_cpu,
             ),
         )
         scale_format = self.scale_format or module.DeepGemmQuantScaleFMT.FLOAT32

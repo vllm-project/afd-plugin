@@ -132,9 +132,11 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (
 from afd_plugin.connectors.metadata import (
     AUTO_PAYLOAD_FORMAT,
     BF16_PAYLOAD_FORMAT,
+    DEEPEP_V2_WIRE,
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_BLOCK_SIZE,
     FP8_DTYPE,
+    WEIGHTS_IN_FINALIZE,
     AFDA2FTransferPayload,
     AFDControlPayload,
     AFDDPMetadata,
@@ -164,7 +166,10 @@ logger = init_logger(__name__)
 # 8: the FFN's experts run on global expert ids (vLLM's DeepEP V2 receive);
 # ``payload_format: auto`` and ``ExpertsSpec.fp8_use_ue8m0`` (vLLM's FP8
 # scale rounding on the FFN) replace ``fp8_scale_pow2``.
-PROTOCOL_VERSION = "deepep_m2n/8"
+# 9: the FFN runs each layer as vLLM's FusedMoEKernel of the wire's
+# prepare/finalize; its ExpertsSpec carries ``wire``, ``activation_format`` and
+# ``weight_application``, which the connector checks against what it delivers.
+PROTOCOL_VERSION = "deepep_m2n/9"
 PAYLOAD_FORMATS = (
     AUTO_PAYLOAD_FORMAT,
     BF16_PAYLOAD_FORMAT,
@@ -788,6 +793,17 @@ def validate_model_infos(
                 f"{spec['payload_formats']}, not payload_format="
                 f"{payload_format!r} ({spec['descriptor']})"
             )
+        if spec["wire"] != DEEPEP_V2_WIRE:
+            raise RuntimeError(
+                f"FFN world rank {world_rank} reads its rows as the "
+                f"{spec['wire']!r} wire; DeepEP M2N delivers {DEEPEP_V2_WIRE!r}"
+            )
+        if spec["weight_application"] != WEIGHTS_IN_FINALIZE:
+            raise RuntimeError(
+                f"FFN world rank {world_rank} applies the routing weights in "
+                f"{spec['weight_application']!r}; DeepEP M2N's combine only sums "
+                f"rows, so the FFN must apply them in {WEIGHTS_IN_FINALIZE!r}"
+            )
         specs.append(spec)
     kernels = {
         str(
@@ -796,6 +812,7 @@ def validate_model_infos(
                 sorted(spec["payload_formats"]),
                 spec["fp8_use_ue8m0"],
                 spec["expert_alignment"],
+                spec["activation_format"],
             )
         )
         for spec in specs

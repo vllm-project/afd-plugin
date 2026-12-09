@@ -1089,6 +1089,7 @@ def _experts_spec(
     fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
+    **wire_fields: str,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
@@ -1096,6 +1097,7 @@ def _experts_spec(
         fp8_use_ue8m0=fp8_use_ue8m0,
         descriptor=descriptor or TRITON_EXPERTS,
         expert_alignment=expert_alignment,
+        **wire_fields,
     )
 
 
@@ -1216,14 +1218,21 @@ def test_model_check_skips_when_no_rank_reports():
             "FFN ranks run different experts",
         ),
         ({"alignments": (128, 1)}, "bf16", "FFN ranks run different experts"),
+        ({"wire": "nixl_ep"}, "bf16", "reads its rows as the 'nixl_ep' wire"),
+        (
+            {"weight_application": "combine"},
+            "bf16",
+            "applies the routing weights in 'combine'",
+        ),
     ],
-    ids=["layers", "placement", "format", "kernels", "alignment"],
+    ids=["layers", "placement", "format", "kernels", "alignment", "wire", "weights"],
 )
 def test_model_check_rejects_what_would_compute_wrong_rows(
     infos_kwargs, payload_format, message
 ):
     """Ranks running different MoE layers, an FFN rank holding experts DeepEP
-    does not route to it, experts that cannot read the payload format, or
+    does not route to it, experts that cannot read the payload format, an FFN
+    reading the rows as another wire or weighting them in the combine, or
     FFN ranks running different kernels fail on every rank after loading.
 
     Why: each of these hangs the collectives or silently corrupts outputs.

@@ -648,9 +648,17 @@ def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExpe
     )
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
     from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        is_workspace_manager_initialized,
+    )
 
     from afd_plugin.model_executor.ffn.gpu import routed_experts as routed_module
 
+    # The experts take their workspaces from vLLM's workspace manager, which
+    # the FFN worker initializes on its device (one rank per process here).
+    if not is_workspace_manager_initialized():
+        init_workspace_manager(torch.device("cuda", torch.cuda.current_device()))
     if kernel not in EXPERTS_KERNELS:
         raise ValueError(f"experts kernel {kernel!r} not in {EXPERTS_KERNELS}")
     deep_gemm = kernel != TRITON_EXPERTS
