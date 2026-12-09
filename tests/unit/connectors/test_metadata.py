@@ -306,7 +306,7 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
         topk_ids=None,
         topk_weights=torch.ones(10, 1),
         expert_ends=torch.tensor(ALIGNED_ENDS, dtype=torch.int32),
-        expert_alignment=4,
+        expert_input_alignment=4,
     )
 
     assert rows.top_k == 1
@@ -329,7 +329,7 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
             {
                 "topk_ids": None,
                 "expert_ends": torch.tensor([4], dtype=torch.int32),
-                "expert_alignment": 0,
+                "expert_input_alignment": 0,
             },
             "must be positive",
         ),

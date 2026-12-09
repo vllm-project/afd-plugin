@@ -6,7 +6,10 @@ Attention routes the tokens; the connector delivers the rows routed to this
 rank's experts. vLLM builds every MoE layer and processes its weights for the
 kernel ``--moe-backend`` selects, and this module runs that kernel
 (``FusedMoEExpertsModular.apply``) on the delivered rows, without vLLM's
-router, prepare/finalize or all-to-all.
+router, prepare/finalize or all-to-all. The kernel gets what vLLM's DeepEP V2
+receive (``DeepEPV2PrepareAndFinalize``) would hand it: global expert ids with
+the layer's ``expert_map``, ``ExpertTokensMetadata`` with the received row
+prefix sum, and input quantized as vLLM's prepare step quantizes it.
 
 - ``decomposed_routed_experts`` wraps the FFN model's construction so every
   ``RoutedExperts`` gets a modular kernel (``require_decomposed_backend``).
@@ -53,14 +56,15 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     TopKWeightAndReduce,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
-from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
-    MoEPrepareAndFinalizeNoDPEPModular,
-)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.fused_moe.utils import (
+    masked_amax_scale,
+    moe_kernel_quantize_input,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
@@ -87,6 +91,7 @@ from afd_plugin.connectors.metadata import (
     grouped_topk_ids,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
+from afd_plugin.model_executor.ffn.gpu.expert_ids import globalize_topk_ids
 
 logger = logging.getLogger(__name__)
 
@@ -211,9 +216,16 @@ class _LayerKernel:
     activation: MoEActivation
     hidden_size: int
     num_local_experts: int
-    # [E_local + 1] int32: slot -> slot, and the extra slot E_local -> -1, so
-    # inactive routes read as experts held by another rank.
-    local_map: torch.Tensor
+    # vLLM's id space: global expert ids, the first local one at the offset.
+    rank_expert_offset: int
+    global_num_experts: int
+    # The layer's vLLM expert map (None without EP), or for a kernel that
+    # needs every id to be a valid expert, that map with one more entry: the
+    # sentinel expert inactive_id, mapped to -1.
+    expert_map: torch.Tensor | None
+    # Id of an inactive route: -1 for kernels that take padded rows (vLLM's
+    # PaddedStandard format), else the sentinel expert.
+    inactive_id: int
     takes_fp8_input: bool
     takes_expert_counts: bool
     reduce: TopKWeightAndReduce
@@ -236,7 +248,7 @@ class _LayerKernel:
             n,
             k,
             top_k,
-            self.num_local_experts + 1,
+            self.global_num_experts,
             self.num_local_experts,
             None,
             self.activation,
@@ -300,6 +312,46 @@ def _reads_grouped_rows(
     )
 
 
+def _id_space(
+    where: str,
+    routed_experts: RoutedExperts,
+    *,
+    takes_padded_rows: bool,
+    device: torch.device,
+) -> tuple[int, int, torch.Tensor | None, int]:
+    """The ids the layer's kernel is called with, as vLLM calls it under EP.
+
+    Returns ``(rank_expert_offset, global_num_experts, expert_map,
+    inactive_id)``. Kernels that take padded rows (``PaddedStandard``) get
+    vLLM's DeepEP V2 contract: global ids, ``-1`` for inactive routes, the
+    layer's own expert map. Other kernels get vLLM's ``Standard`` contract,
+    where every id is a valid expert and the map marks the ones held
+    elsewhere: inactive routes and padding rows become a sentinel expert
+    ``E`` that one extra map entry sends to ``-1``.
+    """
+    local_ids = _local_expert_ids(routed_experts)
+    num_local_experts = routed_experts.local_num_experts
+    offset = local_ids[0] if local_ids else 0
+    if local_ids != tuple(range(offset, offset + num_local_experts)):
+        raise RuntimeError(
+            f"{where}: this rank holds experts {list(local_ids)}; the routed-"
+            "experts FFN needs one contiguous range (linear expert placement)"
+        )
+    num_experts = routed_experts.global_num_experts
+    layer_map = routed_experts.expert_map_manager.expert_map
+    if layer_map is not None:
+        layer_map = layer_map.to(device=device, dtype=torch.int32)
+    if takes_padded_rows:
+        return offset, num_experts, layer_map, -1
+    base = (
+        layer_map
+        if layer_map is not None
+        else torch.arange(num_experts, dtype=torch.int32, device=device)
+    )
+    sentinel = torch.full((1,), -1, dtype=torch.int32, device=device)
+    return offset, num_experts + 1, torch.cat((base, sentinel)), num_experts
+
+
 def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     """Validate one MoE layer's vLLM kernel (fails closed) and bind it."""
     where = f"MoE layer {layer_idx}"
@@ -334,8 +386,14 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         reduce = TopKWeightAndReduceContiguous()
     num_local_experts = routed_experts.local_num_experts
     device = routed_experts.w13_weight.device
-    local_map = torch.arange(num_local_experts + 1, dtype=torch.int32, device=device)
-    local_map[num_local_experts] = -1
+    rank_expert_offset, global_num_experts, expert_map, inactive_id = _id_space(
+        where,
+        routed_experts,
+        takes_padded_rows=kernel_cls.activation_format().is_superset(
+            FusedMoEActivationFormat.PaddedStandard
+        ),
+        device=device,
+    )
     w1 = triton_weight(routed_experts, "w13_weight")
     w2 = triton_weight(routed_experts, "w2_weight")
     return _LayerKernel(
@@ -345,7 +403,10 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         activation=routed_experts.activation,
         hidden_size=moe_config.hidden_dim,
         num_local_experts=num_local_experts,
-        local_map=local_map,
+        rank_expert_offset=rank_expert_offset,
+        global_num_experts=global_num_experts,
+        expert_map=expert_map,
+        inactive_id=inactive_id,
         takes_fp8_input=_takes_fp8_block128_input(fused_experts),
         takes_expert_counts=isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS),
         reduce=reduce,
@@ -396,6 +457,59 @@ def _describe(kernel: _LayerKernel) -> dict[str, Any]:
     }
 
 
+def _quantize_input(
+    fused_experts: FusedMoEExpertsModular, rows: RoutedRows
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """BF16 rows quantized for the kernel as vLLM's prepare step does.
+
+    Rows past ``psum_recv_per_rank[-1]`` hold unspecified values, so a
+    tensor-wide scale reduces over the live rows only, as
+    ``DeepEPV2PrepareAndFinalize`` does.
+    """
+    if fused_experts.expects_unquantized_inputs:
+        return rows.x, None
+    quant_config = fused_experts.quant_config
+    scale = (
+        quant_config.a1_gscale if quant_config.use_nvfp4_w4a4 else quant_config.a1_scale
+    )
+    if (
+        rows.psum_recv_per_rank is not None
+        and rows.x.numel() != 0
+        and quant_config.act_scale_is_tensor_wide(scale)
+    ):
+        scale = masked_amax_scale(
+            rows.x,
+            quant_config.quant_dtype,
+            num_valid=rows.psum_recv_per_rank[-1:],
+        )
+    return moe_kernel_quantize_input(
+        rows.x,
+        scale,
+        quant_dtype=quant_config.quant_dtype,
+        per_act_token_quant=quant_config.per_act_token_quant,
+        block_shape=quant_config.block_shape,
+        is_scale_swizzled=quant_config.is_scale_swizzled,
+        is_scale_transposed=quant_config.is_scale_transposed,
+        mx_alignment=quant_config.mx_alignment,
+    )
+
+
+def _expert_tokens_meta(
+    kernel: _LayerKernel, rows: RoutedRows
+) -> ExpertTokensMetadata | None:
+    """vLLM's ``ExpertTokensMetadata`` for the rows: the received-row prefix
+    sum of a token-major receive, and the per-expert device counts of grouped
+    rows for the kernels that read them."""
+    counts = rows.slot_counts() if kernel.takes_expert_counts else None
+    if counts is None and rows.psum_recv_per_rank is None:
+        return None
+    return ExpertTokensMetadata(
+        expert_num_tokens=counts,
+        expert_num_tokens_cpu=None,
+        psum_recv_per_rank=rows.psum_recv_per_rank,
+    )
+
+
 class FFNRoutedExperts:
     """This FFN rank's routed experts for every MoE layer, on vLLM's kernels.
 
@@ -441,7 +555,6 @@ class FFNRoutedExperts:
             },
             expert_alignment=self._expert_alignment,
         )
-        self._prepare = MoEPrepareAndFinalizeNoDPEPModular()
         self._max_rows = 0
         self._max_top_k = 0
         self._workspace13: torch.Tensor | None = None
@@ -534,18 +647,7 @@ class FFNRoutedExperts:
         if self._takes_grouped(kernel, rows, out):
             self._run_grouped(kernel, rows, out)
             return
-        # Inactive routes (-1) become the extra slot local_map sends to -1,
-        # the "expert on another rank" case every EP-capable kernel skips.
-        topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
-        if rows.topk_ids is not None:
-            topk_ids.copy_(rows.topk_ids)
-        else:
-            # Grouped rows: derive the slot ids straight into the buffer.
-            assert rows.expert_ends is not None
-            grouped_topk_ids(
-                rows.expert_ends, num_rows, topk_ids, alignment=rows.expert_alignment
-            )
-        topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
+        topk_ids = self._global_topk_ids(kernel, rows)
         topk_weights = (
             rows.topk_weights
             if rows.topk_weights is not None
@@ -563,16 +665,7 @@ class FFNRoutedExperts:
             # row's scales as contiguous and would otherwise mix up groups.
             x, x_scale = rows.x.contiguous(), rows.x_scale.contiguous()
         else:
-            x, x_scale, _, _, _ = self._prepare.prepare(
-                rows.x,
-                topk_weights,
-                topk_ids,
-                kernel.num_local_experts + 1,
-                kernel.local_map,
-                False,
-                fused_experts.quant_config,
-                defer_input_quant=fused_experts.expects_unquantized_inputs,
-            )
+            x, x_scale = _quantize_input(fused_experts, rows)
         shape13, shape2, fused_shape = kernel.workspace_shapes(num_rows, top_k)
         workspace13 = self._workspace13[: prod(shape13)].view(shape13)
         workspace2 = self._workspace2[: prod(shape2)].view(shape2)
@@ -586,7 +679,6 @@ class FFNRoutedExperts:
         fused_out = out
         if not writes_out:
             fused_out = self._workspace13[: prod(fused_shape)].view(fused_shape)
-        counts = rows.slot_counts() if kernel.takes_expert_counts else None
         unfinalized = fused_experts.apply(
             output=fused_out,
             hidden_states=x,
@@ -595,19 +687,13 @@ class FFNRoutedExperts:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=kernel.activation,
-            global_num_experts=kernel.num_local_experts + 1,
-            expert_map=kernel.local_map,
+            global_num_experts=kernel.global_num_experts,
+            expert_map=kernel.expert_map,
             a1q_scale=x_scale,
             a2_scale=fused_experts.a2_scale,
             workspace13=workspace13,
             workspace2=workspace2,
-            expert_tokens_meta=(
-                None
-                if counts is None
-                else ExpertTokensMetadata(
-                    expert_num_tokens=counts, expert_num_tokens_cpu=None
-                )
-            ),
+            expert_tokens_meta=_expert_tokens_meta(kernel, rows),
             apply_router_weight_on_input=False,
         )
         if unfinalized is not None:
@@ -623,6 +709,32 @@ class FFNRoutedExperts:
                 apply_router_weight_on_input=False,
             )
 
+    def _global_topk_ids(self, kernel: _LayerKernel, rows: RoutedRows) -> torch.Tensor:
+        """``[R, K]`` int32 global ids in the reserved buffer, as vLLM's DeepEP
+        V2 receive globalizes them (one launch, no host read)."""
+        assert self._topk_ids is not None
+        num_rows, top_k = rows.num_rows, rows.top_k
+        topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
+        if rows.topk_ids is not None:
+            local_ids = rows.topk_ids.contiguous()
+        else:
+            # Grouped rows: derive the slot ids straight into the buffer.
+            assert rows.expert_ends is not None
+            local_ids = grouped_topk_ids(
+                rows.expert_ends,
+                num_rows,
+                topk_ids,
+                alignment=rows.expert_input_alignment,
+            )
+        return globalize_topk_ids(
+            local_ids,
+            topk_ids,
+            rank_expert_offset=kernel.rank_expert_offset,
+            num_local_experts=kernel.num_local_experts,
+            inactive_id=kernel.inactive_id,
+            psum_recv_per_rank=rows.psum_recv_per_rank,
+        )
+
     def _takes_grouped(
         self, kernel: _LayerKernel, rows: RoutedRows, out: torch.Tensor
     ) -> bool:
@@ -631,7 +743,7 @@ class FFNRoutedExperts:
             self._grouped
             and kernel.reads_grouped_rows
             and rows.expert_ends is not None
-            and rows.expert_alignment == self._expert_alignment
+            and rows.expert_input_alignment == self._expert_alignment
             and rows.topk_weights is not None
             # vLLM's activation kernel takes whole 128-row blocks; the
             # transport rounds its receive rows up to the group alignment.
@@ -673,7 +785,7 @@ class FFNRoutedExperts:
         # DeepGEMM's BLOCK_M cap is process-wide; pin it to the agreed
         # alignment as DeepGemmExperts.apply does (a mismatch reads the wrong
         # expert id).
-        with mk_alignment_scope(rows.expert_alignment):
+        with mk_alignment_scope(rows.expert_input_alignment):
             m_grouped_fp8_gemm_nt_contiguous(
                 (x, x_scale),
                 (kernel.w1, fused_experts.w1_scale),
@@ -687,7 +799,7 @@ class FFNRoutedExperts:
                 use_ue8m0=self._fp8_ue8m0,
                 group_size=FP8_BLOCK_SIZE,
                 expert_ends=rows.expert_ends,
-                expert_alignment=rows.expert_alignment,
+                expert_alignment=rows.expert_input_alignment,
             )
             # out[r] = w[r] * (q[r] * s[r]) @ W2^T: the second GEMM is linear
             # in each row, so the routing weight scales the row's fp32 input

@@ -1428,6 +1428,7 @@ class _FFNLane:
             recv_topk_weights=torch.zeros((0, M2N_TOP_K)),
             recv_count_psum=torch.zeros(0, dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=torch.zeros(1, dtype=torch.int32),
             handle=SimpleNamespace(
                 recv_shape=(0, M2N_HIDDEN_SIZE), num_sms=COMBINE_SMS
             ),
@@ -1624,6 +1625,7 @@ class _GroupedRowsLane(_FFNLane):
             recv_topk_weights=torch.tensor(GROUPED_ROWS_WEIGHTS),
             recv_count_psum=torch.tensor([2, 4, 7], dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=torch.tensor([5], dtype=torch.int32),
             handle=SimpleNamespace(recv_shape=(8, 4)),
         )
 
@@ -1647,8 +1649,10 @@ def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
     assert rows.topk_ids is None and rows.top_k == 1
     assert rows.topk_weights.view(-1).tolist() == GROUPED_ROWS_WEIGHTS
     assert rows.expert_ends.tolist() == [2, 4, 7]
-    assert rows.expert_alignment == GROUPED_ROWS_ALIGNMENT
-    assert rows.expert_counts is None
+    assert rows.expert_input_alignment == GROUPED_ROWS_ALIGNMENT
+    assert rows.expert_num_tokens is None
+    # Group ends bound the live rows; no token prefix sum.
+    assert rows.psum_recv_per_rank is None
     assert tuple(out.shape) == (8, 4)
 
 
@@ -1656,6 +1660,8 @@ class _TokenRowsLane(_FFNLane):
     """Three token-major rows of top-2: token 0 hits slots 1 and 0, token 1
     only slot 2 (its other expert is on another rank), and the last row is
     padding."""
+
+    token_count = torch.tensor([2], dtype=torch.int32)
 
     def worker_receive(self, *, bucket, read_host_counts):
         return SimpleNamespace(
@@ -1665,6 +1671,7 @@ class _TokenRowsLane(_FFNLane):
             recv_topk_weights=torch.tensor([[0.5, 0.25], [0.75, 0.125], [7.0, 9.0]]),
             recv_count_psum=torch.zeros(3, dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=self.token_count,
             handle=SimpleNamespace(recv_shape=(3, 4)),
         )
 
@@ -1690,7 +1697,9 @@ def test_ffn_experts_see_token_rows_with_the_transport_ids_and_weights(monkeypat
     assert rows.x_scale is None
     assert rows.topk_ids.tolist() == received.recv_topk_idx.tolist()
     assert rows.topk_weights.tolist() == received.recv_topk_weights.tolist()
-    assert rows.expert_counts is None
+    assert rows.expert_num_tokens is None
+    # vLLM's psum_recv_per_rank: its last element bounds the live rows.
+    assert rows.psum_recv_per_rank is _TokenRowsLane.token_count
     assert tuple(out.shape) == (3, 4)
 
 

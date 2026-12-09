@@ -794,6 +794,8 @@ class DeepEPM2NTransferState(AFDTransferState):
     recv_topk_weights: torch.Tensor
     recv_count_psum: torch.Tensor
     recv_counts_host: list[int]
+    # Device [1] int32 received tokens: token-major rows [0, count) are live.
+    recv_token_count: torch.Tensor
     recv_scale: torch.Tensor | None
     lane: int
     # Recorded on the lane stream after dispatch; experts wait on it.
@@ -1402,6 +1404,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             recv_topk_weights=result.recv_topk_weights,
             recv_count_psum=result.recv_count_psum,
             recv_counts_host=result.recv_counts_host,
+            recv_token_count=result.recv_token_count,
             recv_scale=result.recv_scale,
             lane=ubatch_idx,
             ready_event=ready_event,
@@ -1634,7 +1637,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def _routed_rows(
         self, x: torch.Tensor, state: DeepEPM2NTransferState
     ) -> RoutedRows:
-        """The received rows as ``RoutedRows``, without copying them."""
+        """The received rows as ``RoutedRows``, without copying them, with
+        vLLM's DeepEP V2 receive metadata: the live-row prefix sum of a
+        token-major receive, the group ends of an expert-major one."""
         if self.token_major:
             if state.recv_topk_idx is None:
                 raise RuntimeError("token-major receive returned no expert ids")
@@ -1643,6 +1648,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 x_scale=state.recv_scale,
                 topk_ids=state.recv_topk_idx,
                 topk_weights=state.recv_topk_weights,
+                # afdEP-comm reports the received total; a one-element prefix
+                # sum carries it as vLLM's psum_recv_per_rank[-1].
+                psum_recv_per_rank=state.recv_token_count,
             )
         num_rows = x.shape[0]
         topk_weights = state.recv_topk_weights[:num_rows].float().view(num_rows, 1)
@@ -1652,7 +1660,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             topk_ids=None,
             topk_weights=topk_weights,
             expert_ends=state.recv_count_psum,
-            expert_alignment=self.expert_alignment,
+            expert_input_alignment=self.expert_alignment,
         )
 
     def _stage_plan(self, stage_idx: int) -> StagePlan:

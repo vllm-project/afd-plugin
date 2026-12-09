@@ -351,44 +351,56 @@ class RoutedRows:
 
     A view over the connector's receive state (no copy): one row per token
     with ``K = top_k``, or one row per (token, local expert) with ``K = 1``.
+    The fields follow vLLM's DeepEP V2 receive (``DeepEPV2PrepareAndFinalize``
+    and its ``ExpertTokensMetadata``); the experts turn them into vLLM's
+    prepare result (global expert ids and ``ExpertTokensMetadata``).
 
     Attributes:
         x: ``[R, H]`` BF16 rows, or FP8 e4m3 rows on the FP8 wire. ``R`` may
-            exceed the live rows (receive buffer or graph bucket); inactive
-            rows may hold garbage.
+            exceed the live rows (receive buffer or graph bucket); rows that
+            are not live hold unspecified values.
         x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
             scales.
         topk_ids: ``[R, K]`` int32 or int64 local expert slot
-            (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
-            another rank, tail or padding row). ``None`` for grouped rows that
-            give ``expert_ends`` instead (``route_ids`` derives the ids).
+            (``0 .. E_local - 1``) as the transport returns it; ``-1`` marks
+            an inactive route (expert on another rank). ``None`` for grouped
+            rows that give ``expert_ends`` instead (``route_ids`` derives the
+            ids).
         topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
             unweighted result (``K`` must be 1; the caller weights later).
-        expert_counts: Optional ``[E_local]`` int32 device count of active
+        psum_recv_per_rank: Token rows: device int32 prefix sum of the rows
+            received per source, as vLLM's ``ExpertTokensMetadata`` carries
+            it; rows ``[0, psum_recv_per_rank[-1])`` are live and later rows
+            padding, whatever their ids say. ``None`` when every row is live.
+            Never read on the host.
+        expert_num_tokens: Optional ``[E_local]`` int32 device count of active
             rows per slot, so kernels that count rows can skip that pass.
             Never read on the host.
         expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32 end
             row (exclusive) of each slot's group, DeepGEMM's prefix-sum
             layout. Slot ``e`` owns rows ``[align_up(expert_ends[e - 1],
-            expert_alignment), expert_ends[e])``; other rows are inactive.
-        expert_alignment: Row alignment of each group's start (``1``:
-            packed).
+            expert_input_alignment), expert_ends[e])``; other rows are
+            inactive.
+        expert_input_alignment: Row alignment of each group's start (``1``:
+            packed), vLLM's ``ExpertTokensMetadata.expert_input_alignment``.
     """
 
     x: torch.Tensor
     x_scale: torch.Tensor | None
     topk_ids: torch.Tensor | None
     topk_weights: torch.Tensor | None
-    expert_counts: torch.Tensor | None = None
+    psum_recv_per_rank: torch.Tensor | None = None
+    expert_num_tokens: torch.Tensor | None = None
     expert_ends: torch.Tensor | None = None
-    expert_alignment: int = 1
+    expert_input_alignment: int = 1
 
     def __post_init__(self) -> None:
         if self.topk_ids is None and self.expert_ends is None:
             raise ValueError("RoutedRows needs topk_ids or expert_ends")
-        if self.expert_alignment < 1:
+        if self.expert_input_alignment < 1:
             raise ValueError(
-                f"expert_alignment must be positive, got {self.expert_alignment}"
+                "expert_input_alignment must be positive, got "
+                f"{self.expert_input_alignment}"
             )
         if (
             self.expert_ends is not None
@@ -411,14 +423,14 @@ class RoutedRows:
             return self.topk_ids
         assert self.expert_ends is not None
         return grouped_topk_ids(
-            self.expert_ends, self.num_rows, alignment=self.expert_alignment
+            self.expert_ends, self.num_rows, alignment=self.expert_input_alignment
         )
 
     def slot_counts(self) -> torch.Tensor | None:
         """``[E_local]`` int32 active rows per slot on the device, if known."""
-        if self.expert_counts is not None or self.expert_ends is None:
-            return self.expert_counts
-        return grouped_counts(self.expert_ends, self.expert_alignment)
+        if self.expert_num_tokens is not None or self.expert_ends is None:
+            return self.expert_num_tokens
+        return grouped_counts(self.expert_ends, self.expert_input_alignment)
 
 
 LayerExperts = Callable[[RoutedRows, torch.Tensor], None]

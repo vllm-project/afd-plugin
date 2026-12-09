@@ -121,14 +121,44 @@ class CPUExperts(FusedMoEExpertsModular):
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
+        self.calls.append(
+            {
+                "topk_ids": topk_ids.clone(),
+                "global_num_experts": global_num_experts,
+                "expert_map": None if expert_map is None else expert_map.clone(),
+                "expert_tokens_meta": expert_tokens_meta,
+            }
+        )
         output.zero_()
         for row in range(hidden_states.shape[0]):
             for k in range(topk_ids.shape[1]):
-                expert = int(expert_map[topk_ids[row, k]])
+                expert = _local_slot(expert_map, topk_ids[row, k])
                 if expert >= 0:
                     output[row] += topk_weights[row, k] * _expert(
                         hidden_states[row], w1[expert], w2[expert]
                     )
+
+
+class CPUStandardExperts(CPUExperts):
+    """A kernel in vLLM's ``Standard`` format: every id must be a valid
+    expert; the expert map marks the ones held elsewhere."""
+
+    @staticmethod
+    def activation_format() -> FusedMoEActivationFormat:
+        return FusedMoEActivationFormat.Standard
+
+    def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, *args):
+        assert bool((topk_ids >= 0).all()), "Standard kernels take no -1 ids"
+        super().apply(output, hidden_states, w1, w2, topk_weights, topk_ids, *args)
+
+
+def _local_slot(expert_map, expert_id):
+    """The local slot of a global id, as vLLM's kernels skip routes: negative
+    ids and ids the map sends to -1 run nowhere."""
+    expert_id = int(expert_id)
+    if expert_id < 0:
+        return -1
+    return expert_id if expert_map is None else int(expert_map[expert_id])
 
 
 def _expert(x, w13, w2):
@@ -136,9 +166,12 @@ def _expert(x, w13, w2):
     return (torch.nn.functional.silu(gate) * up) @ w2.T
 
 
-def _cpu_experts():
-    kernel = object.__new__(CPUExperts)
+def _cpu_experts(kernel_cls=CPUExperts):
+    kernel = object.__new__(kernel_cls)
+    kernel.calls = []
     kernel.quant_config = SimpleNamespace(
+        act_scale_is_tensor_wide=lambda scale: False,
+        a1_gscale=None,
         quant_dtype=None,
         weight_quant_dtype=None,
         block_shape=None,
@@ -153,7 +186,9 @@ def _cpu_experts():
     return kernel
 
 
-def _routed_experts(fused_experts, *, monolithic=False, hidden=HIDDEN):
+def _routed_experts(
+    fused_experts, *, monolithic=False, hidden=HIDDEN, expert_map=EXPERT_MAP
+):
     generator = torch.Generator().manual_seed(0)
     return SimpleNamespace(
         quant_method=SimpleNamespace(
@@ -164,8 +199,8 @@ def _routed_experts(fused_experts, *, monolithic=False, hidden=HIDDEN):
         apply_router_weight_on_input=False,
         moe_config=SimpleNamespace(hidden_dim=hidden, hidden_dim_unpadded=None),
         local_num_experts=NUM_LOCAL_EXPERTS,
-        global_num_experts=len(EXPERT_MAP),
-        expert_map_manager=SimpleNamespace(expert_map=EXPERT_MAP),
+        global_num_experts=NUM_LOCAL_EXPERTS if expert_map is None else len(expert_map),
+        expert_map_manager=SimpleNamespace(expert_map=expert_map),
         activation=MoEActivation.SILU,
         w13_weight=torch.randn(
             NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, hidden, generator=generator
@@ -260,7 +295,7 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
         topk_ids=None,
         topk_weights=weights,
         expert_ends=torch.tensor([2, 4, 6], dtype=torch.int32),
-        expert_alignment=4,
+        expert_input_alignment=4,
     )
     ids = torch.tensor([[0], [0], [-1], [-1], [2], [2], [-1], [-1]], dtype=torch.int32)
     explicit = RoutedRows(x=x, x_scale=None, topk_ids=ids, topk_weights=weights)
@@ -270,6 +305,169 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
 
     active = (ids >= 0).view(-1)
     torch.testing.assert_close(out[active], _reference(explicit, layer)[active])
+
+
+# Four token rows of top-2 local slots; row 3 is past the received count, so
+# its slots are padding whatever they say.
+TOKEN_ROW_SLOTS = [[0, 2], [-1, 1], [1, -1], [2, 0]]
+LIVE_TOKEN_ROWS = 3
+
+
+def _token_rows():
+    ids = torch.tensor(TOKEN_ROW_SLOTS, dtype=torch.int64)
+    return RoutedRows(
+        x=torch.randn(ids.shape[0], HIDDEN),
+        x_scale=None,
+        topk_ids=ids,
+        topk_weights=torch.rand(ids.shape),
+        psum_recv_per_rank=torch.tensor([LIVE_TOKEN_ROWS], dtype=torch.int32),
+    )
+
+
+def _live_reference(rows, layer):
+    live_ids = rows.topk_ids.clone()
+    live_ids[LIVE_TOKEN_ROWS:] = -1
+    live = RoutedRows(
+        x=rows.x, x_scale=None, topk_ids=live_ids, topk_weights=rows.topk_weights
+    )
+    return _reference(live, layer)[:LIVE_TOKEN_ROWS]
+
+
+def test_padded_kernels_get_global_ids_the_layer_map_and_the_received_prefix_sum(
+    cpu_experts,
+):
+    """A ``PaddedStandard`` kernel gets what vLLM's DeepEP V2 receive hands
+    it: global ids (local slot + the rank's first expert), ``-1`` for routes
+    elsewhere and for rows past the received count, the layer's own expert map
+    and expert count, and the prefix sum in ``ExpertTokensMetadata``.
+
+    Why: vLLM's kernels then run on M2N rows exactly as under native DP+EP;
+    padding rows with stale ids would otherwise run as real tokens.
+    """
+    experts, layer = cpu_experts
+    rows = _token_rows()
+    out = torch.full((4, HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
+    assert call["topk_ids"].tolist() == [[3, 5], [-1, 4], [4, -1], [-1, -1]]
+    assert call["global_num_experts"] == len(EXPERT_MAP)
+    assert call["expert_map"].tolist() == EXPERT_MAP.tolist()
+    meta = call["expert_tokens_meta"]
+    assert meta.psum_recv_per_rank is rows.psum_recv_per_rank
+    assert meta.expert_num_tokens is None
+    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
+
+
+def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one():
+    """A ``Standard`` kernel (Marlin, CUTLASS) gets vLLM's ``Standard``
+    contract: every id a valid expert, the map marking the ones held
+    elsewhere. Inactive routes and padding rows become expert ``E``, which one
+    extra map entry sends to ``-1``.
+
+    Why: these kernels are not specified for ``-1`` ids; correctness must not
+    rest on how they happen to treat them.
+    """
+    layer = _routed_experts(_cpu_experts(CPUStandardExperts))
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=2)
+    rows = _token_rows()
+    out = torch.full((4, HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
+    sentinel = len(EXPERT_MAP)
+    assert call["topk_ids"].tolist() == [
+        [3, 5],
+        [sentinel, 4],
+        [4, sentinel],
+        [sentinel, sentinel],
+    ]
+    assert call["global_num_experts"] == sentinel + 1
+    assert call["expert_map"].tolist() == [*EXPERT_MAP.tolist(), -1]
+    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
+
+
+@pytest.mark.parametrize(
+    ("kernel_cls", "expected_ids", "expected_map"),
+    [
+        (CPUExperts, [[0, 2], [-1, 1], [1, -1], [-1, -1]], None),
+        (CPUStandardExperts, [[0, 2], [3, 1], [1, 3], [3, 3]], [0, 1, 2, -1]),
+    ],
+    ids=["padded", "standard"],
+)
+def test_a_single_ffn_rank_runs_without_an_expert_map(
+    kernel_cls, expected_ids, expected_map
+):
+    """One FFN rank holds every expert and vLLM builds no expert map: global
+    ids equal the slots; a ``Standard`` kernel still gets its sentinel map.
+
+    Why: 2A1F deployments have no EP on the FFN.
+    """
+    layer = _routed_experts(_cpu_experts(kernel_cls), expert_map=None)
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=2)
+    rows = _token_rows()
+    out = torch.full((4, HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
+    assert call["topk_ids"].tolist() == expected_ids
+    expert_map = call["expert_map"]
+    assert (None if expert_map is None else expert_map.tolist()) == expected_map
+    assert experts.spec.expert_ids == {MOE_LAYER: (0, 1, 2)}
+    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
+
+
+@pytest.mark.parametrize("received", [True, False], ids=["padded", "exact"])
+def test_a_tensor_wide_input_scale_reduces_over_the_received_rows_only(
+    monkeypatch, received
+):
+    """BF16 rows for a per-tensor dynamic FP8 kernel are quantized with a
+    scale over the received rows only when the buffer has padding rows, as
+    vLLM's DeepEP V2 receive does (``masked_amax_scale``).
+
+    Why: padding rows hold unspecified values; one huge stale value would
+    flush every real row's FP8 input to zero.
+    """
+    kernel = _cpu_experts()
+    kernel.quant_config.quant_dtype = FP8
+    kernel.quant_config.act_scale_is_tensor_wide = lambda scale: scale is None
+    masked_scale = torch.tensor([0.5])
+    seen = {}
+
+    def fake_masked_amax_scale(x, quant_dtype, *, num_valid):
+        seen["num_valid"] = num_valid
+        return masked_scale
+
+    def fake_quantize(x, scale, **kwargs):
+        seen["scale"] = scale
+        return x, scale
+
+    monkeypatch.setattr(routed_experts, "masked_amax_scale", fake_masked_amax_scale)
+    monkeypatch.setattr(routed_experts, "moe_kernel_quantize_input", fake_quantize)
+    experts = FFNRoutedExperts(_model(_routed_experts(kernel)))
+    experts.reserve(max_rows=8, top_k=2)
+    rows = _token_rows()
+    if not received:
+        rows = RoutedRows(
+            x=rows.x[:LIVE_TOKEN_ROWS],
+            x_scale=None,
+            topk_ids=rows.topk_ids[:LIVE_TOKEN_ROWS],
+            topk_weights=rows.topk_weights[:LIVE_TOKEN_ROWS],
+        )
+
+    experts.layer(MOE_LAYER)(rows, torch.empty(rows.num_rows, HIDDEN))
+
+    if received:
+        assert seen["num_valid"].tolist() == [LIVE_TOKEN_ROWS]
+        assert seen["scale"] is masked_scale
+    else:
+        assert "num_valid" not in seen
+        assert seen["scale"] is None
 
 
 class RecordingFP8Experts(CPUExperts):
@@ -300,6 +498,12 @@ class RecordingFP8Experts(CPUExperts):
 def _fp8_input_config(**overrides):
     return SimpleNamespace(
         **{
+            "act_scale_is_tensor_wide": lambda scale: False,
+            "a1_gscale": None,
+            "use_nvfp4_w4a4": False,
+            "is_scale_swizzled": False,
+            "is_scale_transposed": False,
+            "mx_alignment": 0,
             "quant_dtype": FP8,
             "weight_quant_dtype": FP8,
             "block_shape": [FP8_BLOCK, FP8_BLOCK],
@@ -485,7 +689,7 @@ class CPUDeepGemmExperts(DeepGemmExperts):
         output.zero_()
         for row in range(x.shape[0]):
             for k in range(topk_ids.shape[1]):
-                expert = int(expert_map[topk_ids[row, k]])
+                expert = _local_slot(expert_map, topk_ids[row, k])
                 if expert >= 0:
                     output[row] += topk_weights[row, k] * _expert(
                         x[row], w13[expert], w2[expert]
@@ -578,7 +782,7 @@ def _grouped_rows(ends, num_rows, *, wire, garbage):
         topk_ids=None,
         topk_weights=weights,
         expert_ends=torch.tensor(ends, dtype=torch.int32),
-        expert_alignment=DEEP_GEMM_M_ALIGNMENT,
+        expert_input_alignment=DEEP_GEMM_M_ALIGNMENT,
     )
     return rows, x_value.float(), ranges
 
@@ -685,7 +889,7 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
         topk_ids=None,
         topk_weights=weights if weighted else None,
         expert_ends=torch.tensor(ends, dtype=torch.int32),
-        expert_alignment=alignment,
+        expert_input_alignment=alignment,
     )
     out = torch.full((num_rows, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
 
