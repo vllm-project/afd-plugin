@@ -147,9 +147,9 @@ class CPUStandardExperts(CPUExperts):
     def activation_format() -> FusedMoEActivationFormat:
         return FusedMoEActivationFormat.Standard
 
-    def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, *args):
+    def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, **kwargs):
         assert bool((topk_ids >= 0).all()), "Standard kernels take no -1 ids"
-        super().apply(output, hidden_states, w1, w2, topk_weights, topk_ids, *args)
+        super().apply(output, hidden_states, w1, w2, topk_weights, topk_ids, **kwargs)
 
 
 @pytest.fixture
