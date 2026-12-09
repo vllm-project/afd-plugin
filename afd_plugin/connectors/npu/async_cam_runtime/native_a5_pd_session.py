@@ -120,6 +120,12 @@ class NativeA5PDSession(NativeA5Session):
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
 
+    def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
+        return super().allocation_signature(hccl_mib) + (
+            self.pa_round_tokens,
+            self.pa_rows,
+        )
+
     def initialize(self, device: str, group_name: str) -> None:
         if self.startup.mode != "eager":
             raise ValueError("Native A5 PD requires eager execution")

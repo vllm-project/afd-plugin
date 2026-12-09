@@ -161,7 +161,9 @@ class AsyncCAMGraphStartup:
             self.layer_ids = ffn_plan.layer_ids
             self.requires_service_start = ffn_plan.requires_service_start
             validate_transport = self.mode == "full" or any(
-                entry["transport"].startswith(("pull_v1:", "afd_async_v2:"))
+                entry["transport"].startswith(
+                    ("pull_v1:", "afd_async_v2:", "native_a5_single_batch:")
+                )
                 for entry in entries
             )
             if (
