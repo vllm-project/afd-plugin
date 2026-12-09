@@ -416,15 +416,20 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
     )
 
 
-def _fp8_input_needs_pow2_scales(kernel: _LayerKernel) -> bool | None:
-    """Scale rounding a DeepGEMM kernel needs on FP8 input; ``None`` if the
-    FP8 wire's fp32 scales cannot feed it at all (packed UE8M0)."""
-    if not kernel.takes_expert_counts:
+def _takes_fp8_wire(kernel: _LayerKernel) -> bool:
+    """The kernel takes the FP8 wire's input as it arrives: block-128 FP8
+    with row-major fp32 scales. vLLM's DeepEP V2 quantizes before dispatch
+    for block-quantized kernels (``_quantize_before_dispatch``); the wire
+    carries no packed UE8M0 (DeepGEMM's SM100 format) or transposed scales.
+    """
+    if not kernel.takes_fp8_input:
         return False
-    scale_format = DeepGemmQuantScaleFMT.from_oracle()
-    if scale_format == DeepGemmQuantScaleFMT.UE8M0:
-        return None
-    return scale_format == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
+    if kernel.fused_experts.quant_config.is_scale_transposed:
+        return False
+    return not (
+        kernel.takes_expert_counts
+        and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+    )
 
 
 def _log_bound_kernels(kernels: dict[int, _LayerKernel]) -> None:
@@ -529,7 +534,7 @@ class FFNRoutedExperts:
             self._kernels[layer_idx] = _bind_layer(layer_idx, routed_experts)
             expert_ids[layer_idx] = _local_expert_ids(routed_experts)
         _log_bound_kernels(self._kernels)
-        payload_formats, fp8_scale_pow2 = self._input_formats()
+        payload_formats = self._input_formats()
         # Grouped rows run in place only if every layer can: the connector
         # pads the groups for all layers alike.
         self._grouped = bool(self._kernels) and all(
@@ -548,7 +553,11 @@ class FFNRoutedExperts:
         self.spec = ExpertsSpec(
             expert_ids=expert_ids,
             payload_formats=payload_formats,
-            fp8_scale_pow2=fp8_scale_pow2,
+            # vLLM's default for block-FP8 activation scales on this rank.
+            fp8_use_ue8m0=(
+                FP8_BLOCK128_PAYLOAD_FORMAT in payload_formats
+                and is_deep_gemm_e8m0_used()
+            ),
             descriptor={
                 str(layer_idx): _describe(kernel)
                 for layer_idx, kernel in self._kernels.items()
@@ -568,24 +577,16 @@ class FFNRoutedExperts:
             for layer_idx, kernel in self._kernels.items()
         }
 
-    def _input_formats(self) -> tuple[frozenset[str], bool]:
-        """Wire formats every layer accepts, and the FP8 scale rounding.
+    def _input_formats(self) -> frozenset[str]:
+        """Wire formats every layer accepts.
 
         BF16 always works (quantized here as vLLM's prepare step would). FP8
-        needs every layer to take FP8 block-128 input with the same scale
-        rounding.
+        needs every layer to take the FP8 wire's input as it arrives.
         """
         kernels = self._kernels.values()
-        pow2 = {_fp8_input_needs_pow2_scales(kernel) for kernel in kernels}
-        if (
-            kernels
-            and all(kernel.takes_fp8_input for kernel in kernels)
-            and None not in pow2
-            and len(pow2) == 1
-        ):
-            formats = frozenset({BF16_PAYLOAD_FORMAT, FP8_BLOCK128_PAYLOAD_FORMAT})
-            return formats, bool(pow2.pop())
-        return frozenset({BF16_PAYLOAD_FORMAT}), False
+        if kernels and all(_takes_fp8_wire(kernel) for kernel in kernels):
+            return frozenset({BF16_PAYLOAD_FORMAT, FP8_BLOCK128_PAYLOAD_FORMAT})
+        return frozenset({BF16_PAYLOAD_FORMAT})
 
     def reserve(self, max_rows: int, top_k: int) -> None:
         """Allocate the workspaces for ``max_rows`` rows of ``top_k`` (the

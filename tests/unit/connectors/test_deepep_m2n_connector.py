@@ -157,8 +157,9 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives the afdEP-comm transport and a BF16 payload, and
-    survives to_mapping/from_mapping unchanged.
+    """An empty config gives the afdEP-comm transport and the wire chosen from
+    the FFN's experts (``auto``), and survives to_mapping/from_mapping
+    unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -166,7 +167,7 @@ def test_config_defaults_and_round_trip():
     config = DeepEPM2NConfig.from_mapping(None)
 
     assert config.transport == "afdep"
-    assert config.payload_format == "bf16"
+    assert config.payload_format == "auto"
     assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
@@ -1085,14 +1086,14 @@ def _experts_spec(
     expert_ids: range,
     *,
     payload_formats: tuple[str, ...] = ("bf16",),
-    fp8_scale_pow2: bool = False,
+    fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
         payload_formats=frozenset(payload_formats),
-        fp8_scale_pow2=fp8_scale_pow2,
+        fp8_use_ue8m0=fp8_use_ue8m0,
         descriptor=descriptor or TRITON_EXPERTS,
         expert_alignment=expert_alignment,
     )
@@ -1125,25 +1126,52 @@ def _model_infos(
 
 
 @pytest.mark.parametrize(
-    ("payload_format", "fp8_scale_pow2"),
+    ("payload_format", "fp8_use_ue8m0"),
     [("bf16", False), ("fp8_block128_fp32", False), ("fp8_block128_fp32", True)],
 )
 def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
-    payload_format, fp8_scale_pow2
+    payload_format, fp8_use_ue8m0
 ):
     """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 on kernels
     that accept the payload pass the check, which returns the FP8 scale
     rounding.
 
-    Why: DeepGEMM in E8M0 mode misreads FP8 scales that are not powers of two.
+    Why: Attention must round FP8 scales as vLLM does on the FFN; DeepGEMM in
+    E8M0 mode misreads scales that are not powers of two.
     """
     infos = _model_infos(
-        payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
+        payload_formats=("bf16", "fp8_block128_fp32"), fp8_use_ue8m0=fp8_use_ue8m0
     )
 
     agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
 
-    assert agreed == AgreedExperts(fp8_scale_pow2=fp8_scale_pow2, expert_alignment=1)
+    assert agreed == AgreedExperts(
+        payload_format=payload_format,
+        fp8_use_ue8m0=fp8_use_ue8m0,
+        expert_alignment=1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload_formats", "expected"),
+    [
+        (("bf16", "fp8_block128_fp32"), "fp8_block128_fp32"),
+        (("bf16",), "bf16"),
+    ],
+    ids=["block-fp8-kernels", "bf16-kernels"],
+)
+def test_auto_payload_follows_what_the_ffn_experts_take(payload_formats, expected):
+    """``auto`` sends FP8 block-128 when every FFN kernel takes block-FP8
+    input and BF16 otherwise.
+
+    Why: vLLM's DeepEP V2 quantizes before dispatch exactly for block-FP8
+    kernels; recipes no longer have to match the wire to the checkpoint.
+    """
+    infos = _model_infos(payload_formats=payload_formats)
+
+    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format="auto")
+
+    assert agreed.payload_format == expected
 
 
 def test_model_check_adopts_the_ffn_experts_group_alignment():
@@ -1161,10 +1189,15 @@ def test_model_check_adopts_the_ffn_experts_group_alignment():
 
 
 def test_model_check_skips_when_no_rank_reports():
-    """Ranks that report nothing (the connector harness) skip the check."""
-    assert validate_model_infos(
-        [None, None, None], SMALL_LAYOUT, payload_format="bf16"
-    ) == AgreedExperts(fp8_scale_pow2=False, expert_alignment=1)
+    """Ranks that report nothing (the connector harness) skip the check;
+    ``auto`` then sends BF16."""
+    for payload_format, expected in (
+        ("auto", "bf16"),
+        ("fp8_block128_fp32", "fp8_block128_fp32"),
+    ):
+        assert validate_model_infos(
+            [None, None, None], SMALL_LAYOUT, payload_format=payload_format
+        ) == AgreedExperts(payload_format=expected)
 
 
 @pytest.mark.parametrize(

@@ -654,7 +654,9 @@ def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExpe
     if kernel not in EXPERTS_KERNELS:
         raise ValueError(f"experts kernel {kernel!r} not in {EXPERTS_KERNELS}")
     deep_gemm = kernel != TRITON_EXPERTS
-    fp8 = connector.config.payload_format != "bf16"
+    # The harness picks the kernel from the configured wire (``auto`` = BF16
+    # here: the harness's own experts take BF16 unless FP8 is asked for).
+    fp8 = connector.config.payload_format == "fp8_block128_fp32"
     if deep_gemm and not fp8:
         raise ValueError("the DeepGEMM experts run with the FP8 payload")
     if kernel == DEEP_GEMM_TOKEN_EXPERTS:
@@ -768,7 +770,8 @@ class Checker:
 
     def __init__(self, connector: Any) -> None:
         self.connector = connector
-        self.payload_format = connector.config.payload_format
+        # The wire in use, agreed in init_afd_connector.
+        self.payload_format = connector.payload_format
         self.tolerances = (
             BF16_TOLERANCES if self.payload_format == "bf16" else FP8_TOLERANCES
         )
@@ -817,7 +820,7 @@ class Checker:
             x, ids, w, _ = attention_rank_inputs(
                 seed, attn_rank, attn_tp_size, tokens_per_attn_rank, limit
             )
-            sent = as_sent(x, self.payload_format, connector.fp8_scale_pow2)
+            sent = as_sent(x, self.payload_format, connector.fp8_use_ue8m0)
             mask = (ids >= experts.start) & (ids < experts.stop)
             expected_tokens += int(mask.any(dim=1).sum())
             rows, slots = mask.nonzero(as_tuple=True)

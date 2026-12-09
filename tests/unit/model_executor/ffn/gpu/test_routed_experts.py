@@ -570,7 +570,7 @@ def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
 
     assert experts.spec.expert_ids == {MOE_LAYER: (3, 4, 5)}
     assert experts.spec.payload_formats == frozenset({"bf16"})
-    assert experts.spec.fp8_scale_pow2 is False
+    assert experts.spec.fp8_use_ue8m0 is False
     # No in-place grouped path: the connector delivers token-major rows.
     assert experts.spec.expert_alignment == 1
     descriptor = experts.spec.descriptor[str(MOE_LAYER)]
@@ -998,3 +998,35 @@ def test_reserve_rejects_layers_with_different_workspace_dtypes(monkeypatch):
 
     with pytest.raises(RuntimeError, match="different workspace dtypes"):
         experts.reserve(max_rows=8, top_k=1)
+
+
+@pytest.mark.parametrize(
+    ("kernel_cls", "device", "fp8_wire", "ue8m0"),
+    [
+        (CPUDeepGemmExperts, {"ue8m0": False}, True, False),
+        (CPUDeepGemmExperts, {"ue8m0": True}, True, True),
+        (RecordingFP8Experts, {"ue8m0": True}, True, True),
+        (CPUDeepGemmExperts, {"ue8m0": True, "scale_format": "UE8M0"}, False, False),
+    ],
+    ids=["deepgemm-fp32", "deepgemm-e8m0", "triton-e8m0", "deepgemm-packed-ue8m0"],
+)
+def test_spec_reports_the_fp8_wire_with_vllms_scale_rounding(
+    monkeypatch, kernel_cls, device, fp8_wire, ue8m0
+):
+    """Block-FP8 kernels accept the FP8 wire, with scales rounded as vLLM's
+    quantization rounds them on this rank (``is_deep_gemm_e8m0_used``), for
+    every block-FP8 kernel alike; packed UE8M0 scales (SM100 DeepGEMM) cannot
+    take the wire's fp32 scales.
+
+    Why: ``auto`` sends FP8 exactly when vLLM would quantize before
+    dispatch, and Attention must quantize as vLLM does on the FFN.
+    """
+    if "scale_format" in device:
+        device = {**device, "scale_format": DeepGemmQuantScaleFMT.UE8M0}
+    CPUDeepGemm(**device).install(monkeypatch, routed_experts)
+
+    experts = FFNRoutedExperts(_model(_fp8_layer(kernel_cls=kernel_cls)))
+
+    assert ("fp8_block128_fp32" in experts.spec.payload_formats) == fp8_wire
+    assert "bf16" in experts.spec.payload_formats
+    assert experts.spec.fp8_use_ue8m0 is ue8m0

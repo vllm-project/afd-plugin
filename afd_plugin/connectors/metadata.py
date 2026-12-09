@@ -443,6 +443,10 @@ the caller's stream without host reads; CUDA-graph capturable once its
 workspaces are reserved.
 """
 
+# Wire format chosen from the FFN's experts kernels: FP8 block-128 when every
+# layer's kernel takes it as input (vLLM quantizes before dispatch then), else
+# BF16.
+AUTO_PAYLOAD_FORMAT = "auto"
 BF16_PAYLOAD_FORMAT = "bf16"
 # FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
@@ -459,8 +463,10 @@ class ExpertsSpec:
             order.
         payload_formats: Wire formats the experts accept as input
             (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
-        fp8_scale_pow2: FP8 input scales must be powers of two (DeepGEMM
-            E8M0), so Attention rounds them up.
+        fp8_use_ue8m0: FP8 input scales are rounded up to powers of two, as
+            vLLM's quantization rounds them on this rank
+            (``is_deep_gemm_e8m0_used()``); Attention quantizes the FP8 wire
+            the same way.
         descriptor: JSON-safe description of the kernels and weights; must be
             equal on every FFN rank.
         expert_alignment: Row alignment of each slot's group in grouped rows
@@ -470,7 +476,7 @@ class ExpertsSpec:
 
     expert_ids: Mapping[int, tuple[int, ...]]
     payload_formats: frozenset[str]
-    fp8_scale_pow2: bool = False
+    fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
 
@@ -481,7 +487,7 @@ class ExpertsSpec:
                 int(layer_idx): list(ids) for layer_idx, ids in self.expert_ids.items()
             },
             "payload_formats": sorted(self.payload_formats),
-            "fp8_scale_pow2": self.fp8_scale_pow2,
+            "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
         }
