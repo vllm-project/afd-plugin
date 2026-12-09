@@ -136,6 +136,7 @@ from afd_plugin.connectors.metadata import (
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_BLOCK_SIZE,
     FP8_DTYPE,
+    STANDARD_WIRE,
     WEIGHTS_IN_FINALIZE,
     AFDA2FTransferPayload,
     AFDControlPayload,
@@ -167,14 +168,19 @@ logger = init_logger(__name__)
 # ``payload_format: auto`` and ``ExpertsSpec.fp8_use_ue8m0`` (vLLM's FP8
 # scale rounding on the FFN) replace ``fp8_scale_pow2``.
 # 9: the FFN runs each layer as vLLM's FusedMoEKernel of the wire's
-# prepare/finalize; its ExpertsSpec carries ``wire``, ``activation_format`` and
-# ``weight_application``, which the connector checks against what it delivers.
+# prepare/finalize; its ExpertsSpec carries ``wires`` (one per layer: vLLM's
+# DeepEP V2 or Standard contract) and ``weight_application``, which the
+# connector checks against what it delivers.
 PROTOCOL_VERSION = "deepep_m2n/9"
 PAYLOAD_FORMATS = (
     AUTO_PAYLOAD_FORMAT,
     BF16_PAYLOAD_FORMAT,
     FP8_BLOCK128_PAYLOAD_FORMAT,
 )
+# Wires the FFN may read the received rows as: the receive (padding rows past
+# the live count, ``-1`` for experts on other ranks) is vLLM's DeepEP V2 one,
+# and the FFN maps it to vLLM's Standard contract for Standard kernels.
+DELIVERED_WIRES = frozenset({DEEPEP_V2_WIRE, STANDARD_WIRE})
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
 # token-major receive. Above it selects the expert-major receive.
 DEFAULT_EXPERT_ALIGNMENT = 1
@@ -793,10 +799,12 @@ def validate_model_infos(
                 f"{spec['payload_formats']}, not payload_format="
                 f"{payload_format!r} ({spec['descriptor']})"
             )
-        if spec["wire"] != DEEPEP_V2_WIRE:
+        unknown_wires = sorted(set(spec["wires"]) - DELIVERED_WIRES)
+        if unknown_wires:
             raise RuntimeError(
                 f"FFN world rank {world_rank} reads its rows as the "
-                f"{spec['wire']!r} wire; DeepEP M2N delivers {DEEPEP_V2_WIRE!r}"
+                f"{unknown_wires} wire; DeepEP M2N delivers rows for "
+                f"{sorted(DELIVERED_WIRES)}"
             )
         if spec["weight_application"] != WEIGHTS_IN_FINALIZE:
             raise RuntimeError(
@@ -812,7 +820,7 @@ def validate_model_infos(
                 sorted(spec["payload_formats"]),
                 spec["fp8_use_ue8m0"],
                 spec["expert_alignment"],
-                spec["activation_format"],
+                sorted(spec["wires"]),
             )
         )
         for spec in specs

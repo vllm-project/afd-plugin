@@ -11,6 +11,7 @@ kernels is in ``tests/gpu``.
 
 from __future__ import annotations
 
+import importlib
 import inspect
 from types import SimpleNamespace
 
@@ -63,6 +64,7 @@ from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu.wires import (  # noqa: E402
     WIRES,
     DeepEPV2WorkerPrepareAndFinalize,
+    StandardWorkerPrepareAndFinalize,
     deep_v2,
 )
 from tests.unit.fakes.deep_gemm import (  # noqa: E402
@@ -119,6 +121,10 @@ class CPUExperts(FusedMoEExpertsModular):
     def finalize_weight_and_reduce_impl(self):
         return TopKWeightAndReduceNoOP()
 
+    @staticmethod
+    def check_ids(topk_ids):
+        """What this kernel format accepts as ids (padded rows: any)."""
+
     def workspace_shapes(self, m, n, k, topk, global_e, local_e, meta, activation):
         return (m, topk, n), (m, topk, n), (m, k)
 
@@ -140,6 +146,7 @@ class CPUExperts(FusedMoEExpertsModular):
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
+        self.check_ids(topk_ids)
         self.calls.append(
             {
                 "topk_ids": topk_ids.clone(),
@@ -165,6 +172,25 @@ class CPUStandardExperts(CPUExperts):
     @staticmethod
     def activation_format() -> FusedMoEActivationFormat:
         return FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def check_ids(topk_ids):
+        assert bool((topk_ids >= 0).all()), "Standard kernels take no -1 ids"
+
+
+class CPUOtherStandardExperts(CPUStandardExperts):
+    """A Standard kernel off the allow-list (a subclass of an allowed one)."""
+
+
+@pytest.fixture
+def standard_experts_allowed(monkeypatch):
+    """Put the CPU ``Standard`` kernel on the FFN's Standard allow-list."""
+    name = f"{CPUStandardExperts.__module__}.{CPUStandardExperts.__qualname__}"
+    monkeypatch.setattr(
+        routed_experts,
+        "_STANDARD_EXPERTS",
+        routed_experts._STANDARD_EXPERTS | {name},
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -406,13 +432,18 @@ def test_padded_kernels_get_global_ids_the_layer_map_and_the_received_prefix_sum
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
 
 
-def test_a_single_ffn_rank_runs_without_an_expert_map():
-    """One FFN rank holds every expert and vLLM builds no expert map: global
-    ids equal the slots.
+def test_standard_kernels_get_a_sentinel_expert_instead_of_minus_one(
+    standard_experts_allowed,
+):
+    """A ``Standard`` kernel (Marlin, CUTLASS) gets vLLM's ``Standard``
+    contract: every id a valid expert, the map marking the ones held
+    elsewhere. Inactive routes and padding rows become expert ``E``, which one
+    extra map entry sends to ``-1``.
 
-    Why: 2A1F deployments have no EP on the FFN.
+    Why: these kernels are not specified for ``-1`` ids; correctness must not
+    rest on how they happen to treat them.
     """
-    layer = _routed_experts(_cpu_experts(), expert_map=None)
+    layer = _routed_experts(_cpu_experts(CPUStandardExperts))
     experts = FFNRoutedExperts(_model(layer))
     experts.reserve(max_rows=8, top_k=2)
     rows = _token_rows()
@@ -421,8 +452,47 @@ def test_a_single_ffn_rank_runs_without_an_expert_map():
     experts.layer(MOE_LAYER)(rows, out)
 
     (call,) = layer.quant_method.moe_kernel.fused_experts.calls
-    assert call["topk_ids"].tolist() == [[0, 2], [-1, 1], [1, -1], [-1, -1]]
-    assert call["expert_map"] is None
+    sentinel = len(EXPERT_MAP)
+    assert call["topk_ids"].tolist() == [
+        [3, 5],
+        [sentinel, 4],
+        [4, sentinel],
+        [sentinel, sentinel],
+    ]
+    assert call["global_num_experts"] == sentinel + 1
+    assert call["expert_map"].tolist() == [*EXPERT_MAP.tolist(), -1]
+    assert experts.spec.wires == frozenset({"standard"})
+    torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
+
+
+@pytest.mark.parametrize(
+    ("kernel_cls", "expected_ids", "expected_map"),
+    [
+        (CPUExperts, [[0, 2], [-1, 1], [1, -1], [-1, -1]], None),
+        (CPUStandardExperts, [[0, 2], [3, 1], [1, 3], [3, 3]], [0, 1, 2, -1]),
+    ],
+    ids=["padded", "standard"],
+)
+def test_a_single_ffn_rank_runs_without_an_expert_map(
+    standard_experts_allowed, kernel_cls, expected_ids, expected_map
+):
+    """One FFN rank holds every expert and vLLM builds no expert map: global
+    ids equal the slots; a ``Standard`` kernel still gets its sentinel map.
+
+    Why: 2A1F deployments have no EP on the FFN.
+    """
+    layer = _routed_experts(_cpu_experts(kernel_cls), expert_map=None)
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=2)
+    rows = _token_rows()
+    out = torch.full((4, HIDDEN), float("nan"))
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
+    assert call["topk_ids"].tolist() == expected_ids
+    expert_map = call["expert_map"]
+    assert (None if expert_map is None else expert_map.tolist()) == expected_map
     assert experts.spec.expert_ids == {MOE_LAYER: (0, 1, 2)}
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
 
@@ -434,33 +504,52 @@ class CPUBatchedExperts(CPUExperts):
 
 
 @pytest.mark.parametrize(
-    ("kernel_cls", "binds"),
-    [(CPUExperts, True), (CPUStandardExperts, False), (CPUBatchedExperts, False)],
-    ids=["padded", "standard", "batched"],
+    ("kernel_cls", "wire"),
+    [
+        (CPUExperts, DeepEPV2WorkerPrepareAndFinalize),
+        (CPUStandardExperts, StandardWorkerPrepareAndFinalize),
+        (CPUOtherStandardExperts, None),
+        (CPUBatchedExperts, None),
+    ],
+    ids=["padded", "allowed-standard", "other-standard", "batched"],
 )
-def test_layers_bind_only_kernels_that_take_padded_rows(kernel_cls, binds):
-    """Each layer runs as vLLM's ``FusedMoEKernel`` of the wire's
-    prepare/finalize and its kernel; kernels bind only if they take padded
-    rows, as vLLM's DeepEP V2 pairs them. ``Standard`` (Marlin, CUTLASS) and
-    batched kernels fail at startup, naming the backends that work.
+def test_layers_bind_padded_kernels_and_only_the_listed_standard_ones(
+    standard_experts_allowed, kernel_cls, wire
+):
+    """Each layer runs as vLLM's ``FusedMoEKernel`` of its kernel and the
+    wire it pairs with: kernels that take padded rows on vLLM's DeepEP V2
+    receive, a ``Standard`` kernel only from the allow-list (Marlin, CUTLASS,
+    FlashInfer CUTLASS), by exact class, on vLLM's Standard contract. Other
+    kernels fail at startup, naming the backends that work.
 
-    Why: received rows are padded; a ``Standard`` kernel is not specified for
-    ``-1`` ids and padding rows.
+    Why: received rows are padded; only those kernels are known to run on
+    them correctly.
     """
     layer = _routed_experts(_cpu_experts(kernel_cls))
 
-    if not binds:
+    if wire is None:
         with pytest.raises(RuntimeError, match="PaddedStandard rows .*--moe-backend"):
             FFNRoutedExperts(_model(layer))
         return
     experts = FFNRoutedExperts(_model(layer))
     bound = experts._bound[MOE_LAYER]
     assert isinstance(bound.kernel, FusedMoEKernel)
-    assert isinstance(bound.prepare_finalize, DeepEPV2WorkerPrepareAndFinalize)
+    assert type(bound.prepare_finalize) is wire
     # The layer's own kernel (vLLM's forward path) is left as vLLM built it.
     fused_experts = layer.quant_method.moe_kernel.fused_experts
     assert bound.kernel.fused_experts is fused_experts
     assert bound.fused_experts is fused_experts
+
+
+def test_the_standard_allow_list_names_vllm_kernel_classes():
+    """Why: a renamed or moved vLLM class would silently drop off the list."""
+    for name in routed_experts._STANDARD_EXPERTS:
+        module, cls_name = name.rsplit(".", 1)
+        try:
+            kernel_cls = getattr(importlib.import_module(module), cls_name)
+        except ImportError as error:
+            pytest.skip(f"{module} needs an optional package: {error}")
+        assert kernel_cls.activation_format() == FusedMoEActivationFormat.Standard, name
 
 
 def test_spec_reports_the_wire_the_layers_read():
@@ -475,12 +564,11 @@ def test_spec_reports_the_wire_the_layers_read():
     experts = FFNRoutedExperts(_model(_routed_experts(_cpu_experts())))
 
     spec = experts.spec
-    assert WIRES[spec.wire] is DeepEPV2WorkerPrepareAndFinalize
-    assert spec.activation_format == "PaddedStandard"
+    assert spec.wires == frozenset({"deepep_v2"})
+    assert all(WIRES[wire] is DeepEPV2WorkerPrepareAndFinalize for wire in spec.wires)
     assert spec.weight_application == "finalize"
     mapping = spec.to_mapping()
-    assert mapping["wire"] == spec.wire
-    assert mapping["activation_format"] == spec.activation_format
+    assert mapping["wires"] == ["deepep_v2"]
     assert mapping["weight_application"] == spec.weight_application
 
 
@@ -746,11 +834,13 @@ def recorded_routed_experts(monkeypatch):
     return built
 
 
-def _moe_config(*, deepep_v2=False, batched=False, cls=FusedMoEConfig):
+def _moe_config(
+    *, deepep_v2=False, batched=False, moe_backend="auto", cls=FusedMoEConfig
+):
     """vLLM's FusedMoEConfig with only what its activation format reads."""
     config = object.__new__(cls)
     config.require_decomposed_backend = False
-    config.moe_backend = "auto"
+    config.moe_backend = moe_backend
     config.moe_parallel_config = SimpleNamespace(
         use_deepep_ll_kernels=batched,
         use_nixl_ep_kernels=False,
@@ -793,13 +883,17 @@ def test_every_routed_experts_built_meanwhile_asks_for_a_modular_kernel(
         ({}, FusedMoEActivationFormat.PaddedStandard),
         ({"deepep_v2": True}, FusedMoEActivationFormat.PaddedStandard),
         ({"batched": True}, FusedMoEActivationFormat.BatchedExperts),
+        ({"moe_backend": "marlin"}, FusedMoEActivationFormat.Standard),
     ],
-    ids=["standard", "deepep-v2", "batched"],
+    ids=["standard", "deepep-v2", "batched", "explicit-backend"],
 )
 def test_received_rows_turn_only_the_standard_format_into_padded_rows(
     recorded_routed_experts, config_kwargs, expected
 ):
-    """Why: the override must only add the padding contract native DeepEP V2
+    """``auto`` gets the padded rows native DeepEP V2 has; an explicit backend
+    keeps ``Standard`` so it may name a ``Standard`` kernel.
+
+    Why: the override must only add the padding contract native DeepEP V2
     has; a batched format stays batched (it fails at binding, by name)."""
     with decomposed_routed_experts():
         config = _build_routed_experts(_moe_config(**config_kwargs))

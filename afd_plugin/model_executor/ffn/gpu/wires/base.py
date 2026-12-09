@@ -43,7 +43,7 @@ from afd_plugin.connectors.metadata import WEIGHTS_IN_FINALIZE, RoutedRows
 class AFDWorkerPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular, ABC):
     """An M2N wire format's receive on the FFN, as vLLM's prepare/finalize."""
 
-    # Name the FFN reports in the handshake (ExpertsSpec.wire).
+    # Name the FFN reports in the handshake (ExpertsSpec.wires).
     wire: ClassVar[str]
     # The format vLLM pairs experts kernels by
     # (FusedMoEActivationFormat.is_superset).
@@ -55,15 +55,6 @@ class AFDWorkerPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular, ABC):
     def __init__(self) -> None:
         super().__init__()
         self._rows: RoutedRows | None = None
-
-    @classmethod
-    def descriptor(cls) -> dict[str, str]:
-        """What the FFN reports about its wire in the handshake."""
-        return {
-            "wire": cls.wire,
-            "activation_format": cls.FORMAT.name,
-            "weight_application": cls.weight_application,
-        }
 
     @contextmanager
     def receiving(self, rows: RoutedRows) -> Iterator[None]:

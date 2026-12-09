@@ -12,8 +12,10 @@ the kernel, vLLM's workspace manager holds the workspaces, and the finalize
 step weights and reduces into the output the connector sends.
 
 - ``decomposed_routed_experts`` wraps the FFN model's construction so every
-  ``RoutedExperts`` gets a modular kernel that takes padded rows: vLLM's
-  oracle picks it as it would for native DeepEP V2.
+  ``RoutedExperts`` gets a modular kernel. With ``--moe-backend auto`` it takes
+  padded rows: vLLM's oracle picks it as it would for native DeepEP V2. An
+  explicit ``--moe-backend`` may also name a ``Standard`` kernel (Marlin,
+  CUTLASS); such a layer reads the rows as the ``standard`` wire.
 - ``FFNRoutedExperts`` binds each MoE layer after the load, describes the
   experts and the wire for the handshake (``spec``), sizes the workspaces
   (``reserve``) and returns one ``LayerExperts`` per layer (``layer``).
@@ -85,6 +87,7 @@ from afd_plugin.connectors.metadata import (
     RoutedRows,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
+from afd_plugin.model_executor.ffn.gpu.wires.base import AFDWorkerPrepareAndFinalize
 from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
     COUNT_CONSUMING_EXPERTS,
     DeepEPV2WorkerPrepareAndFinalize,
@@ -92,11 +95,29 @@ from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
     payload_formats,
     takes_fp8_block128_input,
 )
+from afd_plugin.model_executor.ffn.gpu.wires.standard import (
+    StandardWorkerPrepareAndFinalize,
+)
 
 logger = logging.getLogger(__name__)
 
-# The wire every layer runs: vLLM's DeepEP V2 receive.
-_WIRE: Final = DeepEPV2WorkerPrepareAndFinalize
+# vLLM's experts kernels in the Standard format (not PaddedStandard) that the
+# FFN runs on received rows, as the ``standard`` wire (every id a valid
+# expert). vLLM's DeepEP V2 pairs only PaddedStandard kernels; any other
+# Standard kernel fails at load. Qualified names, so the FFN imports no
+# optional kernel package.
+_FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
+_STANDARD_EXPERTS: Final = frozenset(
+    f"{_FUSED_MOE_EXPERTS}.{name}"
+    for name in (
+        "marlin_moe.MarlinExperts",
+        "cutlass_moe.CutlassExpertsFp8",
+        "cutlass_moe.CutlassExpertsFp4",
+        "cutlass_moe.CutlassExpertsMxfp4",
+        "cutlass_moe.CutlassExpertsW4A8Fp8",
+        "flashinfer_cutlass_moe.FlashInferExperts",
+    )
+)
 # TritonOrDeepGemmExperts runs Triton, not DeepGEMM, when the expert
 # intermediate size is at most this (vLLM v0.34.0 ``_valid_deep_gemm``,
 # skipped with E8M0 scales). The grouped path follows the same choice.
@@ -106,9 +127,12 @@ _TRITON_MAX_INTERMEDIATE: Final = 512
 class _ReceivedRowsMoEConfig(FusedMoEConfig):
     """vLLM's ``FusedMoEConfig`` of a layer whose input is received rows.
 
-    Its all2all activation format is ``PaddedStandard`` (vLLM's DeepEP V2
-    format) instead of ``Standard``, so vLLM's backend oracle only picks
-    experts kernels that accept padded rows, as it does for native DeepEP V2.
+    With ``--moe-backend auto`` its all2all activation format is
+    ``PaddedStandard`` (vLLM's DeepEP V2 format) instead of ``Standard``, so
+    vLLM's backend oracle only picks experts kernels that accept padded rows,
+    as it does for native DeepEP V2. An explicit backend keeps ``Standard``,
+    so the oracle also accepts a ``Standard`` kernel (Marlin, CUTLASS), which
+    the FFN runs as the ``standard`` wire if it is on the allow-list.
     """
 
     __slots__ = ()
@@ -116,26 +140,30 @@ class _ReceivedRowsMoEConfig(FusedMoEConfig):
     @property
     def activation_format(self) -> FusedMoEActivationFormat:
         activation_format = super().activation_format
-        if activation_format == FusedMoEActivationFormat.Standard:
+        if (
+            activation_format == FusedMoEActivationFormat.Standard
+            and self.moe_backend == "auto"
+        ):
             return FusedMoEActivationFormat.PaddedStandard
         return activation_format
 
 
 class DecomposedRoutedExperts(RoutedExperts):
-    """vLLM's ``RoutedExperts`` that accepts only a modular experts kernel
-    that takes padded rows.
+    """vLLM's ``RoutedExperts`` that accepts only a modular experts kernel.
 
     Before the kernel is picked it sets ``FusedMoEConfig.require_decomposed_
     backend``, so vLLM's oracle skips monolithic kernels (router fused in) and
     an explicit monolithic ``--moe-backend`` fails before the weights load,
-    and makes the layer's activation format ``PaddedStandard``, so the oracle
-    skips ``Standard``-only kernels as it does for native DeepEP V2.
+    and, with ``--moe-backend auto``, makes the layer's activation format
+    ``PaddedStandard``, so the oracle skips ``Standard``-only kernels as it
+    does for native DeepEP V2 (``_ReceivedRowsMoEConfig``).
     """
 
     # Patch reason: vLLM has no setting that makes the MoE oracle return a
-    # modular kernel that takes padded rows for every layer of a model.
-    # Patch functionality: set require_decomposed_backend and the
-    # PaddedStandard activation format on the layer's FusedMoEConfig before
+    # modular kernel for every layer of a model, or prefer kernels that take
+    # padded rows without an all2all.
+    # Patch functionality: set require_decomposed_backend and the received-
+    # rows activation format on the layer's FusedMoEConfig before
     # RoutedExperts.__init__ selects the kernel; the rest is vLLM's own
     # constructor.
     # Signature: matches upstream; no added parameters.
@@ -166,7 +194,7 @@ class DecomposedRoutedExperts(RoutedExperts):
         apply_router_weight_on_input: bool = False,
         hash_indices_table: torch.Tensor | None = None,
     ):
-        # ### PATCH START: modular experts kernels that take padded rows only.
+        # ### PATCH START: modular experts kernels for received rows.
         moe_config.require_decomposed_backend = True
         if type(moe_config) is FusedMoEConfig:
             moe_config.__class__ = _ReceivedRowsMoEConfig
@@ -175,7 +203,7 @@ class DecomposedRoutedExperts(RoutedExperts):
                 f"{layer_name}: the routed-experts FFN needs vLLM's FusedMoEConfig, "
                 f"got {type(moe_config).__qualname__}"
             )
-        # ### PATCH END: modular experts kernels that take padded rows only.
+        # ### PATCH END: modular experts kernels for received rows.
         super().__init__(
             layer_name,
             params_dtype,
@@ -253,6 +281,7 @@ class _BoundLayer:
     """One MoE layer as vLLM's modular kernel, with its weights."""
 
     kernel: FusedMoEKernel
+    # The layer's wire: DeepEP V2's, or the Standard contract's subclass.
     prepare_finalize: DeepEPV2WorkerPrepareAndFinalize
     fused_experts: FusedMoEExpertsModular
     w1: torch.Tensor
@@ -263,7 +292,8 @@ class _BoundLayer:
     act_dtype: torch.dtype
     num_local_experts: int
     global_num_experts: int
-    # The layer's vLLM expert map (None without EP).
+    # The expert map the kernel is called with: the layer's (None without
+    # EP), or on the standard wire that map with the sentinel's -1 entry.
     expert_map: torch.Tensor | None
     # Runs grouped rows with vLLM's grouped DeepGEMM in place (_run_grouped).
     reads_grouped_rows: bool = False
@@ -351,6 +381,35 @@ def _rank_expert_offset(where: str, routed_experts: RoutedExperts) -> int:
     return offset
 
 
+def _is_standard_experts(kernel_cls: type[FusedMoEExpertsModular]) -> bool:
+    """A ``Standard``-format kernel the FFN runs: on the allow-list, by exact
+    class (a subclass may change what it reads)."""
+    return (
+        kernel_cls.activation_format() == FusedMoEActivationFormat.Standard
+        and _qualified_name(kernel_cls) in _STANDARD_EXPERTS
+    )
+
+
+def _wire_for(
+    where: str, kernel_cls: type[FusedMoEExpertsModular]
+) -> type[DeepEPV2WorkerPrepareAndFinalize]:
+    """The wire the layer reads the rows as: vLLM's DeepEP V2 receive for
+    kernels that take padded rows, the Standard contract for the allowed
+    ``Standard`` kernels; any other kernel fails closed."""
+    activation_format = kernel_cls.activation_format()
+    if activation_format.is_superset(DeepEPV2WorkerPrepareAndFinalize.FORMAT):
+        return DeepEPV2WorkerPrepareAndFinalize
+    if _is_standard_experts(kernel_cls):
+        return StandardWorkerPrepareAndFinalize
+    standard = sorted(name.rsplit(".", 1)[1] for name in _STANDARD_EXPERTS)
+    raise RuntimeError(
+        f"{where}: {kernel_cls.__name__} takes {activation_format.name} rows; "
+        "the routed-experts FFN runs kernels that take PaddedStandard rows "
+        "(Triton, DeepGEMM, Humming), as vLLM's DeepEP V2 pairs them, and the "
+        f"Standard kernels {standard}: choose such a --moe-backend"
+    )
+
+
 def _bind_layer(
     layer_idx: int, routed_experts: RoutedExperts, buffers: ReceiveBuffers
 ) -> _BoundLayer:
@@ -368,16 +427,7 @@ def _bind_layer(
     fused_experts = moe_kernel.fused_experts
     assert isinstance(fused_experts, FusedMoEExpertsModular)
     kernel_cls = type(fused_experts)
-    activation_format = kernel_cls.activation_format()
-    # vLLM's own pairing rule, checked here with a message before
-    # FusedMoEKernel asserts it.
-    if not activation_format.is_superset(_WIRE.FORMAT):
-        raise RuntimeError(
-            f"{where}: {kernel_cls.__name__} takes {activation_format.name} rows; "
-            f"the routed-experts FFN pairs kernels as vLLM's DeepEP V2 does, so "
-            f"they must take {_WIRE.FORMAT.name} rows (Triton, DeepGEMM, "
-            "Humming): choose such a --moe-backend"
-        )
+    wire = _wire_for(where, kernel_cls)
     if routed_experts.apply_router_weight_on_input:
         raise RuntimeError(
             f"{where}: router weights applied on the input are not supported"
@@ -390,12 +440,15 @@ def _bind_layer(
             "received rows are not padded"
         )
     num_local_experts = routed_experts.local_num_experts
-    prepare_finalize = _WIRE(
+    prepare_finalize = wire(
         rank_expert_offset=_rank_expert_offset(where, routed_experts),
         num_local_experts=num_local_experts,
+        num_experts=routed_experts.global_num_experts,
         buffers=buffers,
     )
-    expert_map = routed_experts.expert_map_manager.expert_map
+    global_num_experts, expert_map = prepare_finalize.kernel_expert_space(
+        routed_experts.expert_map_manager.expert_map
+    )
     if expert_map is not None:
         expert_map = expert_map.to(
             device=routed_experts.w13_weight.device, dtype=torch.int32
@@ -414,7 +467,7 @@ def _bind_layer(
         hidden_size=moe_config.hidden_dim,
         act_dtype=moe_config.in_dtype,
         num_local_experts=num_local_experts,
-        global_num_experts=routed_experts.global_num_experts,
+        global_num_experts=global_num_experts,
         expert_map=expert_map,
         reads_grouped_rows=_reads_grouped_rows(
             fused_experts, w1, w2, routed_experts.activation
@@ -423,19 +476,23 @@ def _bind_layer(
 
 
 def _log_bound_kernels(layers: dict[int, _BoundLayer]) -> None:
-    """Log the vLLM experts kernel each MoE layer runs, once per class."""
-    layers_by_kernel: dict[str, list[int]] = {}
+    """Log the vLLM experts kernel and wire each MoE layer runs, once per
+    pair."""
+    layers_by_kernel: dict[tuple[str, str], list[int]] = {}
     for layer_idx, layer in layers.items():
-        name = _qualified_name(type(layer.fused_experts))
-        layers_by_kernel.setdefault(name, []).append(layer_idx)
-    for name, layer_indices in layers_by_kernel.items():
+        key = (
+            _qualified_name(type(layer.fused_experts)),
+            type(layer.prepare_finalize).__name__,
+        )
+        layers_by_kernel.setdefault(key, []).append(layer_idx)
+    for (name, wire), layer_indices in layers_by_kernel.items():
         logger.info(
             "Routed experts: %d MoE layers (%d..%d) run %s with %s",
             len(layer_indices),
             layer_indices[0],
             layer_indices[-1],
             name,
-            _WIRE.__name__,
+            wire,
         )
 
 
@@ -443,6 +500,7 @@ def _describe(layer: _BoundLayer) -> dict[str, Any]:
     fused_experts = layer.fused_experts
     return {
         "experts": _qualified_name(type(fused_experts)),
+        "wire": layer.prepare_finalize.wire,
         "quant_dtype": str(fused_experts.quant_dtype),
         "weight_quant_dtype": str(fused_experts.weight_quant_dtype),
         "block_shape": fused_experts.block_shape,
@@ -495,7 +553,6 @@ class FFNRoutedExperts:
                 "(vLLM grouped DeepGEMM, group alignment %d)",
                 self._expert_alignment,
             )
-        wire = _WIRE.descriptor()
         self.spec = ExpertsSpec(
             expert_ids=expert_ids,
             payload_formats=accepted,
@@ -508,9 +565,10 @@ class FFNRoutedExperts:
                 for layer_idx, layer in self._bound.items()
             },
             expert_alignment=self._expert_alignment,
-            wire=wire["wire"],
-            activation_format=wire["activation_format"],
-            weight_application=wire["weight_application"],
+            wires=frozenset(
+                layer.prepare_finalize.wire for layer in self._bound.values()
+            ),
+            weight_application=AFDWorkerPrepareAndFinalize.weight_application,
         )
         # Inputs the FFN does not route (the prepare step reads the rows).
         self._no_routes: tuple[torch.Tensor, torch.Tensor] | None = None

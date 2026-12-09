@@ -141,9 +141,10 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN's `--moe-backend` selects its vLLM experts kernel among those
-  vLLM pairs with DeepEP V2 (modular kernels that take padded rows: Triton,
-  DeepGEMM, Humming; Marlin, CUTLASS and FlashInfer CUTLASS fail at load).
+- The FFN's `--moe-backend` selects its vLLM experts kernel: `auto` picks
+  among those vLLM pairs with DeepEP V2 (modular kernels that take padded
+  rows: Triton, DeepGEMM, Humming); an explicit backend may also name Marlin,
+  CUTLASS or FlashInfer CUTLASS, which run on vLLM's `Standard` contract.
   BF16 recipes use `auto` (Triton); block-FP8 recipes set `deep_gemm` in
   `FFN_ARGS` (`auto` picks it too), which on Hopper also gives the
   expert-major receive. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for

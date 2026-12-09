@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1089,7 +1090,7 @@ def _experts_spec(
     fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
-    **wire_fields: str,
+    **wire_fields: Any,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
@@ -1128,21 +1129,30 @@ def _model_infos(
 
 
 @pytest.mark.parametrize(
-    ("payload_format", "fp8_use_ue8m0"),
-    [("bf16", False), ("fp8_block128_fp32", False), ("fp8_block128_fp32", True)],
+    ("payload_format", "fp8_use_ue8m0", "wires"),
+    [
+        ("bf16", False, {"deepep_v2"}),
+        ("fp8_block128_fp32", False, {"deepep_v2"}),
+        ("fp8_block128_fp32", True, {"deepep_v2"}),
+        ("bf16", False, {"deepep_v2", "standard"}),
+    ],
+    ids=["bf16", "fp8", "fp8-ue8m0", "standard-wire"],
 )
 def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
-    payload_format, fp8_use_ue8m0
+    payload_format, fp8_use_ue8m0, wires
 ):
     """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 on kernels
-    that accept the payload pass the check, which returns the FP8 scale
-    rounding.
+    that accept the payload, with layers on either wire, pass the check, which
+    returns the FP8 scale rounding.
 
     Why: Attention must round FP8 scales as vLLM does on the FFN; DeepGEMM in
-    E8M0 mode misreads scales that are not powers of two.
+    E8M0 mode misreads scales that are not powers of two. Both wires read the
+    rows DeepEP M2N delivers.
     """
     infos = _model_infos(
-        payload_formats=("bf16", "fp8_block128_fp32"), fp8_use_ue8m0=fp8_use_ue8m0
+        payload_formats=("bf16", "fp8_block128_fp32"),
+        fp8_use_ue8m0=fp8_use_ue8m0,
+        wires=frozenset(wires),
     )
 
     agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
@@ -1218,7 +1228,11 @@ def test_model_check_skips_when_no_rank_reports():
             "FFN ranks run different experts",
         ),
         ({"alignments": (128, 1)}, "bf16", "FFN ranks run different experts"),
-        ({"wire": "nixl_ep"}, "bf16", "reads its rows as the 'nixl_ep' wire"),
+        (
+            {"wires": frozenset({"deepep_v2", "nixl_ep"})},
+            "bf16",
+            r"reads its rows as the \['nixl_ep'\] wire",
+        ),
         (
             {"weight_application": "combine"},
             "bf16",

@@ -453,10 +453,16 @@ FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
 # Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
 FP8_BLOCK_SIZE = 128
 
-# What ``RoutedRows`` mean to the FFN's experts kernel: vLLM's DeepEP V2
-# receive (``DeepEPV2PrepareAndFinalize``). The FFN turns the rows into vLLM's
-# prepare result with the prepare/finalize class of this name.
+# What ``RoutedRows`` mean to an MoE layer's experts kernel. The FFN turns the
+# rows into vLLM's prepare result with the prepare/finalize class of the wire's
+# name, chosen per layer from the kernel's activation format:
+# - vLLM's DeepEP V2 receive (``DeepEPV2PrepareAndFinalize``, PaddedStandard):
+#   ``-1`` for inactive routes and padding rows.
 DEEPEP_V2_WIRE = "deepep_v2"
+# - vLLM's Standard contract (Marlin, CUTLASS): every id a valid expert, as
+#   vLLM's DeepEP high-throughput receive hands them; inactive routes and
+#   padding rows on a sentinel expert the layer's expert map sends to ``-1``.
+STANDARD_WIRE = "standard"
 # Top-k routing weights are applied on the FFN, in the prepare/finalize's
 # finalize; the combine then only sums the rows it receives per token.
 WEIGHTS_IN_FINALIZE = "finalize"
@@ -480,10 +486,9 @@ class ExpertsSpec:
         expert_alignment: Row alignment of each slot's group in grouped rows
             (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
             M alignment (expert-major receive); ``1`` selects token-major.
-        wire: The receive contract the FFN's prepare/finalize implements
-            (``DEEPEP_V2_WIRE``); the connector must deliver that one.
-        activation_format: vLLM ``FusedMoEActivationFormat`` name of the
-            FFN's prepare/finalize, which its experts kernels pair with.
+        wires: The receive contracts the FFN's MoE layers read the rows as
+            (``DEEPEP_V2_WIRE``, ``STANDARD_WIRE``), one per layer; the
+            connector must deliver rows every one of them can read.
         weight_application: Where the top-k routing weights are applied
             (``WEIGHTS_IN_FINALIZE``); the connector's combine must match.
     """
@@ -493,8 +498,7 @@ class ExpertsSpec:
     fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
-    wire: str = DEEPEP_V2_WIRE
-    activation_format: str = "PaddedStandard"
+    wires: frozenset[str] = frozenset({DEEPEP_V2_WIRE})
     weight_application: str = WEIGHTS_IN_FINALIZE
 
     def to_mapping(self) -> dict[str, Any]:
@@ -507,8 +511,7 @@ class ExpertsSpec:
             "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
-            "wire": self.wire,
-            "activation_format": self.activation_format,
+            "wires": sorted(self.wires),
             "weight_application": self.weight_application,
         }
 
@@ -719,6 +722,7 @@ __all__ = [
     "FP8_DTYPE",
     "LayerExperts",
     "RoutedRows",
+    "STANDARD_WIRE",
     "WEIGHTS_IN_FINALIZE",
     "decode_control_payload",
     "encode_control_payload",

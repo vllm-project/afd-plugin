@@ -90,12 +90,20 @@ received count, and `ExpertTokensMetadata` (the received-row prefix sum, or
 the per-expert counts of grouped rows).
 
 The FFN runs each MoE layer as vLLM's `FusedMoEKernel` of the layer's
-experts kernel and a prepare/finalize for the M2N wire (vLLM's DeepEP V2
-receive). It therefore runs the kernels vLLM's DeepEP V2 pairs with
-(`PaddedStandard` format: Triton, DeepGEMM, Humming), and vLLM's backend
-oracle picks among them as it does for native DeepEP V2: `auto` on block-FP8
-experts picks DeepGEMM. `Standard`-format kernels (Marlin, CUTLASS,
-FlashInfer CUTLASS) and batched kernels are not supported; an explicit
+experts kernel and a prepare/finalize for the wire the kernel reads:
+
+- Kernels vLLM's DeepEP V2 pairs with (`PaddedStandard` format: Triton,
+  DeepGEMM, Humming) read the rows as the `deepep_v2` wire, as above. With
+  `--moe-backend auto` vLLM's backend oracle picks only among them, as it does
+  for native DeepEP V2: `auto` on block-FP8 experts picks DeepGEMM.
+- `Standard`-format kernels (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer
+  CUTLASS) run only when an explicit `--moe-backend` names them. They read the
+  rows as the `standard` wire, vLLM's `Standard` contract as its DeepEP
+  high-throughput receive hands it: every id a valid expert, with inactive
+  routes and padding rows on a sentinel expert that one extra `expert_map`
+  entry sends to `-1`.
+
+Batched kernels and other `Standard` kernels are not supported; an explicit
 `--moe-backend` naming one fails when the FFN loads.
 
 vLLM logs the chosen backend (`Using DEEPGEMM Fp8 MoE backend ...`). The
@@ -139,7 +147,7 @@ handshake or wire contract does (`deepep_m2n/3` added `transport`;
 `deepep_m2n/7` takes the receive layout from the FFN's experts kernel;
 `deepep_m2n/8` runs the experts on global ids and adds `payload_format:
 auto`; `deepep_m2n/9` runs them as vLLM's `FusedMoEKernel` and checks the
-FFN's wire, activation format and routing-weight placement). Ranks
+FFN's wires and routing-weight placement). Ranks
 whose plugin versions use different protocols fail with `ranks disagree on
 protocol`, even when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN
@@ -281,7 +289,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. Block FP8: `deep_gemm`, which gives the expert-major receive on Hopper. On Hopper, `auto` picks FlashInfer CUTLASS, which takes only BF16 input, so the FP8 payload fails the handshake. BF16: `auto` (Triton) or `triton`; vLLM rejects `deep_gemm`. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8) and DeepGEMM (block FP8). |
+| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16. An explicit backend may also name a `Standard` kernel (Marlin, CUTLASS, FlashInfer CUTLASS), which runs on the `standard` wire; `payload_format: auto` then picks the wire format that kernel takes. vLLM rejects `deep_gemm` on BF16 experts. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8) and DeepGEMM (block FP8). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |

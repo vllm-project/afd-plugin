@@ -553,32 +553,40 @@ during the load. That class sets `FusedMoEConfig.require_decomposed_backend`
 before vLLM's MoE oracle picks the kernel, so every MoE layer of every model,
 including models added later, gets a modular kernel: `auto` picks among
 them, and a monolithic `--moe-backend` fails before the weights load. The
-FFN needs a modular kernel because its rows are already routed. It also
-makes the layer's `FusedMoEConfig.activation_format` `PaddedStandard`
-instead of `Standard` (a `FusedMoEConfig` subclass that overrides only that
-property), so the oracle skips `Standard`-only kernels and picks what it
-would pick for native DeepEP V2.
+FFN needs a modular kernel because its rows are already routed. With
+`--moe-backend auto` it also makes the layer's
+`FusedMoEConfig.activation_format` `PaddedStandard` instead of `Standard` (a
+`FusedMoEConfig` subclass that overrides only that property), so the oracle
+skips `Standard`-only kernels and picks what it would pick for native DeepEP
+V2. An explicit backend keeps `Standard`, so it may name a `Standard` kernel.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
 runs each MoE layer as vLLM's `FusedMoEKernel` of the layer's
 `FusedMoEExpertsModular` and the wire's prepare/finalize, and fails on a
-monolithic kernel or none, or a kernel that does not take `PaddedStandard`
-rows. A wire is a subclass of `AFDWorkerPrepareAndFinalize`
+monolithic kernel or none, a batched kernel, or a `Standard` kernel off the
+allow-list (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer CUTLASS). A wire is a subclass of `AFDWorkerPrepareAndFinalize`
 (`model_executor/ffn/gpu/wires/`): vLLM's prepare/finalize contract for rows
 the connector already received. Its `prepare` reads the rows bound with
 `receiving(rows)` and ignores vLLM's `a1` and routing arguments, never reads
 the forward context or device values on the host, and its `finalize` weights
-and reduces into the output with no communication. The only wire,
-`DeepEPV2WorkerPrepareAndFinalize` (`deepep_v2`), hands the kernel what
+and reduces into the output with no communication. Each layer
+reads the rows as the wire its kernel pairs with.
+`DeepEPV2WorkerPrepareAndFinalize` (`deepep_v2`), for kernels that take
+padded rows, hands the kernel what
 vLLM's DeepEP V2 receive would: global expert ids (one launch,
 `expert_ids.globalize_topk_ids`, vLLM's `_globalize_recv_topk_idx` rule)
 with the layer's own `expert_map` and expert count, `-1` for routes to other
 ranks and rows past the received count (`RoutedRows.psum_recv_per_rank`),
 `ExpertTokensMetadata` with that prefix sum (or the per-expert counts of
 grouped rows for DeepGEMM), and BF16 rows quantized as vLLM's prepare step
-does (a tensor-wide scale over the received rows only). The `ExpertsSpec`
-reports the wire, its activation format and that the routing weights are
-applied in finalize; the connector rejects any other.
+does (a tensor-wide scale over the received rows only). Its subclass
+`StandardWorkerPrepareAndFinalize` (`standard`), for the allowed `Standard`
+kernels, hands the same rows on vLLM's `Standard` contract, as vLLM's DeepEP
+high-throughput receive does: inactive routes and padding rows become a
+sentinel expert `E`, called with `E + 1` experts and the layer's `expert_map`
+plus a `-1` entry for it. The `ExpertsSpec` reports the wires the layers
+read and that the routing weights are applied in finalize; the connector
+rejects any other.
 
 The FFN calls the kernel's steps (`FusedMoEKernelModularImpl._prepare`,
 `_fused_experts` with `output_alias`, `_finalize`, vLLM private API pinned to

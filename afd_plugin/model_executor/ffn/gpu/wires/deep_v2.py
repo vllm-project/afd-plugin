@@ -177,15 +177,30 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
         *,
         rank_expert_offset: int,
         num_local_experts: int,
+        num_experts: int,
         buffers: ReceiveBuffers,
     ) -> None:
         super().__init__()
         self.rank_expert_offset = rank_expert_offset
         self.num_local_experts = num_local_experts
+        self.num_experts = num_experts
         self.buffers = buffers
         self._kernel_name = "?"
         self._takes_expert_counts = False
         self._takes_fp8_input = False
+
+    @property
+    def inactive_id(self) -> int:
+        """Global id of an inactive route or padding row: ``-1``, as vLLM's
+        DeepEP V2 receive marks them."""
+        return -1
+
+    def kernel_expert_space(
+        self, expert_map: torch.Tensor | None
+    ) -> tuple[int, torch.Tensor | None]:
+        """``(global_num_experts, expert_map)`` the kernel is called with: the
+        layer's own (``expert_map`` is ``None`` without EP)."""
+        return self.num_experts, expert_map
 
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
         """Record what the paired kernel reads (``FusedMoEKernel`` calls this
@@ -264,7 +279,7 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
             topk_ids,
             rank_expert_offset=self.rank_expert_offset,
             num_local_experts=self.num_local_experts,
-            inactive_id=-1,
+            inactive_id=self.inactive_id,
             psum_recv_per_rank=rows.psum_recv_per_rank,
         )
 
