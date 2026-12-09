@@ -30,6 +30,9 @@ both the extension and OPP after protocol changes.
 
 ## Configuration contract
 
+For complete eight-card launch commands, see the
+[4A4F DSV4 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md).
+
 Pass settings through `--additional-config` under `afd` (see the
 [common configuration reference](../configuration.md)):
 

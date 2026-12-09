@@ -95,8 +95,10 @@ selection uses the native `--device-ids` mapping or `ASCEND_RT_VISIBLE_DEVICES`
 plus the launcher's `LOCAL_RANK`.
 
 The external launcher's `WORLD_SIZE`, `--data-parallel-size` and
-`additional_config.afd.num_ffn_ranks` must agree. An omitted
-`--data-parallel-rank` is taken from `RANK`; an explicit value must match it.
+`additional_config.afd.num_ffn_ranks` must agree. With several FFN ranks, an
+omitted `--data-parallel-rank` is taken from `RANK`; an explicit value must
+match it. With one, the DP rank stays unset, because vLLM refuses an explicit
+DP rank at DP 1.
 The executor defaults to `external_launcher` because torchrun already owns
 these processes. Set `VLLM_USE_V2_MODEL_RUNNER=1` as on A. All other engine
 options retain upstream defaults; the example explicitly selects the qualified
