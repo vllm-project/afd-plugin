@@ -641,6 +641,8 @@ class ServiceDeployment:
             process_env.update(dict(resolved.case.worker_environment))
         else:
             process_env.update(self.probe_environment)
+        role_spec = dict(resolved.case.deployment.roles)[role]
+        process_env.update(dict(role_spec.environment))
         inherited = process_env.get("PYTHONPATH", "")
         process_env["PYTHONPATH"] = os.pathsep.join(
             path for path in (str(REPO_ROOT), inherited) if path

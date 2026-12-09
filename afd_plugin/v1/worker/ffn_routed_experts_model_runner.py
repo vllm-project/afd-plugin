@@ -8,7 +8,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 from vllm.config import VllmConfig
-from vllm.forward_context import DPMetadata
+from vllm.forward_context import DPMetadata, set_forward_context
 
 from afd_plugin.connectors import (
     AFDConnectorBase,
@@ -60,8 +60,8 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
     local experts, runs them on vLLM's experts kernel (``FFNRoutedExperts``)
     and sends the weighted rows back just before that stage's next receive.
     vLLM builds the model and loads the expert weights; its MoE layer forward
-    (router, all-to-all) never runs, so the P2P path's forward-context and DP
-    metadata setup is skipped.
+    (router, all-to-all) never runs, so the P2P path's DP metadata setup is
+    skipped; an empty forward context is set for kernels that read it.
 
     The worker selects this runner for an ``AFDRoutedExpertsConnector``
     (DeepEP M2N).
@@ -155,28 +155,56 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         connector = self.routed_connector
         experts = self._require_experts()
         stage_ids = sorted(int(stage_idx) for stage_idx in dp_metadata_list) or [0]
+        # vLLM's Humming kernels read the forward context in apply() and
+        # assert without one; routing already ran on Attention, so it is empty.
+        with set_forward_context(attn_metadata=None, vllm_config=self.vllm_config):
+            if _hands_off_combine_sms(connector):
+                ffn_output = self._run_layers_with_combine_handoff(
+                    connector, experts, stage_ids
+                )
+            else:
+                ffn_output = self._run_layers_in_dbo_order(
+                    connector, experts, stage_ids
+                )
+        # Lane streams forked by dispatch/combine must rejoin the caller's
+        # stream before a CUDA-graph capture ends.
+        connector.synchronize_lanes()
+        return ffn_output
+
+    def _run_layers_with_combine_handoff(
+        self,
+        connector: AFDRoutedExpertsConnector,
+        experts: FFNRoutedExperts,
+        stage_ids: list[int],
+    ) -> torch.Tensor | None:
+        """Captured with the combine SM handoff: each stage's combine right
+        after its own experts, D0 E0 C0 D1 E1 C1 per layer, so the other
+        stage's next expert pass can wait on the GPU for that combine to
+        start (the connector adds the edge). Each lane keeps its D, C, D
+        order; a replay issues nothing from the host, so the host-blocking
+        concern of the DBO order applies only to eager steps."""
         ffn_output = None
-        if _hands_off_combine_sms(connector):
-            # Captured with the combine SM handoff: each stage's combine right
-            # after its own experts, D0 E0 C0 D1 E1 C1 per layer, so the other
-            # stage's next expert pass can wait on the GPU for that combine to
-            # start (the connector adds the edge). Each lane keeps its D, C, D
-            # order; a replay issues nothing from the host, so the host-blocking
-            # concern below applies only to eager steps.
-            for layer_idx in self.moe_layer_indices:
-                layer_experts = experts.layer(layer_idx)
-                for stage_idx in stage_ids:
-                    payload = connector.recv_attn_output(ubatch_idx=stage_idx)
-                    ffn_output = connector.run_experts(payload, layer_experts)
-                    connector.send_ffn_output(ffn_output, payload.context)
-            connector.synchronize_lanes()
-            return ffn_output
-        # Each stage's combine waits until just before that stage's next
-        # dispatch, matching Attention's DBO micro-batch order
-        # D0(0) D1(0) C0(0) D0(1) C1(0) D1(1) ... C0(n) C1(n). Dispatch and
-        # combine can block the host, so a combine issued earlier would wait
-        # on an Attention combine that only follows the next stage's dispatch.
-        # On the first layer no stage has a result to send back yet.
+        for layer_idx in self.moe_layer_indices:
+            layer_experts = experts.layer(layer_idx)
+            for stage_idx in stage_ids:
+                payload = connector.recv_attn_output(ubatch_idx=stage_idx)
+                ffn_output = connector.run_experts(payload, layer_experts)
+                connector.send_ffn_output(ffn_output, payload.context)
+        return ffn_output
+
+    def _run_layers_in_dbo_order(
+        self,
+        connector: AFDRoutedExpertsConnector,
+        experts: FFNRoutedExperts,
+        stage_ids: list[int],
+    ) -> torch.Tensor | None:
+        """Each stage's combine waits until just before that stage's next
+        dispatch, matching Attention's DBO micro-batch order
+        D0(0) D1(0) C0(0) D0(1) C1(0) D1(1) ... C0(n) C1(n). Dispatch and
+        combine can block the host, so a combine issued earlier would wait
+        on an Attention combine that only follows the next stage's dispatch.
+        On the first layer no stage has a result to send back yet."""
+        ffn_output = None
         pending_outputs: dict[int, tuple[torch.Tensor, AFDTransferContext]] = {}
         for layer_idx in self.moe_layer_indices:
             layer_experts = experts.layer(layer_idx)
@@ -189,9 +217,6 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         for stage_idx in stage_ids:
             if stage_idx in pending_outputs:
                 connector.send_ffn_output(*pending_outputs.pop(stage_idx))
-        # Lane streams forked by dispatch/combine must rejoin the caller's
-        # stream before a CUDA-graph capture ends.
-        connector.synchronize_lanes()
         return ffn_output
 
 

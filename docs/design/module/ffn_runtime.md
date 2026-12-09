@@ -239,7 +239,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 29 recipes,
-58 single-deployment cases and 16 multi-pod cases. Each recipe and case
+59 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -255,7 +255,7 @@ On GPU, the standalone FFN service runs only over DeepEP M2N, so only this
 table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
-- **V**: service only: a `faas` case with no FFN Worker case.
+- **V**: service case only, no FFN Worker case.
 - **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
@@ -266,6 +266,7 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
 | Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
@@ -550,7 +551,8 @@ then aggregated for each FFN rank.
 
 `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
 routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
-runner skips the forward-context and DP metadata setup above.
+runner skips the DP metadata setup above and sets an empty forward context
+around the layers, which vLLM's Humming kernels read in `apply`.
 
 The runner builds the model inside `decomposed_routed_experts()`, which
 registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`
@@ -578,7 +580,11 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`.
+- Otherwise: the token-major receive and the kernel's `apply`. Inactive
+  routes (`-1`) reach the kernel as an extra slot that an `[E_local + 1]`
+  expert map sends to `-1`; Humming kernels instead get the `-1` ids with no
+  expert map and the model's expert count, the size of their permute
+  scratch.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
