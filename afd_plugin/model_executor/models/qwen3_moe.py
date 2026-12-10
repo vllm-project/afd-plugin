@@ -34,7 +34,11 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    RemoteFFNProxy,
+    build_expert,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -45,6 +49,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.model_utils import (
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
+    connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
 
@@ -63,11 +68,6 @@ def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
         and config.num_experts > 0
         and (layer_idx + 1) % config.decoder_sparse_step == 0
     )
-
-
-def _routes_on_attention(afd_config: AFDConfig) -> bool:
-    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
-    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def _checkpoint_weight_roles(
@@ -106,12 +106,13 @@ def _validate_supported_config(
     # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
     # keeps the native gate built but unused.
     # validate_gpu_model_runner_v2_config requires the Attention-side gate.
-    if afd_config.compute_gate_on_attention and not _routes_on_attention(afd_config):
+    routes_on_attention = connector_requires_attention_topk_routing(afd_config)
+    if afd_config.compute_gate_on_attention and not routes_on_attention:
         raise RuntimeError(
             "AFD Qwen3 MoE requires compute_gate_on_attention=false, except "
             f"with {' or '.join(DEEPEP_M2N_CONNECTORS)}",
         )
-    if _routes_on_attention(afd_config):
+    if routes_on_attention:
         text_config = vllm_config.model_config.hf_text_config
         # The routed FFN runner serves MoE layers only; a dense layer would
         # have no owner.
@@ -220,12 +221,7 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                         # Blocks built on other threads keep vLLM's experts.
                         if threading.get_ident() != owner:
                             return native_factory(**kwargs)
-                        for name in (
-                            "quant_config",
-                            "enable_eplb",
-                            "num_redundant_experts",
-                            "is_sequence_parallel",
-                        ):
+                        for name in BUILD_EXPERT_FIXED_ARGS:
                             del kwargs[name]
                         if not afd_config.compute_gate_on_attention:
                             kwargs["gate"] = None
@@ -242,7 +238,10 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 if not afd_config.compute_gate_on_attention:
                     self.mlp.gate = None
                 # TP peers hold the same tokens; each sends only its slice.
-                if _routes_on_attention(afd_config) and self.mlp.tp_size > 1:
+                if (
+                    connector_requires_attention_topk_routing(afd_config)
+                    and self.mlp.tp_size > 1
+                ):
                     self.mlp.is_sequence_parallel = True
             else:
                 self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
@@ -414,7 +413,9 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
             role=self.afd_role,
             classify=partial(
                 _checkpoint_weight_roles,
-                routes_on_attention=_routes_on_attention(self.afd_config),
+                routes_on_attention=connector_requires_attention_topk_routing(
+                    self.afd_config
+                ),
             ),
         )
         # ### PATCH END: filter the checkpoint stream by AFD execution role.
