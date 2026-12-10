@@ -27,7 +27,7 @@ NATIVE_ARG_END = b"    const int recv_sf_hidden_stride\n) {\n"
 AOT_ARG_END = (
     b"    const int recv_sf_hidden_stride,\n"
     b"    const __gm__ int* afd_source_begins = nullptr, const uint64_t "
-    b"afd_da_window_stride = 0\n"
+    b"afd_da_window_stride = 0, const unsigned afd_role_mask = 0\n"
     b") {\n"
 )
 AFD_READ_RECORD = b"""    // AFD prefixes index the compact piece. Only input addresses include the source begin.
@@ -68,9 +68,9 @@ def transform_dr(original: bytes) -> bytes:
             EP_STATIC_ASSERT(not kAfdSliced and not kDoBarrier and not kCachedMode);
             const auto view = layout::BufferLayout(token_layout, kNumRanks, kNumMaxTokensPerRank,
                 math::advance_ptr<void>(buffer, (member / (kNumRanks / 2)) * afd_da_window_stride));
-            return view.get_rank_buffer(member % (kNumRanks / 2));
+            return view.get_rank_buffer(afd::role_source_ordinal(afd_role_mask, member % (kNumRanks / 2)));
         } else {
-            return recv_buffer.get_rank_buffer(member);
+            return recv_buffer.get_rank_buffer(afd::role_source_ordinal(afd_role_mask, member));
         }
     };
 """  # noqa: E501
@@ -79,6 +79,10 @@ def transform_dr(original: bytes) -> bytes:
     )
     edits = (
         (NATIVE_ENTRY, AOT_ENTRY),
+        (
+            b'#include <deep_ep/common/math.hpp>\n',
+            b'#include <deep_ep/common/math.hpp>\n#include "cam_v2_role_layout_device.hpp"\n',
+        ),
         (NATIVE_INIT + rank_block, AFD_READ_RECORD + rank_block),
         (NATIVE_TEMPLATE_END, AOT_TEMPLATE_END),
         (NATIVE_ARG_END, AOT_ARG_END),

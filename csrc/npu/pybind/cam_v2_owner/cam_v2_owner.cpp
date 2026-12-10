@@ -33,6 +33,8 @@
 #include <deep_ep/layout/ep/workspace.hpp>
 
 #include "afd_native_capacity.h"
+#include "cam_v2_role_layout.h"
+#include "cam_v2_pa_source_rounds.h"
 #include "afd_native_pa_credit.hpp"
 #include "afd_native_pa_device_round.hpp"
 #include "afd_async_dispatch_recv_v2/op_kernel/afd_native_dispatch_recv_tiling.h"
@@ -55,7 +57,7 @@ using namespace AfdNativeDispatchRecvConfig;
 #include "native_owner_hcomm_types.inc"
 #include "native_owner_topology.inc"
 
-constexpr std::string_view kOwnerVersion = "afd5-v4";
+constexpr std::string_view kOwnerVersion = "afd5-v5";
 constexpr int kMaxSessionLength = 32;
 constexpr int kMaxTimeoutSeconds = 600;
 constexpr int kNetworkLayer = 1;
@@ -64,6 +66,8 @@ constexpr int kMaxExecutionGroups = 2;
 constexpr int32_t kPaDeviceRoundsFlag = 1 << 8;
 constexpr int32_t kPaDeviceRoundsFp8Flag = 1 << 9;
 constexpr int32_t kPaMemberContractShift = 16;
+constexpr int32_t kRoleWindowContractFlag = 1 << 24;
+constexpr int32_t kPaIndependentSourcesContractFlag = 1 << 25;
 static_assert(kMaxWindowCount == afd::kAfdPaWindowLimit);
 constexpr std::size_t kControlOffset = sizeof(layout::EPSignals);
 constexpr std::size_t kReturnControlOffset = kControlOffset + sizeof(afd::AfdDispatchControl);
@@ -97,6 +101,7 @@ struct PeerRecord {
     int32_t local_jetty_count;
     int64_t arena_bytes;
     int64_t buffer_bytes;
+    int64_t window_stride_bytes;
     char instance[sizeof(TopologyReport{}.instance)];
     char plane[sizeof(TopologyReport{}.plane)];
     char eid[33];
@@ -135,6 +140,30 @@ static_assert(get_window_stride(get_buffer_bytes(8, false)) <=
 static_assert(get_window_stride(AfdNativeCapacity::PaDevicePayloadBytes(8, 0, false)) <=
     std::numeric_limits<std::ptrdiff_t>::max());
 
+int peer_count(int rank, int ranks, unsigned role_mask)
+{
+    return role_mask && rank >= ranks / 2 ? afd::CountRoleSources(role_mask) : ranks / 2;
+}
+
+int peer_at(int rank, int ranks, unsigned role_mask, int index)
+{
+    if (!role_mask || rank < ranks / 2) {
+        return opposite_rank_begin(rank, ranks) + index;
+    }
+    for (int peer = 0; peer < ranks / 2; ++peer) {
+        if (afd::RoleSourceOrdinal(role_mask, peer) == index) {
+            return peer;
+        }
+    }
+    TORCH_CHECK(false, "Invalid CAM V2 role peer index");
+}
+
+int role_queue_count(int rank, int ranks, unsigned role_mask)
+{
+    return rank < ranks / 2 ? kOwnerQueueCount * (ranks / 2) /
+        afd::CountRoleSources(role_mask) : kOwnerQueueCount;
+}
+
 bool valid_session(std::string_view value)
 {
     return !value.empty() && value.size() <= kMaxSessionLength &&
@@ -143,8 +172,8 @@ bool valid_session(std::string_view value)
 
 class PeerStore {
 public:
-    PeerStore(const py::object& store, const std::string& uid, int rank, int ranks, int timeout_seconds)
-        : store_(store), uid_(uid), rank_(rank), ranks_(ranks), timeout_seconds_(timeout_seconds)
+    PeerStore(const py::object& store, const std::string& uid, int rank, int ranks, int timeout_seconds, unsigned role_mask)
+        : store_(store), uid_(uid), rank_(rank), ranks_(ranks), timeout_seconds_(timeout_seconds), role_mask_(role_mask)
     {}
 
     void claim_session() const
@@ -162,9 +191,8 @@ public:
     {
         std::vector<std::string> keys;
         py::list pending;
-        const int begin = opposite_rank_begin(rank_, ranks_);
-        for (int peer = begin; peer < begin + ranks_ / 2; ++peer) {
-            keys.emplace_back(key(phase, peer));
+        for (int index = 0; index < peer_count(rank_, ranks_, role_mask_); ++index) {
+            keys.emplace_back(key(phase, peer_at(rank_, ranks_, role_mask_, index)));
             pending.append(keys.back());
         }
         const auto timeout = py::module_::import("datetime").attr("timedelta")(py::arg("seconds") = timeout_seconds_);
@@ -187,6 +215,7 @@ private:
     int rank_;
     int ranks_;
     int timeout_seconds_;
+    unsigned role_mask_;
 };
 
 struct ChannelConfig {
@@ -211,15 +240,21 @@ class Transport {
 
 public:
     Transport(int rank, int ranks, bool fp8, int timeout_seconds, std::string session_id, int window_count,
-        int execution_groups, bool pa_device_rounds, int pa_member_mask)
-        : buffer_bytes_(pa_device_rounds ? AfdNativeCapacity::PaDevicePayloadBytes(ranks, rank, fp8) :
-              get_buffer_bytes(ranks, fp8)),
+        int execution_groups, bool pa_device_rounds, int pa_member_mask, unsigned role_mask,
+        bool pa_independent_sources)
+        : buffer_bytes_(role_mask ? afd::RolePayloadBytes(ranks, rank < ranks / 2,
+              pa_device_rounds, afd::CountRoleSources(role_mask)) :
+              (pa_device_rounds ? AfdNativeCapacity::PaDevicePayloadBytes(ranks, rank, fp8) :
+              get_buffer_bytes(ranks, fp8))),
           window_stride_(get_window_stride(buffer_bytes_)), window_count_(window_count),
           num_bytes(window_stride_ * window_count_),
-          num_scaleup_ranks(ranks), buffer_uid(std::string(kOwnerVersion) + "/" + session_id),
+          num_scaleup_ranks(ranks), buffer_uid(
+              std::string(role_mask ? "afd5-role-v1" : kOwnerVersion) + "/" + session_id),
           rank_(rank), timeout_seconds_(timeout_seconds), fp8_(fp8),
           execution_groups_(execution_groups), pa_device_rounds_(pa_device_rounds), pa_member_mask_(pa_member_mask),
-          num_scaleup_jetties(kOwnerQueueCount * (rank >= ranks / 2 ? execution_groups : 1))
+          role_mask_(role_mask), pa_independent_sources_(pa_independent_sources),
+          num_scaleup_jetties(role_mask ? role_queue_count(rank, ranks, role_mask) :
+              kOwnerQueueCount * (rank >= ranks / 2 ? execution_groups : 1))
     {}
 
     void prepare(const PeerStore& store, bool use_huge1g_page)
@@ -236,8 +271,15 @@ public:
             local_.execution_contract |= kPaDeviceRoundsFlag | (fp8_ ? kPaDeviceRoundsFp8Flag : 0) |
                 (pa_member_mask_ << kPaMemberContractShift);
         }
+        if (role_mask_) {
+            local_.execution_contract |= kRoleWindowContractFlag | (role_mask_ << kPaMemberContractShift);
+        }
+        if (pa_independent_sources_) {
+            local_.execution_contract |= kPaIndependentSourcesContractFlag;
+        }
         local_.local_jetty_count = num_scaleup_jetties;
         local_.arena_bytes = num_bytes;
+        local_.window_stride_bytes = window_stride_;
         local_.buffer_bytes = buffer_bytes_;
         std::memcpy(local_.instance, topology.instance.c_str(), topology.instance.size() + 1);
         std::memcpy(local_.plane, topology.plane.c_str(), topology.plane.size() + 1);
@@ -250,6 +292,10 @@ public:
             ledger.mode = afd::kAfdPaDeviceRoundMode;
             ACL_CHECK(aclrtMemcpy(window_base(0) + kPaDeviceLedgerOffset, sizeof(ledger), &ledger, sizeof(ledger),
                 ACL_MEMCPY_HOST_TO_DEVICE));
+            afd::PaIndependentRounds source_rounds{};
+            source_rounds.enabled = pa_independent_sources_ ? afd::kPaIndependentRoundsMode : 0;
+            ACL_CHECK(aclrtMemcpy(window_base(0) + afd::kPaIndependentRoundsOffset, sizeof(source_rounds),
+                &source_rounds, sizeof(source_rounds), ACL_MEMCPY_HOST_TO_DEVICE));
         }
         for (int group = 0; group < local_execution_count(); ++group) {
             afd::AfdPaWindowDirectory directory{};
@@ -273,6 +319,17 @@ public:
         create_scaleup_endpoints(topology.eid, local_.endpoints);
         store.put("descriptor", py::bytes(reinterpret_cast<const char*>(&local_), sizeof(local_)));
         const auto entries = read_peer_records(store.get_peers("descriptor"));
+        if (role_mask_) {
+            // This is the descriptor-verified stride of the opposite role.
+            // All peers of that role have the same shape in this layout version.
+            afd::RoleLayout role_layout{afd::kRoleLayoutVersion, role_mask_,
+                static_cast<uint64_t>(window_stride_),
+                static_cast<uint64_t>(validated_peers_.front().window_stride_bytes),
+                static_cast<uint64_t>(window_count_),
+                static_cast<uint64_t>(pa_device_rounds_ ? kMaxTokensPerRank : afd::kDaWindowTokens)};
+            ACL_CHECK(aclrtMemcpy(window_base(0) + afd::kRoleLayoutOffset, sizeof(role_layout), &role_layout,
+                sizeof(role_layout), ACL_MEMCPY_HOST_TO_DEVICE));
+        }
 
         layout::DeviceContext registrations{};
         registrations.scaleup_peer_ptrs[rank_] = reinterpret_cast<uint64_t>(buffer);
@@ -360,12 +417,14 @@ public:
         result["credit_offset"] = kCreditOffset;
         result["credit_bytes"] = sizeof(afd::AfdPaSlotCredit);
         result["buffer_offset"] = kBufferOffset;
-        result["capacity"] = kMaxTokensPerRank;
+        result["capacity"] = role_mask_ && !pa_device_rounds_ ? afd::kDaWindowTokens : kMaxTokensPerRank;
+        result["role_source_mask"] = role_mask_;
+        result["pa_independent_sources"] = pa_independent_sources_;
         result["buffer_bytes"] = buffer_bytes_;
-        result["dispatch_buffer_bytes"] = pa_device_rounds_
+        result["dispatch_buffer_bytes"] = pa_device_rounds_ || role_mask_
             ? expected_payload_bytes(num_scaleup_ranks / 2)
             : AfdNativeCapacity::DispatchBufferBytes(num_scaleup_ranks, fp8_);
-        result["return_buffer_bytes"] = pa_device_rounds_
+        result["return_buffer_bytes"] = pa_device_rounds_ || role_mask_
             ? expected_payload_bytes(0)
             : AfdNativeCapacity::ReturnBufferBytes(num_scaleup_ranks);
         if (pa_device_rounds_) {
@@ -388,9 +447,9 @@ public:
             record["physical_device"] = peer.physical_device;
             record["arena_bytes"] = peer.arena_bytes;
             record["window_count"] = window_count_;
-            if (pa_device_rounds_) {
+            if (pa_device_rounds_ || role_mask_) {
                 record["buffer_bytes"] = peer.buffer_bytes;
-                record["window_stride_bytes"] = get_window_stride(peer.buffer_bytes);
+                record["window_stride_bytes"] = peer.window_stride_bytes;
             }
             record["local_jetty_count"] = peer.local_jetty_count;
             record["ubmem_listener_port"] = peer.endpoints.scaleup_mem.port;
@@ -400,12 +459,12 @@ public:
         result["opposite_role_peers"] = remote_peers;
         py::list queue_peers;
         for (int index = 0; index < num_scaleup_jetties; ++index) {
-            queue_peers.append(lane_peer(rank_, num_scaleup_ranks, index % kOwnerQueueCount, index / kOwnerQueueCount));
+            queue_peers.append(queue_peer(index));
         }
         result["local_queue_peer_plan"] = queue_peers;
         py::list channel_peers;
         for (int index = 0; index < static_cast<int>(queue_channels_.size()); ++index) {
-            channel_peers.append(lane_peer(rank_, num_scaleup_ranks, index % kOwnerQueueCount, index / kOwnerQueueCount));
+            channel_peers.append(queue_peer(index));
         }
         result["ctp_channel_peer_plan"] = channel_peers;
         return result;
@@ -449,30 +508,54 @@ public:
 private:
     #include "native_owner_hcomm_members.inc"
 
+    int queue_peer(int index) const
+    {
+        if (role_mask_) {
+            return peer_at(rank_, num_scaleup_ranks, role_mask_,
+                index % peer_count(rank_, num_scaleup_ranks, role_mask_));
+        }
+        return lane_peer(rank_, num_scaleup_ranks, index % kOwnerQueueCount, index / kOwnerQueueCount);
+    }
+
+    int queue_ordinal(int index) const
+    {
+        return role_mask_ ? index / peer_count(rank_, num_scaleup_ranks, role_mask_) :
+            lane_pair_ordinal(num_scaleup_ranks, index % kOwnerQueueCount);
+    }
+
+public:
+    unsigned role_mask() const { return role_mask_; }
+
+private:
     int64_t expected_payload_bytes(int peer) const
     {
+        if (role_mask_) {
+            return afd::RolePayloadBytes(num_scaleup_ranks, peer < num_scaleup_ranks / 2,
+                pa_device_rounds_, afd::CountRoleSources(role_mask_));
+        }
         return pa_device_rounds_ ? AfdNativeCapacity::PaDevicePayloadBytes(num_scaleup_ranks, peer, fp8_) : buffer_bytes_;
     }
 
     std::vector<PeerEndpoints> read_peer_records(const std::vector<std::string>& bytes)
     {
-        const int begin = opposite_rank_begin(rank_, num_scaleup_ranks);
         std::vector<PeerEndpoints> result(num_scaleup_ranks);
         std::vector<std::string> raw_eids{from_hex(local_.eid)};
         result[rank_] = local_.endpoints;
-        for (int index = 0; index < num_scaleup_ranks / 2; ++index) {
-            const int peer = begin + index;
+        for (int index = 0; index < peer_count(rank_, num_scaleup_ranks, role_mask_); ++index) {
+            const int peer = peer_at(rank_, num_scaleup_ranks, role_mask_, index);
             const auto& packed = bytes.at(index);
             TORCH_CHECK(packed.size() == sizeof(PeerRecord), "Invalid or failed Native AFD descriptor for rank ", peer);
             PeerRecord entry{};
             std::memcpy(&entry, packed.data(), sizeof(entry));
             // Derive the remote geometry locally rather than accepting any extent announced by the peer.
-            const auto expected_jetties = kOwnerQueueCount * (peer < num_scaleup_ranks / 2 ? 1 : execution_groups_);
+            const auto expected_jetties = role_mask_ ? role_queue_count(peer, num_scaleup_ranks, role_mask_) :
+                kOwnerQueueCount * (peer < num_scaleup_ranks / 2 ? 1 : execution_groups_);
             const auto peer_payload = expected_payload_bytes(peer);
-            const auto peer_arena = get_window_stride(peer_payload) * window_count_;
+            const auto peer_stride = get_window_stride(peer_payload);
+            const auto peer_arena = peer_stride * window_count_;
             TORCH_CHECK(entry.rank == peer && entry.ranks == num_scaleup_ranks && entry.layer == kNetworkLayer &&
                 entry.execution_contract == local_.execution_contract && entry.local_jetty_count == expected_jetties &&
-                entry.arena_bytes == peer_arena && entry.buffer_bytes == peer_payload,
+                entry.arena_bytes == peer_arena && entry.buffer_bytes == peer_payload && entry.window_stride_bytes == peer_stride,
                 "Native AFD peer rank, topology, or window geometry mismatch at rank ", peer);
             TORCH_CHECK(std::memcmp(entry.instance, local_.instance, sizeof(entry.instance)) == 0 &&
                 std::memcmp(entry.plane, local_.plane, sizeof(entry.plane)) == 0,
@@ -509,13 +592,12 @@ private:
 
     void acquire_mem(const std::vector<PeerEndpoints>& entries, layout::DeviceContext& device_data)
     {
-        const int count = num_scaleup_ranks / 2;
-        const int begin = opposite_rank_begin(rank_, num_scaleup_ranks);
+        const int count = static_cast<int>(validated_peers_.size());
         std::vector<HcommChannelDesc> descs(count);
         mem_names_.resize(count);
         mem_channels_.resize(count);
         for (int index = 0; index < count; ++index) {
-            const int peer = begin + index;
+            const int peer = validated_peers_[index].rank;
             mem_names_[index] = buffer_uid + "/ubmem/" + pair_name(peer);
             auto& desc = descs[index];
             HCOMM_CHECK(HcommChannelDescInit(&desc, 1));
@@ -539,16 +621,17 @@ private:
         ChannelConfig config;
         HCOMM_CHECK(HcommChannelConfigCreate(&config.handle));
         HCOMM_CHECK(HcommChannelConfigSetInt(config.handle, HCOMM_CHANNEL_CONFIG_TYPE_IS_SHARED_QUEUE, 1));
-        queue_names_.resize(kOwnerQueueCount * execution_groups_);
-        queue_channels_.resize(kOwnerQueueCount * execution_groups_);
+        const int count = role_mask_ ? num_scaleup_jetties : kOwnerQueueCount * execution_groups_;
+        queue_names_.resize(count);
+        queue_channels_.resize(count);
         for (int index = 0; index < static_cast<int>(queue_channels_.size()); ++index) {
             const int lane = index % kOwnerQueueCount;
             const int group = index / kOwnerQueueCount;
-            const int peer = lane_peer(rank_, num_scaleup_ranks, lane, group);
-            const int ordinal = lane_pair_ordinal(num_scaleup_ranks, lane);
+            const int peer = queue_peer(index);
+            const int ordinal = queue_ordinal(index);
             queue_names_[index] = buffer_uid + "/" + pair_name(peer) + "/" + std::to_string(ordinal) +
-                (group == 0 ? "" : "/f" + std::to_string(group));
-            const int endpoint = local_execution_count() == 1 ? lane : index;
+                (role_mask_ || group == 0 ? "" : "/f" + std::to_string(group));
+            const int endpoint = !role_mask_ && local_execution_count() == 1 ? lane : index;
             auto desc = make_peer_desc(entries[peer].scaleup);
             desc.memHandles = &scaleup_jetty_mem_handles[endpoint];
             desc.memHandleNum = 1;
@@ -566,8 +649,8 @@ private:
         const auto offset = group * kOwnerQueueCount;
         for (int lane = 0; lane < kOwnerQueueCount; ++lane) {
             device_data.scaleup_jetties[lane] = queue_channels_[offset + lane];
-            if (lane_pair_ordinal(num_scaleup_ranks, lane) == 0) {
-                const int peer = lane_peer(rank_, num_scaleup_ranks, lane, group);
+            if (queue_ordinal(offset + lane) == 0) {
+                const int peer = queue_peer(offset + lane);
                 device_data.scaleup_jetties[peer_table_index(rank_, peer)] = queue_channels_[offset + lane];
             }
         }
@@ -619,6 +702,8 @@ private:
     const int execution_groups_;
     const bool pa_device_rounds_;
     const int pa_member_mask_;
+    const unsigned role_mask_;
+    const bool pa_independent_sources_;
     PeerRecord local_{};
     std::vector<PeerRecord> validated_peers_;
     void* buffer = nullptr;
@@ -642,7 +727,8 @@ class CamV2Owner : public std::enable_shared_from_this<CamV2Owner> {
 public:
     static std::shared_ptr<CamV2Owner> create(const py::object& store, const std::string& session_id,
         int rank, int physical_ranks, bool fp8, int timeout_seconds, bool use_huge1g_page, int window_count,
-        int execution_groups, bool pa_device_rounds, int pa_member_mask)
+        int execution_groups, bool pa_device_rounds, int pa_member_mask, unsigned role_mask,
+        bool pa_independent_sources)
     {
         TORCH_CHECK((physical_ranks == afd::kAfdMinPhysicalRanks || physical_ranks == afd::kAfdMaxPhysicalRanks) &&
             rank >= 0 && rank < physical_ranks, "Native AFD owner requires 2A2F or 4A4F and a valid physical rank");
@@ -661,9 +747,21 @@ public:
         if (pa_device_rounds && pa_member_mask == 0) {
             pa_member_mask = attention_mask;
         }
+        if (role_mask) {
+            const auto sources = afd::CountRoleSources(role_mask);
+            TORCH_CHECK((role_mask & ~static_cast<unsigned>(attention_mask)) == 0 &&
+                (sources == physical_ranks / 2 || sources == physical_ranks / 4) &&
+                execution_groups == 1 && !fp8 && window_count == (pa_device_rounds ? 1 : 2) &&
+                (rank >= physical_ranks / 2 || afd::RoleSourceOrdinal(role_mask, rank) >= 0) &&
+                (!pa_device_rounds || role_mask == static_cast<unsigned>(pa_member_mask)),
+                "Invalid CAM V2 compact role owner contract");
+        }
+        TORCH_CHECK(!pa_independent_sources ||
+            (pa_device_rounds && role_mask && afd::CountRoleSources(role_mask) == 2),
+            "Independent PA sources require a compact two-source PA role");
         TORCH_CHECK(valid_session(session_id), "Native AFD owner requires a unique ASCII session ID (1-32 characters)");
         auto owner = std::make_shared<CamV2Owner>(rank, physical_ranks, fp8, timeout_seconds, session_id,
-            window_count, execution_groups, pa_device_rounds, pa_member_mask);
+            window_count, execution_groups, pa_device_rounds, pa_member_mask, role_mask, pa_independent_sources);
         const auto mailbox = owner->peer_store(store);
         mailbox.claim_session();
         try {
@@ -688,10 +786,12 @@ public:
     }
 
     CamV2Owner(int rank, int ranks, bool fp8, int timeout, const std::string& session_id, int window_count,
-        int execution_groups, bool pa_device_rounds, int pa_member_mask)
+        int execution_groups, bool pa_device_rounds, int pa_member_mask, unsigned role_mask,
+        bool pa_independent_sources)
         : rank_(rank), ranks_(ranks), timeout_(timeout),
           transport_(std::make_unique<Transport>(
-              rank, ranks, fp8, timeout, session_id, window_count, execution_groups, pa_device_rounds, pa_member_mask))
+              rank, ranks, fp8, timeout, session_id, window_count, execution_groups, pa_device_rounds,
+              pa_member_mask, role_mask, pa_independent_sources))
     {}
 
     ~CamV2Owner()
@@ -800,7 +900,7 @@ private:
 
     PeerStore peer_store(const py::object& store) const
     {
-        return PeerStore(store, transport_->buffer_uid, rank_, ranks_, timeout_);
+        return PeerStore(store, transport_->buffer_uid, rank_, ranks_, timeout_, transport_->role_mask());
     }
 
     void check_open() const
@@ -857,7 +957,8 @@ void bind_cam_v2_owner(pybind11::module_& module)
         .def_static("create", &CamV2Owner::create, py::arg("store"), py::arg("session_id"), py::arg("rank"),
             py::arg("physical_ranks"), py::arg("fp8"), py::arg("timeout_secs") = 60, py::arg("use_huge1g_page") = false,
             py::arg("window_count") = 1, py::arg("execution_groups") = 1, py::arg("pa_device_rounds") = false,
-            py::arg("pa_member_mask") = 0)
+            py::arg("pa_member_mask") = 0, py::arg("role_source_mask") = 0,
+            py::arg("pa_independent_sources") = false)
         .def("wait_peer_ready", &CamV2Owner::wait_peer_ready)
         .def("tensors", &CamV2Owner::tensors, py::arg("slot") = 0)
         .def("audit", &CamV2Owner::audit)

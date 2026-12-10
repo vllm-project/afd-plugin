@@ -12,6 +12,7 @@
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 #include "afd_native_capacity.h"
+#include "cam_v2_role_layout.h"
 #include "afd_ffn_queue_audit_v2/op_kernel/afd_native_ffn_queue_audit_tiling.h"
 #include "afd_async_dispatch_send_v2/op_kernel/afd_native_dispatch_protocol.hpp"
 #include "afd_async_combine_send_v2/op_kernel/afd_native_return_protocol.hpp"
@@ -133,10 +134,13 @@ DispatchRecvOutputs dispatch_recv_impl(
         (expected_sources >= 0 && expected_sources < (1LL << (physical_ranks / 2)) &&
             (generation != 0 || expected_sources == 0)), "Invalid DR generation or expected source mask");
     const bool paInput = (expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
-        recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8);
+        (recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8) ||
+         (!fp8 && autoPlanPa && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, true)));
+    const bool compactDa = !fp8 && expected_sources == kAfdUseFrozenDa &&
+        deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, false);
     TORCH_CHECK(!autoPlanPa || (paInput && group_list != nullptr),
         "Device PA DR requires the F input window and a group list");
-    if (!paInput) {
+    if (!paInput && !compactDa) {
         check_dispatch_window(recv_buffer, physical_ranks, fp8, generation == 0 && expected_sources == 0);
     }
     TORCH_CHECK(bounded ? valid_piece_rows(physical_ranks, rows) : rows >= padded_capacity,
@@ -374,6 +378,9 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
     if (pa_device) {
         TORCH_CHECK(recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8),
             "Expected the A role's full PA return window");
+    } else if (!fp8 && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, true, false)) {
+        TORCH_CHECK(num_tokens <= deep_ep::afd::kDaWindowTokens && credit == nullptr,
+            "Compact DA DS requires at most 512 tokens in a DA window");
     } else {
         check_dispatch_window(recv_buffer, physical_ranks, fp8);
     }
@@ -468,11 +475,15 @@ at::Tensor combine_send_impl(const at::Tensor& x, const at::Tensor& weights, con
     check_owner_views(device, {&buffer, &workspace, &device_context, &return_control});
     if (return_control.numel() == deep_ep::afd::kAfdPaDeviceReturnControlBytes) {
         TORCH_CHECK((expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
-            AfdNativeCapacity::IsPaDeviceFInputBytes(buffer.numel(), physical_ranks),
+            (AfdNativeCapacity::IsPaDeviceFInputBytes(buffer.numel(), physical_ranks) ||
+             deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, false, true)),
             "Expected a frozen PA device transaction and the F role's input window");
     } else {
         TORCH_CHECK(!autoPlanPa, "Device PA CS requires the PA round ledger");
-        check_return_window(buffer, physical_ranks);
+        if (expected_sources != kAfdUseFrozenDa ||
+            !deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, false, false)) {
+            check_return_window(buffer, physical_ranks);
+        }
     }
     for (const auto* tensor : {&x, &weights, &src_metadata, &rank_prefix}) {
         TORCH_CHECK(tensor->device() == device && tensor->is_contiguous(),
@@ -556,6 +567,9 @@ std::tuple<at::Tensor, at::Tensor> combine_recv_impl(const at::Tensor& topk_idx,
                 static_cast<int32_t>(pa_round_tokens)) &&
             buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, false),
             "Invalid PA device return geometry or epoch");
+    } else if (deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, true, false)) {
+        TORCH_CHECK(num_tokens <= deep_ep::afd::kDaWindowTokens && credit == nullptr,
+            "Compact DA CR requires at most 512 tokens in a DA window");
     } else {
         check_return_window(buffer, physical_ranks);
     }

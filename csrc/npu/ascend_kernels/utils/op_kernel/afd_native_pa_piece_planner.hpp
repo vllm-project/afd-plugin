@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "cam_v2_role_layout_device.hpp"
+
 #include "kernel_operator.h"
 #include "afd_native_capacity.h"
 #include "afd_native_dispatch_recv_prefix.hpp"
@@ -69,7 +71,7 @@ __aicore__ bool ReadSources(__gm__ AfdDispatchControl* control, __gm__ AfdFfnPie
 
 template <int Ranks, int HiddenBytes, int ScaleBytes>
 __aicore__ ResultStatus ScanPackedTopk(GM_ADDR input, uint32_t rank, Budget budget, bool validate_tail,
-    Selection<Ranks>& selection)
+    Selection<Ranks>& selection, unsigned role_mask)
 {
     using Prefix = typename Selection<Ranks>::Prefix;
     constexpr int LocalExperts = Selection<Ranks>::LocalExperts;
@@ -91,7 +93,7 @@ __aicore__ ResultStatus ScanPackedTopk(GM_ADDR input, uint32_t rank, Budget budg
         for (uint32_t cursor = selection.source_begin[source];
              cursor < selection.source_end[source] && result == kPlanned && (!cut || validate_tail);) {
             const auto count = math::min(uint32_t{kTopkBurstRecords}, selection.source_end[source] - cursor);
-            const auto token = inbox.get_rank_buffer(source).get_token_buffer(cursor);
+            const auto token = inbox.get_rank_buffer(role_source_ordinal(role_mask, source)).get_token_buffer(cursor);
             asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ int32_t*>(staged),
                 reinterpret_cast<__gm__ int32_t*>(token.template get_topk_idx_ptr<__gm__ int64_t>()),
                 count, TopkBytes, 0, (kPackedTopkFields - kTopK) * 2, true,
@@ -271,7 +273,7 @@ __aicore__ ResultStatus PlanPiece(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR con
             return kInvalid;
         }
         const auto status = ScanPackedTopk<Ranks, HiddenBytes, ScaleBytes>(buffer, config.rank, budget,
-            index == 0 && config.qalloc < kWorstSingleRecordRows, selection);
+            index == 0 && config.qalloc < kWorstSingleRecordRows, selection, read_role_layout(workspace).source_mask);
         if (status != kPlanned) {
             return status;
         }

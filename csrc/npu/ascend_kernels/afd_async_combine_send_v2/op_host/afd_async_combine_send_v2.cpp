@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
+#include "../op_kernel/cam_v2_role_layout.h"
 #include "../op_kernel/afd_native_combine_send_tiling.h"
 #include "../op_kernel/afd_native_ffn_active.hpp"
 #include "../op_kernel/afd_native_pa_device_round.hpp"
@@ -69,10 +70,11 @@ bool IsVector(const gert::StorageShape* shape, int64_t minSize)
         shape->GetStorageShape().GetDim(0) >= minSize;
 }
 
-bool IsRegisteredBuffer(const gert::StorageShape* shape, int64_t physicalRanks)
+bool IsRegisteredBuffer(const gert::StorageShape* shape, int64_t physicalRanks, bool frozenDa)
 {
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
-        AfdNativeCapacity::IsRegisteredPayloadBytes(shape->GetStorageShape().GetDim(0), physicalRanks);
+        (AfdNativeCapacity::IsRegisteredPayloadBytes(shape->GetStorageShape().GetDim(0), physicalRanks) ||
+         (frozenDa && deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), physicalRanks, false, false)));
 }
 
 bool IsPaDeviceReturnControl(const gert::StorageShape* shape)
@@ -86,7 +88,9 @@ bool IsPaDeviceInbox(const gert::StorageShape* shape, int64_t ranks)
     if (shape == nullptr || shape->GetStorageShape().GetDimNum() != 1) {
         return false;
     }
-    return AfdNativeCapacity::IsPaDeviceFInputBytes(shape->GetStorageShape().GetDim(0), ranks);
+    const auto bytes = shape->GetStorageShape().GetDim(0);
+    return AfdNativeCapacity::IsPaDeviceFInputBytes(bytes, ranks) ||
+        deep_ep::afd::IsRolePayloadBytes(bytes, ranks, false, true);
 }
 
 bool IsMatrix(const gert::Shape* shape, int64_t minRows, int64_t columns)
@@ -124,7 +128,7 @@ static ge::graphStatus TilingForAfdNativeCombineSend(gert::TilingContext* contex
         !IsMatrix(StorageShape(context->GetInputShape(kRecvSrcMetadata)), config.MaxRecords(), kMetadataFields) ||
         !IsVector(context->GetInputShape(kRankPrefix), config.ranks) ||
         (paDeviceRound ? !IsPaDeviceInbox(context->GetInputShape(kBuffer), config.ranks) :
-            !IsRegisteredBuffer(context->GetInputShape(kBuffer), config.ranks)) ||
+            !IsRegisteredBuffer(context->GetInputShape(kBuffer), config.ranks, config.expectedSources == deep_ep::afd::kAfdUseFrozenDa)) ||
         !IsVector(context->GetInputShape(kWorkspace), kNativeWorkspaceBytes) ||
         !IsVector(context->GetInputShape(kDeviceContext), kNativeContextBytes) ||
         !IsVector(context->GetInputShape(kReturnControl), kReturnControlBytes) ||

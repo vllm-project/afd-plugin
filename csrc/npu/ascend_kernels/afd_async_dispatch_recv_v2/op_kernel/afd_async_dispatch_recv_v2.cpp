@@ -28,18 +28,18 @@ static_assert(sizeof(deep_ep::layout::DeviceContext) == AfdNativeDispatchRecvCon
 static_assert(sizeof(deep_ep::afd::AfdDispatchControl) == AfdNativeDispatchRecvConfig::kDispatchControlBytes,
     "Dispatch control extent must match host validation");
 
-template <int Ranks, int BytesPerElement, int ScalePacks, bool Sliced, bool DualDa = false>
+template <int Ranks, int BytesPerElement, int ScalePacks, bool Sliced, bool DualDa = false, int Capacity = kSourceCapacity>
 __aicore__ __forceinline__ void CopyDispatchPiece(GM_ADDR recvBuffer, GM_ADDR nativeWorkspace,
     GM_ADDR rankPrefix, GM_ADDR expertPrefix, GM_ADDR recvX, GM_ADDR recvSf,
     GM_ADDR recvTopkWeights, GM_ADDR recvSrcMetadata, int rank, const __gm__ int* sourceBegins, uint64_t stride = 0)
 {
     deep_ep::dispatch_copy_epilogue_impl<Ranks, kPhysicalExperts, kTopK, kExpertAlignment,
         false, true, kAivCount, kHidden * BytesPerElement, ScalePacks,
-        kSourceCapacity, kNativeUbBytes, kNativeTimeoutCycles, false, Sliced, DualDa>(recvBuffer, nativeWorkspace,
+        Capacity, kNativeUbBytes, kNativeTimeoutCycles, false, Sliced, DualDa>(recvBuffer, nativeWorkspace,
         nullptr, reinterpret_cast<__gm__ int*>(rankPrefix), reinterpret_cast<__gm__ int*>(expertPrefix),
         recvX, ScalePacks == 0 ? nullptr : reinterpret_cast<__gm__ deep_ep::sf_pack_t*>(recvSf),
         reinterpret_cast<__gm__ float*>(recvTopkWeights), reinterpret_cast<__gm__ int*>(recvSrcMetadata),
-        rank, ScalePacks, ScalePacks == 0 ? 0 : 1, sourceBegins, stride);
+        rank, ScalePacks, ScalePacks == 0 ? 0 : 1, sourceBegins, stride, deep_ep::afd::read_role_layout(nativeWorkspace).source_mask);
 }
 
 template <int Ranks>
@@ -228,6 +228,8 @@ __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR 
     using namespace deep_ep::afd;
     auto* active = ffn_active(workspace);
     const auto stride = da_dual_stride(workspace);
+    const auto role = read_role_layout(workspace);
+    const auto capacity = role.version == kRoleLayoutVersion ? kDaWindowTokens : kSourceCapacity;
     uint32_t members = 0;
     uint64_t generation = 0;
     if (!read_da_dual_active<Ranks>(active, kAfdFfnSelected, members, generation) || stride == 0 ||
@@ -256,7 +258,7 @@ __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR 
                 }
                 AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
                 const auto count = AscendC::ReadGmByPassDCache(&source.token_count.value);
-                if (count > kSourceCapacity || AscendC::ReadGmByPassDCache(&source.ready.model_layer) !=
+                if (count > capacity || AscendC::ReadGmByPassDCache(&source.ready.model_layer) !=
                     AscendC::ReadGmByPassDCache(&active->model_layer)) {
                     valid = false;
                     continue;
@@ -264,7 +266,7 @@ __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR 
                 records += static_cast<int>(count);
             }
         }
-        if (valid && records <= (Ranks / 2) * kSourceCapacity) {
+        if (valid && records <= (role.source_mask ? Ranks : Ranks / 2) * capacity) {
             asc_vf_call<build_dual_da_prefixes<Ranks, kPhysicalExperts / Ranks, kExpertAlignment>>(
                 dim3(64, 1, 1), control, members, rank_ends, expert_ends, stride);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
@@ -281,8 +283,13 @@ __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR 
         report_invalid_ffn_active(context);
         return;
     }
-    CopyDispatchPiece<Ranks, BytesPerElement, ScalePacks, false, true>(buffer, workspace,
-        rp, ep, x, sf, weights, metadata, tiling.rank, nullptr, stride);
+    if (role.source_mask) {
+        CopyDispatchPiece<Ranks, BytesPerElement, ScalePacks, false, true, kDaWindowTokens>(buffer, workspace,
+            rp, ep, x, sf, weights, metadata, tiling.rank, nullptr, stride);
+    } else {
+        CopyDispatchPiece<Ranks, BytesPerElement, ScalePacks, false, true>(buffer, workspace,
+            rp, ep, x, sf, weights, metadata, tiling.rank, nullptr, stride);
+    }
     if (AscendC::GetBlockIdx() == 0) {
         AscendC::WriteGmByPassDCache(&active->da_rank_prefix_addr, reinterpret_cast<uint64_t>(rp));
         AscendC::WriteGmByPassDCache(&active->da_metadata_addr, reinterpret_cast<uint64_t>(metadata));

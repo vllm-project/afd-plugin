@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
 #include "kernel_operator.h"
+#include "cam_v2_role_layout_device.hpp"
+#include "cam_v2_pa_source_rounds_device.hpp"
 #include "afd_native_da_dual.hpp"
 #include "afd_native_ffn_active.hpp"
 #include "afd_native_pa_window_device.hpp"
@@ -39,7 +41,7 @@ __aicore__ inline void PublishSelection(__gm__ AfdFfnActive* active, GM_ADDR con
 
 __aicore__ inline PickResult SelectPaDevice(__gm__ AfdDispatchControl* control,
     __gm__ uint64_t* observation, __gm__ AfdFfnActive* active, __gm__ AfdPaWindowDirectory* directory,
-    uint32_t sources, uint32_t members, uint32_t layerCount,
+    GM_ADDR workspace, uint32_t sources, uint32_t members, uint32_t layerCount,
     uint64_t& generation, uint64_t& mask, uint64_t& phase, uint64_t& modelLayer)
 {
     auto* bytes = reinterpret_cast<__gm__ uint8_t*>(control);
@@ -49,6 +51,18 @@ __aicore__ inline PickResult SelectPaDevice(__gm__ AfdDispatchControl* control,
     if (AscendC::ReadGmByPassDCache(&ledger->mode) != kAfdPaDeviceRoundMode ||
         owner_members == 0 || (owner_members & ~((1u << sources) - 1u)) != 0 || members != owner_members) {
         return kMismatch;
+    }
+    auto* independent = pa_independent_rounds(workspace);
+    if (AscendC::ReadGmByPassDCache(&independent->enabled) == kPaIndependentRoundsMode) {
+        const auto picked = PickIndependentPaSource(control, observation, ledger, independent,
+            sources, members, layerCount, generation, mask, modelLayer);
+        if (picked == PaSourcePick::Selected) {
+            AscendC::WriteGmByPassDCache(&directory->mode[0], kAfdWindowPa);
+            phase = kAfdFfnSelected;
+            PublishSelection(active, reinterpret_cast<GM_ADDR>(control), 0, generation, mask, modelLayer);
+            return kSelectionMade;
+        }
+        return picked == PaSourcePick::Waiting ? kWaiting : kMismatch;
     }
     const auto retired = AscendC::ReadGmByPassDCache(&directory->retired_generation[0]);
     const auto priorBatch = AscendC::ReadGmByPassDCache(&ledger->f_microbatch);
@@ -176,7 +190,7 @@ __aicore__ inline PickResult Select(
         if (paDeviceRounds != kAfdPaDeviceRoundMode || slot != 0) {
             return kMismatch;
         }
-        return SelectPaDevice(control, observation, active, directory, sources, expectedSources,
+        return SelectPaDevice(control, observation, active, directory, nativeWorkspace, sources, expectedSources,
             layer_count, generation, mask, phase, model_layer);
     }
     const auto slot_retired = AscendC::ReadGmByPassDCache(&directory->retired_generation[slot]);
@@ -258,8 +272,9 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     uint32_t layer_count, uint64_t& generation, uint64_t& mask, uint64_t& phase, uint64_t& model_layer)
 {
     constexpr int Sources = Ranks / 2;
-    constexpr uint32_t MaxPerSource = AfdNativeCapacity::kMaxTokensPerRank;
-    constexpr uint32_t MaxRecords = Sources * MaxPerSource;
+    const auto role = read_role_layout(workspace);
+    const uint32_t MaxPerSource = role.source_mask ? kDaWindowTokens : AfdNativeCapacity::kMaxTokensPerRank;
+    const uint32_t MaxRecords = (role.source_mask ? Ranks : Sources) * MaxPerSource;
     constexpr int Alignment = 32;
     constexpr int LocalExperts = 512 / Ranks;
     phase = AscendC::ReadGmByPassDCache(&active->phase);
@@ -428,11 +443,17 @@ extern "C" __global__ __aicore__ void afd_ffn_scheduler_v2(
     auto* result = reinterpret_cast<__gm__ uint64_t*>(pick);
     auto* counts = reinterpret_cast<__gm__ AfdDispatchControl*>(control);
     auto* ready = reinterpret_cast<__gm__ uint64_t*>(observation);
+    // A mask containing only slot-zero members is valid for a dual-window
+    // owner. Its transport layout is selected by the owner contract.
+    const bool hasSecondWindowMembers = (args.expectedSources >> (args.physicalRanks / 2)) != 0;
+    const auto role = args.daRowsCapacity != 0 && !hasSecondWindowMembers
+        ? read_role_layout(nativeWorkspace) : RoleLayout{};
+    const bool roleDual = role.version == kRoleLayoutVersion && role.window_count == 2;
     PickResult status;
     if (args.daRowsCapacity == 0) {
         status = Select(counts, ready, nativeWorkspace, active, args.physicalRanks / 2, args.expectedSources,
             args.modelLayerCount, generation, mask, phase, model_layer);
-    } else if (args.expectedSources >> (args.physicalRanks / 2)) {
+    } else if (roleDual || hasSecondWindowMembers) {
         if (args.physicalRanks == 4) {
             status = SelectDualDa<4>(counts, ready, nativeWorkspace, active, args.expectedSources,
                 args.daRowsCapacity, args.modelLayerCount, generation, mask, phase, model_layer);

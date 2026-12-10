@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
+#include "../op_kernel/cam_v2_role_layout.h"
 #include "../op_kernel/afd_native_dispatch_protocol.hpp"
 #include "../op_kernel/afd_native_dispatch_send_tiling.h"
 #include "../op_kernel/afd_native_pa_device_round.hpp"
@@ -108,7 +109,9 @@ bool IsRegisteredBuffer(const gert::StorageShape* shape, const DispatchConfig& c
         ? AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, fp8)
         : AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, fp8);
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
-        shape->GetStorageShape().GetDim(0) == bytes;
+        (shape->GetStorageShape().GetDim(0) == bytes ||
+         (!fp8 && config.paCommRoundTokens == 0 && config.numTokens <= deep_ep::afd::kDaWindowTokens &&
+          deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), config.ranks, true, false)));
 }
 
 void SetMatrix(gert::Shape* shape, int64_t rows, int64_t cols)

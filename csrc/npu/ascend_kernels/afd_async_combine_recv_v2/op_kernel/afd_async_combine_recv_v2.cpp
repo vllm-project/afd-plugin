@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
 #include "kernel_operator.h"
+#include "cam_v2_role_layout_device.hpp"
 #include "afd_native_combine_recv_tiling.h"
 #include "afd_native_pa_credit_device.hpp"
 #include "afd_native_ffn_active_device.hpp"
@@ -141,6 +142,19 @@ __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_
         }
     }
     auto* localReturns = reinterpret_cast<const __gm__ deep_ep::afd::AfdReturnControl*>(returnControl);
+    AscendC::InitSocState();
+    auto* context = reinterpret_cast<__gm__ deep_ep::layout::DeviceContext*>(deviceContext);
+    const auto ownerBase = AscendC::ReadGmByPassDCache(context->scaleup_peer_ptrs + tiling.rank);
+    const auto role = deep_ep::afd::read_role_layout(reinterpret_cast<__gm__ void*>(ownerBase));
+    if (role.source_mask) {
+        deep_ep::afd_combine_recv_impl<false, Ranks, kExperts, kTopK, kHidden, deep_ep::afd::kDaWindowTokens,
+            kNativeUbBytes, kVecCores, kNativeTimeoutCycles, false, true>(
+            reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
+            reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
+            nullptr, nullptr, nullptr, deviceContext, localReturns, tiling.rank, tiling.numTokens,
+            static_cast<uint32_t>(tiling.expectedF), tiling.generation);
+        return;
+    }
     auto* credit = deep_ep::afd::pa_slot_credit(returnControl);
     auto expectedF = static_cast<uint32_t>(tiling.expectedF);
     if (tiling.usePaSlot != 0) {

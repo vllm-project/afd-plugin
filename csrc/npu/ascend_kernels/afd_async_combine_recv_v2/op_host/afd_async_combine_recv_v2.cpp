@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
+#include "../op_kernel/cam_v2_role_layout.h"
 #include "../op_kernel/afd_native_combine_recv_tiling.h"
 
 
@@ -81,7 +82,9 @@ bool IsRegisteredBuffer(const gert::StorageShape* shape, const ShapeConfig& conf
     const auto bytes = shape->GetStorageShape().GetDim(0);
     return config.paCommRoundTokens != 0 ?
         bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, false) :
-        AfdNativeCapacity::IsRegisteredPayloadBytes(bytes, config.ranks);
+        (AfdNativeCapacity::IsRegisteredPayloadBytes(bytes, config.ranks) ||
+         (config.numTokens <= deep_ep::afd::kDaWindowTokens &&
+          deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, true, false)));
 }
 
 bool IsReturnControl(const gert::StorageShape* shape, const ShapeConfig& config)

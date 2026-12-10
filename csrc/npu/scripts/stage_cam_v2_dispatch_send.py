@@ -293,6 +293,78 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"kNumVecCores);\n",
     )
 
+    replace(
+        "role_dispatch_layout",
+        b'#include "afd_native_dispatch_protocol.hpp"\n',
+        b'#include "afd_native_dispatch_protocol.hpp"\n#include "cam_v2_role_layout_device.hpp"\n',
+    )
+    replace(
+        "role_dispatch_ready_destination",
+        b"            auto* remote = layout::get_sym_ptr(\n"
+        b"                workspace_layout.get_barrier_signals(), *device_context,\n"
+        b"                &dispatch_control->source[rank_idx].ready, peer_idx);\n",
+        b"            auto* symmetric_ready = layout::get_sym_ptr(\n"
+        b"                workspace_layout.get_barrier_signals(), *device_context,\n"
+        b"                &dispatch_control->source[rank_idx].ready, peer_idx);\n"
+        b"            auto* remote = reinterpret_cast<decltype(symmetric_ready)>(\n"
+        b"                reinterpret_cast<uint64_t>(symmetric_ready) + remote_window_delta);\n",
+    )
+    replace(
+        "role_dispatch_packed_source_lane",
+        b"    ).get_rank_buffer(rank_idx);\n",
+        b"    ).get_rank_buffer(afd::role_source_ordinal(role.source_mask, rank_idx));\n",
+    )
+    replace(
+        "role_dispatch_read_peer_stride",
+        b"    // Token and buffer layouts\n",
+        b"""    const auto role = afd::read_role_layout(workspace);
+    int64_t remote_window_delta = 0;
+    if (role.version == afd::kRoleLayoutVersion) {
+        const auto offset = reinterpret_cast<uint64_t>(buffer) - reinterpret_cast<uint64_t>(workspace);
+        // There are at most two windows. Use exact offsets to avoid a dynamic
+        // 64-bit divide in the dispatch kernel and to reject interior aliases.
+        const bool first = offset == afd::kRoleWindowHeader;
+        const bool second = role.window_count == 2 &&
+            offset == afd::kRoleWindowHeader + role.local_stride;
+        EP_DEVICE_ASSERT((role.tokens_per_window == kNumMaxTokensPerRank ||
+            role.tokens_per_window == afd::kDaWindowTokens) &&
+            num_tokens <= role.tokens_per_window &&
+            role.local_stride > 0 && (first || second) && (role.source_mask & (1u << rank_idx)));
+        if (second)
+            remote_window_delta = static_cast<int64_t>(role.remote_stride) - static_cast<int64_t>(role.local_stride);
+    }
+
+    const auto wire_capacity = role.version == afd::kRoleLayoutVersion ?
+        role.tokens_per_window : kNumMaxTokensPerRank;
+    // Native projects this address onto remote memory before dereferencing it.
+    auto* remote_control_view = reinterpret_cast<decltype(dispatch_control)>(
+        reinterpret_cast<uint64_t>(dispatch_control) + remote_window_delta);
+
+    // Token and buffer layouts
+""",
+    )
+    replace(
+        "role_dispatch_wire_capacity",
+        b"        token_layout, kNumRanks, kNumMaxTokensPerRank,\n",
+        b"        token_layout, kNumRanks, wire_capacity,\n",
+    )
+    replace(
+        "role_dispatch_global_token",
+        b"= rank_idx * kNumMaxTokensPerRank + token_idx;",
+        b"= rank_idx * wire_capacity + token_idx;",
+    )
+    replace(
+        "role_dispatch_remote_control_view",
+        b"            topk_idx, dispatch_control,\n",
+        b"            topk_idx, remote_control_view,\n",
+    )
+    replace(
+        "role_dispatch_pass_remote_window_delta",
+        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - reinterpret_cast<uint64_t>(workspace),\n",
+        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - reinterpret_cast<uint64_t>(workspace) +\n"
+        b"                remote_window_delta,\n",
+    )
+
     restored = staged
     for name, old, new in reversed(edits):
         if restored.count(new) != 1:

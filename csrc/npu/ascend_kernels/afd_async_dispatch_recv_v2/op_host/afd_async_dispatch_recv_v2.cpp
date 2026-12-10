@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
+#include "../op_kernel/cam_v2_role_layout.h"
 #include "../op_kernel/afd_native_dispatch_recv_tiling.h"
 #include "../op_kernel/afd_native_ffn_active.hpp"
 #include "register/op_def_registry.h"
@@ -81,9 +82,12 @@ bool IsReceiveBuffer(const gert::StorageShape* shape, const ShapeConfig& config)
     }
     const auto bytes = shape->GetStorageShape().GetDim(0);
     if (config.expectedSources == deep_ep::afd::kAfdPlanFrozenPa) {
-        return bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8);
+        return bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8) ||
+            (!config.fp8 && deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, true));
     }
     return bytes == AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, config.fp8) ||
+        (!config.fp8 && config.expectedSources == deep_ep::afd::kAfdUseFrozenDa &&
+         deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, false)) ||
         ((config.expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
           config.expectedSources == deep_ep::afd::kAfdUseFrozenSources) &&
          bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8)) ||

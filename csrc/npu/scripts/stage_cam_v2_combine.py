@@ -75,7 +75,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"static_cast<__gm__ const uint64_t*>(jetty_ptrs),\n"
         b"                              peer_idx < rank_idx ? peer_idx : peer_idx - 1, "
         b"error_status);\n",
-        b"    if (peer_idx < kNumRanks / 2)\n"
+        b"    if (peer_idx < kNumRanks / 2 && (peer_mask & (1u << peer_idx)))\n"
         b"        handle::HcommPeerInfo::load_peer_info(peers + peer_idx, "
         b"static_cast<__gm__ const uint64_t*>(jetty_ptrs),\n"
         b"            afd::kAfdPeerTableOffset + (peer_idx < rank_idx ? peer_idx : "
@@ -333,6 +333,17 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         ),
     ):
         edits.replace(seam, old, new)
+    edits.replace(
+        "role_cs_peer_mask_arg",
+        b"                        __gm__ layout::ErrorStatusSlot* error_status) {\n",
+        b"                        __gm__ layout::ErrorStatusSlot* error_status, uint32_t peer_mask) {\n",
+    )
+    edits.replace(
+        "role_cs_load_selected_peers_only",
+        b"            error_status);\n        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
+        b"            error_status, expected_sources | (kDaDual ? expected_sources >> (kNumRanks / 2) : 0));\n"
+        b"        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
+    )
     return edits.finish()
 
 

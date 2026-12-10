@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
 #include "kernel_operator.h"
+#include <type_traits>
+#include "cam_v2_role_layout_device.hpp"
 #include "afd_native_ffn_active_device.hpp"
 #include "afd_native_da_dual.hpp"
 #include "afd_native_combine_send_tiling.h"
@@ -206,12 +208,22 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
             return;
         }
         const auto* ticket = da_dual(nativeWorkspace);
-        deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, kMaxTokensPerRank, kVecCores,
-            kNativeTimeoutCycles, kNativeUbBytes, false, true, false, kMaxTokensPerRank, true>(
-            reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
-            reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
-            buffer, sendBuffer, nativeWorkspace, deviceContext, reinterpret_cast<__gm__ AfdReturnControl*>(returnControl),
-            tiling.rank, members, epoch, true, ticket->generations, 0, stride);
+        const auto role = read_role_layout(nativeWorkspace);
+        const auto send = [&](auto compact) __aicore__ {
+            constexpr auto cap = decltype(compact)::value ? kDaWindowTokens : kMaxTokensPerRank;
+            deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, cap, kVecCores,
+                kNativeTimeoutCycles, kNativeUbBytes, false, true, decltype(compact)::value, cap, true>(
+                reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
+                reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
+                buffer, sendBuffer, nativeWorkspace, deviceContext,
+                reinterpret_cast<__gm__ AfdReturnControl*>(returnControl), tiling.rank, members, epoch, true,
+                ticket->generations, 0, role.source_mask ? role.remote_stride : stride);
+        };
+        if (role.source_mask) {
+            send(std::true_type{});
+        } else {
+            send(std::false_type{});
+        }
         if (AscendC::GetBlockIdx() == 0) {
             auto* history = reinterpret_cast<__gm__ AfdFfnDaHistory*>(nativeWorkspace + kAfdFfnDaHistoryOffset);
             #pragma unroll
