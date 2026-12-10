@@ -75,9 +75,9 @@ copy_ops_include() {
 resolve_ops() {
     local soc=$1
     local native_args=()
-    if [[ "${AFD_NATIVE_AFD_ONLY:-0}" == 1 ]]; then
+    if [[ "${AFD_CAM_V2_ONLY:-0}" == 1 ]]; then
         [[ "$soc" == ascend950 ]] || { echo "Native AFD requires ascend950" >&2; return 1; }
-        native_args=(--enable-experimental --ops "afd_async_dispatch_send_v2;afd_async_dispatch_recv_v2;afd_async_combine_send_v2;afd_async_combine_recv_v2;afd_native_ffn_poll;afd_native_ffn_scheduler;afd_native_ffn_piece_plan;afd_native_ffn_queue_audit")
+        native_args=(--enable-experimental --ops "afd_async_dispatch_send_v2;afd_async_dispatch_recv_v2;afd_async_combine_send_v2;afd_async_combine_recv_v2;afd_ffn_poll_v2;afd_ffn_scheduler_v2;afd_ffn_piece_plan_v2;afd_ffn_queue_audit_v2")
     fi
     python3 "$SELECT_OPS_SCRIPT" \
         --registry "$REGISTRY_PATH" \
@@ -132,11 +132,11 @@ build_ascend_proj() {
     copy_ops_include "${src_path}/ascend_kernels" "${build_root}/${proj_name}" "$selected_ops"
 
     if [[ " $selected_ops " == *" afd_async_dispatch_recv_v2 "* ||
-          " $selected_ops " == *" afd_native_ffn_scheduler "* ||
-          " $selected_ops " == *" afd_native_ffn_piece_plan "* ||
-        " $selected_ops " == *" afd_native_ffn_queue_audit "* ]]; then
-        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_native_ep_headers.py" \
-            --source "${AFD_NATIVE_EP_SOURCE:?Set AFD_NATIVE_EP_SOURCE to a Git clone containing pinned Native EP}" \
+          " $selected_ops " == *" afd_ffn_scheduler_v2 "* ||
+          " $selected_ops " == *" afd_ffn_piece_plan_v2 "* ||
+        " $selected_ops " == *" afd_ffn_queue_audit_v2 "* ]]; then
+        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_ep_headers.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel"
         if [[ " $selected_ops " != *" afd_async_dispatch_recv_v2 "* ]]; then
             cp "${src_path}/ascend_kernels/afd_async_dispatch_recv_v2/op_kernel/afd_native_dispatch_recv_prefix.hpp" \
@@ -144,13 +144,13 @@ build_ascend_proj() {
         fi
     fi
     if [[ " $selected_ops " == *" afd_async_dispatch_send_v2 "* ]]; then
-        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_native_ep_dispatch_send.py" \
-            --source "${AFD_NATIVE_EP_SOURCE:?Set AFD_NATIVE_EP_SOURCE to a Git clone containing pinned Native EP}" \
+        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_dispatch_send.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel/native_afd_send"
     fi
     if [[ " $selected_ops " == *" afd_async_combine_send_v2 "* || " $selected_ops " == *" afd_async_combine_recv_v2 "* ]]; then
-        python3 -B "$(dirname "$SELECT_OPS_SCRIPT")/stage_native_ep_combine.py" \
-            --source "${AFD_NATIVE_EP_SOURCE:?Set AFD_NATIVE_EP_SOURCE to a Git clone containing pinned Native EP}" \
+        python3 -B "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_combine.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel/native_afd_combine"
     fi
 
@@ -166,7 +166,7 @@ build_ascend_proj() {
     cp -rf "${src_path}/ascend_kernels/cmake_files/cmake" "${build_root}/${proj_name}/"
 
     local vendor_name=afd-plugin
-    if [[ "${AFD_NATIVE_AFD_ONLY:-0}" == 1 ]]; then
+    if [[ "${AFD_CAM_V2_ONLY:-0}" == 1 ]]; then
         vendor_name=afd-plugin-v2
     fi
     # Set build_type/vendor_name in CMakePresets.json (after msopgen has run)

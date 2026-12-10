@@ -197,8 +197,8 @@ def run_ffn(
     stream = torch.npu.current_stream(device)
     ops = torch.ops.afd_ascend
     control.wait(phase, range(sources), "slice_sent")
-    observation = ops.afd_native_ffn_poll(arena["control"], ranks)
-    selection = ops.afd_native_ffn_scheduler(
+    observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
+    selection = ops.afd_ffn_scheduler_v2(
         arena["control"],
         arena["workspace"],
         observation,
@@ -216,7 +216,7 @@ def run_ffn(
     control.put(phase, rank, "slice_planned")
     for index, piece in enumerate(pieces):
         final = index == len(pieces) - 1
-        rank_prefix, expert_prefix, plan = ops.afd_native_ffn_piece_plan(
+        rank_prefix, expert_prefix, plan = ops.afd_ffn_piece_plan_v2(
             arena["buffer"],
             arena["workspace"],
             arena["control"],
@@ -241,7 +241,7 @@ def run_ffn(
             )
         prefixes = rank_prefix, expert_prefix
         capture = read_piece(arena, prefixes)
-        dr = ops.afd_native_dispatch_recv_piece(
+        dr = ops.afd_dispatch_recv_piece_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -256,7 +256,7 @@ def run_ffn(
         x, report = prepare_cs(
             torch, fixture, peer, ids, piece, capture, index, final, prefixes, dr, fp8
         )
-        sent = ops.afd_native_combine_send_piece(
+        sent = ops.afd_combine_send_piece_v2(
             x,
             dr[2],
             dr[3],
@@ -342,7 +342,7 @@ def run_rank(args, extension):
         extension_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     emit("slice_extension", rank, extension_sha256=extension_sha256)
     with torch.inference_mode():
-        owner = import_extension(extension).NativeAfdOwner.create(
+        owner = import_extension(extension).CamV2Owner.create(
             store, args.session, rank, world, fp8, args.timeout
         )
         owner.wait_peer_ready(store)

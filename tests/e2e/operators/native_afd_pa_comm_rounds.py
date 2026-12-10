@@ -304,7 +304,7 @@ def run_attention(
 
 
 def pick(ops, arena, observation, rank, ranks, phase):
-    return ops.afd_native_ffn_scheduler(
+    return ops.afd_ffn_scheduler_v2(
         arena["control"],
         arena["workspace"],
         observation,
@@ -323,7 +323,7 @@ def wait_local_ready(ops, arena, phase, rank, ranks, timeout):
     deadline = monotonic() + timeout
     polls = 0
     while True:
-        observation = ops.afd_native_ffn_poll(arena["control"], ranks)
+        observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
         seen = observation.cpu().tolist()[:sources]
         polls += 1
         if seen == expected:
@@ -365,7 +365,7 @@ def run_ffn(torch, owner, arenas, control, planned, rank, ranks, device, fp8):
                 tuple(source for source in item.members if source != 0),
                 "pa_sent",
             )
-            missing = ops.afd_native_ffn_poll(arena["control"], ranks)
+            missing = ops.afd_ffn_poll_v2(arena["control"], ranks)
             pending = pick(ops, arena, missing, rank, ranks, phase).cpu().tolist()
             assert missing.cpu().tolist()[:first_f] == [0] + [phase.generation] * (
                 first_f - 1
@@ -400,7 +400,7 @@ def run_ffn(torch, owner, arenas, control, planned, rank, ranks, device, fp8):
             torch.full((ranks,), PREFIX_SENTINEL, device=device, dtype=torch.int32),
             torch.full((experts,), PREFIX_SENTINEL, device=device, dtype=torch.int32),
         )
-        result = ops.afd_native_dispatch_recv_scheduled(
+        result = ops.afd_dispatch_recv_scheduled_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -424,7 +424,7 @@ def run_ffn(torch, owner, arenas, control, planned, rank, ranks, device, fp8):
             (row_capacity, HIDDEN), dtype=torch.bfloat16, device=device
         )
         expert_x[: expected.physical_rows].fill_(item.slot + 1)
-        send_buffer = ops.afd_native_combine_send_scheduled(
+        send_buffer = ops.afd_combine_send_scheduled_v2(
             expert_x,
             result[2],
             result[3],
@@ -511,7 +511,7 @@ def run_rank(args, extension, lengths, planned):
     fp8 = args.dtype == "fp8"
     device = torch.device(f"npu:{local}")
     with torch.inference_mode():
-        owner = module.NativeAfdOwner.create(
+        owner = module.CamV2Owner.create(
             store, args.session, rank, ranks, fp8, args.timeout, False, len(planned)
         )
         owner.wait_peer_ready(store)

@@ -21,12 +21,12 @@ case "$SOC_VERSION" in
 esac
 
 INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_custom"
-if [[ "${AFD_NATIVE_AFD_ONLY:-0}" == "1" ]]; then
+if [[ "${AFD_CAM_V2_ONLY:-0}" == "1" ]]; then
     if [[ "$SOC_ARG" != "ascend950" ]]; then
         echo "AFD V2 operators require Ascend 950." >&2
         exit 1
     fi
-    INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_native_afd"
+    INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_custom_v2"
 fi
 
 NPU_CSRC_DIR="${ROOT_DIR}/csrc/npu"
@@ -47,9 +47,9 @@ if [ ! -f "${run_file}" ]; then
 fi
 "${run_file}" --install-path="${INSTALL_PATH}"
 
-if [[ "${AFD_NATIVE_AFD_ONLY:-0}" == "1" ]]; then
+if [[ "${AFD_CAM_V2_ONLY:-0}" == "1" ]]; then
     api_dir="${INSTALL_PATH}/vendors/afd-plugin-v2/op_api/lib"
-    mv "${api_dir}/libcust_opapi.so" "${api_dir}/libafd_native_afd_opapi.so"
+    mv "${api_dir}/libcust_opapi.so" "${api_dir}/libafd_async_opapi_v2.so"
 elif [ "$SOC_ARG" = "ascend950" ]; then
     # CANN also searches the generic filename for native model operators. The
     # AFD torch extension opens the private name via AFD_CUST_OPAPI_LIB_PATH.

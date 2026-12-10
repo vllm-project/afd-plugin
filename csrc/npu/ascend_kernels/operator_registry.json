@@ -27,10 +27,10 @@
       "afd_async_dispatch_recv_v2",
       "afd_async_combine_send_v2",
       "afd_async_combine_recv_v2",
-      "afd_native_ffn_poll",
-      "afd_native_ffn_scheduler",
-      "afd_native_ffn_piece_plan",
-      "afd_native_ffn_queue_audit"
+      "afd_ffn_poll_v2",
+      "afd_ffn_scheduler_v2",
+      "afd_ffn_piece_plan_v2",
+      "afd_ffn_queue_audit_v2"
     ]
   },
   "operator_meta": {
@@ -89,19 +89,19 @@
       "requires_shmem": false,
       "experimental": true
     },
-    "afd_native_ffn_poll": {
+    "afd_ffn_poll_v2": {
       "requires_shmem": false,
       "experimental": true
     },
-    "afd_native_ffn_scheduler": {
+    "afd_ffn_scheduler_v2": {
       "requires_shmem": false,
       "experimental": true
     },
-    "afd_native_ffn_piece_plan": {
+    "afd_ffn_piece_plan_v2": {
       "requires_shmem": false,
       "experimental": true
     },
-    "afd_native_ffn_queue_audit": {
+    "afd_ffn_queue_audit_v2": {
       "requires_shmem": false,
       "experimental": true
     }

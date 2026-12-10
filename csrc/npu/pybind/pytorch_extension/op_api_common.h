@@ -78,6 +78,12 @@ extern thread_local int g_hashOffset;
 #define DEVICE_TYPE c10::DeviceType::PrivateUse1
 #endif
 
+// V1 and CAM v2 coexist in the same extension, with different opapi
+// handles and storage conversion rules.
+#ifdef AFD_CAM_V2_PROVIDER
+namespace afd_plugin::cam_v2::acl_api {
+#endif
+
 #define AT_ALL_SCALAR_TYPE_AND_ACL_DATATYPE_PAIR(_) \
   _(at::ScalarType::Byte, ACL_UINT8)                \
   _(at::ScalarType::Char, ACL_INT8)                 \
@@ -108,7 +114,7 @@ constexpr aclDataType kATenScalarTypeToAclDataTypeTable
 };
 
 inline aclDataType GetAclScalarType(at::ScalarType type) {
-#ifdef AFD_NATIVE_AFD_PROVIDER
+#ifdef AFD_CAM_V2_PROVIDER
   switch (type) {
     case at::ScalarType::UInt64: return ACL_UINT64;
     case at::ScalarType::Float8_e4m3fn: return ACL_FLOAT8_E4M3FN;
@@ -149,8 +155,8 @@ inline bool IsOpInputBaseFormat(const at::Tensor &tensor)
 inline const char *GetOpApiLibName(void) { return "libopapi.so"; }
 
 inline const char *GetCustOpApiLibName(void) {
-#ifdef AFD_NATIVE_AFD_PROVIDER
-  const char *lib_path = std::getenv("AFD_NATIVE_CUST_OPAPI_LIB_PATH");
+#ifdef AFD_CAM_V2_PROVIDER
+  const char *lib_path = std::getenv("AFD_CAM_V2_OPAPI_LIB_PATH");
 #else
   const char *lib_path = std::getenv("AFD_CUST_OPAPI_LIB_PATH");
 #endif
@@ -304,7 +310,7 @@ inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
                            const_cast<void *>(aclInput.storage().data()));
   }
 
-#ifdef AFD_NATIVE_AFD_PROVIDER
+#ifdef AFD_CAM_V2_PROVIDER
   if (acl_data_type == ACL_FLOAT4_E2M1) {
     TORCH_CHECK(IsOpInputBaseFormat(at_tensor) && dimNum > 0 && at_tensor.is_contiguous(),
                 "packed FLOAT4_E2M1 requires contiguous ND storage");
@@ -585,7 +591,7 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     TORCH_CHECK(                                                              \
         getWorkspaceSizeFuncAddr != nullptr && opApiFuncAddr != nullptr,      \
         #aclnn_api, " or ", #aclnn_api "GetWorkspaceSize", " not in ",        \
-        GetCustOpApiLibName() == nullptr ? "<unset AFD_CUST_OPAPI_LIB_PATH>"  \
+        GetCustOpApiLibName() == nullptr ? "<unset custom opapi path>"  \
                                          : GetCustOpApiLibName(),             \
         ", or ", GetOpApiLibName(), " not found.");                          \
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);           \
@@ -644,5 +650,9 @@ typedef void (*ReleaseHugeMem)(void *, bool);
       unInitMemFunc(nullptr, false);                                          \
     }                                                                         \
   } while (false)
+
+#ifdef AFD_CAM_V2_PROVIDER
+}  // namespace afd_plugin::cam_v2::acl_api
+#endif
 
 #endif

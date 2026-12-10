@@ -523,7 +523,7 @@ def actual_device():
 
 
 def import_extension(path):
-    spec = importlib.util.spec_from_file_location("_C_ascend_native_afd", path)
+    spec = importlib.util.spec_from_file_location("_C_ascend", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not import {path}")
     module = importlib.util.module_from_spec(spec)
@@ -592,7 +592,7 @@ def send_inputs(torch, phase, rank, ranks, device, fp8, sf_layout):
 
 
 def submit_send(torch, arena, operands, ranks, rank, tokens, generation):
-    return torch.ops.afd_ascend.afd_native_dispatch_send(
+    return torch.ops.afd_ascend.afd_dispatch_send_v2(
         *operands,
         arena["buffer"],
         arena["workspace"],
@@ -606,7 +606,7 @@ def submit_send(torch, arena, operands, ranks, rank, tokens, generation):
 
 
 def submit_recv(torch, arena, prefixes, ranks, rank, row_capacity, fp8, phase):
-    return torch.ops.afd_ascend.afd_native_dispatch_recv_sync(
+    return torch.ops.afd_ascend.afd_dispatch_recv_sync_v2(
         arena["buffer"],
         arena["workspace"],
         *prefixes,
@@ -622,7 +622,7 @@ def submit_recv(torch, arena, prefixes, ranks, rank, row_capacity, fp8, phase):
 
 
 def submit_local_recv(torch, arena, prefixes, ranks, rank, row_capacity, fp8):
-    return torch.ops.afd_ascend.afd_native_dispatch_recv(
+    return torch.ops.afd_ascend.afd_dispatch_recv_v2(
         arena["buffer"],
         arena["workspace"],
         *prefixes,
@@ -772,7 +772,7 @@ def submit_combine_recv(torch, arena, phase, topk, ranks, rank, *, local_ready=F
     # The zero mask only bypasses the Done wait. The Native reduce path
     # still derives its peer reads from the original top-k.
     expected_f = 0 if local_ready else (1 << (ranks // 2)) - 1
-    return torch.ops.afd_ascend.afd_native_combine_recv(
+    return torch.ops.afd_ascend.afd_combine_recv_v2(
         topk,
         arena["buffer"],
         arena["device_context"],
@@ -891,7 +891,7 @@ def preweighted_expanded(
 
 
 def submit_combine_send(torch, arena, phase, prepared, ranks, rank):
-    return torch.ops.afd_ascend.afd_native_combine_send(
+    return torch.ops.afd_ascend.afd_combine_send_v2(
         *prepared,
         arena["buffer"],
         arena["workspace"],
@@ -1045,7 +1045,7 @@ def run_scheduled_ffn(torch, owner, arena, control, phases, rank, ranks, device,
             control.wait(phase, (ffn0,), "verified")
 
         def pick(observation, expected_sources=phase.expected_sources):
-            return ops.afd_native_ffn_scheduler(
+            return ops.afd_ffn_scheduler_v2(
                 arena["control"],
                 arena["workspace"],
                 observation,
@@ -1056,7 +1056,7 @@ def run_scheduled_ffn(torch, owner, arena, control, phases, rank, ranks, device,
 
         if rank == ffn0 and phase.generation == ZERO_SOURCE_GENERATION:
             control.wait(phase, sources[1:], "scheduled_send")
-            incomplete = ops.afd_native_ffn_poll(arena["control"], ranks)
+            incomplete = ops.afd_ffn_poll_v2(arena["control"], ranks)
             blocked = pick(incomplete).cpu().tolist()
             assert blocked[0] == PARTIAL_GENERATION and blocked[2:] == [3, -2], blocked
             emit(
@@ -1071,14 +1071,14 @@ def run_scheduled_ffn(torch, owner, arena, control, phases, rank, ranks, device,
         # The store arranges arrival for this deterministic test. The actual
         # F-local choice and both consumers use the frozen device workspace.
         control.wait(phase, sources, "scheduled_send")
-        observation = ops.afd_native_ffn_poll(arena["control"], ranks)
+        observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
         selected = pick(observation)
         busy = pick(observation)
         prefixes = (
             torch.full((ranks,), PREFIX_SENTINEL, device=device, dtype=torch.int32),
             torch.full((experts,), PREFIX_SENTINEL, device=device, dtype=torch.int32),
         )
-        result = ops.afd_native_dispatch_recv_scheduled(
+        result = ops.afd_dispatch_recv_scheduled_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -1094,7 +1094,7 @@ def run_scheduled_ffn(torch, owner, arena, control, phases, rank, ranks, device,
         expert_x = torch.ones(
             (row_capacity, HIDDEN), dtype=torch.bfloat16, device=device
         )
-        send_buffer = ops.afd_native_combine_send_scheduled(
+        send_buffer = ops.afd_combine_send_scheduled_v2(
             expert_x,
             result[2],
             result[3],
@@ -1681,8 +1681,8 @@ def run_profile_control_ready(
         control.wait(phase, sources, "profile_control_sent")
         trace_input_ready(copy_control, arena, phase, rank, ranks, *operators)
         testing.flush_l2_cache()
-        observation = ops.afd_native_ffn_poll(arena["control"], ranks)
-        selected = ops.afd_native_ffn_scheduler(
+        observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
+        selected = ops.afd_ffn_scheduler_v2(
             arena["control"],
             arena["workspace"],
             observation,
@@ -1690,7 +1690,7 @@ def run_profile_control_ready(
             rank,
             phase.expected_sources,
         )
-        result = ops.afd_native_dispatch_recv_scheduled(
+        result = ops.afd_dispatch_recv_scheduled_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -1701,7 +1701,7 @@ def run_profile_control_ready(
             row_capacity,
             fp8,
         )
-        send_buffer = ops.afd_native_combine_send_scheduled(
+        send_buffer = ops.afd_combine_send_scheduled_v2(
             expert_x,
             result[2],
             result[3],
@@ -1816,7 +1816,7 @@ def run_rank(args, extension):
     if args.roundtrip or args.scheduled:
         phases = tuple(replace(phase, roundtrip_fixture=True) for phase in phases)
     with torch.inference_mode():
-        owner = module.NativeAfdOwner.create(
+        owner = module.CamV2Owner.create(
             store, args.session, rank, world, fp8, args.timeout
         )
         owner.wait_peer_ready(store)

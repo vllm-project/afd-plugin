@@ -22,9 +22,9 @@ def prepare(
     ops, torch, arena, phase, rank, ranks, device, fp8, reject_out_of_range=False
 ):
     needed = native.expected_recv(phase, ranks, rank)
-    observation = ops.afd_native_ffn_poll(arena["control"], ranks)
+    observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
     if reject_out_of_range:
-        invalid, invalid_layer = ops.afd_native_ffn_scheduler_layered(
+        invalid, invalid_layer = ops.afd_ffn_scheduler_layered_v2(
             arena["control"],
             arena["workspace"],
             observation,
@@ -39,7 +39,7 @@ def prepare(
         native.emit(
             "layered_range_rejected_before_retry", rank, generation=phase.generation
         )
-    selected, layer_index = ops.afd_native_ffn_scheduler_layered(
+    selected, layer_index = ops.afd_ffn_scheduler_layered_v2(
         arena["control"],
         arena["workspace"],
         observation,
@@ -49,7 +49,7 @@ def prepare(
         0,
         MODEL_LAYER_COUNT,
     )
-    prefixes = ops.afd_native_ffn_piece_plan(
+    prefixes = ops.afd_ffn_piece_plan_v2(
         arena["buffer"],
         arena["workspace"],
         arena["control"],
@@ -61,7 +61,7 @@ def prepare(
     counts = torch.full(
         (native.STORAGE_EXPERTS // ranks,), -1, dtype=torch.int64, device=device
     )
-    output = ops.afd_native_dispatch_recv_piece_gmm(
+    output = ops.afd_dispatch_recv_piece_gmm_v2(
         arena["buffer"],
         arena["workspace"],
         *prefixes[:2],
@@ -119,7 +119,7 @@ def finish(
         (da.QALLOC, native.HIDDEN), dtype=torch.bfloat16, device=device
     )
     weighted[:rows] = (projection.float() * weights[:rows, None]).bfloat16()
-    sent = ops.afd_native_combine_send_piece(
+    sent = ops.afd_combine_send_piece_v2(
         weighted,
         weights,
         metadata,
@@ -185,7 +185,7 @@ def on_attention(torch, owner, arenas, store, phases, rank, ranks, device, fp8):
     payloads = []
     for group, (arena, phase) in enumerate(zip(arenas, phases, strict=True)):
         inputs = ff.dispatch_inputs(torch, phase, rank, ranks, device, fp8)
-        torch.ops.afd_ascend.afd_native_dispatch_send_layered(
+        torch.ops.afd_ascend.afd_dispatch_send_layered_v2(
             *inputs,
             arena["buffer"],
             arena["workspace"],
@@ -343,7 +343,7 @@ def run_rank(args, extension):
     )
     source = rank < ranks // 2
     with torch.inference_mode():
-        owner = api.NativeAfdOwner.create(
+        owner = api.CamV2Owner.create(
             kv,
             args.session,
             rank,

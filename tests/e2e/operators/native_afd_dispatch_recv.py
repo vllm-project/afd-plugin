@@ -273,7 +273,7 @@ def verify_device(args, expected, rank, fp8):
     physical_rows = int(expected.x.shape[0])
 
     def launch():
-        return torch.ops.afd_ascend.afd_native_dispatch_recv(
+        return torch.ops.afd_ascend.afd_dispatch_recv_v2(
             buffer,
             workspace,
             rank_prefix,

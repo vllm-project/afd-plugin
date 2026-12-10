@@ -137,35 +137,27 @@ if(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
   install(TARGETS afd_plugin_mega_C LIBRARY DESTINATION afd_plugin)
 endif()
 
-# Build separately from the existing A3 and registered CAM providers.
+# Compile the optional CAM V2 bindings into the existing Ascend module.
 if((AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
-   AND "$ENV{AFD_ENABLE_NATIVE_AFD}" STREQUAL "1")
-  set(NATIVE_AFD_OWNER_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/native_afd_owner")
+   AND "$ENV{AFD_CAM_V2_ENABLE}" STREQUAL "1")
+  set(CAM_V2_OWNER_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/cam_v2_owner")
   execute_process(
-    COMMAND "${PYTHON_EXECUTABLE}" -B "${AFD_NPU_CSRC_DIR}/scripts/stage_native_ep_owner.py"
-      --source "$ENV{AFD_NATIVE_EP_SOURCE}" --output "${NATIVE_AFD_OWNER_INCLUDE}"
-    RESULT_VARIABLE NATIVE_AFD_STAGE_RESULT)
-  if(NOT NATIVE_AFD_STAGE_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to stage pinned Native AFD owner headers")
+    COMMAND "${PYTHON_EXECUTABLE}" -B "${AFD_NPU_CSRC_DIR}/scripts/stage_cam_v2_owner.py"
+      --source "$ENV{AFD_CAM_V2_DEEPEP_SOURCE}" --output "${CAM_V2_OWNER_INCLUDE}"
+    RESULT_VARIABLE CAM_V2_STAGE_RESULT)
+  if(NOT CAM_V2_STAGE_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to stage pinned CAM V2 owner headers")
   endif()
-  pybind11_add_module(afd_plugin_native_afd_C
-    native_afd_owner/module.cpp native_afd_owner/native_afd_owner.cpp
-    torch_binding_native_afd.cpp pytorch_extension/NPUBridge.cpp pytorch_extension/NPUStorageImpl.cpp)
-  set_target_properties(afd_plugin_native_afd_C PROPERTIES OUTPUT_NAME "_C_ascend_native_afd")
-  target_compile_definitions(afd_plugin_native_afd_C PRIVATE AFD_NATIVE_AFD_PROVIDER=1)
-  target_include_directories(afd_plugin_native_afd_C BEFORE PRIVATE
-    "${ASCEND_HOME_PATH}/include" "${ASCEND_HOME_PATH}/aarch64-linux/include"
+  target_sources(afd_plugin_ascend_C PRIVATE
+    cam_v2_owner/register.cpp cam_v2_owner/cam_v2_owner.cpp torch_binding_cam_v2.cpp)
+  target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_CAM_V2_ENABLED=1)
+  set_source_files_properties(torch_binding_cam_v2.cpp PROPERTIES
+    COMPILE_DEFINITIONS AFD_CAM_V2_PROVIDER=1)
+  target_include_directories(afd_plugin_ascend_C PRIVATE
+    "${ASCEND_HOME_PATH}/aarch64-linux/include"
     "${ASCEND_HOME_PATH}/aarch64-linux/asc" "${ASCEND_HOME_PATH}/aarch64-linux/asc/include"
-    "${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" "${NATIVE_AFD_OWNER_INCLUDE}"
-    "${AFD_NPU_CSRC_DIR}/ascend_kernels" "${AFD_NPU_CSRC_DIR}/ascend_kernels/utils/op_kernel"
-    "${TORCH_NPU_PATH}/include" "${TORCH_NPU_PATH}/.." ${TORCH_INCLUDE_DIRS})
-  target_link_directories(afd_plugin_native_afd_C PRIVATE
-    "${TORCH_INSTALL_PREFIX}/lib"
-    "${TORCH_LIBRARY_DIRS}"
-    "${TORCH_NPU_PATH}/lib" "${ASCEND_HOME_PATH}/lib64" "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
-  target_link_libraries(afd_plugin_native_afd_C PRIVATE ${TORCH_LIBRARIES} torch_python
-    torch_npu ascendcl dl opapi hcomm topoaddrinfo)
-  set_target_properties(afd_plugin_native_afd_C PROPERTIES
-    INSTALL_RPATH "$ORIGIN;$ORIGIN/../torch/lib;$ORIGIN/../torch_npu/lib;${ASCEND_HOME_PATH}/lib64")
-  install(TARGETS afd_plugin_native_afd_C LIBRARY DESTINATION afd_plugin)
+    "${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" "${CAM_V2_OWNER_INCLUDE}"
+    "${AFD_NPU_CSRC_DIR}/ascend_kernels" "${AFD_NPU_CSRC_DIR}/ascend_kernels/utils/op_kernel")
+  target_link_directories(afd_plugin_ascend_C PRIVATE "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
+  target_link_libraries(afd_plugin_ascend_C PRIVATE hcomm topoaddrinfo)
 endif()

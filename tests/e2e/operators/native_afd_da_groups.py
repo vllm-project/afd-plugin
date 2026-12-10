@@ -190,14 +190,14 @@ def ffn(torch, owner, arena, store, base, generations, rank, ranks, device, args
     processed = 0
 
     def poll(expected):
-        obs = ops.afd_native_ffn_poll(arena["control"], ranks)
+        obs = ops.afd_ffn_poll_v2(arena["control"], ranks)
         observed = obs.cpu().tolist()[:first_f]
         assert observed == expected, (rank, observed, expected)
         return obs
 
     def select(observation, rows, eligible):
         return (
-            ops.afd_native_ffn_scheduler_da(
+            ops.afd_ffn_scheduler_da_v2(
                 arena["control"],
                 arena["workspace"],
                 observation,
@@ -226,7 +226,7 @@ def ffn(torch, owner, arena, store, base, generations, rank, ranks, device, args
             torch.full((n,), native.PREFIX_SENTINEL, dtype=torch.int32, device=device)
             for n in (ranks, native.STORAGE_EXPERTS // ranks)
         )
-        result = ops.afd_native_dispatch_recv_da(
+        result = ops.afd_dispatch_recv_da_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -246,7 +246,7 @@ def ffn(torch, owner, arena, store, base, generations, rank, ranks, device, args
         expert_x = torch.ones(
             (capacity, native.HIDDEN), device=device, dtype=torch.bfloat16
         )
-        sent = ops.afd_native_combine_send_da(
+        sent = ops.afd_combine_send_da_v2(
             expert_x,
             result[2],
             result[3],
@@ -298,7 +298,7 @@ def ffn(torch, owner, arena, store, base, generations, rank, ranks, device, args
     idle = select(full, capacity, base.expected_sources)
     assert idle[2:] == [3, 0], idle
     old_mode = (
-        ops.afd_native_ffn_scheduler(
+        ops.afd_ffn_scheduler_v2(
             arena["control"], arena["workspace"], full, ranks, rank, 1
         )
         .cpu()
@@ -350,7 +350,7 @@ def run_rank(args, extension):
     fp8 = args.dtype == "fp8"
     device = torch.device(f"npu:{local}")
     with torch.inference_mode():
-        owner = module.NativeAfdOwner.create(
+        owner = module.CamV2Owner.create(
             kv, args.session, rank, ranks, fp8, args.timeout, False, 1
         )
         owner.wait_peer_ready(kv)

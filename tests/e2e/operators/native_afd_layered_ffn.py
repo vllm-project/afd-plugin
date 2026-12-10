@@ -169,8 +169,8 @@ def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
     stream = torch.npu.current_stream(device)
     for layer, (arena, phase) in enumerate(zip(arenas, phases, strict=False)):
         pending.wait(phase, range(ranks // 2), "ffn_input_dispatched")
-        observation = ops.afd_native_ffn_poll(arena["control"], ranks)
-        selected = ops.afd_native_ffn_scheduler(
+        observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
+        selected = ops.afd_ffn_scheduler_v2(
             arena["control"],
             arena["workspace"],
             observation,
@@ -184,7 +184,7 @@ def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
             1,
             1,
         ]
-        prefixes = ops.afd_native_ffn_piece_plan(
+        prefixes = ops.afd_ffn_piece_plan_v2(
             arena["buffer"],
             arena["workspace"],
             arena["control"],
@@ -204,7 +204,7 @@ def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
         ]
         group_list = torch.full((experts,), -1, dtype=torch.int64, device=device)
         recv_x, recv_sf, recv_weights, metadata = (
-            ops.afd_native_dispatch_recv_piece_gmm(
+            ops.afd_dispatch_recv_piece_gmm_v2(
                 arena["buffer"],
                 arena["workspace"],
                 *prefixes[:2],
@@ -280,7 +280,7 @@ def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
             (da.QALLOC, native.HIDDEN), dtype=torch.bfloat16, device=device
         )
         weighted[:rows] = (projection.float() * recv_weights[:rows, None]).bfloat16()
-        sent = ops.afd_native_combine_send_piece(
+        sent = ops.afd_combine_send_piece_v2(
             weighted,
             recv_weights,
             metadata,
@@ -350,7 +350,7 @@ def run_rank(args, extension):
         replace(base, generation=1 + layer * da.HIGH_WORD) for layer in LAYERS
     )
     with torch.inference_mode():
-        owner = api.NativeAfdOwner.create(
+        owner = api.CamV2Owner.create(
             kv, args.session, rank, ranks, fp8, args.timeout, False, len(phases)
         )
         owner.wait_peer_ready(kv)

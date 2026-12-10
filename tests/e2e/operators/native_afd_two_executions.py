@@ -23,7 +23,7 @@ def digest(table):
 
 def snapshot(torch, streams, arenas, index):
     with torch.npu.stream(streams[index]):
-        tensor = torch.ops.afd_ascend.afd_native_ffn_queue_audit(
+        tensor = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(
             arenas[index]["device_context"]
         )
         raw = tensor.cpu().numpy().view(np.uint64)
@@ -69,10 +69,10 @@ def verify_disjoint(tables):
 
 def bound_tx(torch, rank, ranks, device, owner, arena, phase, fp8):
     ops = torch.ops.afd_ascend
-    observation = ops.afd_native_ffn_poll(arena["control"], ranks)
+    observation = ops.afd_ffn_poll_v2(arena["control"], ranks)
     ready = observation.cpu().tolist()[: ranks // 2]
     assert ready == [phase.generation] * (ranks // 2)
-    selected = ops.afd_native_ffn_scheduler(
+    selected = ops.afd_ffn_scheduler_v2(
         arena["control"],
         arena["workspace"],
         observation,
@@ -83,7 +83,7 @@ def bound_tx(torch, rank, ranks, device, owner, arena, phase, fp8):
     assert selected.cpu().tolist() == [phase.generation, phase.expected_sources, 1, 1]
     needed = native.expected_recv(phase, ranks, rank)
     # Use the already qualified PA whole-fit entry to reserve the real 1.2x capacity.
-    rank_prefix, expert_prefix, plan = ops.afd_native_ffn_piece_plan(
+    rank_prefix, expert_prefix, plan = ops.afd_ffn_piece_plan_v2(
         arena["buffer"],
         arena["workspace"],
         arena["control"],
@@ -102,7 +102,7 @@ def bound_tx(torch, rank, ranks, device, owner, arena, phase, fp8):
     ]
     prefixes = rank_prefix, expert_prefix
     assert needed.physical_rows <= da.QALLOC
-    output = ops.afd_native_dispatch_recv_piece(
+    output = ops.afd_dispatch_recv_piece_v2(
         arena["buffer"],
         arena["workspace"],
         *prefixes,
@@ -124,7 +124,7 @@ def return_tx(torch, rank, ranks, device, owner, arena, materialized, value):
     prefixes, output, size = materialized
     x = torch.empty((da.QALLOC, native.HIDDEN), device=device, dtype=torch.bfloat16)
     x[:size].fill_(value)
-    sent = torch.ops.afd_ascend.afd_native_combine_send_piece(
+    sent = torch.ops.afd_ascend.afd_combine_send_piece_v2(
         x,
         output[2],
         output[3],
@@ -302,7 +302,7 @@ def run_rank(args, extension):
         for index in range(2):
             stream = torch.npu.Stream(device=device)
             with torch.npu.stream(stream):
-                owner = module.NativeAfdOwner.create(
+                owner = module.CamV2Owner.create(
                     kv,
                     f"{args.session}-q{index}",
                     rank,

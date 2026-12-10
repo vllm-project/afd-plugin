@@ -60,7 +60,7 @@ def credit(arena):
 
 
 def send(ops, arena, inputs, ranks, rank, count, generation):
-    return ops.afd_native_dispatch_send_reuse(
+    return ops.afd_dispatch_send_reuse_v2(
         *inputs,
         arena["buffer"],
         arena["workspace"],
@@ -75,7 +75,7 @@ def send(ops, arena, inputs, ranks, rank, count, generation):
 
 
 def recv(ops, arena, topk, ranks, rank, count, generation):
-    return ops.afd_native_combine_recv_reuse(
+    return ops.afd_combine_recv_reuse_v2(
         topk,
         arena["buffer"],
         arena["device_context"],
@@ -222,9 +222,9 @@ def run_f(args, torch, owner, arena, control, planned, rank, device, fp8):
                 .tolist()
             )
             assert rejection == [earlier.generation, earlier.expected_sources, 3, -2]
-        observation = ops.afd_native_ffn_poll(arena["control"], args.ranks)
+        observation = ops.afd_ffn_poll_v2(arena["control"], args.ranks)
         selection = pick(ops, arena, observation, rank, args.ranks, phase)
-        rank_prefix, expert_prefix, plan = ops.afd_native_ffn_piece_plan(
+        rank_prefix, expert_prefix, plan = ops.afd_ffn_piece_plan_v2(
             arena["buffer"],
             arena["workspace"],
             arena["control"],
@@ -251,7 +251,7 @@ def run_f(args, torch, owner, arena, control, planned, rank, device, fp8):
             expected.physical_rows,
         ]
         prefixes = rank_prefix, expert_prefix
-        received = ops.afd_native_dispatch_recv_piece(
+        received = ops.afd_dispatch_recv_piece_v2(
             arena["buffer"],
             arena["workspace"],
             *prefixes,
@@ -270,7 +270,7 @@ def run_f(args, torch, owner, arena, control, planned, rank, device, fp8):
         x = torch.full(
             (rows, HIDDEN), item.slot + 1, device=device, dtype=torch.bfloat16
         )
-        sent = ops.afd_native_combine_send_piece(
+        sent = ops.afd_combine_send_piece_v2(
             x,
             received[2],
             received[3],
@@ -378,7 +378,7 @@ def main():
     control = RoundStore(store, args.session, timeout)
     with torch.inference_mode():
         windows = 2 if dual else 1
-        owner = module.NativeAfdOwner.create(
+        owner = module.CamV2Owner.create(
             store, args.session, rank, world, fp8, args.timeout, False, windows
         )
         owner.wait_peer_ready(store)

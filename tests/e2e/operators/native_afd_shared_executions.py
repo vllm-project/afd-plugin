@@ -55,7 +55,7 @@ def run_rank(args, extension):
             extension_sha256=file_digest(path, "sha256").hexdigest(),
         )
     with torch.inference_mode():
-        owner = module.NativeAfdOwner.create(
+        owner = module.CamV2Owner.create(
             kv,
             args.session,
             rank,

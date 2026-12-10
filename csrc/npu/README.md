@@ -48,24 +48,24 @@ The supported SOC generations and the operators compiled for each are declared
 in `ascend_kernels/operator_registry.json`; `scripts/select_ops.py` resolves the
 operator list from that registry for a given SOC.
 
-## Optional Ascend 950 asynchronous AFD V2
+## Optional Ascend 950 CAM operator V2
 
 The normal wheel builds and packages the registered-buffer CAM operators under
-`_cann_ops_custom/vendors/afd-plugin`. Set `AFD_ENABLE_NATIVE_AFD=1` during
-the wheel build to also compile the V2 Torch extension. The wheel's OPP build
+`_cann_ops_custom/vendors/afd-plugin`. Set `AFD_CAM_V2_ENABLE=1` during
+the wheel build to register V2 in the existing `_C_ascend`. The wheel's OPP build
 still selects the existing operators.
 
 Build the V2 OPP separately from the same source revision. Set
-`AFD_NATIVE_EP_SOURCE` to the pinned DeepEP-Ascend checkout
+`AFD_CAM_V2_DEEPEP_SOURCE` to the pinned DeepEP-Ascend checkout
 (`f5ea3045ba7f5c181b10f804f1eabd572db7b431`) for both builds.
 
 ```bash
-SOC_VERSION=ascend950 AFD_BUILD_ASCEND_OPS=1 AFD_ENABLE_NATIVE_AFD=1 \
+SOC_VERSION=ascend950 AFD_BUILD_ASCEND_OPS=1 AFD_CAM_V2_ENABLE=1 \
     python -m pip install -v --no-build-isolation --no-deps .
-AFD_NATIVE_AFD_ONLY=1 bash csrc/npu/build_aclnn.sh "$PWD" ascend950
-v2_opp="$PWD/afd_plugin/_cann_ops_native_afd/vendors/afd-plugin-v2"
+AFD_CAM_V2_ONLY=1 bash csrc/npu/build_aclnn.sh "$PWD" ascend950
+v2_opp="$PWD/afd_plugin/_cann_ops_custom_v2/vendors/afd-plugin-v2"
 export ASCEND_CUSTOM_OPP_PATH="$v2_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export AFD_NATIVE_CUST_OPAPI_LIB_PATH="$v2_opp/op_api/lib/libafd_native_afd_opapi.so"
+export AFD_CAM_V2_OPAPI_LIB_PATH="$v2_opp/op_api/lib/libafd_async_opapi_v2.so"
 ```
 
 The V2 OPP uses a separate install root, vendor name, and operator API library.

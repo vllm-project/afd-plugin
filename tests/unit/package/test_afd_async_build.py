@@ -244,8 +244,8 @@ def test_wheel_build_keeps_standard_opp_when_v2_is_requested(monkeypatch):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.setenv("SOC_VERSION", "ascend950")
     monkeypatch.setenv("AFD_BUILD_ASCEND_OPS", "1")
-    monkeypatch.setenv("AFD_ENABLE_NATIVE_AFD", "1")
-    monkeypatch.setenv("AFD_NATIVE_AFD_ONLY", "1")
+    monkeypatch.setenv("AFD_CAM_V2_ENABLE", "1")
+    monkeypatch.setenv("AFD_CAM_V2_ONLY", "1")
     monkeypatch.delenv("AFD_SKIP_ACLNN_BUILD", raising=False)
     setup_options = {}
     monkeypatch.setattr(
@@ -257,7 +257,7 @@ def test_wheel_build_keeps_standard_opp_when_v2_is_requested(monkeypatch):
     builds = []
 
     def record_opp_build(args, *, cwd, env):
-        builds.append((args, cwd, env["AFD_NATIVE_AFD_ONLY"]))
+        builds.append((args, cwd, env["AFD_CAM_V2_ONLY"]))
 
     monkeypatch.setattr(subprocess, "check_call", record_opp_build)
     monkeypatch.setattr(build_ext, "run", lambda self: None)
