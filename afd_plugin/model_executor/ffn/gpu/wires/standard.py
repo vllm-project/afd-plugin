@@ -3,17 +3,14 @@
 """vLLM's Standard contract on the FFN: the ``standard`` wire.
 
 ``Standard``-format experts kernels (Marlin, CUTLASS, FlashInfer CUTLASS) are
-not specified for ``-1`` ids or padding rows; vLLM pairs them with
-``Standard`` all2all backends, whose receive hands every row a valid expert id.
-vLLM's DeepEP high-throughput receive (``DeepEPHTPrepareAndFinalize``) does
-so by pointing each inactive route at an expert the expert map sends to
-``-1``.
+not specified for ``-1`` ids or padding rows. vLLM runs them under EP only
+with the allgather all2all: every id is a valid expert and the layer's
+expert map sends experts held elsewhere to ``-1``.
 
 ``StandardWorkerPrepareAndFinalize`` reads the same received rows as the
-``deepep_v2`` wire, with that rule and no host read: inactive routes and
+``deepep_v2`` wire the same way, with no host read: inactive routes and
 padding rows become a sentinel expert ``E`` (one past the layer's experts),
-which one extra entry of the layer's expert map sends to ``-1``. The kernel
-then skips them as it skips any expert held elsewhere.
+which one extra expert map entry sends to ``-1``.
 """
 
 from __future__ import annotations

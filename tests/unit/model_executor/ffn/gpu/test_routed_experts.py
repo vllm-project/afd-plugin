@@ -583,6 +583,19 @@ IMPL_STEP_PARAMETERS = {
         "shared_experts",
         "shared_experts_input",
     ],
+    "_allocate_buffers": [
+        "out_dtype",
+        "device",
+        "M_chunk",
+        "M_full",
+        "N",
+        "K",
+        "top_k",
+        "global_num_experts",
+        "local_num_experts",
+        "expert_tokens_meta",
+        "activation",
+    ],
 }
 
 

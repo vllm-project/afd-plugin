@@ -98,10 +98,9 @@ experts kernel and a prepare/finalize for the wire the kernel reads:
   for native DeepEP V2: `auto` on block-FP8 experts picks DeepGEMM.
 - `Standard`-format kernels (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer
   CUTLASS) run only when an explicit `--moe-backend` names them. They read the
-  rows as the `standard` wire, vLLM's `Standard` contract as its DeepEP
-  high-throughput receive hands it: every id a valid expert, with inactive
-  routes and padding rows on a sentinel expert that one extra `expert_map`
-  entry sends to `-1`.
+  rows as the `standard` wire, as vLLM runs them under allgather EP: every id
+  a valid expert, with inactive routes and padding rows on a sentinel expert
+  that one extra `expert_map` entry sends to `-1`.
 
 Batched kernels and other `Standard` kernels are not supported; an explicit
 `--moe-backend` naming one fails when the FFN loads.
@@ -245,10 +244,9 @@ that kernel decides the receive layout (see [Data path](#data-path)).
 
 Removed options: `expert_backend` is rejected as an unknown key. Remove it
 from both roles' configs and choose the FFN kernel with `--moe-backend` on
-the FFN: `deep_gemm` for a block-FP8 checkpoint (required for an FP8 wire on
-Hopper, where vLLM's `auto` picks a kernel that takes only BF16 input),
-`triton` in place of `fused_experts`, and `auto` (or nothing) in place of
-`deepgemm` on a BF16 checkpoint. Restart every Attention and FFN rank together: the handshake
+the FFN: `deep_gemm` or `auto` for a block-FP8 checkpoint, `triton` in place
+of `fused_experts`, and `auto` (or nothing) in place of `deepgemm` on a BF16
+checkpoint. Restart every Attention and FFN rank together: the handshake
 rejects ranks on an older plugin version.
 
 Deprecated: `payload_format` is ignored with a warning. The wire format

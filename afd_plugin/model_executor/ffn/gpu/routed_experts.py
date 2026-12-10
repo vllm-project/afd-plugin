@@ -48,7 +48,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from math import prod
 from typing import Any, Final
 
 import torch
@@ -270,8 +269,8 @@ def _qualified_name(cls: type) -> str:
 def _workspaces(
     *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype], device: torch.device
 ) -> list[torch.Tensor]:
-    """Scratch tensors from vLLM's workspace manager, as the modular kernel
-    takes its own (``FusedMoEKernelModularImpl._allocate_buffers``)."""
+    """The grouped path's scratch tensors from vLLM's workspace manager, as
+    ``FusedMoEKernelModularImpl._allocate_buffers`` takes the kernel's."""
     if current_platform.is_cpu():
         return [
             torch.empty(shape, dtype=dtype, device=device)
@@ -308,15 +307,17 @@ class _BoundLayer:
         assert isinstance(impl, FusedMoEKernelModularImpl)
         return impl
 
-    def workspace_shapes(
-        self, num_rows: int, top_k: int
-    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        """The kernel's workspace shapes for ``num_rows`` rows of ``top_k``,
-        with ``(N, K)`` derived as the kernel derives them."""
+    def reserve_workspaces(self, num_rows: int, top_k: int) -> None:
+        """Grow vLLM's workspaces to the kernel's request for ``num_rows``
+        rows of ``top_k``, as ``FusedMoEKernel.apply`` makes it."""
         rows = torch.empty((num_rows, self.hidden_size), device="meta")
         ids = torch.empty((num_rows, top_k), dtype=torch.int32, device="meta")
         _, _, n, k, _ = self.fused_experts.moe_problem_size(rows, self.w1, self.w2, ids)
-        return self.fused_experts.workspace_shapes(
+        # vLLM private API (v0.34.0 and main), like the steps _run calls.
+        self.impl._allocate_buffers(
+            self.act_dtype,
+            self.w1.device,
+            num_rows,
             num_rows,
             n,
             k,
@@ -592,15 +593,7 @@ class FFNRoutedExperts:
             torch.empty((0, top_k), dtype=torch.int32, device=device),
         )
         for layer in self._bound.values():
-            # The kernel's request (FusedMoEKernelModularImpl._allocate_buffers):
-            # workspace13 shares its bytes with the unreduced output.
-            shape13, shape2, out_shape = layer.workspace_shapes(max_rows, top_k)
-            dtype = layer.fused_experts.workspace_dtype(layer.act_dtype)
-            _workspaces(
-                ((max(prod(shape13), prod(out_shape)),), dtype),
-                (shape2, dtype),
-                device=device,
-            )
+            layer.reserve_workspaces(max_rows, top_k)
             if layer.reads_grouped_rows and top_k == 1:
                 _workspaces(
                     *self._grouped_workspace_specs(layer, max_rows), device=device

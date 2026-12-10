@@ -583,8 +583,8 @@ ranks and rows past the received count (`RoutedRows.psum_recv_per_rank`),
 grouped rows for DeepGEMM), and BF16 rows quantized as vLLM's prepare step
 does (a tensor-wide scale over the received rows only). Its subclass
 `StandardWorkerPrepareAndFinalize` (`standard`), for the allowed `Standard`
-kernels, hands the same rows on vLLM's `Standard` contract, as vLLM's DeepEP
-high-throughput receive does: inactive routes and padding rows become a
+kernels, hands the same rows on vLLM's `Standard` contract, as vLLM runs
+those kernels under allgather EP: inactive routes and padding rows become a
 sentinel expert `E`, called with `E + 1` experts and the layer's `expert_map`
 plus a `-1` entry for it. The `ExpertsSpec` reports the wire format the
 kernels take (FP8 block-128 when every layer takes block-FP8 input, as
