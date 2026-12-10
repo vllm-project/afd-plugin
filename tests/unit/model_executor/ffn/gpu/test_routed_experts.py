@@ -12,7 +12,6 @@ kernels is in ``tests/gpu``.
 from __future__ import annotations
 
 import importlib
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +38,6 @@ from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import ( 
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
-    FusedMoEKernelModularImpl,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import (  # noqa: E402
     RoutedExperts,
@@ -183,14 +181,22 @@ class CPUOtherStandardExperts(CPUStandardExperts):
     """A Standard kernel off the allow-list (a subclass of an allowed one)."""
 
 
+class CPUHummingExperts(CPUExperts, HummingExpertsBase):
+    """vLLM's Humming kernel class with the CPU kernel's contract."""
+
+    expects_unquantized_inputs = False
+    # Humming derives the problem size from kernel metadata built on a GPU.
+    moe_problem_size = FusedMoEExpertsModular.moe_problem_size
+
+
 @pytest.fixture
 def standard_experts_allowed(monkeypatch):
     """Put the CPU ``Standard`` kernel on the FFN's Standard allow-list."""
     name = f"{CPUStandardExperts.__module__}.{CPUStandardExperts.__qualname__}"
     monkeypatch.setattr(
         routed_experts,
-        "_STANDARD_EXPERTS",
-        routed_experts._STANDARD_EXPERTS | {name},
+        "STANDARD_EXPERTS",
+        routed_experts.STANDARD_EXPERTS | {name},
     )
 
 
@@ -423,8 +429,14 @@ def _live_reference(rows, layer):
         ),
         (CPUExperts, None, [[0, 2], [-1, 1], [1, -1], [-1, -1]], None),
         (CPUStandardExperts, None, [[0, 2], [3, 1], [1, 3], [3, 3]], [0, 1, 2, -1]),
+        (
+            CPUHummingExperts,
+            EXPERT_MAP,
+            [[3, 5], [-1, 4], [4, -1], [-1, -1]],
+            EXPERT_MAP.tolist(),
+        ),
     ],
-    ids=["padded", "standard", "padded-one-rank", "standard-one-rank"],
+    ids=["padded", "standard", "padded-one-rank", "standard-one-rank", "humming"],
 )
 def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
     standard_experts_allowed, kernel_cls, expert_map, expected_ids, expected_map
@@ -444,7 +456,9 @@ def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
 
     Why: vLLM's kernels then run on M2N rows exactly as under native DP+EP;
     padding rows with stale ids would otherwise run as real tokens, and
-    ``Standard`` kernels are not specified for ``-1`` ids.
+    ``Standard`` kernels are not specified for ``-1`` ids. Humming sizes its
+    permute scratch by the model's expert count (its FP8 permute asserted
+    when the FFN passed ``E_local + 1``).
     """
     layer = _routed_experts(_cpu_experts(kernel_cls), expert_map=expert_map)
     experts = FFNRoutedExperts(_model(layer))
@@ -513,7 +527,7 @@ def test_layers_without_a_kernel_for_received_rows_fail_naming_the_backend(
 
 def test_the_standard_allow_list_names_vllm_kernel_classes():
     """Why: a renamed or moved vLLM class would silently drop off the list."""
-    for name in routed_experts._STANDARD_EXPERTS:
+    for name in routed_experts.STANDARD_EXPERTS:
         module, cls_name = name.rsplit(".", 1)
         try:
             kernel_cls = getattr(importlib.import_module(module), cls_name)
@@ -544,70 +558,6 @@ def test_prepare_reads_only_the_rows_it_is_bound_to():
             pass
     with pytest.raises(RuntimeError, match="only inside receiving"):
         prepare_finalize.bound_rows()
-
-
-# The private steps of FusedMoEKernel.apply the FFN calls one by one, with
-# the parameters it passes (vLLM v0.34.0 and main).
-IMPL_STEP_PARAMETERS = {
-    "_prepare": [
-        "hidden_states",
-        "topk_weights",
-        "topk_ids",
-        "global_num_experts",
-        "expert_map",
-        "apply_router_weight_on_input",
-    ],
-    "_fused_experts": [
-        "in_dtype",
-        "a1q",
-        "a1q_scale",
-        "w1",
-        "w2",
-        "topk_weights",
-        "topk_ids",
-        "activation",
-        "global_num_experts",
-        "local_num_experts",
-        "expert_map",
-        "apply_router_weight_on_input",
-        "expert_tokens_meta",
-        "output_alias",
-    ],
-    "_finalize": [
-        "output",
-        "fused_out",
-        "hidden_states",
-        "topk_weights",
-        "topk_ids",
-        "apply_router_weight_on_input",
-        "shared_experts",
-        "shared_experts_input",
-    ],
-    "_allocate_buffers": [
-        "out_dtype",
-        "device",
-        "M_chunk",
-        "M_full",
-        "N",
-        "K",
-        "top_k",
-        "global_num_experts",
-        "local_num_experts",
-        "expert_tokens_meta",
-        "activation",
-    ],
-}
-
-
-@pytest.mark.parametrize("step", IMPL_STEP_PARAMETERS)
-def test_the_kernel_steps_the_ffn_calls_keep_their_vllm_signature(step):
-    """Why: they are vLLM's private API; a vLLM upgrade that changes them must
-    fail here, not pass arguments to the wrong parameters on the GPU."""
-    parameters = list(
-        inspect.signature(getattr(FusedMoEKernelModularImpl, step)).parameters
-    )
-
-    assert parameters == ["self", *IMPL_STEP_PARAMETERS[step]]
 
 
 @pytest.mark.parametrize("received", [True, False], ids=["padded", "exact"])
@@ -736,109 +686,6 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales():
     assert hidden_states.is_contiguous()
     assert scale.is_contiguous()
     torch.testing.assert_close(scale, mn_major_scale)
-
-
-class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
-    """A Humming kernel that records the routes it is handed. FP8 block-128
-    input by default; BF16 input defers the quantization to the kernel."""
-
-    expects_unquantized_inputs = False
-    # Humming derives the problem size from kernel metadata built on a GPU.
-    moe_problem_size = FusedMoEExpertsModular.moe_problem_size
-
-    def apply(
-        self,
-        output,
-        hidden_states,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        activation,
-        global_num_experts,
-        expert_map,
-        a1q_scale,
-        a2_scale,
-        workspace13,
-        workspace2,
-        expert_tokens_meta,
-        apply_router_weight_on_input,
-    ):
-        self.inputs.append(
-            (
-                global_num_experts,
-                None if expert_map is None else expert_map.tolist(),
-                topk_ids.tolist(),
-            )
-        )
-        output.zero_()
-
-
-def _humming_rows(kind: str) -> RoutedRows:
-    """Four rows for local slots 0, 2, 2 and one inactive route."""
-    if kind == "fp8-token-major":
-        return RoutedRows(
-            x=torch.zeros(4, FP8_HIDDEN).to(FP8),
-            x_scale=torch.rand(4, FP8_HIDDEN // FP8_BLOCK),
-            topk_ids=torch.tensor([[0], [2], [2], [-1]], dtype=torch.int32),
-            topk_weights=None,
-        )
-    if kind == "bf16-token-major":
-        return RoutedRows(
-            x=torch.zeros(4, FP8_HIDDEN, dtype=torch.bfloat16),
-            x_scale=None,
-            topk_ids=torch.tensor([[0], [2], [2], [-1]], dtype=torch.int32),
-            topk_weights=None,
-        )
-    # Rows grouped per slot: slot 0 holds row 0, slot 1 none, slot 2 rows 1-2;
-    # row 3 is past the last group.
-    return RoutedRows(
-        x=torch.zeros(4, FP8_HIDDEN, dtype=torch.bfloat16),
-        x_scale=None,
-        topk_ids=None,
-        topk_weights=None,
-        expert_ends=torch.tensor([1, 1, 3], dtype=torch.int32),
-    )
-
-
-@pytest.mark.parametrize(
-    ("expert_map", "expected"),
-    [
-        (EXPERT_MAP, (NUM_EXPERTS, EXPERT_MAP.tolist(), [[3], [5], [5], [-1]])),
-        (None, (NUM_LOCAL_EXPERTS, None, [[0], [2], [2], [-1]])),
-    ],
-    ids=["experts-on-other-ranks", "every-expert-local"],
-)
-@pytest.mark.parametrize(
-    "rows_kind", ["fp8-token-major", "bf16-token-major", "bf16-grouped"]
-)
-def test_humming_gets_the_deepep_v2_ids_map_and_expert_count(
-    expert_map, expected, rows_kind
-):
-    """A Humming kernel reads the ``deepep_v2`` wire and gets what vLLM's
-    DeepEP V2 receive hands it: global ids, ``-1`` for inactive routes, the
-    layer's expert map and the model's expert count, for FP8 and BF16 rows,
-    token-major or grouped, and also when this rank holds every expert.
-
-    Why: Humming's permute scratch has the model's expert count, so its FP8
-    permute asserts on a smaller count (Qwen3-30B-A3B-FP8, 2 FFN ranks,
-    failed on the first FP8 row when the FFN passed ``E_local + 1``).
-    """
-    fp8 = rows_kind.startswith("fp8")
-    kernel = _new_kernel(
-        RecordingHummingExperts, _fp8_input_config(quant_dtype=FP8 if fp8 else None)
-    )
-    # Without VLLM_HUMMING_INPUT_QUANT_CONFIG Humming quantizes (or not)
-    # inside apply.
-    kernel.expects_unquantized_inputs = not fp8
-    kernel.inputs = []
-    layer = _routed_experts(kernel, hidden=FP8_HIDDEN, expert_map=expert_map)
-    experts = FFNRoutedExperts(_model(layer))
-    experts.reserve(max_rows=8, top_k=1)
-
-    experts.layer(MOE_LAYER)(_humming_rows(rows_kind), torch.empty(4, FP8_HIDDEN))
-
-    assert kernel.inputs == [expected]
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):

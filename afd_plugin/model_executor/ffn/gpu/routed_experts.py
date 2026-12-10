@@ -110,7 +110,7 @@ logger = logging.getLogger(__name__)
 # Standard kernel fails at load. Qualified names, so the FFN imports no
 # optional kernel package.
 _FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
-_STANDARD_EXPERTS: Final = frozenset(
+STANDARD_EXPERTS: Final = frozenset(
     f"{_FUSED_MOE_EXPERTS}.{name}"
     for name in (
         "marlin_moe.MarlinExperts",
@@ -315,17 +315,17 @@ class _BoundLayer:
         _, _, n, k, _ = self.fused_experts.moe_problem_size(rows, self.w1, self.w2, ids)
         # vLLM private API (v0.34.0 and main), like the steps _run calls.
         self.impl._allocate_buffers(
-            self.act_dtype,
-            self.w1.device,
-            num_rows,
-            num_rows,
-            n,
-            k,
-            top_k,
-            self.global_num_experts,
-            self.num_local_experts,
-            None,
-            self.activation,
+            out_dtype=self.act_dtype,
+            device=self.w1.device,
+            M_chunk=num_rows,
+            M_full=num_rows,
+            N=n,
+            K=k,
+            top_k=top_k,
+            global_num_experts=self.global_num_experts,
+            local_num_experts=self.num_local_experts,
+            expert_tokens_meta=None,
+            activation=self.activation,
         )
 
 
@@ -391,7 +391,7 @@ def _is_standard_experts(kernel_cls: type[FusedMoEExpertsModular]) -> bool:
     class (a subclass may change what it reads)."""
     return (
         kernel_cls.activation_format() == FusedMoEActivationFormat.Standard
-        and _qualified_name(kernel_cls) in _STANDARD_EXPERTS
+        and _qualified_name(kernel_cls) in STANDARD_EXPERTS
     )
 
 
@@ -406,7 +406,7 @@ def _wire_for(
         return DeepEPV2WorkerPrepareAndFinalize
     if _is_standard_experts(kernel_cls):
         return StandardWorkerPrepareAndFinalize
-    standard = sorted(name.rsplit(".", 1)[1] for name in _STANDARD_EXPERTS)
+    standard = sorted(name.rsplit(".", 1)[1] for name in STANDARD_EXPERTS)
     raise RuntimeError(
         f"{where}: {kernel_cls.__name__} takes {activation_format.name} rows; "
         "the routed-experts FFN runs kernels that take PaddedStandard rows "
@@ -619,15 +619,16 @@ class FFNRoutedExperts:
         # _prepare, _fused_experts and _finalize are FusedMoEKernel.apply's
         # steps. Called one by one so the kernel's output is ``out``, which
         # the connector allocated in the lane's memory pool; apply would
-        # allocate it on the caller's stream.
+        # allocate it on the caller's stream. Keyword arguments, so a vLLM
+        # upgrade that renames a parameter fails instead of shifting one.
         with layer.prepare_finalize.receiving(rows):
             x, x_scale, expert_tokens_meta, topk_ids, topk_weights = impl._prepare(
-                rows.x,
-                no_weights,
-                no_ids,
-                layer.global_num_experts,
-                layer.expert_map,
-                False,
+                hidden_states=rows.x,
+                topk_weights=no_weights,
+                topk_ids=no_ids,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=False,
             )
         fused_out = impl._fused_experts(
             in_dtype=out.dtype,
@@ -650,14 +651,14 @@ class FFNRoutedExperts:
                 f"{type(layer.fused_experts).__name__} left its top-k reduction open"
             )
         impl._finalize(
-            out,
-            fused_out,
-            rows.x,
-            topk_weights,
-            topk_ids,
-            False,
-            None,
-            None,
+            output=out,
+            fused_out=fused_out,
+            hidden_states=rows.x,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            apply_router_weight_on_input=False,
+            shared_experts=None,
+            shared_experts_input=None,
         )
 
     def _takes_grouped(
@@ -745,6 +746,7 @@ class FFNRoutedExperts:
 
 
 __all__ = [
+    "STANDARD_EXPERTS",
     "DecomposedRoutedExperts",
     "FFNRoutedExperts",
     "decomposed_routed_experts",
