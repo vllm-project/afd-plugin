@@ -79,6 +79,8 @@ TRITON_EXPERTS = "triton"
 DEEP_GEMM_EXPERTS = "deep_gemm"
 DEEP_GEMM_TOKEN_EXPERTS = "deep_gemm_token"
 EXPERTS_KERNELS = (TRITON_EXPERTS, DEEP_GEMM_EXPERTS, DEEP_GEMM_TOKEN_EXPERTS)
+BF16_PAYLOAD = "bf16"
+FP8_PAYLOAD = "fp8_block128_fp32"
 # The MoE layer every harness rank reports; all harness layers share it.
 HARNESS_MOE_LAYERS = (0,)
 RANK_TIMEOUT_S = 900
@@ -453,6 +455,7 @@ def _rank_main(
     ports: tuple[int, int],
     out_dir: str,
     experts: str = TRITON_EXPERTS,
+    payload_format: str = BF16_PAYLOAD,
 ) -> None:
     role, _ = topology.role(world_rank)
     result = RankResult(world_rank=world_rank, role=role)
@@ -473,11 +476,19 @@ def _rank_main(
         # and reports them at init, which agrees on the receive layout.
         experts_spec = None
         if connector.is_ffn:
-            experts_spec = build_rank_experts(connector, experts).routed.spec
+            experts_spec = build_rank_experts(
+                connector, experts, fp8=payload_format == FP8_PAYLOAD
+            ).routed.spec
         # Separate from construction so close() also runs after a failed init.
         connector.init_afd_connector(
             moe_layer_indices=HARNESS_MOE_LAYERS, experts_spec=experts_spec
         )
+        # The wire follows the FFN's experts kernel, as vLLM's DeepEP V2 does.
+        if connector.payload_format != payload_format:
+            raise RuntimeError(
+                f"experts of {payload_format!r} weights got the "
+                f"{connector.payload_format!r} wire"
+            )
         result.metrics = scenario(connector, topology, scenario_args)
     except Exception:
         result.ok = False
@@ -506,12 +517,15 @@ def run_ranks(
     rank_extra_config: Mapping[int, dict[str, Any]] | None = None,
     timeout_s: float = RANK_TIMEOUT_S,
     experts: str = TRITON_EXPERTS,
+    payload_format: str = BF16_PAYLOAD,
 ) -> list[RankResult]:
     """Run ``scenario`` on this host's ranks; results come back in rank order.
 
     ``rank_extra_config`` adds per-rank config keys on top of ``extra_config``
     (to make ranks disagree). ``experts`` picks the FFN experts kernel
-    (``EXPERTS_KERNELS``); the receive layout follows from it. Ranks still
+    (``EXPERTS_KERNELS``) and ``payload_format`` its weights (BF16 or block
+    FP8); the wire format and the receive layout follow from them, and every
+    rank checks the agreed format. Ranks still
     alive after ``timeout_s`` are killed and reported failed with
     ``hung=True`` in the error, even if they already wrote a result: a rank
     that reports and then hangs in teardown still hung.
@@ -535,6 +549,7 @@ def run_ranks(
                 ports,
                 str(out_dir),
                 experts,
+                payload_format,
             ),
         )
         for local_index, rank in enumerate(local_ranks)
@@ -623,15 +638,16 @@ class RankExperts:
 _rank_experts: RankExperts | None = None
 
 
-def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExperts:
+def build_rank_experts(
+    connector: Any, kernel: str = TRITON_EXPERTS, *, fp8: bool = False
+) -> RankExperts:
     """Build this FFN rank's experts with ``kernel`` (``EXPERTS_KERNELS``).
 
     vLLM's experts kernel on hand-built weights, bound through
     ``FFNRoutedExperts``; every MoE layer of the harness reuses it. Triton
-    runs BF16 or block-FP8 weights as the payload format; DeepGEMM runs
-    block-FP8 weights (scales rounded to powers of two in its E8M0 mode) and
-    needs the FP8 payload. Needs only the connector's layout, so it runs
-    before ``init_afd_connector``.
+    runs BF16 or (``fp8``) block-FP8 weights; DeepGEMM runs block-FP8
+    weights (scales rounded to powers of two in its E8M0 mode). Needs only
+    the connector's layout, so it runs before ``init_afd_connector``.
     """
     global _rank_experts
     from types import SimpleNamespace
@@ -662,11 +678,8 @@ def build_rank_experts(connector: Any, kernel: str = TRITON_EXPERTS) -> RankExpe
     if kernel not in EXPERTS_KERNELS:
         raise ValueError(f"experts kernel {kernel!r} not in {EXPERTS_KERNELS}")
     deep_gemm = kernel != TRITON_EXPERTS
-    # The harness picks the kernel from the configured wire (``auto`` = BF16
-    # here: the harness's own experts take BF16 unless FP8 is asked for).
-    fp8 = connector.config.payload_format == "fp8_block128_fp32"
     if deep_gemm and not fp8:
-        raise ValueError("the DeepGEMM experts run with the FP8 payload")
+        raise ValueError("the DeepGEMM experts run block-FP8 weights")
     if kernel == DEEP_GEMM_TOKEN_EXPERTS:
         # DeepGemmExperts.apply on token rows: the experts ask for no grouped
         # rows, so the connector keeps the token-major receive.

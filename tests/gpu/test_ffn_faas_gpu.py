@@ -519,9 +519,8 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
     request, tmp_path, graph, fp8
 ):
     checkpoint = request.getfixturevalue("fp8_checkpoint" if fp8 else "checkpoint")
-    extra_config: dict[str, Any] = (
-        {**EXTRA_CONFIG, "payload_format": FP8_PAYLOAD} if fp8 else EXTRA_CONFIG
-    )
+    # The FP8 checkpoint's DeepGEMM experts take the FP8 wire.
+    extra_config: dict[str, Any] = EXTRA_CONFIG
     attention_args = {"eager_steps": EAGER_STEPS, "graph": graph, "exit_early": False}
     group_port, afd_port, master_port = free_ports(3)
     status_file = tmp_path / "ffn.json"

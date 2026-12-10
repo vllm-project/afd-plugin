@@ -235,7 +235,6 @@ def m2n_vllm_config(
     """A ``vllm_config`` for one DeepEP M2N rank of ``topology``."""
     # Deferred: this fakes module must import on CPU-only hosts without torch.
     import torch
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
     text_config = SimpleNamespace(
         hidden_size=M2N_HIDDEN_SIZE,
@@ -247,13 +246,7 @@ def m2n_vllm_config(
     # vLLM's view: FFN ranks are DP ranks; Attention ranks are DP x TP.
     tp_size = 1 if role == "ffn" else topology.attn_tp_size
     dp_size = topology.ffn_size if role == "ffn" else topology.attn_dp_size
-    # The FFN deployment the handshake requires: linear EP over the FFN ranks,
-    # with checkpoint weights in the payload's format.
-    quant_config = (
-        Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
-        if extra_config.get("payload_format") == "fp8_block128_fp32"
-        else None
-    )
+    # The FFN deployment the handshake requires: linear EP over the FFN ranks.
     return SimpleNamespace(
         additional_config={
             "afd": {
@@ -267,7 +260,7 @@ def m2n_vllm_config(
                 "connector_extra_config": extra_config,
             }
         },
-        quant_config=quant_config,
+        quant_config=None,
         compilation_config=SimpleNamespace(
             max_cudagraph_capture_size=M2N_MAX_CUDAGRAPH_CAPTURE_SIZE,
             cudagraph_capture_sizes=list(M2N_CUDAGRAPH_CAPTURE_SIZES),

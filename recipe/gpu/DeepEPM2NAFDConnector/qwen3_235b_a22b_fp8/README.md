@@ -22,7 +22,6 @@ prefill_decode_colocation/
 | `--max-num-batched-tokens` | 3072 | 3072 |
 | `--max-model-len` | 4096 | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,12,16,24,32,48,64,96,128,192,256 | 8,16,32,64,96,128,192,256,384,512 |
-| `connector_extra_config` | `"payload_format": "fp8_block128_fp32"` | same |
 | FFN `--moe-backend` (`FFN_ARGS`) | `deep_gemm` | same |
 
 Common layouts:
@@ -39,8 +38,8 @@ Common layouts:
   FFN GPU, so it needs H200-class GPUs (about 140 GB); four or more FFN ranks
   fit smaller GPUs. Attention ranks hold no experts
   (`--enable-ep-weight-filter`).
-- The FFN must load the block-128 FP8 checkpoint; the startup handshake
-  rejects a mismatch between the payload format and the loaded expert weights.
+- The FFN loads the block-128 FP8 checkpoint with `--moe-backend deep_gemm`,
+  so the dispatch payload is FP8, chosen from the FFN's experts kernel.
 - `ATTN_TP=4` with `LAYOUT=4A2F` runs Attention as one DP1/TP4 engine; raise
   `--max-num-seqs` and the capture sizes with it, since one engine then holds
   every running request.

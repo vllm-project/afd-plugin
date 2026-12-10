@@ -53,7 +53,6 @@ DEEPEP_M2N_HUMMING_SCENARIOS = ("afd-deepep-m2n-faas-humming-graph-2a2f",)
 HUMMING_INPUT_QUANT_CONFIG = (
     '{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'
 )
-FP8_PAYLOAD_FORMAT = "fp8_block128_fp32"
 MULTI_POD_IDS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -150,7 +149,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                     ("VLLM_HUMMING_INPUT_QUANT_CONFIG", HUMMING_INPUT_QUANT_CONFIG),
                 ),
             ),
-            connector_extra_config=(("payload_format", FP8_PAYLOAD_FORMAT),),
         )
     return Case(
         id=case_id,

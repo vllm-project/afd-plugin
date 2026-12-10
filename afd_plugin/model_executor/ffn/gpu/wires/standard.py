@@ -4,7 +4,7 @@
 
 ``Standard``-format experts kernels (Marlin, CUTLASS, FlashInfer CUTLASS) are
 not specified for ``-1`` ids or padding rows; vLLM pairs them with
-``Standard`` all2alls, whose receive hands every row a valid expert id.
+``Standard`` all2all backends, whose receive hands every row a valid expert id.
 vLLM's DeepEP high-throughput receive (``DeepEPHTPrepareAndFinalize``) does
 so by pointing each inactive route at an expert the expert map sends to
 ``-1``.
@@ -21,7 +21,6 @@ from __future__ import annotations
 import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 
-from afd_plugin.connectors.metadata import STANDARD_WIRE
 from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
     DeepEPV2WorkerPrepareAndFinalize,
 )
@@ -30,7 +29,7 @@ from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
 class StandardWorkerPrepareAndFinalize(DeepEPV2WorkerPrepareAndFinalize):
     """vLLM's Standard contract on rows the connector already received."""
 
-    wire = STANDARD_WIRE
+    wire = "standard"
     FORMAT = mk.FusedMoEActivationFormat.Standard
 
     @property

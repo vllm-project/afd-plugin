@@ -126,7 +126,7 @@ BF16 model.
 | `test_dbo_graph_capture_reuses_sent_rows` | vLLM's DBO order captured and replayed, and the FFN capture memory does not grow with the layer count; repeated with `combine_sm_handoff` (every later expert pass gated on the other lane's combine kernel) |
 | `test_cuda_graph_capture_and_replay` | One graph per bucket (1, 8, 64, 256), several MoE layers per graph |
 | `test_torch_compile_attention_side` | Dispatch and combine as custom ops under `torch.compile` |
-| `test_failed_init_reports_and_closes` | Mismatched payload formats fail the handshake, and every rank reports and closes |
+| `test_failed_init_reports_and_closes` | A mismatched bucket granularity fails the handshake, and every rank reports and closes |
 | `test_peer_exit_fails_within_timeout` | A rank exiting mid-step makes the others fail through the transport timeouts |
 | `test_close_cancels_a_blocked_control_receive` | Closing the control plane cancels an FFN receive blocked on it and leaves the lanes' bootstrap group usable |
 | `test_capture_edges.py` (3 tests) | The launch-started edge between two streams in one capture, the gate kernel that lets the stream allocate after it, and an empty capture tail outside capture |

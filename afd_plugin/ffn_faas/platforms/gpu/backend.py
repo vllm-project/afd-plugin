@@ -114,8 +114,6 @@ class DeepEPM2NFFNBackend:
             service.phase(
                 ServicePhase.CONNECTING,
                 model_loaded=True,
-                # As configured; ``auto`` is resolved once the connector pairs.
-                payload_format=connector.config.payload_format,
                 parameter_bytes=parameter_bytes,
                 local_expert_first=local_expert_ids[0],
                 local_expert_last=local_expert_ids[-1],
@@ -128,7 +126,7 @@ class DeepEPM2NFFNBackend:
             service.phase(
                 ServicePhase.CONNECTING,
                 m2n_paired=True,
-                # The wire in use, with ``auto`` resolved from the experts.
+                # The wire format the FFN's experts take.
                 payload_format=connector.payload_format,
                 attn_tp_size=connector.attn_tp_size,
                 capacity_tokens_per_rank=connector.capacity_tokens_per_rank,

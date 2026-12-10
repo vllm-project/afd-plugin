@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
@@ -158,9 +158,8 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives the afdEP-comm transport and the wire chosen from
-    the FFN's experts (``auto``), and survives to_mapping/from_mapping
-    unchanged.
+    """An empty config gives the afdEP-comm transport and survives
+    to_mapping/from_mapping unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -168,7 +167,6 @@ def test_config_defaults_and_round_trip():
     config = DeepEPM2NConfig.from_mapping(None)
 
     assert config.transport == "afdep"
-    assert config.payload_format == "auto"
     assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
@@ -187,7 +185,6 @@ def test_config_defaults_and_round_trip():
             {"receive_layout": "expert"},
             "unknown DeepEPM2NAFDConnector options.*receive_layout",
         ),
-        ({"payload_format": "fp4"}, "payload_format"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
         ({"num_lanes": 3}, "num_lanes"),
         ({"capacity_tokens_per_rank": 0}, "capacity_tokens_per_rank"),
@@ -219,17 +216,22 @@ def test_config_rejects_invalid_options(raw, message):
         DeepEPM2NConfig.from_mapping(raw)
 
 
-def test_config_accepts_fp8_payload_and_sync_threshold():
-    """The FP8 payload format and ``cpu_sync_min_tokens`` parse as given.
+def test_config_ignores_the_deprecated_payload_format_with_a_warning(caplog):
+    """A config that still sets ``payload_format`` loads with a deprecation
+    warning; the other options parse as given.
 
-    Why: the Phase 2 options must reach the connector intact.
+    Why: the wire now follows the FFN's experts kernels, as vLLM's DeepEP V2
+    dispatch does; existing deployments must keep starting.
     """
-    config = DeepEPM2NConfig.from_mapping(
-        {"payload_format": "fp8_block128_fp32", "cpu_sync_min_tokens": 512}
-    )
+    with caplog.at_level(
+        logging.WARNING, logger="afd_plugin.connectors.gpu.deepep_m2n.connector"
+    ):
+        config = DeepEPM2NConfig.from_mapping(
+            {"payload_format": "fp8_block128_fp32", "cpu_sync_min_tokens": 512}
+        )
 
-    assert config.payload_format == "fp8_block128_fp32"
-    assert config.cpu_sync_min_tokens == 512
+    assert "'payload_format' is deprecated and ignored" in caplog.text
+    assert config == DeepEPM2NConfig(cpu_sync_min_tokens=512)
 
 
 class _TransportLoadedError(Exception):
@@ -575,7 +577,6 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     [
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
         ({(2, "transport"): "other"}, "disagree on transport"),
-        ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
         ({(2, "sm"): [8, 0]}, "SM90 or newer"),
         # Protocol 1 ranks may still build a gloo control group.
@@ -583,9 +584,8 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ],
 )
 def test_handshake_rejects_mismatches(overrides, message):
-    """One rank's record differs (hidden size, transport, payload format,
-    receive layout, role order, a pre-Hopper GPU, or the handshake protocol):
-    the handshake raises.
+    """One rank's record differs (hidden size, transport, role order, a
+    pre-Hopper GPU, or the handshake protocol): the handshake raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1086,19 +1086,17 @@ TRITON_EXPERTS = {"experts": "TritonExperts"}
 def _experts_spec(
     expert_ids: range,
     *,
-    payload_formats: tuple[str, ...] = ("bf16",),
+    payload_format: str = "bf16",
     fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
-    **wire_fields: Any,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
-        payload_formats=frozenset(payload_formats),
+        payload_format=payload_format,
         fp8_use_ue8m0=fp8_use_ue8m0,
         descriptor=descriptor or TRITON_EXPERTS,
         expert_alignment=expert_alignment,
-        **wire_fields,
     )
 
 
@@ -1128,51 +1126,28 @@ def _model_infos(
     return infos
 
 
-BLOCK_FP8_KERNELS = ("bf16", "fp8_block128_fp32")
-
-
 @pytest.mark.parametrize(
-    ("kernel_formats", "payload_format", "fp8_use_ue8m0", "wires", "agreed_format"),
-    [
-        (BLOCK_FP8_KERNELS, "bf16", False, {"deepep_v2"}, "bf16"),
-        (BLOCK_FP8_KERNELS, "fp8_block128_fp32", False, {"deepep_v2"}, None),
-        (BLOCK_FP8_KERNELS, "fp8_block128_fp32", True, {"deepep_v2"}, None),
-        (BLOCK_FP8_KERNELS, "bf16", False, {"deepep_v2", "standard"}, "bf16"),
-        (BLOCK_FP8_KERNELS, "auto", False, {"deepep_v2"}, "fp8_block128_fp32"),
-        (("bf16",), "auto", False, {"deepep_v2"}, "bf16"),
-    ],
-    ids=[
-        "bf16",
-        "fp8",
-        "fp8-ue8m0",
-        "standard-wire",
-        "auto-block-fp8-kernels",
-        "auto-bf16-kernels",
-    ],
+    ("payload_format", "fp8_use_ue8m0"),
+    [("bf16", False), ("fp8_block128_fp32", False), ("fp8_block128_fp32", True)],
+    ids=["bf16", "fp8", "fp8-ue8m0"],
 )
-def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
-    kernel_formats, payload_format, fp8_use_ue8m0, wires, agreed_format
+def test_model_check_accepts_placement_and_adopts_the_ffn_wire(
+    payload_format, fp8_use_ue8m0
 ):
-    """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 on kernels
-    that accept the payload, with layers on either wire, pass the check, which
-    returns the FP8 scale rounding. ``auto`` sends FP8 block-128 when every FFN
-    kernel takes block-FP8 input and BF16 otherwise.
+    """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 pass the
+    check, which returns the wire format and FP8 scale rounding their experts
+    report.
 
-    Why: Attention must round FP8 scales as vLLM does on the FFN; DeepGEMM in
-    E8M0 mode misreads scales that are not powers of two. Both wires read the
-    rows DeepEP M2N delivers. vLLM's DeepEP V2 quantizes before dispatch
-    exactly for block-FP8 kernels.
+    Why: every rank must send the wire the FFN's kernels take, and Attention
+    must round FP8 scales as vLLM does on the FFN (DeepGEMM in E8M0 mode
+    misreads scales that are not powers of two).
     """
-    infos = _model_infos(
-        payload_formats=kernel_formats,
-        fp8_use_ue8m0=fp8_use_ue8m0,
-        wires=frozenset(wires),
-    )
+    infos = _model_infos(payload_format=payload_format, fp8_use_ue8m0=fp8_use_ue8m0)
 
-    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
+    agreed = validate_model_infos(infos, SMALL_LAYOUT)
 
     assert agreed == AgreedExperts(
-        payload_format=agreed_format or payload_format,
+        payload_format=payload_format,
         fp8_use_ue8m0=fp8_use_ue8m0,
         expert_alignment=1,
     )
@@ -1187,66 +1162,42 @@ def test_model_check_adopts_the_ffn_experts_group_alignment():
     """
     infos = _model_infos(alignments=(128, 128))
 
-    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+    agreed = validate_model_infos(infos, SMALL_LAYOUT)
 
     assert agreed.expert_alignment == 128
 
 
-@pytest.mark.parametrize(
-    ("payload_format", "expected"),
-    [("auto", "bf16"), ("fp8_block128_fp32", "fp8_block128_fp32")],
-)
-def test_model_check_skips_when_no_rank_reports(payload_format, expected):
-    """Ranks that report nothing (the connector harness) skip the check;
-    ``auto`` then sends BF16."""
-    assert validate_model_infos(
-        [None, None, None], SMALL_LAYOUT, payload_format=payload_format
-    ) == AgreedExperts(payload_format=expected)
+def test_model_check_skips_when_no_rank_reports():
+    """Ranks that report nothing (the connector harness) skip the check and
+    send BF16 token-major."""
+    assert validate_model_infos([None, None, None], SMALL_LAYOUT) == AgreedExperts()
 
 
 @pytest.mark.parametrize(
-    ("infos_kwargs", "payload_format", "message"),
+    ("infos_kwargs", "message"),
     [
-        ({"attention_layers": [1]}, "bf16", "disagree on MoE layers"),
+        ({"attention_layers": [1]}, "disagree on MoE layers"),
         (
             {"ffn_ranges": (range(0, 4), range(0, 4))},
-            "bf16",
             r"routes experts \[4, 8\) to it",
         ),
-        ({}, "fp8_block128_fp32", "not payload_format='fp8_block128_fp32'"),
         (
             {"descriptors": (TRITON_EXPERTS, {"experts": "DeepGemmExperts"})},
-            "bf16",
             "FFN ranks run different experts",
         ),
-        ({"alignments": (128, 1)}, "bf16", "FFN ranks run different experts"),
-        (
-            {"wires": frozenset({"deepep_v2", "nixl_ep"})},
-            "bf16",
-            r"reads its rows as the \['nixl_ep'\] wire",
-        ),
-        (
-            {"weight_application": "combine"},
-            "bf16",
-            "applies the routing weights in 'combine'",
-        ),
+        ({"alignments": (128, 1)}, "FFN ranks run different experts"),
     ],
-    ids=["layers", "placement", "format", "kernels", "alignment", "wire", "weights"],
+    ids=["layers", "placement", "kernels", "alignment"],
 )
-def test_model_check_rejects_what_would_compute_wrong_rows(
-    infos_kwargs, payload_format, message
-):
+def test_model_check_rejects_what_would_compute_wrong_rows(infos_kwargs, message):
     """Ranks running different MoE layers, an FFN rank holding experts DeepEP
-    does not route to it, experts that cannot read the payload format, an FFN
-    reading the rows as another wire or weighting them in the combine, or
-    FFN ranks running different kernels fail on every rank after loading.
+    does not route to it, or FFN ranks running different kernels fail on
+    every rank after loading.
 
     Why: each of these hangs the collectives or silently corrupts outputs.
     """
     with pytest.raises(RuntimeError, match=message):
-        validate_model_infos(
-            _model_infos(**infos_kwargs), SMALL_LAYOUT, payload_format=payload_format
-        )
+        validate_model_infos(_model_infos(**infos_kwargs), SMALL_LAYOUT)
 
 
 def test_model_check_requires_ffn_experts_once_anyone_reports():
@@ -1254,7 +1205,7 @@ def test_model_check_requires_ffn_experts_once_anyone_reports():
     infos[1] = None
 
     with pytest.raises(RuntimeError, match="FFN world rank 1 reported no local"):
-        validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+        validate_model_infos(infos, SMALL_LAYOUT)
 
 
 def test_attention_init_rejects_local_experts_before_communicating():

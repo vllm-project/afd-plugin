@@ -469,7 +469,7 @@ def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
     first = 0 if expert_map is None else 3
     assert experts.spec.expert_ids == {MOE_LAYER: (first, first + 1, first + 2)}
     wire = "standard" if kernel_cls is CPUStandardExperts else "deepep_v2"
-    assert experts.spec.wires == frozenset({wire})
+    assert experts.spec.descriptor[str(MOE_LAYER)]["wire"] == wire
     torch.testing.assert_close(out[:LIVE_TOKEN_ROWS], _live_reference(rows, layer))
 
 
@@ -825,32 +825,7 @@ def test_humming_gets_the_deepep_v2_ids_map_and_expert_count(
 
     experts.layer(MOE_LAYER)(_humming_rows(rows_kind), torch.empty(4, FP8_HIDDEN))
 
-    assert experts.spec.wires == frozenset({"deepep_v2"})
     assert kernel.inputs == [expected]
-
-
-@pytest.mark.parametrize(
-    ("fp8_input", "formats"),
-    [(True, {"bf16", "fp8_block128_fp32"}), (False, {"bf16"})],
-    ids=["fp8-input-config", "bf16-activations"],
-)
-def test_humming_offers_the_fp8_payload_only_with_fp8_input(fp8_input, formats):
-    """Humming offers the FP8 payload only when it takes block-128 FP8 input.
-
-    Why: Humming keeps BF16 activations unless the FFN sets
-    VLLM_HUMMING_INPUT_QUANT_CONFIG; then the FP8 payload must fail the
-    handshake instead of reaching a kernel that cannot read it.
-    """
-    kernel = _new_kernel(
-        RecordingHummingExperts,
-        _fp8_input_config(quant_dtype=FP8 if fp8_input else None),
-    )
-    kernel.expects_unquantized_inputs = not fp8_input
-    kernel.inputs = []
-
-    experts = FFNRoutedExperts(_model(_routed_experts(kernel, hidden=FP8_HIDDEN)))
-
-    assert experts.spec.payload_formats == frozenset(formats)
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
@@ -867,26 +842,23 @@ def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
         experts.layer(MOE_LAYER)(rows, torch.empty(9, HIDDEN))
 
 
-def test_spec_reports_the_payload_wire_and_kernels_of_bf16_experts(cpu_experts):
-    """Why: the connector's handshake checks the payload format against what
-    the kernels accept, and the wires and weight placement against what it
-    delivers, so an FFN reading the rows another way fails the handshake
-    instead of computing garbage."""
+def test_spec_reports_the_bf16_wire_and_token_major_rows_of_bf16_experts(
+    cpu_experts,
+):
+    """Why: every rank adopts the wire format and receive layout the FFN's
+    experts report, and the handshake compares the kernel descriptor across
+    FFN ranks."""
     experts, _ = cpu_experts
 
     spec = experts.spec
-    assert spec.payload_formats == frozenset({"bf16"})
-    assert spec.fp8_use_ue8m0 is False
-    # No in-place grouped path: the connector delivers token-major rows.
-    assert spec.expert_alignment == 1
-    assert spec.weight_application == "finalize"
+    assert (spec.payload_format, spec.fp8_use_ue8m0, spec.expert_alignment) == (
+        "bf16",
+        False,
+        1,
+    )
     descriptor = spec.descriptor[str(MOE_LAYER)]
     assert descriptor["experts"].endswith("CPUExperts")
-    assert descriptor["wire"] == "deepep_v2"
     assert descriptor["reads_grouped_rows"] is False
-    mapping = spec.to_mapping()
-    assert mapping["wires"] == ["deepep_v2"]
-    assert mapping["weight_application"] == "finalize"
 
 
 # -- The decomposed RoutedExperts hook (every model) -------------------------
@@ -1373,6 +1345,12 @@ def test_reserve_grows_vllms_workspaces_so_a_locked_run_fits(monkeypatch, groupe
         manager.unlock()
 
 
+class QuantizingInApplyExperts(RecordingFP8Experts):
+    """A block-FP8 kernel that quantizes its BF16 input itself."""
+
+    expects_unquantized_inputs = True
+
+
 @pytest.mark.parametrize(
     ("kernel_cls", "device", "fp8_wire", "ue8m0"),
     [
@@ -1380,18 +1358,26 @@ def test_reserve_grows_vllms_workspaces_so_a_locked_run_fits(monkeypatch, groupe
         (CPUDeepGemmExperts, {"ue8m0": True}, True, True),
         (RecordingFP8Experts, {"ue8m0": True}, True, True),
         (CPUDeepGemmExperts, {"ue8m0": True, "scale_format": "UE8M0"}, False, False),
+        (QuantizingInApplyExperts, {"ue8m0": False}, False, False),
     ],
-    ids=["deepgemm-fp32", "deepgemm-e8m0", "triton-e8m0", "deepgemm-packed-ue8m0"],
+    ids=[
+        "deepgemm-fp32",
+        "deepgemm-e8m0",
+        "triton-e8m0",
+        "deepgemm-packed-ue8m0",
+        "quantizes-in-apply",
+    ],
 )
 def test_spec_reports_the_fp8_wire_with_vllms_scale_rounding(
     monkeypatch, kernel_cls, device, fp8_wire, ue8m0
 ):
-    """Block-FP8 kernels accept the FP8 wire, with scales rounded as vLLM's
+    """Block-FP8 kernels take the FP8 wire, with scales rounded as vLLM's
     quantization rounds them on this rank (``is_deep_gemm_e8m0_used``), for
-    every block-FP8 kernel alike; packed UE8M0 scales (SM100 DeepGEMM) cannot
-    take the wire's fp32 scales.
+    every block-FP8 kernel alike. Packed UE8M0 scales (SM100 DeepGEMM) cannot
+    take the wire's fp32 scales, and a kernel that quantizes inside ``apply``
+    (Humming without VLLM_HUMMING_INPUT_QUANT_CONFIG) takes BF16.
 
-    Why: ``auto`` sends FP8 exactly when vLLM would quantize before
+    Why: the wire is FP8 exactly when vLLM's DeepEP V2 would quantize before
     dispatch, and Attention must quantize as vLLM does on the FFN.
     """
     if "scale_format" in device:
@@ -1400,6 +1386,5 @@ def test_spec_reports_the_fp8_wire_with_vllms_scale_rounding(
 
     experts = FFNRoutedExperts(_model(_fp8_layer(kernel_cls=kernel_cls)))
 
-    assert ("fp8_block128_fp32" in experts.spec.payload_formats) == fp8_wire
-    assert "bf16" in experts.spec.payload_formats
+    assert experts.spec.payload_format == ("fp8_block128_fp32" if fp8_wire else "bf16")
     assert experts.spec.fp8_use_ue8m0 is ue8m0

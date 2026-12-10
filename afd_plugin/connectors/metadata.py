@@ -443,29 +443,11 @@ the caller's stream without host reads; CUDA-graph capturable once its
 workspaces are reserved.
 """
 
-# Wire format chosen from the FFN's experts kernels: FP8 block-128 when every
-# layer's kernel takes it as input (vLLM quantizes before dispatch then), else
-# BF16.
-AUTO_PAYLOAD_FORMAT = "auto"
 BF16_PAYLOAD_FORMAT = "bf16"
 # FP8 e4m3 rows with one fp32 scale per row and 128 channels (SM90 recipe).
 FP8_BLOCK128_PAYLOAD_FORMAT = "fp8_block128_fp32"
 # Channels per fp32 scale in FP8_BLOCK128_PAYLOAD_FORMAT (and the weight block).
 FP8_BLOCK_SIZE = 128
-
-# What ``RoutedRows`` mean to an MoE layer's experts kernel. The FFN turns the
-# rows into vLLM's prepare result with the prepare/finalize class of the wire's
-# name, chosen per layer from the kernel's activation format:
-# - vLLM's DeepEP V2 receive (``DeepEPV2PrepareAndFinalize``, PaddedStandard):
-#   ``-1`` for inactive routes and padding rows.
-DEEPEP_V2_WIRE = "deepep_v2"
-# - vLLM's Standard contract (Marlin, CUTLASS): every id a valid expert, as
-#   vLLM's DeepEP high-throughput receive hands them; inactive routes and
-#   padding rows on a sentinel expert the layer's expert map sends to ``-1``.
-STANDARD_WIRE = "standard"
-# Top-k routing weights are applied on the FFN, in the prepare/finalize's
-# finalize; the combine then only sums the rows it receives per token.
-WEIGHTS_IN_FINALIZE = "finalize"
 
 
 @dataclass(frozen=True)
@@ -475,8 +457,9 @@ class ExpertsSpec:
     Attributes:
         expert_ids: MoE layer -> global ids of this rank's experts, in slot
             order.
-        payload_formats: Wire formats the experts accept as input
-            (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
+        payload_format: The wire format the experts take, chosen as vLLM's
+            DeepEP V2 chooses its dispatch format (``BF16_PAYLOAD_FORMAT``
+            or ``FP8_BLOCK128_PAYLOAD_FORMAT``).
         fp8_use_ue8m0: FP8 input scales are rounded up to powers of two, as
             vLLM's quantization rounds them on this rank
             (``is_deep_gemm_e8m0_used()``); Attention quantizes the FP8 wire
@@ -486,20 +469,13 @@ class ExpertsSpec:
         expert_alignment: Row alignment of each slot's group in grouped rows
             (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
             M alignment (expert-major receive); ``1`` selects token-major.
-        wires: The receive contracts the FFN's MoE layers read the rows as
-            (``DEEPEP_V2_WIRE``, ``STANDARD_WIRE``), one per layer; the
-            connector must deliver rows every one of them can read.
-        weight_application: Where the top-k routing weights are applied
-            (``WEIGHTS_IN_FINALIZE``); the connector's combine must match.
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
-    payload_formats: frozenset[str]
+    payload_format: str = BF16_PAYLOAD_FORMAT
     fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
-    wires: frozenset[str] = frozenset({DEEPEP_V2_WIRE})
-    weight_application: str = WEIGHTS_IN_FINALIZE
 
     def to_mapping(self) -> dict[str, Any]:
         """A picklable, JSON-safe form for the handshake."""
@@ -507,12 +483,10 @@ class ExpertsSpec:
             "expert_ids": {
                 int(layer_idx): list(ids) for layer_idx, ids in self.expert_ids.items()
             },
-            "payload_formats": sorted(self.payload_formats),
+            "payload_format": self.payload_format,
             "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
-            "wires": sorted(self.wires),
-            "weight_application": self.weight_application,
         }
 
 
@@ -715,15 +689,12 @@ __all__ = [
     "AFDA2FTransferPayload",
     "AFDSingleDPMetadata",
     "BF16_PAYLOAD_FORMAT",
-    "DEEPEP_V2_WIRE",
     "ExpertsSpec",
     "FP8_BLOCK128_PAYLOAD_FORMAT",
     "FP8_BLOCK_SIZE",
     "FP8_DTYPE",
     "LayerExperts",
     "RoutedRows",
-    "STANDARD_WIRE",
-    "WEIGHTS_IN_FINALIZE",
     "decode_control_payload",
     "encode_control_payload",
     "grouped_counts",

@@ -92,12 +92,11 @@ from afd_plugin.connectors.metadata import (
     RoutedRows,
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
-from afd_plugin.model_executor.ffn.gpu.wires.base import AFDWorkerPrepareAndFinalize
 from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
     COUNT_CONSUMING_EXPERTS,
     DeepEPV2WorkerPrepareAndFinalize,
     ReceiveBuffers,
-    payload_formats,
+    payload_format,
     takes_fp8_block128_input,
 )
 from afd_plugin.model_executor.ffn.gpu.wires.standard import (
@@ -540,7 +539,7 @@ class FFNRoutedExperts:
             )
             expert_ids[layer_idx] = _local_expert_ids(routed_experts)
         _log_bound_kernels(self._bound)
-        accepted = payload_formats(
+        wire_format = payload_format(
             [layer.fused_experts for layer in self._bound.values()]
         )
         # Grouped rows run in place only if every layer can: the connector
@@ -560,20 +559,16 @@ class FFNRoutedExperts:
             )
         self.spec = ExpertsSpec(
             expert_ids=expert_ids,
-            payload_formats=accepted,
+            payload_format=wire_format,
             # vLLM's default for block-FP8 activation scales on this rank.
             fp8_use_ue8m0=(
-                FP8_BLOCK128_PAYLOAD_FORMAT in accepted and is_deep_gemm_e8m0_used()
+                wire_format == FP8_BLOCK128_PAYLOAD_FORMAT and is_deep_gemm_e8m0_used()
             ),
             descriptor={
                 str(layer_idx): _describe(layer)
                 for layer_idx, layer in self._bound.items()
             },
             expert_alignment=self._expert_alignment,
-            wires=frozenset(
-                layer.prepare_finalize.wire for layer in self._bound.values()
-            ),
-            weight_application=AFDWorkerPrepareAndFinalize.weight_application,
         )
         # Inputs the FFN does not route (the prepare step reads the rows).
         self._no_routes: tuple[torch.Tensor, torch.Tensor] | None = None

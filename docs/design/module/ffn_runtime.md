@@ -174,10 +174,8 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
   the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
   adapter resolves the model path but does not parse or name a model family.
-  Like the `vllm serve` FFN, it leaves `payload_format` to the connector:
-  `DeepEPM2NConfig` rejects an unknown format, `auto` resolves from the
-  experts kernels after the load, and the M2N handshake rejects a forced
-  format the kernels do not take.
+  Like the `vllm serve` FFN, it leaves the wire format to the connector,
+  which takes it from the experts kernels after the load.
 - `GPUFFNEnvironment` parses the connector options as the connector does
   (before any weight is read), selects the GPU, preflights the transport,
   builds the F-only `VllmConfig` with `EngineArgs.from_cli_args`
@@ -588,9 +586,9 @@ does (a tensor-wide scale over the received rows only). Its subclass
 kernels, hands the same rows on vLLM's `Standard` contract, as vLLM's DeepEP
 high-throughput receive does: inactive routes and padding rows become a
 sentinel expert `E`, called with `E + 1` experts and the layer's `expert_map`
-plus a `-1` entry for it. The `ExpertsSpec` reports the wires the layers
-read and that the routing weights are applied in finalize; the connector
-rejects any other.
+plus a `-1` entry for it. The `ExpertsSpec` reports the wire format the
+kernels take (FP8 block-128 when every layer takes block-FP8 input, as
+vLLM's DeepEP V2 quantizes before dispatch, else BF16).
 
 The FFN calls the kernel's steps (`FusedMoEKernelModularImpl._prepare`,
 `_fused_experts` with `output_alias`, `_finalize`, vLLM private API pinned to

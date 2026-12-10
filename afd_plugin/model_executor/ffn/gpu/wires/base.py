@@ -41,20 +41,17 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
 
-from afd_plugin.connectors.metadata import WEIGHTS_IN_FINALIZE, RoutedRows
+from afd_plugin.connectors.metadata import RoutedRows
 
 
 class AFDWorkerPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular, ABC):
     """An M2N wire format's receive on the FFN, as vLLM's prepare/finalize."""
 
-    # Name the FFN reports in the handshake (ExpertsSpec.wires).
+    # Name in the kernel descriptor and the log.
     wire: ClassVar[str]
     # The format vLLM pairs experts kernels by
     # (FusedMoEActivationFormat.is_superset).
     FORMAT: ClassVar[mk.FusedMoEActivationFormat]
-    # Where the top-k routing weights are applied. AFD's combine only sums
-    # the rows it receives, so every wire applies them in finalize.
-    weight_application: ClassVar[str] = WEIGHTS_IN_FINALIZE
 
     def __init__(self) -> None:
         super().__init__()

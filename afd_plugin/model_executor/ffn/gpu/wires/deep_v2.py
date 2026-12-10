@@ -40,7 +40,6 @@ from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
 
 from afd_plugin.connectors.metadata import (
     BF16_PAYLOAD_FORMAT,
-    DEEPEP_V2_WIRE,
     FP8_BLOCK128_PAYLOAD_FORMAT,
     FP8_BLOCK_SIZE,
     FP8_DTYPE,
@@ -84,15 +83,13 @@ def takes_fp8_wire(fused_experts: mk.FusedMoEExpertsModular) -> bool:
     )
 
 
-def payload_formats(kernels: list[mk.FusedMoEExpertsModular]) -> frozenset[str]:
-    """Wire formats every layer's kernel accepts.
-
-    BF16 always works (quantized on receive as vLLM's prepare step would).
-    FP8 needs every layer to take the FP8 wire's input as it arrives.
-    """
+def payload_format(kernels: list[mk.FusedMoEExpertsModular]) -> str:
+    """The wire format, as vLLM's DeepEP V2 picks its dispatch format: FP8
+    block-128 when every layer's kernel takes it as it arrives, else BF16
+    (quantized on receive as vLLM's prepare step would)."""
     if kernels and all(takes_fp8_wire(kernel) for kernel in kernels):
-        return frozenset({BF16_PAYLOAD_FORMAT, FP8_BLOCK128_PAYLOAD_FORMAT})
-    return frozenset({BF16_PAYLOAD_FORMAT})
+        return FP8_BLOCK128_PAYLOAD_FORMAT
+    return BF16_PAYLOAD_FORMAT
 
 
 def quantize_rows(
@@ -165,7 +162,7 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
     reads. The connector's lanes, buckets and combine stay outside.
     """
 
-    wire = DEEPEP_V2_WIRE
+    wire = "deepep_v2"
     FORMAT = mk.FusedMoEActivationFormat.PaddedStandard
 
     def __init__(
@@ -297,7 +294,7 @@ __all__ = [
     "COUNT_CONSUMING_EXPERTS",
     "DeepEPV2WorkerPrepareAndFinalize",
     "ReceiveBuffers",
-    "payload_formats",
+    "payload_format",
     "quantize_rows",
     "takes_fp8_block128_input",
     "takes_fp8_wire",
