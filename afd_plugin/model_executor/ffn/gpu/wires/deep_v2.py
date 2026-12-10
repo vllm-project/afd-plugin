@@ -95,7 +95,10 @@ def payload_format(kernels: list[mk.FusedMoEExpertsModular]) -> str:
 def quantize_rows(
     quant_config: FusedMoEQuantConfig, rows: RoutedRows
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """BF16 rows quantized for the kernel as vLLM's prepare step does.
+    """BF16 rows quantized for the kernel: vLLM's DeepEP V2 receive quantization
+    (``DeepEPV2PrepareAndFinalize._receiver``, copied: its module imports
+    ``deep_ep``), plus the transposed-scale and mx-alignment flags vLLM passes in
+    its prepare step.
 
     Rows past ``psum_recv_per_rank[-1]`` hold unspecified values, so a
     tensor-wide scale reduces over the live rows only, as
