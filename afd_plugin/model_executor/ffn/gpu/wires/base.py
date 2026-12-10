@@ -2,25 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The FFN half of an M2N wire format, as a vLLM prepare/finalize.
 
-vLLM pairs each experts kernel with the prepare/finalize of its all2all: the
-prepare step hands the kernel its rows, ids, scales and
-``ExpertTokensMetadata``; the finalize step weights and reduces the kernel's
-output. vLLM has one such class per all2all (DeepEP V2, NIXL EP, ...), and the
-pairing rule is the class's ``activation_format``.
-
-On an AFD FFN rank the connector has already received the rows
-(``RoutedRows``) and sends the output back itself, on its own lanes and in
-its own DBO order. What is left is what the rows mean to the kernel, and that
-is the wire format: one subclass of ``AFDWorkerPrepareAndFinalize`` per wire.
-The FFN runs each layer as vLLM's ``FusedMoEKernel`` of that class and the
-layer's vLLM experts kernel.
+vLLM pairs each experts kernel with the prepare/finalize of its all2all, by
+``activation_format``. On an AFD FFN rank the connector has already received
+the rows (``RoutedRows``) and sends the output back itself, on its own lanes
+and in its own DBO order. What is left is what the rows mean to the kernel,
+and that is the wire format: one subclass of ``AFDWorkerPrepareAndFinalize``
+per wire. The FFN runs each layer as vLLM's ``FusedMoEKernel`` of that class
+and the layer's vLLM experts kernel.
 
 The base is vLLM's local (no DP/EP) prepare/finalize: its ``finalize`` is
 the top-k weight-and-reduce into ``output``, and it has no dispatchers, rank
 capacity or index dtype of its own. Contract for subclasses:
 
-- ``prepare`` (overridden) reads the rows bound with ``receiving(rows)``. It ignores
-  ``a1``, ``topk_ids`` and ``topk_weights``: the FFN routes nothing itself.
+- ``prepare`` (overridden) reads the rows bound with ``receiving(rows)``. It
+  ignores ``a1``, ``topk_ids`` and ``topk_weights``: the FFN routes nothing.
   It never reads vLLM's forward context; the connector's bucket ladder sizes
   the rows.
 - ``finalize`` (vLLM's) writes ``output``, the rows the connector sends

@@ -366,15 +366,11 @@ class RoutedRows:
             an inactive route (expert on another rank). ``None`` for grouped
             rows that give ``expert_ends`` instead (``route_ids`` derives the
             ids).
-        topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
-            unweighted result (``K`` must be 1; the caller weights later).
+        topk_weights: ``[R, K]`` fp32 routing weights.
         psum_recv_per_rank: Token rows: device int32 prefix sum of the rows
             received per source, as vLLM's ``ExpertTokensMetadata`` carries
             it; rows ``[0, psum_recv_per_rank[-1])`` are live and later rows
             padding, whatever their ids say. ``None`` when every row is live.
-            Never read on the host.
-        expert_num_tokens: Optional ``[E_local]`` int32 device count of active
-            rows per slot, so kernels that count rows can skip that pass.
             Never read on the host.
         expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32 end
             row (exclusive) of each slot's group, DeepGEMM's prefix-sum
@@ -388,9 +384,8 @@ class RoutedRows:
     x: torch.Tensor
     x_scale: torch.Tensor | None
     topk_ids: torch.Tensor | None
-    topk_weights: torch.Tensor | None
+    topk_weights: torch.Tensor
     psum_recv_per_rank: torch.Tensor | None = None
-    expert_num_tokens: torch.Tensor | None = None
     expert_ends: torch.Tensor | None = None
     expert_input_alignment: int = 1
 
@@ -427,9 +422,10 @@ class RoutedRows:
         )
 
     def slot_counts(self) -> torch.Tensor | None:
-        """``[E_local]`` int32 active rows per slot on the device, if known."""
-        if self.expert_num_tokens is not None or self.expert_ends is None:
-            return self.expert_num_tokens
+        """``[E_local]`` int32 active rows per slot of grouped rows on the
+        device; ``None`` for token rows."""
+        if self.expert_ends is None:
+            return None
         return grouped_counts(self.expert_ends, self.expert_input_alignment)
 
 
@@ -437,8 +433,8 @@ LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
 """One MoE layer's experts on this FFN rank.
 
 ``experts(rows, out)`` writes ``out[r] = sum_k topk_weights[r, k] *
-expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k`` (weight 1 when
-``topk_weights`` is ``None``); inactive rows of ``out`` are undefined. Runs on
+expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k``; inactive rows
+of ``out`` are undefined. Runs on
 the caller's stream without host reads; CUDA-graph capturable once its
 workspaces are reserved.
 """

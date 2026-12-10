@@ -116,6 +116,8 @@ class CPUDeepGemm:
     def install(self, monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> None:
         """Stand in for DeepGEMM, its scale recipe and an SM90 device in
         ``module``, which imported them by name."""
+        from vllm.model_executor.layers.fused_moe.experts import deep_gemm_moe
+
         for name in (
             "m_grouped_fp8_gemm_nt_contiguous",
             "silu_mul_per_token_group_quant_fp8_colmajor",
@@ -129,6 +131,13 @@ class CPUDeepGemm:
             lambda: [self.alignment, self.alignment],
         )
         monkeypatch.setattr(module, "is_deep_gemm_e8m0_used", lambda: self.ue8m0)
+        # vLLM's own shape rule (``_valid_deep_gemm``) reads these by name.
+        monkeypatch.setattr(deep_gemm_moe, "has_deep_gemm", lambda: True)
+        monkeypatch.setattr(
+            deep_gemm_moe,
+            "get_mk_alignment_for_contiguous_layout",
+            lambda: [self.alignment, self.alignment],
+        )
         monkeypatch.setattr(
             module,
             "current_platform",

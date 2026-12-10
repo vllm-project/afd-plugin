@@ -49,8 +49,8 @@ from afd_plugin.connectors.metadata import (
 from afd_plugin.model_executor.ffn.gpu.expert_ids import globalize_topk_ids
 from afd_plugin.model_executor.ffn.gpu.wires.base import AFDWorkerPrepareAndFinalize
 
-# Kernels whose permute takes per-expert device counts instead of counting.
-COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
+# vLLM's DeepGEMM experts kernels.
+DEEP_GEMM_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
 
 
 def takes_fp8_block128_input(fused_experts: mk.FusedMoEExpertsModular) -> bool:
@@ -78,7 +78,7 @@ def takes_fp8_wire(fused_experts: mk.FusedMoEExpertsModular) -> bool:
     if fused_experts.quant_config.is_scale_transposed:
         return False
     return not (
-        isinstance(fused_experts, COUNT_CONSUMING_EXPERTS)
+        isinstance(fused_experts, DEEP_GEMM_EXPERTS)
         and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
     )
 
@@ -130,7 +130,7 @@ class ReceiveBuffers:
     """Device buffers every layer's prepare step shares.
 
     The layers run one at a time on the caller's stream, also across
-    micro-batches, and each layer's kernel consumes its ids and weights before
+    micro-batches, and each layer's kernel consumes its ids before
     the next layer's prepare, as with the workspaces.
     """
 
@@ -138,13 +138,11 @@ class ReceiveBuffers:
         self.max_rows = 0
         self.max_top_k = 0
         self.topk_ids: torch.Tensor | None = None
-        self.ones: torch.Tensor | None = None
 
     def reserve(self, max_rows: int, top_k: int, device: torch.device) -> None:
         """Allocate for ``max_rows`` rows of ``top_k``, before warm-up and
         graph capture, so captured graphs never allocate."""
         self.topk_ids = torch.empty(max_rows * top_k, dtype=torch.int32, device=device)
-        self.ones = torch.ones(max_rows * top_k, dtype=torch.float32, device=device)
         self.max_rows, self.max_top_k = max_rows, top_k
 
     def check(self, num_rows: int, top_k: int) -> None:
@@ -179,7 +177,6 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
         self.num_experts = num_experts
         self.buffers = buffers
         self._kernel_name = "?"
-        self._takes_expert_counts = False
         self._takes_fp8_input = False
 
     @property
@@ -200,7 +197,6 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
         once, before checking the pairing)."""
         assert isinstance(fused_experts, mk.FusedMoEExpertsModular)
         self._kernel_name = type(fused_experts).__name__
-        self._takes_expert_counts = isinstance(fused_experts, COUNT_CONSUMING_EXPERTS)
         self._takes_fp8_input = takes_fp8_block128_input(fused_experts)
 
     def prepare(
@@ -221,14 +217,6 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
         rows = self.bound_rows()
         num_rows, top_k = rows.num_rows, rows.top_k
         self.buffers.check(num_rows, top_k)
-        if rows.topk_weights is None and top_k != 1:
-            raise ValueError("unweighted rows must have one route each")
-        assert self.buffers.ones is not None
-        weights = (
-            rows.topk_weights
-            if rows.topk_weights is not None
-            else self.buffers.ones[:num_rows].view(num_rows, 1)
-        )
         if rows.x_scale is not None:
             if not self._takes_fp8_input:
                 raise ValueError(f"{self._kernel_name} takes no FP8 block-128 input")
@@ -247,7 +235,7 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
             x_scale,
             self._expert_tokens_meta(rows),
             self._global_ids(rows),
-            weights,
+            rows.topk_weights,
         )
 
     def _global_ids(self, rows: RoutedRows) -> torch.Tensor:
@@ -277,10 +265,10 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
         )
 
     def _expert_tokens_meta(self, rows: RoutedRows) -> mk.ExpertTokensMetadata | None:
-        """The received-row prefix sum of a token-major receive, and the
-        per-expert device counts of grouped rows for the kernels that read
-        them."""
-        counts = rows.slot_counts() if self._takes_expert_counts else None
+        """The received-row prefix sum of a token-major receive, or the
+        per-expert device counts of grouped rows, as vLLM's DeepEP V2 receive
+        passes them."""
+        counts = rows.slot_counts()
         if counts is None and rows.psum_recv_per_rank is None:
             return None
         return mk.ExpertTokensMetadata(
@@ -291,7 +279,7 @@ class DeepEPV2WorkerPrepareAndFinalize(AFDWorkerPrepareAndFinalize):
 
 
 __all__ = [
-    "COUNT_CONSUMING_EXPERTS",
+    "DEEP_GEMM_EXPERTS",
     "DeepEPV2WorkerPrepareAndFinalize",
     "ReceiveBuffers",
     "payload_format",

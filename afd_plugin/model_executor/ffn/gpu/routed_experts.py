@@ -44,6 +44,10 @@ from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+    _valid_deep_gemm,
+    _valid_deep_gemm_shape,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
@@ -81,7 +85,7 @@ from afd_plugin.connectors.metadata import (
 )
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
 from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
-    COUNT_CONSUMING_EXPERTS,
+    DEEP_GEMM_EXPERTS,
     DeepEPV2WorkerPrepareAndFinalize,
     ReceiveBuffers,
     payload_format,
@@ -110,10 +114,6 @@ STANDARD_EXPERTS: Final = frozenset(
         "flashinfer_cutlass_moe.FlashInferExperts",
     )
 )
-# TritonOrDeepGemmExperts runs Triton, not DeepGEMM, when the expert
-# intermediate size is at most this (vLLM v0.34.0 ``_valid_deep_gemm``,
-# skipped with E8M0 scales). The grouped path follows the same choice.
-_TRITON_MAX_INTERMEDIATE: Final = 512
 
 
 class _ReceivedRowsMoEConfig(FusedMoEConfig):
@@ -143,12 +143,9 @@ class _ReceivedRowsMoEConfig(FusedMoEConfig):
 class DecomposedRoutedExperts(RoutedExperts):
     """vLLM's ``RoutedExperts`` that accepts only a modular experts kernel.
 
-    Before the kernel is picked it sets ``FusedMoEConfig.require_decomposed_
-    backend``, so vLLM's oracle skips monolithic kernels (router fused in) and
-    an explicit monolithic ``--moe-backend`` fails before the weights load,
-    and, with ``--moe-backend auto``, makes the layer's activation format
-    ``PaddedStandard``, so the oracle skips ``Standard``-only kernels as it
-    does for native DeepEP V2 (``_ReceivedRowsMoEConfig``).
+    Sets ``FusedMoEConfig.require_decomposed_backend`` (an explicit monolithic
+    ``--moe-backend`` fails before the weights load) and the received-rows
+    config (``_ReceivedRowsMoEConfig``) before vLLM picks the kernel.
     """
 
     # Patch reason: vLLM has no setting that makes the MoE oracle return a
@@ -190,11 +187,6 @@ class DecomposedRoutedExperts(RoutedExperts):
         moe_config.require_decomposed_backend = True
         if type(moe_config) is FusedMoEConfig:
             moe_config.__class__ = _ReceivedRowsMoEConfig
-        elif not isinstance(moe_config, _ReceivedRowsMoEConfig):
-            raise RuntimeError(
-                f"{layer_name}: the routed-experts FFN needs vLLM's FusedMoEConfig, "
-                f"got {type(moe_config).__qualname__}"
-            )
         # ### PATCH END: modular experts kernels for received rows.
         super().__init__(
             layer_name,
@@ -326,20 +318,24 @@ def _reads_grouped_rows(
 ) -> bool:
     """The layer can run grouped rows on vLLM's grouped DeepGEMM in place:
     a DeepGEMM kernel class with block-128 FP8 weights and input, plain SiLU,
-    weight dimensions aligned to DeepGEMM's M alignment, and fp32 scales
-    (SM90; SM100's packed UE8M0 scales cannot take the folded routing
-    weight). ``TritonOrDeepGemmExperts`` qualifies only for the shapes where
-    vLLM itself would run DeepGEMM."""
-    if not isinstance(fused_experts, COUNT_CONSUMING_EXPERTS):
+    shapes vLLM's DeepGEMM takes, and fp32 scales (SM90; SM100's packed
+    UE8M0 scales cannot take the folded routing weight).
+    ``TritonOrDeepGemmExperts`` qualifies only where vLLM itself would run
+    DeepGEMM (``TritonOrDeepGemmExperts._select_experts_impl``)."""
+    if not isinstance(fused_experts, DEEP_GEMM_EXPERTS):
         return False
+    alignment = get_mk_alignment_for_contiguous_layout()[0]
+    _, hidden, intermediate = w2.shape
     if (
         isinstance(fused_experts, TritonOrDeepGemmExperts)
         and not is_deep_gemm_e8m0_used()
-        and w2.shape[2] <= _TRITON_MAX_INTERMEDIATE
     ):
-        return False
+        # vLLM private API (v0.34.0 and main), probed with one aligned block
+        # of rows: the receive pads every group to the alignment.
+        rows = torch.empty((alignment, hidden), dtype=FP8_DTYPE, device="meta")
+        if not _valid_deep_gemm(hidden_states=rows, w1=w1, w2=w2):
+            return False
     quant_config = fused_experts.quant_config
-    alignment = get_mk_alignment_for_contiguous_layout()[0]
     return (
         takes_fp8_block128_input(fused_experts)
         and activation == MoEActivation.SILU
@@ -352,10 +348,7 @@ def _reads_grouped_rows(
         and w2.dtype == FP8_DTYPE
         and w1.is_contiguous()
         and w2.is_contiguous()
-        and w1.shape[1] % alignment == 0
-        and w1.shape[2] % alignment == 0
-        and w2.shape[1] % alignment == 0
-        and w2.shape[2] % alignment == 0
+        and _valid_deep_gemm_shape(M=alignment, N=intermediate, K=hidden)
         and current_platform.is_device_capability_family(90)
         and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
     )
@@ -659,7 +652,6 @@ class FFNRoutedExperts:
             and layer.reads_grouped_rows
             and rows.expert_ends is not None
             and rows.expert_input_alignment == self._expert_alignment
-            and rows.topk_weights is not None
             # vLLM's activation kernel takes whole 128-row blocks; the
             # transport rounds its receive rows up to the group alignment.
             and rows.num_rows % FP8_BLOCK_SIZE == 0
@@ -687,7 +679,7 @@ class FFNRoutedExperts:
         ``rows.expert_ends``, as ``DeepGemmExperts.apply`` runs between its
         permute and gather. Alignment gaps and tail rows of ``out`` are not
         written."""
-        assert rows.expert_ends is not None and rows.topk_weights is not None
+        assert rows.expert_ends is not None
         x, x_scale = rows.x, rows.x_scale
         if x_scale is None:
             # BF16 wire: quantize as vLLM's prepare step would for DeepGEMM,

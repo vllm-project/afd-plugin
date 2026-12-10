@@ -1649,7 +1649,6 @@ def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
     assert rows.topk_weights.view(-1).tolist() == GROUPED_ROWS_WEIGHTS
     assert rows.expert_ends.tolist() == [2, 4, 7]
     assert rows.expert_input_alignment == GROUPED_ROWS_ALIGNMENT
-    assert rows.expert_num_tokens is None
     # Group ends bound the live rows; no token prefix sum.
     assert rows.psum_recv_per_rank is None
     assert tuple(out.shape) == (8, 4)
@@ -1696,7 +1695,6 @@ def test_ffn_experts_see_token_rows_with_the_transport_ids_and_weights(monkeypat
     assert rows.x_scale is None
     assert rows.topk_ids.tolist() == received.recv_topk_idx.tolist()
     assert rows.topk_weights.tolist() == received.recv_topk_weights.tolist()
-    assert rows.expert_num_tokens is None
     # vLLM's psum_recv_per_rank: its last element bounds the live rows.
     assert rows.psum_recv_per_rank is _TokenRowsLane.token_count
     assert tuple(out.shape) == (3, 4)

@@ -153,6 +153,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# 3: ``transport`` must match on every rank.
 # 4: the FFN reports an ExpertsSpec instead of expert tensors, and expert
 # groups are no longer padded to a negotiated alignment.
 # 5: ``receive_layout`` (token-major receive) must match on every rank.

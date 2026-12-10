@@ -337,7 +337,11 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
     ids=["no-routes", "grouped-top-k", "alignment"],
 )
 def test_routed_rows_reject_contradictory_layouts(kwargs, message):
-    fields = {"x": torch.zeros(4, 4), "x_scale": None, "topk_weights": None}
+    fields = {
+        "x": torch.zeros(4, 4),
+        "x_scale": None,
+        "topk_weights": torch.ones(4, 1),
+    }
 
     with pytest.raises(ValueError, match=message):
         RoutedRows(**fields, **kwargs)

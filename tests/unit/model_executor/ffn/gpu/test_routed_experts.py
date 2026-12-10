@@ -70,6 +70,9 @@ from tests.unit.fakes.deep_gemm import (  # noqa: E402
     CPUDeepGemm,
     group_row_ranges,
 )
+from tests.unit.fakes.expert_ids import (  # noqa: E402
+    globalize_topk_ids as fake_globalize_topk_ids,
+)
 from tests.unit.fakes.weights import (  # noqa: E402
     dequantize_fp8_block128,
     dequantize_fp8_rows,
@@ -201,6 +204,13 @@ def standard_experts_allowed(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def cpu_expert_ids(monkeypatch):
+    """The wire's global ids on CPU tensors: the Triton kernel's rule in
+    torch ops (the kernel itself is checked in ``tests/gpu``)."""
+    monkeypatch.setattr(deep_v2, "globalize_topk_ids", fake_globalize_topk_ids)
+
+
+@pytest.fixture(autouse=True)
 def workspace_manager():
     """vLLM's workspace manager on the CPU, as the FFN worker initializes it
     on its device; vLLM's CPU platform allocates workspaces directly."""
@@ -321,19 +331,17 @@ def _reference(rows, layer):
 
 
 @pytest.mark.parametrize(
-    ("topk_ids", "weighted"),
+    "topk_ids",
     [
         # Grouped (token, expert) rows: one route per row, a tail row inactive.
-        ([[0], [0], [2], [-1]], True),
-        # The same rows unweighted: the caller weights them later.
-        ([[0], [0], [2], [-1]], False),
+        [[0], [0], [2], [-1]],
         # Token rows: top-2 routes per row, some on other ranks.
-        ([[0, 2], [-1, 1], [1, -1], [-1, -1]], True),
+        [[0, 2], [-1, 1], [1, -1], [-1, -1]],
     ],
-    ids=["grouped", "grouped-unweighted", "token-top2"],
+    ids=["grouped", "token-top2"],
 )
 def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
-    cpu_experts, topk_ids, weighted
+    cpu_experts, topk_ids
 ):
     """``experts(rows, out)`` writes each row's routing-weighted sum over its
     active local experts; ``-1`` routes add nothing.
@@ -346,7 +354,7 @@ def test_layer_experts_return_the_weighted_sum_of_active_local_experts(
         x=torch.randn(ids.shape[0], HIDDEN),
         x_scale=None,
         topk_ids=ids,
-        topk_weights=torch.rand(ids.shape) if weighted else None,
+        topk_weights=torch.rand(ids.shape),
     )
     out = torch.full((ids.shape[0], HIDDEN), float("nan"))
 
@@ -360,8 +368,8 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
     cpu_experts,
 ):
     """Aligned grouped rows (ends only) on a kernel without a grouped path run
-    through ``apply`` with the implied slot ids; gaps and tail rows stay
-    inactive.
+    through ``apply`` with the implied slot ids and per-expert counts; gaps
+    and tail rows stay inactive.
 
     Why: ``RoutedRows`` must run on every modular kernel.
     """
@@ -384,6 +392,9 @@ def test_aligned_grouped_rows_fall_back_to_apply_on_kernels_without_a_grouped_pa
 
     active = (ids >= 0).view(-1)
     torch.testing.assert_close(out[active], _reference(explicit, layer)[active])
+    # As vLLM's expanded DeepEP V2 receive, every kernel gets the counts.
+    (call,) = layer.quant_method.moe_kernel.fused_experts.calls
+    assert call["expert_tokens_meta"].expert_num_tokens.tolist() == [2, 0, 2]
 
 
 # Four token rows of top-2 local slots; row 3 is past the received count, so
@@ -677,7 +688,7 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales():
         x=torch.zeros(num_rows, FP8_HIDDEN).to(FP8),
         x_scale=mn_major_scale,
         topk_ids=torch.tensor([[0], [1], [2], [-1]], dtype=torch.int32),
-        topk_weights=None,
+        topk_weights=torch.ones(num_rows, 1),
     )
 
     experts.layer(MOE_LAYER)(rows, torch.empty(num_rows, FP8_HIDDEN))
@@ -695,7 +706,7 @@ def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
         x=torch.randn(9, HIDDEN),
         x_scale=None,
         topk_ids=torch.zeros(9, 1, dtype=torch.int32),
-        topk_weights=None,
+        topk_weights=torch.ones(9, 1),
     )
 
     with pytest.raises(RuntimeError, match="reserve"):
@@ -743,11 +754,9 @@ def recorded_routed_experts(monkeypatch):
     return built
 
 
-def _moe_config(
-    *, deepep_v2=False, batched=False, moe_backend="auto", cls=FusedMoEConfig
-):
+def _moe_config(*, deepep_v2=False, batched=False, moe_backend="auto"):
     """vLLM's FusedMoEConfig with only what its activation format reads."""
-    config = object.__new__(cls)
+    config = object.__new__(FusedMoEConfig)
     config.require_decomposed_backend = False
     config.moe_backend = moe_backend
     config.moe_parallel_config = SimpleNamespace(
@@ -789,12 +798,11 @@ def test_every_routed_experts_built_meanwhile_asks_for_a_modular_kernel(
 @pytest.mark.parametrize(
     ("config_kwargs", "expected"),
     [
-        ({}, FusedMoEActivationFormat.PaddedStandard),
         ({"deepep_v2": True}, FusedMoEActivationFormat.PaddedStandard),
         ({"batched": True}, FusedMoEActivationFormat.BatchedExperts),
         ({"moe_backend": "marlin"}, FusedMoEActivationFormat.Standard),
     ],
-    ids=["standard", "deepep-v2", "batched", "explicit-backend"],
+    ids=["deepep-v2", "batched", "explicit-backend"],
 )
 def test_received_rows_turn_only_the_standard_format_into_padded_rows(
     recorded_routed_experts, config_kwargs, expected
@@ -809,23 +817,6 @@ def test_received_rows_turn_only_the_standard_format_into_padded_rows(
 
     assert config.activation_format == expected
     assert isinstance(config, FusedMoEConfig)
-
-
-def test_decomposed_routed_experts_rejects_another_moe_config_class(
-    recorded_routed_experts,
-):
-    """Why: a subclass of vLLM's FusedMoEConfig may compute the format its own
-    way; silently replacing its class would drop that."""
-
-    class OtherMoEConfig(FusedMoEConfig):
-        pass
-
-    with (
-        pytest.raises(RuntimeError, match="OtherMoEConfig"),
-        decomposed_routed_experts(),
-    ):
-        _build_routed_experts(_moe_config(cls=OtherMoEConfig))
-    assert recorded_routed_experts == []
 
 
 def test_decomposed_routed_experts_refuses_to_override_another_replacement(
@@ -1058,19 +1049,15 @@ def test_grouped_rows_use_the_agreed_alignment_whatever_deepgemm_was_left_at(
 
 
 @pytest.mark.parametrize(
-    ("ends", "num_rows", "alignment", "weighted"),
-    [
-        ([3, 3, 133], 192, 128, True),
-        ([3, 3, 67], 128, 64, True),
-        ([3, 3, 133], 256, 128, False),
-    ],
-    ids=["rows-not-whole-blocks", "other-alignment", "unweighted"],
+    ("ends", "num_rows", "alignment"),
+    [([3, 3, 133], 192, 128), ([3, 3, 67], 128, 64)],
+    ids=["rows-not-whole-blocks", "other-alignment"],
 )
 def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
-    deep_gemm, ends, num_rows, alignment, weighted
+    deep_gemm, ends, num_rows, alignment
 ):
     """Grouped rows the in-place path cannot take (rows not a multiple of 128,
-    another alignment, no weights) run through ``apply``.
+    another alignment) run through ``apply``.
 
     Why: they must still give the right output.
     """
@@ -1083,7 +1070,7 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
         x=x,
         x_scale=torch.ones(num_rows, FP8_HIDDEN // FP8_BLOCK),
         topk_ids=None,
-        topk_weights=weights if weighted else None,
+        topk_weights=weights,
         expert_ends=torch.tensor(ends, dtype=torch.int32),
         expert_input_alignment=alignment,
     )
@@ -1094,8 +1081,7 @@ def test_grouped_rows_fall_back_to_apply_when_the_grouped_gemm_cannot_take_them(
     assert deep_gemm.calls == []
     assert layer.quant_method.moe_kernel.fused_experts.calls == ["apply"]
     live = _live_mask(num_rows, ranges)
-    reference_weights = weights if weighted else torch.ones(num_rows, 1)
-    expected = _grouped_reference(layer, x.float(), reference_weights, ranges)
+    expected = _grouped_reference(layer, x.float(), weights, ranges)
     torch.testing.assert_close(out[live].float(), expected[live], rtol=2e-2, atol=2e-2)
 
 
