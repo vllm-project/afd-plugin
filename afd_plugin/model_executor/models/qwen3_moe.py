@@ -49,7 +49,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.model_utils import (
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
-    connector_routes_on_attention,
+    connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
 
@@ -106,7 +106,7 @@ def _validate_supported_config(
     # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
     # keeps the native gate built but unused.
     # validate_gpu_model_runner_v2_config requires the Attention-side gate.
-    routes_on_attention = connector_routes_on_attention(afd_config)
+    routes_on_attention = connector_requires_attention_topk_routing(afd_config)
     if afd_config.compute_gate_on_attention and not routes_on_attention:
         raise RuntimeError(
             "AFD Qwen3 MoE requires compute_gate_on_attention=false, except "
@@ -238,7 +238,10 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 if not afd_config.compute_gate_on_attention:
                     self.mlp.gate = None
                 # TP peers hold the same tokens; each sends only its slice.
-                if connector_routes_on_attention(afd_config) and self.mlp.tp_size > 1:
+                if (
+                    connector_requires_attention_topk_routing(afd_config)
+                    and self.mlp.tp_size > 1
+                ):
                     self.mlp.is_sequence_parallel = True
             else:
                 self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
@@ -410,7 +413,9 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
             role=self.afd_role,
             classify=partial(
                 _checkpoint_weight_roles,
-                routes_on_attention=connector_routes_on_attention(self.afd_config),
+                routes_on_attention=connector_requires_attention_topk_routing(
+                    self.afd_config
+                ),
             ),
         )
         # ### PATCH END: filter the checkpoint stream by AFD execution role.

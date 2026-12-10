@@ -34,7 +34,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.model_utils import (
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
-    connector_routes_on_attention,
+    connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
 
@@ -149,7 +149,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
             # vLLM's factory until restoring it; other Attention constructors
             # wait. Over DeepEP M2N, Attention keeps the gate, its routing
             # tables and the shared experts, and sends the routes.
-            routes_on_attention = connector_routes_on_attention(afd_config)
+            routes_on_attention = connector_requires_attention_topk_routing(afd_config)
             with _FACTORY_SWAP_LOCK:
                 native_factory = native.FusedMoEFactory
                 if native_factory is not fused_moe.FusedMoEFactory:
@@ -316,7 +316,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
         if native.current_platform.device_type != "cuda":
             raise RuntimeError("AFD DeepSeek-V4 supports CUDA only")
         connector = self.afd_config.connector
-        routes_on_attention = connector_routes_on_attention(self.afd_config)
+        routes_on_attention = connector_requires_attention_topk_routing(self.afd_config)
         if connector not in ("P2pNcclAFDConnector", *DEEPEP_M2N_CONNECTORS):
             raise RuntimeError(
                 "AFD DeepSeek-V4 requires the synchronous P2pNcclAFDConnector "
@@ -504,7 +504,9 @@ class AFDDeepseekV4ForCausalLM(
                 role=self.afd_role,
                 classify=partial(
                     _checkpoint_weight_roles,
-                    routes_on_attention=connector_routes_on_attention(self.afd_config),
+                    routes_on_attention=connector_requires_attention_topk_routing(
+                        self.afd_config
+                    ),
                 ),
             ),
         )

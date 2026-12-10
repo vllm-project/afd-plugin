@@ -29,7 +29,7 @@ from afd_plugin.model_executor.models.model_utils import (
     AFDModelHooks,
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
-    connector_routes_on_attention,
+    connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
 
@@ -100,7 +100,7 @@ class AFDQwen3_5RemoteExpertsMoE(  # noqa: N801
         # ### PATCH START: construct a remote-experts native MoE shell.
         nn.Module.__init__(self)
         afd_config = parse_afd_config(vllm_config, validate=False)
-        routes_on_attention = connector_routes_on_attention(afd_config)
+        routes_on_attention = connector_requires_attention_topk_routing(afd_config)
         config = vllm_config.model_config.hf_text_config
 
         self.tp_size = next_native.get_tensor_model_parallel_world_size()
@@ -469,7 +469,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
         if afd_config is None:
             raise RuntimeError("AFD Qwen conditional model requires AFD activation")
-        routes_on_attention = connector_routes_on_attention(afd_config)
+        routes_on_attention = connector_requires_attention_topk_routing(afd_config)
         if afd_config.compute_gate_on_attention != routes_on_attention:
             raise RuntimeError(
                 "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
@@ -551,7 +551,9 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
                 role=self.afd_role,
                 classify=partial(
                     _checkpoint_weight_roles,
-                    routes_on_attention=connector_routes_on_attention(self.afd_config),
+                    routes_on_attention=connector_requires_attention_topk_routing(
+                        self.afd_config
+                    ),
                 ),
             ),
         )

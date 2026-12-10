@@ -197,6 +197,16 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
+        # AFD pins DeepSeek-V4's sequence parallelism off, so every Attention
+        # TP rank would send all the tokens.
+        if parallel.tensor_parallel_size != 1 and any(
+            architecture.removeprefix("AFD") == "DeepseekV4ForCausalLM"
+            for architecture in architectures
+        ):
+            raise RuntimeError(
+                f"AFD DeepSeek-V4 with {afd_config.connector} requires "
+                "tensor_parallel_size=1"
+            )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (

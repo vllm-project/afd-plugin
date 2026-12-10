@@ -50,8 +50,8 @@ def reject_unsupported_features(
         raise RuntimeError(f"AFD {model_name} does not support LoRA")
 
 
-def connector_routes_on_attention(afd_config: AFDConfig) -> bool:
-    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
+def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
+    """Whether the connector (DeepEP M2N) needs Attention to send the top-k routes."""
     return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
