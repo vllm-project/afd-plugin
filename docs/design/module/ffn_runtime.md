@@ -324,6 +324,10 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
   in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
+  runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
+  kernel (`--moe-backend marlin`). `auto` picks Humming on Hopper, which has
+  not been run with DeepSeek-V4. No recipe or case runs it yet.
 
 ## Initialization and empty KV cache
 
@@ -580,7 +584,8 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`. Inactive
+- Otherwise: the token-major receive and the kernel's `apply`, which also
+  applies a layer's SwiGLU clamp (DeepSeek-V4's `swiglu_limit`). Inactive
   routes (`-1`) reach the kernel as an extra slot that an `[E_local + 1]`
   expert map sends to `-1`; Humming kernels instead get the `-1` ids with no
   expert map and the model's expert count, the size of their permute
@@ -590,9 +595,9 @@ For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
 weighted rows back; at the end of the step it calls
 `connector.synchronize_lanes()`. vLLM's MoE layer forward (router,
-all-to-all) never runs here. The FFN runs only routed experts: DeepSeek-V2
-and Qwen3.5/3.6 run dense layers and shared experts on Attention, and Qwen3
-MoE rejects models that have them.
+all-to-all) never runs here. The FFN runs only routed experts: DeepSeek-V2,
+Qwen3.5/3.6 and DeepSeek-V4 run dense layers and shared experts on
+Attention, and Qwen3 MoE rejects models that have them.
 
 ## Role-aware model loading
 

@@ -355,11 +355,22 @@ class AFDRemoteMoERunner(MoERunner):
         )
 
 
+# Native FusedMoEFactory arguments that build_expert() sets itself; callers
+# forwarding a native block's arguments drop them.
+BUILD_EXPERT_FIXED_ARGS = (
+    "quant_config",
+    "enable_eplb",
+    "num_redundant_experts",
+    "is_sequence_parallel",
+)
+
+
 def build_expert(
     vllm_config: VllmConfig,
     *,
     gate: nn.Module | None,
     shared_experts: nn.Module | None = None,
+    apply_routed_scale_to_output: bool = True,
     model_computes_router_logits: bool = False,
     **moe_kwargs: Any,
 ) -> MoERunner:
@@ -373,10 +384,13 @@ def build_expert(
     sets ``model_computes_router_logits`` and passes no gate: the runner
     routes from those logits. That needs ``compute_gate_on_attention`` and a
     connector whose runner routes on Attention. Pass the shared experts when
-    Attention runs them (DeepEP M2N). The configured connector's registration
-    names the runner class, imported here. This function fixes the arguments
-    that describe local experts: the runner registers like a native MoE layer
-    but allocates no expert weights and runs no expert kernel.
+    Attention runs them (DeepEP M2N). By default vLLM's runner scales the
+    combined routed output, as native DeepSeek-V2 does; a model whose router
+    scales the top-k weights passes ``apply_routed_scale_to_output=False``.
+    The configured connector's registration names the runner class, imported
+    here. This function fixes the arguments that describe local experts: the
+    runner registers like a native MoE layer but allocates no expert weights
+    and runs no expert kernel.
     """
     afd_config = parse_afd_config(vllm_config, validate=False)
     device_type = current_platform.device_type
@@ -428,9 +442,8 @@ def build_expert(
     ):
         raise ValueError("routed_scaling_factor must be finite")
     # A parameter-free container: no local quantized weights, transforms or
-    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. vLLM's runner
-    # scales the combined routed output, as native; the P2P runner returns the
-    # FFN output, which the FFN role has already scaled.
+    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. The P2P runner
+    # returns the FFN output, which the FFN role has already scaled.
     factory_kwargs: dict[str, Any] = {
         "gate": gate,
         "quant_config": None,
@@ -440,7 +453,7 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": True,
+        "apply_routed_scale_to_output": apply_routed_scale_to_output,
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,
@@ -466,6 +479,7 @@ def build_expert(
 
 
 __all__ = [
+    "BUILD_EXPERT_FIXED_ARGS",
     "AFDRemoteMoEMethod",
     "AFDRemoteMoERunner",
     "AFDRemoteRoutedExperts",

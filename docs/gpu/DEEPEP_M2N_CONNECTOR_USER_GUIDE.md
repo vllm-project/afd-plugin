@@ -32,6 +32,12 @@ Supported models:
   them, with replicated weights, on the token slice it dispatches.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
+- DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the
+  gate, including the hash layers' routing by token ID, and the shared
+  experts. On the FFN, set `--moe-backend marlin`, which runs V4-Flash's MXFP4
+  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which has
+  not been run with DeepSeek-V4). Attention warms up for minutes, so raise
+  `afd_process_group_timeout_s`. No recipe or E2E case runs it yet.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through
   `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
   at Attention TP1 and without DBO. Attention runs the dense MLP and the

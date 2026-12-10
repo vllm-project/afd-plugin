@@ -287,6 +287,23 @@ def test_routed_transport_preserves_runner_and_gate_policy(
         )
 
 
+@pytest.mark.parametrize(
+    "architecture", ["DeepseekV4ForCausalLM", "AFDDeepseekV4ForCausalLM"]
+)
+def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, architecture):
+    mrv2_config.additional_config["afd"].update(
+        connector="DeepEPM2NAFDConnector",
+        compute_gate_on_attention=True,
+        num_attention_ranks=4,
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    mrv2_config.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(RuntimeError, match="DeepSeek-V4 .* tensor_parallel_size=1"):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role="attention", device_type="cuda"
+        )
+
+
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize(
     "architecture, accepted",
@@ -312,6 +329,8 @@ def test_routed_transport_preserves_runner_and_gate_policy(
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"
         ),
+        pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
+        pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
     ],
 )
 def test_routed_transport_requires_model_that_routes_on_attention(

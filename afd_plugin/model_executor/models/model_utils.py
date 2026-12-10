@@ -12,7 +12,11 @@ from afd_plugin import (
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    DEEPEP_M2N_CONNECTORS,
+    parse_afd_config,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -20,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+    from afd_plugin.config import AFDConfig
     from afd_plugin.connectors.metadata import AFDExpertRoutingSpec
 
 
@@ -44,6 +49,11 @@ def reject_unsupported_features(
         raise RuntimeError(f"AFD {model_name} does not support speculative decoding")
     if "LoRA" in unsupported and vllm_config.lora_config is not None:
         raise RuntimeError(f"AFD {model_name} does not support LoRA")
+
+
+def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
+    """Whether the connector (DeepEP M2N) needs Attention to send the top-k routes."""
+    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def has_afd_model_registration(model_config: ModelConfig) -> bool:
@@ -172,19 +182,20 @@ class AFDModelHooks:
 class AFDRoutedExpertsModelHooks(AFDModelHooks):
     """Inner-model hooks for adapters that serve a routed-experts connector.
 
-    Only adapters whose MoE layers keep vLLM's ``RoutedExperts`` at
+    Adapters whose MoE layers keep vLLM's ``RoutedExperts`` at
     ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family, Qwen3 MoE
-    and Qwen3.5/3.6). Others do not expose the accessor, so a routed-experts
-    runner fails at the attribute lookup instead of walking a layer that has no
-    such module.
+    and Qwen3.5/3.6). CUDA DeepSeek V4 opts in too and overrides the lookup,
+    because its MoE block is ``layer.ffn``. Others do not expose the accessor,
+    so a routed-experts runner fails at the attribute lookup instead of walking
+    a layer that has no such module.
     """
 
     def get_routed_experts(self, layer_idx: int) -> RoutedExperts:
         """Return the vLLM module holding one MoE layer's local experts.
 
         Connectors that route on Attention run these experts themselves. The
-        FFN never applies ``routed_scaling_factor``: Attention's runner scales
-        the combined output.
+        FFN never applies ``routed_scaling_factor``: Attention does, on the
+        combined output, or in the router's top-k weights for DeepSeek V4.
         """
         return self.layers[layer_idx].mlp.experts.routed_experts
 

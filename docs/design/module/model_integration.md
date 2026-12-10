@@ -167,13 +167,13 @@ plain attribute instead of probing with `getattr`.
 | DeepSeek V2 family | Base, routed experts, router logits | Serves routed-experts connectors and GPU P2P with the gate on Attention. |
 | Qwen3 MoE, Qwen3.5/3.6 | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
 | Gemma 4 | Base, on the CausalLM | DeepEP M2N only; Attention keeps vLLM's inner model, and the FFN role is the experts-only shell, which serves the routed experts itself. |
-| CUDA DeepSeek V4 | Base | Rejects `compute_gate_on_attention` and keeps its MoE under `layer.ffn`. |
+| CUDA DeepSeek V4 | Base, routed experts | Gate on Attention only with DeepEP M2N. Its MoE sits under `layer.ffn`, so its inner model overrides `get_routed_experts`. |
 | Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
 
 Each adapter keeps only model-specific hooks (`get_experts_layer_indices`, a
-native `get_experts_routing_spec`, or a layer-specific
-`compute_experts_output`). NPU DSpark retains its own hook implementations and
-router payload.
+native `get_experts_routing_spec`, a layer-specific `compute_experts_output`,
+or CUDA V4's `get_routed_experts` for `layer.ffn`). NPU DSpark retains its own
+hook implementations and router payload.
 
 ## Implementation evidence
 
@@ -249,7 +249,7 @@ needed by the split execution.
 | Attention module and KV-facing computation | Constructed and executed. | Not constructed. |
 | MoE with `compute_gate_on_attention=false` | CUDA constructs the native MoE shell without a gate; its experts are a `FusedMoEFactory` runner without expert weights that sends the hidden states. NPU sends after post-Attention normalization. | Native gate and experts are constructed and executed from connector input. |
 | MoE with `compute_gate_on_attention=true`, CUDA P2P | CUDA keeps the native gate on the shell and passes it to the `FusedMoEFactory` runner, which applies it and sends the router logits with the hidden states. | Expert MLP is constructed and consumes transferred router logits or routed payloads without rerunning the gate. |
-| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, or Qwen3.5/3.6's full native block, whose gate and shared expert stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
+| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, or the full native block of Qwen3.5/3.6 or DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
 | Dense MLP, normal mode | Not constructed; output is sent after post-Attention normalization. | Constructed and executed from connector input. |
 | Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed and a dense-layer FFN compute request is rejected. |
 | Embedding, final norm, pipeline placeholders | Created according to the pinned pipeline-rank rules. | Same wrapper lifecycle rules; only role-required parameters are loaded. |
@@ -305,11 +305,20 @@ send/yield/receive
 ordering. mHC broadcast-weight finalization delegates to the native model on
 Attention; the FFN role skips it because it owns no mHC parameters.
 
-Role-aware weight filtering keeps layer `.ffn` parameters on FFN and all
-other layer-local and mHC head parameters on Attention; common non-layer paths
-remain available to both roles for the native loader lifecycle. The adapter is
-CUDA-only and requires synchronous `P2pNcclAFDConnector`,
-`compute_gate_on_attention=false`, and pipeline-parallel size 1. It rejects
+Over DeepEP M2N, Attention keeps the gate, including the hash table, and the
+shared experts: vLLM's runner routes the hash layers by token ID, its router
+scales the top-k weights as native, and the routes replace the token IDs in
+the send. Attention TP must be 1, because AFD keeps V4's sequence parallelism
+off. The FFN runs the routed experts as for any M2N model; see
+[routed-experts forward](ffn_runtime.md#routed-experts-forward).
+
+Role-aware weight filtering keeps layer `.ffn` parameters on FFN (over DeepEP
+M2N, the gate and the shared experts on both roles) and all other layer-local
+and mHC head parameters on Attention; common non-layer paths remain available
+to both roles for the native loader lifecycle. The adapter is CUDA-only and
+requires synchronous `P2pNcclAFDConnector` with
+`compute_gate_on_attention=false` or DeepEP M2N with
+`compute_gate_on_attention=true`, and pipeline-parallel size 1. It rejects
 LoRA and the `deep_gemm_mega_moe` backend, and the GPU validator rejects
 sequence-parallel MoE and EPLB. The P2P
 connector validates one-dimensional `torch.int32` input IDs and preallocates
