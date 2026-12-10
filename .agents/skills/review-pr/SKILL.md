@@ -1,6 +1,6 @@
 ---
 name: review-pr
-description: Independently review pull requests and local branches for vllm-project/afd-plugin against frozen snapshots, branch-local docs/design/module/ contracts, AGENTS.md patch and test rules, and targeted verification, returning a clear verdict and concise evidence-backed findings. Use for default, detailed, or repeat reviews and optional code-owner suggestions. Use run-e2e instead to execute E2E suites.
+description: Independently review pull requests and local branches for vllm-project/afd-plugin against frozen snapshots, branch-local docs/design/module/ contracts, AGENTS.md patch, test, and doc rules, and targeted verification, returning a clear verdict and concise evidence-backed findings. Use for default, detailed, or repeat reviews and optional code-owner suggestions. Use run-e2e instead to execute E2E suites.
 ---
 
 # Review AFD Plugin Pull Requests
@@ -26,8 +26,8 @@ missing tests that would not protect changed behavior.
 | Tier | Criteria | Merge effect |
 | --- | --- | --- |
 | **P0** | Security exposure, data corruption, unusable plugin/engine start, patch silently changing non-AFD upstream behavior. | Block merge. |
-| **P1** | Reachable runtime failure, wrong output, unproved GPU/NPU twin divergence, patch-contract violation breaking upgrade comparability, broken `normative` design invariant (`INDEX-INV-*`, `ENTRY-INV-*`, `CFG-INV-*`, `E2E-INV-*`), missing blocking evidence (perf claim, NPU claim, required model-addition piece). | Block merge until fixed or waived by an owner. |
-| **P2** | Concrete future failure mode, unenforced contract drift, missing test/doc update for changed behavior, stale `.agents/skills/**` instructions. | Non-blocking; do not inflate. |
+| **P1** | Reachable runtime failure, wrong output, unproved GPU/NPU twin divergence, patch-contract violation breaking upgrade comparability, broken `normative` design invariant (`INDEX-INV-*`, `ENTRY-INV-*`, `CFG-INV-*`, `E2E-INV-*`), missing or relabeled blocking evidence (perf, NPU, or hardware-qualification claim; required model-addition piece). | Block merge until fixed or waived by an owner. |
+| **P2** | Concrete future failure mode, unenforced contract drift, missing or stale test/doc update for changed behavior (including SSOT duplication or uncleaned obsolete docs), stale `.agents/skills/**` instructions. | Non-blocking; do not inflate. |
 
 Everything else is a question for the author, not a finding. Deduplicate by root
 cause even when it surfaces at several `path:line` sites.
@@ -152,12 +152,32 @@ Check these AFD-specific failure classes whenever applicable:
 
 ### 4. Review tests, docs, and special claims
 
-Apply [`AGENTS.md#test-conventions`](../../../AGENTS.md#test-conventions),
-[`docs/UT_MAINTENANCE.md`](../../../docs/UT_MAINTENANCE.md), and
-[`AGENTS.md#documentation-conventions`](../../../AGENTS.md#documentation-conventions):
-assert seams rather than private internals, keep shared fakes in
-`tests/unit/fakes/`, forbid substring assertions against `afd_plugin/**/*.py`,
-and check that docs/recipe/design updates land in the same PR.
+- **Tests** ([`AGENTS.md#test-conventions`](../../../AGENTS.md#test-conventions),
+  [`docs/UT_MAINTENANCE.md`](../../../docs/UT_MAINTENANCE.md)): assert seams
+  rather than private internals, keep shared fakes in `tests/unit/fakes/`, and
+  forbid substring assertions against `afd_plugin/**/*.py`.
+- **Documentation**
+  ([`AGENTS.md#documentation-conventions`](../../../AGENTS.md#documentation-conventions),
+  [`docs/README.md#source-of-truth`](../../../docs/README.md#source-of-truth)):
+  focus on semantic doc contracts that `check_docs.py` does not catch:
+  - **Same-PR coverage:** user-facing changes (config keys, env vars,
+    connectors, models, execution modes, recipes) and E2E gate changes update
+    the owning canonical docs (`docs/configuration.md`, `docs/support.md`,
+    connector/service guides, `recipe/` READMEs,
+    `docs/design/module/e2e_testing.md`, `tests/e2e/README.md`) in the same PR.
+  - **SSOT, no duplication:** new or edited guides link to canonical owners
+    instead of duplicating overlapping support matrices, version pins, or
+    env-var defaults.
+  - **Obsolete & stale cleanup:** removing a feature, flag, or backend deletes
+    its obsolete docs and temporary migration notes in the same PR; code
+    changes that invalidate prose, examples, file paths, symbol names, limits,
+    or skills fix or delete stale references across `docs/`, `recipe/`,
+    `tests/`, `csrc/`, `README.md`, and `.agents/skills/` rather than deferring
+    drift.
+  - **Qualification honesty:** keep configuration acceptance separate from
+    hardware qualification — never treat CPU unit tests as GPU/NPU hardware
+    support, and never relabel historical validation records (version, commit,
+    or hardware scope) for a newer target.
 
 Load [`references/evidence-checks.md`](references/evidence-checks.md) when the
 PR makes performance/accuracy claims or adds a model family.
