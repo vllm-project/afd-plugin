@@ -81,14 +81,14 @@ def _install_parallel_state(
 def test_native_pd_attention_roles_have_distinct_world_ranks(
     monkeypatch, role, local_tp_rank, world_rank
 ):
-    monkeypatch.setenv("AFD_NATIVE_A5_FLASH", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_FLASH", "1")
     _install_parallel_state(monkeypatch, tp_rank=local_tp_rank)
     config = AFDConfig(
         connector="CAMAsyncAFDConnector",
         async_dp=True,
         num_attention_ranks=4,
         num_ffn_ranks=4,
-        connector_extra_config={"native_pd_role": role},
+        connector_extra_config={"cam_v2_pd_role": role},
     )
 
     assert resolve_role_rank(_vllm_config(tp_size=2), config) == world_rank

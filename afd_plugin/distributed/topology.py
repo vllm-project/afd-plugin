@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from afd_plugin.config import AFDConfig
-from afd_plugin.distributed.native_pd import native_pd_placement
+from afd_plugin.distributed.cam_v2_pd import cam_v2_pd_placement
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -91,7 +91,7 @@ def resolve_role_rank(vllm_config: VllmConfig, config: AFDConfig) -> int:
         tp_rank = 0
 
     role_rank = (dp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
-    placement = native_pd_placement(vllm_config, config)
+    placement = cam_v2_pd_placement(vllm_config, config)
     if placement is not None:
         if not 0 <= role_rank < placement.local_ranks:
             raise ValueError(

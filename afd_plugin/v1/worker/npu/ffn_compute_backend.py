@@ -519,7 +519,7 @@ class MegaFFNServiceBackend:
         return dict(self._require_service().service_lifecycle())
 
 
-class NativeCAMComputeBackend:
+class CamV2ComputeBackend:
     """FULL_AFD's native executors behind one door.
 
     The backend owns the executor selection that used to live in the runner:
@@ -629,8 +629,8 @@ class NativeCAMComputeBackend:
         from afd_plugin.compat.npu.afd_async_mxfp_stack import (
             load_afd_async_ffn_extension,
         )
-        from afd_plugin.connectors.npu.async_cam_runtime.native_a5_session import (
-            NativeA5Session,
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
+            CamV2A5Session,
         )
         from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
             AfdAsyncMXFPExecutor,
@@ -644,7 +644,7 @@ class NativeCAMComputeBackend:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
             )
-        if isinstance(session, NativeA5Session) and session.device_layered:
+        if isinstance(session, CamV2A5Session) and session.device_layered:
             raise ValueError(
                 "The standalone Native AFD MXFP4 executor requires host-selected layers"
             )
@@ -784,7 +784,7 @@ def create_ffn_compute_backend(
     if backend == "mega_ffn":
         return MegaFFNServiceBackend(afd_config, device, requested_mode)
     if backend == "native":
-        return NativeCAMComputeBackend(afd_config, device, requested_mode)
+        return CamV2ComputeBackend(afd_config, device, requested_mode)
     raise ValueError(
         f"unknown ffn_compute_backend {backend!r}; expected 'native' or 'mega_ffn'"
     )

@@ -66,10 +66,10 @@ from afd_plugin.distributed import (
     create_hccl_process_group_options,
     init_afd_process_group,
 )
-from afd_plugin.distributed.native_pd import (
-    NATIVE_PD_ROLE_KEY,
-    NativePDRole,
-    parse_native_pd_role,
+from afd_plugin.distributed.cam_v2_pd import (
+    CAM_V2_PD_ROLE_KEY,
+    CamV2PDRole,
+    parse_cam_v2_pd_role,
 )
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
 
@@ -111,7 +111,7 @@ _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         ATTN_RANKS_PER_DP_CONFIG_KEY,
         "hccl_buffer_size",
         "registration_timeout_s",
-        NATIVE_PD_ROLE_KEY,
+        CAM_V2_PD_ROLE_KEY,
     },
 )
 
@@ -180,7 +180,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     dynamic_quant: int = 0
     attn_ranks_per_dp: int = 1
     hccl_buffer_size: int | None = None
-    native_pd_role: NativePDRole | None = None
+    cam_v2_pd_role: CamV2PDRole | None = None
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
 
     @classmethod
@@ -217,7 +217,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 raw.get("registration_timeout_s", DEFAULT_REGISTRATION_TIMEOUT_S),
                 field_name="registration_timeout_s",
             ),
-            native_pd_role=parse_native_pd_role(raw.get(NATIVE_PD_ROLE_KEY)),
+            cam_v2_pd_role=parse_cam_v2_pd_role(raw.get(CAM_V2_PD_ROLE_KEY)),
             hccl_buffer_size=coerce_optional_extra_positive_int(
                 raw.get("hccl_buffer_size"),
                 field_name="hccl_buffer_size",
@@ -237,8 +237,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             result["ffn_mega_moe"] = True
         if self.registration_timeout_s != DEFAULT_REGISTRATION_TIMEOUT_S:
             result["registration_timeout_s"] = self.registration_timeout_s
-        if self.native_pd_role is not None:
-            result[NATIVE_PD_ROLE_KEY] = self.native_pd_role
+        if self.cam_v2_pd_role is not None:
+            result[CAM_V2_PD_ROLE_KEY] = self.cam_v2_pd_role
         if self.hccl_buffer_size is not None:
             result["hccl_buffer_size"] = self.hccl_buffer_size
         return result
@@ -331,17 +331,17 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def _create_session(
         self, backend: CAMBackend, extra_info: AFDAsyncExtraInfo
     ) -> PushCAMSession | PullCAMSession | RegisteredBufferSession:
-        if extra_info.native_pd_role is not None:
+        if extra_info.cam_v2_pd_role is not None:
             if (
                 backend is not CAMBackend.REGISTERED_BUFFER
                 or self.activation_dtype != torch.bfloat16
             ):
                 raise ValueError(
-                    "Native A5 PA/DA requires the A5 registered BF16 connector"
+                    "CAM V2 PA/DA requires the A5 registered BF16 connector"
                 )
-            from .async_cam_runtime.native_a5_pd_session import NativeA5PDSession
+            from .async_cam_runtime.cam_v2_a5_pd_session import CamV2A5PDSession
 
-            return NativeA5PDSession(
+            return CamV2A5PDSession(
                 self.graph_startup,
                 self.topology,
                 self.hidden_size,
@@ -349,7 +349,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.max_num_batched_tokens // self.tp_size,
                 self.tp_size,
                 cam_receive_capacity(),
-                pd_role=extra_info.native_pd_role,
+                pd_role=extra_info.cam_v2_pd_role,
             )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:
@@ -444,7 +444,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self._session.initialize(f"npu:{self.local_rank}", self.group_name)
             self._session.await_registration(self.extra_info.registration_timeout_s)
             if self.world_rank < self.attn_size:
-                if self.extra_info.native_pd_role is not None:
+                if self.extra_info.cam_v2_pd_role is not None:
                     if self.graph_startup.requires_service_start:
                         self.graph_startup.wait_service_ready(
                             timeout_seconds=self.extra_info.registration_timeout_s,

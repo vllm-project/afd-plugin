@@ -909,7 +909,7 @@ def receiver_graph_worker(ffn_owners, monkeypatch):
     monkeypatch.setattr(
         runtime.torch.npu, "graph", lambda *args, **kwargs: nullcontext()
     )
-    native_type = backend_module().NativeCAMComputeBackend
+    native_type = backend_module().CamV2ComputeBackend
     backend = native_type.__new__(native_type)
     backend._layered_executor = lambda hidden, *args, **kwargs: hidden
     backend._mega_executor = None
@@ -1252,7 +1252,7 @@ def test_runner_drain_returns_completed_response_or_session_error(
     responses = []
     runner.connector.send_ffn_output = lambda output, context: responses.append(output)
     # The host executor emits a peer response; it does not simulate device compute.
-    native_type = backend_module().NativeCAMComputeBackend
+    native_type = backend_module().CamV2ComputeBackend
     backend = native_type.__new__(native_type)
     backend._mega_executor = lambda: runner.connector.send_ffn_output("response", None)
     backend._afd_async_executor = None

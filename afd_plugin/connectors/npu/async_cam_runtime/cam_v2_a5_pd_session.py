@@ -15,26 +15,26 @@ from afd_plugin.connectors.metadata import (
     AFDTransferContext,
     AFDTransferMetadata,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.native_a5_session import (
+from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
     EXPERT_ALIGNMENT,
-    NATIVE_ACTIVE_EXPERTS,
-    NATIVE_SOURCE_ROWS,
-    NATIVE_TIMEOUT_SECONDS,
-    NativeA5Session,
-    NativeAfdSourceMode,
-    NativeSlice,
-    NativeSource,
+    CAM_V2_ACTIVE_EXPERTS,
+    CAM_V2_SOURCE_ROWS,
+    CAM_V2_TIMEOUT_SECONDS,
+    CamV2A5Session,
+    CamV2SourceMode,
+    CamV2Slice,
+    CamV2Source,
     cam_logger,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import LayerRows
-from afd_plugin.distributed.native_pd import (
+from afd_plugin.distributed.cam_v2_pd import (
     DA_SOURCE_MASK,
     PA_SOURCE_MASK,
-    NativePDRole,
+    CamV2PDRole,
 )
 
 if TYPE_CHECKING:
-    from afd_plugin._C_ascend_native_afd import NativeAfdOwner
+    from afd_plugin._C_ascend import CamV2Owner
     from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
@@ -66,7 +66,7 @@ def _reference_capacity(source_rows: int, topk: int, ffn_ranks: int) -> int:
     return (numerator + denominator - 1) // denominator * EXPERT_ALIGNMENT
 
 
-class NativeA5PDSession(NativeA5Session):
+class CamV2A5PDSession(CamV2A5Session):
     """Run fixed PA and DA owners on the same eager connector stream."""
 
     signature_prefix = "native_a5_single_batch:pd_v1:"
@@ -81,14 +81,14 @@ class NativeA5PDSession(NativeA5Session):
         tp: int,
         backend_rows: int,
         *,
-        pd_role: NativePDRole,
+        pd_role: CamV2PDRole,
     ) -> None:
         super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
         self.pd_role = pd_role
-        self._trace_enabled = os.environ.get("AFD_NATIVE_A5_PD_TRACE") == "1"
-        self.device_layered = os.environ.get("AFD_NATIVE_A5_DEVICE_LAYERED") == "1"
+        self._trace_enabled = os.environ.get("AFD_CAM_V2_A5_PD_TRACE") == "1"
+        self.device_layered = os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYERED") == "1"
         self.pa_round_tokens = int(
-            os.environ.get("AFD_NATIVE_A5_PA_ROUND_TOKENS", str(NATIVE_SOURCE_ROWS))
+            os.environ.get("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(CAM_V2_SOURCE_ROWS))
         )
         minimum_rows = topk * EXPERT_ALIGNMENT
         default_rows = min(
@@ -98,8 +98,8 @@ class NativeA5PDSession(NativeA5Session):
                 _reference_capacity(self.pa_round_tokens, topk, topology.ffn_size),
             ),
         )
-        self.pa_rows = int(os.environ.get("AFD_NATIVE_A5_PA_QALLOC", str(default_rows)))
-        if not 1 <= self.pa_round_tokens <= NATIVE_SOURCE_ROWS:
+        self.pa_rows = int(os.environ.get("AFD_CAM_V2_A5_PA_QALLOC", str(default_rows)))
+        if not 1 <= self.pa_round_tokens <= CAM_V2_SOURCE_ROWS:
             raise ValueError(
                 "PA round tokens must be in the configured Native source window"
             )
@@ -112,9 +112,9 @@ class NativeA5PDSession(NativeA5Session):
                 "and the eager FFN budget"
             )
         self._pa_span = (
-            NATIVE_SOURCE_ROWS + self.pa_round_tokens - 1
+            CAM_V2_SOURCE_ROWS + self.pa_round_tokens - 1
         ) // self.pa_round_tokens
-        self._owners: dict[str, NativeAfdOwner] = {}
+        self._owners: dict[str, CamV2Owner] = {}
         self._pa_shadow_written = False
         self._arenas: dict[str, dict[str, torch.Tensor]] = {}
         self._pa_selection: tuple[int, torch.Tensor] | None = None
@@ -128,13 +128,13 @@ class NativeA5PDSession(NativeA5Session):
 
     def initialize(self, device: str, group_name: str) -> None:
         if self.startup.mode != "eager":
-            raise ValueError("Native A5 PD requires eager execution")
-        from afd_plugin import _C_ascend_native_afd
+            raise ValueError("CAM V2 PD requires eager execution")
+        from afd_plugin import _C_ascend
 
-        provider = os.environ.get("AFD_NATIVE_CUST_OPAPI_LIB_PATH", "")
+        provider = os.environ.get("AFD_CAM_V2_OPAPI_LIB_PATH", "")
         if not os.path.isfile(provider):
             raise RuntimeError(
-                "AFD_NATIVE_CUST_OPAPI_LIB_PATH must point "
+                "AFD_CAM_V2_OPAPI_LIB_PATH must point "
                 "to the native-only PD provider"
             )
         self.device = torch.device(device)
@@ -144,7 +144,7 @@ class NativeA5PDSession(NativeA5Session):
         self.store = self.startup._store
         if self.store is None or not self.startup.layer_ids:
             raise RuntimeError(
-                "Native A5 PD requires a negotiated store and layer table"
+                "CAM V2 PD requires a negotiated store and layer table"
             )
         self.layers = self.startup.layer_ids
         self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
@@ -155,13 +155,13 @@ class NativeA5PDSession(NativeA5Session):
             (_PA, 1, True, PA_SOURCE_MASK),
             (_DA, 2, False, 0),
         ):
-            owner = _C_ascend_native_afd.NativeAfdOwner.create(
+            owner = _C_ascend.CamV2Owner.create(
                 self.store,
                 f"flash-pd-{self.startup.session_epoch}-{path}",
                 t.world_rank,
                 t.world_size,
                 False,
-                NATIVE_TIMEOUT_SECONDS,
+                CAM_V2_TIMEOUT_SECONDS,
                 False,
                 windows,
                 1,
@@ -171,13 +171,13 @@ class NativeA5PDSession(NativeA5Session):
             self._owners[path] = owner
             owner.wait_peer_ready(self.store)
             audit = owner.audit()
-            if audit["network_layer"] != 1 or audit["capacity"] != NATIVE_SOURCE_ROWS:
-                raise RuntimeError(f"Native A5 PD owner geometry mismatch: {audit}")
+            if audit["network_layer"] != 1 or audit["capacity"] != CAM_V2_SOURCE_ROWS:
+                raise RuntimeError(f"CAM V2 PD owner geometry mismatch: {audit}")
             self._arenas[path] = owner.tensors(slot=0)
             if path == _DA and self.da_dual_enabled:
                 self._bind_da_arenas(owner, self._arenas[path], audit)
             cam_logger.info(
-                "Native A5 PD transport registered path=%s role=%s rank=%d "
+                "CAM V2 PD transport registered path=%s role=%s rank=%d "
                 "physical_device=%d network_layer=%d",
                 path,
                 self.pd_role,
@@ -190,7 +190,7 @@ class NativeA5PDSession(NativeA5Session):
             pa["buffer"].data_ptr() == da["buffer"].data_ptr()
             or pa["workspace"].data_ptr() == da["workspace"].data_ptr()
         ):
-            raise RuntimeError("Native A5 PD owners overlap")
+            raise RuntimeError("CAM V2 PD owners overlap")
         active = _PA if self.pd_role == "pa" else _DA
         self.owner, self.arena = self._owners[active], self._arenas[active]
         self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
@@ -203,7 +203,7 @@ class NativeA5PDSession(NativeA5Session):
         for path, owner in self._owners.items():
             if status := owner.last_error():
                 raise RuntimeError(
-                    f"Native A5 PD {path} failed with device status {status}"
+                    f"CAM V2 PD {path} failed with device status {status}"
                 )
 
     def dispatch(
@@ -217,17 +217,17 @@ class NativeA5PDSession(NativeA5Session):
         if self.pd_role == "da":
             super().dispatch(context, x, indices, weights, valid_rows)
             return
-        if self.pd_role != "pa" or self._native_pending is not None:
-            raise RuntimeError("Native A5 PD cannot dispatch this PA source invocation")
+        if self.pd_role != "pa" or self._cam_v2_pending is not None:
+            raise RuntimeError("CAM V2 PD cannot dispatch this PA source invocation")
         rows = x.size(0)
         if (
             x.shape != (rows, self.hidden)
             or x.dtype != torch.bfloat16
             or not 0 <= valid_rows <= rows <= self.capacity
         ):
-            raise ValueError("Invalid Native A5 PA activation matrix or source extent")
+            raise ValueError("Invalid CAM V2 PA activation matrix or source extent")
         if indices.shape != (rows, self.topk) or weights.shape != indices.shape:
-            raise ValueError("Native A5 PA routes must match the source rows")
+            raise ValueError("CAM V2 PA routes must match the source rows")
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
             self.stream.wait_stream(current)
@@ -235,7 +235,7 @@ class NativeA5PDSession(NativeA5Session):
             if valid_rows:
                 x_input = x[:valid_rows].contiguous()
                 active = indices[:valid_rows]
-                topk = torch.where(active >= 0, active + NATIVE_ACTIVE_EXPERTS, active)
+                topk = torch.where(active >= 0, active + CAM_V2_ACTIVE_EXPERTS, active)
                 weights = weights[:valid_rows].contiguous()
             else:
                 x_input = x.new_zeros((1, self.hidden))
@@ -260,17 +260,17 @@ class NativeA5PDSession(NativeA5Session):
                 self.layer_slot[context.metadata.layer_idx],
                 self.pa_round_tokens,
             )
-            self._native_pending = NativeSource(
+            self._cam_v2_pending = CamV2Source(
                 context, x_input, topk, weights, scratch, generation, valid_rows, rows
             )
             self.sequence += 1
 
-    def _trace_source(self, path: str, pending: NativeSource) -> None:
+    def _trace_source(self, path: str, pending: CamV2Source) -> None:
         if self._trace_enabled:
-            quantum = self.pa_round_tokens if path == _PA else NATIVE_SOURCE_ROWS
+            quantum = self.pa_round_tokens if path == _PA else CAM_V2_SOURCE_ROWS
             rounds = 1 + max(0, pending.logical_rows - 1) // quantum
             cam_logger.info(
-                "Native A5 PD trace source_done role=%s rank=%d generation=%d "
+                "CAM V2 PD trace source_done role=%s rank=%d generation=%d "
                 "rows=%d rounds=%d at_ns=%d",
                 path,
                 self.topology.world_rank,
@@ -286,13 +286,13 @@ class NativeA5PDSession(NativeA5Session):
             output = super().combine(stage, context)
             self._trace_source(_DA, da_source)
             return output
-        pending = self._native_pending
+        pending = self._cam_v2_pending
         if (
             pending is None
             or pending.context.metadata.stage_idx != stage
             or (context is not None and pending.context is not context)
         ):
-            raise RuntimeError("Native A5 PD return has no matching PA source batch")
+            raise RuntimeError("CAM V2 PD return has no matching PA source batch")
         t, a = self.topology, self.arena
         with torch.npu.stream(self.stream):
             values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
@@ -315,12 +315,12 @@ class NativeA5PDSession(NativeA5Session):
                 output[: pending.logical_rows].copy_(values[: pending.logical_rows])
             self.stream.synchronize()
             self._check_owner()
-            self._native_pending = None
+            self._cam_v2_pending = None
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
             current.wait_stream(self.stream)
         self._trace_source(_PA, pending)
-        shadow = os.environ.get("AFD_NATIVE_PD_SHADOW_DIR")
+        shadow = os.environ.get("AFD_CAM_V2_PD_SHADOW_DIR")
         if (
             shadow
             and not self._pa_shadow_written
@@ -352,8 +352,8 @@ class NativeA5PDSession(NativeA5Session):
             if path == _DA:
                 mask = self._da_mask(mask)
             a = self._arenas[path]
-            observation = self.ops.afd_native_ffn_poll(a["control"], t.world_size)
-            picked, model_layer = self.ops.afd_native_ffn_scheduler_layered(
+            observation = self.ops.afd_ffn_poll_v2(a["control"], t.world_size)
+            picked, model_layer = self.ops.afd_ffn_scheduler_layered_v2(
                 a["control"],
                 a["workspace"],
                 observation,
@@ -367,7 +367,7 @@ class NativeA5PDSession(NativeA5Session):
             if status == 1:
                 if generation <= 0 or selected == 0 or selected & ~mask:
                     raise RuntimeError(
-                        f"Native A5 PD {path} returned invalid source membership"
+                        f"CAM V2 PD {path} returned invalid source membership"
                     )
                 if path == _PA:
                     # The PA layer stays frozen across pieces. Keep a device
@@ -382,15 +382,15 @@ class NativeA5PDSession(NativeA5Session):
                 )
             if status not in (0, -2):
                 raise RuntimeError(
-                    f"Native A5 PD {path} scheduler returned status {status}"
+                    f"CAM V2 PD {path} scheduler returned status {status}"
                 )
         return None
 
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
         if self.pd_role != "shared_ffn" or self.current_slice is not None:
-            raise RuntimeError("Native A5 PD receive requires an idle shared FFN slice")
+            raise RuntimeError("CAM V2 PD receive requires an idle shared FFN slice")
         t = self.topology
-        deadline = monotonic() + NATIVE_TIMEOUT_SECONDS
+        deadline = monotonic() + CAM_V2_TIMEOUT_SECONDS
         with torch.npu.stream(self.stream):
             while True:
                 self.startup.check_failure()
@@ -401,7 +401,7 @@ class NativeA5PDSession(NativeA5Session):
                     return None
                 if monotonic() >= deadline:
                     raise TimeoutError(
-                        "Native A5 PD timed out waiting for either Attention role"
+                        "CAM V2 PD timed out waiting for either Attention role"
                     )
             path, generation, index, members = selection
             a = self._arenas[path]
@@ -431,7 +431,7 @@ class NativeA5PDSession(NativeA5Session):
                         t.world_rank,
                         self.pa_rows,
                         False,
-                        NativeAfdSourceMode.PREFILL,
+                        CamV2SourceMode.PREFILL,
                     )
                 )
                 active_generation, _, phase = _control_view(
@@ -439,7 +439,7 @@ class NativeA5PDSession(NativeA5Session):
                 ).tolist()
                 if (active_generation, phase) != (generation, _MATERIALIZED):
                     raise RuntimeError(
-                        f"Native A5 PD PA DR failed to materialize "
+                        f"CAM V2 PD PA DR failed to materialize "
                         f"generation {generation}"
                     )
                 rows = int(
@@ -457,7 +457,7 @@ class NativeA5PDSession(NativeA5Session):
                         t.world_rank,
                         self.qalloc,
                         False,
-                        NativeAfdSourceMode.DECODE,
+                        CamV2SourceMode.DECODE,
                     )
                 )
                 ends = (
@@ -470,11 +470,11 @@ class NativeA5PDSession(NativeA5Session):
             self._check_owner()
             if not 0 <= rows <= row_budget:
                 raise RuntimeError(
-                    f"Native A5 PD {path} returned an invalid physical row extent"
+                    f"CAM V2 PD {path} returned an invalid physical row extent"
                 )
             if self.device_layered:
                 layer = -1
-                state = NativeSlice(
+                state = CamV2Slice(
                     generation,
                     0,
                     (),
@@ -488,7 +488,7 @@ class NativeA5PDSession(NativeA5Session):
             else:
                 layer = self.layers[int(index.item())]
                 grouped = (LayerRows(layer, 0, tuple(groups.tolist())),) if rows else ()
-                state = NativeSlice(
+                state = CamV2Slice(
                     generation, 0, grouped, rank_prefix, weights, metadata
                 )
             self._slice_path = path
@@ -502,13 +502,13 @@ class NativeA5PDSession(NativeA5Session):
         path = self._slice_path
         if (
             context is not self.current_slice
-            or not isinstance(state, NativeSlice)
+            or not isinstance(state, CamV2Slice)
             or path not in (_PA, _DA)
         ):
-            raise RuntimeError("Native A5 PD CS has no matching frozen slice")
+            raise RuntimeError("CAM V2 PD CS has no matching frozen slice")
         rows = context.metadata.total_tokens
         if result.shape != (rows, self.hidden) or result.dtype != torch.bfloat16:
-            raise ValueError("Expected BF16 rows for the Native A5 PD return")
+            raise ValueError("Expected BF16 rows for the CAM V2 PD return")
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
             self.stream.wait_stream(current)
@@ -551,7 +551,7 @@ class NativeA5PDSession(NativeA5Session):
             )
             if path == _PA:
                 self.comm_ops.afd_async_combine_send_arch35_v2(
-                    *args, NativeAfdSourceMode.PREFILL
+                    *args, CamV2SourceMode.PREFILL
                 )
                 active_generation, _, phase = _control_view(
                     a["workspace"], _ACTIVE, 24, torch.int64
@@ -561,7 +561,7 @@ class NativeA5PDSession(NativeA5Session):
                     _NEXT_PIECE,
                 ):
                     raise RuntimeError(
-                        f"Native A5 PD PA CS failed to commit "
+                        f"CAM V2 PD PA CS failed to commit "
                         f"generation {state.transaction}"
                     )
                 trace_final = phase == _RETIRED
@@ -569,14 +569,14 @@ class NativeA5PDSession(NativeA5Session):
                     self._pa_selection = None
             else:
                 self.comm_ops.afd_async_combine_send_arch35_v2(
-                    *args, NativeAfdSourceMode.DECODE
+                    *args, CamV2SourceMode.DECODE
                 )
             self.stream.synchronize()
             self._check_owner()
         if path == _DA and state.da_members and self.da_dual_trace:
             assert state.device_layer_index is not None
             cam_logger.info(
-                "Native A5 DA ffn_done rank=%d layer_slot=%d "
+                "CAM V2 DA ffn_done rank=%d layer_slot=%d "
                 "selected=%s rows=%d at_ns=%d",
                 self.topology.world_rank,
                 state.device_layer_index.item(),
@@ -590,7 +590,7 @@ class NativeA5PDSession(NativeA5Session):
             and not (path == _DA and self.da_dual_enabled)
         ):
             cam_logger.info(
-                "Native A5 PD trace ffn_done role=%s rank=%d "
+                "CAM V2 PD trace ffn_done role=%s rank=%d "
                 "sources=%s rows=%d at_ns=%d",
                 path,
                 t.world_rank,
@@ -609,7 +609,7 @@ class NativeA5PDSession(NativeA5Session):
     def finish_receiver(self) -> None:
         if self._pa_selection is not None:
             raise RuntimeError(
-                "Outstanding PA pieces during Native A5 PD receiver shutdown"
+                "Outstanding PA pieces during CAM V2 PD receiver shutdown"
             )
         super().finish_receiver()
 
@@ -621,7 +621,7 @@ class NativeA5PDSession(NativeA5Session):
             or self.current_slice is not None
             or self._pa_selection is not None
         ):
-            raise RuntimeError("Outstanding Native A5 PD transaction during shutdown")
+            raise RuntimeError("Outstanding CAM V2 PD transaction during shutdown")
         t = self.topology
         if initialized and t.world_rank < t.attn_size:
             self.stream.synchronize()
@@ -633,7 +633,7 @@ class NativeA5PDSession(NativeA5Session):
                 )
             )
         elif initialized and not self.receiver_finished:
-            raise RuntimeError("Native A5 PD receiver must exit before owner shutdown")
+            raise RuntimeError("CAM V2 PD receiver must exit before owner shutdown")
         for arena in self._da_arenas:
             arena.clear()
         self._da_arenas = ()
@@ -645,4 +645,4 @@ class NativeA5PDSession(NativeA5Session):
                 owner.close(self.store)
                 del self._owners[path]
         self.owner = None
-        cam_logger.info("Native A5 PD both owners released rank=%d", t.world_rank)
+        cam_logger.info("CAM V2 PD both owners released rank=%d", t.world_rank)

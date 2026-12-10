@@ -25,7 +25,7 @@ from afd_plugin.connectors.npu.async_cam_runtime import AFD_ASYNC_LAYER_INDEX
 from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
 from afd_plugin.v1.worker.npu.ffn_compute_backend import (
     MegaFFNServiceBackend,
-    NativeCAMComputeBackend,
+    CamV2ComputeBackend,
 )
 from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
 
@@ -45,7 +45,7 @@ def snapshot(runner) -> dict:
             # The persistent service backend exposes the layer set directly.
             execution = "mega_ffn"
             executor = backend
-        elif isinstance(backend, NativeCAMComputeBackend):
+        elif isinstance(backend, CamV2ComputeBackend):
             executor = backend._mega_executor or backend._layered_executor
             if executor is not None:
                 execution = (
