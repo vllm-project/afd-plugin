@@ -613,11 +613,10 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`. Inactive
-  routes (`-1`) reach the kernel as an extra slot that an `[E_local + 1]`
-  expert map sends to `-1`; Humming kernels instead get the `-1` ids with no
-  expert map and the model's expert count, the size of their permute
-  scratch.
+- Otherwise: the token-major receive and the kernel's steps, with the ids,
+  expert map and expert count of the layer's wire (above). Humming kernels
+  read the `deepep_v2` wire like any padded-row kernel: the model's expert
+  count is the size of their permute scratch, so they need no special case.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
