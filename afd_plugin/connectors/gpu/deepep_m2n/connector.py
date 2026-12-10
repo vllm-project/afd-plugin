@@ -161,12 +161,10 @@ logger = init_logger(__name__)
 # for the expert-major receive layout.
 # 7: the receive layout comes from the agreed ``expert_alignment``, not
 # from ``receive_layout``.
-# 8: the FFN runs each layer as vLLM's FusedMoEKernel on global expert ids;
-# ``ExpertsSpec.fp8_use_ue8m0`` (vLLM's FP8 scale rounding on the FFN)
-# replaces ``fp8_scale_pow2``.
-# 9: the wire format is the one ``ExpertsSpec.payload_format`` the FFN
-# reports (no ``payload_format`` option).
-PROTOCOL_VERSION = "deepep_m2n/9"
+# 8: the FFN runs each layer as vLLM's FusedMoEKernel on global expert ids and
+# reports the one ``payload_format`` it takes (``fp8_use_ue8m0`` replaces
+# ``fp8_scale_pow2``); the ``payload_format`` option is gone.
+PROTOCOL_VERSION = "deepep_m2n/8"
 # Removed option: the wire format follows the FFN's experts kernels.
 DEPRECATED_PAYLOAD_FORMAT_OPTION = "payload_format"
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
