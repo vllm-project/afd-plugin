@@ -390,6 +390,17 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         return self._session.has_pending_attention
 
     @property
+    def allows_overlapping_attention_windows(self) -> bool:
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
+            CamV2A5Session,
+        )
+
+        return (
+            isinstance(self._session, CamV2A5Session)
+            and self._session.source_uses_da_windows
+        )
+
+    @property
     def is_initialized(self) -> bool:
         """Return whether the CAM HCCL group and operator buffers are ready."""
         return self._initialized

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Fixed 2PA + 2DA + 4F placement for the CAM V2 Flash eager path."""
+"""Role placement for the CAM V2 Flash eager path."""
 
 from __future__ import annotations
 
@@ -17,9 +17,7 @@ CamV2PDRole = Literal["pa", "da", "shared_ffn"]
 CAM_V2_PD_ROLE_KEY: Final = "cam_v2_pd_role"
 PA_SOURCE_MASK: Final = 0b0011
 DA_SOURCE_MASK: Final = 0b1100
-_PA_RANKS: Final = 2
-_DA_RANKS: Final = 2
-_FFN_RANKS: Final = 4
+DA_WINDOW_TOKENS: Final = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +41,41 @@ def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     )
 
 
+def cam_v2_role_windows_enabled() -> bool:
+    return os.environ.get("AFD_CAM_V2_A5_ROLE_WINDOWS") == "1"
+
+
+def cam_v2_independent_pa_sources(attention_ranks: int) -> bool:
+    mode = os.environ.get("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", "dp1")
+    if mode == "dp1":
+        return False
+    if mode != "dp2_tp1":
+        raise ValueError(f"Invalid CAM V2 PD Attention layout {mode!r}")
+    if not cam_v2_role_windows_enabled() or cam_v2_role_source_masks(attention_ranks) != (
+        PA_SOURCE_MASK, DA_SOURCE_MASK
+    ):
+        raise ValueError("CAM V2 DP2/TP1 requires compact 2PA+2DA+4F placement")
+    return True
+
+
+def cam_v2_role_source_masks(attention_ranks: int) -> tuple[int, int]:
+    """Global A-rank masks used consistently by placement, owner and poll."""
+    mode = os.environ.get("AFD_CAM_V2_A5_PD_TOPOLOGY", "mixed")
+    if attention_ranks not in (2, 4):
+        raise ValueError("CAM V2 requires 2A2F or 4A4F")
+    if not cam_v2_role_windows_enabled() and (mode != "mixed" or attention_ranks != 4):
+        raise ValueError("Single-role and four-card PD require CAM V2 role windows")
+    all_sources = (1 << attention_ranks) - 1
+    if mode == "pa":
+        return all_sources, 0
+    if mode == "da":
+        return 0, all_sources
+    if mode == "mixed":
+        pa_sources = (1 << (attention_ranks // 2)) - 1
+        return pa_sources, all_sources ^ pa_sources
+    raise ValueError(f"Invalid CAM V2 PD topology {mode!r}")
+
+
 def cam_v2_pd_placement(
     vllm_config: VllmConfig, afd_config: AFDConfig
 ) -> CamV2PDPlacement | None:
@@ -58,13 +91,15 @@ def cam_v2_pd_placement(
         or not afd_config.async_dp
     ):
         raise ValueError("cam_v2_pd_role requires CAM V2 eager CAMAsyncAFDConnector")
-    if (afd_config.num_attention_ranks, afd_config.num_ffn_ranks) != (
-        _PA_RANKS + _DA_RANKS,
-        _FFN_RANKS,
-    ):
-        raise ValueError(
-            "CAM V2 PD requires four global Attention ranks and four FFN ranks"
-        )
+    attn = afd_config.num_attention_ranks
+    ffn = afd_config.num_ffn_ranks
+    if not cam_v2_role_windows_enabled() and (attn, ffn) != (4, 4):
+        raise ValueError("CAM V2 PD requires four global Attention ranks and four FFN ranks")
+    if attn != ffn:
+        raise ValueError("CAM V2 PD requires matching global Attention and FFN counts")
+    pa_mask, da_mask = cam_v2_role_source_masks(attn)
+    pa_ranks, da_ranks = pa_mask.bit_count(), da_mask.bit_count()
+    independent_pa = cam_v2_independent_pa_sources(attn)
     parallel = vllm_config.parallel_config
     if (
         parallel.pipeline_parallel_size,
@@ -75,24 +110,26 @@ def cam_v2_pd_placement(
     if role == "shared_ffn":
         expected_role, dp, tp, placement = (
             "ffn",
-            _FFN_RANKS,
+            ffn,
             1,
-            CamV2PDPlacement(role, 0, _FFN_RANKS),
+            CamV2PDPlacement(role, 0, ffn),
         )
     elif role == "pa":
         expected_role, dp, tp, placement = (
             "attention",
-            1,
-            _PA_RANKS,
-            CamV2PDPlacement(role, 0, _PA_RANKS),
+            pa_ranks if independent_pa else 1,
+            1 if independent_pa else pa_ranks,
+            CamV2PDPlacement(role, 0, pa_ranks),
         )
     else:
         expected_role, dp, tp, placement = (
             "attention",
-            1,
-            _DA_RANKS,
-            CamV2PDPlacement(role, _PA_RANKS, _DA_RANKS),
+            da_ranks if independent_pa else 1,
+            1 if independent_pa else da_ranks,
+            CamV2PDPlacement(role, pa_ranks, da_ranks),
         )
+    if placement.local_ranks == 0:
+        raise ValueError(f"CAM V2 PD role {role} is disabled in this topology")
     if (
         afd_config.role,
         parallel.data_parallel_size,

@@ -28,8 +28,10 @@ from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import LayerRows
 from afd_plugin.distributed.cam_v2_pd import (
-    DA_SOURCE_MASK,
-    PA_SOURCE_MASK,
+    DA_WINDOW_TOKENS,
+    cam_v2_independent_pa_sources,
+    cam_v2_role_source_masks,
+    cam_v2_role_windows_enabled,
     CamV2PDRole,
 )
 
@@ -58,10 +60,9 @@ def _control_view(
     return workspace[byte_offset : byte_offset + size].view(dtype)
 
 
-def _reference_capacity(source_rows: int, topk: int, ffn_ranks: int) -> int:
-    # Source groups have PA0 and PA1. Capacity is the aligned 1.2x balanced
-    # routing approximation. The PA planner still checks actual per-expert padding.
-    numerator = 2 * source_rows * topk * 6
+def _reference_capacity(source_rows: int, topk: int, ffn_ranks: int, pa_ranks: int) -> int:
+    # Estimate balanced routing with 1.2x headroom. The planner checks padding.
+    numerator = pa_ranks * source_rows * topk * 6
     denominator = ffn_ranks * 5 * EXPERT_ALIGNMENT
     return (numerator + denominator - 1) // denominator * EXPERT_ALIGNMENT
 
@@ -85,6 +86,16 @@ class CamV2A5PDSession(CamV2A5Session):
     ) -> None:
         super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
         self.pd_role = pd_role
+        self.role_windows = cam_v2_role_windows_enabled()
+        self.independent_pa = cam_v2_independent_pa_sources(topology.attn_size)
+        pa_mask, da_mask = cam_v2_role_source_masks(topology.attn_size)
+        self._source_masks = {_PA: pa_mask, _DA: da_mask}
+        if pd_role != "shared_ffn" and not self._source_masks[pd_role]:
+            raise ValueError(f"CAM V2 PD role {pd_role} is disabled")
+        if self.role_windows and da_mask and not self.da_dual_enabled:
+            raise ValueError("Compact DA requires AFD_CAM_V2_A5_DA_DUAL_WINDOW=1")
+        if self.role_windows and pd_role == _DA:
+            self.capacity = min(self.capacity, DA_WINDOW_TOKENS)
         self._trace_enabled = os.environ.get("AFD_CAM_V2_A5_PD_TRACE") == "1"
         self.device_layered = os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYERED") == "1"
         self.pa_round_tokens = int(
@@ -95,7 +106,7 @@ class CamV2A5PDSession(CamV2A5Session):
             self.qalloc,
             max(
                 minimum_rows,
-                _reference_capacity(self.pa_round_tokens, topk, topology.ffn_size),
+                _reference_capacity(self.pa_round_tokens, topk, topology.ffn_size, pa_mask.bit_count()),
             ),
         )
         self.pa_rows = int(os.environ.get("AFD_CAM_V2_A5_PA_QALLOC", str(default_rows)))
@@ -124,6 +135,10 @@ class CamV2A5PDSession(CamV2A5Session):
         return super().allocation_signature(hccl_mib) + (
             self.pa_round_tokens,
             self.pa_rows,
+            int(self.role_windows),
+            self._source_masks[_PA],
+            self._source_masks[_DA],
+            int(self.independent_pa),
         )
 
     def initialize(self, device: str, group_name: str) -> None:
@@ -149,12 +164,13 @@ class CamV2A5PDSession(CamV2A5Session):
         self.layers = self.startup.layer_ids
         self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
         t = self.topology
-        # All eight ranks create/release both owners in the same order. The
-        # initial request uses DA slot 0; DA slot 1 remains independent storage.
-        for path, windows, pa_mode, mask in (
-            (_PA, 1, True, PA_SOURCE_MASK),
-            (_DA, 2, False, 0),
-        ):
+        for path, windows in ((_PA, 1), (_DA, 2)):
+            mask = self._source_masks[path]
+            if self.role_windows and (
+                not mask or self.pd_role not in (path, "shared_ffn")
+            ):
+                continue
+            pa_mode = path == _PA
             owner = _C_ascend.CamV2Owner.create(
                 self.store,
                 f"flash-pd-{self.startup.session_epoch}-{path}",
@@ -166,12 +182,17 @@ class CamV2A5PDSession(CamV2A5Session):
                 windows,
                 1,
                 pa_mode,
-                mask,
+                mask if pa_mode else 0,
+                mask if self.role_windows else 0,
+                self.independent_pa and pa_mode,
             )
             self._owners[path] = owner
             owner.wait_peer_ready(self.store)
             audit = owner.audit()
-            if audit["network_layer"] != 1 or audit["capacity"] != CAM_V2_SOURCE_ROWS:
+            capacity = (
+                DA_WINDOW_TOKENS if self.role_windows and path == _DA else CAM_V2_SOURCE_ROWS
+            )
+            if audit["network_layer"] != 1 or audit["capacity"] != capacity:
                 raise RuntimeError(f"CAM V2 PD owner geometry mismatch: {audit}")
             self._arenas[path] = owner.tensors(slot=0)
             if path == _DA and self.da_dual_enabled:
@@ -185,13 +206,16 @@ class CamV2A5PDSession(CamV2A5Session):
                 audit["physical_device"],
                 audit["network_layer"],
             )
-        pa, da = (self._arenas[path] for path in (_PA, _DA))
-        if (
-            pa["buffer"].data_ptr() == da["buffer"].data_ptr()
-            or pa["workspace"].data_ptr() == da["workspace"].data_ptr()
-        ):
-            raise RuntimeError("CAM V2 PD owners overlap")
-        active = _PA if self.pd_role == "pa" else _DA
+        if _PA in self._arenas and _DA in self._arenas:
+            pa, da = self._arenas[_PA], self._arenas[_DA]
+            if (
+                pa["buffer"].data_ptr() == da["buffer"].data_ptr()
+                or pa["workspace"].data_ptr() == da["workspace"].data_ptr()
+            ):
+                raise RuntimeError("CAM V2 PD owners overlap")
+        active = next(iter(self._arenas)) if self.pd_role == "shared_ffn" else self.pd_role
+        if not self.role_windows and self.pd_role == "shared_ffn":
+            active = _DA
         self.owner, self.arena = self._owners[active], self._arenas[active]
         self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
 
@@ -345,10 +369,10 @@ class CamV2A5PDSession(CamV2A5Session):
         if self._pa_selection is not None:
             return (_PA, *self._pa_selection, "")
         t = self.topology
-        for path, mask, rows in (
-            (_DA, DA_SOURCE_MASK, self.qalloc),
-            (_PA, PA_SOURCE_MASK, 0),
-        ):
+        for path, rows in ((_DA, self.qalloc), (_PA, 0)):
+            if path not in self._arenas:
+                continue
+            mask = self._source_masks[path]
             if path == _DA:
                 mask = self._da_mask(mask)
             a = self._arenas[path]
@@ -645,4 +669,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 owner.close(self.store)
                 del self._owners[path]
         self.owner = None
-        cam_logger.info("CAM V2 PD both owners released rank=%d", t.world_rank)
+        if self.role_windows:
+            cam_logger.info("CAM V2 PD role owners released rank=%d", t.world_rank)
+        else:
+            cam_logger.info("CAM V2 PD both owners released rank=%d", t.world_rank)

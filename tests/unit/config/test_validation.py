@@ -210,6 +210,43 @@ def test_native_pd_validates_role_local_world_size(
         )
 
 
+@pytest.mark.parametrize(
+    "mode,pd_role,role,dp,tp,attn,ffn,error",
+    [
+        ("pa", "pa", "attention", 1, 4, 4, 4, None),
+        ("da", "da", "attention", 1, 4, 4, 4, None),
+        ("da", "shared_ffn", "ffn", 4, 1, 4, 4, None),
+        ("pa", "shared_ffn", "ffn", 2, 1, 2, 2, None),
+        ("mixed", "pa", "attention", 1, 1, 2, 2, None),
+        ("pa", "da", "attention", 1, 4, 4, 4, "role da is disabled"),
+        ("da", "pa", "attention", 1, 4, 4, 4, "role pa is disabled"),
+    ],
+)
+def test_cam_v2_role_windows_accept_enabled_placement(
+    monkeypatch, mrv2_config, mode, pd_role, role, dp, tp, attn, ffn, error
+):
+    monkeypatch.setenv("AFD_CAM_V2_A5_FLASH", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_ROLE_WINDOWS", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_PD_TOPOLOGY", mode)
+    config = mrv2_vllm_config(
+        role=role,
+        num_attention_ranks=attn,
+        num_ffn_ranks=ffn,
+        data_parallel_size=dp,
+        tensor_parallel_size=tp,
+    )
+    config.additional_config["afd"].update(
+        connector="CAMAsyncAFDConnector",
+        **{"async": True},
+        compute_gate_on_attention=True,
+        connector_extra_config={"cam_v2_pd_role": pd_role},
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        validate_npu_model_runner_v2_config(
+            config, expected_role=role, device_type="npu"
+        )
+
+
 @pytest.mark.parametrize("draft_eager", [True, False])
 def test_async_cam_target_graph_accepts_dspark_tp4(
     monkeypatch, mrv2_config, draft_eager

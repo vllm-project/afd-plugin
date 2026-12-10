@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
@@ -24,6 +25,10 @@ from afd_plugin.connectors.npu.async_cam_runtime.backend import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
+)
+from afd_plugin.distributed.cam_v2_pd import (
+    CAM_V2_PD_ROLE_KEY,
+    cam_v2_role_windows_enabled,
 )
 from afd_plugin.validation import cam_receive_capacity
 
@@ -241,9 +246,17 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
             )
+        cam_v2_da_dbo = (
+            afd_config.is_attention_server
+            and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
+            and os.environ.get("AFD_CAM_V2_A5_FLASH") == "1"
+            and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
+            and cam_v2_role_windows_enabled()
+        )
         if not vllm_config.model_config.enforce_eager or (
             extra_info.dynamic_quant == 0
             and (parallel_config.enable_dbo or parallel_config.use_ubatching)
+            and not cam_v2_da_dbo
         ):
             raise RuntimeError(
                 "Ascend 950 Async CAM requires eager execution without DBO or ubatching"

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Single-window CAM handoff through the native DBO receive hook."""
+"""CAM handoff with receive hooks for shared windows and direct DA receives."""
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -29,13 +29,20 @@ def send_async_cam_remote_call(
     topk_ids: torch.Tensor | None = None,
     topk_weights: torch.Tensor | None = None,
 ) -> Callable[[], torch.Tensor]:
-    """Send once and let the peer submit raw receive before its next send.
+    """Send once and keep the receive closure attached to its source stage.
 
-    The returned closure belongs to this call. Layout restoration, TP
-    collectives and shared/HC/scaling remain with the resumed owner.
+    A shared window needs the peer receive hook before a second send. With
+    separate DA windows, each stage can post and receive from its own window.
     """
-    overlapping = dbo_enabled()
-    if overlapping:
+    needs_peer_receive = dbo_enabled()
+    if needs_peer_receive:
+        from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
+
+        needs_peer_receive = not (
+            isinstance(connector, CAMAsyncAFDConnector)
+            and connector.allows_overlapping_attention_windows
+        )
+    if needs_peer_receive:
         dbo_maybe_run_recv_hook()
     connector.send_attn_output(
         hidden_states,
@@ -59,6 +66,6 @@ def send_async_cam_remote_call(
             raise RuntimeError("Async CAM receive failed; restart the A/F worker group")
         return output
 
-    if overlapping:
+    if needs_peer_receive:
         dbo_register_recv_hook(receive)
     return receive
