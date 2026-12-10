@@ -1416,6 +1416,8 @@ def service_runner(monkeypatch):
     )
     cfg.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
     cfg.model_config.enforce_eager = True
+    cfg.model_config.hf_config.num_hidden_layers = 43
+    connector.vllm_config = cfg
     runner = module.AsyncNPUFFNModelRunner(cfg, SimpleNamespace(index=2), connector)
     runner.attach_model(service_model(runner.device), parameter_bytes=0)
     service = fake_megaffn_service(monkeypatch, events)
@@ -1662,6 +1664,7 @@ def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids
         else SimpleNamespace(
             get_experts_layer_indices=lambda: tuple(draft),
             get_expert_weight_bundles=lambda: draft,
+            get_ffn_layer_id_limit=lambda: 46,
         )
     )
     merged = merge_expert_weight_bundles(runner.model, runner.draft_model)
@@ -1674,6 +1677,7 @@ def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids
     assert tuple(service.loaded_matrices) == tuple(expected)
     runner.initialize_afd_connector()
     assert runner.layer_ids == tuple(expected)
+    assert service.model.config.model_total_layers == (46 if draft_ids else 43)
 
 
 @pytest.mark.parametrize(

@@ -3,13 +3,15 @@
 """A rejected single-round send must surface before a blocking receive."""
 
 import logging
+from itertools import product
+from struct import unpack
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from tests.unit.fakes.async_ffn import load_host_module
+from tests.unit.fakes.async_ffn import cpu_registered_attention, load_host_module
 
 
 @pytest.fixture
@@ -103,7 +105,7 @@ def test_backend_defers_topology_constraints_to_resource_owner(
     # This constructs the session only. AFDBuffer/HCCL and MegaKernel still
     # validate their rank domain, lane geometry and resource capacity at startup.
     session = runtime.RegisteredBufferSession(
-        None, SimpleNamespace(attn_size=attn, ffn_size=ffn),
+        None, SimpleNamespace(attn_size=attn, ffn_size=ffn, expert_per_rank=2),
         64, 2, 32, tp, 1024, megaffn=megaffn,
     )
     assert session.tp == tp
@@ -149,3 +151,112 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
     session.prepare_close(True)
     owner.destroy.assert_called_once_with()
     assert session.owner is None
+
+
+@pytest.mark.parametrize("capacity,topk,experts,physical,want", [
+    (512, 6, 32, 8192, 512),
+    (32, 2, 32, 64, 1),
+    (32, 2, 32, 1024, 32),
+    (64, 2, 2, 128, 64),
+    (33, 2, 2, 128, 33),
+    (33, 2, 2, 127, 32),
+])
+def test_whole_source_window_accounts_for_expert_padding(
+    registered_runtime, capacity, topk, experts, physical, want
+):
+    _, runtime = registered_runtime
+    assert runtime.megaffn_source_window(capacity, topk, experts, physical) == want
+
+
+def test_whole_source_rejects_storage_smaller_than_one_routed_token(registered_runtime):
+    _, runtime = registered_runtime
+    with pytest.raises(ValueError, match="one source token"):
+        runtime.megaffn_source_window(32, 6, 32, 191)
+
+
+@pytest.mark.parametrize("attn", [1, 2, 8])
+def test_registered_geometry_can_admit_a_whole_skewed_source(registered_runtime, attn):
+    _, runtime = registered_runtime
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=attn, expert_per_rank=32),
+        64, 2, 32, 1, 64, megaffn=True,
+    )
+    # The published window is part of the cross-rank allocation signature.
+    # Two distinct experts each need a 32-row tile, so only one token fits
+    # under worst-case routing across the 32 local experts.
+    assert session.allocation_signature("256")[2] == 1
+
+
+def test_window_bound_matches_exhaustive_small_expert_routes(registered_runtime):
+    _, runtime = registered_runtime
+    # Independent count-vector oracle: distinct experts imply each expert has
+    # at most W rows and the sum has at most W*K. Any such vector is realizable
+    # by distributing its counts over W tokens with at most K distinct experts.
+    for experts, topk in product(range(1, 5), range(1, 5)):
+        worst = {}
+        for window in range(1, 9):
+            worst[window] = max(
+                sum(((count + 31) // 32) * 32 for count in counts)
+                for counts in product(range(window + 1), repeat=experts)
+                if sum(counts) <= window * min(topk, experts)
+            )
+        for physical in (31, 32, 63, 64, 95, 96, 127, 128):
+            feasible = [window for window, rows in worst.items() if rows <= physical]
+            if feasible:
+                assert runtime.megaffn_source_window(8, topk, experts, physical) == max(feasible)
+            else:
+                with pytest.raises(ValueError, match="one source token"):
+                    runtime.megaffn_source_window(8, topk, experts, physical)
+
+
+@pytest.mark.parametrize("megaffn,next_id", [(True, 0), (False, 65536)])
+def test_source_id_wrap_waits_for_successful_return(
+    monkeypatch, registered_runtime, megaffn, next_id
+):
+    torch, runtime = registered_runtime
+    session, tasks = cpu_registered_attention(monkeypatch, runtime, torch, megaffn=megaffn)
+    session.sequence = 65535
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    x = torch.zeros((1, 4), dtype=torch.bfloat16)
+    idx, weights = torch.tensor([[0, 1]]), torch.ones((1, 2))
+    session.dispatch(context, x, idx, weights, 1)
+    assert unpack("<16I", tasks[-1])[3] == 65535
+    with pytest.raises(RuntimeError, match="pending return"):
+        session.dispatch(context, x, idx, weights, 1)
+    session.owner.recv_status[0] = 3
+    with pytest.raises(RuntimeError, match="CombineRecv failed"):
+        session.combine(0, context)
+    with pytest.raises(RuntimeError, match="pending return"):
+        session.dispatch(context, x, idx, weights, 1)
+    session.owner.recv_status[0] = 2
+    session.combine(0, context)
+    session.dispatch(context, x, idx, weights, 1)
+    assert [unpack("<16I", task)[3] for task in tasks] == [65535, next_id]
+
+
+@pytest.mark.parametrize("capacity", [32, 33, 64, 65])
+def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
+    _, runtime = registered_runtime
+    # Independent DP enumerates expert row counts, retaining the maximum
+    # physical padding for each exact route count. It does not use the bound.
+    for experts, topk in product((2, 3, 6), (1, 2, 6)):
+        worst = {}
+        for window in range(1, capacity + 1):
+            budget = window * min(topk, experts)
+            dp = {0: 0}
+            for _ in range(experts):
+                nxt = {}
+                for used, padded in dp.items():
+                    for count in range(min(window, budget - used) + 1):
+                        total = used + count
+                        value = padded + ((count + 31) // 32) * 32
+                        nxt[total] = max(nxt.get(total, 0), value)
+                dp = nxt
+            worst[window] = max(dp.values())
+        for physical in (64, 96, 128, 192, 224, 256, 384, 576):
+            feasible = [w for w, rows in worst.items() if rows <= physical]
+            if feasible:
+                assert runtime.megaffn_source_window(capacity, topk, experts, physical) == max(feasible)
+            else:
+                with pytest.raises(ValueError, match="one source token"):
+                    runtime.megaffn_source_window(capacity, topk, experts, physical)

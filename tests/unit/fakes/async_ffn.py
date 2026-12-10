@@ -7,6 +7,7 @@
 """Load Async FFN host orchestration without device/runtime dependencies."""
 
 import importlib.util
+from contextlib import nullcontext
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -398,3 +399,34 @@ def service_model(device):
         get_experts_layer_indices=lambda: (0, 1, 2),
         get_expert_weight_bundles=bundles,
     )
+
+
+def cpu_registered_attention(monkeypatch, runtime, torch, *, megaffn):
+    """Real Host dispatch/combine with CPU tensors and simulated NPU boundaries."""
+    session = runtime.RegisteredBufferSession(
+        None, SimpleNamespace(attn_size=1, expert_per_rank=2, world_rank=0),
+        4, 2, 32, 1, 128, megaffn=megaffn,
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(
+        Event=MagicMock, current_stream=lambda *_: MagicMock(),
+        stream=lambda _: nullcontext(),
+    ), raising=False)
+    session.device, session.group = torch.device("cpu"), "cpu-test"
+    session.layout = SimpleNamespace(layers=(0,))
+    session.send_stream = MagicMock()
+    storage = torch.zeros(32, dtype=torch.int32)
+    session.owner = SimpleNamespace(**{name: storage for name in (
+        "context", "control_buffer", "round_ledger", "workspace", "jetty_ptrs",
+        "payload", "combine_recv_workspace",
+    )})
+    session.owner.send_status = torch.tensor([2, 0, 0], dtype=torch.int32)
+    session.owner.recv_status = torch.tensor([2, 0], dtype=torch.int32)
+    session.cfg = dict(num_ranks=1, num_experts=2, num_tokens_per_tile=32,
+                       timeout_cycles=1000, num_vec_cores=8)
+    session.sf = session.progress = storage
+    tasks = []
+    session.ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35=lambda *args: tasks.append(bytes(args[5].tolist())),
+        afd_async_combine_recv_arch35=lambda *args: None,
+    )
+    return session, tasks

@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""V4.1 AFD: native Attention/Engram/HC on A, routed experts on F.
+
+The current vLLM quantization detector needs explicit
+``--quantization deepseek_v4_fp8`` for this FP4/E8M0 checkpoint.
+"""
+
+from collections.abc import Iterable
+from copy import copy
+
+import torch
+from torch import nn
+from vllm.config import VllmConfig
+from vllm.model_executor.layers import fused_moe
+from vllm_ascend.models.deepseek_v41 import model as native
+from vllm_ascend.models.deepseek_v41.vl_model import (
+    AscendDeepseekV41ForCausalLM,
+)
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
+    select_deepseek_v4_vision_experts,
+)
+
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.model_executor.ffn.npu.expert_weights import (
+    ExpertWeightBundle,
+    expert_weight_bundle,
+)
+from afd_plugin.model_executor.ffn.npu.remote import local_hash_input_ids
+from afd_plugin.model_executor.ffn.remote import build_expert
+from afd_plugin.model_executor.models._weight_utils import (
+    ATTENTION_ROLE,
+    BOTH_ROLES,
+    FFN_ROLE,
+    filter_role_weights,
+    layer_weight_path,
+)
+
+
+def _checkpoint_weight_roles(name: str) -> frozenset[str]:
+    """F loads native expert owners; only A executes gate and shared experts."""
+    path = layer_weight_path(name)
+    if path is not None:
+        _, stage, remainder = path
+        if stage in ("ffn", "mlp") and remainder and remainder[0] == "experts":
+            return FFN_ROLE
+        if stage in ("ffn", "mlp") and remainder and remainder[0] == "gate":
+            return BOTH_ROLES
+    return ATTENTION_ROLE
+
+
+class AFDDeepseekV41MoE(nn.Module):
+    """Keep V4.1's gate/shared MLP and send native routes through existing CAM."""
+
+    def __init__(self, *, config, vllm_config, prefix: str, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.gate = native.GateLinear(
+            input_size=config.hidden_size,
+            output_size=config.n_routed_experts,
+            bias=False,
+            out_dtype=torch.float32,
+            force_fp32_compute=torch.get_default_dtype() != torch.bfloat16,
+            prefix=f"{prefix}.gate",
+            return_bias=False,
+        )
+        self.gate.bias_vl = (
+            nn.Parameter(
+                torch.empty(config.n_routed_experts, dtype=torch.float32),
+                requires_grad=False,
+            )
+            if config.vision_n_layers > 0
+            else None
+        )
+        uses_hash = layer_idx < config.num_hash_layers
+        self.gate.tid2eid = (
+            nn.Parameter(
+                torch.zeros(
+                    config.vocab_size, config.num_experts_per_tok, dtype=torch.int32
+                ),
+                requires_grad=False,
+            )
+            if uses_hash
+            else None
+        )
+        self.gate.e_score_correction_bias = (
+            None
+            if uses_hash
+            else nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
+        )
+        self.shared_experts = (
+            native.DeepseekV41MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size
+                * config.n_shared_experts,
+                hidden_act=config.hidden_act,
+                swiglu_limit=config.swiglu_limit,
+                quant_config=vllm_config.quant_config,
+                reduce_results=True,
+                is_sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe,
+                prefix=f"{prefix}.shared_experts",
+            )
+            if config.n_shared_experts
+            else None
+        )
+        self.experts = build_expert(
+            vllm_config,
+            gate=self.gate,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=config.norm_topk_prob,
+            scoring_func=config.scoring_func,
+            routed_scaling_factor=config.routed_scaling_factor,
+            prefix=f"{prefix}.experts",
+        )
+        self.experts.layer_idx = layer_idx
+
+    def forward(self, hidden_states, input_ids=None, already_sequence_parallel=False):
+        # 原生 Model 已将 token/IDs 一起分片；此处不再次切分或执行 native MoE 通信。
+        if self.config.scoring_func != "sqrtsoftplus":
+            raise ValueError("V4.1 CAM routing requires sqrtsoftplus")
+        ids = local_hash_input_ids(
+            input_ids=input_ids, router_tokens=hidden_states.shape[0]
+        )
+        ids = torch.where(ids == -1, 0, ids)
+        logits = self.gate(hidden_states)
+        # 复用原生 Router 的 PyTorch 路径，保留文本 Hash 和图像 bias_vl 语义。
+        bias_vl = self.gate.bias_vl
+        if bias_vl is None:
+            bias_vl = logits.new_zeros((self.config.n_routed_experts,))
+        weights, expert_ids = select_deepseek_v4_vision_experts(
+            router_logits=logits,
+            input_ids=ids,
+            tid2eid=self.gate.tid2eid,
+            bias_vl=bias_vl,
+            text_bias=self.gate.e_score_correction_bias,
+            top_k=self.config.num_experts_per_tok,
+            renormalize=self.config.norm_topk_prob,
+            routed_scaling_factor=self.config.routed_scaling_factor,
+            image_sentinel_lo=getattr(self.config, "image_sentinel_base_id", 129257),
+        )
+        torch.ops.vllm.afd_balance_routing_ids_(
+            expert_ids, self.config.n_routed_experts, False
+        )
+        return self.experts(
+            hidden_states,
+            router_logits=logits,
+            attention_routing=(weights.to(torch.float32), expert_ids),
+            shared_experts=self.shared_experts,
+        )
+
+
+class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
+    """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+
+    attention_cls = native.DeepseekV41Attention
+
+    # Upstream: vllm_ascend/models/deepseek_v41/model.py.
+    # Native has no MoE factory hook. Copy its constructor only, replacing the
+    # routed MoE allocation; inherit forward/write_kv/HC without changes.
+    # Signature matches upstream; draft construction is not registered here.
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        config=None,
+        topk_indices_buffer: torch.Tensor | None = None,
+        is_draft_layer: bool = False,
+    ) -> None:
+        nn.Module.__init__(self)
+
+        if config is None:
+            config = native.normalize_deepseek_v41_config(
+                vllm_config.model_config.hf_config
+            )
+        cache_config = vllm_config.cache_config
+        quant_config = vllm_config.quant_config
+        parallel_config = vllm_config.parallel_config
+        self.prefill_context_parallel_size = (
+            parallel_config.prefill_context_parallel_size
+        )
+
+        self.hidden_size = config.hidden_size
+        max_position_embeddings = config.rope_parameters[
+            "original_max_position_embeddings"
+        ]
+        # DecoderLayers are created with `make_layers` which passes the prefix
+        # with the layer's index.
+        layer_idx = int(prefix.split(sep=".")[-1])
+        self.layer_idx = layer_idx
+        self.norm_eps = config.rms_norm_eps
+        self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
+
+        attn_cls = self.attention_cls
+
+        self.self_attn = attn_cls(
+            vllm_config=vllm_config,
+            config=config,
+            max_position_embeddings=max_position_embeddings,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn",
+            topk_indices_buffer=topk_indices_buffer,
+            reduce_results=not self.use_sequence_parallel_moe,
+        )
+
+        self.mlp = AFDDeepseekV41MoE(
+            config=config,
+            vllm_config=vllm_config,
+            prefix=f"{prefix}.mlp",
+            layer_idx=layer_idx,
+        )
+        self.input_layernorm = native.RMSNorm(config.hidden_size, eps=self.norm_eps)
+        self.post_attention_layernorm = native.RMSNorm(
+            config.hidden_size, eps=self.norm_eps
+        )
+        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+        self.hc_mult = hc_mult = config.hc_mult
+        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+        self.hc_eps = config.hc_eps
+        mix_hc = (2 + hc_mult) * hc_mult
+        hc_dim = hc_mult * config.hidden_size
+        self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
+        self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
+        self.hc_attn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
+        self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
+        self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+        self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+        self.use_sequence_parallel = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
+        # Leave the TP partial sums for the reduce-scatter below. The mHC
+        # and MoE paths then stay sharded between attention calls.
+        if self.use_sequence_parallel:
+            self.self_attn.wo_b.reduce_results = False
+        has_engram = native._engram_enabled_for_runtime(config, vllm_config)
+        self.engram: native.AscendEngram | None
+        if (
+            has_engram
+            and not is_draft_layer
+            and self.layer_idx in config.engram_layer_ids
+        ):
+            self.engram = native.AscendEngram(config, quant_config, f"{prefix}.engram")
+        else:
+            self.engram = None
+
+
+class AFDDeepseekV41Model(native.DeepseekV41Model):
+    # A 侧完全沿用 V4.1 Model.forward：Engram、共享 Attention 状态和延迟 HC。
+    decoder_layer_cls = AFDDeepseekV41DecoderLayer
+
+
+class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
+    model_cls = AFDDeepseekV41Model
+
+    # Native model/Engram construction is too large to duplicate. A delegates
+    # unchanged; F constructs only MoE owners consumed by the native loader.
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        afd = parse_afd_config(vllm_config, validate=False)
+        self.afd_role = afd.role
+        if afd.role == "attention":
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            return
+        nn.Module.__init__(self)
+        self.config = native.normalize_deepseek_v41_config(
+            vllm_config.model_config.hf_config
+        )
+        self.quant_config = vllm_config.quant_config
+        self.filter_unused_checkpoint_weights = False
+        self.model = nn.Module()
+        self.model.has_engram = False
+        self.model.layers = nn.ModuleList()
+        moe_config = copy(self.config)
+        object.__setattr__(moe_config, "n_shared_experts", None)
+        for layer_idx in range(self.config.num_hidden_layers):
+            layer = nn.Module()
+            layer.layer_idx = layer_idx
+            layer.mlp = native.DeepseekV41MoE(
+                config=moe_config,
+                parallel_config=vllm_config.parallel_config,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.model.layers.{layer_idx}.mlp",
+            )
+            self.model.layers.append(layer)
+        self.num_moe_layers = len(self.model.layers)
+        self.set_moe_parameters()
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(
+            filter_role_weights(
+                weights,
+                role=self.afd_role,
+                classify=_checkpoint_weight_roles,
+            )
+        )
+
+
+class AFDDeepseekV41ForCausalLM(AscendDeepseekV41ForCausalLM):
+    """Independent V4.1 registration; no V4 model or forward substitution."""
+
+    language_model_cls = AFDDeepseekV41LLMForCausalLM
+    afd_requires_input_ids = False
+    afd_requires_attention_routing = False
+
+    # A retains the native multimodal wrapper. F must not allocate vision,
+    # embeddings or Engram; its only consumer is the connector-driven backend.
+    def __init__(self, *, vllm_config, prefix: str = "") -> None:
+        afd = parse_afd_config(vllm_config, validate=False)
+        if afd.connector != AFD_ASYNC_CONNECTOR or not afd.compute_gate_on_attention:
+            raise ValueError(
+                "V4.1 AFD requires CAMAsyncAFDConnector "
+                "with compute_gate_on_attention=true"
+            )
+        if getattr(native.get_ascend_config(), "mix_placement", False):
+            raise ValueError(
+                "V4.1 AFD keeps shared experts on Attention; "
+                "mix_placement is incompatible"
+            )
+        native.FusedMoEFactory = fused_moe.FusedMoEFactory
+        self.afd_role = afd.role
+        if afd.role == "attention":
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        else:
+            nn.Module.__init__(self)
+            self.config = native.normalize_deepseek_v41_config(
+                vllm_config.model_config.hf_config
+            )
+            self.vision = None
+            self.language_model = self.language_model_cls(
+                vllm_config=vllm_config,
+                prefix=native.maybe_prefix(prefix, "language_model"),
+            )
+
+    def get_mxfp_expert_layers(self) -> dict[int, native.DeepseekV41MoE]:
+        return {
+            layer.layer_idx: layer.mlp
+            for layer in self.language_model.model.layers
+            if isinstance(layer.mlp, native.DeepseekV41MoE)
+        }
+
+    def get_ffn_layer_id_limit(self) -> int:
+        """Return the global model layer domain, independent of registered slots."""
+        return int(self.config.num_hidden_layers)
+
+    def get_experts_layer_indices(self) -> tuple[int, ...]:
+        return tuple(self.get_mxfp_expert_layers())
+
+    def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]:
+        return {
+            layer: expert_weight_bundle(
+                layer, moe, routed_scaling_factor=moe.routed_scaling_factor
+            )
+            for layer, moe in self.get_mxfp_expert_layers().items()
+        }
