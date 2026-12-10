@@ -30,6 +30,9 @@ from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (  # noqa: E402
     DeepGemmExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (  # noqa: E402
+    HummingExpertsBase,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (  # noqa: E402
     TritonOrDeepGemmExperts,
 )
@@ -80,6 +83,7 @@ INTERMEDIATE = 4
 NUM_LOCAL_EXPERTS = 3
 # This rank holds global experts 3, 4, 5 of 6.
 EXPERT_MAP = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
+NUM_EXPERTS = len(EXPERT_MAP)
 MOE_LAYER = 1
 FP8 = torch.float8_e4m3fn
 FP8_BLOCK = 128
@@ -719,6 +723,134 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales():
     assert hidden_states.is_contiguous()
     assert scale.is_contiguous()
     torch.testing.assert_close(scale, mn_major_scale)
+
+
+class RecordingHummingExperts(RecordingFP8Experts, HummingExpertsBase):
+    """A Humming kernel that records the routes it is handed. FP8 block-128
+    input by default; BF16 input defers the quantization to the kernel."""
+
+    expects_unquantized_inputs = False
+    # Humming derives the problem size from kernel metadata built on a GPU.
+    moe_problem_size = FusedMoEExpertsModular.moe_problem_size
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        self.inputs.append(
+            (
+                global_num_experts,
+                None if expert_map is None else expert_map.tolist(),
+                topk_ids.tolist(),
+            )
+        )
+        output.zero_()
+
+
+def _humming_rows(kind: str) -> RoutedRows:
+    """Four rows for local slots 0, 2, 2 and one inactive route."""
+    if kind == "fp8-token-major":
+        return RoutedRows(
+            x=torch.zeros(4, FP8_HIDDEN).to(FP8),
+            x_scale=torch.rand(4, FP8_HIDDEN // FP8_BLOCK),
+            topk_ids=torch.tensor([[0], [2], [2], [-1]], dtype=torch.int32),
+            topk_weights=None,
+        )
+    if kind == "bf16-token-major":
+        return RoutedRows(
+            x=torch.zeros(4, FP8_HIDDEN, dtype=torch.bfloat16),
+            x_scale=None,
+            topk_ids=torch.tensor([[0], [2], [2], [-1]], dtype=torch.int32),
+            topk_weights=None,
+        )
+    # Rows grouped per slot: slot 0 holds row 0, slot 1 none, slot 2 rows 1-2;
+    # row 3 is past the last group.
+    return RoutedRows(
+        x=torch.zeros(4, FP8_HIDDEN, dtype=torch.bfloat16),
+        x_scale=None,
+        topk_ids=None,
+        topk_weights=None,
+        expert_ends=torch.tensor([1, 1, 3], dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("expert_map", "expected"),
+    [
+        (EXPERT_MAP, (NUM_EXPERTS, EXPERT_MAP.tolist(), [[3], [5], [5], [-1]])),
+        (None, (NUM_LOCAL_EXPERTS, None, [[0], [2], [2], [-1]])),
+    ],
+    ids=["experts-on-other-ranks", "every-expert-local"],
+)
+@pytest.mark.parametrize(
+    "rows_kind", ["fp8-token-major", "bf16-token-major", "bf16-grouped"]
+)
+def test_humming_gets_the_deepep_v2_ids_map_and_expert_count(
+    expert_map, expected, rows_kind
+):
+    """A Humming kernel reads the ``deepep_v2`` wire and gets what vLLM's
+    DeepEP V2 receive hands it: global ids, ``-1`` for inactive routes, the
+    layer's expert map and the model's expert count, for FP8 and BF16 rows,
+    token-major or grouped, and also when this rank holds every expert.
+
+    Why: Humming's permute scratch has the model's expert count, so its FP8
+    permute asserts on a smaller count (Qwen3-30B-A3B-FP8, 2 FFN ranks,
+    failed on the first FP8 row when the FFN passed ``E_local + 1``).
+    """
+    fp8 = rows_kind.startswith("fp8")
+    kernel = _new_kernel(
+        RecordingHummingExperts, _fp8_input_config(quant_dtype=FP8 if fp8 else None)
+    )
+    # Without VLLM_HUMMING_INPUT_QUANT_CONFIG Humming quantizes (or not)
+    # inside apply.
+    kernel.expects_unquantized_inputs = not fp8
+    kernel.inputs = []
+    layer = _routed_experts(kernel, hidden=FP8_HIDDEN, expert_map=expert_map)
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=8, top_k=1)
+
+    experts.layer(MOE_LAYER)(_humming_rows(rows_kind), torch.empty(4, FP8_HIDDEN))
+
+    assert experts.spec.wires == frozenset({"deepep_v2"})
+    assert kernel.inputs == [expected]
+
+
+@pytest.mark.parametrize(
+    ("fp8_input", "formats"),
+    [(True, {"bf16", "fp8_block128_fp32"}), (False, {"bf16"})],
+    ids=["fp8-input-config", "bf16-activations"],
+)
+def test_humming_offers_the_fp8_payload_only_with_fp8_input(fp8_input, formats):
+    """Humming offers the FP8 payload only when it takes block-128 FP8 input.
+
+    Why: Humming keeps BF16 activations unless the FFN sets
+    VLLM_HUMMING_INPUT_QUANT_CONFIG; then the FP8 payload must fail the
+    handshake instead of reaching a kernel that cannot read it.
+    """
+    kernel = _new_kernel(
+        RecordingHummingExperts,
+        _fp8_input_config(quant_dtype=FP8 if fp8_input else None),
+    )
+    kernel.expects_unquantized_inputs = not fp8_input
+    kernel.inputs = []
+
+    experts = FFNRoutedExperts(_model(_routed_experts(kernel, hidden=FP8_HIDDEN)))
+
+    assert experts.spec.payload_formats == frozenset(formats)
 
 
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):

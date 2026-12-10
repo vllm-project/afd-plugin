@@ -11,6 +11,8 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.forward_context import get_forward_context  # noqa: E402
+
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner  # noqa: E402
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (  # noqa: E402
     GPUFFNRoutedExpertsModelRunner,
@@ -41,6 +43,14 @@ class _LayerNamedExperts:
 def _runner(connector=None):
     runner = object.__new__(GPUFFNRoutedExpertsModelRunner)
     runner.connector = connector or FakeRoutedConnector()
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, use_sequence_parallel_moe=False
+        ),
+        compilation_config=SimpleNamespace(
+            fast_moe_cold_start=False, static_forward_context={}
+        ),
+    )
     runner.moe_layer_indices = MOE_LAYERS
     runner.experts = _LayerNamedExperts()
     runner._experts_rows = None
@@ -112,6 +122,41 @@ def test_forward_with_one_stage_sends_each_layer_before_the_next_recv():
         *_send(0),
         ("sync",),
     ]
+
+
+class _ContextReadingConnector(FakeRoutedConnector):
+    """Records the forward context each expert pass sees."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.contexts: list[tuple[object, object]] = []
+
+    def run_experts(self, payload, layer_experts):
+        context = get_forward_context()
+        self.contexts.append((context.attn_metadata, context.dp_metadata))
+        return super().run_experts(payload, layer_experts)
+
+
+@pytest.mark.parametrize(
+    "handoff_capture", [False, True], ids=["dbo-order", "handoff-capture"]
+)
+def test_experts_run_inside_an_empty_forward_context(monkeypatch, handoff_capture):
+    """Every expert pass, in either layer order, sees an empty forward context.
+
+    Why: vLLM's Humming kernels read the forward context in ``apply`` and
+    assert when none is set; routing already ran on Attention, so it carries
+    no attention or DP metadata.
+    """
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: handoff_capture
+    )
+    connector = _ContextReadingConnector()
+    connector.combine_sm_handoff = handoff_capture
+    runner = _runner(connector)
+
+    runner._ffn_forward(dp_metadata_list={0: _dp(5), 1: _dp(3)})
+
+    assert connector.contexts == [(None, None)] * (len(MOE_LAYERS) * 2)
 
 
 @pytest.mark.parametrize(

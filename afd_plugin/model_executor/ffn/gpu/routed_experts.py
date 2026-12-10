@@ -20,6 +20,11 @@ step weights and reduces into the output the connector sends.
   experts and the wire for the handshake (``spec``), sizes the workspaces
   (``reserve``) and returns one ``LayerExperts`` per layer (``layer``).
 
+Every padded-row kernel gets what vLLM's DeepEP V2 receive hands it: global
+ids (``-1`` for inactive routes), the model's expert count and the layer's
+expert map. Humming (``HummingGroupedExperts``, ``HummingIndexedExperts``)
+sizes its permute scratch by that count, so it needs no special case.
+
 The connector keeps the transport: its lanes, bucket ladder, DBO order and
 combine handoff are outside the kernel. So the FFN calls the kernel's three
 steps itself (``FusedMoEKernelModularImpl._prepare``, ``_fused_experts``,
