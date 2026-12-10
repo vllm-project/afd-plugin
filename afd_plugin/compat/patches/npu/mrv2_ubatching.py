@@ -2,20 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Scoped Ascend seams for vLLM ced6857a's native UBatchRunner.
 
-Ascend baseline: 8d4409d6256d8a6729140ddcc0d1889e3f96cdd6.
+Ascend baseline: 7e37e29a7803d6897a7113088e2b771f83205bc0.
 MRV2 owns preparation, threads, handoff and graph lifecycle.
-All bindings are scoped to AFD runners and restored on exit.
+Temporary bindings are scoped to AFD runners and restored on exit. The EP PD
+predicate is installed once per runner process and filters by configuration.
 Remove when upstream supports Ascend child inputs, streams and cancellation.
 """
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.utils import torch_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker import ubatching
@@ -33,13 +34,70 @@ from vllm.v1.worker.ubatch_utils import (
     get_num_ubatches,
 )
 from vllm.v1.worker.utils import AttentionGroup
+from vllm_ascend import utils as ascend_utils
+from vllm_ascend.worker.v2 import model_runner as ascend_model_runner
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
-from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from afd_plugin.compat.npu.runtime_config import (
+    HCCL_ATTESTED_PD_MODULE,
+    HCCL_NATIVE_PD_CONNECTOR,
+    is_deepseek_v41_model,
+)
+from afd_plugin.config import (
+    HCCL_P2P_CONNECTOR,
+    is_afd_async_connector,
+    parse_afd_config,
+    parse_optional_afd_config,
+)
 
 if TYPE_CHECKING:
+    from afd_plugin.connectors.npu.hccl_staged_transport import HcclStagedTransport
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
         AFDNPUAttentionModelRunnerV2,
+    )
+    from afd_plugin.v1.worker.npu.hccl_v41_ubatch_runner import HcclV41GraphOwner
+
+
+def apply_ep_pd_dp_coordination_patch() -> None:
+    """Replace only the native MRV2 target runner's bound predicate."""
+    ascend_model_runner.should_skip_allreduce_across_dp_group = (
+        should_skip_allreduce_across_dp_group
+    )
+
+
+# Upstream: vllm_ascend/utils.py:1315 at 7e37e29a, imported by MRV2's
+# execute_model. EP HCCL needs one native DP stage count and padded geometry
+# across all A ranks. The DSpark drafter also reuses that agreement in U1.
+# Signature matches upstream; no added parameters. Delegate because the
+# shared helper owns hardware, extension and recompute policy used by V1 and
+# the drafter. The patch changes only the target MRV2 import binding.
+# Remove when Ascend exposes a runner-owned switch for native DP coordination.
+def should_skip_allreduce_across_dp_group(
+    vllm_config: VllmConfig, is_draft_model: bool = False
+) -> bool:
+    # ### PATCH START: keep native DP coordination for HCCL EP PD
+    transfer = vllm_config.kv_transfer_config
+    parallel = vllm_config.parallel_config
+    if (
+        not is_draft_model
+        and transfer is not None
+        and transfer.kv_role == "kv_consumer"
+        and transfer.kv_connector == HCCL_NATIVE_PD_CONNECTOR
+        and transfer.kv_connector_module_path == HCCL_ATTESTED_PD_MODULE
+        and parallel.enable_expert_parallel
+        and parallel.tensor_parallel_size == 1
+        and is_deepseek_v41_model(vllm_config)
+    ):
+        afd_config = parse_optional_afd_config(vllm_config, validate=False)
+        if (
+            afd_config is not None
+            and afd_config.role == "attention"
+            and afd_config.connector == HCCL_P2P_CONNECTOR
+        ):
+            return False
+    # ### PATCH END: keep native DP coordination for HCCL EP PD
+    return ascend_utils.should_skip_allreduce_across_dp_group(
+        vllm_config, is_draft_model
     )
 
 
@@ -106,14 +164,49 @@ class NPUUBatchContext(ubatching.UBatchContext):
 
 
 @contextmanager
-def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[None]:
-    """Replace the factory alias actually called by GPUModelRunner initialization."""
-    original_factory = model_runner.maybe_build_ubatch_runner
-    original_sm_control = ubatch_utils.create_sm_control_context
+def use_npu_ubatch_sm_control() -> Iterator[None]:
+    """Use the existing NPU policy while native UBatchRunner allocates streams.
 
-    # This scope runs only during AFD NPU KV initialization. Keep the native
-    # eligibility check, except Async CAM needs no DP handshake at DP=1.
-    # Signature matches maybe_build_ubatch_runner at ced6857a.
+    Native SMControlContextManager requires CUDA/ROCm. NPU runners and the
+    paired Graph component retain their native stream construction without
+    creating this unsupported GPU resource manager. Restore the exact binding
+    even when construction fails.
+    """
+    original_sm_control = ubatch_utils.create_sm_control_context
+    try:
+        ubatch_utils.create_sm_control_context = lambda parallel: nullcontext()
+        yield
+    finally:
+        ubatch_utils.create_sm_control_context = original_sm_control
+
+
+@contextmanager
+def use_npu_ubatch_factory(
+    runner: "AFDNPUAttentionModelRunnerV2",
+    *,
+    hccl_transport: "HcclStagedTransport | None" = None,
+    hccl_graph_owner: "HcclV41GraphOwner | None" = None,
+) -> Iterator[None]:
+    """Scope native construction with explicit HCCL transport/graph ownership.
+
+    Non-HCCL callers omit ``hccl_transport`` and retain their existing
+    connector admission. An optional graph owner must belong to that injected
+    transport and passes the controlled runner's graph admission checks. This
+    injection does not open the V4.1 model guard.
+    """
+    if hccl_graph_owner is not None and (
+        hccl_transport is None or hccl_graph_owner.transport is not hccl_transport
+    ):
+        raise ValueError("native graph owner must use its injected HCCL transport")
+    original_factory = model_runner.maybe_build_ubatch_runner
+
+    # Patch reason: the native factory builds CUDA runners and excludes DP1.
+    # Patch functionality: select the NPU runner, with controlled HCCL U2 at
+    # DP1 or TP1/DP/EP through this scope's added hccl_transport keyword. Its optional
+    # hccl_graph_owner binds the controlled Graph phase session. Ordinary
+    # callers retain admission; U1/profile direct model calls are not routed.
+    # Signature matches maybe_build_ubatch_runner at ced6857a; no added args
+    # on the native factory. Remove when upstream supports NPU runner injection.
     def maybe_build_ubatch_runner(
         vllm_config: VllmConfig,
         device: torch.device,
@@ -126,8 +219,25 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
         from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
         parallel = vllm_config.parallel_config
+        if hccl_transport is not None:
+            from afd_plugin.v1.worker.npu.hccl_v41_ubatch_runner import (
+                HcclV41UBatchRunner,
+            )
+
+            return HcclV41UBatchRunner(
+                vllm_config,
+                device,
+                model_state,
+                attn_groups,
+                kv_cache_config,
+                max_num_reqs,
+                kernel_block_sizes=runner.kernel_block_sizes,
+                timeout_s=parse_afd_config(vllm_config).afd_process_group_timeout_s,
+                transport=hccl_transport,
+                graph_owner=hccl_graph_owner,
+            )
         if not parallel.use_ubatching or (
-            parallel.data_parallel_size <= 1 and not is_afd_async_dp(vllm_config)
+            parallel.data_parallel_size <= 1 and not is_afd_async_connector(vllm_config)
         ):
             return None
         return NPUUBatchRunner(
@@ -144,21 +254,27 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
 
     try:
         model_runner.maybe_build_ubatch_runner = maybe_build_ubatch_runner
-        ubatch_utils.create_sm_control_context = lambda parallel: nullcontext()
-        yield
+        with use_npu_ubatch_sm_control():
+            yield
     finally:
         model_runner.maybe_build_ubatch_runner = original_factory
-        ubatch_utils.create_sm_control_context = original_sm_control
 
 
 @contextmanager
-def use_async_cam_dbo_dispatch() -> Iterator[None]:
-    """Extend native threshold selection to Async CAM Attention DP=1."""
+def use_async_cam_dbo_dispatch(
+    *,
+    force_window_u2: bool = False,
+    dspark_query_width: int | None = None,
+    allow_target_graph: bool = True,
+    keep_chunked_prefill: Callable[[], bool] | None = None,
+) -> Iterator[None]:
+    """Extend native DBO dispatch and keep Window U2 structurally fixed."""
     original_dispatch = model_runner.dispatch_cg_and_sync_dp
 
     # Patch reason: native dispatch returns early at DP=1 before DBO selection.
-    # Patch functionality: apply native eligibility and thresholds at DP=1;
-    # native dispatch continues to own every DP>1 descriptor.
+    # Patch functionality: apply native DBO eligibility at DP=1. Window DSpark
+    # dispatches the local target shape and keeps native DP sync for the draft.
+    # HCCL DSpark can keep a single prefill chunk intact before native DP sync.
     # Signature matches dispatch_cg_and_sync_dp at ced6857a.
     # Delegation exception: native descriptor/threshold selection stays upstream.
     # Removal plan: remove when native dispatch supports local DP=1 DBO.
@@ -177,6 +293,69 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
         uniform_decode: bool = False,
         dp_sync: DPSyncState | None = None,
     ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
+        if dspark_query_width is not None:
+            # The main model uses Window, so its target batch is local even
+            # when idle peers execute dummy steps. Only the A-side draft MoE
+            # needs the real DP agreement. All ranks enter one native sync.
+            num_ubatches = (
+                get_num_ubatches(parallel_config)
+                if allow_ubatching and parallel_config is not None
+                else 1
+            )
+            target = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=max(num_tokens, num_ubatches),
+                num_reqs=num_reqs,
+                num_ubatches=num_ubatches,
+                num_active_loras=num_active_loras,
+            )
+            if (
+                allow_target_graph
+                and not need_eager
+                and uniform_decode
+                and uniform_token_count == dspark_query_width
+                and cudagraph_manager is not None
+            ):
+                candidate = cudagraph_manager.dispatch(
+                    num_reqs=num_reqs,
+                    num_tokens=num_tokens,
+                    uniform_token_count=uniform_token_count,
+                    num_active_loras=num_active_loras,
+                    max_query_len=max_query_len,
+                    num_ubatches=num_ubatches,
+                )
+                if (
+                    candidate.cg_mode == CUDAGraphMode.FULL
+                    and candidate.num_active_loras == num_active_loras
+                    and candidate in cudagraph_manager.graphs
+                ):
+                    target = candidate
+            _, sync = original_dispatch(
+                None,
+                num_reqs,
+                target.num_tokens,
+                uniform_token_count,
+                dp_size,
+                dp_rank,
+                max_query_len=max_query_len,
+                need_eager=True,
+                num_active_loras=num_active_loras,
+                parallel_config=parallel_config,
+                allow_ubatching=False,
+                uniform_decode=uniform_decode,
+                dp_sync=dp_sync,
+            )
+            return target, sync
+
+        # ### PATCH START: preserve the native chunk of a single DSpark prefill
+        if (
+            allow_ubatching
+            and num_reqs == 1
+            and keep_chunked_prefill is not None
+            and keep_chunked_prefill()
+        ):
+            allow_ubatching = False
+        # ### PATCH END: preserve the native chunk of a single DSpark prefill
         desc, sync = original_dispatch(
             cudagraph_manager,
             num_reqs,
@@ -192,8 +371,22 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
             uniform_decode=uniform_decode,
             dp_sync=dp_sync,
         )
-        # ### PATCH START: native DBO eligibility without a DP handshake.
-        if (
+        # ### PATCH START: fixed Window U2 or native DBO eligibility.
+        if force_window_u2:
+            if parallel_config is None or get_num_ubatches(parallel_config) != 2:
+                raise RuntimeError("Window U2 requires exactly two microbatches")
+            # Window allocates two transport slots and cannot dynamically fall
+            # back to U1.  Match the verified DSV4 path: a one-token decode is
+            # padded to a second model token/request slot so both children run.
+            desc = replace(
+                desc,
+                num_tokens=max(int(desc.num_tokens), int(num_tokens), 2),
+                num_reqs=max(int(desc.num_reqs or num_reqs), 2)
+                if num_tokens < 2
+                else desc.num_reqs,
+                num_ubatches=2,
+            )
+        elif (
             dp_size == 1
             and allow_ubatching
             and parallel_config is not None
@@ -201,7 +394,7 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
             and num_tokens >= get_num_ubatches(parallel_config)
         ):
             desc = replace(desc, num_ubatches=get_num_ubatches(parallel_config))
-        # ### PATCH END: native DBO eligibility without a DP handshake.
+        # ### PATCH END: fixed Window U2 or native DBO eligibility.
         return desc, sync
 
     model_runner.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp
@@ -240,9 +433,47 @@ def use_async_cam_child_dp_metadata() -> Iterator[None]:
         ubatch_utils.DPMetadata = original_metadata
 
 
+def verification_stage_ranges(
+    rows: int, tokens: int, width: int, num_ubatches: int
+) -> tuple[tuple[slice, slice], ...]:
+    if (
+        num_ubatches < 1
+        or rows < num_ubatches
+        or rows % num_ubatches
+        or width < 1
+        or tokens != rows * width
+    ):
+        raise ValueError(f"Invalid verification shape: {rows} rows, {tokens} tokens")
+    rows_per_stage = rows // num_ubatches
+    return tuple(
+        (
+            slice(start, start + rows_per_stage),
+            slice(start * width, (start + rows_per_stage) * width),
+        )
+        for start in range(0, rows, rows_per_stage)
+    )
+
+
 @contextmanager
-def use_npu_input_batch_slicing() -> Iterator[None]:
+def use_npu_input_batch_slicing(
+    *, verification_width: int | None = None
+) -> Iterator[None]:
     original_slice = ubatch_utils._slice_input_batch
+    original_create = ubatch_utils.create_ubatch_slices
+
+    # Ascend pads query_start_loc by whole rows for a uniform FULL graph.
+    # Native slicing clamps an all-padding child back onto the last live
+    # request, changing its captured request count and its block-table rows.
+    def create_ubatch_slices(input_batch: InputBatch, num_ubatches: int):
+        rows = input_batch.num_reqs_after_padding
+        tokens = input_batch.num_tokens_after_padding
+        assert verification_width is not None
+        return [
+            UBatchSlice(reqs, toks)
+            for reqs, toks in verification_stage_ranges(
+                rows, tokens, verification_width, num_ubatches
+            )
+        ]
 
     # Native replace() retains the Ascend subtype but leaves seq_lens_np whole.
     # Delegation preserves native query/sequence truncation. Apply exactly its
@@ -282,10 +513,13 @@ def use_npu_input_batch_slicing() -> Iterator[None]:
         # ### PATCH END: extend native slicing with Ascend host lengths.
 
     ubatch_utils._slice_input_batch = _slice_input_batch
+    if verification_width is not None:
+        ubatch_utils.create_ubatch_slices = create_ubatch_slices
     try:
         yield
     finally:
         ubatch_utils._slice_input_batch = original_slice
+        ubatch_utils.create_ubatch_slices = original_create
 
 
 @contextmanager

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gc
 import queue
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -24,14 +25,21 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import vllm.v1.engine.core as core_module
+from vllm.v1.engine.core import _R
 
+from afd_plugin.compat.npu.profiler_control import create_ffn_profiler_control
 from afd_plugin.compat.vllm import (
     TARGET_VLLM_VERSION,
 )
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
-from afd_plugin.config import AFDConfig, parse_optional_afd_config
+from afd_plugin.config import (
+    HCCL_P2P_CONNECTOR,
+    WINDOW_CONNECTOR,
+    AFDConfig,
+    parse_optional_afd_config,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -207,24 +215,118 @@ def __init__(
     core_module.enable_envs_cache()
 
 
+# Upstream source: vllm/v1/engine/core.py @ ced6857afa0ea7b2e3f0846a62e1394e90f15607.
+# Patch reason: Multiproc worker replies have no RPC ID. A timed-out or partial
+# profiler collective can leave replies that a later RPC would read.
+# Patch functionality: retire the Multiproc channel on NPU HCCL or Window FFN
+# profile/status failures, including interrupts, and notify the native fatal
+# callback. FFN cleanup skips STOP on the failed channel.
+# Cost: no new normal-path RPC, synchronization or allocation; failure handling
+# changes existing executor state and submits its existing fatal notification.
+# Remove when upstream correlates/drains failed replies or terminalizes this
+# executor before any subsequent collective or model execution can reuse it.
+# Signature: matches upstream, including its original _R; no added parameters.
+def collective_rpc(
+    self,
+    method: str | Callable[..., _R],
+    timeout: float | None = None,
+    args: tuple = (),
+    kwargs: dict[str, Any] | None = None,
+) -> list[_R]:
+    # ### PATCH START: profiler RPC failure ownership
+    try:
+        # ### PATCH END: profiler RPC failure ownership
+        return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+    # ### PATCH START: profiler RPC failure ownership
+    except BaseException:
+        if (
+            method in ("profile", "afd_profiler_status")
+            and self.vllm_config.device_config.device_type == "npu"
+        ):
+            afd_config = _get_afd_config(self.vllm_config)
+            if afd_config is not None and (
+                afd_config.connector == HCCL_P2P_CONNECTOR
+                or (afd_config.connector == WINDOW_CONNECTOR and afd_config.role == "ffn")
+            ):
+                # Lazy worker-backend loading preserves UniProc/Ray isolation;
+                # only this failed NPU management path needs the MP class.
+                from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+                executor = self.model_executor
+                if isinstance(executor, MultiprocExecutor):
+                    executor.is_failed = True
+                    if afd_config.role == "ffn":
+                        self._afd_ffn_rpc_failed = True
+                    failure_callback = executor.failure_callback
+                    executor.failure_callback = None
+                    if failure_callback is not None:
+                        try:
+                            failure_callback()
+                        except BaseException:
+                            # Preserve the original RPC error even if either
+                            # notification or best-effort logging also fails.
+                            with suppress(BaseException):
+                                core_module.logger.exception(
+                                    "AFD profiler fatal notification failed; "
+                                    "preserving the original RPC failure"
+                                )
+        raise
+    # ### PATCH END: profiler RPC failure ownership
+
+
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
 # shutdown can touch attributes that were intentionally not initialized.
 # Patch functionality: stops the connector worker loop and shuts down the model
 # executor for AFD FFN engines while preserving upstream shutdown for non-AFD
 # engines.
+# HCCL cleanup failures preserve an active ordinary engine failure. Failed
+# executor shutdown skips subsequent global group destruction until process exit.
+# HCCL completion logs distinguish acknowledged peer STOP and successful native
+# resource teardown; errors and interrupts do not advertise a clean exit. Remove
+# these diagnostics when native headless lifecycle exposes equivalent results.
 # Signature: matches upstream; no added parameters.
 def shutdown(self):
     # ### PATCH START: AFD FFN EngineCore shutdown
     # Stop the connector-driven worker loop before shutting down the executor;
     # scheduler/KV state may not exist for FFN daemon engines.
     if _is_afd_ffn_engine(self):
-        _stop_ffn_worker_loop(self)
-        model_executor = getattr(self, "model_executor", None)
-        if model_executor is not None:
-            model_executor.shutdown()
-        with suppress(Exception):
-            gc.unfreeze()
-        core_module.cleanup_dist_env_and_memory()
+        active_error = sys.exc_info()[1]
+        afd_config = _get_afd_config(self.vllm_config)
+        try:
+            # A timed-out/partial management collective leaves untagged replies.
+            # Native executor shutdown closes death pipes and owns process
+            # termination; sending a further STOP RPC could consume stale data.
+            if not self._afd_ffn_rpc_failed:
+                _stop_ffn_worker_loop(self)
+            model_executor = getattr(self, "model_executor", None)
+            if model_executor is not None:
+                model_executor.shutdown()
+            with suppress(Exception):
+                gc.unfreeze()
+            core_module.cleanup_dist_env_and_memory()
+            if (
+                not self._afd_ffn_rpc_failed
+                and self._afd_hccl_peer_stop_complete
+                and (
+                    active_error is None
+                    or isinstance(active_error, SystemExit)
+                    and active_error.code in (None, 0)
+                )
+            ):
+                core_module.logger.info("AFD HCCL FFN engine cleanup complete.")
+        except Exception:
+            if (
+                afd_config is None
+                or afd_config.connector != HCCL_P2P_CONNECTOR
+                or not isinstance(active_error, Exception)
+            ):
+                raise
+            # Native run_engine_core calls shutdown from finally. Preserve its
+            # active terminal failure; a failed worker shutdown must not lead
+            # to destroying groups that its receive thread may still use.
+            core_module.logger.exception(
+                "HCCL FFN cleanup failed; preserving the active engine failure"
+            )
         return
     # ### PATCH END: AFD FFN EngineCore shutdown
 
@@ -252,6 +354,7 @@ def shutdown(self):
 # even though FFN daemons do not own request KV blocks.
 # Patch functionality: returns a minimal KV-cache-shaped result for AFD FFN
 # configs while preserving upstream KV cache initialization for non-AFD configs.
+# DSpark PD also retains the per-layer worker schema for scheduler tickets.
 # Signature: matches upstream; no added parameters.
 @core_module.instrument(span_name="Prepare model")
 def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -348,6 +451,23 @@ def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
     scheduler_kv_cache_config = core_module.generate_scheduler_kv_cache_config(
         kv_cache_configs
     )
+    # ### PATCH START: keep the DSpark PD worker schema at the scheduler seam
+    if (
+        vllm_config.device_config.device_type == "npu"
+        and vllm_config.kv_transfer_config is not None
+    ):
+        from afd_plugin.compat.npu.runtime_config import uses_deepseek_v41_dspark_pd
+
+        if uses_deepseek_v41_dspark_pd(vllm_config):
+            from afd_plugin.compat.npu.dspark_pd import draft_schema_digest
+
+            # The scheduler's representative spec loses per-layer details.
+            # Bind the ticket to the same full schema the workers register.
+            schemas = {draft_schema_digest(vllm_config, cfg) for cfg in kv_cache_configs}
+            if len(schemas) != 1:
+                raise ValueError("DSpark PD requires one worker KV schema per engine")
+            scheduler_kv_cache_config.afd_dspark_schema_digest = schemas.pop()
+    # ### PATCH END: keep the DSpark PD worker schema at the scheduler seam
     vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
     kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
     if kv_cache_groups:
@@ -582,6 +702,8 @@ def _initialize_ffn_engine_core(
     self.vllm_config = vllm_config
     self.afd_config = afd_config
     self.log_stats = log_stats
+    self._afd_hccl_peer_stop_complete = False
+    self._afd_ffn_rpc_failed = False
 
     with suppress(Exception):
         vllm_config.afd_config = afd_config
@@ -597,6 +719,7 @@ def _initialize_ffn_engine_core(
         )
 
     self.model_executor = executor_class(vllm_config)
+    self._pooler_config_logged = False
     if executor_fail_callback is not None:
         self.model_executor.register_failure_callback(executor_fail_callback)
 
@@ -629,6 +752,8 @@ def _prepare_late_loaded_ffn_engine_core(
 ) -> None:
     afd_config = _get_afd_config(vllm_config)
     self.afd_config = afd_config
+    self._afd_hccl_peer_stop_complete = False
+    self._afd_ffn_rpc_failed = False
     with suppress(Exception):
         vllm_config.afd_config = afd_config
 
@@ -647,40 +772,150 @@ def _prepare_late_loaded_ffn_engine_core(
             scheduler_config.get_scheduler_cls = lambda: _AFDFFNNoopScheduler
 
 
+def _process_npu_ffn_control_requests(engine: core_module.EngineCoreProc) -> None:
+    """Drain native management requests without entering the FFN scheduler."""
+    types = core_module.EngineCoreRequestType
+    while True:
+        try:
+            request_type, request = engine.input_queue.get_nowait()
+        except queue.Empty:
+            return
+        if request_type in (types.UTILITY, types.WAKEUP, types.EXECUTOR_FAILED):
+            engine._handle_client_request(request_type, request)
+        else:
+            core_module.logger.warning(
+                "Ignoring unsupported NPU FFN request %s", request_type
+            )
+
+
+# Plugin-owned daemon loop reached by the patched native run_busy_loop. The
+# existing executor and management thread also own the explicitly configured
+# local profiler endpoint; default execution creates no listener. Remove that
+# adapter when native headless EngineCore offers an external fixed profiler API.
 def _run_ffn_busy_loop(self, core_module: Any) -> None:
+    afd_config = _get_afd_config(self.vllm_config)
+    uses_hccl = afd_config is not None and afd_config.connector == HCCL_P2P_CONNECTOR
     started = False
+    peer_stopped = False
+    profiler_control = None
+    if uses_hccl:
+        self.process_input_queue_block = False
     try:
-        self.model_executor.collective_rpc("start_ffn_server_loop")
+        # ### PATCH START: explicitly owned headless F profiler management
+        # This plugin helper owns the existing F executor and management thread.
+        # Bind before worker startup so an invalid explicit socket cannot leave
+        # a running worker behind. Disabled mode performs no socket operations.
+        profiler_control = create_ffn_profiler_control(
+            self.vllm_config, self.model_executor
+        )
+        # ### PATCH END: explicitly owned headless F profiler management
+        try:
+            self.model_executor.collective_rpc("start_ffn_server_loop")
+        except BaseException:
+            if uses_hccl:
+                self._afd_ffn_rpc_failed = True
+            raise
         started = True
         # Emit readiness only after the collective start RPC succeeded; the
         # worker connector loop may not be ready to receive before this point.
         core_module.logger.info(
             "AFD FFN EngineCore started; workers run connector loop."
         )
-        while _is_running(self, core_module):
-            self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
+        while True:
+            if uses_hccl:
+                if not self._handle_shutdown():
+                    break
+                # Keep native management RPCs and executor failure messages
+                # live while the worker thread owns connector computation.
+                self._process_input_queue()
+                # ### PATCH START: fixed profiler requests to this F executor
+                if profiler_control is not None:
+                    profiler_control.poll()
+                # ### PATCH END: fixed profiler requests to this F executor
+                # HCCL STOP ends the service thread without raising an error.
+                # Each DP core polls only its own executor's workers. All of
+                # them must report STOP before this core can exit cleanly.
+                executor_world_size = self.vllm_config.parallel_config.world_size
+                try:
+                    statuses = self.model_executor.collective_rpc(
+                        "poll_hccl_ffn_service"
+                    )
+                except BaseException:
+                    self._afd_ffn_rpc_failed = True
+                    raise
+                if len(statuses) != executor_world_size or any(
+                    type(status) is not bool for status in statuses
+                ):
+                    raise RuntimeError(
+                        "HCCL FFN status RPC must return one boolean per executor "
+                        f"worker (expected {executor_world_size})"
+                    )
+                if not any(statuses):
+                    self.shutdown_state = core_module.EngineShutdownState.SHUTTING_DOWN
+                    peer_stopped = True
+                    break
+            else:
+                if not _is_running(self, core_module):
+                    break
+                if self.vllm_config.device_config.device_type == "npu":
+                    _process_npu_ffn_control_requests(self)
+                self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
             time.sleep(0.5)
     except KeyboardInterrupt:
+        if self._afd_ffn_rpc_failed or (
+            profiler_control is not None and profiler_control.rpc_failed
+        ):
+            raise
         core_module.logger.info(
             "AFD FFN EngineCore shutting down after KeyboardInterrupt"
         )
     except Exception:
+        if profiler_control is not None and profiler_control.rpc_failed:
+            self._afd_ffn_rpc_failed = True
         core_module.logger.exception("AFD FFN EngineCore encountered a fatal error")
         raise
     finally:
-        if started:
-            _stop_ffn_worker_loop(self)
+        # ### PATCH START: failed ordered management RPC channel
+        # Profiler/start/poll/STOP failures can leave late untagged replies.
+        # One host flag prevents more collectives; native executor shutdown
+        # owns process termination. No device work or synchronization is added.
+        if profiler_control is not None and profiler_control.rpc_failed:
+            self._afd_ffn_rpc_failed = True
+        # ### PATCH END: failed ordered management RPC channel
+        # ### PATCH START: release only the owned local management endpoint
+        if profiler_control is not None:
+            try:
+                profiler_control.close()
+            except OSError:
+                core_module.logger.debug(
+                    "AFD FFN profiler control cleanup failed", exc_info=True
+                )
+        # ### PATCH END: release only the owned local management endpoint
+        if started and not self._afd_ffn_rpc_failed:
+            _stop_ffn_worker_loop(self, raise_errors=uses_hccl and peer_stopped)
+            # ### PATCH START: acknowledged HCCL shutdown diagnostics
+            if uses_hccl and peer_stopped:
+                self._afd_hccl_peer_stop_complete = True
+                core_module.logger.info("AFD HCCL FFN peer STOP complete.")
+            # ### PATCH END: acknowledged HCCL shutdown diagnostics
 
     raise SystemExit
 
 
-def _stop_ffn_worker_loop(self) -> None:
+def _stop_ffn_worker_loop(self, *, raise_errors: bool = False) -> None:
     model_executor = getattr(self, "model_executor", None)
     if model_executor is None:
         return
+    if self._afd_ffn_rpc_failed:
+        return
     try:
         model_executor.collective_rpc("stop_ffn_server_loop")
-    except Exception:
+    except BaseException as error:
+        afd_config = _get_afd_config(self.vllm_config)
+        if afd_config is not None and afd_config.connector == HCCL_P2P_CONNECTOR:
+            self._afd_ffn_rpc_failed = True
+        if raise_errors or not isinstance(error, Exception):
+            raise
         core_module.logger.debug(
             "AFD FFN worker loop stop failed or was already stopped",
             exc_info=True,
@@ -722,6 +957,7 @@ def _get_afd_config(vllm_config: VllmConfig | None) -> AFDConfig | None:
 if _is_target_vllm_compatible():
     core_module.EngineCore.__init__ = __init__
     core_module.EngineCore._initialize_kv_caches = _initialize_kv_caches
+    core_module.EngineCore.collective_rpc = collective_rpc
     core_module.EngineCore.shutdown = shutdown
     core_module.EngineCoreProc.run_busy_loop = run_busy_loop
     core_module.DPEngineCoreProc.run_busy_loop = run_busy_loop

@@ -18,8 +18,10 @@ class AFDRankMapping:
     """Rank mapping for the P2P connector.
 
     The P2P world always places FFN ranks first, followed by Attention ranks:
-    ``[F0, F1, ..., A0, A1, ...]``. Each FFN rank owns one subgroup containing
-    itself at subgroup rank 0 and one or more consecutive Attention ranks.
+    ``[F0, F1, ..., A0, A1, ...]``. The default builder assigns each FFN rank
+    a subgroup containing itself at rank 0 and consecutive Attention ranks.
+    The HCCL layout builder also represents fanout groups with several FFN
+    peers; consumers use ``subgroup_ranks`` and ``rank_in_subgroup`` directly.
     """
 
     role: str
@@ -41,6 +43,81 @@ class AFDRankMapping:
     @property
     def participates_in_dp_metadata_group(self) -> bool:
         return self.world_rank < self.ffn_size or self.is_attention_top_min_size_rank
+
+
+@dataclass(frozen=True, slots=True)
+class AFDWindowRankMapping:
+    """FFN-first global rank mapping used by the Window connector."""
+
+    world_rank: int
+    attention_size: int
+    ffn_size: int
+    peer_ranks: tuple[int, ...]
+
+    @property
+    def world_size(self) -> int:
+        return self.attention_size + self.ffn_size
+
+
+@dataclass(frozen=True, slots=True)
+class AFDWindowExpertLayout:
+    """Fixed expert slots owned by one Window FFN role rank."""
+
+    kind: str
+    local_expert_start: int
+    local_expert_count: int
+
+    @property
+    def is_shared(self) -> bool:
+        return self.kind == "shared"
+
+
+def build_window_expert_layout(
+    *, routed_expert_num: int, ffn_size: int, ffn_rank: int
+) -> AFDWindowExpertLayout:
+    """Return the deterministic shared-first Window expert layout."""
+
+    if routed_expert_num <= 0:
+        raise ValueError("Window AFD requires routed_expert_num > 0")
+    if ffn_size < 2:
+        raise ValueError("Window AFD requires shared and routed FFN ranks")
+    if not 0 <= ffn_rank < ffn_size:
+        raise ValueError(f"Window FFN rank {ffn_rank} is outside size {ffn_size}")
+    routed_rank_num = ffn_size - 1
+    if routed_rank_num > routed_expert_num:
+        raise ValueError("Every routed Window FFN rank must own an expert")
+    if ffn_rank == 0:
+        return AFDWindowExpertLayout("shared", routed_expert_num, 1)
+    routed_rank = ffn_rank - 1
+    base_count, extra_rank_num = divmod(routed_expert_num, routed_rank_num)
+    local_expert_count = base_count + int(routed_rank < extra_rank_num)
+    local_expert_start = routed_rank * base_count + min(routed_rank, extra_rank_num)
+    return AFDWindowExpertLayout("routed", local_expert_start, local_expert_count)
+
+
+def build_window_rank_mapping(
+    config: AFDConfig, role_rank: int
+) -> AFDWindowRankMapping:
+    """Build FFN-first global ranks and opposite-role Window peers."""
+
+    attention_size, ffn_size = topology_from_config(config)
+    if attention_size <= 0 or ffn_size <= 0:
+        raise ValueError("Window AFD requires positive role sizes")
+    if config.role == "ffn":
+        if not 0 <= role_rank < ffn_size:
+            raise ValueError(f"FFN role rank {role_rank} is outside size {ffn_size}")
+        world_rank = role_rank
+        peer_ranks = tuple(range(ffn_size, ffn_size + attention_size))
+    elif config.role == "attention":
+        if not 0 <= role_rank < attention_size:
+            raise ValueError(
+                f"Attention role rank {role_rank} is outside size {attention_size}"
+            )
+        world_rank = ffn_size + role_rank
+        peer_ranks = tuple(range(ffn_size))
+    else:
+        raise ValueError(f"unknown AFD role {config.role!r}")
+    return AFDWindowRankMapping(world_rank, attention_size, ffn_size, peer_ranks)
 
 
 def topology_from_config(config: AFDConfig) -> tuple[int, int]:
