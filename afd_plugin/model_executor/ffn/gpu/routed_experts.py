@@ -3,42 +3,31 @@
 """This FFN rank's routed experts, run as vLLM's modular MoE kernels.
 
 Attention routes the tokens; the connector delivers the rows routed to this
-rank's experts and sends the output back. vLLM builds every MoE layer and
-processes its weights for the kernel ``--moe-backend`` selects; this module
-runs each layer as vLLM's ``FusedMoEKernel`` of that kernel and the wire's
-prepare/finalize (``wires``), the way vLLM runs a layer under DP+EP: the
-prepare step turns the received rows into what vLLM's DeepEP V2 receive hands
-the kernel, vLLM's workspace manager holds the workspaces, and the finalize
-step weights and reduces into the output the connector sends.
+rank's experts and sends the output back. vLLM builds every MoE layer for the
+kernel ``--moe-backend`` selects; this module runs each layer as vLLM's
+``FusedMoEKernel`` of that kernel and a wire prepare/finalize (``wires``),
+which hands the kernel what vLLM's DeepEP V2 receive hands it under DP+EP.
 
 - ``decomposed_routed_experts`` wraps the FFN model's construction so every
-  ``RoutedExperts`` gets a modular kernel. With ``--moe-backend auto`` it takes
-  padded rows: vLLM's oracle picks it as it would for native DeepEP V2. An
-  explicit ``--moe-backend`` may also name a ``Standard`` kernel (Marlin,
-  CUTLASS); such a layer reads the rows as the ``standard`` wire.
+  ``RoutedExperts`` gets a modular kernel, picked by ``auto`` as for native
+  DeepEP V2; an explicit ``--moe-backend`` may also name an allowed
+  ``Standard`` kernel, which reads the rows as the ``standard`` wire.
 - ``FFNRoutedExperts`` binds each MoE layer after the load, describes the
-  experts and the wire for the handshake (``spec``), sizes the workspaces
-  (``reserve``) and returns one ``LayerExperts`` per layer (``layer``).
+  experts for the handshake (``spec``), sizes the workspaces (``reserve``)
+  and returns one ``LayerExperts`` per layer (``layer``).
 
-Every padded-row kernel gets what vLLM's DeepEP V2 receive hands it: global
-ids (``-1`` for inactive routes), the model's expert count and the layer's
-expert map. Humming (``HummingGroupedExperts``, ``HummingIndexedExperts``)
-sizes its permute scratch by that count, so it needs no special case.
-
-The connector keeps the transport: its lanes, bucket ladder, DBO order and
-combine handoff are outside the kernel. So the FFN calls the kernel's three
-steps itself (``FusedMoEKernelModularImpl._prepare``, ``_fused_experts``,
-``_finalize``) to put the output in the lane's memory pool; the public
-``FusedMoEKernel.apply`` allocates it on the caller's stream instead.
+The FFN calls the kernel's three steps itself
+(``FusedMoEKernelModularImpl._prepare``, ``_fused_experts``, ``_finalize``)
+to put the output in the lane's memory pool; ``FusedMoEKernel.apply``
+allocates it on the caller's stream instead.
 
 Grouped rows (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer run vLLM's
 grouped GEMM on the connector's layout in place instead of ``apply``'s
-permute and gather (``m_grouped_fp8_gemm_nt_contiguous``,
-``silu_mul_per_token_group_quant_fp8_colmajor``), with the routing weight
-folded into the second GEMM's fp32 input scales. vLLM v0.34.0's DeepGEMM
-kernel cannot take grouped input; revise once the supported vLLM has
-vllm#68224 (``ExpertTokensMetadata.expert_input_alignment``): pass the groups
-to ``DeepGemmExperts`` through the kernel instead.
+permute and gather, with the routing weight folded into the second GEMM's
+fp32 input scales. vLLM v0.34.0's DeepGEMM kernel cannot take grouped input;
+revise once the supported vLLM has vllm#68224
+(``ExpertTokensMetadata.expert_input_alignment``): pass the groups to
+``DeepGemmExperts`` through the kernel instead.
 """
 
 from __future__ import annotations

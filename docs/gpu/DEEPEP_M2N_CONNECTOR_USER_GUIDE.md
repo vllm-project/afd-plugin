@@ -83,27 +83,16 @@ post-load handshake and every rank uses it:
 | Any other kernel, including DeepGEMM on Blackwell | Token-major: one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights; one reply row per token. |
 
 These are vLLM's two DeepEP V2 receive layouts (`do_expand=True` and
-`do_expand=False`), and the FFN hands its kernel what vLLM's DeepEP V2
-receive would hand it under DP+EP: global expert ids with the layer's
-`expert_map`, `-1` for routes to other ranks and for padding rows past the
-received count, and `ExpertTokensMetadata` (the received-row prefix sum, or
-the per-expert counts of grouped rows).
+`do_expand=False`). The FFN runs each MoE layer as vLLM's `FusedMoEKernel`,
+on the inputs vLLM's DeepEP V2 receive hands the kernel under DP+EP. It runs:
 
-The FFN runs each MoE layer as vLLM's `FusedMoEKernel` of the layer's
-experts kernel and a prepare/finalize for the wire the kernel reads:
+- Kernels vLLM pairs with DeepEP V2 (Triton, DeepGEMM, Humming). With
+  `--moe-backend auto` vLLM picks among them as for native DeepEP V2
+  (DeepGEMM on block-FP8 experts).
+- `Standard` kernels (Marlin, CUTLASS, FlashInfer CUTLASS), only when an
+  explicit `--moe-backend` names them, as vLLM runs them under allgather EP.
 
-- Kernels vLLM's DeepEP V2 pairs with (`PaddedStandard` format: Triton,
-  DeepGEMM, Humming) read the rows as the `deepep_v2` wire, as above. With
-  `--moe-backend auto` vLLM's backend oracle picks only among them, as it does
-  for native DeepEP V2: `auto` on block-FP8 experts picks DeepGEMM.
-- `Standard`-format kernels (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer
-  CUTLASS) run only when an explicit `--moe-backend` names them. They read the
-  rows as the `standard` wire, as vLLM runs them under allgather EP: every id
-  a valid expert, with inactive routes and padding rows on a sentinel expert
-  that one extra `expert_map` entry sends to `-1`.
-
-Batched kernels and other `Standard` kernels are not supported; an explicit
-`--moe-backend` naming one fails when the FFN loads.
+Any other kernel fails when the FFN loads.
 
 The wire is FP8 block-128 (e4m3 rows, one fp32 scale per 128 channels) when
 every FFN layer's kernel takes block-FP8 input, as vLLM's DeepEP V2 quantizes

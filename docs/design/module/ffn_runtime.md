@@ -549,57 +549,26 @@ runner skips the DP metadata setup above and sets an empty forward context
 around the layers, which vLLM's Humming kernels read in `apply`.
 
 The runner builds the model inside `decomposed_routed_experts()`, which
-registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`
-during the load. That class sets `FusedMoEConfig.require_decomposed_backend`
-before vLLM's MoE oracle picks the kernel, so every MoE layer of every model,
-including models added later, gets a modular kernel: `auto` picks among
-them, and a monolithic `--moe-backend` fails before the weights load. The
-FFN needs a modular kernel because its rows are already routed. With
-`--moe-backend auto` it also makes the layer's
-`FusedMoEConfig.activation_format` `PaddedStandard` instead of `Standard` (a
-`FusedMoEConfig` subclass that overrides only that property), so the oracle
-skips `Standard`-only kernels and picks what it would pick for native DeepEP
-V2. An explicit backend keeps `Standard`, so it may name a `Standard` kernel.
+registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`, so
+every MoE layer of every model gets a modular kernel (the rows are already
+routed) and a monolithic `--moe-backend` fails before the weights load. With
+`--moe-backend auto` the layer's activation format is `PaddedStandard`, so
+vLLM's oracle picks what it picks for native DeepEP V2; an explicit backend
+may also name a `Standard` kernel.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
-runs each MoE layer as vLLM's `FusedMoEKernel` of the layer's
-`FusedMoEExpertsModular` and the wire's prepare/finalize, and fails on a
-monolithic kernel or none, a batched kernel, or a `Standard` kernel off the
-allow-list (Marlin, CUTLASS FP8/FP4/MXFP4/W4A8, FlashInfer CUTLASS). A wire is a subclass of `AFDWorkerPrepareAndFinalize`
-(`model_executor/ffn/gpu/wires/`): vLLM's prepare/finalize contract for rows
-the connector already received. Its `prepare` reads the rows bound with
-`receiving(rows)` and ignores vLLM's `a1` and routing arguments, never reads
-the forward context or device values on the host; its `finalize` is vLLM's
-local one (`MoEPrepareAndFinalizeNoDPEPModular`, the base), which weights and
-reduces into the output with no communication. Each layer
-reads the rows as the wire its kernel pairs with.
-`DeepEPV2WorkerPrepareAndFinalize` (`deepep_v2`), for kernels that take
-padded rows, hands the kernel what
-vLLM's DeepEP V2 receive would: global expert ids (one launch,
-`expert_ids.globalize_topk_ids`, vLLM's `_globalize_recv_topk_idx` rule)
-with the layer's own `expert_map` and expert count, `-1` for routes to other
-ranks and rows past the received count (`RoutedRows.psum_recv_per_rank`),
-`ExpertTokensMetadata` with that prefix sum (or the per-expert counts of
-grouped rows for DeepGEMM), and BF16 rows quantized as vLLM's prepare step
-does (a tensor-wide scale over the received rows only). Its subclass
-`StandardWorkerPrepareAndFinalize` (`standard`), for the allowed `Standard`
-kernels, hands the same rows on vLLM's `Standard` contract, as vLLM runs
-those kernels under allgather EP: inactive routes and padding rows become a
-sentinel expert `E`, called with `E + 1` experts and the layer's `expert_map`
-plus a `-1` entry for it. The `ExpertsSpec` reports the wire format the
-kernels take (FP8 block-128 when every layer takes block-FP8 input, as
-vLLM's DeepEP V2 quantizes before dispatch, else BF16).
-
-The FFN calls the kernel's steps (`FusedMoEKernelModularImpl._prepare`,
-`_fused_experts` with `output_alias`, `_finalize`, vLLM private API pinned to
-v0.34.0) instead of `FusedMoEKernel.apply`, so the output is the buffer the
-connector allocated in the lane's memory pool. Workspaces come from vLLM's
-workspace manager, as for any modular kernel. The runner passes the experts'
-`ExpertsSpec` and the MoE layer indices to the collective
-`init_afd_connector()`, then `reserve` grows the workspace manager and the
-wire's id and weight buffers for the connector's `max_received_rows`,
-shared by all layers and micro-batches, so graph capture allocates none. The
-bound kernels are logged at INFO on the `afd_plugin` logger.
+runs each MoE layer as vLLM's `FusedMoEKernel` of its experts kernel and a wire
+prepare/finalize (`model_executor/ffn/gpu/wires/`), which hands the kernel
+what vLLM's DeepEP V2 receive would. Kernels vLLM pairs with DeepEP V2
+(`PaddedStandard`) use the `deepep_v2` wire; the allow-listed `Standard`
+kernels use the `standard` wire (a sentinel expert mapped to `-1`, as vLLM
+runs them under allgather EP); any other kernel fails at load. The FFN calls
+the kernel's private steps (`_prepare`, `_fused_experts`, `_finalize`) so the
+output lands in the connector's buffer, and `reserve` grows vLLM's workspaces
+for the connector's `max_received_rows` before graph capture. The
+`ExpertsSpec` the FFN reports to `init_afd_connector()` carries the wire
+format: FP8 block-128 when every layer takes block-FP8 input, as vLLM's
+DeepEP V2 quantizes before dispatch, else BF16.
 
 The kernels set the receive layout:
 
@@ -611,10 +580,8 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's steps, with the ids,
-  expert map and expert count of the layer's wire (above). Humming kernels
-  read the `deepep_v2` wire like any padded-row kernel: the model's expert
-  count is the size of their permute scratch, so they need no special case.
+- Otherwise: the token-major receive and the kernel's steps, on the
+  layer's wire (above).
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
