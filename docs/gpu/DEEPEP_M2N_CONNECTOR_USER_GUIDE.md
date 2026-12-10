@@ -135,13 +135,10 @@ weight format), and the placement of the ranks over NVLink domains. The FFN
 adopts the Attention TP size, dispatch capacity and bucket ladder reported by
 the Attention ranks.
 
-The handshake also compares a protocol version, which changes whenever the
-handshake or wire contract does (`deepep_m2n/3` added `transport`;
-`deepep_m2n/7` takes the receive layout from the FFN's experts kernel;
-`deepep_m2n/8` runs the experts as vLLM's `FusedMoEKernel` on global ids;
-`deepep_m2n/9` takes the wire format from the FFN's experts kernel). Ranks
-whose plugin versions use different protocols fail with `ranks disagree on
-protocol`, even when their options are identical. Upgrade and restart every
+The handshake also compares a protocol version (`deepep_m2n/N`), which
+changes whenever the handshake or wire contract does. Ranks whose plugin
+versions use different protocols fail with `ranks disagree on protocol`, even
+when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN
 services; upgrading one role at a time is not supported.
 
@@ -282,7 +279,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name a `Standard` kernel (Marlin, CUTLASS, FlashInfer CUTLASS), which runs on the `standard` wire; the wire format then follows that kernel. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8) and Humming (block FP8, weight-only 4-bit). |
+| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name a `Standard` kernel (Marlin, CUTLASS, FlashInfer CUTLASS), which runs on the `standard` wire; the wire format then follows that kernel. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |

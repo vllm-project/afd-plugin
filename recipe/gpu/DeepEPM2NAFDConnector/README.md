@@ -141,16 +141,12 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN's `--moe-backend` selects its vLLM experts kernel: `auto` picks
-  among those vLLM pairs with DeepEP V2 (modular kernels that take padded
-  rows: Triton, DeepGEMM, Humming); an explicit backend may also name Marlin,
-  CUTLASS or FlashInfer CUTLASS, which run on vLLM's `Standard` contract.
+- The FFN's `--moe-backend` selects its vLLM experts kernel; `auto` picks
+  as native DeepEP V2 does (see
+  [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path)).
   BF16 recipes use `auto` (Triton); block-FP8 recipes set `deep_gemm` in
-  `FFN_ARGS` (`auto` picks it too), which on Hopper also gives the
-  expert-major receive. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
-  Attention's unquantized experts. vLLM logs the backend (`Using DEEPGEMM Fp8
-  MoE backend ...`); for the plugin's layout and kernel lines see
-  [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path).
+  `FFN_ARGS`. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
+  Attention's unquantized experts.
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the
