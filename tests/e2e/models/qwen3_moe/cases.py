@@ -209,7 +209,7 @@ if __name__ == "__main__":
                 *SCENARIOS,
                 *DEEPEP_M2N_SCENARIOS,
                 *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
-                *DEEPEP_M2N_HUMMING_SCENARIOS,
+                *DEEPEP_M2N_FP8_SCENARIOS,
             ),
         )
     )
