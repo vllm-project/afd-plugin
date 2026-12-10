@@ -9,7 +9,6 @@ over DeepEP M2N, where Attention also runs the gate and the shared experts.
 The returned FFN activation is the sole FFN-to-Attention tensor.
 """
 
-import threading
 from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -17,13 +16,16 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
-from vllm.model_executor.layers import fused_moe
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, parse_afd_config
-from afd_plugin.model_executor.ffn.remote import BUILD_EXPERT_FIXED_ARGS, build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -40,6 +42,7 @@ from afd_plugin.model_executor.models.model_utils import (
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 
 def _checkpoint_weight_roles(
@@ -86,8 +89,6 @@ _FFN_OWNED_FACTORY_ARGS = (
     "bias_vl",
     *BUILD_EXPERT_FIXED_ARGS,
 )
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
 
 
 class _FFNOwnedGate(nn.Module):
@@ -143,42 +144,32 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 topk_indices_buffer=topk_indices_buffer,
                 aux_stream_list=aux_stream_list,
             )
-            # vLLM's MoE block always builds local experts. For this one
-            # constructor call its FusedMoEFactory name reaches build_expert()
-            # (RFC #630, option B). This constructor owns the swap from reading
-            # vLLM's factory until restoring it; other Attention constructors
-            # wait. Over DeepEP M2N, Attention keeps the gate, its routing
-            # tables and the shared experts, and sends the routes.
+            # vLLM's MoE block always builds local experts; for this one
+            # constructor call, use_remote_experts_factory() sends its
+            # FusedMoEFactory call to build_expert() (RFC #630, option B).
+            # Over DeepEP M2N, Attention keeps the gate, its routing tables and
+            # the shared experts, and sends the routes.
             routes_on_attention = connector_requires_attention_topk_routing(afd_config)
-            with _FACTORY_SWAP_LOCK:
-                native_factory = native.FusedMoEFactory
-                if native_factory is not fused_moe.FusedMoEFactory:
-                    raise RuntimeError(
-                        "deepseek_v4.FusedMoEFactory is already replaced"
-                    )
 
-                def remote_experts(**kwargs: Any) -> nn.Module:
-                    if routes_on_attention:
-                        for name in BUILD_EXPERT_FIXED_ARGS:
-                            kwargs.pop(name, None)
-                        # As native: the router scales the top-k weights.
-                        return build_expert(
-                            vllm_config, apply_routed_scale_to_output=False, **kwargs
-                        )
-                    for name in _FFN_OWNED_FACTORY_ARGS:
+            def remote_experts(**kwargs: Any) -> "MoERunner":
+                if routes_on_attention:
+                    for name in BUILD_EXPERT_FIXED_ARGS:
                         kwargs.pop(name, None)
-                    return build_expert(vllm_config, gate=None, **kwargs)
-
-                native.FusedMoEFactory = remote_experts
-                try:
-                    self.ffn = native.DeepseekV4MoE(
-                        vllm_config,
-                        prefix=f"{prefix}.ffn",
-                        use_sequence_parallel=self.use_sequence_parallel,
-                        num_hash_layers=config.mlp_layer_types.count("hash_moe"),
+                    # As native: the router scales the top-k weights.
+                    return build_expert(
+                        vllm_config, apply_routed_scale_to_output=False, **kwargs
                     )
-                finally:
-                    native.FusedMoEFactory = native_factory
+                for name in _FFN_OWNED_FACTORY_ARGS:
+                    kwargs.pop(name, None)
+                return build_expert(vllm_config, gate=None, **kwargs)
+
+            with use_remote_experts_factory(native, remote_experts):
+                self.ffn = native.DeepseekV4MoE(
+                    vllm_config,
+                    prefix=f"{prefix}.ffn",
+                    use_sequence_parallel=self.use_sequence_parallel,
+                    num_hash_layers=config.mlp_layer_types.count("hash_moe"),
+                )
             if not routes_on_attention:
                 # The FFN role runs the gate and the shared experts.
                 self.ffn.gate = _FFNOwnedGate()

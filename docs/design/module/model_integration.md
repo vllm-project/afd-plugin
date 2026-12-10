@@ -288,9 +288,13 @@ two-dimensional FFN activation plus token-aligned `input_ids` through the
 remote experts of vLLM's own `DeepseekV4MoE`. FFN owns the complete native
 `DeepseekV4MoE`, including its hash router, and returns the FFN activation.
 
-Attention builds the native `DeepseekV4MoE` while the module's
-`FusedMoEFactory` name is bound to `build_expert()`, and restores the name
-afterwards. The gate and the shared experts are then dropped, so the block
+Attention builds the native `DeepseekV4MoE` under
+`use_remote_experts_factory()` in `ffn/remote.py`: for that one constructor
+call, and only on its thread, the module's `FusedMoEFactory` name builds the
+experts with `build_expert()`. Constructors take the swap one at a time under
+a lock, a factory someone else replaced is refused, and the name is restored
+afterwards, also when construction fails. The gate and the shared experts are
+then dropped, so the block
 keeps no parameters and vLLM's own decoder-layer and MoE forward run on
 Attention. `AFDRemoteMoERunner` owns metadata creation, stage selection and
 send/yield/receive
@@ -434,10 +438,8 @@ for the eager Attention DP2/PCP2 and FFN EP4 configuration.
 `AFDQwen3MoeModel` uses the native `decoder_layer_type` injection hook. The
 Attention role constructs native Qwen Attention and normalization modules, and
 for MoE layers vLLM's own `Qwen3MoeSparseMoeBlock`, built from a config view
-without the shared expert. For that one constructor call, and only on its
-thread, `qwen3_moe.FusedMoEFactory` builds the experts with `build_expert()`,
-as for DeepSeek. Constructors take the swap one at a time under a lock, and a
-factory someone else replaced is refused. With P2P, it sends hidden states and FFN
+without the shared expert under `use_remote_experts_factory()`, as for
+DeepSeek V4. With P2P, it sends hidden states and FFN
 runs the complete native MLP or MoE block; `compute_gate_on_attention=false`
 is required. With DeepEP M2N, Attention owns gate/top-k and FFN runs routed
 experts only; this requires `compute_gate_on_attention=true`, every layer to
@@ -454,12 +456,16 @@ flag, EPLB and pipeline parallelism before that.
 
 `AFDQwen3_5MoeForConditionalGeneration` is a distinct wrapper around vLLM's
 native hybrid Qwen3.5/3.6 architecture. Attention owns embeddings, norms, and
-linear/full-attention state. Its MoE keeps the native
-`Qwen3NextSparseMoeBlock.forward`, with experts built through `build_expert()`
-as for DeepSeek. With P2P it sends hidden states only, and FFN owns the gate and
-all experts. With DeepEP M2N, as in DeepSeek's M2N row, Attention also builds
-the gate and the gated shared expert, sends the routes and runs the shared
-expert; FFN loads the gate and shared expert too but runs only routed experts.
+linear/full-attention state. Its MoE is vLLM's own `Qwen3NextSparseMoeBlock`,
+built under `use_remote_experts_factory()` as for Qwen3 MoE. With P2P it is
+built from a config view without the shared expert, then drops the gate and
+the shared-expert gate; it sends hidden states only, and FFN owns the gate and
+all experts. With DeepEP M2N, as in DeepSeek's M2N row, Attention keeps the
+gate and the gated shared expert, sends the routes and runs the shared expert;
+FFN loads the gate and shared expert too but runs only routed experts. At
+Attention TP > 1 the block is built from a parallel-config view with vLLM's
+token split on, so vLLM builds the shared expert whole and each TP rank runs it
+on its own slice.
 
 This path is CUDA-only, text-only, and requires `--language-model-only`,
 `compute_gate_on_attention=true` with DeepEP M2N and `false` otherwise, and
