@@ -79,6 +79,26 @@ def test_950_selects_registered_buffer_implementation(operator: str, suffix: str
     assert result.stdout.splitlines() == [operator + "_arch35"]
 
 
+@pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
+def test_950_v2_directory_preserves_experimental_operator_selection(operator: str):
+    name = operator + "_v2"
+    directory = operator + "_arch35_v2"
+    for requested in (name, directory):
+        args = ("--soc", "ascend950", "--shmem", "0", "--ops", requested)
+        result = _run_select_ops(*args, "--enable-experimental")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [directory]
+        disabled = _run_select_ops(*args)
+        assert disabled.returncode != 0
+        assert "experimental operators require" in disabled.stderr
+
+    wrong_soc = _run_select_ops(
+        "--soc", "ascend910_93", "--shmem", "0", "--ops", directory, "--enable-experimental"
+    )
+    assert wrong_soc.returncode != 0
+    assert "not in SOC support list" in wrong_soc.stderr
+
+
 def test_950_native_sources_match_pinned_afd_async_git_blobs_and_plugin_fixes():
     """Pin the source and result of each local fix as well as all other files."""
     reference = json.loads(

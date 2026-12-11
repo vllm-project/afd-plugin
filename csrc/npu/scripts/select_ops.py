@@ -14,7 +14,7 @@ availability filter, then prints the selected operator directory names (one
 per line).
 
 Notes:
-  - An _arch35 source directory shares the unsuffixed operator name and metadata.
+  - A source directory may add _arch35 before the optional _v2 suffix.
   - "utils" is a shared header directory, always copied by the build script
     and therefore never emitted here.
 """
@@ -93,6 +93,13 @@ def resolve(registry, soc_list, shmem, user_ops):
     return ordered
 
 
+def operator_name(directory: str) -> str:
+    """Return the CANN operator name that owns this source directory."""
+    if directory.endswith("_arch35_v2"):
+        return directory.removesuffix("_arch35_v2") + "_v2"
+    return directory.removesuffix("_arch35")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
@@ -121,14 +128,14 @@ def main():
 
     registry = load_registry(args.registry)
     directories = get_soc_list(registry, args.soc)
-    sources = {name.removesuffix("_arch35"): name for name in directories}
+    sources = {operator_name(name): name for name in directories}
     if len(sources) != len(directories):
         die(f"SOC '{args.soc}' lists multiple implementations of the same operator")
     soc_list = list(sources)
     user_ops = split_ops(args.ops)
     if user_ops is not None:
         user_ops = [
-            op.removesuffix("_arch35") if op in directories else op for op in user_ops
+            operator_name(op) if op in directories else op for op in user_ops
         ]
         validate_user_ops(user_ops, soc_list)
 

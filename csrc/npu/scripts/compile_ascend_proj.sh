@@ -59,7 +59,7 @@ copy_ops_include() {
             cp -rf "$subdir/op_kernel/"* "$dst_dir/op_kernel/"
         fi
         local api_dir="$subdir/op_api"
-        if [[ ! -d "$api_dir" && "$name" == *_arch35 ]]; then
+        if [[ ! -d "$api_dir" && ( "$name" == *_arch35 || "$name" == *_arch35_v2 ) ]]; then
             echo "ERROR: ACLNN sources missing: $api_dir" >&2
             return 1
         fi
@@ -131,24 +131,24 @@ build_ascend_proj() {
     # operators (include mode)
     copy_ops_include "${src_path}/ascend_kernels" "${build_root}/${proj_name}" "$selected_ops"
 
-    if [[ " $selected_ops " == *" afd_async_dispatch_recv_v2 "* ||
+    if [[ " $selected_ops " == *" afd_async_dispatch_recv_arch35_v2 "* ||
           " $selected_ops " == *" afd_ffn_scheduler_v2 "* ||
           " $selected_ops " == *" afd_ffn_piece_plan_v2 "* ||
         " $selected_ops " == *" afd_ffn_queue_audit_v2 "* ]]; then
         python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_ep_headers.py" \
             --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel"
-        if [[ " $selected_ops " != *" afd_async_dispatch_recv_v2 "* ]]; then
-            cp "${src_path}/ascend_kernels/afd_async_dispatch_recv_v2/op_kernel/afd_native_dispatch_recv_prefix.hpp" \
+        if [[ " $selected_ops " != *" afd_async_dispatch_recv_arch35_v2 "* ]]; then
+            cp "${src_path}/ascend_kernels/afd_async_dispatch_recv_arch35_v2/op_kernel/afd_native_dispatch_recv_prefix.hpp" \
                 "${build_root}/${proj_name}/op_kernel/"
         fi
     fi
-    if [[ " $selected_ops " == *" afd_async_dispatch_send_v2 "* ]]; then
+    if [[ " $selected_ops " == *" afd_async_dispatch_send_arch35_v2 "* ]]; then
         python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_dispatch_send.py" \
             --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel/native_afd_send"
     fi
-    if [[ " $selected_ops " == *" afd_async_combine_send_v2 "* || " $selected_ops " == *" afd_async_combine_recv_v2 "* ]]; then
+    if [[ " $selected_ops " == *" afd_async_combine_send_arch35_v2 "* || " $selected_ops " == *" afd_async_combine_recv_arch35_v2 "* ]]; then
         python3 -B "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_combine.py" \
             --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel/native_afd_combine"

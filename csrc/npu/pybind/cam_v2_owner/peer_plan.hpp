@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "afd_async_dispatch_send_v2/op_kernel/afd_native_dispatch_protocol.hpp"
+#include "afd_async_dispatch_send_arch35_v2/op_kernel/afd_native_dispatch_protocol.hpp"
 
 namespace afd_plugin::cam_v2 {
 
