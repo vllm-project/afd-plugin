@@ -45,7 +45,12 @@ def get_soc_list(registry, soc):
     if soc not in soc_versions:
         supported = ", ".join(soc_versions.keys()) if soc_versions else "(none)"
         die(f"SOC '{soc}' not registered; supported: [{supported}]")
-    return list(soc_versions[soc])
+    mx_source = os.environ.get("AFD_CANN_MX_SRC")
+    return [
+        op
+        for op in soc_versions[soc]
+        if mx_source or not get_meta(registry, op).get("requires_cann_mx_source", False)
+    ]
 
 
 def get_meta(registry, op):

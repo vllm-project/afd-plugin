@@ -20,6 +20,8 @@
       "afd_async_dispatch_recv_arch35",
       "afd_async_combine_send_arch35",
       "afd_async_combine_recv_arch35",
+      "grouped_matmul_layered_arch35",
+      "grouped_matmul_swiglu_quant_v2_layered_arch35",
       "afd_async_atten_send_arch35",
       "afd_async_mega_ffn_arch35",
       "afd_async_atten_recv_arch35"
@@ -43,6 +45,12 @@
     },
     "afd_async_combine_recv": {
       "requires_shmem": false
+    },
+    "grouped_matmul_layered_arch35": {
+      "requires_cann_mx_source": true
+    },
+    "grouped_matmul_swiglu_quant_v2_layered_arch35": {
+      "requires_cann_mx_source": true
     },
     "grouped_matmul_swiglu_quant_v2_layered": {
       "requires_shmem": false

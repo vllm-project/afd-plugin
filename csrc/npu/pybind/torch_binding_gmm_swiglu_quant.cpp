@@ -14,6 +14,10 @@
 
 #include "pytorch_extension/op_api_common.h"
 #include "grouped_matmul_swiglu_quant_v2_layered/op_api/aclnn_grouped_matmul_swiglu_quant_v2_layered.h"
+#include "layered_group_list.h"
+#ifdef AFD_ASCEND_950
+#include "utils/op_host/op_api/aclnn_layered_mx.h"
+#endif
 
 namespace afd_plugin::gmm_swiglu_quant {
 namespace {
@@ -34,11 +38,25 @@ void check_swiglu_limit(double swigluLimit, const at::TensorList &allWeight) {
 // Source: gmm_swiglu_quant_v2_layered.cpp::AllocSwigluQuantOutputs.
 // Output shapes follow the op infershape: m from x_scale dim0, n from the
 // per-channel weight scale last dim (halved by swiglu).
-void AllocSwigluQuantOutputs(const at::Tensor &xScale,
+void AllocSwigluQuantOutputs(const at::Tensor &x, const at::Tensor &weight,
+                             const at::Tensor &xScale,
                              const at::TensorList &allWeightScale,
                              const int64_t quantMode, at::Tensor &yOut,
                              at::Tensor &yScaleOut) {
   int64_t m = xScale.size(0);
+#ifdef AFD_ASCEND_950
+  constexpr int64_t outputs_per_scale_pair = 64;
+  const auto dtype = x.scalar_type();
+  const bool packed = dtype == at::ScalarType::Float4_e2m1fn_x2;
+  const bool mixed = dtype == at::ScalarType::Float8_e4m3fn &&
+                     weight.scalar_type() == at::ScalarType::Float4_e2m1fn_x2;
+  const int64_t width = mixed ? weight.size(1) : weight.size(2) * (packed ? 2 : 1);
+  TORCH_CHECK(width % (packed ? 4 : 2) == 0, "MX SwiGLU output width is incompatible with its dtype");
+  const int64_t output_width = width / 2;
+  yOut = at::empty({m, packed ? output_width / 2 : output_width}, xScale.options().dtype(dtype));
+  yScaleOut = at::empty({m, (output_width + outputs_per_scale_pair - 1) / outputs_per_scale_pair, 2},
+                        xScale.options().dtype(at::ScalarType::Float8_e8m0fnu));
+#else
   int64_t n = allWeightScale[0].size(-1);
   int64_t nAfterHalve = n / 2;
   yOut = at::empty({m, nAfterHalve}, xScale.options().dtype(at::kChar));
@@ -50,6 +68,7 @@ void AllocSwigluQuantOutputs(const at::Tensor &xScale,
   } else {
     yScaleOut = at::empty({m}, xScale.options().dtype(at::kFloat));
   }
+#endif
 }
 
 // Source: gmm_swiglu_quant_v2_layered.cpp::cam_gmm_swiglu_quant_v2_layered_impl.
@@ -106,32 +125,50 @@ tensor_list impl_npu(
   // layered GMM binding carries the same guard for the same reason.
   const c10::OptionalDeviceGuard device_guard(at::device_of(x));
 
+  c10::optional<at::IntArrayRef> tuningConfigRef;
+  if (tuningConfigOptional.has_value() && !tuningConfigOptional->empty()) {
+    tuningConfigRef = at::IntArrayRef(*tuningConfigOptional);
+  }
+
+#ifdef AFD_ASCEND_950
+  // ### PATCH START: Ascend 950 native MX dispatch.
+  TORCH_CHECK(dequantMode == QUANT_MODE_MX && quantMode == QUANT_MODE_MX &&
+                  allWeightAssistMatrix.empty() && swigluLimit == 0.0 &&
+                  (groupListType == 0 || groupListType == 1),
+              "Ascend 950 layered SwiGLU requires MX quantization and no assist matrix or clamp");
+  const bool transpose_weight = check_layered_mx_inputs(
+      x, allWeight, allWeightScale, xScale, groupList, layerIndex);
   at::Tensor yOut;
   at::Tensor yScaleOut;
-  AllocSwigluQuantOutputs(xScale, allWeightScale, quantMode, yOut, yScaleOut);
-
+  AllocSwigluQuantOutputs(x, allWeight[0], xScale, allWeightScale, quantMode, yOut, yScaleOut);
+  const LayeredMxTensor mx_x{x}, mx_x_scale{xScale}, mx_groups{groupList}, mx_layer{layerIndex},
+      mx_y{yOut}, mx_y_scale{yScaleOut};
+  const LayeredMxTensorList mx_weight{allWeight}, mx_scale{allWeightScale};
+  EXEC_NPU_CMD(aclnnAfdMxGmmSwiglu, mx_x, mx_weight, mx_scale, mx_x_scale, mx_groups, mx_layer,
+               dequantMode, quantMode, groupListType, transpose_weight, tuningConfigRef, mx_y, mx_y_scale);
+  return {yOut, yScaleOut};
+  // ### PATCH END: Ascend 950 native MX dispatch.
+#else
   // bias / smoothScale are not exposed: bias must stay null on the A8W4/A8W8
   // paths and smoothScale is A4W4-only; pass empty placeholders the op_api
   // normalizes to nullptr.
   at::Tensor biasPlaceholder;
   at::Tensor smoothScalePlaceholder;
 
-  c10::optional<at::IntArrayRef> tuningConfigRef;
-  if (tuningConfigOptional.has_value() && tuningConfigOptional->size() > 0) {
-    tuningConfigRef =
-        at::IntArrayRef(tuningConfigOptional->data(), tuningConfigOptional->size());
-  }
-
   // EXEC_NPU_CMD's parameter packing requires lvalues; materialize the derived
   // attrs. The aclnn API has no quant_dtype argument -- the op_api derives it
   // from the output tensor's dtype via output->GetDataType().
-  int64_t dequantDtype = static_cast<int64_t>(at::kFloat);
+  int64_t dequantDtype = ACL_FLOAT;
+  at::Tensor yOut;
+  at::Tensor yScaleOut;
+  AllocSwigluQuantOutputs(x, allWeight[0], xScale, allWeightScale, quantMode, yOut, yScaleOut);
   EXEC_NPU_CMD(aclnnGroupedMatmulSwigluQuantV2Layered,
                x, allWeight, allWeightScale, allWeightAssistMatrix,
                biasPlaceholder, xScale, smoothScalePlaceholder, groupList,
                layerIndex, dequantMode, dequantDtype, quantMode, groupListType,
                tuningConfigRef, swigluLimit, yOut, yScaleOut);
   return {yOut, yScaleOut};
+#endif
 }
 
 // Source: gmm_swiglu_quant_v2_layered.cpp::cam_gmm_swiglu_quant_v2_layered_impl_meta.
@@ -148,9 +185,16 @@ tensor_list impl_meta(
   // that can enforce the layered list contract on this path.
   check_lists(allWeight, allWeightScale, allWeightAssistMatrix, layerIndex);
   check_swiglu_limit(swigluLimit, allWeight);
+#ifdef AFD_ASCEND_950
+  TORCH_CHECK(dequantMode == QUANT_MODE_MX && quantMode == QUANT_MODE_MX &&
+                  allWeightAssistMatrix.empty() && swigluLimit == 0.0 &&
+                  (groupListType == 0 || groupListType == 1),
+              "Ascend 950 layered SwiGLU requires MX quantization and no assist matrix or clamp");
+  check_layered_mx_inputs(x, allWeight, allWeightScale, xScale, groupList, layerIndex);
+#endif
   at::Tensor yOut;
   at::Tensor yScaleOut;
-  AllocSwigluQuantOutputs(xScale, allWeightScale, quantMode, yOut, yScaleOut);
+  AllocSwigluQuantOutputs(x, allWeight[0], xScale, allWeightScale, quantMode, yOut, yScaleOut);
   return {yOut, yScaleOut};
 }
 

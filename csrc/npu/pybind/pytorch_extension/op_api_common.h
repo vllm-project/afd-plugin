@@ -377,6 +377,75 @@ inline aclTensorList *ConvertType(const at::TensorList &at_tensor_list) {
   return acl_tensor_list;
 }
 
+#ifdef AFD_ASCEND_950
+inline aclDataType GetLayeredMxAclScalarType(at::ScalarType type) {
+  switch (type) {
+    case at::ScalarType::UInt64: return ACL_UINT64;
+    case at::ScalarType::Float8_e4m3fn: return ACL_FLOAT8_E4M3FN;
+    case at::ScalarType::Float8_e5m2: return ACL_FLOAT8_E5M2;
+    case at::ScalarType::Float8_e8m0fnu: return ACL_FLOAT8_E8M0;
+    case at::ScalarType::Float4_e2m1fn_x2: return ACL_FLOAT4_E2M1;
+    default: break;
+  }
+  if (type >= at::ScalarType::Undefined) {
+    return ACL_DT_UNDEFINED;
+  }
+  return kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(type)];
+}
+
+// CANN MX tiling uses the logical storage shape for dense inputs. PyTorch's
+// FP4 dtype measures its last (packed) dimension and strides in bytes.
+struct LayeredMxTensor {
+  const at::Tensor &value;
+};
+
+struct LayeredMxTensorList {
+  const at::TensorList &values;
+};
+
+inline aclTensor *ConvertType(const LayeredMxTensor &arg) {
+  static const auto create = GET_OP_API_FUNC(aclCreateTensor);
+  const auto &tensor = arg.value;
+  auto dtype = GetLayeredMxAclScalarType(tensor.scalar_type());
+  auto shape = tensor.sizes().vec();
+  auto strides = tensor.strides().vec();
+  auto offset = tensor.storage_offset();
+  auto format = ACL_FORMAT_ND;
+  auto storage = shape;
+  if (!IsOpInputBaseFormat(tensor)) {
+    const auto &desc = vllm_ascend::NPUBridge::GetNpuStorageImpl(tensor)->npu_desc_;
+    format = desc.npu_format_;
+    storage.assign(desc.storage_sizes_.begin(), desc.storage_sizes_.end());
+  }
+  if (dtype == ACL_FLOAT4_E2M1) {
+    constexpr int64_t fp4_per_byte = 2;
+    TORCH_CHECK(tensor.is_contiguous() && !shape.empty(),
+                "MX FP4 requires contiguous packed storage");
+    shape.back() *= fp4_per_byte;
+    storage.back() *= fp4_per_byte;
+    for (size_t dim = 0; dim + 1 < strides.size(); ++dim) {
+      strides[dim] *= fp4_per_byte;
+    }
+    offset *= fp4_per_byte;
+    if (format == ACL_FORMAT_FRACTAL_NZ_C0_16) {
+      format = ACL_FORMAT_FRACTAL_NZ_C0_32;
+    }
+  }
+  return create(shape.data(), shape.size(), dtype, strides.data(), offset,
+                format, storage.data(), storage.size(), const_cast<void *>(tensor.storage().data()));
+}
+
+inline aclTensorList *ConvertType(const LayeredMxTensorList &arg) {
+  static const auto create = GET_OP_API_FUNC(aclCreateTensorList);
+  std::vector<const aclTensor *> tensors;
+  tensors.reserve(arg.values.size());
+  for (const auto &tensor : arg.values) {
+    tensors.push_back(ConvertType(LayeredMxTensor{tensor}));
+  }
+  return create(tensors.data(), tensors.size());
+}
+#endif
+
 inline aclTensor *ConvertType(const c10::optional<at::Tensor> &opt_tensor) {
   if (opt_tensor.has_value() && opt_tensor.value().defined()) {
     return ConvertType(opt_tensor.value());

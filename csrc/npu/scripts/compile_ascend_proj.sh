@@ -157,7 +157,7 @@ build_ascend_proj() {
 
     # Configure cmake
     local -a generator_args=()
-    if [ -d mega_utils ]; then
+    if [ -d mega_utils ] || [ -f op_host/grouped_matmul_layered_mx_def.cpp ]; then
         # The pinned SDK parser adaptation operates on generated Make recipes.
         generator_args=(-G "Unix Makefiles")
     fi
@@ -165,11 +165,12 @@ build_ascend_proj() {
 
     # ### PATCH START: build-local SDK format/OPC adaptation from upstream commit 7d25107
     # Preserve SDK validation: only add the FP4 weight format to a local copy.
-    if [ -d mega_utils ]; then
+    if [ -d mega_utils ] || [ -f op_host/grouped_matmul_layered_mx_def.cpp ]; then
         python3 - <<'PYBUILD'
 import ast
 import re
 import shlex
+import sys
 from pathlib import Path
 
 files = list(Path("build_out/op_kernel/CMakeFiles").glob("*ops_info*.dir/build.make"))
@@ -194,7 +195,10 @@ print(f"Mega ops-info parser: {source} -> {local}")
 
 # Forward the same options as op_kernel/CMakeLists.txt when the SDK's simple
 # compile recipe omits them. Do not overwrite a non-empty SDK option string.
-options = Path("build_out/mega_kernel_options.txt").read_text().split(";")
+mega_options = Path("build_out/mega_kernel_options.txt")
+if not mega_options.is_file():
+    sys.exit(0)
+options = mega_options.read_text().split(";")
 compile_options = shlex.quote(" ".join(shlex.quote(option) for option in options))
 for make in Path("build_out/op_kernel/CMakeFiles").rglob("build.make"):
     text = make.read_text()
