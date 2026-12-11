@@ -7,6 +7,7 @@
 # torchrun (FFN_LAUNCH=faas, the DeepEPM2NAFDConnector default) or as
 # `vllm serve` (FFN_LAUNCH=worker). A recipe sets the variables below, sources
 # this file and calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
+# afd_disaggregation.sh builds its decode roles with afd_colocation_commands.
 #
 # Set by the recipe:
 #   MODEL_PATH, AFD_CONNECTOR, LAYOUT   model, connector class, default layout
@@ -91,7 +92,8 @@ launch() {
     fi
 }
 
-afd_colocation_serve() {
+# afd_colocation_commands "$@" -> FFN_CMD and ATTN_CMD, this pod's commands.
+afd_colocation_commands() {
     export VLLM_USE_V2_MODEL_RUNNER=1
     local p
     case ${MODE:-} in
@@ -154,8 +156,7 @@ afd_colocation_serve() {
     ENGINE=("${BASE[@]}" "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}")
     COMMON=("${ENGINE[@]}" --host "${SERVE_HOST:-127.0.0.1}")
 
-    # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
-    local F=${NUM_F[K]} A=${NUM_A[K]} master=127.0.0.1
+    local F=${NUM_F[K]} master=127.0.0.1
     ATTN_STOP=()
     if [[ $FFN_LAUNCH == faas ]]; then
         ATTN_STOP=(--shutdown-timeout "$ATTN_SHUTDOWN_TIMEOUT_S")
@@ -181,8 +182,15 @@ afd_colocation_serve() {
         FFN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json ffn)"
                  "${COMMON[@]}" "${FFN_DP[@]}" "${ARGS[@]}" "${FFN_EXTRA[@]}" --port "$FFN_PORT")
     fi
+    ATTN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json attention)"
+              "${COMMON[@]}" "${ATTN_STOP[@]}" "${ATTN_DP[@]}" "${ARGS[@]}" "${ATTN_EXTRA[@]}" --port "$ATTN_PORT")
+}
+
+afd_colocation_serve() {
+    afd_colocation_commands "$@"
+    # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
+    local F=${NUM_F[K]} A=${NUM_A[K]}
     ((F)) && launch ffn.log 0 "$F" "${FFN_CMD[@]}"
-    ((A)) && launch attn.log "$F" "$A" vllm serve "$MODEL_PATH" --additional-config "$(afd_json attention)" \
-        "${COMMON[@]}" "${ATTN_STOP[@]}" "${ATTN_DP[@]}" "${ARGS[@]}" "${ATTN_EXTRA[@]}" --port "$ATTN_PORT"
+    ((A)) && launch attn.log "$F" "$A" "${ATTN_CMD[@]}"
     wait
 }

@@ -9,12 +9,12 @@ P2P recipes keep ``vllm serve``, and Attention always runs ``vllm serve``.
 
 from __future__ import annotations
 
-import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 STAGE = "prefill_decode_colocation"
@@ -46,48 +46,8 @@ SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
 SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
 ATTENTION_STOP = "--shutdown-timeout 10 "
-REQUEST_SHAPING = (
-    "--max-num-seqs",
-    "--max-num-batched-tokens",
-    "--max-model-len",
-    "--max-cudagraph-capture-size",
-    "cudagraph_capture_sizes",
-)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-
-
-def run(recipe: Path, **env: str) -> subprocess.CompletedProcess[str]:
-    launch_env = {
-        key: value
-        for key, value in os.environ.items()
-        if key
-        not in {
-            "FFN_LAUNCH",
-            "LAYOUT",
-            "POD",
-            "FFN_TP",
-            "ATTN_TP",
-            "SERVE_HOST",
-            "FFN_STATUS_HOST",
-        }
-    }
-    launch_env.update(AFD_DRY_RUN="1", MODEL_PATH="/models/m", **env)
-    return subprocess.run(
-        ["bash", str(recipe)], env=launch_env, capture_output=True, text=True
-    )
-
-
-def commands(recipe: Path, **env: str) -> dict[str, str]:
-    """This pod's printed command lines, keyed by log name."""
-    result = run(recipe, **env)
-    assert result.returncode == 0, result.stderr
-    return {
-        log: command
-        for command, log in (
-            line.rsplit("> ", 1) for line in result.stdout.splitlines()
-        )
-    }
 
 
 def recipe_id(recipe: Path) -> str:
