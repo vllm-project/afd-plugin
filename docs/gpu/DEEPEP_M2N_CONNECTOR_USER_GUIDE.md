@@ -38,6 +38,10 @@ Supported models:
   experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which has
   not been run with DeepSeek-V4). Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. No recipe or E2E case runs it yet.
+- Gemma 4 MoE (`Gemma4ForCausalLM`, through
+  `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
+  at Attention TP1 and without DBO. Attention runs the dense MLP and the
+  router of every layer.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -388,7 +392,8 @@ for Qwen3-30B-A3B-FP8 with `payload_format: fp8_block128_fp32`, the FFN side
 can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
 constructs no vLLM Worker; see the
-[standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
+[standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md). Text-only
+Gemma 4 26B-A4B is validated with the FFN on that service only.
 
 For prefill/decode disaggregation (2P1A1F, with the FFN on the service), see
 the DeepSeek-V2-Lite
@@ -410,13 +415,15 @@ the DeepSeek-V2-Lite
   Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
   cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
-  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways.
+  service. Weekly CI runs the Qwen3 MoE graph + DBO case both ways. Gemma 4
+  26B-A4B has eager and graph cases on the standalone FFN service only.
 
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only Gemma 4 MoE at
+  Attention TP1 without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

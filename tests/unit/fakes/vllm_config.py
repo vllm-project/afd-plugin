@@ -276,6 +276,7 @@ def m2n_vllm_config(
             dtype=torch.bfloat16,
             enforce_eager=True,
             get_num_experts=lambda: M2N_NUM_EXPERTS,
+            get_num_experts_per_tok=lambda: M2N_TOP_K,
             hf_config=text_config,
             hf_text_config=text_config,
         ),

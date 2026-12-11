@@ -1737,6 +1737,25 @@ def test_ffn_reports_the_largest_receive(expert_alignment):
     )
 
 
+def test_ffn_takes_top_k_from_vllm_whatever_the_config_field():
+    """The routes per token come from vLLM's model config, also when the HF
+    config has no ``num_experts_per_tok``.
+
+    Why: HF configs name the field differently (Gemma 4: ``top_k_experts``),
+    and vLLM resolves every spelling.
+    """
+    topology = M2NTopology(ffn_size=2, attn_size=3)
+    vllm_config = m2n_vllm_config(topology, "ffn", 0, {}, port=12345)
+    del vllm_config.model_config.hf_text_config.num_experts_per_tok
+    afd_config = afd_config_from_mapping(vllm_config.additional_config["afd"])
+    connector = AFDConnectorFactory.create_connector(0, 0, vllm_config, afd_config)
+    connector._initialized = True
+    connector.capacity_tokens_per_rank = 64
+    connector.expert_alignment = 1
+
+    assert connector.max_received_rows == (3 * 64, M2N_TOP_K)
+
+
 @pytest.mark.parametrize(
     ("configured", "num_lanes", "domain", "enabled"),
     [

@@ -939,7 +939,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.config = self.extra_info
         text_config = vllm_config.model_config.hf_text_config
         self.hidden_size: int = text_config.hidden_size
-        self.top_k: int = text_config.num_experts_per_tok
+        # vLLM resolves the HF field's spellings (Gemma 4: top_k_experts).
+        self.top_k: int = vllm_config.model_config.get_num_experts_per_tok()
         self.dtype: torch.dtype = vllm_config.model_config.dtype
         if self.dtype != torch.bfloat16:
             raise ValueError(f"DeepEP M2N needs a bfloat16 model, got {self.dtype}")

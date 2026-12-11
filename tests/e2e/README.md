@@ -1,12 +1,13 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 74
-single-deployment definitions (53 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
-MoE, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
-1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use
-model-local Case builders; CI selects 16 existing node IDs across ready/merge
-(7) and weekly (9) gates, while the DSV4.1 watch is a manual/periodic gate.
+MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 78
+single-deployment definitions (57 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
+MoE, 4 Gemma 4, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync
+CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries
+use model-local Case builders; CI selects 16 existing node IDs across
+ready/merge (7) and weekly (9) gates, while the DSV4.1 watch is a
+manual/periodic gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -31,7 +32,7 @@ Key environment variables:
 | --- | --- |
 | `AFD_E2E_BACKEND` | `gpu` or `npu`. |
 | `AFD_E2E_DEVICES` | Comma-separated device IDs (default `0,1,2,3` for 4-device gates; 2A1F uses the first 3). |
-| `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
+| `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen / Gemma 4 suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
 | `AFD_GPU_E2E_FP8_MODEL` | Local `Qwen3-30B-A3B-FP8` path for the Qwen3 MoE Humming case; when unset, it downloads into `HF_HOME`. |
 | `HF_HOME` | Hugging Face cache root; set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` for offline runs. |
 | `AFD_GSM8K_LIMIT` / `AFD_GSM8K_THRESHOLD` | Local debug overrides (`all` runs all 1319 samples). Lowering either marks the run as debug and fails pytest acceptance. |
@@ -121,6 +122,13 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
+- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager and
+  graph text-only (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
+  on the FFN service only, without DBO or Attention TP2; `test_gemma4` runs
+  its native `baseline-{eager,graph}` controls. Every case passes
+  `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
+  corrupts Gemma 4 output even without AFD. The baselines drop the preset's
+  8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
@@ -141,6 +149,7 @@ python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.p
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
 ```
 
 ### DeepSeek-V2-Lite 2A1F and full GPU MRV2 matrix
