@@ -32,8 +32,9 @@ exact filenames and defaults.
 Each `prefill_decode_colocation` script sets the model, its tuning and mode
 flags, and runs the shared [colocation launcher](../common/README.md), which
 documents the layout, every setting, and how to run a recipe directly or in a
-pod. The `prefill_decode_disaggregation` scripts start their processes
-themselves; see the
+pod. The `prefill_decode_disaggregation` scripts run on the shared
+[disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
+see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
 
 ## Prerequisites
