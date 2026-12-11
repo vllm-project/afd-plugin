@@ -11,7 +11,6 @@ the MoE gate and top-k, and FFN runs only the routed experts.
 """
 
 import copy
-import threading
 from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -20,7 +19,6 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3MoeConfig
 from vllm.config import VllmConfig
-from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_moe as native
 from vllm.platforms import current_platform
 
@@ -38,6 +36,7 @@ from afd_plugin.model_executor.ffn.remote import (
     BUILD_EXPERT_FIXED_ARGS,
     RemoteFFNProxy,
     build_expert,
+    use_remote_experts_factory,
 )
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
@@ -57,8 +56,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 ROUTED_STAGE = "mlp"
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
 
 
 def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
@@ -143,8 +140,8 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
     # Patch reason: native Qwen3 MoE constructs both Attention and FFN modules.
     # Patch functionality: construct only the large modules owned by the AFD role.
     # Attention MoE layers build vLLM's block from a config view without the
-    # shared expert. Under a lock, qwen3_moe.FusedMoEFactory builds remote
-    # experts with build_expert() for this thread only, until it is restored.
+    # shared expert; use_remote_experts_factory() sends its experts factory
+    # call to build_expert().
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -205,36 +202,21 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 block_config = copy.copy(vllm_config)
                 block_config.model_config = copy.copy(vllm_config.model_config)
                 block_config.model_config.hf_text_config = text_config
-                # This constructor owns the swap from reading vLLM's factory
-                # until restoring it; other Attention constructors wait.
-                with _FACTORY_SWAP_LOCK:
-                    native_factory = native.FusedMoEFactory
-                    if native_factory is not fused_moe.FusedMoEFactory:
-                        raise RuntimeError(
-                            "qwen3_moe.FusedMoEFactory is already replaced"
-                        )
-                    owner = threading.get_ident()
 
-                    # Drops the gate unless Attention computes it, and what
-                    # build_expert() sets itself.
-                    def remote_experts(**kwargs: Any) -> "MoERunner":
-                        # Blocks built on other threads keep vLLM's experts.
-                        if threading.get_ident() != owner:
-                            return native_factory(**kwargs)
-                        for name in BUILD_EXPERT_FIXED_ARGS:
-                            del kwargs[name]
-                        if not afd_config.compute_gate_on_attention:
-                            kwargs["gate"] = None
-                        return build_expert(vllm_config, **kwargs)
+                # Drops the gate unless Attention computes it, and what
+                # build_expert() sets itself.
+                def remote_experts(**kwargs: Any) -> "MoERunner":
+                    for name in BUILD_EXPERT_FIXED_ARGS:
+                        kwargs.pop(name, None)
+                    if not afd_config.compute_gate_on_attention:
+                        kwargs["gate"] = None
+                    return build_expert(vllm_config, **kwargs)
 
-                    native.FusedMoEFactory = remote_experts
-                    try:
-                        self.mlp = native.Qwen3MoeSparseMoeBlock(
-                            vllm_config=block_config,
-                            prefix=f"{prefix}.mlp",
-                        )
-                    finally:
-                        native.FusedMoEFactory = native_factory
+                with use_remote_experts_factory(native, remote_experts):
+                    self.mlp = native.Qwen3MoeSparseMoeBlock(
+                        vllm_config=block_config,
+                        prefix=f"{prefix}.mlp",
+                    )
                 if not afd_config.compute_gate_on_attention:
                     self.mlp.gate = None
                 # TP peers hold the same tokens; each sends only its slice.

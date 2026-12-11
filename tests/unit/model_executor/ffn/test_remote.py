@@ -45,6 +45,8 @@ STAGE_IDX = 1
 COMBINED_VALUE = 1.0
 SHARED_EXPERTS_SCALE = 3.0
 MICROBATCH_HANDOFF_TIMEOUT_S = 30
+# Safety net for the factory-swap threads; the tests never wait this long.
+SWAP_THREAD_TIMEOUT_S = 30
 # FusedMoEFactory arguments the AFD factory fixes for a weightless runner.
 RESERVED_FACTORY_ARGUMENTS = (
     "quant_config",
@@ -649,3 +651,96 @@ def test_runner_sends_input_ids(monkeypatch):
 
     assert set(events[0][3]) == {"input_ids"}
     assert events[0][3]["input_ids"] is input_ids
+
+
+def _vllm_factory(**_kwargs):
+    return "vllm experts"
+
+
+def _remote_experts(**_kwargs):
+    return "remote experts"
+
+
+@pytest.fixture
+def native_model(monkeypatch):
+    """A vLLM model module whose MoE block calls vLLM's experts factory."""
+    monkeypatch.setattr(
+        remote, "fused_moe", SimpleNamespace(FusedMoEFactory=_vllm_factory)
+    )
+    return SimpleNamespace(__name__="native_model", FusedMoEFactory=_vllm_factory)
+
+
+def test_remote_experts_factory_reaches_only_its_thread(native_model):
+    """Inside the swap, this thread's factory calls build remote experts and
+    another thread's get vLLM's; afterwards vLLM's factory is back.
+
+    Why: the swap rebinds a vLLM module attribute that every thread sees.
+    """
+    other_thread: list[str] = []
+    with remote.use_remote_experts_factory(native_model, _remote_experts):
+        thread = threading.Thread(
+            target=lambda: other_thread.append(native_model.FusedMoEFactory())
+        )
+        thread.start()
+        thread.join(timeout=SWAP_THREAD_TIMEOUT_S)
+        own_thread = native_model.FusedMoEFactory()
+
+    assert own_thread == "remote experts"
+    assert other_thread == ["vllm experts"]
+    assert native_model.FusedMoEFactory is _vllm_factory
+
+
+def _swap_is_owned() -> bool:
+    """Whether another thread owns the experts-factory swap; never keeps it."""
+    if remote._FACTORY_SWAP_LOCK.acquire(blocking=False):
+        remote._FACTORY_SWAP_LOCK.release()
+        return False
+    return True
+
+
+def test_remote_experts_factory_is_owned_before_vllm_factory_is_read(
+    monkeypatch, native_model
+):
+    """A swap paused between reading vLLM's factory and installing its own
+    already owns the swap; a second swap waits, then swaps too.
+
+    Why: two swaps that both read vLLM's factory would install over each
+    other, and one would build local experts.
+    """
+    read_factory, release = threading.Event(), threading.Event()
+
+    class PausingFusedMoE:
+        """Pauses the first identity check, after the model's factory is read."""
+
+        def __getattr__(self, name: str):
+            assert name == "FusedMoEFactory", name
+            if not read_factory.is_set():
+                read_factory.set()
+                assert release.wait(timeout=SWAP_THREAD_TIMEOUT_S)
+            return _vllm_factory
+
+    monkeypatch.setattr(remote, "fused_moe", PausingFusedMoE())
+    built: list[str | BaseException] = []
+
+    def swap_and_build() -> None:
+        try:
+            with remote.use_remote_experts_factory(native_model, _remote_experts):
+                built.append(native_model.FusedMoEFactory())
+        except BaseException as error:
+            built.append(error)
+
+    # Daemon: a thread stuck on a broken lock must not hang the test session.
+    threads = [threading.Thread(target=swap_and_build, daemon=True)]
+    threads[0].start()
+    try:
+        assert read_factory.wait(timeout=SWAP_THREAD_TIMEOUT_S)
+        assert _swap_is_owned()
+        threads.append(threading.Thread(target=swap_and_build, daemon=True))
+        threads[1].start()
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=SWAP_THREAD_TIMEOUT_S)
+
+    assert built == ["remote experts", "remote experts"]
+    assert native_model.FusedMoEFactory is _vllm_factory

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,8 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.config.multimodal import MultiModalConfig  # noqa: E402
+from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.layers import fused_moe  # noqa: E402
 from vllm.model_executor.models import qwen3_5 as native  # noqa: E402
 from vllm.model_executor.models import utils as native_utils  # noqa: E402
 from vllm.model_executor.models.utils import StageMissingLayer  # noqa: E402
@@ -28,9 +31,12 @@ from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 QWEN_LAYER_IDX = 7
 QWEN_LAYER_PREFIX = f"model.layers.{QWEN_LAYER_IDX}"
 QWEN_HIDDEN_SIZE = 8
+QWEN_NUM_EXPERTS = 4
+QWEN_SHARED_EXPERT_SIZE = 16
 # ``ProxyConnector.recv_ffn_output`` returns the reference rows times this.
 FFN_OUTPUT_SCALE = 0.25
 P2P_CONNECTOR = "P2pNcclAFDConnector"
+NATIVE_SHARED_EXPERT_MLP = adapter.next_native.Qwen3NextMLP
 
 
 class _StandInLayer(nn.Module):
@@ -49,12 +55,12 @@ def build_attention_qwen_layer(monkeypatch):
     text_config = SimpleNamespace(
         model_type="qwen3_5_moe_text",
         rms_norm_eps=1e-6,
-        num_experts=4,
+        num_experts=QWEN_NUM_EXPERTS,
         num_experts_per_tok=2,
         hidden_size=QWEN_HIDDEN_SIZE,
         moe_intermediate_size=16,
         norm_topk_prob=True,
-        shared_expert_intermediate_size=16,
+        shared_expert_intermediate_size=QWEN_SHARED_EXPERT_SIZE,
         hidden_act="silu",
     )
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
@@ -69,7 +75,12 @@ def build_attention_qwen_layer(monkeypatch):
         adapter.native, "Qwen3NextAttention", lambda *_args, **_kwargs: nn.Identity()
     )
 
-    def build(connector: str = P2P_CONNECTOR, tp_size: int = 1) -> SimpleNamespace:
+    def build(
+        connector: str = P2P_CONNECTOR,
+        tp_size: int = 1,
+        shared_expert_size: int = QWEN_SHARED_EXPERT_SIZE,
+    ) -> SimpleNamespace:
+        text_config.shared_expert_intermediate_size = shared_expert_size
         config = attention_moe_vllm_config(
             connector=connector,
             compute_gate_on_attention=connector == DEEPEP_M2N_CONNECTOR,
@@ -91,31 +102,33 @@ def build_attention_qwen_layer(monkeypatch):
     return build
 
 
-@pytest.fixture
-def attention_qwen_layer(build_attention_qwen_layer):
-    """A CUDA P2P Attention-role Qwen3.5 decoder layer and its vLLM config."""
-    return build_attention_qwen_layer()
-
-
+@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
 def test_attention_moe_sends_hidden_states_through_weightless_runner(
-    monkeypatch, attention_qwen_layer
+    monkeypatch, build_attention_qwen_layer, tp_size
 ):
-    """The Attention MoE is a native factory runner without gate or expert
-    weights; the native forward sends only the hidden states, tagged with the
-    decoder layer.
+    """With P2P, vLLM's MoE block keeps no gate, shared-expert or expert
+    weights; its forward sends only the hidden states, tagged with the decoder
+    layer, and returns the FFN output with no TP collective at any TP size.
 
-    Why: the FFN role owns the gate, routed experts and shared expert, and
-    runs its native internal-router MoE on the rows it receives.
+    Why: the FFN role owns the gate, routed experts and shared expert, runs its
+    native internal-router MoE on the rows it receives, and returns the
+    completed output.
     """
     events: list[tuple] = []
     install_proxy_context(monkeypatch, events)
-    moe = attention_qwen_layer.layer.mlp
+    monkeypatch.setattr(
+        adapter.next_native,
+        "tensor_model_parallel_all_gather",
+        lambda *_args, **_kwargs: pytest.fail("unexpected TP collective"),
+    )
+    built = build_attention_qwen_layer(tp_size=tp_size)
+    moe = built.layer.mlp
     hidden_states = torch.ones(2, QWEN_HIDDEN_SIZE)
 
     output = moe(hidden_states)
 
     assert list(moe.parameters()) == []
-    assert attention_qwen_layer.config.compilation_config.static_all_moe_layers == [
+    assert built.config.compilation_config.static_all_moe_layers == [
         f"{QWEN_LAYER_PREFIX}.mlp.experts"
     ]
     assert [event[0] for event in events] == ["send", "yield", "recv"]
@@ -164,6 +177,81 @@ def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
     layer = build_attention_qwen_layer(connector=connector, tp_size=tp_size).layer
 
     assert layer.mlp.is_sequence_parallel is sequence_parallel
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "outcome"),
+    [
+        (1, nullcontext()),
+        (
+            2 * QWEN_NUM_EXPERTS,
+            pytest.raises(ValueError, match="greater than the number of experts"),
+        ),
+    ],
+    ids=["built", "native-error"],
+)
+def test_attention_moe_restores_vllm_experts_factory(
+    build_attention_qwen_layer, tp_size, outcome
+):
+    """vLLM's experts factory is restored after the Attention MoE block, also
+    when its constructor raised.
+
+    Why: models built later in the process need vLLM's experts.
+    """
+    with outcome:
+        build_attention_qwen_layer(tp_size=tp_size)
+
+    assert adapter.next_native.FusedMoEFactory is fused_moe.FusedMoEFactory
+
+
+@pytest.fixture
+def build_with_vllm_shared_expert(monkeypatch, build_attention_qwen_layer):
+    """Builds the layer with vLLM's shared-expert MLP, as Attention TP rank 0
+    of 2 constructs it."""
+    monkeypatch.setattr(adapter.next_native, "Qwen3NextMLP", NATIVE_SHARED_EXPERT_MLP)
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=0)
+    )
+    return build_attention_qwen_layer
+
+
+def test_m2n_attention_tp2_builds_the_shared_expert_whole(
+    build_with_vllm_shared_expert,
+):
+    """Under DeepEP M2N at Attention TP 2, Attention builds the gated shared
+    expert whole, not split across the TP pair.
+
+    Why: each TP rank runs it on its own slice of the tokens, and no TP
+    reduction completes a split one.
+    """
+    moe = build_with_vllm_shared_expert(
+        connector=DEEPEP_M2N_CONNECTOR, tp_size=2
+    ).layer.mlp
+
+    assert moe.shared_expert.gate_up_proj.weight.shape == (
+        2 * QWEN_SHARED_EXPERT_SIZE,
+        QWEN_HIDDEN_SIZE,
+    )
+    assert moe.shared_expert.down_proj.weight.shape == (
+        QWEN_HIDDEN_SIZE,
+        QWEN_SHARED_EXPERT_SIZE,
+    )
+
+
+def test_p2p_attention_tp2_builds_no_shared_expert(build_with_vllm_shared_expert):
+    """With P2P at Attention TP 2, Attention builds no shared expert, even one
+    that TP 2 cannot split, and the model config keeps its size.
+
+    Why: the FFN runs it; vLLM's TP linear layers reject the size.
+    """
+    odd_size = 3
+    built = build_with_vllm_shared_expert(tp_size=2, shared_expert_size=odd_size)
+
+    assert built.layer.mlp.shared_expert is None
+    assert (
+        built.config.model_config.hf_text_config.shared_expert_intermediate_size
+        == odd_size
+    )
 
 
 class _GateStandIn(nn.Module):
@@ -289,35 +377,6 @@ def test_ffn_model_hands_each_layer_routed_experts_to_the_runner():
     conditional.language_model = language_model
 
     assert conditional.get_routed_experts(1) is routed[1]
-
-
-def test_qwen_remote_experts_proxy_preserves_completed_ffn_output_under_tp(
-    monkeypatch,
-):
-    class FakeRemoteExperts(nn.Module):
-        gate = object()
-
-        def forward(self, *, hidden_states, router_logits):
-            assert router_logits is hidden_states
-            return hidden_states + 1
-
-    remote_moe = object.__new__(adapter.AFDQwen3_5RemoteExpertsMoE)
-    nn.Module.__init__(remote_moe)
-    remote_moe.experts = FakeRemoteExperts()
-    remote_moe.tp_size = 2
-    remote_moe.is_sequence_parallel = False
-    remote_moe.shared_expert = None
-    remote_moe.replicate_shared_expert = False
-    monkeypatch.setattr(
-        adapter.next_native,
-        "tensor_model_parallel_all_gather",
-        lambda *_args, **_kwargs: pytest.fail("unexpected TP collective"),
-    )
-    hidden_states = torch.zeros(2, 4)
-
-    output = remote_moe(hidden_states)
-
-    assert torch.equal(output, hidden_states + 1)
 
 
 def test_ffn_compute_ffn_output_calls_native_internal_router():

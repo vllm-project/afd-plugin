@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import importlib
 import math
-from typing import Any
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, Protocol
 
 import torch
 from torch import nn
@@ -362,7 +365,49 @@ BUILD_EXPERT_FIXED_ARGS = (
     "enable_eplb",
     "num_redundant_experts",
     "is_sequence_parallel",
+    "n_shared_experts",
+    "fuse_shared_experts",
+    "shared_expert_gate",
 )
+# Serializes use_remote_experts_factory(); reentrant, so a nested swap raises.
+_FACTORY_SWAP_LOCK = threading.RLock()
+
+
+class _NativeMoEModel(Protocol):
+    """A vLLM model module whose MoE block calls the module's FusedMoEFactory."""
+
+    __name__: str
+    FusedMoEFactory: Callable[..., MoERunner]
+
+
+@contextmanager
+def use_remote_experts_factory(
+    native_model: _NativeMoEModel,
+    remote_experts: Callable[..., MoERunner],
+) -> Iterator[None]:
+    """Send this thread's ``native_model.FusedMoEFactory`` calls to
+    ``remote_experts`` while the ``with`` block builds an Attention MoE block
+    (RFC #630, option B). A lock is held until vLLM's factory is restored, also
+    on error. Other threads keep vLLM's factory; an already replaced one raises.
+    """
+    with _FACTORY_SWAP_LOCK:
+        native_factory = native_model.FusedMoEFactory
+        if native_factory is not fused_moe.FusedMoEFactory:
+            raise RuntimeError(
+                f"{native_model.__name__}.FusedMoEFactory is already replaced"
+            )
+        owner = threading.get_ident()
+
+        def factory(**kwargs: Any) -> MoERunner:
+            if threading.get_ident() != owner:
+                return native_factory(**kwargs)
+            return remote_experts(**kwargs)
+
+        native_model.FusedMoEFactory = factory
+        try:
+            yield
+        finally:
+            native_model.FusedMoEFactory = native_factory
 
 
 def build_expert(
@@ -464,4 +509,5 @@ __all__ = [
     "AFDRoutedExpertsMoERunner",
     "RemoteFFNProxy",
     "build_expert",
+    "use_remote_experts_factory",
 ]

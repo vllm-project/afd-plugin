@@ -2,22 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Qwen3.5/3.6 MoE AFD wrapper for the native vLLM lifecycle."""
 
+import copy
 from collections.abc import Iterable
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
 
 from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
-    parse_afd_config,
     parse_optional_afd_config,
 )
-from afd_plugin.model_executor.ffn.remote import build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -32,6 +36,9 @@ from afd_plugin.model_executor.models.model_utils import (
     connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 _NO_ROLES: frozenset[str] = frozenset()
 
@@ -77,92 +84,22 @@ def _checkpoint_weight_roles(
     raise RuntimeError(f"unclassified Qwen MoE checkpoint weight: {name}")
 
 
-class AFDQwen3_5RemoteExpertsMoE(  # noqa: N801
-    native.Qwen3NextSparseMoeBlock,
-):
-    """Native Qwen MoE forward with remote experts and no expert weights."""
+class _TokenSplitMoEParallelConfig:
+    """The parallel config of vLLM v0.34.0's ``Qwen3NextSparseMoeBlock`` with
+    its token split on; it holds only the fields the block's constructor reads.
 
-    # Patch reason: native Qwen3NextSparseMoeBlock allocates the gate and the
-    # routed and shared experts on every rank.
-    # Patch functionality: keep its native forward and build weightless experts
-    # through FusedMoEFactory. P2P sends hidden states; FFN runs gate and experts.
-    # DeepEP M2N also builds the gate and gated shared expert here, sends the
-    # routes, and with TP > 1 sends only this rank's token slice.
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_next.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        prefix: str = "",
-        reduce_results: bool = True,
-    ) -> None:
-        # ### PATCH START: construct a remote-experts native MoE shell.
-        nn.Module.__init__(self)
-        afd_config = parse_afd_config(vllm_config, validate=False)
-        routes_on_attention = connector_requires_attention_topk_routing(afd_config)
-        config = vllm_config.model_config.hf_text_config
+    The GPU validator rejects ``use_sequence_parallel_moe``, so vLLM never
+    splits Attention's tokens itself. Under DeepEP M2N at Attention TP > 1,
+    each TP rank sends only its slice of the tokens, so the block splits them
+    and, as vLLM does then, builds the shared expert unsplit.
+    """
 
-        self.tp_size = next_native.get_tensor_model_parallel_world_size()
-        self.ep_group = next_native.get_ep_group().device_group
-        self.ep_size = self.ep_group.size()
-        self.n_routed_experts = int(config.num_experts)
-        # TP peers hold the same tokens; each sends only its slice of the routes.
-        self.is_sequence_parallel = routes_on_attention and self.tp_size > 1
-        # No fused shared-expert slot; a shared expert runs inside the runner.
-        self.is_fused_shared_expert_enabled = False
-        self.replicate_shared_expert = False
-        self.enable_eplb = False
-        self.n_logical_experts = self.n_routed_experts
-        self.n_redundant_experts = 0
-        self.n_physical_experts = self.n_logical_experts
-        self.n_local_physical_experts = self.n_physical_experts // self.ep_size
-        # Before the experts (which hold them too), so they keep checkpoint names.
-        self.gate = (
-            next_native.GateLinear(
-                config.hidden_size,
-                config.num_experts,
-                prefix=f"{prefix}.gate",
-            )
-            if afd_config.compute_gate_on_attention
-            else None
-        )
-        self.shared_expert_gate = None
-        self.shared_expert = None
-        if routes_on_attention and config.shared_expert_intermediate_size > 0:
-            self.shared_expert_gate = next_native.ReplicatedLinear(
-                config.hidden_size,
-                1,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.shared_expert_gate",
-            )
-            self.shared_expert = next_native.Qwen3NextMLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.shared_expert_intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=vllm_config.quant_config,
-                reduce_results=False,
-                expert_gate=self.shared_expert_gate,
-                is_sequence_parallel=self.is_sequence_parallel,
-                prefix=f"{prefix}.shared_expert",
-            )
-        # Native Qwen3NextSparseMoeBlock factory arguments, minus local-expert
-        # ones; build_expert() rejects EPLB and the other local-expert features.
-        self.experts = build_expert(
-            vllm_config,
-            gate=self.gate,
-            shared_experts=self.shared_expert,
-            num_experts=self.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
-            renormalize=getattr(config, "norm_topk_prob", True),
-            prefix=f"{prefix}.experts",
-            reduce_results=reduce_results,
-            shared_expert_prefix=f"{prefix}.shared_expert",
-        )
-        # ### PATCH END: construct a remote-experts native MoE shell.
+    use_sequence_parallel_moe = True
+
+    def __init__(self, parallel_config: ParallelConfig) -> None:
+        self.enable_expert_parallel = parallel_config.enable_expert_parallel
+        self.enable_eplb = parallel_config.enable_eplb
+        self.eplb_config = parallel_config.eplb_config
 
 
 class MissingAttentionStage(nn.Module):
@@ -177,6 +114,8 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
 
     # Patch reason: native Qwen3_5DecoderLayer constructs Attention/GDN and MoE.
     # Patch functionality: allocate only the modules owned by the active role.
+    # Attention builds vLLM's MoE block with remote experts, from config views
+    # without the shared expert (P2P) or with the token split (M2N, TP > 1).
     # Signature: matches upstream.
     # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -243,10 +182,43 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
                 )
             else:
                 raise ValueError(f"Invalid layer_type {self.layer_type}")
-            self.mlp = AFDQwen3_5RemoteExpertsMoE(
-                vllm_config=vllm_config,
-                prefix=f"{prefix}.mlp",
-            )
+            # vLLM's own MoE block; for this one constructor call,
+            # use_remote_experts_factory() sends its FusedMoEFactory call to
+            # build_expert() (RFC #630, option B). With DeepEP M2N, Attention
+            # keeps the gate and the gated shared expert and sends the routes.
+            routes_on_attention = connector_requires_attention_topk_routing(afd_config)
+            block_config = copy.copy(vllm_config)
+            if not routes_on_attention:
+                # The FFN runs the shared expert, so the block is built from a
+                # config view without one; at Attention TP > 1 it may not split.
+                text_config = copy.copy(config)
+                text_config.shared_expert_intermediate_size = 0
+                block_config.model_config = copy.copy(model_config)
+                block_config.model_config.hf_text_config = text_config
+            elif next_native.get_tensor_model_parallel_world_size() > 1:
+                block_config.parallel_config = _TokenSplitMoEParallelConfig(
+                    parallel_config
+                )
+
+            # Drops the gate unless Attention computes it, and what
+            # build_expert() sets itself.
+            def remote_experts(**kwargs: Any) -> "MoERunner":
+                for name in BUILD_EXPERT_FIXED_ARGS:
+                    kwargs.pop(name, None)
+                if not afd_config.compute_gate_on_attention:
+                    kwargs["gate"] = None
+                return build_expert(vllm_config, **kwargs)
+
+            # The block's constructor lives in qwen3_next, so swap that name.
+            with use_remote_experts_factory(next_native, remote_experts):
+                self.mlp = native.Qwen3NextSparseMoeBlock(
+                    vllm_config=block_config,
+                    prefix=f"{prefix}.mlp",
+                )
+            if not afd_config.compute_gate_on_attention:
+                self.mlp.gate = None
+            if not routes_on_attention:
+                self.mlp.shared_expert_gate = None
             self.input_layernorm = native.Qwen3_5RMSNorm(
                 config.hidden_size,
                 eps=config.rms_norm_eps,
