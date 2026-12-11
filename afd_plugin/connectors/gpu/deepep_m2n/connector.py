@@ -61,8 +61,8 @@ Transport:
     names (``transport``; see ``transport.py``), which builds one lane per
     in-flight micro-batch. Attention ranks call ``source_dispatch`` and
     ``source_collect``, FFN ranks ``worker_receive`` and ``worker_reply``.
-    The default and only registered transport is afdEP-comm
-    (``afdep_comm.py``). The connector module itself does not import any
+    The default transport is afdEP-comm (``afdep_comm.py``); ``nixl_ep`` is
+    NIXL EP (``nixl_ep.py``). The connector module itself does not import any
     transport library.
 
 Scope: BF16 or FP8 (block-128, fp32 scales, rounded to powers of two when
@@ -119,6 +119,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
+    NIXL_EP_TRANSPORT,
     TRANSPORTS,
     CombineGridHandle,
     CombineStreamLane,
@@ -197,13 +198,14 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             ``None`` uses the larger of vLLM's ``max_num_batched_tokens`` and
             its largest CUDA-graph capture size, divided by the Attention TP
             size (``resolve_capacity_tokens_per_rank``).
-        num_lanes: In-flight micro-batches (one DeepEP buffer each). ``None``
+        num_lanes: In-flight micro-batches (one transport lane each). ``None``
             uses vLLM's micro-batch count: two under DBO, otherwise one
             (``resolve_num_lanes``).
         payload_format: Dispatch wire format. The FFN's experts kernel must
             accept it (checked in the handshake).
         network: Fabric settings (GIN, hybrid mode, traffic class); see
             ``network.NetworkConfig``. NICs are NCCL's own per-GPU choice.
+            ``afdep`` only for now, as are ``num_sms`` and ``num_qps``.
         bucket_granularity: Dispatch bucket is rounded up to this multiple,
             then up to the next rung of the bucket ladder (``bucket_ladder``)
             or, above the ladder, to the capacity, so every step uses one of a
@@ -286,6 +288,14 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("cpu_timeout_s and gpu_timeout_s must be positive")
         if not isinstance(self.combine_sm_handoff, bool):
             raise ValueError("combine_sm_handoff must be a boolean")
+        if self.transport == NIXL_EP_TRANSPORT and (
+            self.num_sms or self.num_qps or self.network != NetworkConfig()
+        ):
+            raise ValueError(
+                "num_sms, num_qps and network are not supported yet with "
+                "transport 'nixl_ep' (NIXL uses its default kernel SMs and its own "
+                "network setup); leave them at their defaults"
+            )
 
     def to_mapping(self) -> dict[str, Any]:
         return {**asdict(self), "network": self.network.to_mapping()}

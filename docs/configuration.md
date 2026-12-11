@@ -59,7 +59,8 @@ Each guide owns its extra fields, topology rules and launch examples:
 - [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   extra config must be empty.
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
-  Attention-side routing and FFN TP1.
+  Attention-side routing and FFN TP1; `transport` selects afdEP-comm
+  (`afdep`, default) or NIXL EP (`nixl_ep`).
 - [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#afd-configuration): synchronous NPU;
   `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
   (omit the legacy connector-local `compute_gate_on_attention` key).

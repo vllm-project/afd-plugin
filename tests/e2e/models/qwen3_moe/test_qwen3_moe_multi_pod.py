@@ -91,6 +91,11 @@ def build_runner_command(scenario: str, layout_name: str) -> list[str]:
     ids=[f"{scenario}-{layout}" for scenario, layout in MULTI_POD_CASES],
 )
 def test_multi_pod_deepep_m2n(scenario: str, layout_name: str) -> None:
+    if os.environ.get("AFD_DEEPEP_M2N_TRANSPORT") == "nixl_ep":
+        pytest.skip(
+            "nixl_ep has not run this case yet: "
+            "https://github.com/vllm-project/afd-plugin/issues/735"
+        )
     run_case_entry(
         build_runner_command(scenario, layout_name),
         Path(_required_env("AFD_E2E_GSM8K_OUTPUT")),

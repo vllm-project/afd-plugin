@@ -407,6 +407,9 @@ Separate local-only DeepEP M2N entries run `compute_gate_on_attention=true` on
 2A2F: eager, graph and Attention TP2 graph, each also with the FFN side on the
 standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
 multi-node execution are outside this case; quantization is unverified.
+`AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
+transport of the Qwen3 MoE DeepEP M2N entries; with `nixl_ep`, the Humming and
+multi-pod entries skip until they have run on it.
 
 ## Accuracy gate
 

@@ -203,6 +203,10 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
         ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
+        # NIXL sizes its kernels and network itself: rejected, not ignored.
+        ({"transport": "nixl_ep", "num_sms": 24}, "not supported yet"),
+        ({"transport": "nixl_ep", "num_qps": 8}, "not supported yet"),
+        ({"transport": "nixl_ep", "network": {"hybrid": "off"}}, "not supported yet"),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
