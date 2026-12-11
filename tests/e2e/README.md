@@ -114,10 +114,12 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   (`afd-deepep-m2n-faas-*-2a2f`) on the
   [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md),
   which loads each model's FFN-only shell.
-- **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_humming`) runs
-  `afd-deepep-m2n-faas-humming-graph-2a2f`: the graph case with the FFN service on vLLM's
-  Humming experts (`--moe-backend humming`) and the `fp8_block128_fp32`
-  payload. Needs humming-kernels in the image.
+- **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_fp8_experts`) runs the
+  graph case with the FFN service on vLLM's Humming experts
+  (`afd-deepep-m2n-faas-humming-graph-2a2f`, `--moe-backend humming`, FP8
+  payload; needs humming-kernels in the image) and on vLLM's Marlin experts
+  (`afd-deepep-m2n-faas-marlin-graph-2a2f`, `--moe-backend marlin`, the
+  `standard` wire with a BF16 payload).
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
@@ -136,7 +138,7 @@ until the GPU FFN Worker path is removed
 export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
-python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_humming
+python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_fp8_experts
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n

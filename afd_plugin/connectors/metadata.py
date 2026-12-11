@@ -351,44 +351,51 @@ class RoutedRows:
 
     A view over the connector's receive state (no copy): one row per token
     with ``K = top_k``, or one row per (token, local expert) with ``K = 1``.
+    The fields follow vLLM's DeepEP V2 receive (``DeepEPV2PrepareAndFinalize``
+    and its ``ExpertTokensMetadata``); the experts turn them into vLLM's
+    prepare result (global expert ids and ``ExpertTokensMetadata``).
 
     Attributes:
         x: ``[R, H]`` BF16 rows, or FP8 e4m3 rows on the FP8 wire. ``R`` may
-            exceed the live rows (receive buffer or graph bucket); inactive
-            rows may hold garbage.
+            exceed the live rows (receive buffer or graph bucket); rows that
+            are not live hold unspecified values.
         x_scale: FP8 wire only: ``[R, H / 128]`` fp32 per-row, per-128-channel
             scales.
         topk_ids: ``[R, K]`` int32 or int64 local expert slot
-            (``0 .. E_local - 1``); ``-1`` marks an inactive route (expert on
-            another rank, tail or padding row). ``None`` for grouped rows that
-            give ``expert_ends`` instead (``route_ids`` derives the ids).
-        topk_weights: ``[R, K]`` fp32 routing weights, or ``None`` for an
-            unweighted result (``K`` must be 1; the caller weights later).
-        expert_counts: Optional ``[E_local]`` int32 device count of active
-            rows per slot, so kernels that count rows can skip that pass.
+            (``0 .. E_local - 1``) as the transport returns it; ``-1`` marks
+            an inactive route (expert on another rank). ``None`` for grouped
+            rows that give ``expert_ends`` instead (``route_ids`` derives the
+            ids).
+        topk_weights: ``[R, K]`` fp32 routing weights.
+        psum_recv_per_rank: Token rows: device int32 prefix sum of the rows
+            received per source, as vLLM's ``ExpertTokensMetadata`` carries
+            it; rows ``[0, psum_recv_per_rank[-1])`` are live and later rows
+            padding, whatever their ids say. ``None`` when every row is live.
             Never read on the host.
         expert_ends: Grouped rows (``K = 1``) only: ``[E_local]`` int32 end
             row (exclusive) of each slot's group, DeepGEMM's prefix-sum
             layout. Slot ``e`` owns rows ``[align_up(expert_ends[e - 1],
-            expert_alignment), expert_ends[e])``; other rows are inactive.
-        expert_alignment: Row alignment of each group's start (``1``:
-            packed).
+            expert_input_alignment), expert_ends[e])``; other rows are
+            inactive.
+        expert_input_alignment: Row alignment of each group's start (``1``:
+            packed), vLLM's ``ExpertTokensMetadata.expert_input_alignment``.
     """
 
     x: torch.Tensor
     x_scale: torch.Tensor | None
     topk_ids: torch.Tensor | None
-    topk_weights: torch.Tensor | None
-    expert_counts: torch.Tensor | None = None
+    topk_weights: torch.Tensor
+    psum_recv_per_rank: torch.Tensor | None = None
     expert_ends: torch.Tensor | None = None
-    expert_alignment: int = 1
+    expert_input_alignment: int = 1
 
     def __post_init__(self) -> None:
         if self.topk_ids is None and self.expert_ends is None:
             raise ValueError("RoutedRows needs topk_ids or expert_ends")
-        if self.expert_alignment < 1:
+        if self.expert_input_alignment < 1:
             raise ValueError(
-                f"expert_alignment must be positive, got {self.expert_alignment}"
+                "expert_input_alignment must be positive, got "
+                f"{self.expert_input_alignment}"
             )
         if (
             self.expert_ends is not None
@@ -411,22 +418,23 @@ class RoutedRows:
             return self.topk_ids
         assert self.expert_ends is not None
         return grouped_topk_ids(
-            self.expert_ends, self.num_rows, alignment=self.expert_alignment
+            self.expert_ends, self.num_rows, alignment=self.expert_input_alignment
         )
 
     def slot_counts(self) -> torch.Tensor | None:
-        """``[E_local]`` int32 active rows per slot on the device, if known."""
-        if self.expert_counts is not None or self.expert_ends is None:
-            return self.expert_counts
-        return grouped_counts(self.expert_ends, self.expert_alignment)
+        """``[E_local]`` int32 active rows per slot of grouped rows on the
+        device; ``None`` for token rows."""
+        if self.expert_ends is None:
+            return None
+        return grouped_counts(self.expert_ends, self.expert_input_alignment)
 
 
 LayerExperts = Callable[[RoutedRows, torch.Tensor], None]
 """One MoE layer's experts on this FFN rank.
 
 ``experts(rows, out)`` writes ``out[r] = sum_k topk_weights[r, k] *
-expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k`` (weight 1 when
-``topk_weights`` is ``None``); inactive rows of ``out`` are undefined. Runs on
+expert_{topk_ids[r, k]}(x[r])`` in BF16 over the active ``k``; inactive rows
+of ``out`` are undefined. Runs on
 the caller's stream without host reads; CUDA-graph capturable once its
 workspaces are reserved.
 """
@@ -445,10 +453,13 @@ class ExpertsSpec:
     Attributes:
         expert_ids: MoE layer -> global ids of this rank's experts, in slot
             order.
-        payload_formats: Wire formats the experts accept as input
-            (``BF16_PAYLOAD_FORMAT``, ``FP8_BLOCK128_PAYLOAD_FORMAT``).
-        fp8_scale_pow2: FP8 input scales must be powers of two (DeepGEMM
-            E8M0), so Attention rounds them up.
+        payload_format: The wire format the experts take, chosen as vLLM's
+            DeepEP V2 chooses its dispatch format (``BF16_PAYLOAD_FORMAT``
+            or ``FP8_BLOCK128_PAYLOAD_FORMAT``).
+        fp8_use_ue8m0: FP8 input scales are rounded up to powers of two, as
+            vLLM's quantization rounds them on this rank
+            (``is_deep_gemm_e8m0_used()``); Attention quantizes the FP8 wire
+            the same way.
         descriptor: JSON-safe description of the kernels and weights; must be
             equal on every FFN rank.
         expert_alignment: Row alignment of each slot's group in grouped rows
@@ -457,8 +468,8 @@ class ExpertsSpec:
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
-    payload_formats: frozenset[str]
-    fp8_scale_pow2: bool = False
+    payload_format: str = BF16_PAYLOAD_FORMAT
+    fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
 
@@ -468,8 +479,8 @@ class ExpertsSpec:
             "expert_ids": {
                 int(layer_idx): list(ids) for layer_idx, ids in self.expert_ids.items()
             },
-            "payload_formats": sorted(self.payload_formats),
-            "fp8_scale_pow2": self.fp8_scale_pow2,
+            "payload_format": self.payload_format,
+            "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
         }

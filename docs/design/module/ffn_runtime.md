@@ -175,9 +175,8 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
   the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
   adapter resolves the model path but does not parse or name a model family.
-  Like the `vllm serve` FFN, it leaves `payload_format` to the connector:
-  `DeepEPM2NConfig` rejects an unknown format, and the M2N handshake rejects
-  one that does not match the checkpoint's expert weights.
+  Like the `vllm serve` FFN, it leaves the wire format to the connector,
+  which takes it from the experts kernels after the load.
 - `GPUFFNEnvironment` parses the connector options as the connector does
   (before any weight is read), selects the GPU, preflights the transport,
   builds the F-only `VllmConfig` with `EngineArgs.from_cli_args`
@@ -266,6 +265,7 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
 | Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
 | Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
@@ -323,7 +323,9 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). `auto` picks Humming on Hopper, which has
-  not been run with DeepSeek-V4. No recipe or case runs it yet.
+  not been run with DeepSeek-V4. No recipe or case runs it yet. The evidence
+  for this path predates the FFN's `wires/` prepare/finalize, so V4-Flash on
+  the `standard` wire is carried over rather than re-validated.
 
 ## Initialization and empty KV cache
 
@@ -555,20 +557,26 @@ runner skips the DP metadata setup above and sets an empty forward context
 around the layers, which vLLM's Humming kernels read in `apply`.
 
 The runner builds the model inside `decomposed_routed_experts()`, which
-registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`
-during the load. That class sets `FusedMoEConfig.require_decomposed_backend`
-before vLLM's MoE oracle picks the kernel, so every MoE layer of every model,
-including models added later, gets a modular kernel: `auto` picks among
-them, and a monolithic `--moe-backend` fails before the weights load. The
-FFN needs a modular kernel because its rows are already routed.
+registers `DecomposedRoutedExperts` as vLLM's out-of-tree `RoutedExperts`, so
+every MoE layer of every model gets a modular kernel (the rows are already
+routed) and a monolithic `--moe-backend` fails before the weights load. With
+`--moe-backend auto` the layer's activation format is `PaddedStandard`, so
+vLLM's oracle picks what it picks for native DeepEP V2; an explicit backend
+may also name a `Standard` kernel.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
-binds each MoE layer's `FusedMoEExpertsModular` and fails on a monolithic
-kernel or none. The runner passes the experts' `ExpertsSpec` and the MoE
-layer indices to the collective `init_afd_connector()`, then reserves one set
-of kernel workspaces for the connector's `max_received_rows`, shared by all
-layers and micro-batches, so graph capture allocates none. The bound kernels
-are logged at INFO on the `afd_plugin` logger.
+runs each MoE layer as vLLM's `FusedMoEKernel` of its experts kernel and a wire
+prepare/finalize (`model_executor/ffn/gpu/wires/`), which hands the kernel
+what vLLM's DeepEP V2 receive would. Kernels vLLM pairs with DeepEP V2
+(`PaddedStandard`) use the `deepep_v2` wire; the allow-listed `Standard`
+kernels use the `standard` wire (a sentinel expert mapped to `-1`, as vLLM
+runs them under allgather EP); any other kernel fails at load. The FFN calls
+the kernel's private steps (`_prepare`, `_fused_experts`, `_finalize`) so the
+output lands in the connector's buffer, and `reserve` grows vLLM's workspaces
+for the connector's `max_received_rows` before graph capture. The
+`ExpertsSpec` the FFN reports to `init_afd_connector()` carries the wire
+format: FP8 block-128 when every layer takes block-FP8 input, as vLLM's
+DeepEP V2 quantizes before dispatch, else BF16.
 
 The kernels set the receive layout:
 
@@ -580,12 +588,12 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's `apply`, which also
-  applies a layer's SwiGLU clamp (DeepSeek-V4's `swiglu_limit`). Inactive
-  routes (`-1`) reach the kernel as an extra slot that an `[E_local + 1]`
-  expert map sends to `-1`; Humming kernels instead get the `-1` ids with no
-  expert map and the model's expert count, the size of their permute
-  scratch.
+- Otherwise: the token-major receive and the kernel's steps on the layer's
+  wire (above), which also applies a layer's SwiGLU clamp (DeepSeek-V4's
+  `swiglu_limit`). The `standard` wire sends inactive routes to a sentinel
+  expert that an `[E_local + 1]` expert map sends to `-1`; the `deepep_v2`
+  wire gives Humming kernels the `-1` ids with the model's expert count, the
+  size of their permute scratch.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the

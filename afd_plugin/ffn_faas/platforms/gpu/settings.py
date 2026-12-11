@@ -5,8 +5,8 @@
 vLLM's native engine CLI and ``additional_config["afd"]`` own the engine, AFD
 topology and connector options; ``GPUFFNConfig`` keeps only the launcher and
 shutdown facts plus the options the FFN service itself fixes (execution mode
-and lane count). Connector option values, including ``payload_format``, stay
-with ``DeepEPM2NConfig``.
+and lane count). Connector option values stay with
+``DeepEPM2NConfig``.
 """
 
 from __future__ import annotations
@@ -47,9 +47,9 @@ class GPUFFNConfig:
         Checks this rank, the shutdown timeout, and the connector option the
         service fixes: an explicit ``num_lanes`` must equal the lane count
         ``--enable-dbo`` implies (1 without, 2 with). Every other connector
-        option, including ``payload_format``, is validated by
-        ``DeepEPM2NConfig.from_mapping`` when ``GPUFFNEnvironment`` initializes
-        the device, before any weight is read, as on the ``vllm serve`` FFN.
+        option is validated by ``DeepEPM2NConfig.from_mapping`` when
+        ``GPUFFNEnvironment`` initializes the device, before any weight is
+        read, as on the ``vllm serve`` FFN.
         """
         validate_ffn_rank_settings(
             ffn_ranks=self.ffn_ranks,

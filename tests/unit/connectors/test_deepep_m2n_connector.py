@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -157,8 +158,8 @@ def _handshake(
 
 
 def test_config_defaults_and_round_trip():
-    """An empty config gives the afdEP-comm transport and a BF16 payload, and
-    survives to_mapping/from_mapping unchanged.
+    """An empty config gives the afdEP-comm transport and survives
+    to_mapping/from_mapping unchanged.
 
     Why: defaults are what deployments get, and the handshake compares
     serialized configs.
@@ -166,7 +167,6 @@ def test_config_defaults_and_round_trip():
     config = DeepEPM2NConfig.from_mapping(None)
 
     assert config.transport == "afdep"
-    assert config.payload_format == "bf16"
     assert config.combine_sm_handoff is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
@@ -185,7 +185,6 @@ def test_config_defaults_and_round_trip():
             {"receive_layout": "expert"},
             "unknown DeepEPM2NAFDConnector options.*receive_layout",
         ),
-        ({"payload_format": "fp4"}, "payload_format"),
         # Removed in Phase 4b (now under ``network``): rejected, not ignored.
         ({"num_lanes": 3}, "num_lanes"),
         ({"capacity_tokens_per_rank": 0}, "capacity_tokens_per_rank"),
@@ -217,17 +216,22 @@ def test_config_rejects_invalid_options(raw, message):
         DeepEPM2NConfig.from_mapping(raw)
 
 
-def test_config_accepts_fp8_payload_and_sync_threshold():
-    """The FP8 payload format and ``cpu_sync_min_tokens`` parse as given.
+def test_config_ignores_the_deprecated_payload_format_with_a_warning(caplog):
+    """A config that still sets ``payload_format`` loads with a deprecation
+    warning; the other options parse as given.
 
-    Why: the Phase 2 options must reach the connector intact.
+    Why: the wire now follows the FFN's experts kernels, as vLLM's DeepEP V2
+    dispatch does; existing deployments must keep starting.
     """
-    config = DeepEPM2NConfig.from_mapping(
-        {"payload_format": "fp8_block128_fp32", "cpu_sync_min_tokens": 512}
-    )
+    with caplog.at_level(
+        logging.WARNING, logger="afd_plugin.connectors.gpu.deepep_m2n.connector"
+    ):
+        config = DeepEPM2NConfig.from_mapping(
+            {"payload_format": "fp8_block128_fp32", "cpu_sync_min_tokens": 512}
+        )
 
-    assert config.payload_format == "fp8_block128_fp32"
-    assert config.cpu_sync_min_tokens == 512
+    assert "'payload_format' is deprecated and ignored" in caplog.text
+    assert config == DeepEPM2NConfig(cpu_sync_min_tokens=512)
 
 
 class _TransportLoadedError(Exception):
@@ -573,7 +577,6 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     [
         ({(3, "hidden_size"): 4096}, "disagree on hidden_size"),
         ({(2, "transport"): "other"}, "disagree on transport"),
-        ({(0, "payload_format"): "fp8"}, "disagree on payload_format"),
         ({(0, "role"): "attention"}, "expected 'ffn'"),
         ({(2, "sm"): [8, 0]}, "SM90 or newer"),
         # Protocol 1 ranks may still build a gloo control group.
@@ -581,9 +584,8 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     ],
 )
 def test_handshake_rejects_mismatches(overrides, message):
-    """One rank's record differs (hidden size, transport, payload format,
-    receive layout, role order, a pre-Hopper GPU, or the handshake protocol):
-    the handshake raises.
+    """One rank's record differs (hidden size, transport, role order, a
+    pre-Hopper GPU, or the handshake protocol): the handshake raises.
 
     Why: disagreeing ranks would corrupt data or hang; fail before buffers.
     """
@@ -1084,15 +1086,15 @@ TRITON_EXPERTS = {"experts": "TritonExperts"}
 def _experts_spec(
     expert_ids: range,
     *,
-    payload_formats: tuple[str, ...] = ("bf16",),
-    fp8_scale_pow2: bool = False,
+    payload_format: str = "bf16",
+    fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
-        payload_formats=frozenset(payload_formats),
-        fp8_scale_pow2=fp8_scale_pow2,
+        payload_format=payload_format,
+        fp8_use_ue8m0=fp8_use_ue8m0,
         descriptor=descriptor or TRITON_EXPERTS,
         expert_alignment=expert_alignment,
     )
@@ -1125,25 +1127,30 @@ def _model_infos(
 
 
 @pytest.mark.parametrize(
-    ("payload_format", "fp8_scale_pow2"),
+    ("payload_format", "fp8_use_ue8m0"),
     [("bf16", False), ("fp8_block128_fp32", False), ("fp8_block128_fp32", True)],
+    ids=["bf16", "fp8", "fp8-ue8m0"],
 )
-def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
-    payload_format, fp8_scale_pow2
+def test_model_check_accepts_placement_and_adopts_the_ffn_wire(
+    payload_format, fp8_use_ue8m0
 ):
-    """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 on kernels
-    that accept the payload pass the check, which returns the FP8 scale
-    rounding.
+    """FFN ranks holding experts [0, 4) and [4, 8) of layers 1 and 3 pass the
+    check, which returns the wire format and FP8 scale rounding their experts
+    report.
 
-    Why: DeepGEMM in E8M0 mode misreads FP8 scales that are not powers of two.
+    Why: every rank must send the wire the FFN's kernels take, and Attention
+    must round FP8 scales as vLLM does on the FFN (DeepGEMM in E8M0 mode
+    misreads scales that are not powers of two).
     """
-    infos = _model_infos(
-        payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
+    infos = _model_infos(payload_format=payload_format, fp8_use_ue8m0=fp8_use_ue8m0)
+
+    agreed = validate_model_infos(infos, SMALL_LAYOUT)
+
+    assert agreed == AgreedExperts(
+        payload_format=payload_format,
+        fp8_use_ue8m0=fp8_use_ue8m0,
+        expert_alignment=1,
     )
-
-    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
-
-    assert agreed == AgreedExperts(fp8_scale_pow2=fp8_scale_pow2, expert_alignment=1)
 
 
 def test_model_check_adopts_the_ffn_experts_group_alignment():
@@ -1155,50 +1162,42 @@ def test_model_check_adopts_the_ffn_experts_group_alignment():
     """
     infos = _model_infos(alignments=(128, 128))
 
-    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+    agreed = validate_model_infos(infos, SMALL_LAYOUT)
 
     assert agreed.expert_alignment == 128
 
 
 def test_model_check_skips_when_no_rank_reports():
-    """Ranks that report nothing (the connector harness) skip the check."""
-    assert validate_model_infos(
-        [None, None, None], SMALL_LAYOUT, payload_format="bf16"
-    ) == AgreedExperts(fp8_scale_pow2=False, expert_alignment=1)
+    """Ranks that report nothing (the connector harness) skip the check and
+    send BF16 token-major."""
+    assert validate_model_infos([None, None, None], SMALL_LAYOUT) == AgreedExperts()
 
 
 @pytest.mark.parametrize(
-    ("infos_kwargs", "payload_format", "message"),
+    ("infos_kwargs", "message"),
     [
-        ({"attention_layers": [1]}, "bf16", "disagree on MoE layers"),
+        ({"attention_layers": [1]}, "disagree on MoE layers"),
         (
             {"ffn_ranges": (range(0, 4), range(0, 4))},
-            "bf16",
             r"routes experts \[4, 8\) to it",
         ),
-        ({}, "fp8_block128_fp32", "not payload_format='fp8_block128_fp32'"),
         (
             {"descriptors": (TRITON_EXPERTS, {"experts": "DeepGemmExperts"})},
-            "bf16",
             "FFN ranks run different experts",
         ),
-        ({"alignments": (128, 1)}, "bf16", "FFN ranks run different experts"),
+        ({"alignments": (128, 1)}, "FFN ranks run different experts"),
     ],
-    ids=["layers", "placement", "format", "kernels", "alignment"],
+    ids=["layers", "placement", "kernels", "alignment"],
 )
-def test_model_check_rejects_what_would_compute_wrong_rows(
-    infos_kwargs, payload_format, message
-):
+def test_model_check_rejects_what_would_compute_wrong_rows(infos_kwargs, message):
     """Ranks running different MoE layers, an FFN rank holding experts DeepEP
-    does not route to it, experts that cannot read the payload format, or
-    FFN ranks running different kernels fail on every rank after loading.
+    does not route to it, or FFN ranks running different kernels fail on
+    every rank after loading.
 
     Why: each of these hangs the collectives or silently corrupts outputs.
     """
     with pytest.raises(RuntimeError, match=message):
-        validate_model_infos(
-            _model_infos(**infos_kwargs), SMALL_LAYOUT, payload_format=payload_format
-        )
+        validate_model_infos(_model_infos(**infos_kwargs), SMALL_LAYOUT)
 
 
 def test_model_check_requires_ffn_experts_once_anyone_reports():
@@ -1206,7 +1205,7 @@ def test_model_check_requires_ffn_experts_once_anyone_reports():
     infos[1] = None
 
     with pytest.raises(RuntimeError, match="FFN world rank 1 reported no local"):
-        validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+        validate_model_infos(infos, SMALL_LAYOUT)
 
 
 def test_attention_init_rejects_local_experts_before_communicating():
@@ -1428,6 +1427,7 @@ class _FFNLane:
             recv_topk_weights=torch.zeros((0, M2N_TOP_K)),
             recv_count_psum=torch.zeros(0, dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=torch.zeros(1, dtype=torch.int32),
             handle=SimpleNamespace(
                 recv_shape=(0, M2N_HIDDEN_SIZE), num_sms=COMBINE_SMS
             ),
@@ -1624,6 +1624,7 @@ class _GroupedRowsLane(_FFNLane):
             recv_topk_weights=torch.tensor(GROUPED_ROWS_WEIGHTS),
             recv_count_psum=torch.tensor([2, 4, 7], dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=torch.tensor([5], dtype=torch.int32),
             handle=SimpleNamespace(recv_shape=(8, 4)),
         )
 
@@ -1647,8 +1648,9 @@ def test_ffn_experts_see_aligned_fp8_groups_with_their_ends(monkeypatch):
     assert rows.topk_ids is None and rows.top_k == 1
     assert rows.topk_weights.view(-1).tolist() == GROUPED_ROWS_WEIGHTS
     assert rows.expert_ends.tolist() == [2, 4, 7]
-    assert rows.expert_alignment == GROUPED_ROWS_ALIGNMENT
-    assert rows.expert_counts is None
+    assert rows.expert_input_alignment == GROUPED_ROWS_ALIGNMENT
+    # Group ends bound the live rows; no token prefix sum.
+    assert rows.psum_recv_per_rank is None
     assert tuple(out.shape) == (8, 4)
 
 
@@ -1656,6 +1658,8 @@ class _TokenRowsLane(_FFNLane):
     """Three token-major rows of top-2: token 0 hits slots 1 and 0, token 1
     only slot 2 (its other expert is on another rank), and the last row is
     padding."""
+
+    token_count = torch.tensor([2], dtype=torch.int32)
 
     def worker_receive(self, *, bucket, read_host_counts):
         return SimpleNamespace(
@@ -1665,6 +1669,7 @@ class _TokenRowsLane(_FFNLane):
             recv_topk_weights=torch.tensor([[0.5, 0.25], [0.75, 0.125], [7.0, 9.0]]),
             recv_count_psum=torch.zeros(3, dtype=torch.int32),
             recv_counts_host=[],
+            recv_token_count=self.token_count,
             handle=SimpleNamespace(recv_shape=(3, 4)),
         )
 
@@ -1690,7 +1695,8 @@ def test_ffn_experts_see_token_rows_with_the_transport_ids_and_weights(monkeypat
     assert rows.x_scale is None
     assert rows.topk_ids.tolist() == received.recv_topk_idx.tolist()
     assert rows.topk_weights.tolist() == received.recv_topk_weights.tolist()
-    assert rows.expert_counts is None
+    # vLLM's psum_recv_per_rank: its last element bounds the live rows.
+    assert rows.psum_recv_per_rank is _TokenRowsLane.token_count
     assert tuple(out.shape) == (3, 4)
 
 
