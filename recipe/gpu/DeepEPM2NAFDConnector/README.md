@@ -42,6 +42,8 @@ themselves; see the
   one environment. Block-FP8 checkpoints use the DeepGEMM in the vLLM
   wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
+  With `transport: nixl_ep` in `connector_extra_config`, NIXL with AFD mode
+  replaces afdEP-comm (same section).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:
 
