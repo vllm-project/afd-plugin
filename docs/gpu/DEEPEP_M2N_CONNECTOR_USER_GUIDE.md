@@ -172,8 +172,8 @@ The connector needs three components in addition to the plugin and vLLM:
    ```
 
    With `transport: nixl_ep`, NIXL EP takes afdEP-comm's place: a NIXL
-   build whose `nixl.runtime.ep` has AFD mode (AFD roles and slots). Tested
-   within one NVLink domain.
+   build whose `nixl.runtime.ep` has AFD mode (AFD roles and `connect_ranks`); across NVLink
+   domains, a build with hybrid AFD.
 
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
    checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
@@ -234,19 +234,19 @@ rejects ranks on an older plugin version.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm) or `"nixl_ep"` (NIXL EP; `num_sms`, `num_qps` and the `network` settings are validated but not passed to NIXL). Must match on both roles; the handshake rejects ranks that disagree. |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm) or `"nixl_ep"` (NIXL EP; `num_sms`, `num_qps` and `network` are not supported yet and must stay at their defaults). Must match on both roles; the handshake rejects ranks that disagree. |
 | `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). Every FFN experts kernel accepts `bf16`. `fp8_block128_fp32` needs a kernel that takes FP8 block-128 input: `deep_gemm` or `triton` on a block-FP8 checkpoint (`weight_block_size=[128, 128]`); the handshake rejects other kernels. With DeepGEMM E8M0 scales, Attention rounds the scales up to powers of two. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
 | `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport lane each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
 | `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
-| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
-| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
+| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. `afdep` only for now. |
+| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only for now. |
 | `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
 | `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains) it stays off with a warning. |
 | `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
-| `network` | `object` | see below | Fabric settings. |
+| `network` | `object` | see below | Fabric settings. `afdep` only for now. |
 
 `network` keys:
 
@@ -407,7 +407,7 @@ the DeepSeek-V2-Lite
   [`test_deepep_m2n_layout.py`](../../tests/unit/connectors/test_deepep_m2n_layout.py)
   checks the placement table above;
   [`test_deepep_m2n_nixl_ep.py`](../../tests/unit/connectors/test_deepep_m2n_nixl_ep.py)
-  checks how the NIXL EP transport builds its buffer.
+  checks how the NIXL EP transport builds its buffers.
 - GPU connector tests: [`tests/gpu`](../../tests/gpu/README.md) checks
   dispatch, the FFN's experts (Triton, and DeepGEMM in both receive
   layouts) and combine against references on one node.

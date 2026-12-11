@@ -521,7 +521,7 @@ def run_ranks(
     placement = placement or Placement()
     rank_extra_config = rank_extra_config or {}
     # The transport under test, unless a case sets one.
-    transport = os.environ.get("AFD_DEEPEP_M2N_TRANSPORT", DEFAULT_TRANSPORT)
+    transport = os.environ.get("AFD_DEEPEP_M2N_TRANSPORT") or DEFAULT_TRANSPORT
     ctx = mp.get_context("spawn")
     ports = placement.ports or free_ports(2)
     local_ranks = placement.local_ranks or tuple(range(topology.world_size))

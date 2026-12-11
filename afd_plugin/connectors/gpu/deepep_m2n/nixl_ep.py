@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """NIXL EP transport of the DeepEP M2N connector.
 
-Dispatch and combine run on NIXL EP's ``ElasticBuffer`` in AFD mode (``role``,
-``num_slots``): one buffer on the transport group with a slot per lane.
+Dispatch and combine run on NIXL EP's ``ElasticBuffer`` in AFD mode
+(``role``): one buffer per lane on the transport group, as afdEP-comm does.
 
-NIXL picks its kernel SMs and network setup itself: ``num_sms``, ``num_qps``
-and the ``network`` settings are validated but not passed to it. AFD mode runs
-within one NVLink domain; this transport is not tested across domains.
+Each buffer launches its kernels on NIXL's default SM count
+(``num_launch_sms``) and NIXL sets up its network itself (see
+``DeepEPM2NConfig``). Across NVLink domains NIXL runs hybrid AFD (RDMA
+between domains); not run with this connector yet.
 
-Slot use as in NIXL's ``runtime/ep/tests/elastic/test_afd_slots.py``
-(https://github.com/ai-dynamo/nixl, branch ``experimental/nixl_ep_v2_afd``).
+Experimental: needs NIXL with AFD mode
+(https://github.com/ai-dynamo/nixl/pull/2897), not merged into NIXL yet.
+Buffer setup as in NIXL's ``runtime/ep/tests/elastic/test_afd.py``.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 from nixl.runtime import ep
 
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
@@ -43,6 +46,7 @@ class NixlDispatchHandle:
 class NixlReceiveResult:
     recv_x: torch.Tensor
     recv_scale: torch.Tensor | None
+    recv_topk_idx: torch.Tensor | None
     recv_topk_weights: torch.Tensor
     recv_count_psum: torch.Tensor
     recv_counts_host: list[int]
@@ -50,25 +54,40 @@ class NixlReceiveResult:
 
 
 class NixlLane:
-    """One slot of the lanes' NIXL buffer; one exchange in flight."""
+    """One NIXL buffer; one exchange in flight."""
 
     def __init__(
         self,
         buffer: ep.ElasticBuffer,
-        slot: int,
         *,
         role: str,
         role_rank: int,
         expert_alignment: int,
+        token_major: bool,
     ) -> None:
         self.buffer = buffer
-        self.slot = slot
         self.role = role
         self.role_rank = role_rank
         self.expert_alignment = expert_alignment
+        # NIXL's compact receive is token-major; expanded is grouped per expert.
+        self.do_expand = not token_major
         self.topk_idx_dtype = ep.topk_idx_t
-        self.logical_domain = buffer.get_logical_domain_size()
+        self.logical_domain = (
+            buffer.max_num_scaleout_ranks,
+            buffer.max_num_scaleup_ranks,
+        )
         self._pending: ep.EPHandle | None = None
+
+    # The connector relies on the lane to refuse a second exchange per stage.
+    def _begin(self) -> None:
+        if self._pending is not None:
+            raise RuntimeError("nixl_ep lane already has an exchange in flight")
+
+    def _end(self) -> ep.EPHandle:
+        if self._pending is None:
+            raise RuntimeError("nixl_ep lane has no exchange in flight")
+        pending, self._pending = self._pending, None
+        return pending
 
     def source_dispatch(
         self,
@@ -81,40 +100,45 @@ class NixlLane:
         read_host_counts: bool = False,
     ) -> None:
         # Host counts are an FFN-side output; the sender has none to read.
+        self._begin()
         self._pending, _ = self.buffer.dispatch_send(
             x if x_scale is None else (x, x_scale),
             ids,
             weights,
-            slot=self.slot,
             num_max_tokens_per_rank=bucket,
             expert_alignment=self.expert_alignment,
-            do_expand=True,
+            do_expand=self.do_expand,
         )
 
     def source_collect(self) -> torch.Tensor:
-        combined, _, done = self.buffer.combine_recv(self._pending)
-        # With several slots the reply lands on the slot's own stream.
-        if done.event is not None:
-            done.current_stream_wait()
+        combined, _, _ = self.buffer.combine_recv(self._end())
         return combined
 
     def worker_receive(
         self, *, bucket: int, read_host_counts: bool = False
     ) -> NixlReceiveResult:
-        # Expanded layout: rows grouped per local expert, one weight per row,
-        # as experts.py expects.
-        payload, _, recv_weights, ep_handle, _ = self.buffer.dispatch_recv(
-            slot=self.slot,
+        self._begin()
+        payload, recv_ids, recv_weights, ep_handle, _ = self.buffer.dispatch_recv(
             with_weights=True,
             do_cpu_sync=read_host_counts,
-            do_expand=True,
+            do_expand=self.do_expand,
             num_max_tokens_per_rank=bucket,
             expert_alignment=self.expert_alignment,
         )
+        self._pending = ep_handle
         recv_x, recv_scale = payload if isinstance(payload, tuple) else (payload, None)
+        if not self.do_expand and not read_host_counts:
+            # Without the host sync NIXL returns its maximum rows and leaves the
+            # ids past the received count unset; the experts expect -1 there.
+            # The count is on the device (graphs).
+            rows = torch.arange(len(recv_ids), device=recv_ids.device)
+            recv_ids.masked_fill_(
+                (rows >= ep_handle.num_recv_tokens_device)[:, None], -1
+            )
         return NixlReceiveResult(
             recv_x=recv_x,
             recv_scale=recv_scale,
+            recv_topk_idx=None if self.do_expand else recv_ids,
             recv_topk_weights=recv_weights,
             recv_count_psum=ep_handle.psum_num_recv_tokens_per_expert,
             recv_counts_host=list(ep_handle.num_recv_tokens_per_expert_list),
@@ -122,15 +146,16 @@ class NixlLane:
         )
 
     def worker_reply(self, rows: torch.Tensor, receipt: NixlDispatchHandle) -> None:
+        self._end()
         self.buffer.combine_send(rows, receipt.ep_handle)
 
 
 class NixlLanes:
-    """The lanes: the slots of one NIXL buffer."""
+    """The lanes, a NIXL buffer each."""
 
-    def __init__(self, buffer: ep.ElasticBuffer, lanes: tuple[NixlLane, ...]) -> None:
-        self._buffer = buffer
+    def __init__(self, lanes: tuple[NixlLane, ...], group: dist.ProcessGroup) -> None:
         self._lanes = lanes
+        self._group = group
 
     def __len__(self) -> int:
         return len(self._lanes)
@@ -142,48 +167,76 @@ class NixlLanes:
         return iter(self._lanes)
 
     def close(self) -> None:
-        self._buffer.destroy()
+        # Collective: NIXL's destroy() needs every peer done with the buffer.
+        torch.cuda.synchronize()
+        dist.barrier(group=self._group)
+        for lane in self._lanes:
+            lane.buffer.destroy()
 
 
 class NixlEPTransport(M2NTransport):
-    """One NIXL EP ``ElasticBuffer`` on the transport group, a slot per lane."""
+    """A NIXL EP ``ElasticBuffer`` per lane on the transport group."""
 
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[NixlDispatchHandle]:
+        layout = context.transport_layout
         group = context.group
-        roles = [role for role, _ in context.transport_layout.order]
-        role = roles[group.rank()]
-        buffer = ep.ElasticBuffer(
-            group=group,
-            # The AFD rendezvous store the group was built on. Without a store
-            # NIXL picks its host by ``dist.get_rank(group)``, which under the
-            # plugin's identity rank map is not the transport rank.
-            store=group.get_group_store(),
-            bootstrap_id="nixl_ep/lanes",
-            num_group_scaleup_ranks=context.transport_layout.domain_size,
-            num_max_tokens_per_rank=context.capacity_tokens_per_rank,
-            hidden=context.hidden_size,
-            num_topk=context.top_k,
-            use_fp8_dispatch=context.use_fp8_payload,
-            num_experts_per_rank=context.num_experts // context.ffn_ranks,
-            num_cpu_timeout_secs=context.cpu_timeout_s,
-            num_gpu_timeout_secs=context.gpu_timeout_s,
-            explicitly_destroy=True,
-            role=ep.AFDRole(role),
-            num_slots=context.num_lanes,
-        )
-        # NIXL numbers FFN ranks by rank id (expert e -> FFN e // experts per
-        # rank); the connector checks this against its layout.
-        role_rank = roles[: buffer.rank_id].count(role)
+        rank, world = group.rank(), group.size()
+        roles = [role for role, _ in layout.order]
+        role = roles[rank]
+        buffers: list[ep.ElasticBuffer] = []
+        try:
+            for _ in range(context.num_lanes):
+                buffers.append(
+                    ep.ElasticBuffer(
+                        world_rank=rank,
+                        max_num_scaleout_ranks=layout.num_domains,
+                        max_num_scaleup_ranks=layout.domain_size,
+                        num_max_tokens_per_rank=context.capacity_tokens_per_rank,
+                        hidden=context.hidden_size,
+                        num_experts_per_rank=context.num_experts // context.ffn_ranks,
+                        num_topk=context.top_k,
+                        use_fp8_dispatch=context.use_fp8_payload,
+                        store=group.get_group_store(),
+                        num_cpu_timeout_secs=context.cpu_timeout_s,
+                        num_gpu_timeout_secs=context.gpu_timeout_s,
+                        explicitly_destroy=True,
+                        role=ep.AFDRole(role),
+                        # The AFD peers are fixed; unset, NIXL sizes for world - 1
+                        # of each role (in one NVLink domain).
+                        max_attention_ranks=context.attention_ranks,
+                        max_ffn_ranks=context.ffn_ranks,
+                    )
+                )
+            peers = [peer for peer in range(world) if peer != rank]
+            for lane, buffer in enumerate(buffers):
+                # Buffers on one store with the same rank ids need their own keys.
+                buffer.connect_ranks(
+                    peers,
+                    key_prefix=f"nixl_ep/lane{lane}",
+                    timeout_secs=context.cpu_timeout_s,
+                )
+            # NIXL activates AFD peers together, after all of them have connected.
+            dist.barrier(group=group)
+            for buffer in buffers:
+                buffer.set_active_ranks(list(range(world)))
+        except BaseException:
+            # The connector never gets these buffers, so its close() cannot.
+            for buffer in buffers:
+                buffer.destroy()
+            raise
+        # NIXL orders FFN ranks by rank (set_active_ranks sorts them); role_rank
+        # counts the same way.
+        role_rank = roles[:rank].count(role)
         return NixlLanes(
-            buffer,
             tuple(
                 NixlLane(
                     buffer,
-                    slot,
                     role=role,
                     role_rank=role_rank,
                     expert_alignment=context.expert_alignment,
+                    token_major=context.token_major,
                 )
-                for slot in range(context.num_lanes)
+                for buffer in buffers
             ),
+            group,
         )

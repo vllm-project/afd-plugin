@@ -87,6 +87,7 @@ pytest -sv -m gpu tests/gpu -k "graph"
 
 # Connector tests on another transport (default afdep)
 AFD_DEEPEP_M2N_TRANSPORT=nixl_ep pytest -sv -m gpu tests/gpu/test_deepep_m2n_gpu.py
+# (the combine_sm_handoff cases skip: the handoff stays off with nixl_ep)
 
 # One case
 pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_vllm_experts[2F2A-fp8]"
