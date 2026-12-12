@@ -38,28 +38,22 @@ aclnnStatus aclnnAfdMxGmmGetWorkspaceSize(
     const auto *firstScale = (*weightScale)[0];
     const auto *weightMeta = executor->AllocTensorList(&firstWeight, 1);
     const auto *scaleMeta = executor->AllocTensorList(&firstScale, 1);
-    const auto *empty = executor->AllocTensorList(nullptr, 0);
     const bool hasBias = bias && bias->Size() != 0;
-    // Keep the CANN kernel's BF16 bias template, but make the representative
-    // empty bias descriptor explicit. Tiling decides hasBias from shape size.
-    const auto *firstBias = hasBias ? (*bias)[0] : mixed ? executor->AllocTensor({0}, DataType::DT_BF16) : nullptr;
-    if (mixed && firstBias == nullptr) {
+    // The binary key includes the dtypes of these dynamic inputs. Zero-sized
+    // descriptors select the compiled signature while tiling keeps them absent.
+    const auto *emptyFloat = executor->AllocTensor({0}, DataType::DT_FLOAT);
+    const auto *emptyScale = executor->AllocTensor({0}, DataType::DT_FLOAT8_E8M0);
+    const auto *firstBias = hasBias ? (*bias)[0] :
+        (mixed ? executor->AllocTensor({0}, DataType::DT_BF16) : emptyFloat);
+    if (emptyFloat == nullptr || emptyScale == nullptr || firstBias == nullptr) {
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
-    const auto *biasMeta = firstBias == nullptr ? empty : executor->AllocTensorList(&firstBias, 1);
-    const aclTensorList *standardScale = scaleMeta;
-    const aclTensorList *emptyFloatList = empty;
-    if (mixed) {
-        const auto *standardScalePlaceholder = executor->AllocTensor({0}, DataType::DT_FLOAT8_E8M0);
-        const auto *floatPlaceholder = executor->AllocTensor({0}, DataType::DT_FLOAT);
-        if (standardScalePlaceholder == nullptr || floatPlaceholder == nullptr) {
-            return ACLNN_ERR_INNER_CREATE_EXECUTOR;
-        }
-        standardScale = executor->AllocTensorList(&standardScalePlaceholder, 1);
-        emptyFloatList = executor->AllocTensorList(&floatPlaceholder, 1);
-        if (standardScale == nullptr || emptyFloatList == nullptr || biasMeta == nullptr) {
-            return ACLNN_ERR_INNER_CREATE_EXECUTOR;
-        }
+    const auto *biasMeta = executor->AllocTensorList(&firstBias, 1);
+    const auto *emptyFloatList = executor->AllocTensorList(&emptyFloat, 1);
+    const auto *emptyScaleList = executor->AllocTensorList(&emptyScale, 1);
+    if (weightMeta == nullptr || scaleMeta == nullptr || biasMeta == nullptr ||
+        emptyFloatList == nullptr || emptyScaleList == nullptr) {
+        return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     [[maybe_unused]] static const bool registered = [] {
         BinConfigJsonDict::UpdateConfigJsonPath(GroupedMatmulLayeredMxOpTypeId(), "grouped_matmul_layered_mx.json");
@@ -68,8 +62,8 @@ aclnnStatus aclnnAfdMxGmmGetWorkspaceSize(
     // Keep CANN's single-layer tiling inputs and give the device the full lists.
     const auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         GroupedMatmulLayeredMx,
-        OP_INPUT(x, weightMeta, biasMeta, standardScale, emptyFloatList,
-                 mixed ? scaleMeta : empty, emptyFloatList, groupList, xScale, layerIndex, weight, weightScale,
+        OP_INPUT(x, weightMeta, biasMeta, mixed ? emptyScaleList : scaleMeta, emptyFloatList,
+                 mixed ? scaleMeta : emptyScaleList, emptyFloatList, groupList, xScale, layerIndex, weight, weightScale,
                  hasBias ? bias : emptyFloatList),
         OP_OUTPUT(y),
         OP_ATTR(splitItem, int64_t{-1}, transposeWeight, false, int64_t{0}, groupListType,

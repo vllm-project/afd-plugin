@@ -18,7 +18,7 @@ pytestmark = [
 K = 256
 N = 256
 GROUP_COUNTS = (19, 0, 23, 22)
-MX_VARIANTS = ('mxa8w4', 'mxfp4', 'mxfp8_e4m3', 'mxfp8_e5m2')
+MX_VARIANTS = ("mxa8w4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2")
 MX_GROUP_WIDTH = 32
 MX_SCALE_EXPONENT_BIAS = 127
 FP4_NIBBLE_MASK = 15
@@ -76,29 +76,52 @@ def _mx_inputs(torch, variant, *, k=K, n=N, counts=GROUP_COUNTS):
             torch_npu.npu.config.allow_internal_format = True
             weight, weight_cpu = _to_mx(
                 torch,
-                torch.randint(0, 8, (experts, n, k), generator=generator, dtype=torch.uint8),
+                torch.randint(
+                    0, 8, (experts, n, k), generator=generator, dtype=torch.uint8
+                ),
                 mx_fp4,
             )
-            weight = torch_npu.npu_format_cast(weight.view(torch.uint8), FRACTAL_NZ, input_dtype=mx_fp4)
+            # Match the A5 model's W4A8 post-load conversion. The activation
+            # dtype selects the C0_32 variant for the packed FP4 input.
+            weight = torch_npu.npu_format_cast(
+                weight.view(torch.uint8),
+                FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=mx_fp4,
+            )
             weight = weight.view(mx_fp4)
             scale, scale_cpu = _scale(torch, (experts, n, k // 64, 2), generator)
-            weight_cpu *= scale_cpu.flatten(-2).repeat_interleave(MX_GROUP_WIDTH, dim=-1)
+            weight_cpu *= scale_cpu.flatten(-2).repeat_interleave(
+                MX_GROUP_WIDTH, dim=-1
+            )
             weight_cpu = weight_cpu.transpose(-1, -2)
         else:
             weight, weight_cpu = _to_mx(
                 torch,
-                torch.randint(0, 8, (experts, k, n), generator=generator, dtype=torch.uint8),
+                torch.randint(
+                    0, 8, (experts, k, n), generator=generator, dtype=torch.uint8
+                ),
                 dtype,
             )
             scale, scale_cpu = _scale(torch, (experts, k // 64, n, 2), generator)
-            weight_cpu *= scale_cpu.transpose(-2, -1).flatten(1, 2).repeat_interleave(MX_GROUP_WIDTH, dim=1)
+            weight_cpu *= (
+                scale_cpu.transpose(-2, -1)
+                .flatten(1, 2)
+                .repeat_interleave(MX_GROUP_WIDTH, dim=1)
+            )
         weights.append(weight)
         scales.append(scale)
-        expected.append(torch.cat([chunk @ weight_cpu[e] for e, chunk in enumerate(x_cpu.split(counts))]))
+        expected.append(
+            torch.cat(
+                [chunk @ weight_cpu[e] for e, chunk in enumerate(x_cpu.split(counts))]
+            )
+        )
     return x, weights, scales, x_scale, expected
 
 
-def _native_reference(torch, x, weight, scale, x_scale, group_list, group_type, swiglu, variant):
+def _native_reference(
+    torch, x, weight, scale, x_scale, group_list, group_type, swiglu, variant
+):
     import torch_npu
 
     mixed = variant == "mxa8w4"
@@ -113,25 +136,48 @@ def _native_reference(torch, x, weight, scale, x_scale, group_list, group_type, 
     if mixed:
         weight_arg = weight_arg.transpose(-1, -2)
         scale_arg = scale_arg.transpose(-2, -3)
-    dtypes = {"x_dtype": fp4 if x_fp4 else None, "weight_dtype": fp4 if weight_fp4 else None}
+    dtypes = {
+        "x_dtype": fp4 if x_fp4 else None,
+        "weight_dtype": fp4 if weight_fp4 else None,
+    }
     if swiglu:
         return torch_npu.npu_grouped_matmul_swiglu_quant_v2(
-            x_arg, [weight_arg], [scale_arg], x_scale_arg, group_list,
-            dequant_mode=2, quant_mode=2, dequant_dtype=torch.float32,
-            quant_dtype=fp4 if x_fp4 else x.dtype, group_list_type=group_type,
-            weight_scale_dtype=e8m0, x_scale_dtype=e8m0, **dtypes,
+            x_arg,
+            [weight_arg],
+            [scale_arg],
+            x_scale_arg,
+            group_list,
+            dequant_mode=2,
+            quant_mode=2,
+            dequant_dtype=torch.float32,
+            quant_dtype=fp4 if x_fp4 else x.dtype,
+            group_list_type=group_type,
+            weight_scale_dtype=e8m0,
+            x_scale_dtype=e8m0,
+            **dtypes,
         )
     scale_args = {"antiquant_scale": [scale_arg]} if mixed else {"scale": [scale_arg]}
     return torch_npu.npu_grouped_matmul(
-        [x_arg], [weight_arg], group_list=group_list, group_list_type=group_type,
-        split_item=3, group_type=0, output_dtype=torch.bfloat16, per_token_scale=[x_scale_arg],
-        scale_dtype=e8m0, per_token_scale_dtype=e8m0, **scale_args, **dtypes,
+        [x_arg],
+        [weight_arg],
+        group_list=group_list,
+        group_list_type=group_type,
+        split_item=3,
+        group_type=0,
+        output_dtype=torch.bfloat16,
+        per_token_scale=[x_scale_arg],
+        scale_dtype=e8m0,
+        per_token_scale_dtype=e8m0,
+        **scale_args,
+        **dtypes,
     )
 
 
 @pytest.mark.parametrize("variant", MX_VARIANTS)
 @pytest.mark.parametrize("swiglu", [False, True], ids=["w2", "w13"])
-def test_a5_mx_layer_selection(ascend950_ops_runtime, variant, swiglu):  # long-test: checks both CANN and CPU
+def test_a5_mx_layer_selection(
+    ascend950_ops_runtime, variant, swiglu
+):  # long-test: checks both CANN and CPU
     torch = ascend950_ops_runtime
     x, weights, scales, x_scale, expected = _mx_inputs(torch, variant)
     dtype = x.dtype
@@ -145,7 +191,15 @@ def test_a5_mx_layer_selection(ascend950_ops_runtime, variant, swiglu):  # long-
     ):
         layer_index.fill_(layer)
         reference = _native_reference(
-            torch, x, weights[layer], scales[layer], x_scale, group_list, group_type, swiglu, variant
+            torch,
+            x,
+            weights[layer],
+            scales[layer],
+            x_scale,
+            group_list,
+            group_type,
+            swiglu,
+            variant,
         )
         if swiglu:
             y, scale = torch.ops.afd_ascend.gmm_swiglu_quant_v2_layered(
@@ -160,8 +214,18 @@ def test_a5_mx_layer_selection(ascend950_ops_runtime, variant, swiglu):  # long-
                 2,
                 group_type,
             )
-            torch.testing.assert_close(y.view(torch.uint8).cpu(), reference[0].view(torch.uint8).cpu(), atol=0, rtol=0)
-            torch.testing.assert_close(scale.view(torch.uint8).cpu(), reference[1].view(torch.uint8).cpu(), atol=0, rtol=0)
+            torch.testing.assert_close(
+                y.view(torch.uint8).cpu(),
+                reference[0].view(torch.uint8).cpu(),
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                scale.view(torch.uint8).cpu(),
+                reference[1].view(torch.uint8).cpu(),
+                atol=0,
+                rtol=0,
+            )
             assert y.dtype == dtype
             assert scale.dtype == torch.float8_e8m0fnu
             assert scale.shape == (x.size(0), N // 128, 2)

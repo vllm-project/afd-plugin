@@ -63,8 +63,11 @@ inline bool check_layered_mx_inputs(const at::Tensor &x, const at::TensorList &w
                 "MX weight scales must be E8M0 [E, ceil(K/64), N, 2] or [E, N, ceil(K/64), 2] for MXA8W4");
     if (x.device().type() == c10::DeviceType::PrivateUse1) {
       auto format = vllm_ascend::NPUBridge::GetNpuStorageImpl(weight[layer])->npu_desc_.npu_format_;
-      TORCH_CHECK(mixed ? format == ACL_FORMAT_FRACTAL_NZ : IsOpInputBaseFormat(weight[layer]),
-                  "MXA8W4 requires transposed FRACTAL_NZ and MXFP4/MXFP8 require ND weight");
+      const bool weight_is_nz =
+          format == ACL_FORMAT_FRACTAL_NZ || format == ACL_FORMAT_FRACTAL_NZ_C0_16 ||
+          format == ACL_FORMAT_FRACTAL_NZ_C0_32;
+      TORCH_CHECK(mixed ? weight_is_nz : IsOpInputBaseFormat(weight[layer]),
+                  "MXA8W4 requires [E, N, K/2] NZ weights and MXFP4/MXFP8 require ND weights");
     }
   }
   return mixed;
