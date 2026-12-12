@@ -644,10 +644,7 @@ class CamV2ComputeBackend:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
             )
-        if isinstance(session, CamV2A5Session) and session.device_layered:
-            raise ValueError(
-                "The standalone Native AFD MXFP4 executor requires host-selected layers"
-            )
+        device_layered = isinstance(session, CamV2A5Session) and session.device_layered
         if not isinstance(model, AFDDeepseekV4ForCausalLM):
             raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
         load_afd_async_ffn_extension()
@@ -658,7 +655,7 @@ class CamV2ComputeBackend:
         self._registered_work = session.registered_work
         self._layer_ids = tuple(layer_ids)
         self._afd_async_executor = AfdAsyncMXFPExecutor(
-            layers_by_id, connector.expert_per_rank
+            layers_by_id, connector.expert_per_rank, device_layered=device_layered
         )
         cam_logger.info(
             "AFD_ASYNC W4A8MXFP executor: world_rank=%d layers=%d local_experts=%d",
@@ -706,9 +703,29 @@ class CamV2ComputeBackend:
                 # session decides when the next poll may run.
                 return FFNTransaction(None, None)
             assert self._connector is not None
-            output = self._afd_async_executor(
-                batch.hidden_states, batch.groups, batch.output
-            )
+            executor = self._afd_async_executor
+            if isinstance(executor, AfdAsyncMXFPExecutor) and executor.device_layered:
+                from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (  # noqa: E501
+                    CamV2Slice,
+                )
+
+                state = batch.context.states
+                if (
+                    not isinstance(state, CamV2Slice)
+                    or state.device_layer_index is None
+                    or state.device_group_list is None
+                ):
+                    raise RuntimeError(
+                        "The device-selected MXFP slice lost its layer or group list"
+                    )
+                output = executor.run_device_selected(
+                    batch.hidden_states,
+                    state.device_group_list,
+                    state.device_layer_index,
+                    batch.output,
+                )
+            else:
+                output = executor(batch.hidden_states, batch.groups, batch.output)
             self._connector.send_ffn_output(output, batch.context)
             return FFNTransaction(output, None)
         if self._layered_executor is None or self._connector is None:
