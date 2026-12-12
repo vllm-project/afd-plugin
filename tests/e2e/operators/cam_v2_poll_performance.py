@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Measure timestamp Poll and reference scheduling with all DA window-0 Ready flags set."""
+"""Measure Poll and reference scheduling with DA window 0 ready."""
 
 import argparse
 import json
@@ -13,6 +13,8 @@ from cam_v2_role_windows import finish_source, import_extension, post, source_in
 
 DA_ROWS = 8192
 GENERATION_BASE = 8192
+DEPARTURE_WORDS = 7
+DA_PHASE = 2
 
 
 def expected_rows(rank, sources, tokens, spread, generation, layer):
@@ -136,7 +138,7 @@ def main() -> None:
                 mask,
                 2,
             )
-            _, pick = ops.cam_afd_ffn_reference_scheduler_v2(
+            departures, pick = ops.cam_afd_ffn_reference_scheduler_v2(
                 workspace,
                 workspace,
                 observation,
@@ -200,9 +202,24 @@ def main() -> None:
             )
             nrows = words[8] & 0xFFFFFFFF
             assert nrows == len(expected), (rank, nrows, len(expected))
+            # The consumer owns exactly this prefix. Unpublished entries
+            # may be scratch until the next transaction.
+            packed = departures.tolist()
+            assert packed[-1] == nrows, (rank, packed[-1], nrows)
             for i, row in enumerate(expected):
                 received = words[144 + 14 * i : 158 + 14 * i]
                 assert received == row, (rank, i, received, row)
+                begin = i * DEPARTURE_WORDS
+                entry = packed[begin : begin + DEPARTURE_WORDS]
+                assert entry == [
+                    generation,
+                    row[1] | (layer << 16) | (row[3] << 32),
+                    row[5],
+                    0,
+                    0,
+                    0,
+                    row[11] | (DA_PHASE << 16),
+                ], (rank, i, entry)
             for lane in range(sources, 2 * sources):
                 base = 16 + 8 * lane
                 assert (
