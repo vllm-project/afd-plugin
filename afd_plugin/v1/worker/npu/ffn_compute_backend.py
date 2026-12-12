@@ -695,6 +695,9 @@ class CamV2ComputeBackend:
         if self._mega_executor is not None:
             return FFNTransaction(self._mega_executor(), None)
         if self._afd_async_executor is not None:
+            executor = self._afd_async_executor
+            if isinstance(executor, AfdAsyncMXFPExecutor) and executor.device_layered:
+                executor.prepare_first_receive()
             batch = (
                 self._registered_work.poll_experts()
                 if self._registered_work is not None

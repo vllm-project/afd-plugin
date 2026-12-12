@@ -152,6 +152,7 @@ class AfdAsyncMXFPExecutor:
                 os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYER_ORACLE") == "1"
             )
             self._verified_slots: set[int] = set()
+            self._gate_up_initialized = False
             bank13, bank2 = [], []
             for layer in slots:
                 owner = layers[layer].experts.routed_experts
@@ -160,6 +161,48 @@ class AfdAsyncMXFPExecutor:
             self._layered_w13, self._layered_s13 = tuple(zip(*bank13, strict=True))
             self._layered_w2, self._layered_s2 = tuple(zip(*bank2, strict=True))
             self.signature = "device_layered:" + self.signature
+
+    def _layered_gate_up(
+        self, rows: torch.Tensor, group_list: torch.Tensor, layer: torch.Tensor
+    ) -> torch.Tensor:
+        from vllm_ascend.ops.fused_moe.moe_utils import (
+            maybe_normalize_mxfp_scale_layout,
+        )
+
+        gmm = torch.ops.afd_ascend.grouped_matmul_layered
+        x, scale = torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
+        x_scale = (
+            maybe_normalize_mxfp_scale_layout(scale)
+            .contiguous()
+            .view(torch.float8_e8m0fnu)
+        )
+        (gate_up,) = gmm(
+            [x], self._layered_w13, [], self._layered_s13, layer, group_list, x_scale
+        )
+        return gate_up
+
+    def prepare_first_receive(self) -> None:
+        if not self._gate_up_initialized:
+            self.warm_up_layered_gate_up()
+            self._gate_up_initialized = True
+
+    def warm_up_layered_gate_up(self) -> None:
+        """Initialize the W13 tiler before admitting the first transaction."""
+        # W13 can see zero platform core counts on first use after a receive.
+        # Prime it with one row per local expert, on the service stream.
+        # No registered buffer or routing state participates in this operation.
+        weight = self._layered_w13[0]
+        device = weight.device
+        # The model stores two FP4 values in each byte of the packed K axis.
+        hidden = weight.size(-1) * 2
+        rows = torch.ones(
+            (self.local_experts, hidden), device=device, dtype=torch.bfloat16
+        )
+        counts = torch.ones(self.local_experts, device=device, dtype=torch.int64)
+        layer = torch.zeros(1, device=device, dtype=torch.int64)
+        self._layered_gate_up(rows, counts, layer)
+        torch.npu.current_stream(device).synchronize()
+        cam_logger.info("CAM V2 initialized layered MXFP gate-up on %s", device)
 
     def run_device_selected(
         self,
@@ -175,15 +218,7 @@ class AfdAsyncMXFPExecutor:
         if rows.size(0) == 0:
             return output
         gmm = torch.ops.afd_ascend.grouped_matmul_layered
-        x, scale = torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
-        x_scale = (
-            maybe_normalize_mxfp_scale_layout(scale)
-            .contiguous()
-            .view(torch.float8_e8m0fnu)
-        )
-        (gate_up,) = gmm(
-            [x], self._layered_w13, [], self._layered_s13, layer, group_list, x_scale
-        )
+        gate_up = self._layered_gate_up(rows, group_list, layer)
         activation, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
             gate_up,
             topk_weight=None,
