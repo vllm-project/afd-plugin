@@ -34,6 +34,7 @@
 
 #include "afd_native_capacity.h"
 #include "cam_v2_role_layout.h"
+#include "cam_v2_mq_handoff.h"
 #include "cam_v2_pa_source_rounds.h"
 #include "afd_native_pa_credit.hpp"
 #include "afd_native_pa_device_round.hpp"
@@ -315,6 +316,8 @@ public:
             auto* active = static_cast<uint8_t*>(buffer) + afd::kAfdFfnActiveOffset;
             constexpr auto active_bytes = sizeof(afd::AfdFfnActive);
             ACL_CHECK(aclrtMemset(active, active_bytes, 0, active_bytes));
+            auto* handoff = static_cast<uint8_t*>(buffer) + ::cam_v2::kHandoffOffset;
+            ACL_CHECK(aclrtMemset(handoff, sizeof(::cam_v2::Handoff), 0, sizeof(::cam_v2::Handoff)));
         }
         create_scaleup_endpoints(topology.eid, local_.endpoints);
         store.put("descriptor", py::bytes(reinterpret_cast<const char*>(&local_), sizeof(local_)));
@@ -751,7 +754,7 @@ public:
             const auto sources = afd::CountRoleSources(role_mask);
             TORCH_CHECK((role_mask & ~static_cast<unsigned>(attention_mask)) == 0 &&
                 (sources == physical_ranks / 2 || sources == physical_ranks / 4) &&
-                execution_groups == 1 && !fp8 && window_count == (pa_device_rounds ? 1 : 2) &&
+                execution_groups == 1 && !fp8 && (!pa_device_rounds || window_count == 1) &&
                 (rank >= physical_ranks / 2 || afd::RoleSourceOrdinal(role_mask, rank) >= 0) &&
                 (!pa_device_rounds || role_mask == static_cast<unsigned>(pa_member_mask)),
                 "Invalid CAM V2 compact role owner contract");

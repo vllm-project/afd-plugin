@@ -269,7 +269,8 @@ __aicore__ inline bool DaRowsFit(const __gm__ AfdDispatchControl* control, GM_AD
 template <int Ranks>
 __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __gm__ uint64_t* observation,
     GM_ADDR workspace, __gm__ AfdFfnActive* active, uint32_t eligible, uint32_t qalloc,
-    uint32_t layer_count, uint64_t& generation, uint64_t& mask, uint64_t& phase, uint64_t& model_layer)
+    uint32_t layer_count, uint64_t& generation, uint64_t& mask, uint64_t& phase, uint64_t& model_layer,
+    uint32_t base_slot = 0)
 {
     constexpr int Sources = Ranks / 2;
     const auto role = read_role_layout(workspace);
@@ -284,7 +285,10 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     if (ActiveInUse(phase)) return kAlreadyActive;
     if (phase != kAfdFfnEmpty && phase != kAfdFfnRetired) return kMismatch;
     const auto stride = da_dual_stride(workspace);
-    if (stride == 0 || reinterpret_cast<GM_ADDR>(control) != workspace + kAfdFfnWorkspaceBytes) return kMismatch;
+    if (stride == 0 || !valid_da_window_selection<Ranks>(workspace, base_slot, eligible) ||
+        reinterpret_cast<GM_ADDR>(control) != workspace + kAfdFfnWorkspaceBytes) return kMismatch;
+    auto* slot_control = reinterpret_cast<__gm__ AfdDispatchControl*>(
+        reinterpret_cast<GM_ADDR>(control) + base_slot * stride);
     auto* history = reinterpret_cast<__gm__ AfdFfnDaHistory*>(workspace + kAfdFfnDaHistoryOffset);
     auto* prefix = reinterpret_cast<__gm__ AfdFfnDaTrialPrefixes*>(workspace + kAfdFfnDaTrialOffset);
     uint64_t epochs[Ranks]{};
@@ -294,10 +298,12 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     for (int member = 0; member < Ranks; ++member) {
         const uint32_t bit = 1u << member;
         if ((eligible & bit) == 0) continue;
-        auto& source = da_dual_source<Ranks>(control, member, stride);
+        auto& source = da_dual_source<Ranks>(slot_control, member, stride);
         const auto epoch = AscendC::ReadGmByPassDCache(&source.ready.generation);
-        const auto retired = AscendC::ReadGmByPassDCache(&history->retired_generation[member / Sources][member % Sources]);
-        if (epoch <= retired || (member < Sources && epoch != AscendC::ReadGmByPassDCache(observation + member))) continue;
+        const auto retired = AscendC::ReadGmByPassDCache(
+            &history->retired_generation[base_slot + member / Sources][member % Sources]);
+        if (epoch <= retired || (base_slot == 0 && member < Sources &&
+            epoch != AscendC::ReadGmByPassDCache(observation + member))) continue;
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         const auto layer = AscendC::ReadGmByPassDCache(&source.ready.model_layer);
         if (layer_count != 0 && layer >= layer_count) return kMismatch;
@@ -310,7 +316,7 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
         }
         if ((tokens + records) * AfdNativeCapacity::kTopK + LocalExperts * (Alignment - 1) > qalloc) {
             asc_vf_call<build_dual_da_prefixes<Ranks, LocalExperts, Alignment>>(
-                dim3(64, 1, 1), control, selected | bit, prefix->rank_prefix, prefix->expert_prefix, stride);
+                dim3(64, 1, 1), slot_control, selected | bit, prefix->rank_prefix, prefix->expert_prefix, stride);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
@@ -328,11 +334,12 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     }
     if (selected == 0) return deferred ? kCapacity : kWaiting;
     auto* members = da_dual(workspace);
+    AscendC::WriteGmByPassDCache(&members->base_slot, uint64_t{base_slot});
     #pragma unroll
     for (int member = 0; member < Ranks; ++member) {
         AscendC::WriteGmByPassDCache(members->generations + member, epochs[member]);
         if ((selected & (1u << member)) != 0) {
-            AscendC::WriteGmByPassDCache(&pa_window_directory(workspace)->mode[member / Sources], kAfdWindowDa);
+            AscendC::WriteGmByPassDCache(&pa_window_directory(workspace)->mode[base_slot + member / Sources], kAfdWindowDa);
         }
     }
     generation = selected_generation;
@@ -446,13 +453,36 @@ extern "C" __global__ __aicore__ void afd_ffn_scheduler_v2(
     // A mask containing only slot-zero members is valid for a dual-window
     // owner. Its transport layout is selected by the owner contract.
     const bool hasSecondWindowMembers = (args.expectedSources >> (args.physicalRanks / 2)) != 0;
-    const auto role = args.daRowsCapacity != 0 && !hasSecondWindowMembers
-        ? read_role_layout(nativeWorkspace) : RoleLayout{};
-    const bool roleDual = role.version == kRoleLayoutVersion && role.window_count == 2;
+    const auto role = args.daRowsCapacity != 0 ? read_role_layout(nativeWorkspace) : RoleLayout{};
+    const bool roleDa = role.version == kRoleLayoutVersion;
+    const bool roleDual = roleDa && role.window_count == 2;
     PickResult status;
     if (args.daRowsCapacity == 0) {
         status = Select(counts, ready, nativeWorkspace, active, args.physicalRanks / 2, args.expectedSources,
             args.modelLayerCount, generation, mask, phase, model_layer);
+    } else if (roleDa && !roleDual) {
+        status = kMismatch;
+        if (role.window_count >= 1 && role.window_count <= kAfdPaWindowLimit &&
+            (args.expectedSources >> (role.window_count * args.physicalRanks / 2)) == 0) {
+            const auto sources = args.physicalRanks / 2;
+            const auto prior = AscendC::ReadGmByPassDCache(&da_dual(nativeWorkspace)->base_slot);
+            status = kWaiting;
+            for (uint32_t i = 1; i <= role.window_count; ++i) {
+                const uint32_t slot = (prior + i) % role.window_count;
+                const uint32_t eligible = (args.expectedSources >> (slot * sources)) & ((1U << sources) - 1);
+                if (!eligible) continue;
+                const auto outcome = args.physicalRanks == 4
+                    ? SelectDualDa<4>(counts, ready, nativeWorkspace, active, eligible,
+                        args.daRowsCapacity, args.modelLayerCount, generation, mask, phase, model_layer, slot)
+                    : SelectDualDa<8>(counts, ready, nativeWorkspace, active, eligible,
+                        args.daRowsCapacity, args.modelLayerCount, generation, mask, phase, model_layer, slot);
+                if (outcome != kWaiting && outcome != kCapacity) {
+                    status = outcome;
+                    break;
+                }
+                if (outcome == kCapacity) status = kCapacity;
+            }
+        }
     } else if (roleDual || hasSecondWindowMembers) {
         if (args.physicalRanks == 4) {
             status = SelectDualDa<4>(counts, ready, nativeWorkspace, active, args.expectedSources,

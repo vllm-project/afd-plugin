@@ -77,7 +77,7 @@ resolve_ops() {
     local native_args=()
     if [[ "${AFD_CAM_V2_ONLY:-0}" == 1 ]]; then
         [[ "$soc" == ascend950 ]] || { echo "Native AFD requires ascend950" >&2; return 1; }
-        native_args=(--enable-experimental --ops "afd_async_dispatch_send_v2;afd_async_dispatch_recv_v2;afd_async_combine_send_v2;afd_async_combine_recv_v2;afd_ffn_poll_v2;afd_ffn_scheduler_v2;afd_ffn_piece_plan_v2;afd_ffn_queue_audit_v2")
+        native_args=(--enable-experimental --ops "afd_async_dispatch_send_v2;afd_async_dispatch_recv_v2;afd_async_combine_send_v2;afd_async_combine_recv_v2;afd_ffn_poll_v2;afd_ffn_scheduler_v2;afd_ffn_piece_plan_v2;afd_ffn_queue_audit_v2;cam_afd_ffn_poll_timestamp_v2;cam_afd_ffn_reference_scheduler_v2")
     fi
     python3 "$SELECT_OPS_SCRIPT" \
         --registry "$REGISTRY_PATH" \
@@ -134,7 +134,9 @@ build_ascend_proj() {
     if [[ " $selected_ops " == *" afd_async_dispatch_recv_arch35_v2 "* ||
           " $selected_ops " == *" afd_ffn_scheduler_v2 "* ||
           " $selected_ops " == *" afd_ffn_piece_plan_v2 "* ||
-        " $selected_ops " == *" afd_ffn_queue_audit_v2 "* ]]; then
+        " $selected_ops " == *" afd_ffn_queue_audit_v2 "* ||
+        " $selected_ops " == *" cam_afd_ffn_poll_timestamp_v2 "* ||
+        " $selected_ops " == *" cam_afd_ffn_reference_scheduler_v2 "* ]]; then
         python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_ep_headers.py" \
             --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
             --output "${build_root}/${proj_name}/op_kernel"

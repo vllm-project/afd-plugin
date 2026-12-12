@@ -243,16 +243,13 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         jetty.template drain<kNumTimeoutCycles>();
     }
 
-    // Order this AIV's count writes before the local join. The strong-order
-    // tail CQE also makes this AIV's posted payload complete before Ready.
-    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-    AscendC::SyncAll<true>();
-    if (vec_core_idx == 0) {
-        // The same Ready release orders the model layer, counts and payload.
-        // Publish even for a source with no routes to a particular F.
-        __gm__ uint64_t* ready[kNumRanks / 2];
-        #pragma unroll
-        for (int peer_idx = kNumRanks / 2; peer_idx < kNumRanks; ++peer_idx) {
+    // One writer per target peer. Keep the local all-AIV completion fence.
+    const bool publisher = vec_core_idx < kNumRanks / 2;
+    const int peer_idx = vec_core_idx + kNumRanks / 2;
+    // Only generation publishes Ready. Initialize other fields before the join
+    // just like the per-peer counts. The same writer issues both stores.
+    __gm__ uint64_t* release_word = nullptr;
+    if (publisher) {
             auto* remote = layout::get_sym_ptr(
                 workspace_layout.get_barrier_signals(), *device_context,
                 &dispatch_control->source[rank_idx].ready, peer_idx);
@@ -263,12 +260,12 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
                 AscendC::WriteGmByPassDCache(&remote->pa_microbatch_tokens, pa_microbatch_tokens);
                 AscendC::WriteGmByPassDCache(&remote->pa_round_tokens, pa_round_tokens);
             }
-            ready[peer_idx - kNumRanks / 2] = &remote->generation;
-        }
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-        for (int peer_idx = kNumRanks / 2; peer_idx < kNumRanks; ++peer_idx) {
-            AscendC::WriteGmByPassDCache(ready[peer_idx - kNumRanks / 2], generation);
-        }
+            release_word = &remote->generation;
+    }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SyncAll<true>();
+    if (publisher) {
+        AscendC::WriteGmByPassDCache(release_word, generation);
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
 """,  # noqa: E501
@@ -321,17 +318,19 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     int64_t remote_window_delta = 0;
     if (role.version == afd::kRoleLayoutVersion) {
         const auto offset = reinterpret_cast<uint64_t>(buffer) - reinterpret_cast<uint64_t>(workspace);
-        // There are at most two windows. Use exact offsets to avoid a dynamic
-        // 64-bit divide in the dispatch kernel and to reject interior aliases.
-        const bool first = offset == afd::kRoleWindowHeader;
-        const bool second = role.window_count == 2 &&
-            offset == afd::kRoleWindowHeader + role.local_stride;
+        // Match a window start and reuse the peer's negotiated stride.
+        // Fixed bounds avoid a 64-bit divide or a per-token slot calculation.
+        uint32_t window = role.window_count;
+        #pragma unroll
+        for (uint32_t slot = 0; slot < afd::kDaWindowLimit; ++slot) {
+            if (slot < role.window_count && offset == afd::kRoleWindowHeader + slot * role.local_stride)
+                window = slot;
+        }
         EP_DEVICE_ASSERT((role.tokens_per_window == kNumMaxTokensPerRank ||
-            role.tokens_per_window == afd::kDaWindowTokens) &&
-            num_tokens <= role.tokens_per_window &&
-            role.local_stride > 0 && (first || second) && (role.source_mask & (1u << rank_idx)));
-        if (second)
-            remote_window_delta = static_cast<int64_t>(role.remote_stride) - static_cast<int64_t>(role.local_stride);
+            role.tokens_per_window == afd::kDaWindowTokens) && num_tokens <= role.tokens_per_window &&
+            role.window_count <= afd::kDaWindowLimit && role.local_stride > 0 && window < role.window_count &&
+            (role.source_mask & (1u << rank_idx)));
+        remote_window_delta = window * (static_cast<int64_t>(role.remote_stride) - static_cast<int64_t>(role.local_stride));
     }
 
     const auto wire_capacity = role.version == afd::kRoleLayoutVersion ?

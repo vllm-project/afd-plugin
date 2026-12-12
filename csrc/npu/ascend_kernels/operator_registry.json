@@ -30,7 +30,9 @@
       "afd_ffn_poll_v2",
       "afd_ffn_scheduler_v2",
       "afd_ffn_piece_plan_v2",
-      "afd_ffn_queue_audit_v2"
+      "afd_ffn_queue_audit_v2",
+      "cam_afd_ffn_poll_timestamp_v2",
+      "cam_afd_ffn_reference_scheduler_v2"
     ]
   },
   "operator_meta": {
@@ -98,6 +100,14 @@
       "experimental": true
     },
     "afd_ffn_piece_plan_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "cam_afd_ffn_poll_timestamp_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "cam_afd_ffn_reference_scheduler_v2": {
       "requires_shmem": false,
       "experimental": true
     },

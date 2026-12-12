@@ -13,6 +13,7 @@
 
 #include "afd_native_capacity.h"
 #include "cam_v2_role_layout.h"
+#include "cam_v2_mq_poll_abi.h"
 #include "afd_ffn_queue_audit_v2/op_kernel/afd_native_ffn_queue_audit_tiling.h"
 #include "afd_async_dispatch_send_arch35_v2/op_kernel/afd_native_dispatch_protocol.hpp"
 #include "afd_async_combine_send_arch35_v2/op_kernel/afd_native_return_protocol.hpp"
@@ -250,14 +251,72 @@ at::Tensor ffn_poll(const at::Tensor& control, int64_t physical_ranks)
     return observation;
 }
 
+void validate_mq_config(int64_t physical_ranks, int64_t pa_mask, int64_t da_mask, int64_t layers)
+{
+    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
+    const auto sources = physical_ranks / 2;
+    TORCH_CHECK(pa_mask >= 0 && pa_mask < (1LL << sources) && da_mask >= 0 &&
+        da_mask < (1LL << (::cam_v2::kDaSlots * sources)) && (pa_mask || da_mask) &&
+        layers > 0 && layers <= 64, "Invalid CAM V2 MQ scheduler configuration");
+}
+
+void validate_mq_words(const at::Tensor& words, const at::Device& device, int64_t extent)
+{
+    TORCH_CHECK(words.device() == device && words.is_contiguous() && words.dim() == 1 &&
+        words.scalar_type() == at::kLong && words.numel() == extent &&
+        reinterpret_cast<uintptr_t>(words.data_ptr()) % 64 == 0, "Invalid CAM V2 MQ storage");
+}
+
+at::Tensor ffn_poll_timestamp(const at::Tensor& pa_control, const at::Tensor& pa_workspace,
+    const at::Tensor& da_control, const at::Tensor& da_workspace, const at::Tensor& timestamps,
+    int64_t physical_ranks, int64_t pa_mask, int64_t da_mask, int64_t layers)
+{
+    validate_mq_config(physical_ranks, pa_mask, da_mask, layers);
+    const auto device = pa_control.device();
+    check_owner_views(device, {&pa_control, &pa_workspace, &da_control, &da_workspace});
+    validate_mq_words(timestamps, device, ::cam_v2::kTimestampWords);
+    TORCH_CHECK(pa_control.numel() == kDispatchControlBytes && da_control.numel() == kDispatchControlBytes &&
+        pa_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
+        da_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes, "Invalid CAM V2 Poll owner views");
+    const c10_npu::NPUGuard guard(device);
+    auto poll = at::empty({::cam_v2::kPollWords}, timestamps.options());
+    const OwnerByteView pa_control_view{pa_control}, pa_workspace_view{pa_workspace};
+    const OwnerByteView da_control_view{da_control}, da_workspace_view{da_workspace};
+    EXEC_NPU_CMD(aclnnCamAfdFfnPollTimestampV2, pa_control_view, pa_workspace_view,
+        da_control_view, da_workspace_view, timestamps, physical_ranks, pa_mask, da_mask, layers, poll);
+    return poll;
+}
+
+std::tuple<at::Tensor, at::Tensor> ffn_reference_scheduler(const at::Tensor& pa_workspace,
+    const at::Tensor& da_workspace, const at::Tensor& poll, int64_t physical_ranks,
+    int64_t pa_mask, int64_t da_mask, int64_t layers, int64_t da_capacity)
+{
+    validate_mq_config(physical_ranks, pa_mask, da_mask, layers);
+    const auto device = pa_workspace.device();
+    check_owner_views(device, {&pa_workspace, &da_workspace});
+    validate_mq_words(poll, device, ::cam_v2::kPollWords);
+    TORCH_CHECK(pa_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
+        da_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
+        (!da_mask || da_capacity > 0) && da_capacity <= INT32_MAX, "Invalid CAM V2 Scheduler owner views");
+    const c10_npu::NPUGuard guard(device);
+    auto departures = at::empty({::cam_v2::kDepartureWords}, poll.options());
+    auto pick = at::empty({::cam_v2::kPickWords}, poll.options());
+    const OwnerByteView pa_view{pa_workspace}, da_view{da_workspace};
+    EXEC_NPU_CMD(aclnnCamAfdFfnReferenceSchedulerV2, pa_view, da_view, poll, physical_ranks,
+        pa_mask, da_mask, layers, da_capacity, departures, pick);
+    return {departures, pick};
+}
+
 at::Tensor ffn_scheduler_impl(const at::Tensor& control, const at::Tensor& native_workspace,
     const at::Tensor& observation, int64_t physical_ranks, int64_t rank, int64_t expected_sources, int64_t da_rows,
     int64_t model_layers = 0)
 {
     using deep_ep::afd::kAfdFfnWorkspaceBytes;
     TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    TORCH_CHECK(rank >= physical_ranks / 2 && rank < physical_ranks &&
-        expected_sources > 0 && expected_sources < (1LL << (da_rows > 0 ? physical_ranks : physical_ranks / 2)), "Invalid F rank or A source mask");
+    const auto sources = physical_ranks / 2;
+    const auto mask_width = da_rows > 0 ? deep_ep::afd::kAfdPaWindowLimit * sources : sources;
+    TORCH_CHECK(rank >= sources && rank < physical_ranks &&
+        expected_sources > 0 && expected_sources < (1LL << mask_width), "Invalid F rank or A source mask");
     const auto device = control.device();
     check_owner_views(device, {&control, &native_workspace});
     TORCH_CHECK(control.numel() == kDispatchControlBytes && native_workspace.numel() == kAfdFfnWorkspaceBytes &&
@@ -780,6 +839,14 @@ TORCH_LIBRARY_FRAGMENT(afd_ascend, ops)
         "Tensor(a!) credit, int physical_ranks, int rank, int num_tokens, int expected_f, int generation) "
         "-> (Tensor, Tensor)");
     ops.impl("afd_combine_recv_reuse_v2", torch::kPrivateUse1, &afd_plugin::cam_v2::combine_recv_reuse);
+    ops.def("cam_afd_ffn_poll_timestamp_v2(Tensor pa_control, Tensor pa_workspace, "
+        "Tensor da_control, Tensor da_workspace, Tensor(a!) timestamps, int physical_ranks, "
+        "int pa_mask, int da_mask, int model_layers) -> Tensor");
+    ops.impl("cam_afd_ffn_poll_timestamp_v2", torch::kPrivateUse1, &afd_plugin::cam_v2::ffn_poll_timestamp);
+    ops.def("cam_afd_ffn_reference_scheduler_v2(Tensor(a!) pa_workspace, Tensor(b!) da_workspace, "
+        "Tensor poll, int physical_ranks, int pa_mask, int da_mask, int model_layers, int da_capacity) "
+        "-> (Tensor, Tensor)");
+    ops.impl("cam_afd_ffn_reference_scheduler_v2", torch::kPrivateUse1, &afd_plugin::cam_v2::ffn_reference_scheduler);
     ops.def("afd_ffn_poll_v2(Tensor control, int physical_ranks) -> Tensor");
     ops.impl("afd_ffn_poll_v2", torch::kPrivateUse1, &afd_plugin::cam_v2::ffn_poll);
     ops.def("afd_ffn_scheduler_v2(Tensor control, Tensor(a!) workspace, Tensor observation, "

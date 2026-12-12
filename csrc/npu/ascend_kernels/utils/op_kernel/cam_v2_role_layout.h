@@ -8,6 +8,7 @@
 namespace deep_ep::afd {
 
 constexpr int kDaWindowTokens = 512;
+constexpr uint32_t kDaWindowLimit = 3;
 constexpr int64_t kRoleLayoutOffset = 9 * 1024 * 1024 + 32 * 1024;
 constexpr int64_t kRoleWindowHeader = 12 * 1024 * 1024;
 constexpr int64_t kRoleWindowAlignment = 2 * 1024 * 1024;

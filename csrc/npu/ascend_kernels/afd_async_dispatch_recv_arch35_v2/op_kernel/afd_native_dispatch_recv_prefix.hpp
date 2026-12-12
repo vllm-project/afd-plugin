@@ -13,10 +13,11 @@ using namespace __cce_simt;
 // The first warp produces the physical source prefix. The second warp sums
 // the source-owned expert counters and uses Native's aligned-end scan.
 // The two outputs are the inputs of Native dispatch_copy_epilogue_impl.
-template <int Ranks, int LocalExperts, int Alignment, int ValidatedTopK, bool Dual = false>
+template <int Ranks, int LocalExperts, int Alignment, int ValidatedTopK, bool Dual = false, bool EmitGroups = false>
 __simt_callee__ __forceinline__ void dispatch_prefix_body(
     const __gm__ AfdDispatchControl* control, const uint32_t expected_sources,
-    __gm__ int* rank_prefix, __gm__ int* expert_prefix, __gm__ int* totals, uint64_t stride = 0)
+    __gm__ int* rank_prefix, __gm__ int* expert_prefix, __gm__ int* totals, uint64_t stride = 0,
+    __gm__ int64_t* groups = nullptr)
 {
     constexpr int Sources = Dual ? Ranks : Ranks / 2;
     const auto source_at = [&](int member) __simt_callee__ -> const __gm__ AfdDispatchSource& {
@@ -80,6 +81,10 @@ __simt_callee__ __forceinline__ void dispatch_prefix_body(
         const int inclusive = simt::warp_inclusive_sum(padded, lane);
         if (expert < LocalExperts) {
             asc_stcg(expert_prefix + expert, prior + inclusive - padded + count);
+            if constexpr (EmitGroups) {
+                // Same int64 physical counts as consecutive aligned expert ends.
+                if (groups != nullptr) asc_stcg(groups + expert, static_cast<int64_t>(padded));
+            }
         }
         prior += simt::exchange(inclusive, warpSize - 1);
         if constexpr (ValidatedTopK > 0) {
@@ -118,6 +123,15 @@ __simt_vf__ __aicore__ __launch_bounds__(64) void build_dual_da_prefixes(
 {
     dispatch_prefix_body<Ranks, LocalExperts, Alignment, 0, true>(control, mask,
         ranks, experts, nullptr, stride);
+}
+
+template <int Ranks, int LocalExperts, int Alignment>
+__simt_vf__ __aicore__ __launch_bounds__(64) void build_dual_da_group_counts(
+    const __gm__ AfdDispatchControl* control, const uint32_t mask,
+    __gm__ int* ranks, __gm__ int* experts, uint64_t stride, __gm__ int64_t* groups)
+{
+    dispatch_prefix_body<Ranks, LocalExperts, Alignment, 0, true, true>(control, mask,
+        ranks, experts, nullptr, stride, groups);
 }
 
 template <int Ranks, int LocalExperts, int Alignment, int TopK>

@@ -15,6 +15,7 @@ constexpr std::size_t kDaDualOffset = kAfdFfnActiveOffset + 16384;
 
 struct alignas(128) AfdDaDual {
     uint64_t generations[kAfdMaxPhysicalRanks];
+    uint64_t base_slot;
 };
 
 static_assert(kDaDualOffset + sizeof(AfdDaDual) <= kAfdFfnWorkspaceBytes);
@@ -28,13 +29,23 @@ __aicore__ __forceinline__ uint64_t da_dual_stride(GM_ADDR workspace)
 {
     auto* directory = pa_window_directory(workspace);
     const auto slots = AscendC::ReadGmByPassDCache(&directory->window_count);
-    if (slots != 2 || AscendC::ReadGmByPassDCache(&directory->pa_device_rounds) != 0 ||
-        AscendC::ReadGmByPassDCache(&directory->mode[0]) == kAfdWindowPa ||
-        AscendC::ReadGmByPassDCache(&directory->mode[1]) == kAfdWindowPa) {
+    if (slots == 0 || slots > kAfdPaWindowLimit ||
+        AscendC::ReadGmByPassDCache(&directory->pa_device_rounds) != 0) {
         return 0;
+    }
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+        if (AscendC::ReadGmByPassDCache(&directory->mode[slot]) == kAfdWindowPa) return 0;
     }
     const auto stride = AscendC::ReadGmByPassDCache(&directory->stride_bytes);
     return stride > kAfdFfnWorkspaceBytes + sizeof(AfdDispatchControl) && stride % 128 == 0 ? stride : 0;
+}
+
+template <int Ranks>
+__aicore__ __forceinline__ bool valid_da_window_selection(GM_ADDR workspace, uint64_t base, uint32_t members)
+{
+    const auto slots = AscendC::ReadGmByPassDCache(&pa_window_directory(workspace)->window_count);
+    if (slots == 2) return base == 0 && (members >> Ranks) == 0;
+    return slots >= 1 && slots <= kAfdPaWindowLimit && base < slots && (members >> (Ranks / 2)) == 0;
 }
 
 template <int Ranks>

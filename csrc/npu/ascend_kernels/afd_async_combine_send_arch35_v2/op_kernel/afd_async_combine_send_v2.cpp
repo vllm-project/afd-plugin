@@ -198,8 +198,10 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
         uint32_t members = 0;
         uint64_t epoch = 0;
         const auto stride = da_dual_stride(nativeWorkspace);
+        const auto slot = AscendC::ReadGmByPassDCache(&da_dual(nativeWorkspace)->base_slot);
         constexpr auto return_offset = kAfdFfnWorkspaceBytes + sizeof(AfdDispatchControl);
         if (stride == 0 || !read_da_dual_active<Ranks>(active, kAfdFfnMaterialized, members, epoch) ||
+            !valid_da_window_selection<Ranks>(nativeWorkspace, slot, members) ||
             AscendC::ReadGmByPassDCache(&active->da_rows_capacity) != tiling.rows ||
             AscendC::ReadGmByPassDCache(&active->da_rank_prefix_addr) != reinterpret_cast<uint64_t>(rankPrefix) ||
             AscendC::ReadGmByPassDCache(&active->da_metadata_addr) != reinterpret_cast<uint64_t>(recvSrcMetadata) ||
@@ -217,7 +219,7 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
                 reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
                 buffer, sendBuffer, nativeWorkspace, deviceContext,
                 reinterpret_cast<__gm__ AfdReturnControl*>(returnControl), tiling.rank, members, epoch, true,
-                ticket->generations, 0, role.source_mask ? role.remote_stride : stride);
+                ticket->generations, 0, role.source_mask ? role.remote_stride : stride, slot);
         };
         if (role.source_mask) {
             send(std::true_type{});
@@ -230,7 +232,7 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
             for (int member = 0; member < Ranks; ++member) {
                 if ((members & (1u << member)) != 0) {
                     const auto seq = AscendC::ReadGmByPassDCache(da_dual(nativeWorkspace)->generations + member);
-                    AscendC::WriteGmByPassDCache(&history->retired_generation[member / (Ranks / 2)][member % (Ranks / 2)], seq);
+                    AscendC::WriteGmByPassDCache(&history->retired_generation[slot + member / (Ranks / 2)][member % (Ranks / 2)], seq);
                 }
             }
         }

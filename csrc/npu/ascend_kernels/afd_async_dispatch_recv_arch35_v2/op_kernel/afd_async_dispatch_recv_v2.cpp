@@ -10,6 +10,7 @@
 #include "afd_native_pa_credit.hpp"
 #include "afd_native_pa_device_round.hpp"
 #include "afd_native_pa_piece_planner.hpp"
+#include "cam_v2_mq_handoff_device.hpp"
 #include <deep_ep/impls/ep/dispatch_copy_epilogue.hpp>
 
 namespace {
@@ -142,10 +143,16 @@ __aicore__ __forceinline__ void RunDispatchPiece(GM_ADDR recvBuffer, GM_ADDR nat
     auto* piece = ffn_piece(nativeWorkspace);
     uint64_t admission = kAfdFfnPieceRejected;
     if (AscendC::GetBlockIdx() == 0) {
-        admission = tiling.expectedSources == kAfdPlanFrozenPa
-            ? PlanPaAtDrEntry<Ranks, BytesPerElement, ScalePacks>(
-                recvBuffer, nativeWorkspace, control, rankPrefix, expertPrefix, tiling)
-            : kAfdFfnPieceAdmitted;
+        auto* handoff = cam_v2::handoff_at(nativeWorkspace);
+        const bool reference = tiling.expectedSources == kAfdPlanFrozenPa &&
+            AscendC::ReadGmByPassDCache(&handoff->magic) == cam_v2::kHandoffMagic;
+        if (!reference || cam_v2::bind_selected_window<Ranks>(
+                nativeWorkspace, control, false, tiling.rows, handoff)) {
+            admission = tiling.expectedSources == kAfdPlanFrozenPa
+                ? PlanPaAtDrEntry<Ranks, BytesPerElement, ScalePacks>(
+                    recvBuffer, nativeWorkspace, control, rankPrefix, expertPrefix, tiling)
+                : kAfdFfnPieceAdmitted;
+        }
         if (admission == kAfdFfnPieceAdmitted) {
             admission = validate_ffn_piece_for_dr<Ranks, kPhysicalExperts / Ranks, kSourceCapacity,
                 kTopK, kExpertAlignment>(active, piece, recvBuffer, control, rankPrefix, expertPrefix, tiling.rows);
@@ -222,60 +229,73 @@ __aicore__ inline bool BuildFrozenDaPrefixes(__gm__ deep_ep::afd::AfdFfnActive* 
 
 template <int Ranks, int BytesPerElement, int ScalePacks>
 __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR rp, GM_ADDR ep,
-    GM_ADDR context, GM_ADDR control_addr, GM_ADDR x, GM_ADDR sf, GM_ADDR weights, GM_ADDR metadata,
-    const AfdNativeDispatchRecvTilingData& tiling)
+    GM_ADDR context, GM_ADDR control_addr, GM_ADDR groupList, GM_ADDR x, GM_ADDR sf,
+    GM_ADDR weights, GM_ADDR metadata,
+    const AfdNativeDispatchRecvTilingData& tiling, bool reference)
 {
     using namespace deep_ep::afd;
     auto* active = ffn_active(workspace);
     const auto stride = da_dual_stride(workspace);
     const auto role = read_role_layout(workspace);
     const auto capacity = role.version == kRoleLayoutVersion ? kDaWindowTokens : kSourceCapacity;
-    uint32_t members = 0;
-    uint64_t generation = 0;
-    if (!read_da_dual_active<Ranks>(active, kAfdFfnSelected, members, generation) || stride == 0 ||
-        AscendC::ReadGmByPassDCache(&active->da_rows_capacity) != tiling.rows ||
-        AscendC::ReadGmByPassDCache(&active->control_addr) != reinterpret_cast<uint64_t>(control_addr) ||
-        control_addr != workspace + kAfdFfnWorkspaceBytes || buffer != workspace + kAfdPaNativePayloadOffset) {
-        report_invalid_ffn_active(context);
-        return;
-    }
-    auto* control = reinterpret_cast<__gm__ AfdDispatchControl*>(control_addr);
     auto* rank_ends = reinterpret_cast<__gm__ int*>(rp);
     auto* expert_ends = reinterpret_cast<__gm__ int*>(ep);
     uint64_t admission = kAfdFfnPieceRejected;
     if (AscendC::GetBlockIdx() == 0) {
-        auto* ticket = da_dual(workspace);
-        bool valid = true;
-        int records = 0;
-        #pragma unroll
-        for (int member = 0; member < Ranks; ++member) {
-            if ((members & (1u << member)) != 0) {
-                auto& source = da_dual_source<Ranks>(control, member, stride);
-                const auto epoch = AscendC::ReadGmByPassDCache(ticket->generations + member);
-                if (epoch == 0 || AscendC::ReadGmByPassDCache(&source.ready.generation) != epoch) {
-                    valid = false;
-                    continue;
+        auto* handoff = cam_v2::handoff_at(workspace);
+        uint32_t bound_records = 0;
+        const bool bound = !reference ||
+            cam_v2::bind_selected_window<Ranks>(workspace, control_addr, true, tiling.rows, handoff, &bound_records);
+        const auto slot = AscendC::ReadGmByPassDCache(&da_dual(workspace)->base_slot);
+        uint32_t members = 0;
+        uint64_t generation = 0;
+        const bool admitted = bound &&
+            read_da_dual_active<Ranks>(active, kAfdFfnSelected, members, generation) && stride != 0 &&
+            valid_da_window_selection<Ranks>(workspace, slot, members) &&
+            AscendC::ReadGmByPassDCache(&active->da_rows_capacity) == tiling.rows &&
+            AscendC::ReadGmByPassDCache(&active->control_addr) == reinterpret_cast<uint64_t>(control_addr) &&
+            control_addr == workspace + kAfdFfnWorkspaceBytes && buffer == workspace + kAfdPaNativePayloadOffset;
+        if (admitted) {
+            auto* control = reinterpret_cast<__gm__ AfdDispatchControl*>(control_addr + slot * stride);
+            auto* ticket = da_dual(workspace);
+            bool valid = true;
+            // For the reference handoff this core just checked the same frozen
+            // members, ready epochs, model layer and token limits before publication.
+            // Producers cannot reuse any member until the return is retired.
+            int records = static_cast<int>(bound_records);
+            if (!reference) {
+                #pragma unroll
+                for (int member = 0; member < Ranks; ++member) {
+                    if ((members & (1u << member)) != 0) {
+                        auto& source = da_dual_source<Ranks>(control, member, stride);
+                        const auto epoch = AscendC::ReadGmByPassDCache(ticket->generations + member);
+                        if (epoch == 0 || AscendC::ReadGmByPassDCache(&source.ready.generation) != epoch) {
+                            valid = false;
+                            continue;
+                        }
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                        const auto count = AscendC::ReadGmByPassDCache(&source.token_count.value);
+                        if (count > capacity || AscendC::ReadGmByPassDCache(&source.ready.model_layer) !=
+                            AscendC::ReadGmByPassDCache(&active->model_layer)) {
+                            valid = false;
+                            continue;
+                        }
+                        records += static_cast<int>(count);
+                    }
                 }
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-                const auto count = AscendC::ReadGmByPassDCache(&source.token_count.value);
-                if (count > capacity || AscendC::ReadGmByPassDCache(&source.ready.model_layer) !=
-                    AscendC::ReadGmByPassDCache(&active->model_layer)) {
-                    valid = false;
-                    continue;
-                }
-                records += static_cast<int>(count);
             }
-        }
-        if (valid && records <= (role.source_mask ? Ranks : Ranks / 2) * capacity) {
-            asc_vf_call<build_dual_da_prefixes<Ranks, kPhysicalExperts / Ranks, kExpertAlignment>>(
-                dim3(64, 1, 1), control, members, rank_ends, expert_ends, stride);
-            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-            const auto end = AscendC::ReadGmByPassDCache(expert_ends + kPhysicalExperts / Ranks - 1);
-            if (AscendC::ReadGmByPassDCache(rank_ends + Ranks - 1) == records && end >= 0 &&
-                static_cast<uint32_t>(deep_ep::math::align(end, kExpertAlignment)) <= tiling.rows) {
-                admission = kAfdFfnPieceAdmitted;
+            if (valid && records <= (role.source_mask ? Ranks : Ranks / 2) * capacity) {
+                asc_vf_call<build_dual_da_group_counts<Ranks, kPhysicalExperts / Ranks, kExpertAlignment>>(
+                    dim3(64, 1, 1), control, members, rank_ends, expert_ends, stride,
+                    tiling.withGroupList ? reinterpret_cast<__gm__ int64_t*>(groupList) : nullptr);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                const auto end = AscendC::ReadGmByPassDCache(expert_ends + kPhysicalExperts / Ranks - 1);
+                if (AscendC::ReadGmByPassDCache(rank_ends + Ranks - 1) == records && end >= 0 &&
+                    static_cast<uint32_t>(deep_ep::math::align(end, kExpertAlignment)) <= tiling.rows) {
+                    admission = kAfdFfnPieceAdmitted;
+                }
             }
         }
     }
@@ -283,6 +303,8 @@ __aicore__ inline void RunDualDaRecv(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR 
         report_invalid_ffn_active(context);
         return;
     }
+    const auto slot = AscendC::ReadGmByPassDCache(&da_dual(workspace)->base_slot);
+    buffer += slot * stride;
     if (role.source_mask) {
         CopyDispatchPiece<Ranks, BytesPerElement, ScalePacks, false, true, kDaWindowTokens>(buffer, workspace,
             rp, ep, x, sf, weights, metadata, tiling.rank, nullptr, stride);
@@ -317,9 +339,12 @@ __aicore__ inline void RunNativeDispatchRecv(GM_ADDR recvBuffer, GM_ADDR nativeW
     const bool da = tilingData.expectedSources == deep_ep::afd::kAfdUseFrozenDa;
     const bool scheduled = tilingData.expectedSources == deep_ep::afd::kAfdUseFrozenSources || da;
     auto* active = deep_ep::afd::ffn_active(nativeWorkspace);
-    if (da && AscendC::ReadGmByPassDCache(&active->transport_slot) == deep_ep::afd::kDaDualTransportTag) {
+    const bool reference = da && AscendC::ReadGmByPassDCache(
+        &cam_v2::handoff_at(nativeWorkspace)->magic) == cam_v2::kHandoffMagic;
+    if (da && (reference ||
+        AscendC::ReadGmByPassDCache(&active->transport_slot) == deep_ep::afd::kDaDualTransportTag)) {
         RunDualDaRecv<Ranks, BytesPerElement, ScalePacks>(recvBuffer, nativeWorkspace, rankPrefix, expertPrefix,
-            deviceContext, control, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData);
+            deviceContext, control, groupList, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData, reference);
         return;
     }
     auto sources = static_cast<uint32_t>(tilingData.expectedSources);
@@ -360,6 +385,9 @@ __aicore__ inline void RunNativeDispatchRecv(GM_ADDR recvBuffer, GM_ADDR nativeW
         reinterpret_cast<__gm__ float*>(recvTopkWeights), reinterpret_cast<__gm__ int*>(recvSrcMetadata),
         tilingData.rank, ScalePacks, ScalePacks == 0 ? 0 : 1);
     if (scheduled) {
+        if (da && tilingData.withGroupList != 0) {
+            WriteGmmGroupList<Ranks>(expertPrefix, groupList);
+        }
         if (da && AscendC::GetBlockIdx() == 0) {
             AscendC::WriteGmByPassDCache(&active->da_rank_prefix_addr, reinterpret_cast<uint64_t>(rankPrefix));
             AscendC::WriteGmByPassDCache(&active->da_metadata_addr, reinterpret_cast<uint64_t>(recvSrcMetadata));

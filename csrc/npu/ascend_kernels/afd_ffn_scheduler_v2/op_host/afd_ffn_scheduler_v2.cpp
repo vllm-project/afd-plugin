@@ -26,7 +26,7 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, AfdNativeFfnSchedulerTilingData
     const auto* layers = attrs->GetInt(4);
     if (ranks == nullptr || rank == nullptr || sources == nullptr ||
         (*ranks != 4 && *ranks != 8) || *rank < *ranks / 2 || *rank >= *ranks ||
-        *sources <= 0 || (static_cast<uint64_t>(*sources) >> ((daRows != nullptr && *daRows > 0) ? *ranks : *ranks / 2)) != 0) {
+        *sources <= 0 || (static_cast<uint64_t>(*sources) >> ((daRows != nullptr && *daRows > 0) ? deep_ep::afd::kAfdPaWindowLimit * *ranks / 2 : *ranks / 2)) != 0) {
         return false;
     }
     constexpr int64_t kAlignment = 32;

@@ -101,7 +101,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"    const uint32_t expected_sources, const uint64_t generation, const bool "
         b"publish_done = true,\n"
         b"    const __gm__ uint64_t* per_source_generation = nullptr, const int "
-        b"return_round_base = 0, const uint64_t da_window_stride = 0) {\n",
+        b"return_round_base = 0, const uint64_t da_window_stride = 0, const uint64_t da_base_slot = 0) {\n",
     )
     edits.replace(
         "compact_pa_cs_template_and_round_base",
@@ -123,7 +123,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"        const int stage_idx, const int rank_idx, const bool issue_wqe) {\n",
         b"        const int stage_idx, const int rank_idx, const bool issue_wqe, const "
         b"int return_round_base,\n"
-        b"        const uint64_t da_window_stride) {\n",
+        b"        const uint64_t da_window_stride, const uint64_t da_base_slot) {\n",
     )
     edits.replace(
         "compact_pa_cs_wqe_call",
@@ -142,7 +142,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"            ub, src_metadata, x, send_buffer, combine_recv_buffer, "
         b"topk_weight_u32,\n"
         b"            combine_recv_buffer_offset, task, task_sqebb_idx, stage_idx, "
-        b"rank_idx, issue_wqe, return_round_base, da_window_stride\n",
+        b"rank_idx, issue_wqe, return_round_base, da_window_stride, da_base_slot\n",
     )
     edits.replace(
         "compact_pa_cs_remote_return_slot",
@@ -280,7 +280,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
             "dual_cs_remote_offset",
             b"peer_info_words[4] + combine_recv_buffer_offset + remote_offset;",
             b"peer_info_words[4] + combine_recv_buffer_offset + remote_offset +\n"
-            b"                    (kDaDual ? (task.rank_idx / (kNumRanks / 2)) * "
+            b"                    (kDaDual ? (da_base_slot + task.rank_idx / (kNumRanks / 2)) * "
             b"da_window_stride : 0);",
         ),
         (
@@ -323,7 +323,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
             b"device_context->scaleup_peer_ptrs + source_rank) + done_offset);",
             b"device_context->scaleup_peer_ptrs + (kDaDual ? source_rank % (kNumRanks "
             b"/ 2) : source_rank)) +\n"
-            b"                    done_offset + (kDaDual ? (source_rank / (kNumRanks / "
+            b"                    done_offset + (kDaDual ? (da_base_slot + source_rank / (kNumRanks / "
             b"2)) * da_window_stride : 0));",
         ),
         (
@@ -424,7 +424,9 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
     EP_DEVICE_ASSERT(return_control != nullptr and generation != 0);
     EP_DEVICE_ASSERT((expected_f_mask >> (kNumRanks / 2)) == 0);
     if (expected_f_mask != 0) {
-        if (vec_core_idx == 0) {
+        // For DA every consumer checks all selected F before reading any row.
+        // Core zero participates even with zero tokens. PA has a separate ledger.
+        if (kPaDeviceReturn or vec_core_idx == 0) {
             uint32_t remaining = expected_f_mask;
             const auto error_status = layout::DeviceContext::get_error_status(*device_context);
             comm::scalar::timeout_while<kNumTimeoutCycles>([&](const bool&) __aicore__ {
@@ -440,7 +442,8 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
             }, 0, error_status);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         }
-        AscendC::SyncAll<true>();
+        if constexpr (not kPaDeviceReturn)
+            AscendC::SyncAll<true>();
     }
 """,  # noqa: E501
     )
