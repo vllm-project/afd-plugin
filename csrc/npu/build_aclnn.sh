@@ -20,6 +20,15 @@ case "$SOC_VERSION" in
     ;;
 esac
 
+INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_custom"
+if [[ "${AFD_CAM_V2_ONLY:-0}" == "1" ]]; then
+    if [[ "$SOC_ARG" != "ascend950" ]]; then
+        echo "AFD V2 operators require Ascend 950." >&2
+        exit 1
+    fi
+    INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_custom_v2"
+fi
+
 NPU_CSRC_DIR="${ROOT_DIR}/csrc/npu"
 rm -rf "${NPU_CSRC_DIR}/build" "${NPU_CSRC_DIR}/output"
 echo "building AFD ACLNN custom ops selected from the registry for ${SOC_ARG}"
@@ -29,7 +38,6 @@ bash "${NPU_CSRC_DIR}/scripts/compile_ascend_proj.sh" \
   "${CMAKE_BUILD_TYPE:-Release}" \
   "${NPU_CSRC_DIR}/output"
 
-INSTALL_PATH="${ROOT_DIR}/afd_plugin/_cann_ops_custom"
 rm -rf "${INSTALL_PATH}"
 mkdir -p "${INSTALL_PATH}"
 run_file="${NPU_CSRC_DIR}/output/AFD_${SOC_ARG}.run"
@@ -39,7 +47,10 @@ if [ ! -f "${run_file}" ]; then
 fi
 "${run_file}" --install-path="${INSTALL_PATH}"
 
-if [ "$SOC_ARG" = "ascend950" ]; then
+if [[ "${AFD_CAM_V2_ONLY:-0}" == "1" ]]; then
+    api_dir="${INSTALL_PATH}/vendors/afd-plugin-v2/op_api/lib"
+    mv "${api_dir}/libcust_opapi.so" "${api_dir}/libafd_async_opapi_v2.so"
+elif [ "$SOC_ARG" = "ascend950" ]; then
     # CANN also searches the generic filename for native model operators. The
     # AFD torch extension opens the private name via AFD_CUST_OPAPI_LIB_PATH.
     api_dir="${INSTALL_PATH}/vendors/afd-plugin/op_api/lib"

@@ -1,5 +1,5 @@
 {
-  "_comment": "The 910C async operators use the compact ABI. The 950 _arch35 directories contain the AFD_ASYNC registered-buffer implementation, including their own ACLNN headers.",
+  "_comment": "The 910C async operators use the compact ABI. The 950 _arch35 and _arch35_v2 directories contain the AFD_ASYNC registered-buffer implementation, including their own ACLNN headers.",
   "soc_versions": {
     "ascend910_93": [
       "a2e",
@@ -22,7 +22,15 @@
       "afd_async_combine_recv_arch35",
       "afd_async_atten_send_arch35",
       "afd_async_mega_ffn_arch35",
-      "afd_async_atten_recv_arch35"
+      "afd_async_atten_recv_arch35",
+      "afd_async_dispatch_send_arch35_v2",
+      "afd_async_dispatch_recv_arch35_v2",
+      "afd_async_combine_send_arch35_v2",
+      "afd_async_combine_recv_arch35_v2",
+      "afd_ffn_poll_v2",
+      "afd_ffn_scheduler_v2",
+      "afd_ffn_piece_plan_v2",
+      "afd_ffn_queue_audit_v2"
     ]
   },
   "operator_meta": {
@@ -64,6 +72,38 @@
     },
     "afd_async_atten_recv_arch35": {
       "requires_shmem": false
+    },
+    "afd_async_dispatch_send_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_dispatch_recv_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_combine_send_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_async_combine_recv_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_ffn_poll_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_ffn_scheduler_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_ffn_piece_plan_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_ffn_queue_audit_v2": {
+      "requires_shmem": false,
+      "experimental": true
     }
   }
 }

@@ -59,7 +59,7 @@ copy_ops_include() {
             cp -rf "$subdir/op_kernel/"* "$dst_dir/op_kernel/"
         fi
         local api_dir="$subdir/op_api"
-        if [[ ! -d "$api_dir" && "$name" == *_arch35 ]]; then
+        if [[ ! -d "$api_dir" && ( "$name" == *_arch35 || "$name" == *_arch35_v2 ) ]]; then
             echo "ERROR: ACLNN sources missing: $api_dir" >&2
             return 1
         fi
@@ -74,10 +74,15 @@ copy_ops_include() {
 # has already printed the error and exited non-zero, so set -e aborts.
 resolve_ops() {
     local soc=$1
+    local native_args=()
+    if [[ "${AFD_CAM_V2_ONLY:-0}" == 1 ]]; then
+        [[ "$soc" == ascend950 ]] || { echo "Native AFD requires ascend950" >&2; return 1; }
+        native_args=(--enable-experimental --ops "afd_async_dispatch_send_v2;afd_async_dispatch_recv_v2;afd_async_combine_send_v2;afd_async_combine_recv_v2;afd_ffn_poll_v2;afd_ffn_scheduler_v2;afd_ffn_piece_plan_v2;afd_ffn_queue_audit_v2")
+    fi
     python3 "$SELECT_OPS_SCRIPT" \
         --registry "$REGISTRY_PATH" \
         --soc "$soc" \
-        --shmem "$shmem_installed" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//'
+        --shmem "$shmem_installed" "${native_args[@]}" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//'
 }
 
 # Build the operator project and place its artifacts at the given location
@@ -126,6 +131,29 @@ build_ascend_proj() {
     # operators (include mode)
     copy_ops_include "${src_path}/ascend_kernels" "${build_root}/${proj_name}" "$selected_ops"
 
+    if [[ " $selected_ops " == *" afd_async_dispatch_recv_arch35_v2 "* ||
+          " $selected_ops " == *" afd_ffn_scheduler_v2 "* ||
+          " $selected_ops " == *" afd_ffn_piece_plan_v2 "* ||
+        " $selected_ops " == *" afd_ffn_queue_audit_v2 "* ]]; then
+        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_ep_headers.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
+            --output "${build_root}/${proj_name}/op_kernel"
+        if [[ " $selected_ops " != *" afd_async_dispatch_recv_arch35_v2 "* ]]; then
+            cp "${src_path}/ascend_kernels/afd_async_dispatch_recv_arch35_v2/op_kernel/afd_native_dispatch_recv_prefix.hpp" \
+                "${build_root}/${proj_name}/op_kernel/"
+        fi
+    fi
+    if [[ " $selected_ops " == *" afd_async_dispatch_send_arch35_v2 "* ]]; then
+        python3 "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_dispatch_send.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
+            --output "${build_root}/${proj_name}/op_kernel/native_afd_send"
+    fi
+    if [[ " $selected_ops " == *" afd_async_combine_send_arch35_v2 "* || " $selected_ops " == *" afd_async_combine_recv_arch35_v2 "* ]]; then
+        python3 -B "$(dirname "$SELECT_OPS_SCRIPT")/stage_cam_v2_combine.py" \
+            --source "${AFD_CAM_V2_DEEPEP_SOURCE:?Set AFD_CAM_V2_DEEPEP_SOURCE to a Git clone containing pinned Native EP}" \
+            --output "${build_root}/${proj_name}/op_kernel/native_afd_combine"
+    fi
+
     # Stage the four shared Mega protocol/host headers beside the merged
     # operator directories. Third-party headers are resolved from the CANN SDK.
     case " $selected_ops " in
@@ -137,9 +165,13 @@ build_ascend_proj() {
     # Copy cmake_files/cmake (custom build functions replacing the msopgen defaults)
     cp -rf "${src_path}/ascend_kernels/cmake_files/cmake" "${build_root}/${proj_name}/"
 
+    local vendor_name=afd-plugin
+    if [[ "${AFD_CAM_V2_ONLY:-0}" == 1 ]]; then
+        vendor_name=afd-plugin-v2
+    fi
     # Set build_type/vendor_name in CMakePresets.json (after msopgen has run)
     python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/set_conf.py" \
-        "${build_root}/${proj_name}/CMakePresets.json" "$build_type" True afd-plugin
+        "${build_root}/${proj_name}/CMakePresets.json" "$build_type" True "$vendor_name"
 
     # CANN package path: try ASCEND_HOME_PATH / ASCEND_CANN_PACKAGE_PATH, then
     # derive from ASCEND_TOOLKIT_HOME, else fall back to the default location.
