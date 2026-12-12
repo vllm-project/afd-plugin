@@ -29,7 +29,9 @@ def _vllm_config(
         parallel_config=SimpleNamespace(
             data_parallel_size=dp_size,
             data_parallel_rank=dp_rank,
+            pipeline_parallel_size=1,
             prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=1,
             tensor_parallel_size=tp_size,
         ),
     )
@@ -70,6 +72,26 @@ def _install_parallel_state(
         "vllm.distributed.parallel_state",
         parallel_state_module,
     )
+
+
+@pytest.mark.parametrize(
+    ("role", "local_tp_rank", "world_rank"),
+    [("pa", 0, 0), ("pa", 1, 1), ("da", 0, 2), ("da", 1, 3)],
+)
+def test_native_pd_attention_roles_have_distinct_world_ranks(
+    monkeypatch, role, local_tp_rank, world_rank
+):
+    monkeypatch.setenv("AFD_CAM_V2_A5_FLASH", "1")
+    _install_parallel_state(monkeypatch, tp_rank=local_tp_rank)
+    config = AFDConfig(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        num_attention_ranks=4,
+        num_ffn_ranks=4,
+        connector_extra_config={"cam_v2_pd_role": role},
+    )
+
+    assert resolve_role_rank(_vllm_config(tp_size=2), config) == world_rank
 
 
 @pytest.mark.parametrize(

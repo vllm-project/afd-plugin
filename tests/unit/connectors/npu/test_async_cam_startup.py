@@ -203,13 +203,35 @@ def test_capacity_matches_native_float32_factor(monkeypatch):
     assert cam_receive_capacity() == 16
 
 
-@pytest.mark.parametrize("protocol", ["pull_v1:", "afd_async_v2:"])
+@pytest.mark.parametrize(
+    "protocol", ["pull_v1:", "afd_async_v2:", "native_a5_single_batch:pd_v1:"]
+)
 def test_transport_requires_agreement_even_in_eager_mode(protocol):
     owners = startup_world(1, 1)
     errors = negotiate(
         owners, [None, full_plan(requested="eager")], [protocol + "layout", "push"]
     )
     assert all("transport signatures" in str(error) for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("ffn_signature", "matches"),
+    [
+        ("native_a5_single_batch:pd_v1:(32768, 512)", True),
+        ("native_a5_single_batch:pd_v1:(32768, 1024)", False),
+    ],
+)
+def test_native_eager_negotiates_window_geometry(ffn_signature, matches):
+    owners = startup_world(1, 1)
+    errors = negotiate(
+        owners,
+        [None, full_plan(requested="eager", requires_service_start=True)],
+        ["native_a5_single_batch:pd_v1:(32768, 512)", ffn_signature],
+    )
+    if matches:
+        assert errors == [None, None]
+    else:
+        assert all("transport signatures" in str(error) for error in errors), errors
 
 
 @pytest.mark.parametrize(

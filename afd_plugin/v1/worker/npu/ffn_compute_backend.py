@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the afd-plugin project
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Selectable FFN compute backends behind the Async CAM model runner.
 
 The runner owns model loading, connector startup and graph capture; which
@@ -220,7 +220,7 @@ class MegaFFNServiceBackend:
         self._started = False
         self._startup_failed = False
         self._service_stopped = False
-        self._connector = None
+        self._connector: CAMAsyncAFDConnector | None = None
 
     def build(
         self,
@@ -396,10 +396,8 @@ class MegaFFNServiceBackend:
                 try:
                     connector.release_megaffn_service()
                     self._connector = None
-                except Exception as release_error:
-                    exc.add_note(
-                        f"MegaFFN lease release also failed: {release_error!r}"
-                    )
+                except Exception:
+                    logger.exception("MegaFFN lease release also failed")
             raise
         # Launch can fail after Device work begins. Treat the attempt as live
         # until Runtime verifies final Stop, including readiness-barrier failure.
@@ -466,6 +464,7 @@ class MegaFFNServiceBackend:
             service.stop_persistent()
             if not service.service_lifecycle()["stop_verified"]:
                 raise RuntimeError("MegaFFN stop is unverified; retain resources")
+            assert self._connector is not None
             self._connector.release_megaffn_service()
             self._connector = None
             self._started = False
@@ -531,7 +530,7 @@ class MegaFFNServiceBackend:
         return dict(self._require_service().service_lifecycle())
 
 
-class NativeCAMComputeBackend:
+class CamV2ComputeBackend:
     """FULL_AFD's native executors behind one door.
 
     The backend owns the executor selection that used to live in the runner:
@@ -641,6 +640,9 @@ class NativeCAMComputeBackend:
         from afd_plugin.compat.npu.afd_async_mxfp_stack import (
             load_afd_async_ffn_extension,
         )
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
+            CamV2A5Session,
+        )
         from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
             AfdAsyncMXFPExecutor,
         )
@@ -653,6 +655,7 @@ class NativeCAMComputeBackend:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
             )
+        device_layered = isinstance(session, CamV2A5Session) and session.device_layered
         if not isinstance(model, AFDDeepseekV4ForCausalLM):
             raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
         load_afd_async_ffn_extension()
@@ -663,7 +666,7 @@ class NativeCAMComputeBackend:
         self._registered_work = session.registered_work
         self._layer_ids = tuple(layer_ids)
         self._afd_async_executor = AfdAsyncMXFPExecutor(
-            layers_by_id, connector.expert_per_rank
+            layers_by_id, connector.expert_per_rank, device_layered=device_layered
         )
         cam_logger.info(
             "AFD_ASYNC W4A8MXFP executor: world_rank=%d layers=%d local_experts=%d",
@@ -711,9 +714,29 @@ class NativeCAMComputeBackend:
                 # session decides when the next poll may run.
                 return FFNTransaction(None, None)
             assert self._connector is not None
-            output = self._afd_async_executor(
-                batch.hidden_states, batch.groups, batch.output
-            )
+            executor = self._afd_async_executor
+            if isinstance(executor, AfdAsyncMXFPExecutor) and executor.device_layered:
+                from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (  # noqa: E501
+                    CamV2Slice,
+                )
+
+                state = batch.context.states
+                if (
+                    not isinstance(state, CamV2Slice)
+                    or state.device_layer_index is None
+                    or state.device_group_list is None
+                ):
+                    raise RuntimeError(
+                        "The device-selected MXFP slice lost its layer or group list"
+                    )
+                output = executor.run_device_selected(
+                    batch.hidden_states,
+                    state.device_group_list,
+                    state.device_layer_index,
+                    batch.output,
+                )
+            else:
+                output = executor(batch.hidden_states, batch.groups, batch.output)
             self._connector.send_ffn_output(output, batch.context)
             return FFNTransaction(output, None)
         if self._layered_executor is None or self._connector is None:
@@ -789,7 +812,7 @@ def create_ffn_compute_backend(
     if backend == "mega_ffn":
         return MegaFFNServiceBackend(afd_config, device, requested_mode)
     if backend == "native":
-        return NativeCAMComputeBackend(afd_config, device, requested_mode)
+        return CamV2ComputeBackend(afd_config, device, requested_mode)
     raise ValueError(
         f"unknown ffn_compute_backend {backend!r}; expected 'native' or 'mega_ffn'"
     )

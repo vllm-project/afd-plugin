@@ -10,11 +10,14 @@
 
 from __future__ import annotations
 
+import os
 from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+
+from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v4.model import DeepseekV4MoE
@@ -47,16 +50,44 @@ def mxfp4_grouped_matmul(
     )[0]
 
 
+def _layered_weight(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover the NZ [expert, N, K/2] view of a native A5 model weight."""
+    if weight.ndim != 3 or scale.ndim != 4 or scale.size(-1) != 2:
+        raise ValueError("Layered MXFP expects packed weight and paired E8M0 scales")
+    for view in (weight, weight.transpose(-1, -2)):
+        if not view.is_contiguous():
+            continue
+        experts, width, packed_inner = view.shape
+        expected = (experts, width, (packed_inner + 31) // 32, 2)
+        for scale_view in (scale, scale.transpose(1, 2)):
+            if scale_view.shape == expected:
+                packed = view.view(torch.float4_e2m1fn_x2)
+                return packed, scale_view.contiguous().view(torch.float8_e8m0fnu)
+    raise ValueError(
+        f"Unsupported model MXFP weight and scale geometry: "
+        f"{weight.shape}, {scale.shape}"
+    )
+
+
 class AfdAsyncMXFPExecutor:
     """Select the received layer and run its native, routed-only W4A8MXFP MLP."""
 
-    def __init__(self, layers: dict[int, DeepseekV4MoE], local_experts: int) -> None:
+    def __init__(
+        self,
+        layers: dict[int, DeepseekV4MoE],
+        local_experts: int,
+        *,
+        device_layered: bool = False,
+    ) -> None:
         from vllm_ascend.quantization.quant_type import QuantType
 
         if not layers:
             raise ValueError("Ascend 950 Async CAM requires loaded MXFP4 expert layers")
         self.layers = layers
         self.local_experts = local_experts
+        self.device_layered = device_layered
         signatures = []
         for index, moe in sorted(layers.items()):
             experts = moe.experts
@@ -106,6 +137,95 @@ class AfdAsyncMXFPExecutor:
                 )
             )
         self.signature = "afd_async_mxfp4:" + repr(signatures)
+        if device_layered:
+            slots = tuple(sorted(layers))
+            limits = {
+                layers[layer].experts.moe_config.swiglu_limit or 0.0 for layer in slots
+            }
+            if len(limits) != 1:
+                raise ValueError(
+                    "Device-selected MXFP layers require the same SwiGLU clamp"
+                )
+            self._layered_clamp = limits.pop()
+            self._layered_slots = slots
+            self._layered_oracle = (
+                os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYER_ORACLE") == "1"
+            )
+            self._verified_slots: set[int] = set()
+            bank13, bank2 = [], []
+            for layer in slots:
+                owner = layers[layer].experts.routed_experts
+                bank13.append(_layered_weight(owner.w13_weight, owner.w13_weight_scale))
+                bank2.append(_layered_weight(owner.w2_weight, owner.w2_weight_scale))
+            self._layered_w13, self._layered_s13 = tuple(zip(*bank13, strict=True))
+            self._layered_w2, self._layered_s2 = tuple(zip(*bank2, strict=True))
+            self.signature = "device_layered:" + self.signature
+
+    def run_device_selected(
+        self,
+        rows: torch.Tensor,
+        group_list: torch.Tensor,
+        layer: torch.Tensor,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        from vllm_ascend.ops.fused_moe.moe_utils import (
+            maybe_normalize_mxfp_scale_layout,
+        )
+
+        if rows.size(0) == 0:
+            return output
+        gmm = torch.ops.afd_ascend.grouped_matmul_layered
+        x, scale = torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
+        x_scale = (
+            maybe_normalize_mxfp_scale_layout(scale)
+            .contiguous()
+            .view(torch.float8_e8m0fnu)
+        )
+        (gate_up,) = gmm(
+            [x], self._layered_w13, [], self._layered_s13, layer, group_list, x_scale
+        )
+        activation, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            gate_up,
+            topk_weight=None,
+            group_index=group_list,
+            dst_type=torch.float8_e4m3fn,
+            quant_mode=2,
+            clamp_value=self._layered_clamp,
+        )
+        mid_scale = (
+            maybe_normalize_mxfp_scale_layout(scale)
+            .contiguous()
+            .view(torch.float8_e8m0fnu)
+        )
+        (value,) = gmm(
+            [activation],
+            self._layered_w2,
+            [],
+            self._layered_s2,
+            layer,
+            group_list,
+            mid_scale,
+        )
+        if value.shape != output.shape or value.dtype != output.dtype:
+            raise ValueError(
+                "Device-selected MXFP output does not match the completed route slice"
+            )
+        output.copy_(value)
+        if self._layered_oracle and len(self._verified_slots) < 2:
+            slot = int(layer.item())
+            if slot not in self._verified_slots:
+                model_layer = self._layered_slots[slot]
+                reference = self._run_layer(self.layers[model_layer], rows, group_list)
+                torch.testing.assert_close(value, reference, atol=0, rtol=0)
+                self._verified_slots.add(slot)
+                cam_logger.info(
+                    "CAM V2 device layer matched native packed weights "
+                    "slot=%d layer=%d rows=%d",
+                    slot,
+                    model_layer,
+                    rows.size(0),
+                )
+        return output
 
     def __call__(
         self,

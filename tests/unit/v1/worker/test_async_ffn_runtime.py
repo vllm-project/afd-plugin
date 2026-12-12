@@ -27,7 +27,7 @@ from afd_plugin.connectors.npu.async_cam import (  # noqa: E402
 )
 from afd_plugin.v1.worker.npu import async_ffn_model_runner as runtime  # noqa: E402
 from afd_plugin.v1.worker.npu.ffn_compute_backend import (  # noqa: E402
-    NativeCAMComputeBackend,
+    CamV2ComputeBackend,
 )
 from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker  # noqa: E402
 from tests.unit.fakes.connector import FakeFFNSession  # noqa: E402
@@ -36,7 +36,7 @@ from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
 def install_layered_backend(runner, connector, execute):
     """Drive the runner through a real native backend with a toy executor."""
-    backend = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
+    backend = CamV2ComputeBackend.__new__(CamV2ComputeBackend)
     backend._layered_executor = execute
     backend._mega_executor = None
     backend._afd_async_executor = None

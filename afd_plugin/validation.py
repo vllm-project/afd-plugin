@@ -16,6 +16,7 @@ from afd_plugin.config import (
     AFDConfig,
     parse_afd_config,
 )
+from afd_plugin.distributed.cam_v2_pd import cam_v2_pd_placement
 from afd_plugin.v1.worker.cuda_graph import (
     AFDCUDAGraphPolicy,
     cudagraph_mode_name,
@@ -240,7 +241,8 @@ def validate_npu_model_runner_v2_config(
 
     parallel = vllm_config.parallel_config
     validate_no_pp_or_cp(vllm_config)
-    validate_afd_world_size(vllm_config, afd_config)
+    if cam_v2_pd_placement(vllm_config, afd_config) is None:
+        validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel
         or parallel.enable_elastic_ep
