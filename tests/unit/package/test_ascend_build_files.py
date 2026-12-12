@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import runpy
 import subprocess
 import sys
@@ -179,8 +180,14 @@ def _load_select_ops():
     return module
 
 
-def _run_select_ops(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_select_ops(
+    *args: str, mx_source: str | None = None
+) -> subprocess.CompletedProcess[str]:
     root = Path(__file__).resolve().parents[3]
+    env = dict(os.environ)
+    env.pop("AFD_CANN_MX_SRC", None)
+    if mx_source is not None:
+        env["AFD_CANN_MX_SRC"] = mx_source
     return subprocess.run(
         [
             sys.executable,
@@ -189,6 +196,7 @@ def _run_select_ops(*args: str) -> subprocess.CompletedProcess[str]:
             str(root / "csrc/npu/ascend_kernels/operator_registry.json"),
             *args,
         ],
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -235,6 +243,20 @@ def test_select_ops_resolves_registry_order(soc: str, expected: list[str], shmem
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == expected
+
+
+def test_select_ops_adds_ascend950_layered_implementations_with_mx_source():
+    args = ("--soc", "ascend950", "--shmem", "0")
+    default = _run_select_ops(*args)
+    enabled = _run_select_ops(*args, mx_source="/cann/ops-transformer/ascendc")
+
+    assert default.returncode == enabled.returncode == 0
+    expected = default.stdout.split()
+    insert = expected.index("afd_async_atten_send_arch35")
+    assert enabled.stdout.split() == expected[:insert] + [
+        "grouped_matmul_layered_arch35",
+        "grouped_matmul_swiglu_quant_v2_layered_arch35",
+    ] + expected[insert:]
 
 
 def test_select_ops_accepts_explicit_operator_subset():

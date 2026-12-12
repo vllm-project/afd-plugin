@@ -269,3 +269,33 @@ the caller can supply a capacity-sized activation without a group-count read.
 `per_token_scale` is optional at the binding level; A8W4 MSD requires a
 capacity-sized device `float32` tensor. An absent `group_list` and other split
 modes are not supported by this binding.
+
+## Ascend 950 layered GMM with MX quantization
+
+The Ascend 950 package registers the MX versions under the same
+`torch.ops.afd_ascend` schemas. The package builds the device kernels from
+the installed CANN operator sources. At launch, a device-side
+`layer_index` selects the weight and scale for one layer. Every list
+element stores all experts for that layer.
+
+The Ascend 950 build selects the two layered operator directories ending in
+_arch35. The PyTorch binding retains the existing AFD schema and calls the
+Ascend 950 MX implementation.
+
+| Mode | Activation | Weight | Weight storage |
+| --- | --- | --- | --- |
+| MXA8W4 | FP8 E4M3FN | FP4 E2M1 | Output-major FRACTAL_NZ |
+| MXFP4 | FP4 E2M1 | FP4 E2M1 | ND |
+| MXFP8 | FP8 E4M3FN or E5M2 | Same dtype as activation | ND |
+
+Both operators take E8M0 scales. Packed FP4 uses two logical values per
+PyTorch storage byte. For a layer with `E` experts, the weight's logical
+shape is `[E, K, N]` in ND and `[E, N, K]` in output-major NZ. The
+corresponding weight scale shapes are `[E, ceil(K/64), N, 2]` and
+`[E, N, ceil(K/64), 2]`. Activation scales have shape
+`[M, ceil(K/64), 2]`.
+
+Layered GMM outputs BF16. The fused SwiGLU returns the activation dtype and
+an E8M0 output scale. Call it with `dequant_mode=2`, `quant_mode=2`,
+an empty assist list and `swiglu_limit=0.0`. Both paths accept group
+counts or cumulative offsets in a device INT64 group list.

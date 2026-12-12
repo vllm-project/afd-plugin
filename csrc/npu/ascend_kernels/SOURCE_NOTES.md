@@ -84,3 +84,26 @@ AFD adaptations include private OPP loading, the `afd_ascend` namespace,
 argument validation and draining HCCL warmup before channel creation.
 The migrated schema/Meta adapter block in `compat/npu/ops.py` retains its
 CANN notice. No duplicate connector-local CANN license is kept.
+
+## Ascend 950 MX layered GMM
+
+The A5 host tiling implementations and their supporting declarations come from
+[CANN ops-transformer](https://gitcode.com/cann/ops-transformer), revision
+`8d46ac50deabb544f59f56f5b82a995159907c03`, under
+`gmm/grouped_matmul`, `gmm/grouped_matmul_swiglu_quant_v2` and
+`common/include/op_host`. Their CANN license notices remain in the source.
+
+Use `AFD_CANN_MX_SRC` for both the A5 OPP and wheel builds to enable these
+operators. Set it to
+`<CANN 9.2 source installation>/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc`.
+The tested `grouped_matmul/op_kernel/grouped_matmul_apt.cpp` SHA-256 is
+`73826798717d93a02dd078d73ed3885afd329e459860619ebb7f7c5f0fa007f2`.
+This source tree can be used with a separate CANN 9.3 compiler and runtime.
+The CANN 9.3 MX kernel uses a different device entry signature. Builds with
+`AFD_CANN_MX_SRC` unset retain the existing operator selection.
+
+`afd_adapt_cann_layered_mx.py` adapts the selected source tree and generates the
+private Ascend 950 kernels in the build directory. The adapter passes layer addresses into the original MX templates
+and leaves the CANN scheduler, cube code and fused SwiGLU epilogue in use.
+The representative tensors supply the original per-layer tiling metadata,
+and the complete lists supply the device addresses.

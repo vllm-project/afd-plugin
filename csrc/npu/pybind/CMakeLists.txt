@@ -71,6 +71,12 @@ elseif(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950"
     afd_async/afd_async_combine_send_arch35.cpp
     afd_async/afd_async_combine_recv_arch35.cpp)
   target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_ASYNC_REGISTERED_BUFFERS=1)
+  if(DEFINED ENV{AFD_CANN_MX_SRC} AND NOT "$ENV{AFD_CANN_MX_SRC}" STREQUAL "")
+    if(NOT EXISTS "$ENV{AFD_CANN_MX_SRC}/grouped_matmul/op_kernel/grouped_matmul_apt.cpp")
+      message(FATAL_ERROR "AFD_CANN_MX_SRC must point to the CANN ops-transformer AscendC source root")
+    endif()
+    target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_ASCEND_950=1)
+  endif()
 else()
   message(FATAL_ERROR "Unsupported AFD_SOC_VERSION: ${AFD_SOC_VERSION}")
 endif()

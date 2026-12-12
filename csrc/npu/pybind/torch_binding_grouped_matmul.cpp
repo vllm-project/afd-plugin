@@ -14,6 +14,10 @@
 
 #include "pytorch_extension/op_api_common.h"
 #include "grouped_matmul_layered/op_api/aclnn_grouped_matmul_layered.h"
+#include "layered_group_list.h"
+#ifdef AFD_ASCEND_950
+#include "utils/op_host/op_api/aclnn_layered_mx.h"
+#endif
 
 namespace afd_plugin::grouped_matmul_layered {
 namespace {
@@ -83,12 +87,17 @@ tensor_list alloc_outputs(const at::TensorList &x, const at::TensorList &all_wei
 void check_lists(const at::TensorList &x, const at::TensorList &all_weight,
                  const at::TensorList &all_bias, const at::TensorList &all_scale,
                  const at::Tensor &layer_index) {
-  TORCH_CHECK(!x.empty() && !all_weight.empty() && !all_bias.empty() && !all_scale.empty(),
-              "x, all_weight, all_bias and all_scale must be non-empty lists");
+  TORCH_CHECK(!x.empty() && !all_weight.empty() && !all_scale.empty(),
+              "x, all_weight and all_scale must be non-empty lists");
+  bool allow_absent_bias = false;
+#ifdef AFD_ASCEND_950
+  allow_absent_bias = all_scale[0].scalar_type() == at::ScalarType::Float8_e8m0fnu;
+#endif
   // The all_* lists each hold one element per layer, so their lengths must agree
   // and every element of a list must describe the same layer geometry.
   const size_t layer_count = all_weight.size();
-  TORCH_CHECK(all_bias.size() == layer_count && all_scale.size() == layer_count,
+  TORCH_CHECK((all_bias.size() == layer_count || (all_bias.empty() && allow_absent_bias)) &&
+                  all_scale.size() == layer_count,
               "all_weight, all_bias and all_scale must have the same length; got ",
               all_weight.size(), ", ", all_bias.size(), ", ", all_scale.size());
   TORCH_CHECK(layer_index.defined() && layer_index.scalar_type() == at::kLong &&
@@ -127,35 +136,61 @@ tensor_list grouped_matmul_layered(
                     all_weight[i].device() == x[0].device() &&
                     all_weight[i].scalar_type() == all_weight[0].scalar_type(),
                 "all_weight must contain matching per-layer expert tensors");
-    TORCH_CHECK(all_bias[i].device() == x[0].device() &&
-                    all_scale[i].device() == x[0].device() &&
-                    all_bias[i].sizes() == all_bias[0].sizes() &&
+    TORCH_CHECK(all_bias.empty() ||
+                    (all_bias[i].device() == x[0].device() &&
+                     all_bias[i].sizes() == all_bias[0].sizes() &&
+                     all_bias[i].scalar_type() == all_bias[0].scalar_type()),
+                "all_bias must have matching device, shape and dtype");
+    TORCH_CHECK(all_scale[i].device() == x[0].device() &&
                     all_scale[i].sizes() == all_scale[0].sizes() &&
-                    all_bias[i].scalar_type() == all_bias[0].scalar_type() &&
                     all_scale[i].scalar_type() == all_scale[0].scalar_type(),
-                "all_bias/all_scale must have matching device, shape and dtype");
+                "all_scale must have matching device, shape and dtype");
   }
-  TORCH_CHECK(!per_token_scale_optional.has_value() ||
-                  (per_token_scale_optional->device() == x[0].device() &&
-                   per_token_scale_optional->scalar_type() == at::kFloat &&
-                   per_token_scale_optional->dim() == 1 &&
-                   per_token_scale_optional->size(0) == x[0].size(0)),
-              "per_token_scale must be capacity-sized float32 on the activation device");
+#ifdef AFD_ASCEND_950
+  // ### PATCH START: Ascend 950 native MX dispatch.
+  TORCH_CHECK(per_token_scale_optional.has_value(), "Ascend 950 requires MX activation scales");
+  TORCH_CHECK(!output_dtype.has_value() || *output_dtype == at::kBFloat16,
+              "Ascend 950 layered MX output dtype is bfloat16");
+  const auto &scale = *per_token_scale_optional;
+  const bool transpose_weight = check_layered_mx_inputs(
+      x[0], all_weight, all_scale, scale, group_list, layer_index);
+  TORCH_CHECK(all_bias.empty() || (!transpose_weight &&
+                  all_bias[0].scalar_type() == at::kFloat),
+              "MXA8W4 requires no bias and MXFP4/MXFP8 bias must be float32");
+  const auto &weight = all_weight[0];
+  const int64_t n = transpose_weight ? weight.size(1) :
+      weight.size(2) * (weight.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 ? 2 : 1);
+  for (const auto &bias : all_bias) {
+    TORCH_CHECK(bias.is_contiguous() && bias.sizes() == at::IntArrayRef({group_list.numel(), n}),
+                "MX bias must be contiguous [E, N]");
+  }
+  const c10::OptionalDeviceGuard device_guard(at::device_of(x[0]));
+  tensor_list outputs{at::empty({x[0].size(0), n}, x[0].options().dtype(at::kBFloat16))};
+  if constexpr (EXECUTE_NPU) {
+    const at::TensorList output_list(outputs);
+    const LayeredMxTensorList mx_x{x}, mx_weight{all_weight}, mx_bias{all_bias},
+        mx_scale{all_scale}, mx_output{output_list};
+    const LayeredMxTensor mx_x_scale{scale}, mx_groups{group_list}, mx_layer{layer_index};
+    EXEC_NPU_CMD(aclnnAfdMxGmm, mx_x, mx_weight, mx_bias, mx_scale, mx_x_scale, mx_layer,
+                 mx_groups, split_item, group_list_type, transpose_weight, mx_output);
+  }
+  return outputs;
+  // ### PATCH END: Ascend 950 native MX dispatch.
+#else
   const c10::OptionalDeviceGuard device_guard(at::device_of(x[0]));
   auto outputs = alloc_outputs(x, all_weight, output_dtype);
   if constexpr (EXECUTE_NPU) {
     // This A8W4 kernel consumes counts. Difference cumulative offsets on the
     // device so the routing metadata never takes a D2H/H2D round trip.
-    at::Tensor group_counts = group_list;
-    if (group_list_type == 0) {
-      at::Tensor preceding = at::cat(
-          {at::zeros({1}, group_list.options()),
-           group_list.slice(0, 0, group_list.size(0) - 1)});
-      group_counts = group_list - preceding;
+    at::Tensor group_counts = layered_group_counts(group_list, group_list_type);
+    at::Tensor scale;
+    if (per_token_scale_optional.has_value()) {
+      scale = *per_token_scale_optional;
+    } else {
+      {
+        scale = at::empty({0}, x[0].options().dtype(at::kFloat));
+      }
     }
-    at::Tensor scale = per_token_scale_optional.has_value()
-                           ? *per_token_scale_optional
-                           : at::empty({0}, x[0].options().dtype(at::kFloat));
     at::TensorList scales(&scale, 1);
     at::TensorList output_list(outputs);
     int64_t group_list_type_norm = 1;
@@ -164,6 +199,7 @@ tensor_list grouped_matmul_layered(
                  group_counts, split_item, group_list_type_norm, output_list);
   }
   return outputs;
+#endif
 }
 
 }  // namespace
