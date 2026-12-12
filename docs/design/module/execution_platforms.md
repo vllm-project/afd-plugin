@@ -358,6 +358,22 @@ experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
+### Device-selected grouped matmul on Ascend 950
+
+The optional layered MX kernels reuse the layered Torch names from 910C.
+For 950, set `AFD_CANN_MX_SRC` to the ops-transformer AscendC source root from
+CANN 9.2 when building both the vendor and the wheel. The supported compiler
+and runtime for this combination are CANN 9.3. Both grouped matmul device
+trees and the common headers are pinned by relative name and SHA-256 in
+`afd_adapt_cann_layered_mx.py`. Review the tiling ABI and requalify the
+numerical and graph tests before accepting a new source revision.
+
+For a prebuilt OPP (`AFD_SKIP_ACLNN_BUILD=1`), CMake checks the packaged
+operator library for both layered launch and workspace symbol pairs. An
+ordinary 950 build leaves `AFD_CANN_MX_SRC` unset and uses an ordinary
+vendor. A partial pair or a mismatch stops configuration before linking.
+The 910C build path is unchanged.
+
 ### NPU profiling
 
 Attention and FFN use independent optional `torch_npu.profiler` instances,

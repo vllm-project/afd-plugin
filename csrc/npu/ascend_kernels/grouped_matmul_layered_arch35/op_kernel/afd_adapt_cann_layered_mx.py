@@ -1,10 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright contributors to the AFD plugin project
 """Adapt the CANN 9.2 Ascend 950 MX entry points to select layer addresses."""
-from pathlib import Path
+import hashlib
 import re
 import shutil
 import sys
+from pathlib import Path
+
+# The A5 host tiling and entry adaptations were qualified against this 9.2
+# source tree. Bind the ordered relative names as well as every header body.
+# Include the transitive common headers found via KERNEL_COMPILE_OPTS.
+PINNED_MX_TREES = (
+    ("grouped_matmul/op_kernel", "475bcda8f7a67ed2372587b33bdf855d48fd3c8e70b23aec72f82d840ffe774c"),
+    ("grouped_matmul_swiglu_quant_v2/op_kernel", "1cdaab311c1f333142b4dd5ed6791be25718c8952c671a18057d8ec9858fe740"),
+    ("common", "e2d9eb73f894ba1c0a6eb41bbaab1a55f2f0ea87564e0a8953b4c2cb0cd32b19"),
+)
+SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".hh", ".inc", ".inl", ".tpp", ".cuh")
+
+
+def verify_sources(sdk):
+    for folder, expected in PINNED_MX_TREES:
+        root = sdk / folder
+        digest = hashlib.sha256()
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.suffix in SOURCE_SUFFIXES:
+                digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+        if digest.hexdigest() != expected:
+            raise ValueError(
+                f"Incompatible CANN MX source under {root}: got {digest.hexdigest()}, "
+                f"expected {expected}. Use the qualified 9.2 operator sources."
+            )
 
 
 def revise(path, changes):
@@ -101,6 +127,7 @@ def adapt_w13(op, common, name):
 
 
 def main(sdk, dest, entry_dir=None):
+    verify_sources(sdk)
     common = dest / "common"
     cgmct = common / "cgmct/kernel"
     cgmct.mkdir(parents=True, exist_ok=True)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from importlib.machinery import ModuleSpec
@@ -253,10 +254,15 @@ def test_select_ops_adds_ascend950_layered_implementations_with_mx_source():
     assert default.returncode == enabled.returncode == 0
     expected = default.stdout.split()
     insert = expected.index("afd_async_atten_send_arch35")
-    assert enabled.stdout.split() == expected[:insert] + [
-        "grouped_matmul_layered_arch35",
-        "grouped_matmul_swiglu_quant_v2_layered_arch35",
-    ] + expected[insert:]
+    assert (
+        enabled.stdout.split()
+        == expected[:insert]
+        + [
+            "grouped_matmul_layered_arch35",
+            "grouped_matmul_swiglu_quant_v2_layered_arch35",
+        ]
+        + expected[insert:]
+    )
 
 
 def test_select_ops_accepts_explicit_operator_subset():
@@ -291,3 +297,66 @@ def test_select_ops_drops_shmem_operators_when_shmem_missing():
 
     assert select_ops.resolve(registry, ["a2e", "e2a"], False, None) == ["e2a"]
     assert select_ops.resolve(registry, ["a2e", "e2a"], True, None) == ["a2e", "e2a"]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "variant", "expected"),
+    [
+        (False, "ordinary", True),
+        (False, "layered", False),
+        (True, "ordinary", False),
+        (True, "partial", False),
+        (True, "layered", True),
+    ],
+)
+def test_layered_mx_binding_matches_packaged_opp(
+    tmp_path: Path, enabled: bool, variant: str, expected: bool
+):
+    cc, nm = shutil.which("cc"), shutil.which("nm")
+    if not (cc and nm and sys.platform.startswith("linux")):
+        pytest.skip("Checking the CANN op API ELF exports requires Linux cc and nm")
+    names = ["aclnnAfdAsyncDispatchSend"]
+    if variant != "ordinary":
+        names.extend(
+            ["aclnnAfdMxGmm", "aclnnAfdMxGmmGetWorkspaceSize", "aclnnAfdMxGmmSwiglu"]
+        )
+    if variant == "layered":
+        names.append("aclnnAfdMxGmmSwigluGetWorkspaceSize")
+    library = tmp_path / "libafd_async_opapi.so"
+    subprocess.run(
+        [cc, "-shared", "-fPIC", "-x", "c", "-", "-o", str(library)],
+        input="".join(f"void {name}(void) {{}}\n" for name in names),
+        text=True,
+        check=True,
+    )
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "csrc/npu/scripts/verify_layered_mx_opp.py"
+    )
+    cmd = [sys.executable, str(script), str(tmp_path), "--nm", nm]
+    if enabled:
+        cmd.append("--enabled")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert (result.returncode == 0) == expected, result.stderr
+    if not expected:
+        assert "MX binding/OPP mismatch" in result.stderr
+
+
+def test_layered_mx_rejects_unknown_source_before_staging(tmp_path: Path):
+    kernels = Path(__file__).resolve().parents[3] / "csrc/npu/ascend_kernels"
+    script = (
+        kernels / "grouped_matmul_layered_arch35/op_kernel/afd_adapt_cann_layered_mx.py"
+    )
+    source = tmp_path / "sdk"
+    op = source / "grouped_matmul/op_kernel"
+    op.mkdir(parents=True)
+    (op / "grouped_matmul_apt.cpp").write_text("// unqualified entry\n")
+    output = tmp_path / "generated"
+    result = subprocess.run(
+        [sys.executable, str(script), str(source), str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Incompatible CANN MX source" in result.stderr
+    assert not output.exists()

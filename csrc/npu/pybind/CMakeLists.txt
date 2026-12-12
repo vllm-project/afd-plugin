@@ -71,10 +71,22 @@ elseif(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950"
     afd_async/afd_async_combine_send_arch35.cpp
     afd_async/afd_async_combine_recv_arch35.cpp)
   target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_ASYNC_REGISTERED_BUFFERS=1)
+  set(AFD_MX_CHECK_ARGS)
   if(DEFINED ENV{AFD_CANN_MX_SRC} AND NOT "$ENV{AFD_CANN_MX_SRC}" STREQUAL "")
     if(NOT EXISTS "$ENV{AFD_CANN_MX_SRC}/grouped_matmul/op_kernel/grouped_matmul_apt.cpp")
       message(FATAL_ERROR "AFD_CANN_MX_SRC must point to the CANN ops-transformer AscendC source root")
     endif()
+    list(APPEND AFD_MX_CHECK_ARGS --enabled)
+  endif()
+  # A prebuilt vendor must implement exactly the mode the extension registers.
+  execute_process(
+    COMMAND "${PYTHON_EXECUTABLE}" -B "${AFD_NPU_CSRC_DIR}/scripts/verify_layered_mx_opp.py"
+            "${AFD_CANN_OPS_DIR}" --nm "${CMAKE_NM}" ${AFD_MX_CHECK_ARGS}
+    RESULT_VARIABLE AFD_MX_OPP_STATUS ERROR_VARIABLE AFD_MX_OPP_ERROR)
+  if(NOT AFD_MX_OPP_STATUS EQUAL 0)
+    message(FATAL_ERROR "Unable to verify layered MX vendor: ${AFD_MX_OPP_ERROR}")
+  endif()
+  if(AFD_MX_CHECK_ARGS)
     target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_ASCEND_950=1)
   endif()
 else()
