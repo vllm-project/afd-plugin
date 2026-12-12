@@ -1832,7 +1832,7 @@ def test_attention_megaffn_readiness_timeout_publishes_failure(modules, monkeypa
     connector.attn_size = 1
     connector.local_rank = 0
     connector.hccl_buffer_size_mb = 1024
-    connector.extra_info = SimpleNamespace(registration_timeout_s=1)
+    connector.extra_info = cam.AFDAsyncExtraInfo(registration_timeout_s=1)
     connector._session = Mock()
     connector.graph_startup = Mock(mode="eager")
     failure = TimeoutError("MegaFFN startup timeout")

@@ -69,6 +69,8 @@ from afd_plugin.distributed import (
 from afd_plugin.distributed.cam_v2_pd import (
     CAM_V2_PD_ROLE_KEY,
     CamV2PDRole,
+    cam_v2_role_source_masks,
+    cam_v2_role_windows_enabled,
     parse_cam_v2_pd_role,
 )
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
@@ -485,7 +487,23 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         hccl_mib = self.hccl_buffer_size_mb or os.environ.get("HCCL_BUFFSIZE", "")
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
-        self.graph_startup.initialize(store, signature)
+        if self.extra_info.cam_v2_pd_role is not None and (
+            cam_v2_role_windows_enabled()
+            and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
+        ):
+            _, da_sources = cam_v2_role_source_masks(self.attn_size)
+            if da_sources:
+                parallel = self.vllm_config.parallel_config
+                count = 0
+                if self.extra_info.cam_v2_pd_role == "da":
+                    count = int(parallel.num_ubatches) if parallel.use_ubatching else 1
+                self.graph_startup.initialize(
+                    store, signature + ":da-mb", da_offer=(da_sources, count)
+                )
+            else:
+                self.graph_startup.initialize(store, signature)
+        else:
+            self.graph_startup.initialize(store, signature)
         if self.graph_startup.mode == "full":
             try:
                 if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:

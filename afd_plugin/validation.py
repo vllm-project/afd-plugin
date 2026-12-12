@@ -16,7 +16,11 @@ from afd_plugin.config import (
     AFDConfig,
     parse_afd_config,
 )
-from afd_plugin.distributed.cam_v2_pd import cam_v2_pd_placement
+from afd_plugin.distributed.cam_v2_pd import (
+    DA_MAX_WINDOWS,
+    cam_v2_pd_placement,
+    configured_da_window_count_enabled,
+)
 from afd_plugin.v1.worker.cuda_graph import (
     AFDCUDAGraphPolicy,
     cudagraph_mode_name,
@@ -257,7 +261,12 @@ def validate_npu_model_runner_v2_config(
         validate_async_cam_attention_graph(vllm_config)
     uses_dbo = parallel.enable_dbo or parallel.use_ubatching
     if uses_dbo:
-        if parallel.num_ubatches != MRV2_NUM_UBATCHES:
+        if configured_da_window_count_enabled(afd_config):
+            if not 1 <= parallel.num_ubatches <= DA_MAX_WINDOWS:
+                raise RuntimeError(
+                    f"CAM V2 DA supports up to {DA_MAX_WINDOWS} microbatches"
+                )
+        elif parallel.num_ubatches != MRV2_NUM_UBATCHES:
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO requires exactly two ubatches"
             )

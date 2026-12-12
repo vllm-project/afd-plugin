@@ -18,6 +18,8 @@ CAM_V2_PD_ROLE_KEY: Final = "cam_v2_pd_role"
 PA_SOURCE_MASK: Final = 0b0011
 DA_SOURCE_MASK: Final = 0b1100
 DA_WINDOW_TOKENS: Final = 512
+DA_MAX_WINDOWS: Final = 3
+DA_WINDOWS: Final = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,15 +47,25 @@ def cam_v2_role_windows_enabled() -> bool:
     return os.environ.get("AFD_CAM_V2_A5_ROLE_WINDOWS") == "1"
 
 
+def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
+    return (
+        afd_config.connector == AFD_ASYNC_CONNECTOR
+        and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
+        and os.environ.get("AFD_CAM_V2_A5_FLASH") == "1"
+        and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
+        and cam_v2_role_windows_enabled()
+    )
+
+
 def cam_v2_independent_pa_sources(attention_ranks: int) -> bool:
     mode = os.environ.get("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", "dp1")
     if mode == "dp1":
         return False
     if mode != "dp2_tp1":
         raise ValueError(f"Invalid CAM V2 PD Attention layout {mode!r}")
-    if not cam_v2_role_windows_enabled() or cam_v2_role_source_masks(attention_ranks) != (
-        PA_SOURCE_MASK, DA_SOURCE_MASK
-    ):
+    if not cam_v2_role_windows_enabled() or cam_v2_role_source_masks(
+        attention_ranks
+    ) != (PA_SOURCE_MASK, DA_SOURCE_MASK):
         raise ValueError("CAM V2 DP2/TP1 requires compact 2PA+2DA+4F placement")
     return True
 
@@ -94,7 +106,9 @@ def cam_v2_pd_placement(
     attn = afd_config.num_attention_ranks
     ffn = afd_config.num_ffn_ranks
     if not cam_v2_role_windows_enabled() and (attn, ffn) != (4, 4):
-        raise ValueError("CAM V2 PD requires four global Attention ranks and four FFN ranks")
+        raise ValueError(
+            "CAM V2 PD requires four global Attention ranks and four FFN ranks"
+        )
     if attn != ffn:
         raise ValueError("CAM V2 PD requires matching global Attention and FFN counts")
     pa_mask, da_mask = cam_v2_role_source_masks(attn)

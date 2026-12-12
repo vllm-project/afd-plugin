@@ -16,23 +16,25 @@ from afd_plugin.connectors.metadata import (
     AFDTransferMetadata,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
-    EXPERT_ALIGNMENT,
     CAM_V2_ACTIVE_EXPERTS,
     CAM_V2_SOURCE_ROWS,
     CAM_V2_TIMEOUT_SECONDS,
+    EXPERT_ALIGNMENT,
     CamV2A5Session,
-    CamV2SourceMode,
     CamV2Slice,
     CamV2Source,
+    CamV2SourceMode,
     cam_logger,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import LayerRows
 from afd_plugin.distributed.cam_v2_pd import (
+    DA_MAX_WINDOWS,
     DA_WINDOW_TOKENS,
+    DA_WINDOWS,
+    CamV2PDRole,
     cam_v2_independent_pa_sources,
     cam_v2_role_source_masks,
     cam_v2_role_windows_enabled,
-    CamV2PDRole,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +54,8 @@ _MATERIALIZED = 5
 _NEXT_PIECE = 6
 _PA = "pa"
 _DA = "da"
+# Observation is eight uint64 words for each source in each PA/DA window.
+_POLL_TIMESTAMP_WORDS = (1 + DA_MAX_WINDOWS) * 4 * 8
 
 
 def _control_view(
@@ -60,7 +64,9 @@ def _control_view(
     return workspace[byte_offset : byte_offset + size].view(dtype)
 
 
-def _reference_capacity(source_rows: int, topk: int, ffn_ranks: int, pa_ranks: int) -> int:
+def _reference_capacity(
+    source_rows: int, topk: int, ffn_ranks: int, pa_ranks: int
+) -> int:
     # Estimate balanced routing with 1.2x headroom. The planner checks padding.
     numerator = pa_ranks * source_rows * topk * 6
     denominator = ffn_ranks * 5 * EXPERT_ALIGNMENT
@@ -83,10 +89,20 @@ class CamV2A5PDSession(CamV2A5Session):
         backend_rows: int,
         *,
         pd_role: CamV2PDRole,
+        da_window_count: int = DA_WINDOWS,
     ) -> None:
         super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
         self.pd_role = pd_role
         self.role_windows = cam_v2_role_windows_enabled()
+        if not 1 <= da_window_count <= DA_MAX_WINDOWS:
+            raise ValueError(
+                f"CAM V2 DA requires between 1 and {DA_MAX_WINDOWS} windows"
+            )
+        if da_window_count != DA_WINDOWS and not (
+            self.role_windows and self.da_dual_enabled
+        ):
+            raise ValueError("Custom DA window counts require compact role windows")
+        self.da_window_count = da_window_count
         self.independent_pa = cam_v2_independent_pa_sources(topology.attn_size)
         pa_mask, da_mask = cam_v2_role_source_masks(topology.attn_size)
         self._source_masks = {_PA: pa_mask, _DA: da_mask}
@@ -106,7 +122,9 @@ class CamV2A5PDSession(CamV2A5Session):
             self.qalloc,
             max(
                 minimum_rows,
-                _reference_capacity(self.pa_round_tokens, topk, topology.ffn_size, pa_mask.bit_count()),
+                _reference_capacity(
+                    self.pa_round_tokens, topk, topology.ffn_size, pa_mask.bit_count()
+                ),
             ),
         )
         self.pa_rows = int(os.environ.get("AFD_CAM_V2_A5_PA_QALLOC", str(default_rows)))
@@ -130,6 +148,7 @@ class CamV2A5PDSession(CamV2A5Session):
         self._arenas: dict[str, dict[str, torch.Tensor]] = {}
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
+        self._poll_timestamps: torch.Tensor | None = None
 
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
         return super().allocation_signature(hccl_mib) + (
@@ -149,8 +168,7 @@ class CamV2A5PDSession(CamV2A5Session):
         provider = os.environ.get("AFD_CAM_V2_OPAPI_LIB_PATH", "")
         if not os.path.isfile(provider):
             raise RuntimeError(
-                "AFD_CAM_V2_OPAPI_LIB_PATH must point "
-                "to the native-only PD provider"
+                "AFD_CAM_V2_OPAPI_LIB_PATH must point to the native-only PD provider"
             )
         self.device = torch.device(device)
         self.ops = torch.ops.afd_ascend
@@ -158,13 +176,13 @@ class CamV2A5PDSession(CamV2A5Session):
         self.stream = torch.npu.current_stream(device)
         self.store = self.startup._store
         if self.store is None or not self.startup.layer_ids:
-            raise RuntimeError(
-                "CAM V2 PD requires a negotiated store and layer table"
-            )
+            raise RuntimeError("CAM V2 PD requires a negotiated store and layer table")
         self.layers = self.startup.layer_ids
         self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
+        if self.startup.da_window_count is not None:
+            self.da_window_count = self.startup.da_window_count
         t = self.topology
-        for path, windows in ((_PA, 1), (_DA, 2)):
+        for path, windows in ((_PA, 1), (_DA, self.da_window_count)):
             mask = self._source_masks[path]
             if self.role_windows and (
                 not mask or self.pd_role not in (path, "shared_ffn")
@@ -190,7 +208,9 @@ class CamV2A5PDSession(CamV2A5Session):
             owner.wait_peer_ready(self.store)
             audit = owner.audit()
             capacity = (
-                DA_WINDOW_TOKENS if self.role_windows and path == _DA else CAM_V2_SOURCE_ROWS
+                DA_WINDOW_TOKENS
+                if self.role_windows and path == _DA
+                else CAM_V2_SOURCE_ROWS
             )
             if audit["network_layer"] != 1 or audit["capacity"] != capacity:
                 raise RuntimeError(f"CAM V2 PD owner geometry mismatch: {audit}")
@@ -213,11 +233,21 @@ class CamV2A5PDSession(CamV2A5Session):
                 or pa["workspace"].data_ptr() == da["workspace"].data_ptr()
             ):
                 raise RuntimeError("CAM V2 PD owners overlap")
-        active = next(iter(self._arenas)) if self.pd_role == "shared_ffn" else self.pd_role
+        active = (
+            next(iter(self._arenas)) if self.pd_role == "shared_ffn" else self.pd_role
+        )
         if not self.role_windows and self.pd_role == "shared_ffn":
             active = _DA
         self.owner, self.arena = self._owners[active], self._arenas[active]
         self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
+        if (
+            self.pd_role == "shared_ffn"
+            and self.role_windows
+            and (os.environ.get("AFD_CAM_V2_A5_REFERENCE_SCHEDULER", "1") == "1")
+        ):
+            self._poll_timestamps = torch.zeros(
+                _POLL_TIMESTAMP_WORDS, dtype=torch.int64, device=self.device
+            )
 
     @property
     def source_uses_da_windows(self) -> bool:
@@ -365,9 +395,46 @@ class CamV2A5PDSession(CamV2A5Session):
             self._pa_shadow_written = True
         return output
 
+    def _select_reference(self) -> tuple[str, int, torch.Tensor, str] | None:
+        fallback = next(iter(self._arenas.values()))
+        pa = self._arenas.get(_PA, fallback)
+        da = self._arenas.get(_DA, fallback)
+        pa_mask = self._source_masks[_PA] if _PA in self._arenas else 0
+        da_mask = self._da_mask(self._source_masks[_DA]) if _DA in self._arenas else 0
+        policy = (self.topology.world_size, pa_mask, da_mask, len(self.layers))
+        poll = self.ops.cam_afd_ffn_poll_timestamp_v2(
+            pa["control"],
+            pa["workspace"],
+            da["control"],
+            da["workspace"],
+            self._poll_timestamps,
+            *policy,
+        )
+        _, pick = self.ops.cam_afd_ffn_reference_scheduler_v2(
+            pa["workspace"],
+            da["workspace"],
+            poll,
+            *policy,
+            self.qalloc,
+        )
+        generation, selected, status, _, da_selected = pick.tolist()
+        if status == 0:
+            return None
+        if status != 1 or generation <= 0 or not selected or da_selected not in (0, 1):
+            raise RuntimeError(
+                f"CAM V2 reference Scheduler returned invalid pick {pick.tolist()}"
+            )
+        model_layer = pick[3:4]
+        if da_selected:
+            return (_DA, generation, model_layer, "")
+        self._pa_selection = (generation, model_layer)
+        return (_PA, *self._pa_selection, "")
+
     def _select(self) -> tuple[str, int, torch.Tensor, str] | None:
         if self._pa_selection is not None:
             return (_PA, *self._pa_selection, "")
+        if self._poll_timestamps is not None:
+            return self._select_reference()
         t = self.topology
         for path, rows in ((_DA, self.qalloc), (_PA, 0)):
             if path not in self._arenas:
@@ -463,8 +530,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 ).tolist()
                 if (active_generation, phase) != (generation, _MATERIALIZED):
                     raise RuntimeError(
-                        f"CAM V2 PD PA DR failed to materialize "
-                        f"generation {generation}"
+                        f"CAM V2 PD PA DR failed to materialize generation {generation}"
                     )
                 rows = int(
                     _control_view(
@@ -491,6 +557,15 @@ class CamV2A5PDSession(CamV2A5Session):
                 )
                 groups = torch.diff(ends, prepend=ends.new_zeros((1,)))
                 rows, row_budget = int(ends[-1].item()), self.qalloc
+                if self._poll_timestamps is not None and self.da_dual_trace:
+                    members = self._trace_dual_members(
+                        a,
+                        int(
+                            _control_view(
+                                a["workspace"], _ACTIVE + 8, 8, torch.int64
+                            ).item()
+                        ),
+                    )
             self._check_owner()
             if not 0 <= rows <= row_budget:
                 raise RuntimeError(
@@ -600,8 +675,7 @@ class CamV2A5PDSession(CamV2A5Session):
         if path == _DA and state.da_members and self.da_dual_trace:
             assert state.device_layer_index is not None
             cam_logger.info(
-                "CAM V2 DA ffn_done rank=%d layer_slot=%d "
-                "selected=%s rows=%d at_ns=%d",
+                "CAM V2 DA ffn_done rank=%d layer_slot=%d selected=%s rows=%d at_ns=%d",
                 self.topology.world_rank,
                 state.device_layer_index.item(),
                 state.da_members,
@@ -614,8 +688,7 @@ class CamV2A5PDSession(CamV2A5Session):
             and not (path == _DA and self.da_dual_enabled)
         ):
             cam_logger.info(
-                "CAM V2 PD trace ffn_done role=%s rank=%d "
-                "sources=%s rows=%d at_ns=%d",
+                "CAM V2 PD trace ffn_done role=%s rank=%d sources=%s rows=%d at_ns=%d",
                 path,
                 t.world_rank,
                 trace_sources,

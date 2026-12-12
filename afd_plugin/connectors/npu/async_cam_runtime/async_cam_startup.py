@@ -71,8 +71,15 @@ class AsyncCAMGraphStartup:
         self._store: Store | None = None
         self._prefix = ""
         self._shared_errors = False
+        self.da_window_count: int | None = None
 
-    def initialize(self, store: Store, transport_signature: str) -> None:
+    def initialize(
+        self,
+        store: Store,
+        transport_signature: str,
+        *,
+        da_offer: tuple[int, int] | None = None,
+    ) -> None:
         self._store = store
         if self.world_rank == 0:
             store.set("ffn_graph/nonce", uuid.uuid4().hex)
@@ -82,6 +89,7 @@ class AsyncCAMGraphStartup:
         self._negotiate(
             self.plan if self.world_rank >= self.attn_size else None,
             transport_signature,
+            da_offer,
         )
 
     def _keys(self, stage: str, ranks: range) -> list[str]:
@@ -131,7 +139,12 @@ class AsyncCAMGraphStartup:
         self._publish(stage)
         self._wait(self._keys(stage, range(self.world_size)), timeout_seconds)
 
-    def _negotiate(self, plan: FFNGraphPlan | None, transport_signature: str) -> None:
+    def _negotiate(
+        self,
+        plan: FFNGraphPlan | None,
+        transport_signature: str,
+        da_offer: tuple[int, int] | None = None,
+    ) -> None:
         assert self._store is not None
         try:
             self._publish(
@@ -140,6 +153,7 @@ class AsyncCAMGraphStartup:
                     {
                         "transport": transport_signature,
                         "shared_errors": True,
+                        "da_offer": da_offer,
                         "ffn": asdict(plan) if plan else None,
                     }
                 ),
@@ -171,6 +185,33 @@ class AsyncCAMGraphStartup:
                 and len({entry["transport"] for entry in entries}) != 1
             ):
                 raise ValueError("Async CAM graph transport signatures differ")
+            if da_offer is not None:
+                from afd_plugin.distributed.cam_v2_pd import DA_MAX_WINDOWS
+
+                source_mask, _ = da_offer
+                widths = set()
+                for rank, entry in enumerate(entries):
+                    offer = entry.get("da_offer")
+                    if offer is None or offer[0] != source_mask:
+                        raise ValueError(
+                            "Async CAM peers disagree on the DA owner layout"
+                        )
+                    count = offer[1]
+                    if source_mask & (1 << rank):
+                        if not 1 <= count <= DA_MAX_WINDOWS:
+                            raise ValueError(
+                                "CAM V2 DA source supplied an invalid microbatch count"
+                            )
+                        widths.add(count)
+                    elif count != 0:
+                        raise ValueError(
+                            "Only Attention DA ranks can supply a microbatch count"
+                        )
+                if len(widths) != 1:
+                    raise ValueError(
+                        "CAM V2 DA sources must agree on their microbatch count"
+                    )
+                (self.da_window_count,) = widths
             if self.mode == "full":
                 self.warmup_layer_id = ffn_plan.layer_ids[0]
         except Exception as exc:

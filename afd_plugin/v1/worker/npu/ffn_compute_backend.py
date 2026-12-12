@@ -385,8 +385,10 @@ class MegaFFNServiceBackend:
                 try:
                     connector.release_megaffn_service()
                     self._connector = None
-                except Exception:
-                    logger.exception("MegaFFN lease release also failed")
+                except Exception as release_error:
+                    exc.add_note(
+                        f"MegaFFN lease release also failed: {release_error!r}"
+                    )
             raise
         # Launch can fail after Device work begins. Treat the attempt as live
         # until Runtime verifies final Stop, including readiness-barrier failure.

@@ -38,6 +38,7 @@ CAM_V2_SOURCE_ROWS = 32768
 EXPERT_ALIGNMENT = 32
 CAM_V2_TIMEOUT_SECONDS = 120
 DA_WINDOWS = 2
+DA_MAX_WINDOWS = 3
 FFN_ACTIVE_OFFSET = 9 * 1024 * 1024
 DA_DUAL_EPOCHS_OFFSET = FFN_ACTIVE_OFFSET + 16384
 
@@ -117,6 +118,7 @@ class CamV2A5Session(RegisteredBufferSession):
         self.da_dual_enabled = os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
         self.da_dual_trace = os.environ.get("AFD_CAM_V2_A5_DA_DUAL_TRACE") == "1"
         self._da_pending: dict[int, CamV2Source] = {}
+        self.da_window_count = DA_WINDOWS
         self._da_arenas: tuple[dict[str, torch.Tensor], ...] = ()
         if self.da_dual_enabled:
             self.signature_prefix += "da-dual:"
@@ -194,18 +196,28 @@ class CamV2A5Session(RegisteredBufferSession):
     def _bind_da_arenas(
         self, owner, first: dict[str, torch.Tensor], audit: dict
     ) -> None:
-        second = owner.tensors(slot=1)
-        if audit["window_count"] != DA_WINDOWS or (
-            first["workspace"].data_ptr() != second["workspace"].data_ptr()
-            or second["control"].data_ptr() - first["control"].data_ptr()
-            != audit["window_stride_bytes"]
-        ):
-            raise RuntimeError("CAM V2 DA window layout does not match the owner")
-        self._da_arenas = (first, second)
+        if audit["window_count"] != self.da_window_count:
+            raise RuntimeError("CAM V2 DA window count does not match the owner")
+        stride = audit["window_stride_bytes"]
+        windows = [first]
+        for slot in range(1, self.da_window_count):
+            arena = owner.tensors(slot=slot)
+            if first["workspace"].data_ptr() != arena["workspace"].data_ptr() or any(
+                arena[field].data_ptr() - first[field].data_ptr() != slot * stride
+                for field in ("control", "return_control", "buffer")
+            ):
+                raise RuntimeError(
+                    f"CAM V2 DA window {slot} does not match the owner stride"
+                )
+            windows.append(arena)
+        self._da_arenas = tuple(windows)
 
     def _da_mask(self, physical_mask: int) -> int:
         if self.da_dual_enabled:
-            return physical_mask | (physical_mask << self.topology.attn_size)
+            return sum(
+                physical_mask << (slot * self.topology.attn_size)
+                for slot in range(self.da_window_count)
+            )
         return physical_mask
 
     def _trace_dual_members(self, arena: dict[str, torch.Tensor], mask: int) -> str:
@@ -241,9 +253,7 @@ class CamV2A5Session(RegisteredBufferSession):
         assert owner is not None
         status = owner.last_error()
         if status:
-            raise RuntimeError(
-                f"CAM V2 operation failed with device status {status}"
-            )
+            raise RuntimeError(f"CAM V2 operation failed with device status {status}")
 
     def dispatch(
         self,
@@ -256,7 +266,7 @@ class CamV2A5Session(RegisteredBufferSession):
         stage = context.metadata.stage_idx
         window = stage if self.source_uses_da_windows else 0
         if self.source_uses_da_windows:
-            if not 0 <= stage < DA_WINDOWS or stage in self._da_pending:
+            if not 0 <= stage < self.da_window_count or stage in self._da_pending:
                 raise RuntimeError(f"CAM V2 DA window {stage} is unavailable")
         elif self._cam_v2_pending is not None:
             raise RuntimeError("CAM V2 source still owns an outstanding return")
@@ -389,9 +399,7 @@ class CamV2A5Session(RegisteredBufferSession):
         with torch.npu.stream(self.stream):
             while True:
                 self.startup.check_failure()
-                observation = self.ops.afd_ffn_poll_v2(
-                    arena["control"], t.world_size
-                )
+                observation = self.ops.afd_ffn_poll_v2(arena["control"], t.world_size)
                 pick, index = self.ops.afd_ffn_scheduler_layered_v2(
                     arena["control"],
                     arena["workspace"],
@@ -520,8 +528,7 @@ class CamV2A5Session(RegisteredBufferSession):
         if state.da_members and self.da_dual_trace:
             assert state.device_layer_index is not None
             cam_logger.info(
-                "CAM V2 DA ffn_done rank=%d layer_slot=%d "
-                "selected=%s rows=%d at_ns=%d",
+                "CAM V2 DA ffn_done rank=%d layer_slot=%d selected=%s rows=%d at_ns=%d",
                 self.topology.world_rank,
                 state.device_layer_index.item(),
                 state.da_members,
