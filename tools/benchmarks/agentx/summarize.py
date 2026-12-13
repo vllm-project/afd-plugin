@@ -3,9 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Summarize AgentX cells for a prefill/decode comparison.
 
-``summarize.py CELL_DIR`` reads a cell written by ``run_agentx.sh`` (``run.env``,
-AgentX's ``profile_export_aiperf.json`` and the ``metrics.tsv`` scrape) and
-writes ``summary.json`` and ``summary.md`` next to them.
+``summarize.py CELL_DIR`` reads a cell written by ``run_agentx.sh``: ``run.env``,
+and AgentX's ``profile_export_aiperf.json`` (client side) and
+``server_metrics_export.json`` (the engines' ``/metrics``, which AgentX scrapes
+over the measured window, warmup excluded). It writes ``summary.json`` and
+``summary.md`` next to them. ``run.env``'s ``METRICS_PREFILL`` and
+``METRICS_DECODE`` say which scraped endpoint is which role.
 
 ``summarize.py --table CELL_DIR... [--out comparison.md]`` puts several
 summarized cells in one table, with the gain of each cell over the native P/D
@@ -17,17 +20,16 @@ Standard library only, so it runs in any Python 3.9+.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Iterable
-from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 AGENTX_EXPORT = "profile_export_aiperf.json"
+SERVER_EXPORT = "server_metrics_export.json"
 # AgentX metric tag -> (summary key prefix, statistics to keep)
 AGENTX_METRICS = {
     "output_token_throughput": ("output_tok_s", ("avg",)),
@@ -43,6 +45,9 @@ AGENTX_METRICS = {
 KV_USAGE = "vllm:kv_cache_usage_perc"
 RUNNING = "vllm:num_requests_running"
 WAITING = "vllm:num_requests_waiting"
+PREFIX_QUERIES = "vllm:prefix_cache_queries"
+PREFIX_HITS = "vllm:prefix_cache_hits"
+TOKENS_BY_SOURCE = "vllm:prompt_tokens_by_source"
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -68,105 +73,99 @@ def mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else math.nan
 
 
-def agentx_export(cell: Path) -> dict[str, Any] | None:
-    found = (
-        sorted((cell / "agentx").rglob(AGENTX_EXPORT))
-        if (cell / "agentx").is_dir()
-        else []
-    )
-    if not found:
-        return None
-    return json.loads(found[0].read_text(encoding="utf-8"))
+def read_json(path: Path) -> dict[str, Any] | None:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
-def window(export: dict[str, Any] | None) -> tuple[float, float]:
-    """The measured window as epoch seconds (AgentX writes local time)."""
-    if not export:
-        return -math.inf, math.inf
-    bounds = []
-    for key in ("start_time", "end_time"):
-        try:
-            bounds.append(datetime.fromisoformat(str(export[key])).timestamp())
-        except (KeyError, TypeError, ValueError):
-            bounds.append(math.inf if key == "end_time" else -math.inf)
-    return bounds[0], bounds[1]
+def metrics_url(url: str) -> str:
+    """An endpoint as AgentX names it: with a scheme and the /metrics path."""
+    url = url.strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    return url if url.endswith("/metrics") else url + "/metrics"
 
 
-def read_scrape(path: Path, start: float, end: float) -> list[dict[str, str]]:
-    if not path.is_file():
-        return []
-    with path.open(encoding="utf-8", newline="") as handle:
-        rows = csv.DictReader(handle, delimiter="\t")
-        return [row for row in rows if start <= float(row["timestamp"]) <= end]
+def endpoint_roles(env: dict[str, str]) -> dict[str, str]:
+    roles: dict[str, str] = {}
+    for role, key in (("prefill", "METRICS_PREFILL"), ("decode", "METRICS_DECODE")):
+        for url in env.get(key, "").split():
+            roles[metrics_url(url)] = role
+    return roles
 
 
-def per_sample(
-    rows: Iterable[dict[str, str]], role: str, metric: str
-) -> dict[str, list[float]]:
-    """Values of one gauge per scrape timestamp, one per engine."""
-    samples: dict[str, list[float]] = defaultdict(list)
-    for row in rows:
-        if row["role"] == role and row["metric"] == metric:
-            samples[row["timestamp"]].append(float(row["value"]))
-    return samples
-
-
-def counter_delta(
-    rows: list[dict[str, str]], role: str, prefix: str, label: str = ""
-) -> float:
-    """Growth of a counter over the window, summed over its series."""
-    first: dict[tuple[str, str, str], float] = {}
-    last: dict[tuple[str, str, str], float] = {}
-    for row in rows:
-        if (
-            row["role"] != role
-            or not row["metric"].startswith(prefix)
-            or label not in row["labels"]
-        ):
-            continue
-        key = (row["endpoint"], row["metric"], row["labels"])
-        first.setdefault(key, float(row["value"]))
-        last[key] = float(row["value"])
-    return sum(last[key] - first[key] for key in last)
-
-
-def scrape_summary(rows: list[dict[str, str]]) -> dict[str, float]:
-    out: dict[str, float] = {}
-    kv = [
-        mean(v) * 100 for _, v in sorted(per_sample(rows, "decode", KV_USAGE).items())
+def role_series(
+    export: dict[str, Any],
+    roles: dict[str, str],
+    role: str,
+    name: str,
+    **labels: str,
+) -> list[dict[str, Any]]:
+    """The series of one metric from the endpoints of one role, one per engine
+    (and label set). A counter may be exported with or without ``_total``."""
+    metrics = export.get("metrics", {})
+    metric = metrics.get(name) or metrics.get(name + "_total") or {}
+    return [
+        series
+        for series in metric.get("series", [])
+        if roles.get(series.get("endpoint_url", "")) == role
+        and all((series.get("labels") or {}).get(k) == v for k, v in labels.items())
     ]
-    running = [sum(v) for _, v in sorted(per_sample(rows, "decode", RUNNING).items())]
-    waiting = [sum(v) for _, v in sorted(per_sample(rows, "prefill", WAITING).items())]
+
+
+def stat_sum(series: list[dict[str, Any]], stat: str) -> float:
+    values = [(s.get("stats") or {}).get(stat) for s in series]
+    return sum(v for v in values if v is not None)
+
+
+def slice_values(
+    series: list[dict[str, Any]], combine: Callable[[list[float]], float]
+) -> list[float]:
+    """One value per timeslice: the slice means of the series, combined.
+    AgentX cuts every series at the same slice boundaries."""
+    by_start: dict[int, list[float]] = defaultdict(list)
+    for s in series:
+        for timeslice in s.get("timeslices") or []:
+            by_start[timeslice["start_ns"]].append(timeslice["avg"])
+    return [combine(by_start[start]) for start in sorted(by_start)]
+
+
+def server_summary(export: dict[str, Any], roles: dict[str, str]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    kv = role_series(export, roles, "decode", KV_USAGE)
     if kv:
-        out.update(decode_kv_pct_mean=mean(kv), decode_kv_pct_p95=percentile(kv, 0.95))
+        out["decode_kv_pct_mean"] = 100 * stat_sum(kv, "avg") / len(kv)
+        out["decode_kv_pct_p95"] = 100 * percentile(slice_values(kv, mean), 0.95)
+    running = role_series(export, roles, "decode", RUNNING)
     if running:
-        out.update(
-            decode_running_mean=mean(running),
-            decode_running_p95=percentile(running, 0.95),
-        )
-    if waiting:
+        out["decode_running_mean"] = stat_sum(running, "avg")
+        out["decode_running_p95"] = percentile(slice_values(running, sum), 0.95)
+    waiting_series = role_series(export, roles, "prefill", WAITING)
+    if waiting_series:
+        waiting = slice_values(waiting_series, sum)
         third = max(1, len(waiting) // 3)
-        out.update(
-            prefill_waiting_mean=mean(waiting),
-            prefill_waiting_first_third=mean(waiting[:third]),
-            prefill_waiting_last_third=mean(waiting[-third:]),
-        )
+        out["prefill_waiting_mean"] = stat_sum(waiting_series, "avg")
+        out["prefill_waiting_first_third"] = mean(waiting[:third])
+        out["prefill_waiting_last_third"] = mean(waiting[-third:])
     for role in ("prefill", "decode"):
-        queries = counter_delta(rows, role, "vllm:prefix_cache_queries")
+        queries = stat_sum(role_series(export, roles, role, PREFIX_QUERIES), "total")
         if queries > 0:
-            hits = counter_delta(rows, role, "vllm:prefix_cache_hits")
+            hits = stat_sum(role_series(export, roles, role, PREFIX_HITS), "total")
             out[f"{role}_prefix_hit_pct"] = 100 * hits / queries
-    external = counter_delta(
-        rows, "decode", "vllm:prompt_tokens_by_source", "external_kv_transfer"
-    )
-    if external:
-        out["decode_external_kv_tokens"] = external
+    prompt = stat_sum(role_series(export, roles, "decode", TOKENS_BY_SOURCE), "total")
+    if prompt > 0:
+        external = stat_sum(
+            role_series(
+                export, roles, "decode", TOKENS_BY_SOURCE, source="external_kv_transfer"
+            ),
+            "total",
+        )
+        out["decode_kv_transfer_pct"] = 100 * external / prompt
     return out
 
 
 def summarize(cell: Path) -> dict[str, Any]:
     env = read_env(cell / "run.env")
-    export = agentx_export(cell)
+    export = read_json(cell / "agentx" / AGENTX_EXPORT)
     summary: dict[str, Any] = {
         "run_id": cell.name,
         "settings": env,
@@ -186,11 +185,16 @@ def summarize(cell: Path) -> dict[str, Any]:
                     key = name if stats == ("avg",) else f"{name}_{stat}"
                     metrics[key] = float(result[stat])
         summary["was_cancelled"] = export.get("was_cancelled")
-    start, end = window(export)
-    scrape = read_scrape(cell / "metrics.tsv", start, end)
-    if not scrape:
-        summary["missing"].append("metrics.tsv")
-    metrics.update(scrape_summary(scrape))
+    server = read_json(cell / "agentx" / SERVER_EXPORT)
+    roles = endpoint_roles(env)
+    if server is None:
+        summary["missing"].append(f"agentx/{SERVER_EXPORT}")
+    else:
+        scraped = set(server.get("summary", {}).get("endpoints_successful", []))
+        summary["missing"] += [
+            f"metrics of {url}" for url in roles if url not in scraped
+        ]
+        metrics.update(server_summary(server, roles))
 
     decode_gpus = float(env.get("DECODE_GPUS") or "nan")
     prefill_gpus = float(env.get("PREFILL_GPUS") or "nan")
@@ -237,6 +241,7 @@ CELL_ROWS: list[tuple[str, str | tuple[str, ...]]] = [
         "Prefix hit % prefill / decode",
         ("prefill_prefix_hit_pct", "decode_prefix_hit_pct"),
     ),
+    ("Decode prompt tokens by KV transfer (%)", "decode_kv_transfer_pct"),
     ("Requests / failed", ("requests", "failed_requests")),
 ]
 
@@ -323,6 +328,27 @@ def table_row(summary: dict[str, Any], base: dict[str, float]) -> list[str]:
     ]
 
 
+def baselines(summaries: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """The native P/D cell of each (hardware, load point); the first one listed
+    wins, with a warning, when there are several."""
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for s in summaries:
+        env = s["settings"]
+        if env.get("DEPLOYMENT") != "pd-native":
+            continue
+        key = (env.get("HW", ""), env.get("LOAD_POINT", ""))
+        if key in found:
+            first = found[key]["run_id"]
+            print(
+                f"summarize: {s['run_id']} and {first} are both the pd-native cell "
+                f"of {key[0]} {key[1]}; gains use {first}",
+                file=sys.stderr,
+            )
+            continue
+        found[key] = s
+    return found
+
+
 def table(cells: list[Path]) -> str:
     summaries = []
     for cell in cells:
@@ -330,18 +356,23 @@ def table(cells: list[Path]) -> str:
         summaries.append(
             json.loads(path.read_text()) if path.is_file() else summarize(cell)
         )
-    baseline: dict[tuple[str, str], dict[str, float]] = {}
-    for s in summaries:
-        env = s["settings"]
-        if env.get("DEPLOYMENT") == "pd-native":
-            baseline[(env.get("HW", ""), env.get("LOAD_POINT", ""))] = s["metrics"]
+    baseline = baselines(summaries)
     lines = [
         "| " + " | ".join(TABLE_COLUMNS) + " |",
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
     for s in summaries:
-        key = (s["settings"].get("HW", ""), s["settings"].get("LOAD_POINT", ""))
-        lines.append("| " + " | ".join(table_row(s, baseline.get(key, {}))) + " |")
+        env = s["settings"]
+        key = (env.get("HW", ""), env.get("LOAD_POINT", ""))
+        base = baseline.get(key)
+        if base is None and env.get("DEPLOYMENT") != "pd-native":
+            print(
+                f"summarize: no pd-native cell of {key[0]} {key[1]} among the cells; "
+                f"{s['run_id']} has no gain",
+                file=sys.stderr,
+            )
+        row = table_row(s, base["metrics"] if base else {})
+        lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines) + "\n"
 
 

@@ -2,8 +2,9 @@
 
 Replays the AgentX agentic-coding traces against a deployed recipe and
 collects what a prefill/decode comparison needs: client-side throughput and
-latency from AgentX, and server-side KV-pool occupancy, running and waiting
-requests and prefix-cache hits from the engines' `/metrics`. Where the
+latency, and server-side KV-pool occupancy, running and waiting requests,
+prefix-cache hits and KV-transfer share from the engines' `/metrics`. AgentX
+produces both: it scrapes the engines' `/metrics` itself (`--server-metrics`). Where the
 [decode-only benchmark](../README.md) fakes the prefill away, this one drives
 the whole deployment, prefill included, with long multi-turn contexts.
 
@@ -33,9 +34,9 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 
 | File | Purpose |
 | --- | --- |
-| [`setup.sh`](setup.sh) | Create the venv, check each dataset's revision against the lock, fill the HF cache with the call AgentX makes, check the tokenizer. The only step that needs network access. |
-| [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight, `agentx profile`, the `/metrics` scraper, the summary. |
-| [`scrape_metrics.sh`](scrape_metrics.sh) | Scrape selected `vllm:*` series from engine `/metrics` once per second into a TSV. |
+| [`setup.sh`](setup.sh) | Create the venv, fill the HF cache with the call AgentX makes, and check the revision a run will read against the lock. The only step that needs network access. |
+| [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight (cached dataset revision included), `agentx profile` with `--server-metrics`, the summary. |
+| [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
 | [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table over cells, with the gain over the native P/D cell of the same hardware and load point. |
 | [`coherence.sh`](coherence.sh) | The fixed prompts of `data/coherence_prompts.jsonl` at temperature 0, one JSON line per answer. |
 | `configs/common.env` | Settings every cell shares (served model name, endpoint, seed, slice duration). |
@@ -52,7 +53,7 @@ recipes. For another recipe, write a config with the same keys.
 Once per volume, with network access:
 
 ```bash
-AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home TOKENIZER=/models/GLM-5.3 \
+AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home \
     tools/benchmarks/agentx/setup.sh
 ```
 
@@ -70,27 +71,30 @@ METRICS_DECODE="http://glm-decode-0-0.glm-decode-0:18303 http://glm-decode-1-0.g
 ```
 
 `URL` is the client endpoint: the prefill/decode proxy, or the Attention or
-`vllm serve` API of a recipe without one. `METRICS_DECODE` lists the decode
-engines (for an AFD decode, the Attention API on port 18000); with data
-parallelism, one API server reports every engine of its instance. A variable
+`vllm serve` API of a recipe without one. `METRICS_PREFILL` and
+`METRICS_DECODE` list the engines AgentX scrapes, and tell the summary which
+role each is; `METRICS_DECODE` lists the decode engines (for an AFD decode, the
+Attention API on port 18000). With data parallelism, one API server reports
+every engine of its instance. AgentX also tries `URL`'s `/metrics`; the proxy
+has none, which AgentX logs once and skips. A variable
 set in the environment wins over `CONFIG`, and `CONFIG` over `common.env`, so
 `CONCURRENCY=64` on the command line runs a config at another load point.
 `BENCHMARK_DURATION` shortens the window (the scenario's minimum is 900 s);
 `DRY_RUN=1` prints the AgentX command.
 
 `run_agentx.sh` stops before starting AgentX when the endpoint does not list
-the served model, a metrics endpoint does not answer, or the cell's directory
-already holds a result. It runs AgentX with `HF_HUB_OFFLINE=1`, so nothing is
-downloaded inside the window, and exits with AgentX's status.
+the served model, a metrics endpoint does not answer, the cached dataset is not
+the locked revision, or the cell's directory already holds a result. It runs
+AgentX with `HF_HUB_OFFLINE=1`, so nothing is downloaded inside the window,
+and exits with AgentX's status.
 
 Results, under `RESULT_DIR/RUN_ID/`:
 
 | File | Content |
 | --- | --- |
-| `run.env` | resolved settings, AgentX version, dataset revision, start and end |
-| `agentx/` | AgentX artifacts: `profile_export_aiperf.json` / `.csv`, timeslices, per-request `profile_export.jsonl` |
+| `run.env` | resolved settings, AgentX version, the dataset revision read, start and end |
+| `agentx/` | AgentX artifacts: `profile_export_aiperf.json` / `.csv`, timeslices, per-request `profile_export.jsonl`, `server_metrics_export.json` / `.csv` |
 | `agentx.log` | client log |
-| `metrics.tsv` | `timestamp role endpoint metric labels value` |
 | `summary.json`, `summary.md` | the cell's numbers |
 
 Across cells:
@@ -106,13 +110,19 @@ python3 tools/benchmarks/agentx/summarize.py --table /artifacts/agentx/gb200-* -
 | Output tok/s, per decode GPU and per total GPU | AgentX `output_token_throughput` over `DECODE_GPUS` and `DECODE_GPUS + PREFILL_GPUS` |
 | Input tok/s per prefill GPU | AgentX `input_token_throughput` over `PREFILL_GPUS` |
 | TTFT, ITL (mean, P50, P95), ISL and OSL means, requests, failures | AgentX |
-| Decode KV pool mean / P95 | `vllm:kv_cache_usage_perc`, mean over decode engines per sample |
-| Effective decode concurrency | `vllm:num_requests_running`, summed over decode engines per sample |
-| Prefill queue: mean, first-third and last-third means | `vllm:num_requests_waiting` over prefill engines; a last third far above the first means prefill is the bottleneck |
+| Decode KV pool mean / P95 | `vllm:kv_cache_usage_perc`, mean over decode engines |
+| Effective decode concurrency mean / P95 | `vllm:num_requests_running`, summed over decode engines |
+| Prefill queue: mean, first-third and last-third means | `vllm:num_requests_waiting` summed over prefill engines; a last third far above the first means prefill is the bottleneck |
 | Prefix-cache hit rate per role | `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries` growth over the window |
+| Decode prompt tokens by KV transfer | `vllm:prompt_tokens_by_source{source="external_kv_transfer"}` over all sources, on the decode engines: near 100% when P/D hands every prompt over |
 
-The scrape is cut to AgentX's measured window. A metric missing from the
-AgentX export is listed as missing in `summary.md`, not estimated.
+The server metrics come from AgentX's `server_metrics_export.json`, which
+covers the measured window only (warmup excluded). Means are over the whole
+window; P95s and the prefill-queue thirds are over the `SLICE_DURATION`
+(30 s) timeslices. A metric or a listed endpoint missing from the AgentX
+exports is listed as missing in `summary.md`, not estimated. With `--table`,
+a cell without a native P/D cell of its hardware and load point among the
+cells, or a second such cell, is reported on stderr.
 
 ## Limitations
 
@@ -121,6 +131,9 @@ AgentX export is listed as missing in `summary.md`, not estimated.
 - The traces include long contexts: the deployment's `--max-model-len` must
   cover `MAX_CONTEXT_LENGTH`, and every engine must hold one such sequence in
   its KV cache.
+- AgentX 1.0.14 workers can start taking requests before their dataset is
+  configured (`'Worker' object has no attribute '_conversation_cache'`); every
+  request of such a run fails. Seen on a small local run; rerun the cell.
 - The client is CPU-heavy at high concurrency; a starved client under-delivers
   load, which shows as effective concurrency far below the configured one with
   an empty decode queue.

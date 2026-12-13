@@ -40,7 +40,7 @@ spec:
             - {name: AFD_REPO, value: "${AFD_REPO}"}
             - {name: AGENTX_VENV, value: /models/.agentx-venv}
             - {name: HF_HOME, value: /models/.hf_home}
-            - {name: TOKENIZER, value: /models/GLM-5.3}
+            - {name: TOKENIZER, value: /models/GLM-5.3}  # run only
             - {name: DATASETS, value: "semianalysis_cc_traces_weka_062126_256k"}
             - {name: CONFIG, value: "${CONFIG}"}
             - {name: URL, value: "${URL}"}
@@ -57,6 +57,6 @@ spec:
             - {name: artifacts, mountPath: /artifacts}
       volumes:
         - name: models
-          persistentVolumeClaim: {claimName: ${MODELS_PVC}}
+          persistentVolumeClaim: {claimName: "${MODELS_PVC}"}
         - name: artifacts
-          persistentVolumeClaim: {claimName: ${ARTIFACTS_PVC}}
+          persistentVolumeClaim: {claimName: "${ARTIFACTS_PVC}"}

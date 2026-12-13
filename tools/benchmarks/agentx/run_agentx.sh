@@ -4,8 +4,8 @@
 #
 # Run one AgentX cell against a deployed recipe: replay the AgentX agentic
 # traces through the client endpoint of the deployment (a prefill/decode proxy, or
-# an Attention / vllm serve endpoint), scrape the engines' /metrics while it
-# runs, and summarize. See tools/benchmarks/agentx/README.md.
+# an Attention / vllm serve endpoint), with AgentX also scraping the engines'
+# /metrics, and summarize. See tools/benchmarks/agentx/README.md.
 #
 # Usage:
 #   CONFIG=tools/benchmarks/agentx/configs/gb200/pd-low.env \
@@ -26,6 +26,8 @@
 #   RANDOM_SEED, ENDPOINT, SLICE_DURATION                         (common.env)
 #   METRICS_PREFILL     prefill engine base URLs, space separated (empty)
 #   METRICS_DECODE      decode / Attention engine base URLs       (empty)
+#                       AgentX scrapes these (--server-metrics) and URL's /metrics
+#   ALLOW_DATASET_DRIFT 1 = run on a cached dataset revision the lock does not name
 #   DECODE_GPUS, PREFILL_GPUS  GPU counts for per-GPU numbers     (CONFIG)
 #   RESULT_DIR          results root                              (/tmp/results/agentx)
 #   RUN_ID              this cell's directory under RESULT_DIR    (<DEPLOYMENT>-<LOAD_POINT>-<time>)
@@ -75,6 +77,8 @@ ARGS=(profile --url "$URL" --endpoint "$ENDPOINT" --model "$SERVED_MODEL_NAME"
       --burst-phase-starts --max-context-length "$MAX_CONTEXT_LENGTH"
       --slice-duration "$SLICE_DURATION" --ui none --output-artifact-dir "$OUT/agentx")
 [[ -n ${BENCHMARK_DURATION:-} ]] && ARGS+=(--benchmark-duration "$BENCHMARK_DURATION")
+read -ra SCRAPED <<< "${METRICS_PREFILL:-} ${METRICS_DECODE:-}"
+((${#SCRAPED[@]})) && ARGS+=(--server-metrics "${SCRAPED[@]}")
 read -ra EXTRA <<< "${EXTRA_ARGS:-}"
 ARGS+=(${EXTRA[@]+"${EXTRA[@]}"})
 
@@ -84,8 +88,9 @@ if [[ -n ${DRY_RUN:-} ]]; then
     exit 0
 fi
 
-# Preflight: the endpoint serves the model, every metrics endpoint answers, and
-# the client works. A cell that cannot be measured must not start.
+# Preflight: the endpoint serves the model, every metrics endpoint answers, the
+# client works, and the cached dataset is the locked revision. A cell that
+# cannot be measured must not start.
 command -v "$AGENTX" > /dev/null || die "$AGENTX not found; run setup.sh or set AGENTX_VENV"
 curl -sf -m 10 "$URL/v1/models" | grep -q "\"$SERVED_MODEL_NAME\"" \
     || die "$URL/v1/models does not list $SERVED_MODEL_NAME"
@@ -93,12 +98,23 @@ for url in ${METRICS_PREFILL:-} ${METRICS_DECODE:-}; do
     curl -sf -m 10 -o /dev/null "${url%/}/metrics" || die "${url%/}/metrics does not answer"
 done
 [[ -e $OUT/agentx ]] && die "$OUT/agentx exists; pick a new RUN_ID"
-mkdir -p "$OUT"
 
 lock_field() {  # lock_field DATASET FIELD: a field of data/datasets.lock
     awk -v d="$1" -v f="$2" '$1 == d { for (i = 2; i <= NF; i++) { split($i, kv, "="); if (kv[1] == f) print kv[2] } }' \
         "$HERE/data/datasets.lock"
 }
+# The dataset and tokenizer come from the cache setup.sh filled, so nothing is
+# downloaded inside the measured window.
+export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} HF_DATASETS_OFFLINE=${HF_DATASETS_OFFLINE:-1}
+DATASET_REPO=$(lock_field "$DATASET" repo)
+[[ -n $DATASET_REPO ]] || die "$DATASET is not in data/datasets.lock"
+DATASET_REVISION=$("$PYTHON" "$HERE/dataset_revision.py" "$DATASET_REPO") \
+    || die "$PYTHON cannot load $DATASET_REPO offline from ${HF_HOME:-the default HF_HOME}; run setup.sh, or set AGENTX_VENV"
+if [[ $DATASET_REVISION != "$(lock_field "$DATASET" revision)" ]]; then
+    [[ ${ALLOW_DATASET_DRIFT:-} == 1 ]] || die "cached $DATASET_REPO is $DATASET_REVISION, the lock says $(lock_field "$DATASET" revision)"
+    echo "run_agentx: WARNING cached $DATASET_REPO is $DATASET_REVISION, not the locked revision" >&2
+fi
+mkdir -p "$OUT"
 {
     for key in URL TOKENIZER SERVED_MODEL_NAME DATASET CONCURRENCY MAX_CONTEXT_LENGTH \
                BENCHMARK_DURATION RANDOM_SEED ENDPOINT SLICE_DURATION DEPLOYMENT LOAD_POINT \
@@ -106,31 +122,14 @@ lock_field() {  # lock_field DATASET FIELD: a field of data/datasets.lock
         echo "$key=${!key:-}"
     done
     echo "AGENTX_VERSION=$("$AGENTX" --version 2>&1 | tail -1)"
-    echo "DATASET_REPO=$(lock_field "$DATASET" repo)"
-    echo "DATASET_REVISION=$(lock_field "$DATASET" revision)"
+    echo "DATASET_REPO=$DATASET_REPO"
+    echo "DATASET_REVISION=$DATASET_REVISION"
     echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$OUT/run.env"
 
-SCRAPER=''
-if [[ -n ${METRICS_PREFILL:-}${METRICS_DECODE:-} ]]; then
-    METRICS_PREFILL=${METRICS_PREFILL:-} METRICS_DECODE=${METRICS_DECODE:-} \
-        "$HERE/scrape_metrics.sh" "$OUT/metrics.tsv" &
-    SCRAPER=$!
-fi
-trap '[[ -z $SCRAPER ]] || kill "$SCRAPER" 2> /dev/null' EXIT
-
-# The dataset and tokenizer come from the cache setup.sh filled, so nothing is
-# downloaded inside the measured window.
 rc=0
-HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} HF_DATASETS_OFFLINE=${HF_DATASETS_OFFLINE:-1} \
-    "$AGENTX" "${ARGS[@]}" 2>&1 | tee "$OUT/agentx.log" || rc=${PIPESTATUS[0]}
+"$AGENTX" "${ARGS[@]}" 2>&1 | tee "$OUT/agentx.log" || rc=${PIPESTATUS[0]}
 echo "FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$OUT/run.env"
 echo "AGENTX_EXIT=$rc" >> "$OUT/run.env"
-
-if [[ -n $SCRAPER ]]; then
-    kill "$SCRAPER" 2> /dev/null || true
-    wait "$SCRAPER" 2> /dev/null || true
-    SCRAPER=''
-fi
 "$PYTHON" "$HERE/summarize.py" "$OUT" || echo "run_agentx: summarize.py failed; the raw results are in $OUT" >&2
 exit "$rc"
