@@ -1316,6 +1316,32 @@ async def reset_prefix_cache(request: Request):
     return Response(status_code=200)
 
 
+@app.get("/v1/models")
+async def list_models():
+    """Forward the OpenAI model listing to the first decode instance that answers.
+
+    OpenAI clients and benchmark preflights query /v1/models on the endpoint
+    they drive; prefill and decode serve the same model name.
+    """
+    runtime = get_runtime()
+    await runtime.sync_clients()
+    snapshot = runtime.scheduler.get_snapshot()
+    for server in snapshot["decode_instances"]:
+        base_url = build_server_url(server["host"], server["port"])
+        try:
+            client = await runtime.get_client(
+                ServerRole.DECODE, server_key(server["host"], server["port"])
+            )
+            resp = await client.get(f"{base_url}/v1/models")
+            resp.raise_for_status()
+            return JSONResponse(content=resp.json())
+        except Exception as e:
+            logger.error("/v1/models failed for %s: %s", base_url, e)
+    return JSONResponse(
+        status_code=503, content={"error": "no decode instance answered"}
+    )
+
+
 @app.get("/healthcheck")
 async def healthcheck():
     return get_runtime().scheduler.healthcheck()
