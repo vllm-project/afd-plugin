@@ -1,0 +1,62 @@
+# AgentX client Job (CPU only). Render with envsubst, e.g.
+#   NAME=agentx-gb200-pd-low IMAGE=vllm/vllm-openai:v0.34.0 AFD_REPO=/models/afd-plugin \
+#   MODELS_PVC=<weights pvc> ARTIFACTS_PVC=<artifacts pvc> AGENTX_STEP=run \
+#   CONFIG=configs/gb200/pd-low.env URL=http://glm-proxy:18305 \
+#   METRICS_PREFILL="..." METRICS_DECODE="..." RUN_ID=gb200-pd-low \
+#     envsubst < agentx-job.yaml | kubectl apply -f -
+# The script uses Kubernetes $(VAR) expansion, which envsubst leaves alone.
+# AGENTX_STEP=setup prepares the venv and the dataset cache once (needs network);
+# AGENTX_STEP=run runs one cell offline. The client must run in the cluster so no
+# port-forward sits on the measured path. Keep it off the GPU nodes' CPUs if the
+# cluster allows (a starved client under-delivers load).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${NAME}
+  labels: {app: glm53-agentx}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app: glm53-agentx}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: agentx
+          image: ${IMAGE}
+          workingDir: /work
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              cd "$(AFD_REPO)"
+              if [[ "$(AGENTX_STEP)" == setup ]]; then
+                exec bash tools/benchmarks/agentx/setup.sh
+              fi
+              CONFIG="tools/benchmarks/agentx/$(CONFIG)" exec bash tools/benchmarks/agentx/run_agentx.sh
+          env:
+            - {name: AGENTX_STEP, value: "${AGENTX_STEP}"}
+            - {name: AFD_REPO, value: "${AFD_REPO}"}
+            - {name: AGENTX_VENV, value: /models/.agentx-venv}
+            - {name: HF_HOME, value: /models/.hf_home}
+            - {name: TOKENIZER, value: /models/GLM-5.3}
+            - {name: DATASETS, value: "semianalysis_cc_traces_weka_062126_256k"}
+            - {name: CONFIG, value: "${CONFIG}"}
+            - {name: URL, value: "${URL}"}
+            - {name: RUN_ID, value: "${RUN_ID}"}
+            - {name: RESULT_DIR, value: /artifacts/agentx}
+            - {name: METRICS_PREFILL, value: "${METRICS_PREFILL}"}
+            - {name: METRICS_DECODE, value: "${METRICS_DECODE}"}
+            - {name: OPENBLAS_NUM_THREADS, value: "1"}
+          resources:
+            requests: {cpu: "16", memory: 64Gi}
+            limits: {memory: 128Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: artifacts, mountPath: /artifacts}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: ${MODELS_PVC}}
+        - name: artifacts
+          persistentVolumeClaim: {claimName: ${ARTIFACTS_PVC}}

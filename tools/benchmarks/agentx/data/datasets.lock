@@ -1,0 +1,6 @@
+# AgentX public dataset name, then its HF dataset, pinned revision and size.
+# setup.sh refuses a dataset whose current revision differs (ALLOW_DATASET_DRIFT=1
+# overrides). Stats: 393 traces each; the full set has 98,827 requests (mean
+# input ~219K tokens, max ~990K), the 256k set 68,266 (mean input ~101K).
+semianalysis_cc_traces_weka_062126 repo=semianalysisai/cc-traces-weka-062126 revision=23f152f6f0f9399a85901b89a6458def0ef16729 bytes=1847151435 license=apache-2.0
+semianalysis_cc_traces_weka_062126_256k repo=semianalysisai/cc-traces-weka-062126-256k revision=8fecd2fc56694469f758f0afbbb6335ad3043740 bytes=568864747 license=apache-2.0

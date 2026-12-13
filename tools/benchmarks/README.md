@@ -7,6 +7,9 @@ throughput and latency at a chosen input length without prefill work.
   `AFDDecodeBenchConnector`.
 - `request_generator.sh` wraps `vllm bench serve` to drive load against the
   server.
+- [`agentx/`](agentx/README.md) replays the AgentX agentic-coding traces
+  against a whole deployment, prefill included, and scrapes the engines'
+  `/metrics` while it runs.
 
 ## How it works
 
