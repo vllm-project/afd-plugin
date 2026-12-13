@@ -54,9 +54,11 @@ recipes; for another recipe or hardware, add a file with the same keys.
   24 / 96. AFD's gain depends on load (latency-bound at low concurrency,
   batch-bound at high), so one point would hide it. The asymmetry between
   native and AFD at a load point is the reference's; keep it and report it.
-- **Hardware.** GB200 runs 16 prefill + 16 decode GPUs, H100 32 + 32 (the
-  FP8 weights need more 80 GB GPUs). Only the GPU counts differ, which is why
-  the per-GPU numbers and the baselines are per hardware.
+- **Hardware.** One prefill and one decode instance: GB200 runs 8 prefill +
+  8 decode GPUs (DP8 over 2 trays each), H100 32 + 32 (the FP8 weights need
+  more 80 GB GPUs). Only the GPU counts differ, which is why the per-GPU
+  numbers and the baselines are per hardware. The AFD recipe's default GB200
+  decode is 16 GPUs; set `DECODE_GPUS=16` for it.
 - **Scaled point.** The reference measured 8 decode GPUs. `SCALED=1`
   multiplies `CONCURRENCY` by the hardware's `CONCURRENCY_SCALE` (decode GPUs
   over 8) and names the load point `<point>-scaled`. Run it only after the
@@ -80,8 +82,8 @@ CONFIG=tools/benchmarks/agentx/configs/pd-low.env HW=gb200 \
 AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home \
 URL=http://glm-proxy:18305 TOKENIZER=/models/GLM-5.3 \
 RESULT_DIR=/artifacts/agentx RUN_ID=gb200-pd-low \
-METRICS_PREFILL="http://glm-prefill-0-0.glm-prefill-0:18301 http://glm-prefill-1-0.glm-prefill-1:18301" \
-METRICS_DECODE="http://glm-decode-0-0.glm-decode-0:18303 http://glm-decode-1-0.glm-decode-1:18303" \
+METRICS_PREFILL="http://glm-prefill-0-0.glm-prefill-0:18301" \
+METRICS_DECODE="http://glm-decode-0-0.glm-decode-0:18303" \
     tools/benchmarks/agentx/run_agentx.sh
 ```
 
