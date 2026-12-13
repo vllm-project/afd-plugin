@@ -1,3 +1,0 @@
-{"id": "capital", "messages": [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}]}
-{"id": "arithmetic", "messages": [{"role": "user", "content": "A train travels 180 km in 2 hours and then 120 km in 1.5 hours. What is its average speed for the whole trip in km/h? Show the calculation briefly."}]}
-{"id": "code", "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively. Only the code."}]}

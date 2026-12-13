@@ -38,7 +38,6 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 | [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight (cached dataset revision included), `agentx profile` with `--server-metrics`, the summary. |
 | [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
 | [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table over cells, with the gain over the native P/D cell of the same hardware and load point. |
-| [`coherence.sh`](coherence.sh) | The fixed prompts of `data/coherence_prompts.jsonl` at temperature 0, one JSON line per answer. |
 | `configs/common.env` | Settings every cell shares: served model name, endpoint, seed, dataset, maximum context, slice duration. |
 | `configs/<deployment>-<load>.env` | Load config (`CONFIG`): deployment, load point, client concurrency. |
 | `configs/hw/<hw>.env` | Hardware config (`HW`): decode and prefill GPU counts, the scaled-point factor. |
