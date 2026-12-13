@@ -8,7 +8,7 @@ import asyncio
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tests.e2e.case import JsonValue
@@ -19,6 +19,11 @@ from tests.e2e.models.deepseek_v4_flash.config import (
     DSV4_PROMPT_SECOND_OPERAND,
     DSV4_REQUEST_TIMEOUT_S,
 )
+
+COMPLETIONS_FILE = "completions.json"
+# A finished run of the native control whose token logprobs a comparing case
+# checks its own against; see CompletionTask.logprob_tolerance.
+NATIVE_REFERENCE_ENV = "AFD_GPU_DSV4_E2E_NATIVE_REFERENCE"
 
 
 def evaluate_completions(
@@ -34,6 +39,7 @@ def evaluate_completions(
     timeout_s: float = DSV4_REQUEST_TIMEOUT_S,
     first_operand: int = DSV4_PROMPT_FIRST_OPERAND,
     second_operand: int = DSV4_PROMPT_SECOND_OPERAND,
+    top_logprobs: int = 0,
 ) -> None:
     """Run one batch of ten concurrent requests and check every response.
 
@@ -47,7 +53,9 @@ def evaluate_completions(
     shape with different operands, so reusing stale Hash-router IDs cannot be
     hidden by sending the same request again. Repeating the requested answer
     exercises live decode after the answer's first token, rather than only
-    checking a one-token answer computed by the eager prefill.
+    checking a one-token answer computed by the eager prefill. A positive
+    ``top_logprobs`` also records that many candidate logprobs per generated
+    token, for ``mean_logprob_gap``.
     """
     # Case declarations are imported during collection; load the client only
     # when the runner executes this task.
@@ -82,6 +90,11 @@ def evaluate_completions(
                     "temperature": 0.0,
                     "max_tokens": max_tokens,
                     "chat_template_kwargs": {"thinking": False},
+                    **(
+                        {"logprobs": True, "top_logprobs": top_logprobs}
+                        if top_logprobs
+                        else {}
+                    ),
                 },
             )
             item["status_code"] = response.status_code
@@ -135,6 +148,39 @@ def evaluate_completions(
     print(f"Concurrent completions: {len(results)}/{num_requests} passed")
 
 
+def mean_logprob_gap(reference: Path, target: Path) -> float:
+    """Mean logprob difference between two runs of the same requests.
+
+    Both runs passed the exact-answer check, so they generated the same text.
+    Each generated token carries its top candidates; the mean is taken over
+    every candidate that both runs list at the same position. It is a mean,
+    not a maximum, because a single unlikely candidate already differs by
+    several units between two native runs.
+    """
+    gaps: list[float] = []
+    for old, new in zip(
+        json.loads(reference.read_text()), json.loads(target.read_text()), strict=True
+    ):
+        old_tokens = old["response"]["choices"][0]["logprobs"]["content"]
+        new_tokens = new["response"]["choices"][0]["logprobs"]["content"]
+        if [item["token"] for item in old_tokens] != [
+            item["token"] for item in new_tokens
+        ]:
+            raise RuntimeError(
+                f"Request {new['index']}: generated tokens differ from the reference"
+            )
+        for old_token, new_token in zip(old_tokens, new_tokens, strict=True):
+            candidates = {
+                item["token"]: item["logprob"] for item in old_token["top_logprobs"]
+            }
+            gaps.extend(
+                abs(item["logprob"] - candidates[item["token"]])
+                for item in new_token["top_logprobs"]
+                if item["token"] in candidates
+            )
+    return sum(gaps) / len(gaps)
+
+
 @dataclass(frozen=True)
 class CompletionTask:
     """The model's concurrent answer/plumbing contract, with recorded workload."""
@@ -147,11 +193,24 @@ class CompletionTask:
     timeout_s: float = DSV4_REQUEST_TIMEOUT_S
     first_operand: int = DSV4_PROMPT_FIRST_OPERAND
     second_operand: int = DSV4_PROMPT_SECOND_OPERAND
+    top_logprobs: int = 0
+    # Largest allowed mean logprob gap to the native control's run of this
+    # phase, which NATIVE_REFERENCE_ENV names. None: no comparison.
+    logprob_tolerance: float | None = None
+    native_reference: str | None = None
 
     def resolve(
         self, environment: Mapping[str, str]
     ) -> tuple[CompletionTask, tuple[str, ...]]:
-        return self, ()
+        if self.logprob_tolerance is None:
+            return self, ()
+        reference = environment.get(NATIVE_REFERENCE_ENV)
+        if reference is None:
+            return self, (
+                f"{NATIVE_REFERENCE_ENV} is unset: token logprobs are not "
+                "compared with the native control",
+            )
+        return replace(self, native_reference=reference), ()
 
     def execute(
         self, *, base_url: str, model_name: str, checkpoint: str, output_path: Path
@@ -159,7 +218,7 @@ class CompletionTask:
         evaluate_completions(
             url=f"{base_url}/v1/chat/completions",
             model=model_name,
-            output_path=output_path / "completions.json",
+            output_path=output_path / COMPLETIONS_FILE,
             check_answer=self.check_answer,
             answer_repetitions=self.answer_repetitions,
             first_request_index=self.first_request_index,
@@ -168,8 +227,25 @@ class CompletionTask:
             timeout_s=self.timeout_s,
             first_operand=self.first_operand,
             second_operand=self.second_operand,
+            top_logprobs=self.top_logprobs,
         )
-        return {"request_count": self.num_requests, "answer_checked": self.check_answer}
+        result: dict[str, JsonValue] = {
+            "request_count": self.num_requests,
+            "answer_checked": self.check_answer,
+        }
+        if self.native_reference is not None and self.logprob_tolerance is not None:
+            # The control ran this phase under the same name.
+            gap = mean_logprob_gap(
+                Path(self.native_reference) / output_path.name / COMPLETIONS_FILE,
+                output_path / COMPLETIONS_FILE,
+            )
+            if gap > self.logprob_tolerance:
+                raise RuntimeError(
+                    "token logprobs differ from the native control by "
+                    f"{gap:.3f} on average, above {self.logprob_tolerance}"
+                )
+            result["mean_logprob_gap"] = gap
+        return result
 
 
 def validate_response(result: dict, *, check_answer: bool = True) -> None:

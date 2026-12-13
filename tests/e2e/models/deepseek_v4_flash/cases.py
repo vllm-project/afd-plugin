@@ -25,6 +25,7 @@ from tests.e2e.case import (
     CaseEnvironment,
     DboConfig,
     Deployment,
+    FfnService,
     Gsm8kSettings,
     Gsm8kTask,
     HashInputCheck,
@@ -38,6 +39,8 @@ from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 
 GPU_BASIC_IDS = gpu_config.DSV4_GPU_BASIC_SCENARIOS
 GPU_DBO_IDS = gpu_config.DSV4_GPU_DBO_SCENARIOS
+GPU_DEEPEP_M2N_IDS = gpu_config.DSV4_GPU_DEEPEP_M2N_SCENARIOS
+GPU_NATIVE_REFERENCE_ID = gpu_config.DSV4_GPU_NATIVE_REFERENCE_SCENARIO
 NPU_ASYNC_IDS = (
     config.DSV4_ASYNC_CAM_SCENARIO,
     config.DSV4_ASYNC_CAM_MEGA_SCENARIO,
@@ -104,6 +107,7 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
     max_num_seqs = _budget(args.common_vllm_arg, "--max-num-seqs")
     max_num_batched_tokens = _budget(args.common_vllm_arg, "--max-num-batched-tokens")
     execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
+    deepep_m2n = case_id in GPU_DEEPEP_M2N_IDS
     roles = ("baseline",) if baseline else ("attention", "ffn")
     checks = (
         (Mrv2Check(roles, graph=graph, dbo=dbo),)
@@ -112,9 +116,12 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
     )
     phases = []
     for index, name in enumerate(gpu_config.DSV4_GPU_HASH_WINDOWS):
+        # Over DeepEP M2N the FFN gets routes, not token IDs, so there is no
+        # A/F Hash input to pair; the comparison with the native control
+        # covers the Hash layers instead.
         hash_checks = (
             ()
-            if baseline
+            if baseline or deepep_m2n
             else (
                 HashInputCheck(
                     graph=graph,
@@ -131,6 +138,12 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
                 CompletionTask(
                     first_request_index=index * config.DSV4_CONCURRENT_REQUESTS,
                     answer_repetitions=gpu_config.DSV4_GPU_ANSWER_REPETITIONS,
+                    top_logprobs=gpu_config.DSV4_GPU_TOP_LOGPROBS
+                    if case_id in gpu_config.DSV4_GPU_LOGPROB_SCENARIOS
+                    else 0,
+                    logprob_tolerance=gpu_config.DSV4_GPU_LOGPROB_TOLERANCE
+                    if deepep_m2n
+                    else None,
                 ),
                 (*checks, *hash_checks),
             )
@@ -156,8 +169,22 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
         deployment=Deployment(
             backend="gpu",
             attention=Role(attention_ranks, execution=execution),
-            ffn=None if baseline else Role(ffn_ranks, execution=execution),
-            connector=None if baseline else "P2pNcclAFDConnector",
+            ffn=None
+            if baseline
+            else Role(
+                ffn_ranks,
+                execution=execution,
+                vllm_args=gpu_config.DSV4_GPU_DEEPEP_M2N_FFN_ARGS if deepep_m2n else (),
+            ),
+            connector=None
+            if baseline
+            else "DeepEPM2NAFDConnector"
+            if deepep_m2n
+            else "P2pNcclAFDConnector",
+            compute_gate_on_attention=deepep_m2n,
+            ffn_service=FfnService(gpu_config.DSV4_GPU_FFN_SERVICE_BACKEND)
+            if deepep_m2n
+            else None,
             dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
             cudagraph_capture_size=gpu_config.DSV4_GPU_CAPTURE_SIZE if graph else None,
             max_num_seqs=max_num_seqs,
@@ -274,6 +301,14 @@ if __name__ == "__main__":
 
     raise SystemExit(
         case_main(
-            build_case, (*GPU_BASIC_IDS, *GPU_DBO_IDS, *NPU_ASYNC_IDS, *NPU_SYNC_IDS)
+            build_case,
+            (
+                *GPU_BASIC_IDS,
+                *GPU_DBO_IDS,
+                GPU_NATIVE_REFERENCE_ID,
+                *GPU_DEEPEP_M2N_IDS,
+                *NPU_ASYNC_IDS,
+                *NPU_SYNC_IDS,
+            ),
         )
     )
