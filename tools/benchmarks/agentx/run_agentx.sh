@@ -8,29 +8,31 @@
 # /metrics, and summarize. See tools/benchmarks/agentx/README.md.
 #
 # Usage:
-#   CONFIG=tools/benchmarks/agentx/configs/gb200/pd-low.env \
+#   CONFIG=tools/benchmarks/agentx/configs/pd-low.env HW=gb200 \
 #   URL=http://proxy:18305 TOKENIZER=/models/GLM-5.3 \
 #   METRICS_PREFILL="http://p0:18301" METRICS_DECODE="http://d0:18303" \
 #       tools/benchmarks/agentx/run_agentx.sh
 #
 # Variables (a variable set in the environment wins over CONFIG, CONFIG over
-# configs/common.env):
-#   CONFIG              cell config (KEY=value lines)             (none)
+# configs/hw/$HW.env, and that over configs/common.env):
+#   CONFIG              load config: deployment, load point, concurrency (none)
+#   HW                  hardware config configs/hw/$HW.env: GPU counts (none)
+#   SCALED              1 = CONCURRENCY x CONCURRENCY_SCALE, load point <point>-scaled
 #   URL                 client endpoint base URL                  (required)
 #   TOKENIZER           tokenizer dir or HF id; the weights dir   (required)
 #   SERVED_MODEL_NAME   model name clients send                   (common.env)
-#   DATASET             AgentX public dataset name                (required)
-#   CONCURRENCY         AgentX session concurrency                (required)
-#   MAX_CONTEXT_LENGTH  drop traces whose recorded peak exceeds it (required)
+#   DATASET             AgentX public dataset name                (common.env)
+#   CONCURRENCY         AgentX session concurrency                (CONFIG)
+#   MAX_CONTEXT_LENGTH  drop traces whose recorded peak exceeds it (common.env)
 #   BENCHMARK_DURATION  submission window in s (scenario: 3600)   (unset)
 #   RANDOM_SEED, ENDPOINT, SLICE_DURATION                         (common.env)
 #   METRICS_PREFILL     prefill engine base URLs, space separated (empty)
 #   METRICS_DECODE      decode / Attention engine base URLs       (empty)
 #                       AgentX scrapes these (--server-metrics) and URL's /metrics
 #   ALLOW_DATASET_DRIFT 1 = run on a cached dataset revision the lock does not name
-#   DECODE_GPUS, PREFILL_GPUS  GPU counts for per-GPU numbers     (CONFIG)
+#   DECODE_GPUS, PREFILL_GPUS, CONCURRENCY_SCALE                  (hw/$HW.env)
 #   RESULT_DIR          results root                              (/tmp/results/agentx)
-#   RUN_ID              this cell's directory under RESULT_DIR    (<DEPLOYMENT>-<LOAD_POINT>-<time>)
+#   RUN_ID              this cell's directory under RESULT_DIR    (<HW>-<DEPLOYMENT>-<LOAD_POINT>-<time>)
 #   AGENTX_VENV         venv made by setup.sh                     (empty: agentx on PATH)
 #   HF_HOME             HF cache that setup.sh filled             (inherited)
 #   EXTRA_ARGS          extra `agentx profile` arguments          (empty)
@@ -57,6 +59,14 @@ load_config() {
 }
 
 [[ -n ${CONFIG:-} ]] && load_config "$CONFIG"
+if [[ -n ${HW:-} ]]; then
+    if [[ ! -f $HERE/configs/hw/$HW.env ]]; then
+        known=("$HERE"/configs/hw/*.env)
+        known=("${known[@]##*/}")
+        die "no configs/hw/$HW.env; HW is one of: ${known[*]%.env}"
+    fi
+    load_config "$HERE/configs/hw/$HW.env"
+fi
 load_config "$HERE/configs/common.env"
 
 URL=${URL:?set URL to the client endpoint of the deployment, e.g. http://proxy:18305}
@@ -64,9 +74,17 @@ URL=${URL%/}
 TOKENIZER=${TOKENIZER:?set TOKENIZER to the served checkpoint directory}
 DATASET=${DATASET:?set DATASET or CONFIG}
 CONCURRENCY=${CONCURRENCY:?set CONCURRENCY or CONFIG}
+[[ $CONCURRENCY =~ ^[1-9][0-9]*$ ]] || die "CONCURRENCY must be a positive whole number, got '$CONCURRENCY'"
 MAX_CONTEXT_LENGTH=${MAX_CONTEXT_LENGTH:?set MAX_CONTEXT_LENGTH or CONFIG}
+# The scaled point: the reference's concurrency per decode GPU on this
+# hardware. Run it only after the unscaled point of the same cell, and only if
+# that left the decode KV pool below 50% at P95.
+if [[ ${SCALED:-} == 1 ]]; then
+    [[ ${CONCURRENCY_SCALE:-} =~ ^[1-9][0-9]*$ ]] || die "SCALED=1 needs CONCURRENCY_SCALE (set HW, or set it)"
+    CONCURRENCY=$((CONCURRENCY * CONCURRENCY_SCALE)) LOAD_POINT=${LOAD_POINT:-c}-scaled
+fi
 RESULT_DIR=${RESULT_DIR:-/tmp/results/agentx}
-RUN_ID=${RUN_ID:-${DEPLOYMENT:-run}-${LOAD_POINT:-c$CONCURRENCY}-$(date +%Y%m%d-%H%M%S)}
+RUN_ID=${RUN_ID:-${HW:+$HW-}${DEPLOYMENT:-run}-${LOAD_POINT:-c$CONCURRENCY}-$(date +%Y%m%d-%H%M%S)}
 OUT=$RESULT_DIR/$RUN_ID
 AGENTX=${AGENTX:-${AGENTX_VENV:+$AGENTX_VENV/bin/}agentx}
 PYTHON=${PYTHON:-${AGENTX_VENV:+$AGENTX_VENV/bin/}python3}
@@ -118,7 +136,8 @@ mkdir -p "$OUT"
 {
     for key in URL TOKENIZER SERVED_MODEL_NAME DATASET CONCURRENCY MAX_CONTEXT_LENGTH \
                BENCHMARK_DURATION RANDOM_SEED ENDPOINT SLICE_DURATION DEPLOYMENT LOAD_POINT \
-               HW DECODE_GPUS PREFILL_GPUS METRICS_PREFILL METRICS_DECODE EXTRA_ARGS; do
+               HW DECODE_GPUS PREFILL_GPUS SCALED CONCURRENCY_SCALE METRICS_PREFILL METRICS_DECODE \
+               EXTRA_ARGS; do
         echo "$key=${!key:-}"
     done
     echo "AGENTX_VERSION=$("$AGENTX" --version 2>&1 | tail -1)"

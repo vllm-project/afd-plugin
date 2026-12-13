@@ -39,14 +39,30 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 | [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
 | [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table over cells, with the gain over the native P/D cell of the same hardware and load point. |
 | [`coherence.sh`](coherence.sh) | The fixed prompts of `data/coherence_prompts.jsonl` at temperature 0, one JSON line per answer. |
-| `configs/common.env` | Settings every cell shares (served model name, endpoint, seed, slice duration). |
-| `configs/<hw>/<deployment>-<load>.env` | One cell: deployment, load point, concurrency, dataset, maximum context, decode and prefill GPU counts. |
+| `configs/common.env` | Settings every cell shares: served model name, endpoint, seed, dataset, maximum context, slice duration. |
+| `configs/<deployment>-<load>.env` | Load config (`CONFIG`): deployment, load point, client concurrency. |
+| `configs/hw/<hw>.env` | Hardware config (`HW`): decode and prefill GPU counts, the scaled-point factor. |
 | [`k8s/agentx-job.yaml`](k8s/agentx-job.yaml) | Client Job template (`AGENTX_STEP=setup` or `run`). |
 
-The configs carry the GLM-5.3 FP8 prefill/decode profiles of the
+A cell is one load config on one hardware config: `CONFIG=configs/pd-low.env
+HW=gb200`. The configs carry the GLM-5.3 FP8 prefill/decode profiles of the
 [native](../../../recipe/gpu/baseline/glm_5_3/prefill_decode_disaggregation/README.md)
 and [AFD](../../../recipe/gpu/DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md)
-recipes. For another recipe, write a config with the same keys.
+recipes; for another recipe or hardware, add a file with the same keys.
+
+- **Load points.** `low` and `high` are the client concurrencies of the SGLang
+  reference's Balanced and HT rows, per deployment: native 32 / 64, AFD
+  24 / 96. AFD's gain depends on load (latency-bound at low concurrency,
+  batch-bound at high), so one point would hide it. The asymmetry between
+  native and AFD at a load point is the reference's; keep it and report it.
+- **Hardware.** GB200 runs 16 prefill + 16 decode GPUs, H100 32 + 32 (the
+  FP8 weights need more 80 GB GPUs). Only the GPU counts differ, which is why
+  the per-GPU numbers and the baselines are per hardware.
+- **Scaled point.** The reference measured 8 decode GPUs. `SCALED=1`
+  multiplies `CONCURRENCY` by the hardware's `CONCURRENCY_SCALE` (decode GPUs
+  over 8) and names the load point `<point>-scaled`. Run it only after the
+  unscaled point of the same cell, and only if that left the decode KV pool
+  below 50% at P95.
 
 ## Running
 
@@ -61,7 +77,7 @@ Then one cell per fresh deployment (cold caches), from a pod that reaches the
 deployment's client endpoint and its engines:
 
 ```bash
-CONFIG=tools/benchmarks/agentx/configs/gb200/pd-low.env \
+CONFIG=tools/benchmarks/agentx/configs/pd-low.env HW=gb200 \
 AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home \
 URL=http://glm-proxy:18305 TOKENIZER=/models/GLM-5.3 \
 RESULT_DIR=/artifacts/agentx RUN_ID=gb200-pd-low \
@@ -77,8 +93,9 @@ role each is; `METRICS_DECODE` lists the decode engines (for an AFD decode, the
 Attention API on port 18000). With data parallelism, one API server reports
 every engine of its instance. AgentX also tries `URL`'s `/metrics`; the proxy
 has none, which AgentX logs once and skips. A variable
-set in the environment wins over `CONFIG`, and `CONFIG` over `common.env`, so
-`CONCURRENCY=64` on the command line runs a config at another load point.
+set in the environment wins over `CONFIG`, `CONFIG` over `hw/$HW.env`, and
+that over `common.env`, so `CONCURRENCY=64` on the command line runs a config
+at another load point.
 `BENCHMARK_DURATION` shortens the window (the scenario's minimum is 900 s);
 `DRY_RUN=1` prints the AgentX command.
 
