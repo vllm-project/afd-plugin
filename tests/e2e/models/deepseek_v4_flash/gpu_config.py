@@ -38,10 +38,15 @@ DSV4_GPU_DEEPEP_M2N_FFN_ARGS = ("--moe-backend", "marlin")
 # DP2/EP2 controls below hold about 77 GiB of weights per GPU.
 DSV4_GPU_NATIVE_REFERENCE_SCENARIO = "baseline-dsv4-flash-eager-dp4"
 DSV4_GPU_TOP_LOGPROBS = 20
-# Largest mean logprob gap to the native control over those candidates. On
-# H100, two native runs and correct AFD runs are 0.6 to 0.7 apart. One Hash
-# layer routed with another token's routes is 1.2 apart; all three, or top-k
-# weights without the routed scale, are 2.2 or more apart.
+# Limits against the native control over those candidates: the smallest share
+# of the control's candidates that a case must list too, and the largest mean
+# logprob gap over the shared ones. Set on H100 from five native runs and
+# eleven correct AFD runs: native against native shares 0.86 to 0.89 at 0.58
+# to 0.68 apart, AFD against native 0.86 to 0.90 at 0.55 to 0.72. One Hash
+# layer routed with another token's routes shares 0.82 at 1.2 apart; all
+# three, or top-k weights without the routed scale, share 0.76 or less at 2.2
+# or more apart.
+DSV4_GPU_CANDIDATE_OVERLAP = 0.84
 DSV4_GPU_LOGPROB_TOLERANCE = 1.0
 
 # (native baseline, full-decode graph, DBO, Attention ranks, FFN ranks).

@@ -212,11 +212,14 @@ with the gate on Attention and the FFN on the
 `--moe-backend marlin`. It needs four SM90+ GPUs and `afdEP-comm`. The FFN
 receives routes, not token IDs, so these cases have no Hash input check.
 Instead, the entry first runs the native control
-`baseline-dsv4-flash-eager-dp4`, and each case's token logprobs in the two
-concurrent rounds must match the control's: over the top 20 candidates of
-every generated token, the mean gap must stay within 1.0. On H100, two
-native runs are 0.6 to 0.7 apart, and one Hash layer routed with another
-token's routes is 1.2 apart. The control runs DP4/EP4 to fit 80 GB
+`baseline-dsv4-flash-eager-dp4`, and each case's two concurrent rounds are
+compared with the control's over the top 20 candidates of every generated
+token. On average a case must list at least 0.84 of the control's
+candidates, and the logprob gap over the candidates both list must stay
+within 1.0; a candidate only one run lists counts against the first limit
+alone. On H100, native and correct AFD runs share 0.86 to 0.90 of the
+candidates at 0.55 to 0.72 apart, and one Hash layer routed with another
+token's routes shares 0.82 at 1.2 apart. The control runs DP4/EP4 to fit 80 GB
 GPUs; the DP2/EP2 baselines hold about 77 GiB of weights per GPU. To run one
 case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
 output path of a finished control run; without it the case is a debug run.

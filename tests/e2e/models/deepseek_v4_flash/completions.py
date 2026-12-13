@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -55,7 +56,7 @@ def evaluate_completions(
     exercises live decode after the answer's first token, rather than only
     checking a one-token answer computed by the eager prefill. A positive
     ``top_logprobs`` also records that many candidate logprobs per generated
-    token, for ``mean_logprob_gap``.
+    token, for ``logprob_parity``.
     """
     # Case declarations are imported during collection; load the client only
     # when the runner executes this task.
@@ -148,15 +149,19 @@ def evaluate_completions(
     print(f"Concurrent completions: {len(results)}/{num_requests} passed")
 
 
-def mean_logprob_gap(reference: Path, target: Path) -> float:
-    """Mean logprob difference between two runs of the same requests.
+def logprob_parity(reference: Path, target: Path) -> tuple[float, float]:
+    """Candidate overlap and mean logprob gap of two runs of the same requests.
 
     Both runs passed the exact-answer check, so they generated the same text.
-    Each generated token carries its top candidates; the mean is taken over
-    every candidate that both runs list at the same position. It is a mean,
-    not a maximum, because a single unlikely candidate already differs by
-    several units between two native runs.
+    Each generated token carries its top candidates. The overlap is the share
+    of the reference's candidates that the target lists at the same position;
+    the gap is the logprob difference over those shared candidates, so it says
+    nothing about a candidate that only one run lists. Both are means over all
+    positions, not extremes: between two native runs one token can share fewer
+    than half of its candidates, and one unlikely candidate can differ by
+    several units.
     """
+    overlaps: list[float] = []
     gaps: list[float] = []
     for old, new in zip(
         json.loads(reference.read_text()), json.loads(target.read_text()), strict=True
@@ -173,12 +178,17 @@ def mean_logprob_gap(reference: Path, target: Path) -> float:
             candidates = {
                 item["token"]: item["logprob"] for item in old_token["top_logprobs"]
             }
-            gaps.extend(
+            shared = [
                 abs(item["logprob"] - candidates[item["token"]])
                 for item in new_token["top_logprobs"]
                 if item["token"] in candidates
-            )
-    return sum(gaps) / len(gaps)
+            ]
+            overlaps.append(len(shared) / len(old_token["top_logprobs"]))
+            gaps.extend(shared)
+    return (
+        sum(overlaps) / len(overlaps),
+        sum(gaps) / len(gaps) if gaps else math.inf,
+    )
 
 
 @dataclass(frozen=True)
@@ -194,9 +204,12 @@ class CompletionTask:
     first_operand: int = DSV4_PROMPT_FIRST_OPERAND
     second_operand: int = DSV4_PROMPT_SECOND_OPERAND
     top_logprobs: int = 0
-    # Largest allowed mean logprob gap to the native control's run of this
-    # phase, which NATIVE_REFERENCE_ENV names. None: no comparison.
+    # Limits against the native control's run of this phase, which
+    # NATIVE_REFERENCE_ENV names: the largest mean logprob gap, and the
+    # smallest share of the control's candidates that this run must list too.
+    # A tolerance of None: no comparison.
     logprob_tolerance: float | None = None
+    candidate_overlap: float = 0.0
     native_reference: str | None = None
 
     def resolve(
@@ -235,15 +248,21 @@ class CompletionTask:
         }
         if self.native_reference is not None and self.logprob_tolerance is not None:
             # The control ran this phase under the same name.
-            gap = mean_logprob_gap(
+            overlap, gap = logprob_parity(
                 Path(self.native_reference) / output_path.name / COMPLETIONS_FILE,
                 output_path / COMPLETIONS_FILE,
             )
+            if overlap < self.candidate_overlap:
+                raise RuntimeError(
+                    f"only {overlap:.3f} of the native control's candidates are "
+                    f"listed too, below {self.candidate_overlap}"
+                )
             if gap > self.logprob_tolerance:
                 raise RuntimeError(
                     "token logprobs differ from the native control by "
                     f"{gap:.3f} on average, above {self.logprob_tolerance}"
                 )
+            result["candidate_overlap"] = overlap
             result["mean_logprob_gap"] = gap
         return result
 

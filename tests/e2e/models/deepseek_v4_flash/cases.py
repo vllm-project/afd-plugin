@@ -144,6 +144,9 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
                     logprob_tolerance=gpu_config.DSV4_GPU_LOGPROB_TOLERANCE
                     if deepep_m2n
                     else None,
+                    candidate_overlap=gpu_config.DSV4_GPU_CANDIDATE_OVERLAP
+                    if deepep_m2n
+                    else 0.0,
                 ),
                 (*checks, *hash_checks),
             )

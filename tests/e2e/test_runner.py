@@ -31,6 +31,8 @@ from tests.e2e.checks.mrv2 import Mrv2Session
 from tests.e2e.deployment import ServiceDeployment
 from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
+from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
+from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.qwen3_6 import cases as qwen36_cases
@@ -623,6 +625,50 @@ def test_case_sequences_model_tasks_and_gsm8k(
         assert [phase["name"] for phase in record["phases"]] == ["first"]
         assert not (environment.output_path / "second").exists()
         assert not (environment.output_path / "gsm8k").exists()
+
+
+def test_dsv4_native_parity_fails_when_the_other_candidates_differ(
+    tmp_path, monkeypatch
+):
+    """Same generated token, 19 other candidates replaced: the gap alone is 0."""
+
+    def record(run, prefix):
+        candidates = [("7", -0.01), *((f"{prefix}{i}", -20.0 - i) for i in range(19))]
+        token = {
+            "token": "7",
+            "logprob": -0.01,
+            "top_logprobs": [
+                {"token": name, "logprob": logprob} for name, logprob in candidates
+            ],
+        }
+        response = {"choices": [{"logprobs": {"content": [token]}}]}
+        path = tmp_path / run / "round" / dsv4_completions.COMPLETIONS_FILE
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps([{"index": 0, "response": response}]))
+        return path
+
+    control = record("control", "a")
+    same = record("same", "a")
+    replaced = record("replaced", "b")
+    assert dsv4_completions.logprob_parity(control, same) == (1.0, 0.0)
+    assert dsv4_completions.logprob_parity(control, replaced) == (0.05, 0.0)
+
+    # The task compares the files its requests wrote; no server runs here.
+    monkeypatch.setattr(dsv4_completions, "evaluate_completions", lambda **_: None)
+    task = CompletionTask(
+        top_logprobs=dsv4_gpu_config.DSV4_GPU_TOP_LOGPROBS,
+        logprob_tolerance=dsv4_gpu_config.DSV4_GPU_LOGPROB_TOLERANCE,
+        candidate_overlap=dsv4_gpu_config.DSV4_GPU_CANDIDATE_OVERLAP,
+        native_reference=str(control.parent.parent),
+    )
+    result = task.execute(
+        base_url="", model_name="", checkpoint="", output_path=same.parent
+    )
+    assert (result["candidate_overlap"], result["mean_logprob_gap"]) == (1.0, 0.0)
+    with pytest.raises(RuntimeError, match="0.050 of the native control's candidates"):
+        task.execute(
+            base_url="", model_name="", checkpoint="", output_path=replaced.parent
+        )
 
 
 @pytest.fixture

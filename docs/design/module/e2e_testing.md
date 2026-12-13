@@ -386,8 +386,10 @@ there is no A/F Hash input to pair. Each concurrent round instead records
 the top candidates' logprobs of every generated token and compares them with
 the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
 runs once before the cells. The control uses DP4/EP4 to fit 80 GB devices.
-Both runs pass the exact-answer check, so their tokens align; a mean gap
-above the model-local tolerance fails the phase. A cell run without a control
+Both runs pass the exact-answer check, so their tokens align. The phase
+fails when the cell lists too few of the control's candidates, or when the
+mean logprob gap over the candidates both list is too large; both limits are
+model-local. A cell run without a control
 (`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`) is a debug run and cannot qualify.
 
 The 2A1F cases use three of the four devices (two Attention ranks and one
