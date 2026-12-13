@@ -407,8 +407,14 @@ class RegisteredBufferSession(CAMSession):
             (self.capacity, self.topk), -1, dtype=torch.int64, device=self.device
         )
         weight = torch.zeros_like(idx, dtype=torch.float32)
-        idx[:valid_rows].copy_(indices[:valid_rows])
-        weight[:valid_rows].copy_(weights[:valid_rows])
+        if (
+            indices.ndim != 2 or indices.shape != weights.shape
+            or indices.size(0) != rows or not 0 < indices.size(1) <= self.topk
+        ):
+            raise ValueError("AFD_ASYNC routing does not fit registered geometry")
+        route_width = indices.size(1)
+        idx[:valid_rows, :route_width].copy_(indices[:valid_rows])
+        weight[:valid_rows, :route_width].copy_(weights[:valid_rows])
         mask = torch.arange(self.capacity, device=self.device) < valid_rows
         output = torch.zeros(
             (self.capacity, self.hidden), dtype=torch.bfloat16, device=self.device

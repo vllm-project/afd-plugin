@@ -105,12 +105,27 @@ def configure_afd_dspark(vllm_config: VllmConfig) -> None:
             ),
             ("n_routed_experts", target.n_routed_experts, draft.n_routed_experts),
         )
+        afd = parse_afd_config(vllm_config)
+        variable_layout = (
+            target.model_type in ("deepseek_v41", "deepseek_v41_text")
+            and afd.num_ffn_ranks == afd.num_attention_ranks == 1
+            and afd.ffn_compute_backend == "mega_ffn"
+            and afd.connector_extra_config.get("dynamicQuant") == 0
+            and vllm_config.model_config.enforce_eager and speculative.enforce_eager
+        )
         for field, target_value, draft_value in schemas:
+            if variable_layout and field != "hidden_size" and 0 < draft_value <= target_value:
+                continue
             if target_value != draft_value:
                 raise ValueError(
                     f"DSpark CAM transport {field} mismatch: "
                     f"target={target_value}, draft={draft_value}"
                 )
+        if variable_layout and afd.is_ffn_server:
+            draft_config = deepcopy(speculative.draft_model_config)
+            draft_config.hf_config.architectures = ["AFDV41DraftExperts"]
+            speculative.draft_model_config = draft_config
+            return
         speculative.draft_model_config = get_afd_model_config(
             speculative.draft_model_config, device_type="npu"
         )

@@ -255,7 +255,8 @@ class MegaFFNServiceBackend:
             "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids
         )
         bundles = validate_expert_weight_bundles(
-            merge_expert_weight_bundles(model, draft_model)
+            merge_expert_weight_bundles(model, draft_model),
+            allow_variable_expert_count=draft_model is not None and connector.ffn_size == 1,
         )
         logger.info("MegaFFN bundle export complete layers=%s", tuple(bundles))
         for bundle in bundles.values():
@@ -286,6 +287,9 @@ class MegaFFNServiceBackend:
             )
         first = bundles[min(bundles)]
         local_experts = first.num_local_experts
+        total_experts = sum(bundle.num_local_experts for bundle in bundles.values())
+        if any(bundle.num_local_experts > local_experts for bundle in bundles.values()):
+            raise ValueError("Expert bundle exceeds CAM session expert capacity")
         # Bundle validation already proved homogeneity, so any layer's values
         # stand in for the whole set; the canonical (lowest) layer is used.
         self._swiglu_limit = limits.pop()
@@ -328,13 +332,13 @@ class MegaFFNServiceBackend:
         )
         logger.info(
             "MegaFFN WeightBank ready groups=%d device=%s",
-            local_experts * len(bundles),
+            total_experts,
             self.device,
         )
         service_args = MegaFfnArgs(
             hidden_size=first.hidden_size,
             moe_intermediate_size=first.intermediate_size,
-            n_routed_experts=local_experts * len(bundles),
+            n_routed_experts=total_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )

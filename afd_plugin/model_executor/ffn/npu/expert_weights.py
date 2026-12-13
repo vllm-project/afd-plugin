@@ -359,7 +359,7 @@ def expert_weight_bundle(
 
 
 def validate_expert_weight_bundles(
-    bundles: Mapping[int, ExpertWeightBundle],
+    bundles: Mapping[int, ExpertWeightBundle], *, allow_variable_expert_count: bool = False,
 ) -> dict[int, ExpertWeightBundle]:
     """Validate exported bundles and return them keyed by ascending layer.
 
@@ -396,6 +396,8 @@ def validate_expert_weight_bundles(
             "shared_experts",
             "dynamic_eplb",
         ):
+            if field == "num_local_experts" and allow_variable_expert_count:
+                continue
             if getattr(bundle, field) != getattr(canonical, field):
                 raise ValueError(
                     f"expert bundle layer {layer}: {field} differs from layer "
