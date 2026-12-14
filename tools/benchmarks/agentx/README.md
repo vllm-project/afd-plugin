@@ -44,10 +44,11 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 | [`k8s/agentx-job.yaml`](k8s/agentx-job.yaml) | Client Job template (`AGENTX_STEP=setup` or `run`). |
 
 A cell is one load config on one hardware config: `CONFIG=configs/pd-low.env
-HW=gb200`. The configs carry the GLM-5.3 FP8 prefill/decode profiles of the
-[native](../../../recipe/gpu/baseline/glm_5_3/prefill_decode_disaggregation/README.md)
-and [AFD](../../../recipe/gpu/DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md)
-recipes; for another recipe or hardware, add a file with the same keys.
+HW=gb200`. The shipped configs carry the load and hardware profiles of a
+GLM-5.3 FP8 prefill/decode comparison (native P/D vs AFD decode); any
+deployed recipe works — set `URL`, `TOKENIZER` and `SERVED_MODEL_NAME` to
+match the deployment. For another load point or hardware, add a file with
+the same keys.
 
 - **Load points.** `low` and `high` are the client concurrencies of the SGLang
   reference's Balanced and HT rows, per deployment: native 32 / 64, AFD
@@ -57,8 +58,8 @@ recipes; for another recipe or hardware, add a file with the same keys.
 - **Hardware.** One prefill and one decode instance: GB200 runs 8 prefill +
   8 decode GPUs (DP8 over 2 trays each), H100 32 + 32 (the FP8 weights need
   more 80 GB GPUs). Only the GPU counts differ, which is why the per-GPU
-  numbers and the baselines are per hardware. The AFD recipe's default GB200
-  decode is 16 GPUs; set `DECODE_GPUS=16` for it.
+  numbers and the baselines are per hardware. An AFD GB200 decode that uses
+  16 GPUs sets `DECODE_GPUS=16` for it.
 - **Scaled point.** The reference measured 8 decode GPUs. `SCALED=1`
   multiplies `CONCURRENCY` by the hardware's `CONCURRENCY_SCALE` (decode GPUs
   over 8) and names the load point `<point>-scaled`. Run it only after the
