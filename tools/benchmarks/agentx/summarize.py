@@ -14,6 +14,10 @@ over the measured window, warmup excluded). It writes ``summary.json`` and
 measured cells in one table, one row per cell, so their throughput and
 latency can be read side by side.
 
+A cell whose run failed, was cancelled, or never finished keeps its row and
+every number it did collect; it is marked incomplete in ``summary.md`` and in
+the table's status column.
+
 Standard library only, so it runs in any Python 3.9+.
 """
 
@@ -163,6 +167,20 @@ def server_summary(export: dict[str, Any], roles: dict[str, str]) -> dict[str, f
     return out
 
 
+def incomplete_reasons(env: dict[str, str], summary: dict[str, Any]) -> list[str]:
+    """Why a cell's run cannot be read as a complete measurement."""
+    if not env:
+        return ["no run.env"]
+    reasons = []
+    if env.get("AGENTX_EXIT") not in (None, "", "0"):
+        reasons.append(f"agentx exit {env['AGENTX_EXIT']}")
+    if summary.get("was_cancelled"):
+        reasons.append("agentx cancelled")
+    if not env.get("FINISHED"):
+        reasons.append("run did not finish")
+    return reasons
+
+
 def summarize(cell: Path) -> dict[str, Any]:
     env = read_env(cell / "run.env")
     export = read_json(cell / "agentx" / AGENTX_EXPORT)
@@ -206,6 +224,7 @@ def summarize(cell: Path) -> dict[str, Any]:
     if "input_tok_s" in metrics:
         metrics["input_tok_s_per_prefill_gpu"] = metrics["input_tok_s"] / prefill_gpus
     summary["metrics"] = metrics
+    summary["incomplete"] = incomplete_reasons(env, summary)
     return summary
 
 
@@ -273,9 +292,14 @@ def cell_markdown(summary: dict[str, Any]) -> str:
         "",
         ", ".join(facts) + ".",
         "",
-        "| Metric | Value |",
-        "| --- | ---: |",
     ]
+    if summary.get("incomplete"):
+        reasons = ", ".join(summary["incomplete"])
+        lines += [
+            f"Incomplete: {reasons}. The numbers below are what the run collected.",
+            "",
+        ]
+    lines += ["| Metric | Value |", "| --- | ---: |"]
     lines += [f"| {label} | {value_text(metrics, key)} |" for label, key in CELL_ROWS]
     if summary["missing"]:
         missing = ", ".join(f"`{m}`" for m in summary["missing"])
@@ -285,6 +309,7 @@ def cell_markdown(summary: dict[str, Any]) -> str:
 
 TABLE_COLUMNS = [
     "Cell",
+    "Status",
     "Deployment",
     "Conc.",
     "GPUs (P / D)",
@@ -298,11 +323,21 @@ TABLE_COLUMNS = [
 ]
 
 
+def status_text(summary: dict[str, Any]) -> str:
+    """`ok`, or what keeps the row from being a complete measurement."""
+    reasons = summary.get("incomplete")
+    if reasons is None:
+        # A summary.json written before the field existed: derive it again.
+        reasons = incomplete_reasons(summary["settings"], summary)
+    return f"incomplete ({', '.join(reasons)})" if reasons else "ok"
+
+
 def table_row(summary: dict[str, Any]) -> list[str]:
     env, m = summary["settings"], summary["metrics"]
     per_decode, per_total = "output_tok_s_per_decode_gpu", "output_tok_s_per_total_gpu"
     return [
         summary["run_id"],
+        status_text(summary),
         env.get("DEPLOYMENT", "?"),
         env.get("CONCURRENCY", "?"),
         f"{env.get('PREFILL_GPUS', '?')} / {env.get('DECODE_GPUS', '?')}",

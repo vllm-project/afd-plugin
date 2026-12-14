@@ -37,7 +37,7 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 | [`setup.sh`](setup.sh) | Create the venv, fill the HF cache with the call AgentX makes, and check the revision a run will read against the lock. The only step that needs network access. |
 | [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight (cached dataset revision included), `agentx profile` with `--server-metrics`, the summary. |
 | [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
-| [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table, one row per cell. |
+| [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table, one row per cell, with a status column. |
 | `configs/common.env` | Settings every cell shares: served model name, endpoint, seed, dataset, maximum context, slice duration. |
 | `configs/<deployment>-<load>.env` | Load config (`CONFIG`): deployment, load point, client concurrency. |
 | `configs/hw/<hw>.env` | Hardware config (`HW`): decode and prefill GPU counts, the scaled-point factor. |
@@ -141,7 +141,12 @@ covers the measured window only (warmup excluded). Means are over the whole
 window; P95s and the prefill-queue thirds are over the `SLICE_DURATION`
 (30 s) timeslices. A metric or a listed endpoint missing from the AgentX
 exports is listed as missing in `summary.md`, not estimated. `--table`
-reports the cells side by side and computes no comparison between them.
+reports the cells side by side and computes no comparison between them. A
+cell whose `agentx profile` exited non-zero, was cancelled, or never reached
+the end of `run_agentx.sh` keeps its row and whatever it measured, and is
+marked `incomplete` with the reason: in `summary.md` and in the table's
+`Status` column. The reason to look at it is the missing side of the run,
+not the number next to the marker.
 
 ## Limitations
 
