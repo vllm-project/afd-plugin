@@ -1,6 +1,7 @@
 # Copied from https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py
 
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #
 # Tutorial: Using the Load Balance Proxy Server Example
 #
@@ -128,7 +129,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
 from typing import Any, cast
@@ -147,7 +148,7 @@ except ImportError:
     pass
 
 
-class ServerRole(str, Enum):
+class ServerRole(StrEnum):
     PREFILL = "prefill"
     DECODE = "decode"
 
