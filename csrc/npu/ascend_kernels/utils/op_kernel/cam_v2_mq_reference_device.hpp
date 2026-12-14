@@ -80,7 +80,10 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void verify_schedule_rows(
         const uint32_t lane = static_cast<uint32_t>(id - 1);
         auto* observation = &poll->observations[lane];
         const auto tokens = asc_ldcg(&rows[i].tokens);
-        if (!tokens || asc_ldcg(&rows[i].id) != asc_ldcg(&observation->generation) ||
+        // Poll counts are bounded by the distinct tokens for this source.
+        // Reject corrupt 64-bit counts before packing the 32-bit GMM field.
+        if (!tokens || tokens > asc_ldcg(&observation->tokens) || tokens > UINT32_MAX ||
+            asc_ldcg(&rows[i].id) != asc_ldcg(&observation->generation) ||
             asc_ldcg(&rows[i].layer_id) != asc_ldcg(&observation->model_layer) ||
             asc_ldcg(&rows[i].attn_rank) != lane % Sources ||
             asc_ldcg(&rows[i].phase) != (lane < Sources ? 1U : 2U)) ++errors;
@@ -150,6 +153,14 @@ public:
             }
         }
         if (status == kPicked) {
+            // A snapshot may be replayed with a narrower caller mask. Validate
+            // physical lanes (including the DA slot) before publishing anything.
+            const uint32_t permitted = da ? cfg.da_mask << Sources : cfg.pa_mask;
+            const uint64_t chosen = result.state == ContinuePa ? result.member_mask : selected;
+            if ((chosen & ~static_cast<uint64_t>(permitted)) || result.model_layer >= cfg.layers) {
+                write_pick(pick, {}, false, kBadSnapshot);
+                return;
+            }
             uint64_t out_count = 0;
             for (uint32_t lane = 0; lane < Lanes; ++lane) {
                 if (selected & (1U << lane)) out_count += end_[lane] - start_[lane];
@@ -238,7 +249,11 @@ private:
             result.generation = ac::ReadGmByPassDCache(&poll->observations[0].generation);
             result.member_mask = ac::ReadGmByPassDCache(&poll->observations[0].pa_base);
             result.model_layer = ac::ReadGmByPassDCache(&poll->observations[0].model_layer);
-            return phase == deep_ep::afd::kAfdFfnNextPiece && result.generation && result.member_mask
+            auto* active = deep_ep::afd::ffn_active(workspace);
+            return phase == deep_ep::afd::kAfdFfnNextPiece && result.generation && result.member_mask &&
+                result.generation == ac::ReadGmByPassDCache(&active->generation) &&
+                result.member_mask == ac::ReadGmByPassDCache(&active->mask) &&
+                result.model_layer == ac::ReadGmByPassDCache(&active->model_layer)
                 ? kPicked : kBadSnapshot;
         }
         if (phase != deep_ep::afd::kAfdFfnEmpty && phase != deep_ep::afd::kAfdFfnRetired) return kIdle;

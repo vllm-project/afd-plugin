@@ -6,6 +6,7 @@
 #include "afd_native_pa_credit_device.hpp"
 #include "afd_native_pa_device_round.hpp"
 #include "afd_native_ffn_active_device.hpp"
+#include "cam_v2_role_layout_device.hpp"
 #include <deep_ep/comm/barrier.hpp>
 #include <deep_ep/impls/ep/dispatch.hpp>
 
@@ -161,6 +162,10 @@ __aicore__ inline void RunNativeDispatchSend(
     GM_ADDR nativeWorkspace, GM_ADDR deviceContext, GM_ADDR control, GM_ADDR metadataSendBuffer,
     GM_ADDR dstBufferSlotIdx, GM_ADDR dstGsgeIdx, const AfdNativeDispatchSendTilingData& args)
 {
+    if (!deep_ep::afd::role_format_matches(nativeWorkspace, ScalePacks != 0)) {
+        deep_ep::afd::report_invalid_ffn_active(deviceContext);
+        return;
+    }
     if (args.paCommRoundTokens != 0) {
         RunPaDeviceDispatch<Ranks, BytesPerElement, ScalePacks>(x, sf, topkIdx, topkWeights, recvBuffer,
             nativeWorkspace, deviceContext, control, metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args);

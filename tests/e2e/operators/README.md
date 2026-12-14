@@ -21,3 +21,7 @@ The retired non-layered checkpoint probe remains available on earlier
 revisions for a before/after comparison. Validate the current layered
 implementation using the numerical and real-model fixtures in the
 [NPU testing guide](../../../docs/design/npu/async_ffn_runtime.md#validation).
+
+## Ascend 950 CAM operator V2
+
+See the [functional matrix and offline entry points](CAM_V2_REGRESSION.zh.md). Run `python3 -B tests/e2e/operators/cam_v2_plan.py comm` from the repository root for the mandatory groups. The command never submits a device job.

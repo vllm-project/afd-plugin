@@ -83,11 +83,11 @@ bool IsReceiveBuffer(const gert::StorageShape* shape, const ShapeConfig& config)
     const auto bytes = shape->GetStorageShape().GetDim(0);
     if (config.expectedSources == deep_ep::afd::kAfdPlanFrozenPa) {
         return bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8) ||
-            (!config.fp8 && deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, true));
+            deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, true, config.fp8);
     }
     return bytes == AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, config.fp8) ||
-        (!config.fp8 && config.expectedSources == deep_ep::afd::kAfdUseFrozenDa &&
-         deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, false)) ||
+        (config.expectedSources == deep_ep::afd::kAfdUseFrozenDa &&
+         deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, false, config.fp8)) ||
         ((config.expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
           config.expectedSources == deep_ep::afd::kAfdUseFrozenSources) &&
          bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8)) ||
@@ -140,6 +140,7 @@ static ge::graphStatus TilingForAfdNativeDispatchRecv(gert::TilingContext* conte
     if (groupList != nullptr) {
         const auto* desc = context->GetOptionalInputDesc(kGroupList);
         if ((config.expectedSources != deep_ep::afd::kAfdUseFrozenPiece &&
+             config.expectedSources != deep_ep::afd::kAfdUseFrozenDa &&
              config.expectedSources != deep_ep::afd::kAfdPlanFrozenPa) || desc == nullptr ||
             desc->GetDataType() != ge::DT_INT64 ||
             groupList->GetStorageShape().GetDimNum() != 1 ||

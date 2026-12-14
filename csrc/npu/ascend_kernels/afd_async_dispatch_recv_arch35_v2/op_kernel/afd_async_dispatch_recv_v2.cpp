@@ -327,6 +327,10 @@ __aicore__ inline void RunNativeDispatchRecv(GM_ADDR recvBuffer, GM_ADDR nativeW
 {
     AscendC::InitSocState();
 
+    if (!deep_ep::afd::role_format_matches(nativeWorkspace, ScalePacks != 0)) {
+        deep_ep::afd::report_invalid_ffn_active(deviceContext);
+        return;
+    }
     if (tilingData.expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
         tilingData.expectedSources == deep_ep::afd::kAfdPlanFrozenPa) {
         RunDispatchPiece<Ranks, BytesPerElement, ScalePacks>(recvBuffer, nativeWorkspace,

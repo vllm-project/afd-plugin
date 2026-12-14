@@ -65,7 +65,7 @@ constexpr int kNetworkLayer = 1;
 constexpr int kMaxWindowCount = 3;
 constexpr int kMaxExecutionGroups = 2;
 constexpr int32_t kPaDeviceRoundsFlag = 1 << 8;
-constexpr int32_t kPaDeviceRoundsFp8Flag = 1 << 9;
+constexpr int32_t kDispatchFp8Flag = 1 << 9;
 constexpr int32_t kPaMemberContractShift = 16;
 constexpr int32_t kRoleWindowContractFlag = 1 << 24;
 constexpr int32_t kPaIndependentSourcesContractFlag = 1 << 25;
@@ -244,7 +244,7 @@ public:
         int execution_groups, bool pa_device_rounds, int pa_member_mask, unsigned role_mask,
         bool pa_independent_sources)
         : buffer_bytes_(role_mask ? afd::RolePayloadBytes(ranks, rank < ranks / 2,
-              pa_device_rounds, afd::CountRoleSources(role_mask)) :
+              pa_device_rounds, afd::CountRoleSources(role_mask), fp8) :
               (pa_device_rounds ? AfdNativeCapacity::PaDevicePayloadBytes(ranks, rank, fp8) :
               get_buffer_bytes(ranks, fp8))),
           window_stride_(get_window_stride(buffer_bytes_)), window_count_(window_count),
@@ -269,8 +269,11 @@ public:
         local_.physical_device = physical_device;
         local_.execution_contract = execution_groups_;
         if (pa_device_rounds_) {
-            local_.execution_contract |= kPaDeviceRoundsFlag | (fp8_ ? kPaDeviceRoundsFp8Flag : 0) |
+            local_.execution_contract |= kPaDeviceRoundsFlag |
                 (pa_member_mask_ << kPaMemberContractShift);
+        }
+        if ((pa_device_rounds_ || role_mask_) && fp8_) {
+            local_.execution_contract |= kDispatchFp8Flag;
         }
         if (role_mask_) {
             local_.execution_contract |= kRoleWindowContractFlag | (role_mask_ << kPaMemberContractShift);
@@ -329,7 +332,8 @@ public:
                 static_cast<uint64_t>(window_stride_),
                 static_cast<uint64_t>(validated_peers_.front().window_stride_bytes),
                 static_cast<uint64_t>(window_count_),
-                static_cast<uint64_t>(pa_device_rounds_ ? kMaxTokensPerRank : afd::kDaWindowTokens)};
+                static_cast<uint64_t>(pa_device_rounds_ ? kMaxTokensPerRank : afd::kDaWindowTokens),
+                static_cast<uint64_t>(fp8_)};
             ACL_CHECK(aclrtMemcpy(window_base(0) + afd::kRoleLayoutOffset, sizeof(role_layout), &role_layout,
                 sizeof(role_layout), ACL_MEMCPY_HOST_TO_DEVICE));
         }
@@ -422,6 +426,7 @@ public:
         result["buffer_offset"] = kBufferOffset;
         result["capacity"] = role_mask_ && !pa_device_rounds_ ? afd::kDaWindowTokens : kMaxTokensPerRank;
         result["role_source_mask"] = role_mask_;
+        result["dispatch_fp8"] = fp8_;
         result["pa_independent_sources"] = pa_independent_sources_;
         result["buffer_bytes"] = buffer_bytes_;
         result["dispatch_buffer_bytes"] = pa_device_rounds_ || role_mask_
@@ -534,7 +539,7 @@ private:
     {
         if (role_mask_) {
             return afd::RolePayloadBytes(num_scaleup_ranks, peer < num_scaleup_ranks / 2,
-                pa_device_rounds_, afd::CountRoleSources(role_mask_));
+                pa_device_rounds_, afd::CountRoleSources(role_mask_), fp8_);
         }
         return pa_device_rounds_ ? AfdNativeCapacity::PaDevicePayloadBytes(num_scaleup_ranks, peer, fp8_) : buffer_bytes_;
     }
@@ -754,7 +759,7 @@ public:
             const auto sources = afd::CountRoleSources(role_mask);
             TORCH_CHECK((role_mask & ~static_cast<unsigned>(attention_mask)) == 0 &&
                 (sources == physical_ranks / 2 || sources == physical_ranks / 4) &&
-                execution_groups == 1 && !fp8 && (!pa_device_rounds || window_count == 1) &&
+                execution_groups == 1 && (!pa_device_rounds || window_count == 1) &&
                 (rank >= physical_ranks / 2 || afd::RoleSourceOrdinal(role_mask, rank) >= 0) &&
                 (!pa_device_rounds || role_mask == static_cast<unsigned>(pa_member_mask)),
                 "Invalid CAM V2 compact role owner contract");

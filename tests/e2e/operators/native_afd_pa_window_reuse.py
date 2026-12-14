@@ -15,7 +15,6 @@ from pathlib import Path
 import numpy as np
 from native_afd_dispatch_round import (
     ACL_MEMCPY_DEVICE_TO_HOST,
-    ALIGNMENT,
     HIDDEN,
     TOPK,
     actual_device,
@@ -37,8 +36,7 @@ from native_afd_pa_comm_rounds import (
     plan_rounds,
     return_reference,
 )
-
-from afd_plugin.config import parse_afd_config
+from stage4_slice_runner import fixture_row_limit
 
 
 def read_words(tensor):
@@ -203,11 +201,7 @@ def run_a(args, torch, owner, arena, control, planned, rank, device, fp8):
 def run_f(args, torch, owner, arena, control, planned, rank, device, fp8):
     ops = torch.ops.afd_ascend
     stream = torch.npu.current_stream(device)
-    half = args.ranks // 2
-    config = parse_afd_config(
-        {"afd": {"num_attention_ranks": half, "num_ffn_ranks": half}}
-    )
-    rows = config.pa_compute_row_limit(CAPACITY * TOPK, ALIGNMENT, topk=TOPK)
+    rows = fixture_row_limit(CAPACITY * TOPK)
     old = None
     for item in planned:
         phase = item.phase

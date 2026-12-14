@@ -21,7 +21,9 @@ struct alignas(128) RoleLayout {
     uint64_t remote_stride;
     uint64_t window_count;
     uint64_t tokens_per_window;
+    uint64_t dispatch_fp8; // Formerly reserved. Return rows are always BF16.
 };
+static_assert(sizeof(RoleLayout) == 128);
 
 constexpr int CountRoleSources(unsigned mask)
 {
@@ -34,11 +36,12 @@ constexpr int RoleSourceOrdinal(unsigned mask, int rank)
         CountRoleSources(mask & ((1u << rank) - 1));
 }
 
-constexpr int64_t RolePayloadBytes(int ranks, bool source, bool pa, int source_count)
+constexpr int64_t RolePayloadBytes(int ranks, bool source, bool pa, int source_count, bool fp8 = false)
 {
     return (pa ? AfdNativeCapacity::kPaCommunicationRoundTokens : kDaWindowTokens) *
         (source ? AfdNativeCapacity::PaDeviceReturnGroups(ranks) * AfdNativeCapacity::kReturnRecordBytes :
-         source_count * (2 * AfdNativeCapacity::kHidden + AfdNativeCapacity::DispatchMetadataBytes(false)));
+         source_count * ((fp8 ? 1 : 2) * AfdNativeCapacity::kHidden +
+                         AfdNativeCapacity::DispatchMetadataBytes(fp8)));
 }
 
 constexpr int64_t RoleWindowStride(int64_t payload)
@@ -47,10 +50,18 @@ constexpr int64_t RoleWindowStride(int64_t payload)
         kRoleWindowAlignment * kRoleWindowAlignment;
 }
 
-constexpr bool IsRolePayloadBytes(int64_t bytes, int ranks, bool source, bool pa)
+constexpr bool IsRolePayloadBytes(int64_t bytes, int ranks, bool source, bool pa, bool fp8 = false)
 {
-    return bytes == RolePayloadBytes(ranks, source, pa, ranks / 2) ||
-        bytes == RolePayloadBytes(ranks, source, pa, ranks / 4);
+    return bytes == RolePayloadBytes(ranks, source, pa, ranks / 2, fp8) ||
+        bytes == RolePayloadBytes(ranks, source, pa, ranks / 4, fp8);
+}
+
+// Combine has no activation format argument. Its input window is owned by
+// the dispatch receiver and CS never infers the return format from it.
+constexpr bool IsRoleInboxBytes(int64_t bytes, int ranks, bool pa)
+{
+    return IsRolePayloadBytes(bytes, ranks, false, pa, false) ||
+        IsRolePayloadBytes(bytes, ranks, false, pa, true);
 }
 
 static_assert(kRoleLayoutOffset + sizeof(RoleLayout) < 10 * 1024 * 1024, "Role layout must fit in the shared workspace");

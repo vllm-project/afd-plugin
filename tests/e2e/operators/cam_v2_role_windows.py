@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 
+import cam_v2_route_oracle as oracle
 from native_afd_dispatch_round import emit, import_extension
 
 HIDDEN = 4096
@@ -16,6 +17,10 @@ TOPK = 6
 BF16_BYTES = 2
 DISPATCH_METADATA_BYTES = 96
 DISPATCH_RECORD_BYTES = HIDDEN * BF16_BYTES + DISPATCH_METADATA_BYTES
+SCALE_BLOCK = 32
+FP8_SCALES = HIDDEN // SCALE_BLOCK
+FP8_RECORD_BYTES = HIDDEN + FP8_SCALES + DISPATCH_METADATA_BYTES
+E8M0_BIAS = 127
 WORKSPACE_ACTIVE = 9 << 20
 PHASE_WORD = WORKSPACE_ACTIVE + 16
 TRANSPORT_SLOT_WORD = WORKSPACE_ACTIVE + 48
@@ -24,6 +29,13 @@ MIB = 1 << 20
 PA_CAPACITY = 32768
 DA_CAPACITY = 512
 MQ_TIMESTAMP_WORDS = 128
+DA_FIRST_BASE = 201
+DA_SECOND_BASE = DA_FIRST_BASE + 1
+DA_RETRY_BASE = 301
+DA_SOURCE_SPAN = 7
+HIGH_GENERATION_BIT = 1 << 32
+GUARD_BYTES = 64
+GUARD_PATTERN = 0xA5
 
 
 def masks(ranks, mode):
@@ -37,9 +49,10 @@ def masks(ranks, mode):
     return pa, pa ^ all_a
 
 
-def expected_window(ranks, is_a, path, mask, da_windows=2):
+def expected_window(ranks, is_a, path, mask, da_windows=2, fp8=False):
     rows = PA_CAPACITY if path == "pa" else DA_CAPACITY
-    payload = (ranks // 2) * rows * 8224 if is_a else mask.bit_count() * rows * 8288
+    record = FP8_RECORD_BYTES if fp8 else DISPATCH_RECORD_BYTES
+    payload = (ranks // 2) * rows * 8224 if is_a else mask.bit_count() * rows * record
     stride = 12 * MIB + ((payload + 2 * MIB - 1) // (2 * MIB)) * 2 * MIB
     return payload, stride, 1 if path == "pa" else da_windows
 
@@ -70,12 +83,22 @@ def cpu_check():
     assert expected_window(8, False, "pa", pa)[1] == 530 * MIB
     assert expected_window(8, False, "da", da)[1] == 22 * MIB
     assert expected_window(8, True, "da", da)[1] == 30 * MIB
+    assert expected_window(8, False, "pa", pa, fp8=True)[1] == 282 * MIB
+    assert expected_window(8, False, "da", da, fp8=True)[1] == 18 * MIB
+    assert expected_window(8, True, "da", da, fp8=True)[1] == 30 * MIB
     print(
         "CPU oracle: mixed, PA-only and DA-only byte extents and source ordinals passed"
     )
 
 
 def source_inputs(torch, device, rank, rows, seed, ranks=None):
+    if rows == 0:
+        # A dummy row is physical storage only. DS publishes zero logical rows.
+        return (
+            torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=device),
+            torch.full((1, TOPK), -1, dtype=torch.int64, device=device),
+            torch.zeros((1, TOPK), dtype=torch.float32, device=device),
+        )
     token = torch.arange(rows, dtype=torch.int32, device=device)
     feature = torch.arange(HIDDEN, dtype=torch.int32, device=device)
     x = ((token[:, None] + 3 * rank + 13 * seed) % 31 + 1 + feature % 5).bfloat16()
@@ -87,9 +110,63 @@ def source_inputs(torch, device, rank, rows, seed, ranks=None):
     return x, topk, weights
 
 
-def post(torch, arena, operands, rank, ranks, generation, layer, threshold):
+def scales_for_rows(torch, raw, unit_scale=False):
+    # Distinguish rows as well as low/high bytes of each packed SF pair.
+    if unit_scale:
+        return torch.full((raw.shape[0], FP8_SCALES), E8M0_BIAS, dtype=torch.uint8)
+    marker = raw[:, :1].int() + torch.arange(FP8_SCALES)
+    return (E8M0_BIAS + marker % 5 - 2).to(torch.uint8)
+
+
+def unpack_fp8(torch, raw, scale):
+    values = raw.view(torch.float8_e4m3fn).float().view(-1, FP8_SCALES, SCALE_BLOCK)
+    return torch.ldexp(values, (scale.int() - E8M0_BIAS).unsqueeze(-1)).reshape(
+        raw.size(0), HIDDEN
+    )
+
+
+def identity_fp8(torch, x, sf, meta, records, expert_ends, rank, unit_scale=False):
+    # Communication-only oracle. Dequantize the actual rows returned by DR
+    # on the host. CS always consumes BF16, including after an FP8 dispatch.
+    ends = expert_ends.cpu().long()
+    size = int((ends[-1] + 31) // 32 * 32)
+    if x.dtype != torch.float8_e4m3fn or sf.shape != (x.size(0), FP8_SCALES // 2):
+        raise AssertionError((rank, "unexpected FP8 output layout"))
+    ids = meta[:records, :TOPK].cpu().long()
+    ids = ids[ids >= 0]
+    if ids.numel() and (ids.max() >= size or ids.unique().numel() != ids.numel()):
+        raise AssertionError((rank, "bad FP8 reverse rows"))
+    raw = x[:size].view(torch.uint8).cpu()
+    scale = sf[:size].view(torch.uint8).cpu()
+    if not torch.equal(scale[ids], scales_for_rows(torch, raw[ids], unit_scale)):
+        raise AssertionError((rank, "packed FP8 SF mismatch"))
+    valid = torch.zeros(size, dtype=torch.bool)
+    valid[ids] = True
+    if raw[~valid].any() or scale[~valid].any():
+        raise AssertionError((rank, "nonzero FP8 padding"))
+    result = torch.zeros(x.shape, dtype=torch.bfloat16, device=x.device)
+    if size:
+        result[:size] = unpack_fp8(torch, raw, scale).bfloat16().to(x.device)
+    emit("fp8_rows_checked", rank, valid=ids.numel(), physical=size)
+    return result
+
+
+def post(
+    torch, arena, operands, rank, ranks, generation, layer, threshold, logical_rows=None
+):
     x, routes, weights = operands
-    sf = torch.zeros((1, 1), dtype=torch.int16, device=x.device)
+    if "fp8_layout" in arena:
+        raw = x.cpu().to(torch.float8_e4m3fn).view(torch.uint8)
+        sf = (
+            scales_for_rows(torch, raw, arena.get("unit_scale", False))
+            .view(torch.int16)
+            .to(x.device)
+        )
+        if arena["fp8_layout"] == "col":
+            sf = sf.T.contiguous().T
+        x = raw.to(x.device).view(torch.float8_e4m3fn)
+    else:
+        sf = torch.zeros((1, 1), dtype=torch.int16, device=x.device)
     pa = threshold > 0
     scratch = torch.ops.afd_async_op_lib.afd_async_dispatch_send_arch35_v2(
         x,
@@ -103,16 +180,27 @@ def post(torch, arena, operands, rank, ranks, generation, layer, threshold):
         arena["slot_credit"] if pa else None,
         ranks,
         rank,
-        x.size(0),
+        x.size(0) if logical_rows is None else logical_rows,
         generation,
         layer,
         threshold,
     )
-    return sf, scratch
+    return x, sf, scratch
 
 
-def finish_source(torch, arena, operands, rank, ranks, generation, threshold):
+def finish_source(
+    torch,
+    arena,
+    operands,
+    rank,
+    ranks,
+    generation,
+    threshold,
+    weighted=False,
+    logical_rows=None,
+):
     x, routes, _ = operands
+    count = x.size(0) if logical_rows is None else logical_rows
     out, _ = torch.ops.afd_async_op_lib.afd_async_combine_recv_arch35_v2(
         routes,
         arena["buffer"],
@@ -121,15 +209,33 @@ def finish_source(torch, arena, operands, rank, ranks, generation, threshold):
         arena["slot_credit"] if threshold else None,
         ranks,
         rank,
-        x.size(0),
+        count,
         (1 << (ranks // 2)) - 1,
         generation,
         threshold,
     )
-    expected = (x.float() * (routes >= 0).sum(dim=1, keepdim=True)).bfloat16()
-    if not torch.equal(out[: x.size(0)], expected):
+    if "fp8_layout" in arena and not weighted:
+        # Form expected values from the original A input, not DR's output.
+        rounded = x.cpu().to(torch.float8_e4m3fn)
+        exp = (
+            rounded.view(torch.uint8)[:, :1].int() + torch.arange(FP8_SCALES)
+        ) % 5 - 2
+        factors = (2.0**exp).repeat_interleave(SCALE_BLOCK, dim=1)
+        expected = (
+            (rounded.float() * factors * (routes.cpu() >= 0).sum(1, keepdim=True))
+            .bfloat16()
+            .to(x.device)
+        )
+    else:
+        expected = (x.float() * (routes >= 0).sum(dim=1, keepdim=True)).bfloat16()
+    if weighted:
+        _, _, bits = oracle.reference(ranks, rank)
+        expected = (
+            torch.from_numpy(bits.view("int16")).view(torch.bfloat16).to(x.device)
+        )
+    if not torch.equal(out[:count], expected[:count]):
         raise AssertionError((rank, generation, "incorrect role-window return"))
-    emit("role_return_checked", rank, epoch=generation, tokens=x.size(0))
+    emit("role_return_checked", rank, epoch=generation, tokens=count)
 
 
 def poll(torch, arena, ranks, rank, eligible, rows, deadline, owner, model_layers=2):
@@ -173,27 +279,78 @@ def poll(torch, arena, ranks, rank, eligible, rows, deadline, owner, model_layer
 
 
 def materialize_and_send(
-    torch, arena, ranks, rank, rows, device, pa, trace_ticket=None, zero_route=False
+    torch,
+    arena,
+    ranks,
+    rank,
+    rows,
+    device,
+    pa,
+    trace_ticket=None,
+    zero_route=False,
+    weighted_mask=0,
+    da_tokens=DA_CAPACITY,
 ):
     ops = torch.ops.afd_async_op_lib
     rank_prefix = torch.zeros(ranks, dtype=torch.int32, device=device)
     expert_prefix = torch.zeros(512 // ranks, dtype=torch.int32, device=device)
-    groups = torch.zeros(512 // ranks, dtype=torch.int64, device=device) if pa else None
+    direct = not pa and arena.get("test_direct_groups", False)
+    groups = (
+        torch.full((512 // ranks,), -1, dtype=torch.int64, device=device)
+        if pa or direct
+        else None
+    )
     mode = 2 if pa else 3
-    x, _, weights, meta = ops.afd_async_dispatch_recv_arch35_v2(
+    buffers = (
         arena["buffer"],
         arena["workspace"],
         rank_prefix,
         expert_prefix,
         arena["device_context"],
         arena["control"],
-        groups,
-        ranks,
-        rank,
-        rows,
-        False,
-        mode,
     )
+    fp8 = "fp8_layout" in arena
+    params = (ranks, rank, rows, fp8, mode)
+    if direct:
+        for invalid, reason in (
+            (groups.int(), "contiguous int64"),
+            (groups[:-1], "contiguous int64"),
+            (arena["workspace"][: groups.numel() * 8].view(torch.int64), "disjoint"),
+        ):
+            try:
+                ops.afd_async_dispatch_recv_arch35_v2(*buffers, invalid, *params)
+            except RuntimeError as error:
+                if reason not in str(error):
+                    raise
+            else:
+                raise AssertionError((rank, "invalid group tensor accepted", reason))
+    x, sf, weights, meta = ops.afd_async_dispatch_recv_arch35_v2(
+        *buffers, groups, *params
+    )
+    if fp8:
+        x = identity_fp8(
+            torch,
+            x,
+            sf,
+            meta,
+            int(rank_prefix[-1]),
+            expert_prefix,
+            rank,
+            bool(weighted_mask),
+        )
+    if direct:
+        aligned = ((expert_prefix.long() + 31) // 32) * 32
+        reference = torch.diff(aligned, prepend=aligned.new_zeros(1))
+        if not torch.equal(groups, reference):
+            raise AssertionError((rank, "DA group list differs from aligned ends"))
+        if trace_ticket is not None or zero_route:
+            # Each input row for this F hits exactly its first six experts.
+            tokens = len(range(rank - ranks // 2, da_tokens, ranks // 2))
+            count = 0 if zero_route else ((tokens + 31) // 32) * 32
+            expected_groups = [count] * TOPK + [0] * (groups.numel() - TOPK)
+            if groups.tolist() != expected_groups:
+                raise AssertionError((rank, "DA group counts differ from input"))
+        emit("da_groups_checked", rank, tokens=da_tokens, rows=int(groups.sum()))
     if zero_route and (any(rank_prefix.tolist()) or any(expert_prefix.tolist())):
         raise AssertionError((rank, "zero-route window expanded nonzero rows"))
     if trace_ticket is not None:
@@ -205,7 +362,7 @@ def materialize_and_send(
         source = member % (ranks // 2)
         expected = [
             source * DA_CAPACITY + index
-            for index in range(rank - ranks // 2, DA_CAPACITY, ranks // 2)
+            for index in range(rank - ranks // 2, da_tokens, ranks // 2)
         ]
         emit(
             "role_da_materialized",
@@ -222,7 +379,21 @@ def materialize_and_send(
             raise AssertionError(
                 (rank, generation, member, "DA prefix or encoded token index mismatch")
             )
-    # Device copies preserve the route value. Unit weights keep the oracle exact.
+    if weighted_mask:
+        size = oracle.check_dr(
+            rank,
+            ranks,
+            weighted_mask,
+            rank_prefix.cpu().numpy(),
+            expert_prefix.cpu().numpy(),
+            groups.cpu().numpy(),
+            meta[: oracle.TOKENS * (ranks // 2)].cpu().numpy(),
+            x.float().cpu().numpy(),
+            weights.cpu().numpy(),
+        )
+        # Identity expert followed by the same separate route-weight node as the model.
+        x[:size] = (x[:size].float() * weights[:size, None]).bfloat16()
+        emit("weighted_dr_checked", rank, physical_rows=size)
     sent = ops.afd_async_combine_send_arch35_v2(
         x,
         weights,
@@ -255,22 +426,61 @@ def retire_pa_round(torch, arena, ranks, rank, rows, device, deadline):
 
 
 def run_pa(torch, owner, arena, ranks, rank, mask, args, device):
+    if args.weighted_pa:
+        # The non-unit weight oracle uses exactly representable FP8 inputs.
+        arena["unit_scale"] = True
+        epoch, layer = oracle.GENERATION, oracle.LAYER
+        if rank < ranks // 2:
+            inputs = oracle.operands(torch, device, rank, ranks)
+            _scratch = post(
+                torch, arena, inputs, rank, ranks, epoch, layer, PA_CAPACITY
+            )
+            finish_source(
+                torch, arena, inputs, rank, ranks, epoch, PA_CAPACITY, weighted=True
+            )
+            return
+        chosen = poll(
+            torch, arena, ranks, rank, mask, 0, monotonic() + args.timeout, owner
+        )
+        if chosen != (epoch, mask, layer):
+            raise AssertionError((rank, chosen))
+        phase, _ = materialize_and_send(
+            torch, arena, ranks, rank, oracle.QALLOC, device, True, weighted_mask=mask
+        )
+        if phase != 3:
+            raise AssertionError((rank, "weighted transaction did not retire", phase))
+        return
     count, threshold, rows = args.pa_tokens, args.pa_round, args.pa_qalloc
     deadline = monotonic() + args.timeout
     # Leave enough generation space for all possible rounds of the first microbatch.
     batches = ((101, count, 1), (101 + PA_CAPACITY, args.pa_reuse_tokens, 2))
     for generation, tokens, seed in batches:
-        if tokens == 0:
-            continue
         layer = seed % 2
         if rank < ranks // 2:
             operands = source_inputs(torch, device, rank, tokens, seed)
             _scratch = post(
-                torch, arena, operands, rank, ranks, generation, layer, threshold
+                torch,
+                arena,
+                operands,
+                rank,
+                ranks,
+                generation,
+                layer,
+                threshold,
+                logical_rows=tokens,
             )
-            finish_source(torch, arena, operands, rank, ranks, generation, threshold)
+            finish_source(
+                torch,
+                arena,
+                operands,
+                rank,
+                ranks,
+                generation,
+                threshold,
+                logical_rows=tokens,
+            )
             continue
-        for i in range((tokens + threshold - 1) // threshold):
+        for i in range(max(1, (tokens + threshold - 1) // threshold)):
             assert poll(torch, arena, ranks, rank, mask, 0, deadline, owner) == (
                 generation + i,
                 mask,
@@ -298,7 +508,14 @@ def run_independent_pa(torch, owner, arena, ranks, rank, mask, args, device, sto
     second_generation = first_generation + PA_CAPACITY
     batches = {
         source: (
-            (first_generation, args.pa_tokens - index, index, 1 + index),
+            (
+                first_generation,
+                args.pa_late_tokens
+                if source == late and args.pa_late_tokens is not None
+                else args.pa_tokens - index,
+                index,
+                1 + index,
+            ),
             (second_generation, args.pa_reuse_tokens, 1 - index, 3 + index),
         )
         for index, source in enumerate(sources)
@@ -349,10 +566,17 @@ def run_independent_pa(torch, owner, arena, ranks, rank, mask, args, device, sto
 
 def run_da(torch, owner, arenas, ranks, rank, mask, args, device):
     count = ranks // 2
+    reuse_base = (
+        DA_SECOND_BASE + HIGH_GENERATION_BIT
+        if args.same_low_generation
+        else DA_RETRY_BASE
+    )
     if rank < count:
         operands0 = source_inputs(torch, device, rank, DA_CAPACITY, 2, ranks)
         operands1 = source_inputs(torch, device, rank, DA_CAPACITY, 3, ranks)
-        epoch0, epoch1, epoch_next = 201 + rank * 7, 202 + rank * 7, 301 + rank * 7
+        epoch0 = DA_FIRST_BASE + rank * DA_SOURCE_SPAN
+        epoch1 = DA_SECOND_BASE + rank * DA_SOURCE_SPAN
+        epoch_next = reuse_base + rank * DA_SOURCE_SPAN
         oversized = source_inputs(torch, device, rank, DA_CAPACITY + 1, 5)
         try:
             post(torch, arenas[0], oversized, rank, ranks, epoch0 - 1, 0, 0)
@@ -386,7 +610,7 @@ def run_da(torch, owner, arenas, ranks, rank, mask, args, device):
         return
     deadline = monotonic() + args.timeout
     sources = tuple(a for a in range(count) if mask & (1 << a))
-    sequence = ((1, 202, 0), (1, 301, 0), (0, 201, 1))
+    sequence = ((1, DA_SECOND_BASE, 0), (1, reuse_base, 0), (0, DA_FIRST_BASE, 1))
     if args.da_slot0_first:
         sequence = (sequence[-1], *sequence[:-1])
     for slot, base, layer in sequence:
@@ -394,7 +618,7 @@ def run_da(torch, owner, arenas, ranks, rank, mask, args, device):
         for source in sources:
             member = 1 << (slot * count + source)
             picked = poll(torch, arenas[0], ranks, rank, member, 8192, deadline, owner)
-            assert picked == (base + source * 7, member, layer), picked
+            assert picked == (base + source * DA_SOURCE_SPAN, member, layer), picked
             if args.trace_boundary and not args.reference_scheduler:
                 workspace = arenas[0]["workspace"]
                 transport = int(
@@ -460,14 +684,22 @@ def run_fixed_da(torch, owner, arenas, ranks, rank, mask, args, device, store):
     epoch_base = 601
     if rank < count:
         operands = [
-            source_inputs(torch, device, rank, DA_CAPACITY, slot + 2, ranks)
+            source_inputs(torch, device, rank, args.da_tokens, slot + 2, ranks)
             for slot in range(len(arenas))
         ]
         if args.zero_route:
             operands[0][1].fill_(-1)
         inflight = [
             post(
-                torch, arena, data, rank, ranks, epoch_base + slot * 11 + rank, slot, 0
+                torch,
+                arena,
+                data,
+                rank,
+                ranks,
+                epoch_base + slot * 11 + rank,
+                slot,
+                0,
+                logical_rows=args.da_tokens,
             )
             for slot, (arena, data) in enumerate(zip(arenas, operands, strict=True))
         ]
@@ -477,7 +709,14 @@ def run_fixed_da(torch, owner, arenas, ranks, rank, mask, args, device, store):
         for slot in slots:
             generation = epoch_base + slot * 11 + rank
             finish_source(
-                torch, arenas[slot], operands[slot], rank, ranks, generation, 0
+                torch,
+                arenas[slot],
+                operands[slot],
+                rank,
+                ranks,
+                generation,
+                0,
+                logical_rows=args.da_tokens,
             )
         emit(
             "role_da_fixed_windows_checked",
@@ -506,7 +745,7 @@ def run_fixed_da(torch, owner, arenas, ranks, rank, mask, args, device, store):
                 len(arenas),
             )
             assert selected == (generation, 1 << member, slot), selected
-            zero_route = args.zero_route and slot == 0
+            zero_route = args.da_tokens == 0 or (args.zero_route and slot == 0)
             phase, _ = materialize_and_send(
                 torch,
                 arenas[0],
@@ -517,6 +756,7 @@ def run_fixed_da(torch, owner, arenas, ranks, rank, mask, args, device, store):
                 False,
                 None if zero_route else (member, generation),
                 zero_route=zero_route,
+                da_tokens=args.da_tokens,
             )
             assert phase == 3
             emit(
@@ -526,6 +766,31 @@ def run_fixed_da(torch, owner, arenas, ranks, rank, mask, args, device, store):
                 slot=slot,
                 epoch=generation,
             )
+
+
+def guard_window(owner, audit, path, registered):
+    """Protect only unused payload bytes. Never address allocator padding."""
+    intervals = []
+    tails = []
+    for slot in range(audit["window_count"]):
+        views = owner.tensors(slot)
+        payload = views["buffer"]
+        begin = payload.data_ptr() - audit["buffer_offset"]
+        if slot:
+            assert begin == intervals[0][0] + slot * audit["window_stride_bytes"]
+        assert views["control"].data_ptr() == begin + audit["control_offset"]
+        assert payload.numel() == audit["buffer_bytes"]
+        limit = begin + audit["window_stride_bytes"]
+        assert payload.data_ptr() + payload.numel() <= limit
+        for first, last in registered + intervals:
+            assert limit <= first or begin >= last, "registered role windows overlap"
+        intervals.append((begin, limit))
+        pattern = GUARD_PATTERN ^ slot ^ (0x10 if path == "pa" else 0)
+        tail = payload[-GUARD_BYTES:]
+        tail.fill_(pattern)
+        tails.append((tail, pattern))
+    registered.extend(intervals)
+    return tails
 
 
 def run(args):
@@ -545,6 +810,8 @@ def run(args):
     is_a = rank < ranks // 2
     role_masks = dict(zip(("pa", "da"), masks(ranks, args.mode), strict=True))
     owners = {}
+    guards = {}
+    registered = []
     for path in ("pa", "da"):
         mask = role_masks[path]
         if not mask or (is_a and not mask & (1 << rank)):
@@ -555,7 +822,7 @@ def run(args):
             args.session + f"-{path}",
             rank,
             ranks,
-            False,
+            args.dispatch_fp8,
             args.timeout,
             False,
             1 if pa else args.da_windows,
@@ -568,9 +835,13 @@ def run(args):
         owner.wait_peer_ready(store)
         audit = owner.audit()
         payload, stride, windows = expected_window(
-            ranks, is_a, path, mask, args.da_windows
+            ranks, is_a, path, mask, args.da_windows, args.dispatch_fp8
         )
-        peer_payload, peer_stride, _ = expected_window(ranks, not is_a, path, mask)
+        peer_payload, peer_stride, _ = expected_window(
+            ranks, not is_a, path, mask, fp8=args.dispatch_fp8
+        )
+        if args.dispatch_fp8:
+            assert audit["dispatch_fp8"]
         assert (
             audit["buffer_bytes"] == payload
             and audit["arena_bytes"] == stride * windows
@@ -589,6 +860,10 @@ def run(args):
             assert peer["arena_bytes"] == peer_stride * windows
         emit("role_owner_ready", rank, path=path, geometry=audit)
         owners[path] = owner
+        if args.guard_tail:
+            guards[path] = guard_window(owner, audit, path, registered)
+    if guards:
+        torch.npu.synchronize()
     # The mixed case retains both F registrations while the two A roles submit.
     # The barrier is a fixture start line; ordering and retirements stay on device.
     dist.barrier()
@@ -598,6 +873,8 @@ def run(args):
         owner, mask = owners[path], role_masks[path]
         if path == "pa":
             arena = owner.tensors()
+            if args.dispatch_fp8:
+                arena["fp8_layout"] = args.sf_layout
             if args.reference_scheduler and not is_a:
                 arena["poll_timestamps"] = torch.zeros(
                     MQ_TIMESTAMP_WORDS, dtype=torch.int64, device=device
@@ -611,6 +888,11 @@ def run(args):
             arena.clear()
         else:
             arenas = tuple(owner.tensors(slot) for slot in range(args.da_windows))
+            if args.dispatch_fp8:
+                for arena in arenas:
+                    arena["fp8_layout"] = args.sf_layout
+            if args.direct_da_groups and not is_a:
+                arenas[0]["test_direct_groups"] = True
             if args.reference_scheduler and not is_a:
                 arenas[0]["poll_timestamps"] = torch.zeros(
                     MQ_TIMESTAMP_WORDS, dtype=torch.int64, device=device
@@ -625,13 +907,18 @@ def run(args):
                 arena.clear()
         torch.npu.synchronize()
         assert owner.last_error() == 0
+        if args.guard_tail:
+            for tail, pattern in guards.pop(path):
+                assert tail.tolist() == [pattern] * GUARD_BYTES, (rank, path, pattern)
+            del tail
+            emit("role_tail_checked", rank, path=path, unused_bytes=GUARD_BYTES)
         owner.close(store)
     dist.barrier()
     dist.destroy_process_group()
     emit("role_windows_pass", rank, mode=args.mode)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu-check", action="store_true")
     parser.add_argument("--mode", choices=("pa", "da", "mixed"), default="mixed")
@@ -641,7 +928,22 @@ def main():
     parser.add_argument("--trace-boundary", action="store_true")
     parser.add_argument("--da-windows", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--reference-scheduler", action="store_true")
+    parser.add_argument(
+        "--weighted-pa",
+        action="store_true",
+        help="Fixed 4-token PA identity FFN with non-unit weights",
+    )
     parser.add_argument("--fixed-da", action="store_true")
+    parser.add_argument("--dispatch-fp8", action="store_true")
+    parser.add_argument("--sf-layout", choices=("row", "col"), default="row")
+    parser.add_argument("--direct-da-groups", action="store_true")
+    parser.add_argument("--guard-tail", action="store_true")
+    parser.add_argument(
+        "--same-low-generation",
+        action="store_true",
+        help="Keep the low 32 bits unchanged on the second use of DA window 1",
+    )
+    parser.add_argument("--da-tokens", type=int, default=DA_CAPACITY)
     parser.add_argument(
         "--zero-route",
         action="store_true",
@@ -654,12 +956,61 @@ def main():
     parser.add_argument("--pa-reuse-tokens", type=int, default=33)
     parser.add_argument("--pa-round", type=int, default=128)
     parser.add_argument("--pa-qalloc", type=int, default=512)
+    parser.add_argument(
+        "--pa-late-tokens",
+        type=int,
+        help="Override the delayed source in the independent PA fixture",
+    )
     parser.add_argument("--independent-pa", action="store_true")
     parser.add_argument("--extension", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.cpu_check:
-        cpu_check()
-        return
+        return args
+    if not __debug__:
+        parser.error("assertions required")
+    if args.direct_da_groups and args.mode == "pa":
+        parser.error("--direct-da-groups requires a DA source")
+    if args.guard_tail:
+        if args.mode != "pa" and (not args.fixed_da or args.da_tokens >= DA_CAPACITY):
+            parser.error(
+                "DA tail guards require fixed windows and fewer than 512 tokens"
+            )
+        if (
+            args.mode != "da"
+            and max(args.pa_tokens, args.pa_late_tokens or 0, args.pa_reuse_tokens)
+            >= PA_CAPACITY
+        ):
+            parser.error("PA tail guards require fewer than 32768 tokens")
+    if args.same_low_generation and (
+        args.fixed_da or args.mode == "pa" or args.da_windows != 2
+    ):
+        parser.error("--same-low-generation requires dynamic dual DA windows")
+    if args.da_tokens != DA_CAPACITY and (
+        not args.fixed_da or not 0 <= args.da_tokens <= DA_CAPACITY
+    ):
+        parser.error("--da-tokens requires fixed DA windows and 0..512 tokens")
+    if args.pa_late_tokens is not None and (
+        not args.independent_pa or not 1 <= args.pa_late_tokens <= PA_CAPACITY
+    ):
+        parser.error("--pa-late-tokens needs independent PA and 1..32768")
+    if (
+        not 1 <= args.pa_round <= PA_CAPACITY
+        or not 0 <= args.pa_tokens <= PA_CAPACITY
+        or not 0 <= args.pa_reuse_tokens <= PA_CAPACITY
+    ):
+        parser.error("PA inputs and round length must fit the source window")
+    if args.pa_qalloc < TOPK * 32 or args.pa_qalloc % 32:
+        parser.error("PA Q must fit a whole token and align to 32 rows")
+    if args.zero_route and (not args.fixed_da or args.mode == "pa"):
+        parser.error("zero-route must reach the fixed DA branch")
+    if args.weighted_pa and (
+        args.mode != "pa"
+        or not args.reference_scheduler
+        or args.independent_pa
+        or args.fixed_da
+        or args.zero_route
+    ):
+        parser.error("--weighted-pa needs --mode pa --reference-scheduler alone")
     if args.session is None or args.extension is None:
         parser.error("--session and --extension are required with torchrun")
     if args.independent_pa and (
@@ -670,6 +1021,15 @@ def main():
         parser.error(
             "--independent-pa requires two PA sources and two nonempty microbatches"
         )
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.cpu_check:
+        cpu_check()
+        oracle.check_cpu()
+        return
     run(args)
 
 

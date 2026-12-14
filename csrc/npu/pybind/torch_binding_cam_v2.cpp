@@ -136,9 +136,9 @@ DispatchRecvOutputs dispatch_recv_impl(
             (generation != 0 || expected_sources == 0)), "Invalid DR generation or expected source mask");
     const bool paInput = (expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
         (recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8) ||
-         (!fp8 && autoPlanPa && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, true)));
-    const bool compactDa = !fp8 && expected_sources == kAfdUseFrozenDa &&
-        deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, false);
+         (autoPlanPa && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, true, fp8)));
+    const bool compactDa = expected_sources == kAfdUseFrozenDa &&
+        deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, false, fp8);
     TORCH_CHECK(!autoPlanPa || (paInput && group_list != nullptr),
         "Device PA DR requires the F input window and a group list");
     if (!paInput && !compactDa) {
@@ -147,7 +147,7 @@ DispatchRecvOutputs dispatch_recv_impl(
     TORCH_CHECK(bounded ? valid_piece_rows(physical_ranks, rows) : rows >= padded_capacity,
         "Invalid output capacity for the selected Native DR mode");
     if (group_list != nullptr) {
-        TORCH_CHECK((expected_sources == kAfdUseFrozenPiece || autoPlanPa) && group_list->device() == device &&
+        TORCH_CHECK(bounded && group_list->device() == device &&
             group_list->scalar_type() == at::kLong &&
             group_list->is_contiguous() && group_list->dim() == 1 && group_list->numel() == kExperts / physical_ranks &&
             reinterpret_cast<uintptr_t>(group_list->data_ptr()) % kExpertAlignment == 0,
@@ -437,7 +437,7 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
     if (pa_device) {
         TORCH_CHECK(recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8),
             "Expected the A role's full PA return window");
-    } else if (!fp8 && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, true, false)) {
+    } else if (deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, true, false)) {
         TORCH_CHECK(num_tokens <= deep_ep::afd::kDaWindowTokens && credit == nullptr,
             "Compact DA DS requires at most 512 tokens in a DA window");
     } else {
@@ -535,12 +535,12 @@ at::Tensor combine_send_impl(const at::Tensor& x, const at::Tensor& weights, con
     if (return_control.numel() == deep_ep::afd::kAfdPaDeviceReturnControlBytes) {
         TORCH_CHECK((expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
             (AfdNativeCapacity::IsPaDeviceFInputBytes(buffer.numel(), physical_ranks) ||
-             deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, false, true)),
+             deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, true)),
             "Expected a frozen PA device transaction and the F role's input window");
     } else {
         TORCH_CHECK(!autoPlanPa, "Device PA CS requires the PA round ledger");
         if (expected_sources != kAfdUseFrozenDa ||
-            !deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, false, false)) {
+            !deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, false)) {
             check_return_window(buffer, physical_ranks);
         }
     }

@@ -110,7 +110,7 @@ bool IsRegisteredBuffer(const gert::StorageShape* shape, const DispatchConfig& c
         : AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, fp8);
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
         (shape->GetStorageShape().GetDim(0) == bytes ||
-         (!fp8 && config.paCommRoundTokens == 0 && config.numTokens <= deep_ep::afd::kDaWindowTokens &&
+         (config.paCommRoundTokens == 0 && config.numTokens <= deep_ep::afd::kDaWindowTokens &&
           deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), config.ranks, true, false)));
 }
 

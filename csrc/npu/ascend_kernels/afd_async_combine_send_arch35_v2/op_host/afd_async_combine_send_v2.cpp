@@ -74,7 +74,7 @@ bool IsRegisteredBuffer(const gert::StorageShape* shape, int64_t physicalRanks, 
 {
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
         (AfdNativeCapacity::IsRegisteredPayloadBytes(shape->GetStorageShape().GetDim(0), physicalRanks) ||
-         (frozenDa && deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), physicalRanks, false, false)));
+         (frozenDa && deep_ep::afd::IsRoleInboxBytes(shape->GetStorageShape().GetDim(0), physicalRanks, false)));
 }
 
 bool IsPaDeviceReturnControl(const gert::StorageShape* shape)
@@ -90,7 +90,7 @@ bool IsPaDeviceInbox(const gert::StorageShape* shape, int64_t ranks)
     }
     const auto bytes = shape->GetStorageShape().GetDim(0);
     return AfdNativeCapacity::IsPaDeviceFInputBytes(bytes, ranks) ||
-        deep_ep::afd::IsRolePayloadBytes(bytes, ranks, false, true);
+        deep_ep::afd::IsRoleInboxBytes(bytes, ranks, true);
 }
 
 bool IsMatrix(const gert::Shape* shape, int64_t minRows, int64_t columns)

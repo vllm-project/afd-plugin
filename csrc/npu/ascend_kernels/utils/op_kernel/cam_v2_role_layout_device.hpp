@@ -8,6 +8,16 @@
 
 namespace deep_ep::afd {
 
+// A's return allocation has identical length for BF16 and FP8. Check the
+// local owner's negotiated format before the first remote write or claim.
+__aicore__ inline bool role_format_matches(__gm__ void* workspace, bool fp8)
+{
+    auto* layout = reinterpret_cast<__gm__ RoleLayout*>(
+        reinterpret_cast<__gm__ uint8_t*>(workspace) + kRoleLayoutOffset);
+    return AscendC::ReadGmByPassDCache(&layout->version) != kRoleLayoutVersion ||
+        AscendC::ReadGmByPassDCache(&layout->dispatch_fp8) == static_cast<uint64_t>(fp8);
+}
+
 __aicore__ inline RoleLayout read_role_layout(__gm__ void* workspace)
 {
     auto* words = reinterpret_cast<__gm__ RoleLayout*>(
