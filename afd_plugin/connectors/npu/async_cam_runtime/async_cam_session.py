@@ -9,23 +9,13 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
-from afd_plugin.connectors.metadata import (
-    AFDA2FTransferPayload,
-    AFDTransferContext,
-    AFDTransferMetadata,
-)
 from afd_plugin.connectors.npu.async_cam_runtime.backend import CAMSession
-from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
-    AFDAsyncTransferState,
-    _require_async_transfer_state,
-    _validate_topk_payload,
-)
-from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
 
 if TYPE_CHECKING:
     import torch
     from torch import Tensor
 
+    from afd_plugin.connectors.metadata import AFDA2FTransferPayload, AFDTransferContext
     from afd_plugin.connectors.npu.async_cam import (
         AFDAsyncTopology,
         CAMAsyncAFDConnector,
@@ -35,6 +25,9 @@ if TYPE_CHECKING:
     )
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
+    )
+    from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+        AFDAsyncTransferState,
     )
 
 CAM_COMM_ID = 0
@@ -95,6 +88,11 @@ class CompactCAMSession(CAMSession):
         topk_weights: Tensor,
         layout: CAMDispatchLayout | None,
     ) -> None:
+        from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+            _require_async_transfer_state,
+        )
+        from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
+
         states = _require_async_transfer_state(context)
         args = _compact_args(connector, states) | dict(
             x=hidden_states,
@@ -116,6 +114,12 @@ class CompactCAMSession(CAMSession):
         ubatch_idx: int,
         context: AFDTransferContext | None,
     ) -> Tensor:
+        from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+            _require_async_transfer_state,
+            _validate_topk_payload,
+        )
+        from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
+
         payload = self.pending_for(ubatch_idx)
         if payload is None:
             raise RuntimeError(
@@ -204,6 +208,16 @@ class PushCAMSession(CompactCAMSession):
     ) -> AFDA2FTransferPayload:
         import torch
 
+        from afd_plugin.connectors.metadata import (
+            AFDA2FTransferPayload,
+            AFDTransferContext,
+            AFDTransferMetadata,
+        )
+        from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+            AFDAsyncTransferState,
+        )
+        from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
+
         batch_size = int(
             kwargs.get("batch_size", connector.max_num_batched_tokens) or 1
         )
@@ -258,6 +272,11 @@ class PushCAMSession(CompactCAMSession):
         **kwargs: Any,
     ) -> None:
         import torch
+
+        from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
+            _require_async_transfer_state,
+        )
+        from afd_plugin.connectors.npu.async_cam_runtime.io_log import log_cam_op_values
 
         states = _require_async_transfer_state(context)
         token_nums_rankid_layeridx = states.token_nums_rankid_layeridx

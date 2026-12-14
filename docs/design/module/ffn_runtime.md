@@ -489,7 +489,7 @@ workspace, zero bias and layer maps. There is no execution layer beneath the
 ModelRunner and no access to private model parameters from compute.
 
 The native Mega executor (`AsyncCAMMegaExecutor`, the `native_mc2:`
-negotiation path inside `NativeCAMComputeBackend`) consumes the exported
+negotiation path inside `CamV2ComputeBackend`) consumes the exported
 `QuantizedExpertWeights` independently of Layered. It prepares its
 workspace before startup negotiation and binds live `comm_args` and the group
 name after connector initialization, before warmup/capture
@@ -653,7 +653,7 @@ The MegaFFN compute backend lives behind the `FFNComputeBackend` factory
 `ffn_compute_backend=mega_ffn` next to the unchanged `native` backend. Both
 backends implement the same `FFNComputeBackend` interface — build, signed
 admission, transaction execution and lifecycle — but their weight inputs
-are deliberately not unified: `NativeCAMComputeBackend` consumes
+are deliberately not unified: `CamV2ComputeBackend` consumes
 `QuantizedExpertWeights` (dynamic-quant W4A8/W8A8, exported through
 `FFNModel.get_quantized_expert_weights()`), while `MegaFFNServiceBackend`
 consumes `ExpertWeightBundle` exports (BF16 or MXFP4_E8M0, exported through
@@ -678,7 +678,7 @@ revalidates the layer directory without registering communication twice.
 This service binding is a different mechanism from the native Mega
 executor's `comm_args`, and the two must not be conflated. The native
 `AsyncCAMMegaExecutor` (the `native_mc2:` negotiation path inside
-`NativeCAMComputeBackend`) binds the connector's live `comm_args` tensor
+`CamV2ComputeBackend`) binds the connector's live `comm_args` tensor
 and group name after connector initialization, before warmup/capture
 (`bind_communication()`), and runs MC2 communication operators inside the
 runner's transaction. The MegaFFN `MegaFFNServiceBinding` is instead

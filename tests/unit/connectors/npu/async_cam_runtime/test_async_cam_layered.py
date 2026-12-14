@@ -25,9 +25,6 @@ from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     QuantizedExpertWeights,
     expert_weight_signature,
 )
-from afd_plugin.v1.worker.npu.ffn_compute_backend import (  # noqa: E402
-    NativeCAMComputeBackend,
-)
 from tests.unit.fakes.async_ffn import load_async_modules  # noqa: E402
 
 
@@ -290,10 +287,8 @@ def test_runner_preserves_raw_context_and_chunk_capacity(monkeypatch):
         return torch.empty(8, 32, dtype=torch.bfloat16)
 
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
-    backend = sys.modules[
-        "afd_plugin.v1.worker.npu.ffn_compute_backend"
-    ]
-    native = backend.NativeCAMComputeBackend.__new__(backend.NativeCAMComputeBackend)
+    backend = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    native = backend.CamV2ComputeBackend.__new__(backend.CamV2ComputeBackend)
     native._layered_executor = compute
     native._mega_executor = None
     native._afd_async_executor = None
@@ -329,7 +324,8 @@ def capture_payload():
 
 
 def layered_backend(connector, compute):
-    native = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
+    backend = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    native = backend.CamV2ComputeBackend.__new__(backend.CamV2ComputeBackend)
     native._layered_executor = compute
     native._mega_executor = None
     native._afd_async_executor = None
@@ -340,7 +336,8 @@ def layered_backend(connector, compute):
     return native
 
 
-def test_partial_capture_retains_payload_before_compute_failure():
+def test_partial_capture_retains_payload_before_compute_failure(monkeypatch):
+    load_async_modules(monkeypatch)
     payload = capture_payload()
     events = []
 
@@ -367,7 +364,8 @@ def test_partial_capture_retains_payload_before_compute_failure():
     assert owned == [payload]
 
 
-def test_partial_capture_retains_output_before_combine_failure():
+def test_partial_capture_retains_output_before_combine_failure(monkeypatch):
+    load_async_modules(monkeypatch)
     payload = capture_payload()
     output = torch.empty(8, 32, dtype=torch.bfloat16)
     events = []

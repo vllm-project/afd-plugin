@@ -54,6 +54,7 @@ class CAMSession(FFNExecutionSession, ABC):
     """Common lifecycle; registered-buffer sessions also supply nonblocking work."""
 
     supports_megaffn_service = False
+    shares_scheduler_batch_limit = True
 
     @property
     @abstractmethod

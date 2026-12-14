@@ -61,6 +61,32 @@ def negotiate(owners, plans, signatures):
         return [future.exception(timeout=3) for future in futures]
 
 
+@pytest.mark.parametrize("counts, expected", [((1, 1), 1), ((3, 3), 3), ((2, 3), None)])
+def test_da_owner_count_is_negotiated_before_registration(counts, expected):
+    store = MemoryStore()
+    owners = startup_world(attn=2, ffn=2, store=store)
+    for owner in owners[2:]:
+        owner.plan = full_plan(requested="eager")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(
+                owner.initialize,
+                store,
+                "native_a5_single_batch:da-mb",
+                da_offer=(3, count),
+            )
+            for owner, count in zip(owners, (*counts, 0, 0), strict=True)
+        ]
+        errors = [future.exception(timeout=3) for future in futures]
+    if expected is None:
+        assert all(
+            error is not None and "microbatch count" in str(error) for error in errors
+        )
+    else:
+        assert errors == [None] * 4
+        assert [owner.da_window_count for owner in owners] == [expected] * 4
+
+
 @pytest.mark.parametrize("world", [4, 16])
 def test_shared_failure_check_uses_one_store_request(world, monkeypatch):
     owners = startup_world(attn=world - 2, ffn=2)
@@ -203,13 +229,35 @@ def test_capacity_matches_native_float32_factor(monkeypatch):
     assert cam_receive_capacity() == 16
 
 
-@pytest.mark.parametrize("protocol", ["pull_v1:", "afd_async_v2:"])
+@pytest.mark.parametrize(
+    "protocol", ["pull_v1:", "afd_async_v2:", "native_a5_single_batch:pd_v1:"]
+)
 def test_transport_requires_agreement_even_in_eager_mode(protocol):
     owners = startup_world(1, 1)
     errors = negotiate(
         owners, [None, full_plan(requested="eager")], [protocol + "layout", "push"]
     )
     assert all("transport signatures" in str(error) for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("ffn_signature", "matches"),
+    [
+        ("native_a5_single_batch:pd_v1:(32768, 512)", True),
+        ("native_a5_single_batch:pd_v1:(32768, 1024)", False),
+    ],
+)
+def test_native_eager_negotiates_window_geometry(ffn_signature, matches):
+    owners = startup_world(1, 1)
+    errors = negotiate(
+        owners,
+        [None, full_plan(requested="eager", requires_service_start=True)],
+        ["native_a5_single_batch:pd_v1:(32768, 512)", ffn_signature],
+    )
+    if matches:
+        assert errors == [None, None]
+    else:
+        assert all("transport signatures" in str(error) for error in errors), errors
 
 
 @pytest.mark.parametrize(

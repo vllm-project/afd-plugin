@@ -52,6 +52,7 @@ def load_async_modules(monkeypatch):
     torch.int64 = "int64"
     torch.uint8 = "uint8"
     for name in (
+        "torch_npu",
         "torch.distributed",
         "torch.distributed.distributed_c10d",
         "torch.distributed.rendezvous",
@@ -89,6 +90,7 @@ def load_async_modules(monkeypatch):
         "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
     )
     load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.afd_async_experts")
+    load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.afd_async_mxfp")
     load_host_module(monkeypatch, "tests.unit.fakes.connector")
     # The real weight contracts load under the stubbed torch so bundle
     # validation runs for real; a stub would silently accept anything.

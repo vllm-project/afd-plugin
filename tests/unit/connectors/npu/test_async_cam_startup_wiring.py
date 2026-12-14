@@ -27,7 +27,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     FFNGraphPlan,
     resolve_ffn_mode,
 )
-from afd_plugin.v1.worker.npu.ffn_compute_backend import merge_expert_weight_bundles
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
 from tests.unit.fakes.async_ffn import (
@@ -37,7 +36,6 @@ from tests.unit.fakes.async_ffn import (
     load_host_module,
     service_model,
 )
-from tests.unit.fakes.connector import FakeFFNSession
 from tests.unit.fakes.graph import Graph
 from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
 
@@ -909,7 +907,7 @@ def receiver_graph_worker(ffn_owners, monkeypatch):
     monkeypatch.setattr(
         runtime.torch.npu, "graph", lambda *args, **kwargs: nullcontext()
     )
-    native_type = backend_module().NativeCAMComputeBackend
+    native_type = backend_module().CamV2ComputeBackend
     backend = native_type.__new__(native_type)
     backend._layered_executor = lambda hidden, *args, **kwargs: hidden
     backend._mega_executor = None
@@ -1252,7 +1250,7 @@ def test_runner_drain_returns_completed_response_or_session_error(
     responses = []
     runner.connector.send_ffn_output = lambda output, context: responses.append(output)
     # The host executor emits a peer response; it does not simulate device compute.
-    native_type = backend_module().NativeCAMComputeBackend
+    native_type = backend_module().CamV2ComputeBackend
     backend = native_type.__new__(native_type)
     backend._mega_executor = lambda: runner.connector.send_ffn_output("response", None)
     backend._afd_async_executor = None
@@ -1385,7 +1383,7 @@ def service_runner(monkeypatch):
         topology=SimpleNamespace(role_rank=0),
         release_megaffn_service=lambda: None,
         graph_startup=AsyncCAMGraphStartup(2, 2, 3),
-        ffn_session=FakeFFNSession,
+        ffn_session=sys.modules["tests.unit.fakes.connector"].FakeFFNSession,
         recv_attn_output=Mock(side_effect=AssertionError("external DR")),
         send_ffn_output=Mock(side_effect=AssertionError("external CS")),
         close=lambda: events.append("close"),
@@ -1488,7 +1486,7 @@ def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeyp
     connector = SimpleNamespace(
         is_initialized=False,
         graph_startup=peers[1],
-        ffn_session=FakeFFNSession,
+        ffn_session=sys.modules["tests.unit.fakes.connector"].FakeFFNSession,
     )
 
     def initialize():
@@ -1667,7 +1665,9 @@ def test_mxfp_merges_target_and_draft_into_one_service(service_runner, draft_ids
             get_ffn_layer_id_limit=lambda: 46,
         )
     )
-    merged = merge_expert_weight_bundles(runner.model, runner.draft_model)
+    merged = backend_module().merge_expert_weight_bundles(
+        runner.model, runner.draft_model
+    )
     expected = {**target, **draft}
     assert merged == expected
     assert all(merged[i] is layer for i, layer in expected.items())
@@ -1697,7 +1697,7 @@ def test_mxfp_merge_rejects_collisions_and_incomplete_exports(
         get_expert_weight_bundles=lambda: {i: object() for i in exported},
     )
     with pytest.raises(ValueError, match=message):
-        merge_expert_weight_bundles(runner.model, runner.draft_model)
+        backend_module().merge_expert_weight_bundles(runner.model, runner.draft_model)
 
 
 @pytest.mark.parametrize("limits", [(10.0, 10.0, 10.0), (0.0, 10.0, 10.0)])
@@ -1836,7 +1836,7 @@ def test_attention_megaffn_readiness_timeout_publishes_failure(modules, monkeypa
     connector.attn_size = 1
     connector.local_rank = 0
     connector.hccl_buffer_size_mb = 1024
-    connector.extra_info = SimpleNamespace(registration_timeout_s=1)
+    connector.extra_info = cam.AFDAsyncExtraInfo(registration_timeout_s=1)
     connector._session = Mock()
     connector.graph_startup = Mock(mode="eager")
     failure = TimeoutError("MegaFFN startup timeout")
@@ -2079,3 +2079,138 @@ def test_service_graph_failure_retries_lease_release_without_device_stop(
     connector.release_megaffn_service.assert_has_calls([call(), call()])
     service.stop_persistent.assert_not_called()
     assert "close" in events
+
+
+@pytest.fixture
+def cam_v2_session(monkeypatch, modules):
+    prefix = "afd_plugin.connectors.npu.async_cam_runtime"
+    load_host_module(monkeypatch, prefix + ".cam_v2_a5_session")
+    pd = load_host_module(monkeypatch, prefix + ".cam_v2_a5_pd_session")
+    monkeypatch.setenv("AFD_CAM_V2_A5_ROLE_WINDOWS", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_DA_DUAL_WINDOW", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_PD_TOPOLOGY", "mixed")
+    monkeypatch.setenv("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", "dp1")
+    monkeypatch.delenv("AFD_CAM_V2_A5_PA_QALLOC", raising=False)
+    monkeypatch.delenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", raising=False)
+    monkeypatch.delenv("AFD_CAM_V2_A5_DISPATCH_FP8", raising=False)
+    monkeypatch.delenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", raising=False)
+
+    def create(n=4, role="shared_ffn", windows=2, budget=262144):
+        topology = SimpleNamespace(attn_size=n, ffn_size=n, expert_per_rank=256 // n)
+        return pd.CamV2A5PDSession(
+            AsyncCAMGraphStartup(0, n, n * 2),
+            topology,
+            4096,
+            6,
+            32768,
+            1,
+            budget,
+            pd_role=role,
+            da_window_count=windows,
+        )
+
+    return create
+
+
+@pytest.mark.parametrize("n", [2, 4])
+@pytest.mark.parametrize(
+    "quantum,rows", [(1, 192), (128, 480), (512, 1856), (32768, 117984)]
+)
+def test_cam_v2_all_roles_negotiate_same_pa_budget(
+    cam_v2_session, monkeypatch, n, quantum, rows
+):
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(quantum))
+    signatures = {
+        cam_v2_session(n, role).allocation_signature("128")
+        for role in ("pa", "da", "shared_ffn")
+    }
+    pa = (1 << (n // 2)) - 1
+    da = ((1 << n) - 1) ^ pa
+    assert signatures == {(32768, 262144, "128", quantum, rows, 1, pa, da, 0)}
+
+
+@pytest.mark.parametrize(
+    "layout,quantum,factor,budget,rows",
+    [
+        ("dp1", 32768, "1.2", 262144, 117984),
+        ("dp2_tp1", 32768, "1.2", 262144, 59008),
+        ("dp1", 128, "1", 262144, 384),
+        ("dp1", 320, "1.1", 262144, 1056),
+        ("dp1", 320, "1.10000000000000001", 262144, 1088),
+        ("dp1", 1, "2.5", 262144, 192),
+        ("dp1", 32768, "6", 4127, 4096),
+    ],
+)
+def test_cam_v2_factor_negotiates_aligned_budget(
+    cam_v2_session, monkeypatch, layout, quantum, factor, budget, rows
+):
+    monkeypatch.setenv("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", layout)
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(quantum))
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", factor)
+    signatures = {
+        cam_v2_session(role=role, budget=budget).allocation_signature("128")
+        for role in ("pa", "da", "shared_ffn")
+    }
+    assert {signature[3:5] for signature in signatures} == {(quantum, rows)}
+
+
+def test_cam_v2_rejects_ambiguous_pa_budget(cam_v2_session, monkeypatch):
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", "1.2")
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_QALLOC", "512")
+    with pytest.raises(ValueError, match="Configure only one"):
+        cam_v2_session()
+
+
+@pytest.mark.parametrize("windows", [1, 2, 3])
+def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, monkeypatch, windows):
+    session = cam_v2_session(role="da", windows=windows, budget=4127)
+    assert session.capacity == 512 and session.da_window_count == windows
+    assert session.allocation_signature("128")[4] == 4096
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_QALLOC", "192")
+    assert cam_v2_session().allocation_signature("128")[4] == 192
+
+
+@pytest.mark.parametrize(
+    "option,value,reason",
+    [
+        ("ROUND_TOKENS", 0, "PA round tokens"),
+        ("ROUND_TOKENS", 32769, "PA round tokens"),
+        ("QALLOC", 160, "Q_alloc"),
+        ("QALLOC", 193, "Q_alloc"),
+        ("QALLOC", 262176, "Q_alloc"),
+        ("COMPUTE_CAPACITY_FACTOR", "NaN", "CAPACITY_FACTOR"),
+        ("COMPUTE_CAPACITY_FACTOR", "infinity", "CAPACITY_FACTOR"),
+        ("COMPUTE_CAPACITY_FACTOR", "text", "CAPACITY_FACTOR"),
+        ("COMPUTE_CAPACITY_FACTOR", "0.9", "CAPACITY_FACTOR"),
+        ("COMPUTE_CAPACITY_FACTOR", "6.000001", "CAPACITY_FACTOR"),
+    ],
+)
+def test_cam_v2_rejects_invalid_pa_budget(
+    cam_v2_session, monkeypatch, option, value, reason
+):
+    monkeypatch.setenv("AFD_CAM_V2_A5_PA_" + option, str(value))
+    with pytest.raises(ValueError, match=reason):
+        cam_v2_session()
+
+
+def test_cam_v2_mxfp8_requires_device_scale_consumer(cam_v2_session, monkeypatch):
+    monkeypatch.setenv("AFD_CAM_V2_A5_DISPATCH_FP8", "1")
+    monkeypatch.setenv("AFD_CAM_V2_A5_DEVICE_LAYERED", "0")
+    with pytest.raises(ValueError, match="FP8 dispatch requires"):
+        cam_v2_session()
+
+
+def test_cam_v2_mxfp8_collective_contract(cam_v2_session, monkeypatch):
+    monkeypatch.setenv("AFD_CAM_V2_A5_DEVICE_LAYERED", "1")
+    baseline = cam_v2_session().allocation_signature("128")
+    monkeypatch.setenv("AFD_CAM_V2_A5_DISPATCH_FP8", "1")
+    for role in ("pa", "da", "shared_ffn"):
+        assert cam_v2_session(role=role).allocation_signature("128") == baseline + (
+            "mxfp8",
+        )
+
+
+@pytest.mark.parametrize("windows", [0, 4])
+def test_cam_v2_rejects_windows_outside_supported_range(cam_v2_session, windows):
+    with pytest.raises(ValueError, match="between 1 and 3"):
+        cam_v2_session(windows=windows)

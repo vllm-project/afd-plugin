@@ -18,7 +18,7 @@ from afd_plugin.v1.worker.npu.async_ffn_model_runner import (  # noqa: E402
     AsyncNPUFFNModelRunner,
 )
 from afd_plugin.v1.worker.npu.ffn_compute_backend import (  # noqa: E402
-    NativeCAMComputeBackend,
+    CamV2ComputeBackend,
 )
 
 
@@ -84,7 +84,7 @@ def session_harness(monkeypatch):
     connector.recv_attn_output = receive
     connector.send_ffn_output = send
     connector.ffn_session = FFNExecutionSession
-    backend = NativeCAMComputeBackend.__new__(NativeCAMComputeBackend)
+    backend = CamV2ComputeBackend.__new__(CamV2ComputeBackend)
     backend._layered_executor = execute
     backend._mega_executor = None
     backend._afd_async_executor = None

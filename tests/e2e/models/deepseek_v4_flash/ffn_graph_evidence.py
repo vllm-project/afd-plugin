@@ -24,7 +24,7 @@ from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
 )
 from afd_plugin.v1.worker.npu.ffn_compute_backend import (
     MegaFFNServiceBackend,
-    NativeCAMComputeBackend,
+    CamV2ComputeBackend,
 )
 from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
 
@@ -32,7 +32,7 @@ from afd_plugin.v1.worker.npu.ffn_worker import AFDNPUFFNWorker
 def runner_mega_executor(runner):
     """Native mega executor selected by the runner's compute backend, if any."""
     backend = runner.compute_backend
-    if isinstance(backend, NativeCAMComputeBackend):
+    if isinstance(backend, CamV2ComputeBackend):
         return backend._mega_executor
     return None
 
@@ -50,7 +50,7 @@ def snapshot(runner) -> dict:
         execution = "uninitialized"
         if isinstance(backend, MegaFFNServiceBackend):
             execution = "mega_ffn"
-        elif isinstance(backend, NativeCAMComputeBackend):
+        elif isinstance(backend, CamV2ComputeBackend):
             execution = "mega" if backend._mega_executor is not None else "layered"
         result.update(
             execution=execution,

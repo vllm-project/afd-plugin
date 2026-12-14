@@ -66,6 +66,13 @@ from afd_plugin.distributed import (
     create_hccl_process_group_options,
     init_afd_process_group,
 )
+from afd_plugin.distributed.cam_v2_pd import (
+    CAM_V2_PD_ROLE_KEY,
+    CamV2PDRole,
+    cam_v2_role_source_masks,
+    cam_v2_role_windows_enabled,
+    parse_cam_v2_pd_role,
+)
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
 
 if TYPE_CHECKING:
@@ -77,7 +84,6 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
         CAMDispatchLayout,
     )
-    from afd_plugin.v1.worker.npu.ffn_compute_backend import FFNModel
 
 
 @dataclass(frozen=True)
@@ -95,6 +101,7 @@ class MegaFFNServiceBinding:
     recv_rank: int
     device: torch.device
 
+
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
 DEFAULT_REGISTRATION_TIMEOUT_S = 1800
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
@@ -106,6 +113,7 @@ _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         ATTN_RANKS_PER_DP_CONFIG_KEY,
         "hccl_buffer_size",
         "registration_timeout_s",
+        CAM_V2_PD_ROLE_KEY,
     },
 )
 
@@ -174,6 +182,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     dynamic_quant: int = 0
     attn_ranks_per_dp: int = 1
     hccl_buffer_size: int | None = None
+    cam_v2_pd_role: CamV2PDRole | None = None
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
 
     @classmethod
@@ -210,6 +219,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 raw.get("registration_timeout_s", DEFAULT_REGISTRATION_TIMEOUT_S),
                 field_name="registration_timeout_s",
             ),
+            cam_v2_pd_role=parse_cam_v2_pd_role(raw.get(CAM_V2_PD_ROLE_KEY)),
             hccl_buffer_size=coerce_optional_extra_positive_int(
                 raw.get("hccl_buffer_size"),
                 field_name="hccl_buffer_size",
@@ -229,6 +239,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             result["ffn_mega_moe"] = True
         if self.registration_timeout_s != DEFAULT_REGISTRATION_TIMEOUT_S:
             result["registration_timeout_s"] = self.registration_timeout_s
+        if self.cam_v2_pd_role is not None:
+            result[CAM_V2_PD_ROLE_KEY] = self.cam_v2_pd_role
         if self.hccl_buffer_size is not None:
             result["hccl_buffer_size"] = self.hccl_buffer_size
         return result
@@ -321,6 +333,26 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def _create_session(
         self, backend: CAMBackend, extra_info: AFDAsyncExtraInfo
     ) -> PushCAMSession | PullCAMSession | RegisteredBufferSession:
+        if extra_info.cam_v2_pd_role is not None:
+            if (
+                backend is not CAMBackend.REGISTERED_BUFFER
+                or self.activation_dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "CAM V2 PA/DA requires the A5 registered BF16 connector"
+                )
+            from .async_cam_runtime.cam_v2_a5_pd_session import CamV2A5PDSession
+
+            return CamV2A5PDSession(
+                self.graph_startup,
+                self.topology,
+                self.hidden_size,
+                self.topk,
+                self.max_num_batched_tokens // self.tp_size,
+                self.tp_size,
+                cam_receive_capacity(),
+                pd_role=extra_info.cam_v2_pd_role,
+            )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:
                 raise ValueError("Ascend 950 AFD_ASYNC requires BF16 Push transport")
@@ -360,6 +392,17 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         return self._session.has_pending_attention
 
     @property
+    def allows_overlapping_attention_windows(self) -> bool:
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
+            CamV2A5Session,
+        )
+
+        return (
+            isinstance(self._session, CamV2A5Session)
+            and self._session.source_uses_da_windows
+        )
+
+    @property
     def is_initialized(self) -> bool:
         """Return whether the CAM HCCL group and operator buffers are ready."""
         return self._initialized
@@ -373,7 +416,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     ) -> MegaFFNServiceBinding:
         """Borrow the initialized FFN allocation until Persistent has stopped."""
         if not self._initialized:
-            raise RuntimeError("Initialize CAM registered buffers before binding MegaFFN")
+            raise RuntimeError(
+                "Initialize CAM registered buffers before binding MegaFFN"
+            )
         if not isinstance(self._session, RegisteredBufferSession):
             raise NotImplementedError(
                 "CAM MegaFFN service communication binding is not available"
@@ -411,11 +456,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         try:
             self._session.initialize(f"npu:{self.local_rank}", self.group_name)
             self._session.await_registration(self.extra_info.registration_timeout_s)
-            if (
-                self.afd_config.ffn_compute_backend == "mega_ffn"
-                and self.world_rank < self.attn_size
-            ):
-                self.graph_startup.phase("megaffn-ready", timeout_seconds=900)
+            if self.world_rank < self.attn_size:
+                if self.extra_info.cam_v2_pd_role is not None:
+                    if self.graph_startup.requires_service_start:
+                        self.graph_startup.wait_service_ready(
+                            timeout_seconds=self.extra_info.registration_timeout_s,
+                        )
+                elif self.afd_config.ffn_compute_backend == "mega_ffn":
+                    self.graph_startup.phase("megaffn-ready", timeout_seconds=900)
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
@@ -433,12 +481,29 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             str(self.activation_dtype),
             self.dynamic_quant,
             self.tp_size,
-            self.max_num_batched_tokens,
         )
+        if self._session.shares_scheduler_batch_limit:
+            geometry += (self.max_num_batched_tokens,)
         hccl_mib = self.hccl_buffer_size_mb or os.environ.get("HCCL_BUFFSIZE", "")
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
-        self.graph_startup.initialize(store, signature)
+        if self.extra_info.cam_v2_pd_role is not None and (
+            cam_v2_role_windows_enabled()
+            and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
+        ):
+            _, da_sources = cam_v2_role_source_masks(self.attn_size)
+            if da_sources:
+                parallel = self.vllm_config.parallel_config
+                count = 0
+                if self.extra_info.cam_v2_pd_role == "da":
+                    count = int(parallel.num_ubatches) if parallel.use_ubatching else 1
+                self.graph_startup.initialize(
+                    store, signature + ":da-mb", da_offer=(da_sources, count)
+                )
+            else:
+                self.graph_startup.initialize(store, signature)
+        else:
+            self.graph_startup.initialize(store, signature)
         if self.graph_startup.mode == "full":
             try:
                 if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:
