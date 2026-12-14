@@ -24,6 +24,7 @@ UNIT = (
     "tests/unit/package/test_ascend_build_files.py",
     "tests/unit/connectors/npu/test_async_cam_startup.py",
     "tests/unit/connectors/npu/test_async_cam_startup_wiring.py",
+    "tests/unit/connectors/npu/async_cam_runtime/test_cam_v2_a5_session.py",
     "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py",
     "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py",
     "tests/unit/distributed/test_topology.py",
@@ -275,15 +276,17 @@ def main():
             expected.add(f"{NPU}::test_a5_quantized_layered_graph_replay[{variant}]")
             for stage in ("w2", "w13"):
                 expected.add(f"{NPU}::test_a5_mx_layer_selection[{stage}-{variant}]")
+        for precision in ("bf16", "mxfp8"):
+            expected.add(f"{NPU}::test_a5_fixed_capacity_route_prefix[{precision}]")
+        for case in ("empty", "partial", "full"):
+            expected.add(f"{NPU}::test_a5_cam_v2_preweight_skips_unused_rows[{case}]")
         if {
             line for line in result.stdout.splitlines() if line.startswith(NPU + "::")
         } != expected:
             raise ValueError(result.stdout)
-        print("Collected 12 layered test IDs. None executed on device.")
+        print(f"Collected {len(expected)} layered test IDs. None executed on device.")
         if skipped:
-            print(
-                f"INCOMPLETE: {len(skipped)} skips (including modules)"
-            )
+            print(f"INCOMPLETE: {len(skipped)} skips (including modules)")
             if not args.allow_skips:
                 raise SystemExit(2)
     print("Host run only. Skips are pending and must be reported separately.")

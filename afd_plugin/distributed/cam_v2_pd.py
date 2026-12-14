@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -19,7 +18,7 @@ PA_SOURCE_MASK: Final = 0b0011
 DA_SOURCE_MASK: Final = 0b1100
 DA_WINDOW_TOKENS: Final = 512
 DA_MAX_WINDOWS: Final = 3
-DA_WINDOWS: Final = 2
+PA_ROUND_LIMIT: Final = 32768
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,40 +42,28 @@ def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     )
 
 
-def cam_v2_role_windows_enabled() -> bool:
-    return os.environ.get("AFD_CAM_V2_A5_ROLE_WINDOWS") == "1"
-
-
 def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
     return (
         afd_config.connector == AFD_ASYNC_CONNECTOR
         and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
-        and os.environ.get("AFD_CAM_V2_A5_FLASH") == "1"
-        and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
-        and cam_v2_role_windows_enabled()
     )
 
 
-def cam_v2_independent_pa_sources(attention_ranks: int) -> bool:
-    mode = os.environ.get("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", "dp1")
-    if mode == "dp1":
+def cam_v2_independent_pa_sources(
+    attention_ranks: int, attention_topology: str, tp: int
+) -> bool:
+    pa, da = cam_v2_role_source_masks(attention_ranks, attention_topology)
+    if tp == max(pa.bit_count(), da.bit_count()):
         return False
-    if mode != "dp2_tp1":
-        raise ValueError(f"Invalid CAM V2 PD Attention layout {mode!r}")
-    if not cam_v2_role_windows_enabled() or cam_v2_role_source_masks(
-        attention_ranks
-    ) != (PA_SOURCE_MASK, DA_SOURCE_MASK):
-        raise ValueError("CAM V2 DP2/TP1 requires compact 2PA+2DA+4F placement")
-    return True
+    if tp == 1 and (pa, da) == (PA_SOURCE_MASK, DA_SOURCE_MASK):
+        return True
+    raise ValueError("CAM V2 requires one DP per role or mixed 2PA+2DA DP2/TP1")
 
 
-def cam_v2_role_source_masks(attention_ranks: int) -> tuple[int, int]:
-    """Global A-rank masks used consistently by placement, owner and poll."""
-    mode = os.environ.get("AFD_CAM_V2_A5_PD_TOPOLOGY", "mixed")
+def cam_v2_role_source_masks(attention_ranks: int, mode: str) -> tuple[int, int]:
+    """Global A-rank masks shared by placement, owner and Poll."""
     if attention_ranks not in (2, 4):
         raise ValueError("CAM V2 requires 2A2F or 4A4F")
-    if not cam_v2_role_windows_enabled() and (mode != "mixed" or attention_ranks != 4):
-        raise ValueError("Single-role and four-card PD require CAM V2 role windows")
     all_sources = (1 << attention_ranks) - 1
     if mode == "pa":
         return all_sources, 0
@@ -97,23 +84,19 @@ def cam_v2_pd_placement(
     )
     if role is None:
         return None
-    if (
-        afd_config.connector != AFD_ASYNC_CONNECTOR
-        or os.environ.get("AFD_CAM_V2_A5_FLASH") != "1"
-        or not afd_config.async_dp
-    ):
+    if afd_config.connector != AFD_ASYNC_CONNECTOR or not afd_config.async_dp:
         raise ValueError("cam_v2_pd_role requires CAM V2 eager CAMAsyncAFDConnector")
     attn = afd_config.num_attention_ranks
     ffn = afd_config.num_ffn_ranks
-    if not cam_v2_role_windows_enabled() and (attn, ffn) != (4, 4):
-        raise ValueError(
-            "CAM V2 PD requires four global Attention ranks and four FFN ranks"
-        )
     if attn != ffn:
         raise ValueError("CAM V2 PD requires matching global Attention and FFN counts")
-    pa_mask, da_mask = cam_v2_role_source_masks(attn)
+    extra = afd_config.connector_extra_config
+    mode = extra.get("attention_topology", "mixed")
+    pa_mask, da_mask = cam_v2_role_source_masks(attn, mode)
     pa_ranks, da_ranks = pa_mask.bit_count(), da_mask.bit_count()
-    independent_pa = cam_v2_independent_pa_sources(attn)
+    independent_pa = cam_v2_independent_pa_sources(
+        attn, mode, int(extra.get("attn_ranks_per_dp", 1))
+    )
     parallel = vllm_config.parallel_config
     if (
         parallel.pipeline_parallel_size,

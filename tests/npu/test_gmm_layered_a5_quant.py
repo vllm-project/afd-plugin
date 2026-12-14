@@ -315,3 +315,99 @@ def test_a5_quantized_layered_graph_replay(ascend950_ops_runtime, variant):
                 atol=0,
                 rtol=0,
             )
+
+
+@pytest.mark.parametrize("dispatch_fp8", [True, False], ids=["mxfp8", "bf16"])
+def test_a5_fixed_capacity_route_prefix(ascend950_ops_runtime, dispatch_fp8):
+    """Flash uses a device count table with fixed storage and a changing row extent."""
+    torch = ascend950_ops_runtime
+    from vllm_ascend.utils import enable_custom_op
+
+    from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import AfdAsyncMXFPExecutor
+
+    assert enable_custom_op()
+    capacity = 512
+    counts = (32, 0, 64, 32)
+    rows = sum(counts)
+    x, w13, s13, x_scales, _ = _mx_inputs(
+        torch, "mxa8w4", n=K * 2, counts=(capacity, 0, 0, 0)
+    )
+    _, w2, s2, _, _ = _mx_inputs(torch, "mxa8w4", counts=(capacity, 0, 0, 0))
+    executor = AfdAsyncMXFPExecutor.__new__(AfdAsyncMXFPExecutor)
+    executor._layered_w13, executor._layered_s13 = w13, s13
+    executor._layered_w2, executor._layered_s2 = w2, s2
+    executor._layered_clamp = 0.0
+    if dispatch_fp8:
+        dispatch_scales = (
+            x_scales.view(torch.uint8).view(capacity, K // 32).view(torch.int16)
+        )
+    else:
+        x = x.to(torch.bfloat16)
+        dispatch_scales = None
+    layer = torch.ones((1,), dtype=torch.int64, device=x.device)
+    groups = torch.tensor(counts, dtype=torch.int64, device=x.device)
+
+    def evaluate(activation, scales):
+        output = torch.empty(
+            (activation.size(0), K), dtype=torch.bfloat16, device=x.device
+        )
+        return executor.run_device_selected(
+            activation, groups, layer, output, dispatch_scale=scales
+        )
+
+    reference = evaluate(
+        x[:rows], None if dispatch_scales is None else dispatch_scales[:rows]
+    )
+    changed = x.clone()
+    changed[rows:].view(torch.uint8).fill_(35)
+    actual = evaluate(changed, dispatch_scales)
+    torch.testing.assert_close(actual[:rows], reference, atol=0, rtol=0)
+    groups.zero_()
+    assert evaluate(changed, dispatch_scales).shape == (capacity, K)
+    torch.npu.synchronize()
+
+    group_cases = ((0, counts), (1, (0, 32, 0, 32)), (0, counts))
+    groups.copy_(torch.tensor(counts, dtype=torch.int64, device=x.device))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        graph_output = evaluate(changed, dispatch_scales)
+    for slot, pattern in group_cases:
+        layer.fill_(slot)
+        groups.copy_(torch.tensor(pattern, dtype=torch.int64, device=x.device))
+        valid = sum(pattern)
+        golden = evaluate(
+            x[:valid], None if dispatch_scales is None else dispatch_scales[:valid]
+        )
+        graph.replay()
+        torch.testing.assert_close(graph_output[:valid], golden, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        pytest.param((0, 0, 0, 0), id="empty"),
+        pytest.param((32, 0, 64, 32), id="partial"),
+        pytest.param((512, 0, 0, 0), id="full"),
+    ],
+)
+def test_a5_cam_v2_preweight_skips_unused_rows(ascend950_ops_runtime, counts):
+    torch = ascend950_ops_runtime
+    from afd_plugin.model_executor.ffn.npu.cam_v2_preweight import apply_route_weights
+
+    capacity, hidden = 512, 4096
+    values = (
+        torch.arange(capacity * hidden, dtype=torch.float32, device="npu")
+        .reshape(capacity, hidden)
+        .remainder(103)
+        .sub(51)
+        .to(torch.bfloat16)
+    )
+    weights = torch.linspace(-1.17, 1.84, capacity, device="npu")
+    groups = torch.tensor(counts, dtype=torch.int64, device="npu")
+    guard = -123.0
+    out = torch.full_like(values, guard)
+    apply_route_weights(values, weights, groups, out)
+    valid = sum(counts)
+    expected = (values[:valid].float() * weights[:valid, None]).to(torch.bfloat16)
+    torch.testing.assert_close(out[:valid], expected, atol=0, rtol=0)
+    assert torch.all(out[valid:] == guard)

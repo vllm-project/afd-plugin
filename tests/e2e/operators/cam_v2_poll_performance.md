@@ -11,7 +11,7 @@ ASCII session identifier of at most 32 characters. Keep the raw profiler logs.
 
 ```bash
 set -euo pipefail
-export EP_HCCL_NET_LAYER=1 AFD_CAM_V2_A5_ROLE_WINDOWS=1 GLOO_SOCKET_IFNAME=lo
+export EP_HCCL_NET_LAYER=1 GLOO_SOCKET_IFNAME=lo
 export ASCEND_RT_VISIBLE_DEVICES="$cards"
 export ASCEND_CUSTOM_OPP_PATH="$vendor"
 export AFD_CAM_V2_OPAPI_LIB_PATH="$vendor/op_api/lib/libafd_async_opapi_v2.so"

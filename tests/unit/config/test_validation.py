@@ -184,13 +184,12 @@ def test_async_cam_target_graph_accepts_independent_attention_dps(
         ("da", "attention", 1, 2, 4, None),
         ("shared_ffn", "ffn", 4, 1, 4, None),
         ("pa", "attention", 2, 2, 4, "requires role=attention, DP=1, TP=2"),
-        ("da", "attention", 1, 2, 2, "requires four global Attention"),
+        ("da", "attention", 1, 2, 2, "requires matching global Attention"),
     ],
 )
 def test_native_pd_validates_role_local_world_size(
-    monkeypatch, mrv2_config, pd_role, role, dp_size, tp_size, attention_ranks, error
+    mrv2_config, pd_role, role, dp_size, tp_size, attention_ranks, error
 ):
-    monkeypatch.setenv("AFD_CAM_V2_A5_FLASH", "1")
     config = mrv2_vllm_config(
         role=role,
         num_attention_ranks=attention_ranks,
@@ -202,7 +201,7 @@ def test_native_pd_validates_role_local_world_size(
         connector="CAMAsyncAFDConnector",
         **{"async": True},
         compute_gate_on_attention=True,
-        connector_extra_config={"cam_v2_pd_role": pd_role},
+        connector_extra_config={"cam_v2_pd_role": pd_role, "attn_ranks_per_dp": 2},
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         validate_npu_model_runner_v2_config(
@@ -223,11 +222,8 @@ def test_native_pd_validates_role_local_world_size(
     ],
 )
 def test_cam_v2_role_windows_accept_enabled_placement(
-    monkeypatch, mrv2_config, mode, pd_role, role, dp, tp, attn, ffn, error
+    mrv2_config, mode, pd_role, role, dp, tp, attn, ffn, error
 ):
-    monkeypatch.setenv("AFD_CAM_V2_A5_FLASH", "1")
-    monkeypatch.setenv("AFD_CAM_V2_A5_ROLE_WINDOWS", "1")
-    monkeypatch.setenv("AFD_CAM_V2_A5_PD_TOPOLOGY", mode)
     config = mrv2_vllm_config(
         role=role,
         num_attention_ranks=attn,
@@ -239,7 +235,11 @@ def test_cam_v2_role_windows_accept_enabled_placement(
         connector="CAMAsyncAFDConnector",
         **{"async": True},
         compute_gate_on_attention=True,
-        connector_extra_config={"cam_v2_pd_role": pd_role},
+        connector_extra_config={
+            "cam_v2_pd_role": pd_role,
+            "attention_topology": mode,
+            "attn_ranks_per_dp": attn if mode != "mixed" else attn // 2,
+        },
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         validate_npu_model_runner_v2_config(

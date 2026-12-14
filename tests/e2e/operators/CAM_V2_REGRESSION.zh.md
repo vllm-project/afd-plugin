@@ -1,6 +1,6 @@
 # CAM operator V2 · AFDPlugin 功能回归
 
-适用于 Ascend 950 的异步 AFD 通信、分层计算和 DeepSeek-V4-Flash 接入。通信包、计算包、框架对应 #729、#736、#730。完整回归使用三个变更的组合树。单独验收通信包时先跑 `--only communication` 和 `--only layout`，单独验收框架时跑对应的启动及会话测试。`--only unit` 还会收集计算包的 12 项用例，需使用组合树。
+适用于 Ascend 950 的异步 AFD 通信、分层计算和 DeepSeek-V4-Flash 接入。通信包、计算包、框架对应 #729、#736、#730。完整回归使用三个变更的组合树。单独验收通信包时先跑 `--only communication` 和 `--only layout`，单独验收框架时跑对应的启动及会话测试。`--only unit` 还会收集 17 项单卡用例，包括 12 项选层回归、2 项固定容量精度与图回放，以及 3 项独立乘权检查。上卡执行单卡用例需要使用组合树。
 
 ## 每次怎么选用例
 
@@ -16,7 +16,7 @@ python3 -B "$t/cam_v2_device_plan.py" --extension "$CAM_V2_EXTENSION" --session 
 - 每次改源码先做 A01–A05。依赖 Linux、C++17、pytest、NumPy、setuptools、PyYAML、packaging、CPU Torch 以及项目固定的 vLLM。可分机执行 `--only communication`、`--only layout` 和 `--only unit`。缺少依赖或平台不符产生 skip 时，unit 默认退出 2，`--allow-skips` 只用于诊断。不能用 `python -O`。
 - 接口检查提取两版共 8 个 C++ 注册声明，用 Torch 解析并在独立测试命名空间注册。以 `cam_v2_schemas.json` 为基准，检查参数、默认值、写入和返回别名。只有评审通过的接口变更才可改基准。真实扩展加载另计 A06。
 - A03 保留原 11 组，另跑 4 组普通窗 BF16、FP8 和 scale 参考。A04 从同目录加载三个测试辅助模块，按 H4096/K6/E256、逐专家 32 行对齐。大窗测试的固定预算为 235936，取均衡行数 196608 的 1.2 倍向上对齐。历史主机切轮和双槽只做兼容回归，不能据此宣称紧凑 PA 单次支持超过 32768 token。
-- A05 通过真实会话的协商签名检查轮长、可配容量倍数、最小 192 行和后端行数裁剪。`AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR` 支持有限值 [1, topk]，默认 1.2，与 `AFD_CAM_V2_A5_PA_QALLOC` 互斥。多窗代表每个在途 DA 微批占用独立索引，只有该索引退役后才能再用。
+- A05 用启动签名检查每个 PA DP 的通信轮长、TP 每卡轮长、PA 行数与派发精度。DA 独立协商微批窗口数。每个在途 DA 微批各占一个窗口，退役后才允许同一索引进入下一代。
 - A09 的 `--weighted-pa` 给每个源 4 个 token，身份专家和独立 FP32 乘权再转 BF16。按来源、token、原 k 校验 DR 行、组表、权重和 padding，再核 CR。八卡顺序样例的 F0、F1、F2 分别提供 2²⁵、1、−2²⁵，按最后有效 k 排列求和得到 1，按 rank 则得到 0。另一个样例应得 BF16 0x3f81。无卡只验参考、合成行和反例。
 - X03 有效专家重复的处理仍需确定。单条记录含重复 ID 与另加一条正常记录要成对测。每专家计数不能独自决定逐 token 的 ID 合法性。非法输入不直接送入普通多卡回归。
 - 只改纯版调度时用已有对端做 X01 回放，禁止要求调度顺序相同。改共享协议必须同时触发对端相应范围，带上两份源码树、装载标识和同一输入摘要。
@@ -31,7 +31,7 @@ SOC_VERSION=950 AFD_RUN_ASCEND_OP_RUNTIME=1 AFD_CANN_MX_SRC="$MX_SOURCE" \
   python3 -m pytest -q -rs tests/npu/test_gmm_layered_a5_quant.py
 ```
 
-A16 必须 12 项全过。收集成功、平台跳过、旧树回执都不能记为本次通过。Flash 复用 `tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py` 的模型测试框架，按下表另取 V2 路径和实际层号证明。
+单测 #736 要求 A16 的 12 项。验证本次 V2 集成时，还要通过固定容量和独立乘权的 5 项，共 17 项。收集成功、平台跳过、旧树回执都不能记为本次通过。Flash 复用 `tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py` 的模型测试框架，按下表另取 V2 路径和实际层号证明。
 
 ## 修改范围与必跑项
 
@@ -61,9 +61,9 @@ X01–X03 在两侧共用编号。X02、X03 的主机部分是前置检查，最
 | case | A02 | 无卡 | Connector 与启动协商 | 复用拓扑、启动、DBO、选层、服务生命周期测试。覆盖角色、人数、窗数不一致、层表、失败广播和停止。 | 合法配置通过，非法配置在分配或派发前明确失败。测试消息与结果，不靠 Python 源码字符串判定。 |
 | case | A03 | 无卡 | 已有通信 CPU 自检 | 角色窗 1 组，加 4、8 卡各做 DA ready / capacity / empty，PA 通信轮次和 Dispatch 默认回放，共 11 组。 | 每组 RC0，核对字节、路由和轮次计算。旧长输入只作规划参考，不能给新算子记 64K 支持。 |
 | case | A04 | 无卡 | 历史脚本完整性 | 从干净安装收集测试，检查导入、参数分支和配置。执行分片与复窗用例，不允许依赖个人实验源码。 | 两个历史入口可独立加载，旧配置方法由测试专用预算替代。四个分片场景在两种拓扑和双向记录顺序上均通过，复窗按独立代际核对。 |
-| case | A05 | 无卡 | 分轮容量与路由边界 | PA 轮长 1、128、512、32768 及非法 0、32769。倍数覆盖 1、1.2、K、越界、NaN 与绝对值冲突。 | 非法值在分配前拒绝。按每事务最大来源数、逐专家对齐和后端裁剪复算，启动协商值一致。 |
+| case | A05 | 无卡 | 分轮容量与路由边界 | PA 轮长 1、128、512、32768 及非法 0、32769。倍数覆盖 1、1.2、K、越界及 NaN。 | 非法值在分配前拒绝。按每个 PA DP 的轮长复算，核对启动协商值一致。 |
 | case | A06 | 4 卡 | V1/V2 共存与四入口 | 装载实际 wheel 和 OPP，在同一安装环境分进程运行 V1 默认和 V2，记录版本和四个入口的实际 provider。 | V1 与自身参考一致，V2 与自身参考一致。确认无错绑和静默降级。复用已有样本及校验逻辑，不要求两版逐位相等。 |
-| case | A07 | 4 卡 | 2A2F 主通信冒烟 | 1PA+1DA+2F。BF16 紧凑窗，显式选择时间戳 Poll 和设备参考 Scheduler。PA 257/128/512，第二微批 33，DA 两窗。 | 首批 PA 三个通信轮，检查实际触发计算切片的 F。第二批复用同窗且不串代。DA 反序退休和再用通过，所有 A 输出正确、peer 容量和数字 Layer 1 正确、4 rank 干净退出。 |
+| case | A07 | 4 卡 | 2A2F 主通信冒烟 | 1PA+1DA+2F。MXFP8 和 BF16 紧凑窗，时间戳 Poll 和设备参考 Scheduler。PA 每批 257，轮长 128，DA 三窗各 512。 | 首批 PA 三个通信轮，检查实际触发计算切片的 F。第二批复用同窗且不串代。DA 反序退休和再用通过，所有 A 输出正确、peer 容量和数字 Layer 1 正确、4 rank 干净退出。 |
 | case | A08 | 8 卡 | 4A4F 通信与三窗 | 2PA+2DA+4F，紧凑窗、参考 Scheduler、DA 三个固定窗。使用既有混部脚本，先发完三个索引后再回收。 | 确认 rank 与源掩码、三个独立地址、逆序退役与代际。脚本按角色走用例，不据此声明 PA/DA 自然并发或三窗同批。 |
 | case | A09 | 4/8 卡 | 非单位权重与归并顺序 | 复用已有普通窗的路由、展开和回程参考，移入紧凑窗。加入非单位正负权重，同一 F 多专家、-1、至少三张 F 贡献和 last-k 与 rank 顺序不同的输入。 | 逐段核映射、有效行、padding、原始权重与乘权恰好一次。独立参考要按原 k、逐路舍入、本 F 归并、最后有效 k 顺序计算，身份搬运用例不能代替。 |
 | case | A10 | 4/8 卡 | 固定代际异常与空事务 | 零有效路由、空源、必需源晚到、完整 64 位代际、错误窗、旧票据、重复退休、不同层。 | 零路由能结束。未准入不能物化或提前确认，拒绝时输出和有效状态不被旧值污染。错误注入先在无卡或隔离 fixture 做，不让其他 rank 永久等待。 |
@@ -76,7 +76,7 @@ X01–X03 在两侧共用编号。X02、X03 的主机部分是前置检查，最
 | case | A17 | 4/8 卡 | DA 直接输出 group_list | 复用已留存候选的校验思路。空专家、31/32/33、跨窗、容量边界、非法 dtype、重叠地址与旧代际。 | 核实调用确实传入组表，逐项与独立计数、旧路径一致，保留 None 兼容调用。 |
 | case | A18 | 4/8 卡 | FP8 通信 | 先用旧窗已存在的 FP8+SF 输入重建对照。覆盖紧凑 PA、DA、混部、两层分轮和多窗，行、列 SF 分别检查。 | 格式不一致须在准入前拒绝。按位核对实际 DS、DR 的 FP8 与每行 SF、字节和远端 stride，再验计算与 BF16 回程。普通 packed SF 不与 MX E8M0 混用。 |
 | case | A19 | 8 卡 | 纯版 Flash 主链 | 将现有 Flash E2E 框架与历史实模方案整理为可复跑 V2 场景。2PA+2DA+4F，Attention 各 DP1/TP2，FFN EP4/TP1，eager，设备参考 Scheduler 和设备选层。 | 一次冷启动，4 请求、峰值至少 2 并发，文本和结束原因、两 DA TP 的 KV、各 F 前两个真实权重槽、8 owner、3 服务退出码。不能落到 host 选层冒充通过。 |
-| case | A20 | 8 卡 | 冷启动与 host 兼容 | 按历史首次 W13 故障路径重启服务。建议候选至少连续 3 次，交付及首次初始化改动复用历史 6 次规格，另跑 host 选层兼容。 | 所有轮次均检查启动、真实计算和退出，保留第一次失败。诊断预热与正式初始化区分。#736 图测试不可替代整模。 |
+| case | A20 | 8 卡 | 冷启动与版本隔离 | 按历史首次 W13 故障路径重启服务。建议候选至少连续 3 次，交付及首次初始化改动复用历史 6 次规格，另跑 V1 的 host 选层兼容性。V2 只使用设备选层。 | 所有轮次均检查启动、真实计算和退出，保留第一次失败。诊断预热与正式初始化区分。#736 图测试不可替代整模。 |
 | case | A21 | 8 卡 | 纯版 DA 实模多窗 | 移植历史双窗 DBO 参数、三窗配置检查及代际事件分析。分别跑 2 窗和 3 窗，逐源统计阶段索引。 | 生效窗数与预期一致，要求同源峰值 2 或 3，核对真实设备观测和主机在途的不同边界。平台把配置归零或只串行用三个窗，三窗并发记未覆盖。 |
 | case | A22 | 8 卡 | 纯版 DP2/TP1 | 复用历史 R13 两副本请求和 KV 校验逻辑。显式 PA/DA 各 DP2/TP1、F EP4/TP1。先不开 DBO，随后再叠加多窗。 | 4 请求实际 DP 为 0、1、0、1，或按等价固定计划覆盖两个副本。每请求只要求所在 DP 的 TP0，验证 KV、层、输出和退出。 |
 | case | A23 | 4/8 卡 | 纯版参考调度与故障恢复 | 固定同一快照重放、PA 续片、双源独立、DA 密集后停止、容量恰好不足、过期和错误源、反复空轮、正常停机。 | 不用全 rank barrier 推进。纯版一次只取一笔，全部已接收任务最终完成或显式拒绝，不静默丢单。核对拒绝状态和有限退出。 |
@@ -84,25 +84,70 @@ X01–X03 在两侧共用编号。X02、X03 的主机部分是前置检查，最
 | case | X02 | 8 卡 | 同输入、同成员的跨框架数值对照 | 固定 x、专家映射、原 k、非单位权重、padding、有效 GMM2 行，用同一套参考分别核纯版和 MK。 | 专家行按来源、token、k、expert 配对。独立判 DR、一次乘权、CS 本地 partial、CR 和回执。两臂相等与相对独立参考正确分开判。 |
 | case | X03 | 4/8 卡 | 输入合法性与错误隔离 | 不同专家在同 F、重复有效专家 ID、多个 -1、越界 ID 和空源。把仅 1 token 的重复例与多 token 掩盖例配对。 | 先确认重复 ID 合同，建议有效 ID 互异。无论采用支持或拒绝，不能随其他 token 数改变判定。负例不产生假完成。 |
 
-## 紧凑窗复跑说明
+## 配置与容量
 
-- 构建共存包时使用正常的 ACLNN 打包流程保留轮子中的 V1 vendor，另编译 V2 OPP。设置 `ASCEND_CUSTOM_OPP_PATH` 时使用 V2 vendor 的真实目录，显式设置 `AFD_CAM_V2_OPAPI_LIB_PATH` 指向同一目录的 `op_api/lib/libafd_async_opapi_v2.so`。校验扩展、两份动态库和实际进程所加载的文件。
-- `python3 -B tests/e2e/operators/cam_v2_device_plan.py --compact --extension "$CAM_V2_EXTENSION" --session "$RUN_ID"` 生成直出组表、高位代际和尾部保护用例。四卡独立 PA 用全 PA，八卡两源独立 PA 用混部。短 session 名避免超过分布式会话长度。
-- 纯版选层输入仍为 BF16。显式启用 `AFD_CAM_V2_A5_DISPATCH_FP8=1` 时，在发送端对输入做动态 MX 量化。DS 接受量化后的数据及打包比例因子，DR 交给 W13 使用，回程维持 BF16。只在角色窗且设备选层时启用，所有参与方协商一致。
-- `AFD_CAM_V2_A5_PA_ROUND_TOKENS` 的范围是 1 至 32768。按本次事务最多的来源数与单轮长度预估有效行，按 32 对齐，至少容纳一个 token 的全部路线，并受业务行预算限制。设备按逐专家对齐后的物理行数判断是否续片。
-- 以下为装齐通信与框架候选后的四卡会话检查。先准备与对应版本相符的扩展、动态库、网络和空闲端口。测试在 F 侧读取 DR 并返回参考结果，独立实模检查使用 A19 和 A20。
+通过 `CAMAsyncAFDConnector` 的 `connector_extra_config` 选择 V2。下面是 2PA+2DA+4F 的 PA 配置，其余两组分别把角色改为 `da` 和 `shared_ffn`。三组的 `attn_ranks_per_dp` 都填 Attention TP 宽度。模型输入为 BF16。这个例子中最后三个字段都可省略。
 
-```bash
-export EP_HCCL_NET_LAYER=1 HCCL_OP_EXPANSION_MODE=AIV
-export AFD_CAM_V2_A5_FLASH=1 AFD_CAM_V2_A5_ROLE_WINDOWS=1
-export AFD_CAM_V2_A5_PD_TOPOLOGY=mixed AFD_CAM_V2_A5_DA_DUAL_WINDOW=1
-export AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT=dp1 AFD_CAM_V2_A5_REFERENCE_SCHEDULER=1
-export AFD_CAM_V2_A5_DEVICE_LAYERED=1 AFD_CAM_V2_A5_DISPATCH_FP8=1
-export AFD_CAM_V2_A5_PA_ROUND_TOKENS=128 AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR=1.2
-unset AFD_CAM_V2_A5_PA_QALLOC
-export AFD_FIXTURE_STORE_PORT="${FREE_PORT:?provide a dedicated store port}"
-python3 -B -m torch.distributed.run --standalone --nproc-per-node=4 \
-  tests/e2e/operators/cam_v2_transport_session.py
+```json
+{
+  "dynamicQuant": 0,
+  "attn_ranks_per_dp": 2,
+  "cam_v2_pd_role": "pa",
+  "attention_topology": "mixed",
+  "pa_comm_round_tokens": 32768,
+  "dispatch_dtype": "mxfp8"
+}
 ```
 
-确认 4 个进程正常退出，1 笔 PA 和 3 笔 DA 的返回位型全部正确。更换二进制、头文件或模型接线后按上表重新选择范围。保留拒绝、失败和重试的记录。
+- 拓扑可选 `mixed`、`pa`、`da`。混部 4A4F 的 Attention TP=2 对应各一个 DP，TP=1 对应各两个独立 DP。2A2F 混部每个角色各一张 A。全 PA 或全 DA 按一个 DP 的 TP 宽度配置。参与方启动时检查角色掩码、TP、轮长、容量和精度是否一致。
+- `pa_comm_round_tokens` 是每个 PA DP 的配置，范围 1 至 32768，默认 32768。DS 和 CR 使用相同的每卡轮长 `ceil(pa_comm_round_tokens / TP)`。希望严格卡在整 DP 轮长时应选 TP 的整数倍。按 TP 切分后补齐的尾行用全 -1 的专家 ID 参与轮次对齐，不产生专家工作。通信内存仍按每卡 32768 的物理上限建窗。配置轮长不会缩小已注册的窗口。
+- V2 沿用环境变量 `BATCH_SIZE_FACTOR` 表示第二层 PA 计算容量倍数，默认 1.2，接受 [1, TopK] 内的有限数。旧版的 `0.03125` 不适用于 V2。没有指定 V2 角色时沿用旧规则，默认 1，合法范围 (0, 1]，接收容量为 `int(262144 * factor)`。
+- 每张 F 的 PA 容量按 `align32(pa_comm_round_tokens × TopK × BATCH_SIZE_FACTOR / FFN_EP)` 计算，至少为 `32 × TopK`，上限取设备支持的物理行数。TopK=6、EP4、默认倍数时，32K、16K、8K 分别为 59008、29504、14752 行。独立 DP 不合并计入同一 PA 事务。DR 按实际专家分组对齐后的行数切片，同一 token 在本 F 的全部路线保持在同一片。
+- DA 每张 A 每个微批有一个独立的 512 token 窗口，未开微批用 1 窗，开启后根据 `num_ubatches` 协商 1 至 3 窗。DA 不分轮。每张 F 的 DA 容量按 `align32(DA 卡数 × 同时选取的窗口数 × 512 × TopK + 本地专家数 × 31)` 计算。当前参考 Scheduler 允许双窗同层合批，单窗和三窗一次只选一个窗口索引。2DA、EP4、64 个本地专家时，一、二、三窗分别为 8128、14272、8128 行。三窗仍保留三块独立通信区域。
+- `dispatch_dtype` 默认 `mxfp8`。Attention 对 BF16 输入动态 MX 量化，DS 发送量化数据和打包比例因子，DR 将两者交给 W13。设置为 `bf16` 时在 FFN 端量化。两种路径的回程均为 BF16。
+
+## 紧凑窗复跑说明
+
+构建时保留轮子中的 V1 vendor，另编译 V2 OPP。将 V2 vendor 目录加入 `ASCEND_CUSTOM_OPP_PATH`。会话查找其中的 `op_api/lib/libafd_async_opapi_v2.so` 及安装包内的 V2 vendor。找不到或有多份时，显式设置 `AFD_CAM_V2_OPAPI_LIB_PATH` 指向目标文件。直接调用底层算子时仍需显式指定。核对扩展、动态库和实际加载路径。
+
+`python3 -B tests/e2e/operators/cam_v2_device_plan.py --compact --extension "$CAM_V2_EXTENSION" --session "$RUN_ID"` 生成直出组表、高位代际和尾部保护用例。短 session 名避免超过分布式会话长度。
+
+以下命令使用四张空闲卡、对应的扩展和 OPP、可用的网络及独立端口。每组结束后再启动下一组。F 侧回读 DR 并返回参考结果。实模另做 A19 和 A20。
+
+```bash
+set -e
+export EP_HCCL_NET_LAYER=1 HCCL_OP_EXPANSION_MODE=AIV
+export BATCH_SIZE_FACTOR=1.2
+export AFD_FIXTURE_STORE_PORT="${FREE_PORT:?provide a dedicated store port}"
+run_session() {
+  python3 -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+    tests/e2e/operators/cam_v2_transport_session.py --check-attention-step "$@"
+}
+run_session
+run_session --dispatch-dtype bf16
+run_session --attention-topology pa
+run_session --attention-topology da
+run_session --full-pa-round
+```
+
+每组检查 4 个进程正常退出。混部两批共 8 笔回程逐位一致，PA 的 257 个 token 按 128、128、1 发送，热点 F 切成 5 片。DA 三窗先发后逆序收回。全 PA 的 TP2 用 129 个有效 token 验证 65 和 64 行的尾轮对齐。全 DA 两个来源各发 512 行，允许同层合批或分开选择。最后一组用均衡路由发送完整 32768 行，EP2 每张 F 预留 117984 行，核对 128 个本地专家各有 768 行，合计 98304 行只需一片。
+
+## 异步下发回归
+
+Attention 在通信流提交 CR，下一次同窗 DS 在同流排队。跨流消费者用流依赖，临时张量按使用流保活。正常 CR 返回和 forward 结束都不主动同步设备或读取 owner。未配对的 DS 仍会在 forward 末被拒绝。如果 forward 在提交后抛出异常，保留原异常并禁止再次使用该会话。关闭时排空并检查 owner，设备错误可能延后暴露。
+
+FFN 唯一的 V2 路径使用固定容量和设备选层。DR 发布设备端专家分组，分层 GMM 和独立乘权只消费有效分组。参考 Scheduler 的选择回读、PA 的 CS 后续片判断、DA 的 CS 完成检查仍在 FFN 侧。首次使用分层计算的初始化和关停单独核对。
+
+启动实模时，如果从 wheel 安装 vLLM 和 vLLM-Ascend，请用固定源码的构建回执设置 `AFD_ASYNC_VLLM_WHEEL_SHA256` 和 `AFD_ASYNC_VLLM_ASCEND_WHEEL_SHA256`。服务进程的 `PATH` 需能找到 CANN 的 `bisheng` 和 `npu-smi`。历史 A5 Triton 运行时用 `npu-smi info` 识别部分设备。自定义启动器重设 `PATH` 后应在 worker 的实际环境核对 `triton.tools.get_ascend_devices.is_compile_on_910_95`，并为每轮验证使用独立的 Triton 缓存。如果设置 `TRITON_NPU_COMPILER_PATH`，使用含 `ccec` 的目录。
+
+CANN 的 Sparse Flash MLA 会在首次用到时通过 PyTorch 构建 C++ 扩展。实模 worker 的 `PATH` 需能找到 `ninja` 和 C++ 编译器。配对测试可以提前用相同环境构建这份扩展，让各组加载同一份已核验的产物，避免首请求承担编译耗时。
+
+用同一组四卡、输入、运行时对比版本，按各自版本配置会话。上方混部命令追加 `--warmup-steps 20 --steps 100` 采集无 profiler 样本。另跑 `--warmup-steps 2 --steps 3 --profile-dir "$PROFILE_DIR"` 采每个 rank 的时间线。每个稳态运行会校验 200 个 PA 和 600 个 DA 回程。CombineRecv 主机调用耗时可能包含设备等待，整个 step 的耗时也包含参考 FFN。
+
+在已加载 A5 厂商算子并启用测试运行时的单卡上，比较同一份有效专家行在裁剪和固定容量下的计算。脚本逐位校验有效输出，并分别记录设备 Event 与 Host 事务时间。
+
+```bash
+AFD_RUN_ASCEND_OP_RUNTIME=1 SOC_VERSION=950 \
+  python3 -B tests/npu/cam_v2_fixed_capacity_performance.py \
+  --capacity 8192 --rows 128 512 2048 --output fixed-capacity-compute.json
+```
