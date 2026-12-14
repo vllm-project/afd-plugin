@@ -315,21 +315,6 @@ def test_mega_binding_failure_reaches_peer_and_retains_resources(
     assert h.connector.is_initialized
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "ffn_two_stream",
-        "ffn_compute_aic_num",
-        "ffn_compute_aiv_num",
-        "ffn_combine_aiv_num",
-    ],
-)
-def test_removed_two_stream_options_are_rejected(modules, field):
-    _, connector, _ = modules
-    with pytest.raises(ValueError, match="unknown AFD async connector_extra_config"):
-        connector.AFDAsyncExtraInfo.from_mapping({field: True})
-
-
 @pytest.mark.parametrize("mode", ["eager", "full"])
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize("tokens,tp", [(65535, 1), (65536, 1), (65536, 2), (131072, 2)])

@@ -51,8 +51,9 @@ These match the DeepSeek-V2-Lite DeepEP M2N E2E cases
 [P2pNcclAFDConnector 2P1A1F recipes](../../P2pNcclAFDConnector/deepseek_v2_lite/README.md)
 on this connector, with the same settings (`--max-num-seqs 64`,
 `--max-num-batched-tokens 64`, graph capture size 64, DBO thresholds 2 and 12).
-They don't use the colocation launcher: each script starts five processes on
-four GPUs.
+They run on the shared
+[disaggregation launcher](../../common/README.md#prefilldecode-disaggregation),
+which starts five processes on four GPUs.
 
 | GPU | Process | Port |
 | --- | --- | --- |
@@ -74,8 +75,9 @@ export MODEL_PATH=/path/model_weights/DeepSeek-V2-Lite
 bash recipe/gpu/DeepEPM2NAFDConnector/deepseek_v2_lite/prefill_decode_disaggregation/2p1a1f_graph_dbo.sh
 ```
 
-To stop the FFN service cleanly, `curl -X POST http://127.0.0.1:18304/stop`,
-then stop the other processes. No E2E case covers this layout.
+Stop it with Ctrl-C or SIGTERM: the script sends `POST /stop` to the FFN
+service, then stops Attention, the prefill servers and the proxy, in that
+order. No E2E case covers this layout.
 
 ## Limitations
 
