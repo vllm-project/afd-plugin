@@ -14,6 +14,27 @@ set(KERNEL_COMPILE_OPTS)
 # (resolves the shared utils/op_kernel headers copied next to the kernels).
 list(APPEND KERNEL_COMPILE_OPTS -I${CMAKE_CURRENT_SOURCE_DIR} -DASCENDC_DUMP=0 --cce-auto-sync=off -Wno-deprecated-declarations -Werror)
 
+# Ascend 950 MX uses the numerical kernels and dispatch templates from CANN.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/grouped_matmul_layered_mx.cpp")
+    set(AFD_CANN_MX_SRC "$ENV{AFD_CANN_MX_SRC}")
+    if(NOT EXISTS "${AFD_CANN_MX_SRC}/grouped_matmul/op_kernel/grouped_matmul_apt.cpp")
+        message(FATAL_ERROR "AFD_CANN_MX_SRC must point to the CANN ops-transformer AscendC source root")
+    endif()
+    set(AFD_MX_ADAPTED "${CMAKE_CURRENT_BINARY_DIR}/afd_layered_mx")
+    execute_process(
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/afd_adapt_cann_layered_mx.py"
+            "${AFD_CANN_MX_SRC}" "${AFD_MX_ADAPTED}" "${CMAKE_CURRENT_SOURCE_DIR}"
+        RESULT_VARIABLE AFD_MX_ADAPT_STATUS
+        ERROR_VARIABLE AFD_MX_ADAPT_ERROR)
+    if(NOT AFD_MX_ADAPT_STATUS EQUAL 0)
+        message(FATAL_ERROR "Unable to adapt CANN MX kernels: ${AFD_MX_ADAPT_ERROR}")
+    endif()
+    list(APPEND KERNEL_COMPILE_OPTS
+        "-I${CMAKE_CURRENT_BINARY_DIR}" "-I${AFD_MX_ADAPTED}/common"
+        "-I${AFD_CANN_MX_SRC}/common" "-I${AFD_CANN_MX_SRC}/common/op_kernel"
+        "-I${AFD_CANN_MX_SRC}/common/cgmct/kernel")
+endif()
+
 # Mega uses CANN's W4A8 BlockMmad directly; ordinary operator builds do not need it.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_mega_moe_pull_native.cpp")
     set(AFD_TRANSFORMER_DIR "opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc")

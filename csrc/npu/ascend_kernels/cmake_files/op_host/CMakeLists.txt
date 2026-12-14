@@ -114,6 +114,17 @@ if(EXISTS "${MEGA_ROOT}")
 endif()
 # ### PATCH END: shared Mega headers and installed CANN OpBase
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/grouped_matmul_layered_mx_def.cpp")
+    set(AFD_LAYERED_MX TRUE)
+    list(APPEND CODE_GEN_COMPILE_OPTS -std=c++17)
+    set(AFD_MX_HOST_INCLUDES "${CANN_ARCH_DIR}/include/base"
+        "${CMAKE_CURRENT_SOURCE_DIR}/op_tiling/arch35")
+    include_directories(${AFD_MX_HOST_INCLUDES})
+    foreach(inc IN LISTS AFD_MX_HOST_INCLUDES)
+        list(APPEND CODE_GEN_COMPILE_OPTS "-I${inc}")
+    endforeach()
+endif()
+
 # Collect all host-side source files recursively.
 file(GLOB_RECURSE ops_srcs "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
@@ -191,7 +202,7 @@ target_compile_options(cust_optiling PRIVATE
 # =====================================================
 # Step 5: Register all host-side libraries into the package
 # =====================================================
-if(EXISTS "${MEGA_ROOT}")
+if(EXISTS "${MEGA_ROOT}" OR AFD_LAYERED_MX)
     foreach(target cust_opapi cust_op_proto cust_optiling)
         target_compile_features(${target} PRIVATE cxx_std_17)
     endforeach()
