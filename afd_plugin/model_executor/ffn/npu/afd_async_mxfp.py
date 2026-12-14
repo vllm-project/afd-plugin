@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: DeepSeek-V4-Flash MXFP4 experts on Ascend 950 AFD_ASYNC slices.
 # Create: 2026-11-17
-# Note: The native MXFP4 expert method derives its block scales from the received BF16
-#       rows.
+# Note: Only BF16 dispatch needs input quantization at the receiver.
 # History: 2026-11-17 create
 # Adapted from the A5 eager executor in afd-plugin commit bd1e4d28271a.
 """Compute the (layer, local expert) groups selected by a AFD_ASYNC transaction."""
@@ -162,15 +161,38 @@ class AfdAsyncMXFPExecutor:
             self._layered_w2, self._layered_s2 = tuple(zip(*bank2, strict=True))
             self.signature = "device_layered:" + self.signature
 
+    @staticmethod
+    def _gate_operands(rows: torch.Tensor, dispatch_scale: torch.Tensor | None):
+        if dispatch_scale is None:
+            if rows.dtype != torch.bfloat16:
+                raise ValueError("MXFP8 rows require dispatch scales")
+            return torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
+        if (
+            rows.dtype != torch.float8_e4m3fn
+            or dispatch_scale.dtype != torch.int16
+            or dispatch_scale.device != rows.device
+            or dispatch_scale.shape != (rows.size(0), rows.size(1) // 64)
+            or not dispatch_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "MXFP8 dispatch requires one packed scale pair per 64 features"
+            )
+        # torch-npu consumes two adjacent E8M0 codes per scale pair.
+        return rows, dispatch_scale.view(torch.uint8)
+
     def _layered_gate_up(
-        self, rows: torch.Tensor, group_list: torch.Tensor, layer: torch.Tensor
+        self,
+        rows: torch.Tensor,
+        group_list: torch.Tensor,
+        layer: torch.Tensor,
+        dispatch_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from vllm_ascend.ops.fused_moe.moe_utils import (
             maybe_normalize_mxfp_scale_layout,
         )
 
         gmm = torch.ops.afd_ascend.grouped_matmul_layered
-        x, scale = torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
+        x, scale = self._gate_operands(rows, dispatch_scale)
         x_scale = (
             maybe_normalize_mxfp_scale_layout(scale)
             .contiguous()
@@ -210,6 +232,8 @@ class AfdAsyncMXFPExecutor:
         group_list: torch.Tensor,
         layer: torch.Tensor,
         output: torch.Tensor,
+        *,
+        dispatch_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from vllm_ascend.ops.fused_moe.moe_utils import (
             maybe_normalize_mxfp_scale_layout,
@@ -218,7 +242,7 @@ class AfdAsyncMXFPExecutor:
         if rows.size(0) == 0:
             return output
         gmm = torch.ops.afd_ascend.grouped_matmul_layered
-        gate_up = self._layered_gate_up(rows, group_list, layer)
+        gate_up = self._layered_gate_up(rows, group_list, layer, dispatch_scale)
         activation, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
             gate_up,
             topk_weight=None,
@@ -250,15 +274,18 @@ class AfdAsyncMXFPExecutor:
             slot = int(layer.item())
             if slot not in self._verified_slots:
                 model_layer = self._layered_slots[slot]
-                reference = self._run_layer(self.layers[model_layer], rows, group_list)
+                reference = self._run_layer(
+                    self.layers[model_layer], rows, group_list, dispatch_scale
+                )
                 torch.testing.assert_close(value, reference, atol=0, rtol=0)
                 self._verified_slots.add(slot)
                 cam_logger.info(
                     "CAM V2 device layer matched native packed weights "
-                    "slot=%d layer=%d rows=%d",
+                    "slot=%d layer=%d rows=%d dispatch=%s",
                     slot,
                     model_layer,
                     rows.size(0),
+                    "mxfp8" if dispatch_scale is not None else "bf16",
                 )
         return output
 
@@ -316,16 +343,18 @@ class AfdAsyncMXFPExecutor:
 
     @staticmethod
     def _run_layer(
-        moe: DeepseekV4MoE, rows: torch.Tensor, group_list: torch.Tensor
+        moe: DeepseekV4MoE,
+        rows: torch.Tensor,
+        group_list: torch.Tensor,
+        dispatch_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from vllm_ascend.ops.fused_moe.moe_utils import (
             maybe_normalize_mxfp_scale_layout,
         )
 
-        # Matches 7dcdb690's W4A8MXFP SiLU path. AFD_ASYNC supplies BF16, and
-        # group_list_type=1 already gives the counts required by SwiGLU.
+        # Preserve the same W4A8MXFP SiLU reference and count-type groups.
         owner = moe.experts.routed_experts
-        x, scale = torch_npu.npu_dynamic_mx_quant(rows, dst_type=torch.float8_e4m3fn)
+        x, scale = AfdAsyncMXFPExecutor._gate_operands(rows, dispatch_scale)
         gate_up = mxfp4_grouped_matmul(
             x,
             maybe_normalize_mxfp_scale_layout(scale),

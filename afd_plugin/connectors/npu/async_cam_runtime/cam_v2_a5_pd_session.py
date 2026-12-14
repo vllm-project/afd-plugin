@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from decimal import Decimal, InvalidOperation
 from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
 
@@ -56,6 +57,8 @@ _PA = "pa"
 _DA = "da"
 # Observation is eight uint64 words for each source in each PA/DA window.
 _POLL_TIMESTAMP_WORDS = (1 + DA_MAX_WINDOWS) * 4 * 8
+_PA_FACTOR = "AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR"
+_PA_ROWS = "AFD_CAM_V2_A5_PA_QALLOC"
 
 
 def _control_view(
@@ -67,9 +70,17 @@ def _control_view(
 def _reference_capacity(
     source_rows: int, topk: int, ffn_ranks: int, pa_ranks: int
 ) -> int:
-    # Estimate balanced routing with 1.2x headroom. The planner checks padding.
-    numerator = pa_ranks * source_rows * topk * 6
-    denominator = ffn_ranks * 5 * EXPERT_ALIGNMENT
+    # The device planner still fits whole tokens including expert padding.
+    # Use the exact ratio so an aligned boundary never gains an extra tile.
+    try:
+        factor = Decimal(os.environ.get(_PA_FACTOR, "1.2"))
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid {_PA_FACTOR}") from exc
+    if not factor.is_finite() or not 1 <= factor <= topk:
+        raise ValueError(f"{_PA_FACTOR} must be between 1 and topk ({topk})")
+    mul, div = factor.as_integer_ratio()
+    numerator = pa_ranks * source_rows * topk * mul
+    denominator = ffn_ranks * div * EXPERT_ALIGNMENT
     return (numerator + denominator - 1) // denominator * EXPERT_ALIGNMENT
 
 
@@ -114,20 +125,32 @@ class CamV2A5PDSession(CamV2A5Session):
             self.capacity = min(self.capacity, DA_WINDOW_TOKENS)
         self._trace_enabled = os.environ.get("AFD_CAM_V2_A5_PD_TRACE") == "1"
         self.device_layered = os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYERED") == "1"
+        self.dispatch_fp8 = os.environ.get("AFD_CAM_V2_A5_DISPATCH_FP8") == "1"
+        if self.dispatch_fp8 and not (self.device_layered and self.role_windows):
+            raise ValueError(
+                "FP8 dispatch requires compact windows and device layer selection"
+            )
         self.pa_round_tokens = int(
             os.environ.get("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(CAM_V2_SOURCE_ROWS))
         )
         minimum_rows = topk * EXPERT_ALIGNMENT
+        if _PA_FACTOR in os.environ and _PA_ROWS in os.environ:
+            raise ValueError(f"Configure only one of {_PA_FACTOR} and {_PA_ROWS}")
+        # Independent DPs never share a PA transaction. Keep existing default
+        # allocations unchanged unless the deployment opts in to a factor.
+        pa_members = pa_mask.bit_count()
+        if self.independent_pa and _PA_FACTOR in os.environ:
+            pa_members = 1
         default_rows = min(
             self.qalloc,
             max(
                 minimum_rows,
                 _reference_capacity(
-                    self.pa_round_tokens, topk, topology.ffn_size, pa_mask.bit_count()
+                    self.pa_round_tokens, topk, topology.ffn_size, pa_members
                 ),
             ),
         )
-        self.pa_rows = int(os.environ.get("AFD_CAM_V2_A5_PA_QALLOC", str(default_rows)))
+        self.pa_rows = int(os.environ.get(_PA_ROWS, str(default_rows)))
         if not 1 <= self.pa_round_tokens <= CAM_V2_SOURCE_ROWS:
             raise ValueError(
                 "PA round tokens must be in the configured Native source window"
@@ -151,7 +174,7 @@ class CamV2A5PDSession(CamV2A5Session):
         self._poll_timestamps: torch.Tensor | None = None
 
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
-        return super().allocation_signature(hccl_mib) + (
+        signature = super().allocation_signature(hccl_mib) + (
             self.pa_round_tokens,
             self.pa_rows,
             int(self.role_windows),
@@ -159,6 +182,7 @@ class CamV2A5PDSession(CamV2A5Session):
             self._source_masks[_DA],
             int(self.independent_pa),
         )
+        return signature + ("mxfp8",) if self.dispatch_fp8 else signature
 
     def initialize(self, device: str, group_name: str) -> None:
         if self.startup.mode != "eager":
@@ -194,7 +218,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 f"flash-pd-{self.startup.session_epoch}-{path}",
                 t.world_rank,
                 t.world_size,
-                False,
+                self.dispatch_fp8,
                 CAM_V2_TIMEOUT_SECONDS,
                 False,
                 windows,
@@ -214,6 +238,15 @@ class CamV2A5PDSession(CamV2A5Session):
             )
             if audit["network_layer"] != 1 or audit["capacity"] != capacity:
                 raise RuntimeError(f"CAM V2 PD owner geometry mismatch: {audit}")
+            if self.dispatch_fp8:
+                if not audit["dispatch_fp8"]:
+                    raise RuntimeError("The peer did not negotiate MXFP8 dispatch")
+                cam_logger.info(
+                    "CAM V2 MXFP8 owner rank=%d path=%s registered_bytes=%d",
+                    t.world_rank,
+                    path,
+                    audit["arena_bytes"],
+                )
             self._arenas[path] = owner.tensors(slot=0)
             if path == _DA and self.da_dual_enabled:
                 self._bind_da_arenas(owner, self._arenas[path], audit)
@@ -297,9 +330,9 @@ class CamV2A5PDSession(CamV2A5Session):
                 weights = weights.new_zeros((1, self.topk))
             t, a = self.topology, self.arena
             generation = 1 + self.sequence * self._pa_span
+            wire = self.dispatch_operands(x_input)
             scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
-                x_input,
-                self.sf,
+                *wire,
                 topk,
                 weights,
                 a["buffer"],
@@ -315,7 +348,15 @@ class CamV2A5PDSession(CamV2A5Session):
                 self.pa_round_tokens,
             )
             self._cam_v2_pending = CamV2Source(
-                context, x_input, topk, weights, scratch, generation, valid_rows, rows
+                context,
+                x_input,
+                topk,
+                weights,
+                scratch,
+                generation,
+                valid_rows,
+                rows,
+                wire=wire if self.dispatch_fp8 else None,
             )
             self.sequence += 1
 
@@ -510,18 +551,18 @@ class CamV2A5PDSession(CamV2A5Session):
                 a["device_context"],
                 a["control"],
             )
+            groups = torch.empty(
+                t.expert_per_rank, device=self.device, dtype=torch.int64
+            )
             if path == _PA:
-                groups = torch.empty(
-                    t.expert_per_rank, device=self.device, dtype=torch.int64
-                )
-                x, _, weights, metadata = (
+                x, sf, weights, metadata = (
                     self.comm_ops.afd_async_dispatch_recv_arch35_v2(
                         *args,
                         groups,
                         t.world_size,
                         t.world_rank,
                         self.pa_rows,
-                        False,
+                        self.dispatch_fp8,
                         CamV2SourceMode.PREFILL,
                     )
                 )
@@ -539,24 +580,23 @@ class CamV2A5PDSession(CamV2A5Session):
                 )
                 row_budget = self.pa_rows
             else:
-                x, _, weights, metadata = (
+                x, sf, weights, metadata = (
                     self.comm_ops.afd_async_dispatch_recv_arch35_v2(
                         *args,
-                        None,
+                        groups,
                         t.world_size,
                         t.world_rank,
                         self.qalloc,
-                        False,
+                        self.dispatch_fp8,
                         CamV2SourceMode.DECODE,
                     )
                 )
-                ends = (
-                    (expert_prefix.to(torch.int64) + EXPERT_ALIGNMENT - 1)
-                    // EXPERT_ALIGNMENT
-                    * EXPERT_ALIGNMENT
-                )
-                groups = torch.diff(ends, prepend=ends.new_zeros((1,)))
-                rows, row_budget = int(ends[-1].item()), self.qalloc
+                # DR emits aligned physical counts. The last valid end already
+                # includes the padding of all preceding experts.
+                last_end = int(expert_prefix[-1].item())
+                rows = (last_end + EXPERT_ALIGNMENT - 1) // EXPERT_ALIGNMENT
+                rows *= EXPERT_ALIGNMENT
+                row_budget = self.qalloc
                 if self._poll_timestamps is not None and self.da_dual_trace:
                     members = self._trace_dual_members(
                         a,
@@ -583,6 +623,7 @@ class CamV2A5PDSession(CamV2A5Session):
                     index,
                     groups,
                     members,
+                    dispatch_scale=sf[:rows] if self.dispatch_fp8 else None,
                 )
             else:
                 layer = self.layers[int(index.item())]

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 
 CAM_V2_HIDDEN_SIZE = 4096
+MXFP8_BLOCK_SIZE = 32
 CAM_V2_TOPK = 6
 CAM_V2_ACTIVE_EXPERTS = 256
 CAM_V2_SOURCE_ROWS = 32768
@@ -59,6 +60,8 @@ class CamV2Source:
     logical_rows: int
     output_rows: int
     window: int = 0
+    # Keep both operands alive across asynchronous sends and window retirement.
+    wire: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass(slots=True)
@@ -69,6 +72,7 @@ class CamV2Slice(RegisteredBufferSlice):
     device_layer_index: torch.Tensor | None = None
     device_group_list: torch.Tensor | None = None
     da_members: str = ""
+    dispatch_scale: torch.Tensor | None = None
 
 
 def cam_v2_expert_groups(
@@ -115,6 +119,7 @@ class CamV2A5Session(RegisteredBufferSession):
         if (topology.attn_size, topology.ffn_size) not in {(2, 2), (4, 4)}:
             raise ValueError("The CAM V2 Flash package requires 2A2F or 4A4F")
         self._cam_v2_pending: CamV2Source | None = None
+        self.dispatch_fp8 = False
         self.da_dual_enabled = os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
         self.da_dual_trace = os.environ.get("AFD_CAM_V2_A5_DA_DUAL_TRACE") == "1"
         self._da_pending: dict[int, CamV2Source] = {}
@@ -255,6 +260,20 @@ class CamV2A5Session(RegisteredBufferSession):
         if status:
             raise RuntimeError(f"CAM V2 operation failed with device status {status}")
 
+    def dispatch_operands(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.dispatch_fp8:
+            return x, self.sf
+        # Eager worker only. Transport expects 64 pairs of E8M0 bytes per
+        # H4096 row. View the bytes as packed SF without numerical conversion.
+        import torch_npu
+
+        data, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+        expected = (x.size(0), self.hidden // MXFP8_BLOCK_SIZE)
+        if scales.element_size() != 1 or scales.numel() != expected[0] * expected[1]:
+            raise RuntimeError("CAM V2 expected one E8M0 byte per MXFP8 block")
+        sf = scales.contiguous().view(torch.uint8).view(expected).view(torch.int16)
+        return data, sf
+
     def dispatch(
         self,
         context: AFDTransferContext,
@@ -299,9 +318,9 @@ class CamV2A5Session(RegisteredBufferSession):
                 self._da_arenas[window] if self.source_uses_da_windows else self.arena
             )
             generation = self.sequence + 1
+            wire = self.dispatch_operands(x_input)
             scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
-                x_input,
-                self.sf,
+                *wire,
                 topk,
                 topk_weights,
                 arena["buffer"],
@@ -325,6 +344,7 @@ class CamV2A5Session(RegisteredBufferSession):
                 valid_rows,
                 rows,
                 window,
+                wire=wire if self.dispatch_fp8 else None,
             )
             if self.source_uses_da_windows:
                 self._da_pending[stage] = pending

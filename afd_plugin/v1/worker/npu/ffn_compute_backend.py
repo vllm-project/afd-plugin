@@ -728,6 +728,7 @@ class CamV2ComputeBackend:
                     state.device_group_list,
                     state.device_layer_index,
                     batch.output,
+                    dispatch_scale=state.dispatch_scale,
                 )
             else:
                 output = executor(batch.hidden_states, batch.groups, batch.output)
