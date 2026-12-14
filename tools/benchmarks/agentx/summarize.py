@@ -10,9 +10,9 @@ over the measured window, warmup excluded). It writes ``summary.json`` and
 ``summary.md`` next to them. ``run.env``'s ``METRICS_PREFILL`` and
 ``METRICS_DECODE`` say which scraped endpoint is which role.
 
-``summarize.py --table CELL_DIR... [--out comparison.md]`` puts several
-summarized cells in one table, with the gain of each cell over the native P/D
-cell of the same hardware and load point, per decode GPU and per total GPU.
+``summarize.py --table CELL_DIR... [--out comparison.md]`` puts the
+measured cells in one table, one row per cell, so their throughput and
+latency can be read side by side.
 
 Standard library only, so it runs in any Python 3.9+.
 """
@@ -289,9 +289,7 @@ TABLE_COLUMNS = [
     "Conc.",
     "GPUs (P / D)",
     "Out tok/s / decode GPU",
-    "Gain vs PD (decode GPU)",
     "Out tok/s / total GPU",
-    "Gain vs PD (total GPU)",
     "TTFT mean (s)",
     "ITL mean (ms)",
     "KV mean / P95 (%)",
@@ -300,16 +298,8 @@ TABLE_COLUMNS = [
 ]
 
 
-def gain(metrics: dict[str, float], base: dict[str, float], key: str) -> str:
-    """Relative gain of a cell over its native P/D baseline."""
-    if not base.get(key) or key not in metrics:
-        return "—"
-    return f"{100 * (metrics[key] / base[key] - 1):+.2f}%"
-
-
-def table_row(summary: dict[str, Any], base: dict[str, float]) -> list[str]:
+def table_row(summary: dict[str, Any]) -> list[str]:
     env, m = summary["settings"], summary["metrics"]
-    native = env.get("DEPLOYMENT") == "pd-native"
     per_decode, per_total = "output_tok_s_per_decode_gpu", "output_tok_s_per_total_gpu"
     return [
         summary["run_id"],
@@ -317,36 +307,13 @@ def table_row(summary: dict[str, Any], base: dict[str, float]) -> list[str]:
         env.get("CONCURRENCY", "?"),
         f"{env.get('PREFILL_GPUS', '?')} / {env.get('DECODE_GPUS', '?')}",
         fmt(m.get(per_decode, math.nan)),
-        "—" if native else gain(m, base, per_decode),
         fmt(m.get(per_total, math.nan)),
-        "—" if native else gain(m, base, per_total),
         fmt(m.get("ttft_ms_avg", math.nan) / 1000, 3),
         fmt(m.get("itl_ms_avg", math.nan)),
         value_text(m, ("decode_kv_pct_mean", "decode_kv_pct_p95")),
         fmt(m.get("decode_running_mean", math.nan)),
         value_text(m, ("isl", "osl")),
     ]
-
-
-def baselines(summaries: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
-    """The native P/D cell of each (hardware, load point); the first one listed
-    wins, with a warning, when there are several."""
-    found: dict[tuple[str, str], dict[str, Any]] = {}
-    for s in summaries:
-        env = s["settings"]
-        if env.get("DEPLOYMENT") != "pd-native":
-            continue
-        key = (env.get("HW", ""), env.get("LOAD_POINT", ""))
-        if key in found:
-            first = found[key]["run_id"]
-            print(
-                f"summarize: {s['run_id']} and {first} are both the pd-native cell "
-                f"of {key[0]} {key[1]}; gains use {first}",
-                file=sys.stderr,
-            )
-            continue
-        found[key] = s
-    return found
 
 
 def table(cells: list[Path]) -> str:
@@ -356,23 +323,12 @@ def table(cells: list[Path]) -> str:
         summaries.append(
             json.loads(path.read_text()) if path.is_file() else summarize(cell)
         )
-    baseline = baselines(summaries)
     lines = [
         "| " + " | ".join(TABLE_COLUMNS) + " |",
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
     for s in summaries:
-        env = s["settings"]
-        key = (env.get("HW", ""), env.get("LOAD_POINT", ""))
-        base = baseline.get(key)
-        if base is None and env.get("DEPLOYMENT") != "pd-native":
-            print(
-                f"summarize: no pd-native cell of {key[0]} {key[1]} among the cells; "
-                f"{s['run_id']} has no gain",
-                file=sys.stderr,
-            )
-        row = table_row(s, base["metrics"] if base else {})
-        lines.append("| " + " | ".join(row) + " |")
+        lines.append("| " + " | ".join(table_row(s)) + " |")
     return "\n".join(lines) + "\n"
 
 

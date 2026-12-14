@@ -37,7 +37,7 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 | [`setup.sh`](setup.sh) | Create the venv, fill the HF cache with the call AgentX makes, and check the revision a run will read against the lock. The only step that needs network access. |
 | [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight (cached dataset revision included), `agentx profile` with `--server-metrics`, the summary. |
 | [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
-| [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table over cells, with the gain over the native P/D cell of the same hardware and load point. |
+| [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table, one row per cell. |
 | `configs/common.env` | Settings every cell shares: served model name, endpoint, seed, dataset, maximum context, slice duration. |
 | `configs/<deployment>-<load>.env` | Load config (`CONFIG`): deployment, load point, client concurrency. |
 | `configs/hw/<hw>.env` | Hardware config (`HW`): decode and prefill GPU counts, the scaled-point factor. |
@@ -52,13 +52,14 @@ the same keys.
 
 - **Load points.** `low` and `high` are the client concurrencies of the SGLang
   reference's Balanced and HT rows, per deployment: native 32 / 64, AFD
-  24 / 96. AFD's gain depends on load (latency-bound at low concurrency,
-  batch-bound at high), so one point would hide it. The asymmetry between
+  24 / 96. The difference AFD makes depends on load (latency-bound at low
+  concurrency, batch-bound at high), so one point would hide it. The
+  asymmetry between
   native and AFD at a load point is the reference's; keep it and report it.
 - **Hardware.** One prefill and one decode instance: GB200 runs 8 prefill +
   8 decode GPUs (DP8 over 2 trays each), H100 32 + 32 (the FP8 weights need
   more 80 GB GPUs). Only the GPU counts differ, which is why the per-GPU
-  numbers and the baselines are per hardware. An AFD GB200 decode that uses
+  numbers are per hardware. An AFD GB200 decode that uses
   16 GPUs sets `DECODE_GPUS=16` for it.
 - **Scaled point.** The reference measured 8 decode GPUs. `SCALED=1`
   multiplies `CONCURRENCY` by the hardware's `CONCURRENCY_SCALE` (decode GPUs
@@ -139,9 +140,8 @@ The server metrics come from AgentX's `server_metrics_export.json`, which
 covers the measured window only (warmup excluded). Means are over the whole
 window; P95s and the prefill-queue thirds are over the `SLICE_DURATION`
 (30 s) timeslices. A metric or a listed endpoint missing from the AgentX
-exports is listed as missing in `summary.md`, not estimated. With `--table`,
-a cell without a native P/D cell of its hardware and load point among the
-cells, or a second such cell, is reported on stderr.
+exports is listed as missing in `summary.md`, not estimated. `--table`
+reports the cells side by side and computes no comparison between them.
 
 ## Limitations
 
