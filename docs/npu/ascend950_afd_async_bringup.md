@@ -59,15 +59,31 @@ for rows in 1 65; do
   torchrun --standalone --nproc-per-node=4 --log-dir "$run/small-$rows" --tee 3 \
     tests/npu/afd_async_roundtrip.py --profile small --rows "$rows" || exit 1
 done
+torchrun --standalone --nproc-per-node=4 --log-dir "$run/small-cross-stream" --tee 3 \
+  tests/npu/afd_async_roundtrip.py --profile small --cross-stream || exit 1
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 for rows in 1 64 4096; do
   torchrun --standalone --nproc-per-node=8 --log-dir "$run/flash-$rows" --tee 3 \
     tests/npu/afd_async_roundtrip.py --profile dsv4-flash --rows "$rows" || exit 1
 done
+torchrun --standalone --nproc-per-node=8 --log-dir "$run/flash-cross-stream" --tee 3 \
+  tests/npu/afd_async_roundtrip.py --profile dsv4-flash --cross-stream || exit 1
 ```
 
-Each step submits two opposite inputs to the same source slot before checking
-both results. In an Attention trace, check that the single-round receive waits
+The standard cases submit two opposite inputs to the same source slot before
+checking both results. The separate `--cross-stream` runs use a 32-row window
+and a 65-row source capacity on both topologies. Each source dispatches 7 then
+65 rows in one step and reverses the order in the next. This exercises one to
+three rounds and three to one, including ledger bank reuse. The Flash model
+and standard 4096-row test keep their original window.
+
+Combine runs on a distinct stream. The source stream immediately clones each
+return and drops the original before the next dispatch. The test inserts no
+stream waits or host reads between transfers. Each Attention rank must log
+`BF16 outputs passed` for both row orders after comparing the two snapshots
+against independent weighted references with zero tolerance.
+
+In an Attention trace, check that the single-round receive waits
 on the send event on device and that the next layer can be queued without a
 host status read. Expect one status read at the end of the step. The 65-row
 small case exercises multiple rounds, where CombineRecv must return credit

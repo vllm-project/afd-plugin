@@ -112,10 +112,12 @@ if [[ $stage == roundtrip || $stage == all ]]; then
     for rows in 1 65; do
         run_ranks "small-$rows" "$four" 4 tests/npu/afd_async_roundtrip.py --profile small --rows "$rows"
     done
+    run_ranks small-cross-stream "$four" 4 tests/npu/afd_async_roundtrip.py --profile small --cross-stream
     if [[ ${#cards[@]} == 8 ]]; then
         for rows in 1 64 4096; do
             run_ranks "flash-$rows" "$ids" 8 tests/npu/afd_async_roundtrip.py --profile dsv4-flash --rows "$rows"
         done
+        run_ranks flash-cross-stream "$ids" 8 tests/npu/afd_async_roundtrip.py --profile dsv4-flash --cross-stream
     fi
 fi
 if [[ $stage == model || $stage == all ]]; then
