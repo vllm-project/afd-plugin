@@ -427,7 +427,7 @@ standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
 multi-node execution are outside this case; quantization is unverified.
 `AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
 transport of the Qwen3 MoE DeepEP M2N entries; with `nixl_afd`, the FP8-experts
-entries (Humming, Marlin) and the multi-pod entries skip until they have run on it.
+entries (Humming, Marlin) skip until they have run on it.
 
 ## Accuracy gate
 

@@ -24,7 +24,10 @@ uv sync --group dev --extra vllm
 
 The optional GPU extra pins `vllm==0.34.0`.
 
-`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm).
+`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm), or NIXL
+with AFD mode for its `nixl_afd` transport (NIXL's `dev/nixl_afd` branch,
+commit `2df93f25`, under review in
+[ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
 Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds; see
 [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation) in
 the connector guide.
