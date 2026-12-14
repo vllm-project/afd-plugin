@@ -3,7 +3,8 @@
 Opt-in GPU device tests for `DeepEPM2NAFDConnector`, `GpuAsyncAFDConnector`, Attention-side CUDA MoE
 routing parity, and the standalone GPU FFN service (`--backend gpu-deepep-m2n`).
 They run on real GPUs without full model checkpoints or a `vllm serve`
-deployment. PR/merge CI runs `test_attention_routing.py`
+deployment. PR/merge CI runs `test_attention_routing.py` and
+`test_expert_ids_gpu.py` on one L4 GPU
 (`.buildkite/cuda/test-{ready,merge}.yml`), and weekly CI runs the full DeepEP
 M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
 (`.buildkite/cuda/test-weekly.yml`).

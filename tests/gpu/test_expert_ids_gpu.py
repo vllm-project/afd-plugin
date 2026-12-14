@@ -22,9 +22,10 @@ from tests.unit.fakes.expert_ids import (  # noqa: E402
     globalize_topk_ids as globalize_topk_ids_reference,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="needs a CUDA GPU"
-)
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU"),
+]
 
 NUM_LOCAL = 16
 OFFSET = 32
