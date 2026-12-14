@@ -26,6 +26,7 @@ validation_paths:
   - "tests/unit/distributed/**"
   - "tests/gpu/**"
   - "tests/npu/test_async_cam_connector.py"
+  - "tests/npu/afd_async_roundtrip.py"
 upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
@@ -331,13 +332,20 @@ metadata is present.
 | Ascend CAM async | Attention-first HCCL group, plugin-owned routed-only CAM operator state, per-stage pending Attention payload queues, and connector work-item state. | Role ranks map into a combined Attention-first world; Compact metadata determines the actual layer and expert interval; counts.sum() gives this chunk’s routed token count. |
 
 `CAMAsyncAFDConnector` owns configuration, topology, the HCCL group, startup,
-payload validation and final cleanup decisions. It selects one session at
-construction: `PushCAMSession` or `PullCAMSession`, both in
+payload validation and final cleanup decisions. The compact backend selects
+`PushCAMSession` or `PullCAMSession`, both in
 `async_cam_runtime/async_cam_session.py`. Push keeps a FIFO per Attention
 stage and separate FFN receive/send calls. Pull owns one in-flight window across
 stages, native publish/combine, status/idle/source state and quiet/drain/stopped.
 Mega's fused FFN operation owns its receive/compute/send transaction; the public
 FFN receive/send methods reject Pull use.
+
+On Ascend 950, the default [registered-buffer session](../npu/ascend950_afd_async_registered.md)
+orders single-slot reuse on the device. The outermost `attention_step()`
+checks the status of every send and return before the forward result leaves
+the runner. A failed transfer blocks further publication on that slot.
+Standalone calls check status at each combine. The opt-in CAM V2 PA/DA
+sessions own their own window and completion rules.
 
 Worker/feature admission follows
 [validation ownership](plugin_boundary.md#adding-or-moving-a-check): the

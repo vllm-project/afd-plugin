@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""A rejected single-round send must surface before a blocking receive."""
+"""Registered transport geometry, slot ownership and transfer errors."""
 
 import logging
+import sys
 from itertools import product
 from struct import unpack
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -47,6 +47,7 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=7))
     session.pending = SimpleNamespace(
         rounds=1,
+        status=None,
         context=context,
         sent=SimpleNamespace(synchronize=Mock(side_effect=sync_error)),
     )
@@ -58,6 +59,81 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
         RuntimeError, match=rf"DispatchSend.*rank 3, layer 7.*{message}"
     ):
         session.combine(0, context)
+
+
+@pytest.mark.parametrize(
+    ("failed_status", "message"),
+    [
+        ("send_status", "DispatchSend failed on rank 0, layer 7: state=3, error=4"),
+        ("recv_status", r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
+    ],
+)
+def test_attention_step_preserves_first_error_and_blocks_slot_reuse(
+    monkeypatch, registered_runtime, failed_status, message
+):
+    torch, runtime = registered_runtime
+    session, tasks, returns = cpu_registered_attention(
+        monkeypatch, runtime, torch, megaffn=False
+    )
+    session.layout = SimpleNamespace(layers=(0, 7, 8))
+    x = torch.ones((1, 4), dtype=torch.bfloat16)
+    ids, weights = torch.tensor([[0, 1]]), torch.ones((1, 2))
+    failure = vars(session.owner)[failed_status]
+
+    with pytest.raises(RuntimeError, match=message), session.attention_step():
+        for layer in session.layout.layers:
+            context = SimpleNamespace(
+                metadata=SimpleNamespace(stage_idx=0, layer_idx=layer)
+            )
+            failure[:2] = torch.tensor([3, 4] if layer == 7 else [2, 0])
+            with session.attention_step():
+                session.dispatch(context, x, ids, weights, 1)
+                session.combine(0, context)
+
+    # A zero-round task fails native admission before publishing to the peer.
+    assert [unpack("<16I", task)[6] for task in tasks] == [1, 1, 0]
+    # The failed send has no ledger. Its own receive must reject immediately.
+    assert unpack("<16I", returns[1])[6] == (0 if failed_status == "send_status" else 1)
+    with pytest.raises(RuntimeError, match="pending return"):
+        session.dispatch(context, x, ids, weights, 1)
+    with pytest.raises(RuntimeError, match="Outstanding"):
+        session.prepare_close(True)
+
+
+def test_aborted_attention_step_cannot_resume_an_unmatched_dispatch(
+    monkeypatch, registered_runtime
+):
+    torch, runtime = registered_runtime
+    session, _, _ = cpu_registered_attention(monkeypatch, runtime, torch, megaffn=False)
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    x = torch.ones((1, 4), dtype=torch.bfloat16)
+    with (
+        pytest.raises(RuntimeError, match="before CombineRecv"),
+        session.attention_step(),
+    ):
+        session.dispatch(context, x, torch.tensor([[0, 1]]), torch.ones((1, 2)), 1)
+    with pytest.raises(RuntimeError, match="aborted"):
+        session.combine(0, context)
+
+
+def test_attention_step_reuses_slot_for_single_and_multiple_rounds(
+    monkeypatch, registered_runtime
+):
+    torch, runtime = registered_runtime
+    session, tasks, returns = cpu_registered_attention(
+        monkeypatch, runtime, torch, megaffn=False, capacity=65, backend_rows=32
+    )
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    x = torch.ones((65, 4), dtype=torch.bfloat16)
+    ids, weights = torch.tensor([[0, 1]]).expand(65, -1), torch.ones((65, 2))
+    for lengths in ((65, 1), (0, 65)):
+        with session.attention_step():
+            for rows in lengths:
+                session.dispatch(context, x[:rows], ids, weights, rows)
+                assert session.combine(0, context).shape == (rows, 4)
+
+    assert [unpack("<16I", task)[6] for task in tasks] == [3, 1, 1, 3]
+    assert returns == tasks
 
 
 @pytest.mark.parametrize("layout", [None, SimpleNamespace(local_tokens=1, tp_size=2)])
@@ -93,10 +169,18 @@ def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch, registered_r
     assert observed == [2]
 
 
-@pytest.mark.parametrize("attn,ffn,tp", [
-    (1, 1, 1), (2, 2, 1), (4, 4, 1), (2, 4, 1),
-    (1, 2, 1), (2, 1, 1), (4, 2, 2),
-])
+@pytest.mark.parametrize(
+    "attn,ffn,tp",
+    [
+        (1, 1, 1),
+        (2, 2, 1),
+        (4, 4, 1),
+        (2, 4, 1),
+        (1, 2, 1),
+        (2, 1, 1),
+        (4, 2, 2),
+    ],
+)
 @pytest.mark.parametrize("megaffn", [False, True])
 def test_backend_defers_topology_constraints_to_resource_owner(
     registered_runtime, attn, ffn, tp, megaffn
@@ -105,8 +189,14 @@ def test_backend_defers_topology_constraints_to_resource_owner(
     # This constructs the session only. AFDBuffer/HCCL and MegaKernel still
     # validate their rank domain, lane geometry and resource capacity at startup.
     session = runtime.RegisteredBufferSession(
-        None, SimpleNamespace(attn_size=attn, ffn_size=ffn, expert_per_rank=2),
-        64, 2, 32, tp, 1024, megaffn=megaffn,
+        None,
+        SimpleNamespace(attn_size=attn, ffn_size=ffn, expert_per_rank=2),
+        64,
+        2,
+        32,
+        tp,
+        1024,
+        megaffn=megaffn,
     )
     assert session.tp == tp
     assert session.megaffn is megaffn
@@ -114,23 +204,52 @@ def test_backend_defers_topology_constraints_to_resource_owner(
 
 def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_runtime):
     torch, runtime = registered_runtime
-    monkeypatch.setitem(sys.modules, "afd_plugin.connectors.npu.async_cam",
-                        SimpleNamespace(MegaFFNServiceBinding=lambda *values: values))
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.connectors.npu.async_cam",
+        SimpleNamespace(MegaFFNServiceBinding=lambda *values: values),
+    )
     session = runtime.RegisteredBufferSession(
-        None, SimpleNamespace(attn_size=1, ffn_size=1, world_rank=1,
-                              expert_per_rank=2, role_rank=0),
-        64, 2, 32, 1, 128, megaffn=True,
+        None,
+        SimpleNamespace(
+            attn_size=1, ffn_size=1, world_rank=1, expert_per_rank=2, role_rank=0
+        ),
+        64,
+        2,
+        32,
+        1,
+        128,
+        megaffn=True,
     )
     session.device, session.group = torch.device("cpu"), "group"
     session.layout = SimpleNamespace(layers=(0, 2))
     storage = torch.empty((128, 64), dtype=torch.bfloat16)
-    owner = SimpleNamespace(**{name: storage for name in (
-        "payload", "control_buffer", "active", "execution_state", "context",
-        "recv_x", "recv_src_metadata", "combine_x", "completion",
-        "recv_workspace", "combine_send_workspace", "scheduler_workspace", "jetty_ptrs",
-    )})
-    owner.camConfig = lambda: {"recv_q": 64, "recv_q_alloc": 128, "num_vec_cores": 8,
-                               "num_hidden_bytes": 128}
+    owner = SimpleNamespace(
+        **{
+            name: storage
+            for name in (
+                "payload",
+                "control_buffer",
+                "active",
+                "execution_state",
+                "context",
+                "recv_x",
+                "recv_src_metadata",
+                "combine_x",
+                "completion",
+                "recv_workspace",
+                "combine_send_workspace",
+                "scheduler_workspace",
+                "jetty_ptrs",
+            )
+        }
+    )
+    owner.camConfig = lambda: {
+        "recv_q": 64,
+        "recv_q_alloc": 128,
+        "num_vec_cores": 8,
+        "num_hidden_bytes": 128,
+    }
     owner.destroy = Mock()
     session.owner = owner
     binding = session.prepare_megaffn_service((0, 2), 2, session.device)
@@ -153,14 +272,17 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
     assert session.owner is None
 
 
-@pytest.mark.parametrize("capacity,topk,experts,physical,want", [
-    (512, 6, 32, 8192, 512),
-    (32, 2, 32, 64, 1),
-    (32, 2, 32, 1024, 32),
-    (64, 2, 2, 128, 64),
-    (33, 2, 2, 128, 33),
-    (33, 2, 2, 127, 32),
-])
+@pytest.mark.parametrize(
+    "capacity,topk,experts,physical,want",
+    [
+        (512, 6, 32, 8192, 512),
+        (32, 2, 32, 64, 1),
+        (32, 2, 32, 1024, 32),
+        (64, 2, 2, 128, 64),
+        (33, 2, 2, 128, 33),
+        (33, 2, 2, 127, 32),
+    ],
+)
 def test_whole_source_window_accounts_for_expert_padding(
     registered_runtime, capacity, topk, experts, physical, want
 ):
@@ -178,8 +300,14 @@ def test_whole_source_rejects_storage_smaller_than_one_routed_token(registered_r
 def test_registered_geometry_can_admit_a_whole_skewed_source(registered_runtime, attn):
     _, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(
-        None, SimpleNamespace(attn_size=attn, expert_per_rank=32),
-        64, 2, 32, 1, 64, megaffn=True,
+        None,
+        SimpleNamespace(attn_size=attn, expert_per_rank=32),
+        64,
+        2,
+        32,
+        1,
+        64,
+        megaffn=True,
     )
     # The published window is part of the cross-rank allocation signature.
     # Two distinct experts each need a 32-row tile, so only one token fits
@@ -203,7 +331,9 @@ def test_window_bound_matches_exhaustive_small_expert_routes(registered_runtime)
         for physical in (31, 32, 63, 64, 95, 96, 127, 128):
             feasible = [window for window, rows in worst.items() if rows <= physical]
             if feasible:
-                assert runtime.megaffn_source_window(8, topk, experts, physical) == max(feasible)
+                assert runtime.megaffn_source_window(8, topk, experts, physical) == max(
+                    feasible
+                )
             else:
                 with pytest.raises(ValueError, match="one source token"):
                     runtime.megaffn_source_window(8, topk, experts, physical)
@@ -214,7 +344,9 @@ def test_source_id_wrap_waits_for_successful_return(
     monkeypatch, registered_runtime, megaffn, next_id
 ):
     torch, runtime = registered_runtime
-    session, tasks = cpu_registered_attention(monkeypatch, runtime, torch, megaffn=megaffn)
+    session, tasks, _ = cpu_registered_attention(
+        monkeypatch, runtime, torch, megaffn=megaffn
+    )
     session.sequence = 65535
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
     x = torch.zeros((1, 4), dtype=torch.bfloat16)
@@ -245,7 +377,7 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
             budget = window * min(topk, experts)
             dp = {0: 0}
             for _ in range(experts):
-                nxt = {}
+                nxt: dict[int, int] = {}
                 for used, padded in dp.items():
                     for count in range(min(window, budget - used) + 1):
                         total = used + count
@@ -256,7 +388,9 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
         for physical in (64, 96, 128, 192, 224, 256, 384, 576):
             feasible = [w for w, rows in worst.items() if rows <= physical]
             if feasible:
-                assert runtime.megaffn_source_window(capacity, topk, experts, physical) == max(feasible)
+                assert runtime.megaffn_source_window(
+                    capacity, topk, experts, physical
+                ) == max(feasible)
             else:
                 with pytest.raises(ValueError, match="one source token"):
                     runtime.megaffn_source_window(capacity, topk, experts, physical)

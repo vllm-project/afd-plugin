@@ -7,8 +7,9 @@
 """Load Async FFN host orchestration without device/runtime dependencies."""
 
 import importlib.util
-from contextlib import nullcontext
 import sys
+from contextlib import nullcontext
+from dataclasses import make_dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -40,17 +41,20 @@ def load_async_modules(monkeypatch):
 
     npu = MagicMock()
     npu.get_stream_limit.return_value = {"cube_core_num": 24, "vector_core_num": 48}
-    stub("torch", inference_mode=lambda: lambda function: function, npu=npu)
     # Stable dtype tokens: the real expert_weights module compares tensor
     # dtypes, and a fresh MagicMock per attribute access would never compare
     # equal to itself across accesses on fake tensors.
-    torch = sys.modules["torch"]
-    torch.bfloat16 = "bfloat16"
-    torch.float32 = "float32"
-    torch.int8 = "int8"
-    torch.int32 = "int32"
-    torch.int64 = "int64"
-    torch.uint8 = "uint8"
+    stub(
+        "torch",
+        inference_mode=lambda: lambda function: function,
+        npu=npu,
+        bfloat16="bfloat16",
+        float32="float32",
+        int8="int8",
+        int32="int32",
+        int64="int64",
+        uint8="uint8",
+    )
     for name in (
         "torch_npu",
         "torch.distributed",
@@ -59,7 +63,6 @@ def load_async_modules(monkeypatch):
         "vllm.logger",
         "vllm.distributed",
         "vllm.utils.torch_utils",
-        "vllm_ascend.utils",
         "vllm.v1.worker.gpu.shutdown",
         "afd_plugin.compat.npu.forward_context",
         "afd_plugin.compat.npu.profiler",
@@ -69,9 +72,11 @@ def load_async_modules(monkeypatch):
     ):
         stub(name)
     stub("afd_plugin.compat.npu.ops", uses_afd_async_registered_buffers=lambda: False)
-    utils = sys.modules["vllm_ascend.utils"]
-    utils.AscendDeviceType = SimpleNamespace(A3="A3", A5="A5")
-    utils.get_ascend_device_type = MagicMock(return_value="A3")
+    stub(
+        "vllm_ascend.utils",
+        AscendDeviceType=SimpleNamespace(A3="A3", A5="A5"),
+        get_ascend_device_type=MagicMock(return_value="A3"),
+    )
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
@@ -94,15 +99,11 @@ def load_async_modules(monkeypatch):
     load_host_module(monkeypatch, "tests.unit.fakes.connector")
     # The real weight contracts load under the stubbed torch so bundle
     # validation runs for real; a stub would silently accept anything.
-    load_host_module(
-        monkeypatch, "afd_plugin.model_executor.ffn.npu.expert_weights"
-    )
+    load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.expert_weights")
     group = load_host_module(monkeypatch, "afd_plugin.distributed.afd_process_group")
     stub("afd_plugin.distributed", init_afd_process_group=group.init_afd_process_group)
     connector = load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam")
-    load_host_module(
-        monkeypatch, "afd_plugin.v1.worker.npu.ffn_compute_backend"
-    )
+    load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.ffn_compute_backend")
     runtime = load_host_module(
         monkeypatch, "afd_plugin.v1.worker.npu.async_ffn_model_runner"
     )
@@ -295,6 +296,8 @@ def eager_mxfp_runner(monkeypatch, torch, runtime, layers, payloads, registered,
     session.attach_model(Model(), parameter_bytes=0)
     session.initialize_afd_connector()
     return session
+
+
 def fake_megaffn_service(monkeypatch, events):
     """Service graph boundary only; no Device planner/compute is simulated."""
     service = SimpleNamespace(graph=None, model=None)
@@ -306,7 +309,9 @@ def fake_megaffn_service(monkeypatch, events):
 
     def build(owner, weights, model_config, group_name, **kwargs):
         service.graph = object()
-        service.model = SimpleNamespace(config=SimpleNamespace(**model_config), weights=weights)
+        service.model = SimpleNamespace(
+            config=SimpleNamespace(**model_config), weights=weights
+        )
 
     def pack(args, matrices, rank_idx=0, scales=None, **kwargs):
         service.loaded_matrices = matrices
@@ -316,13 +321,13 @@ def fake_megaffn_service(monkeypatch, events):
             hidden=args.hidden_size, intermediate=args.moe_intermediate_size
         )
 
-    from dataclasses import make_dataclass
-
-    stop_type = make_dataclass("ServiceStopResult", [
-        "outcome", "generation", "completed_transactions", ("submitted", bool, True)
-    ], frozen=True)
+    stop_type = make_dataclass(
+        "ServiceStopResult",
+        ["outcome", "generation", "completed_transactions", ("submitted", bool, True)],
+        frozen=True,
+    )
     stop_module = ModuleType("blockrt.models.mega_ffn.cam_service")
-    stop_module.ServiceStopResult = stop_type
+    vars(stop_module)["ServiceStopResult"] = stop_type
     monkeypatch.setitem(sys.modules, stop_module.__name__, stop_module)
     service.stop_result_type = stop_type
     service.stop_verified = False
@@ -403,32 +408,74 @@ def service_model(device):
     )
 
 
-def cpu_registered_attention(monkeypatch, runtime, torch, *, megaffn):
+def cpu_registered_attention(
+    monkeypatch, runtime, torch, *, megaffn, capacity=32, backend_rows=128
+):
     """Real Host dispatch/combine with CPU tensors and simulated NPU boundaries."""
     session = runtime.RegisteredBufferSession(
-        None, SimpleNamespace(attn_size=1, expert_per_rank=2, world_rank=0),
-        4, 2, 32, 1, 128, megaffn=megaffn,
+        None,
+        SimpleNamespace(attn_size=1, expert_per_rank=2, world_rank=0),
+        4,
+        2,
+        capacity,
+        1,
+        backend_rows,
+        megaffn=megaffn,
     )
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(
-        Event=MagicMock, current_stream=lambda *_: MagicMock(),
-        stream=lambda _: nullcontext(),
-    ), raising=False)
+    current = MagicMock()
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            Event=MagicMock,
+            current_stream=lambda *_: current,
+            stream=lambda _: nullcontext(),
+        ),
+        raising=False,
+    )
     session.device, session.group = torch.device("cpu"), "cpu-test"
     session.layout = SimpleNamespace(layers=(0,))
     session.send_stream = MagicMock()
+    session.transfer_done = torch.tensor([2, 0], dtype=torch.int32)
     storage = torch.zeros(32, dtype=torch.int32)
-    session.owner = SimpleNamespace(**{name: storage for name in (
-        "context", "control_buffer", "round_ledger", "workspace", "jetty_ptrs",
-        "payload", "combine_recv_workspace",
-    )})
-    session.owner.send_status = torch.tensor([2, 0, 0], dtype=torch.int32)
-    session.owner.recv_status = torch.tensor([2, 0], dtype=torch.int32)
-    session.cfg = dict(num_ranks=1, num_experts=2, num_tokens_per_tile=32,
-                       timeout_cycles=1000, num_vec_cores=8)
+    session.owner = SimpleNamespace(
+        **{
+            name: storage
+            for name in (
+                "context",
+                "control_buffer",
+                "round_ledger",
+                "workspace",
+                "jetty_ptrs",
+                "payload",
+                "combine_recv_workspace",
+            )
+        }
+    )
+    session.owner.send_status = torch.zeros(8, dtype=torch.int32)
+    session.owner.send_status[0] = 2
+    session.owner.recv_status = session.owner.send_status.clone()
+    session.cfg = dict(
+        num_ranks=1,
+        num_experts=2,
+        num_tokens_per_tile=32,
+        timeout_cycles=1000,
+        num_vec_cores=8,
+    )
     session.sf = session.progress = storage
     tasks = []
+    returns = []
+
+    def publish(*args):
+        tasks.append(bytes(args[5].tolist()))
+        args[11].copy_(session.owner.send_status)
+
+    def combine(*args):
+        returns.append(bytes(args[1].tolist()))
+        args[10].copy_(session.owner.recv_status)
+
     session.ops = SimpleNamespace(
-        afd_async_dispatch_send_arch35=lambda *args: tasks.append(bytes(args[5].tolist())),
-        afd_async_combine_recv_arch35=lambda *args: None,
+        afd_async_dispatch_send_arch35=publish,
+        afd_async_combine_recv_arch35=combine,
     )
-    return session, tasks
+    return session, tasks, returns

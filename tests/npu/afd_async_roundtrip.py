@@ -111,11 +111,17 @@ def source_round(session, profile, rank, step, rows, device):
         f"dp={dp_rank} tp_member={tp_rank}",
         flush=True,
     )
-    session.dispatch(context, x, ids, weights, n)
-    actual = session.combine(step, context)
+    # Reuse the single slot inside one model step. Opposite inputs expose an
+    # overwritten return without inserting a host fence between transfers.
+    with session.attention_step():
+        session.dispatch(context, -x, ids, weights, n)
+        first = session.combine(step, context)
+        session.dispatch(context, x, ids, weights, n)
+        actual = session.combine(step, context)
     check_last_dispatch_records(session, ids, weights)
     gains = 1 + (layer + ids) % 251
     expected = (x.float() * (gains * weights).sum(dim=1, keepdim=True)).bfloat16()
+    torch.testing.assert_close(first, -expected, rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 

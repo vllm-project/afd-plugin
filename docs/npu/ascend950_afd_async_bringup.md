@@ -66,9 +66,13 @@ for rows in 1 64 4096; do
 done
 ```
 
-The first source-side synchronization for a single round checks DispatchSend
-publication. A rejected send has no ledger for CombineRecv to consume.
-Multi-round sends can require return credit while they are still running.
+Each step submits two opposite inputs to the same source slot before checking
+both results. In an Attention trace, check that the single-round receive waits
+on the send event on device and that the next layer can be queued without a
+host status read. Expect one status read at the end of the step. The 65-row
+small case exercises multiple rounds, where CombineRecv must return credit
+before DispatchSend can finish. Compare the dispatch-to-receive gaps and the
+whole step time at the same row count, including the device status checks.
 Keep the elastic rank logs, CANN process logs, exception dump and exact wheel
 together. Record the wheel SHA-256 and the loaded kernel descriptors for any
 comparison of fault PCs.
