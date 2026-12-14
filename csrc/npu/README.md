@@ -48,6 +48,30 @@ The supported SOC generations and the operators compiled for each are declared
 in `ascend_kernels/operator_registry.json`; `scripts/select_ops.py` resolves the
 operator list from that registry for a given SOC.
 
+## Optional Ascend 950 CAM operator V2
+
+The normal wheel builds and packages the registered-buffer CAM operators under
+`_cann_ops_custom/vendors/afd-plugin`. Set `AFD_CAM_V2_ENABLE=1` during
+the wheel build to register V2 in the existing `_C_ascend`. The wheel's OPP build
+still selects the existing operators.
+
+Build the V2 OPP separately from the same source revision. Set
+`AFD_CAM_V2_DEEPEP_SOURCE` to the pinned DeepEP-Ascend checkout
+(`f5ea3045ba7f5c181b10f804f1eabd572db7b431`) for both builds.
+
+```bash
+SOC_VERSION=ascend950 AFD_BUILD_ASCEND_OPS=1 AFD_CAM_V2_ENABLE=1 \
+    python -m pip install -v --no-build-isolation --no-deps .
+AFD_CAM_V2_ONLY=1 bash csrc/npu/build_aclnn.sh "$PWD" ascend950
+v2_opp="$PWD/afd_plugin/_cann_ops_custom_v2/vendors/afd-plugin-v2"
+export ASCEND_CUSTOM_OPP_PATH="$v2_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export AFD_CAM_V2_OPAPI_LIB_PATH="$v2_opp/op_api/lib/libafd_async_opapi_v2.so"
+```
+
+The V2 OPP uses a separate install root, vendor name, and operator API library.
+The V1 wheel and its existing operator API resolver remain independent of
+the V2 install.
+
 ## Pull Mega MC2 dependency
 
 Set `connector_extra_config.ffn_mega_moe=true` on every Attention and FFN

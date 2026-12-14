@@ -79,6 +79,26 @@ def test_950_selects_registered_buffer_implementation(operator: str, suffix: str
     assert result.stdout.splitlines() == [operator + "_arch35"]
 
 
+@pytest.mark.parametrize("operator", AFD_ASYNC_OPERATORS)
+def test_950_v2_directory_preserves_experimental_operator_selection(operator: str):
+    name = operator + "_v2"
+    directory = operator + "_arch35_v2"
+    for requested in (name, directory):
+        args = ("--soc", "ascend950", "--shmem", "0", "--ops", requested)
+        result = _run_select_ops(*args, "--enable-experimental")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [directory]
+        disabled = _run_select_ops(*args)
+        assert disabled.returncode != 0
+        assert "experimental operators require" in disabled.stderr
+
+    wrong_soc = _run_select_ops(
+        "--soc", "ascend910_93", "--shmem", "0", "--ops", directory, "--enable-experimental"
+    )
+    assert wrong_soc.returncode != 0
+    assert "not in SOC support list" in wrong_soc.stderr
+
+
 def test_950_native_sources_match_pinned_afd_async_git_blobs_and_plugin_fixes():
     """Pin the source and result of each local fix as well as all other files."""
     reference = json.loads(
@@ -238,3 +258,32 @@ def test_skipping_aclnn_build_still_passes_soc_to_binding_build(
     assert f"-DAFD_SOC_VERSION={soc or '910c'}" in calls[0]
     assert calls[1][:3] == ["cmake", "--build", "."]
     assert calls[2] == ["cmake", "--install", "."]
+
+
+def test_wheel_build_keeps_standard_opp_when_v2_is_requested(monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("SOC_VERSION", "ascend950")
+    monkeypatch.setenv("AFD_BUILD_ASCEND_OPS", "1")
+    monkeypatch.setenv("AFD_CAM_V2_ENABLE", "1")
+    monkeypatch.setenv("AFD_CAM_V2_ONLY", "1")
+    monkeypatch.delenv("AFD_SKIP_ACLNN_BUILD", raising=False)
+    setup_options = {}
+    monkeypatch.setattr(
+        setuptools, "setup", lambda **kwargs: setup_options.update(kwargs)
+    )
+    runpy.run_path(str(root / "setup.py"))
+    command = setup_options["cmdclass"]["build_ext"](setuptools.Distribution())
+    command.extensions = setup_options["ext_modules"]
+    builds = []
+
+    def record_opp_build(args, *, cwd, env):
+        builds.append((args, cwd, env["AFD_CAM_V2_ONLY"]))
+
+    monkeypatch.setattr(subprocess, "check_call", record_opp_build)
+    monkeypatch.setattr(build_ext, "run", lambda self: None)
+
+    command.run()
+
+    assert builds == [
+        (["bash", "csrc/npu/build_aclnn.sh", str(root), "ascend950"], root, "0")
+    ]

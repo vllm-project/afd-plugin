@@ -146,7 +146,14 @@ TORCH_LIBRARY(afd_ascend, ops) {
   ops.impl("e2a", torch::kPrivateUse1, &afd_plugin::e2a);
 }
 
+#ifdef AFD_CAM_V2_ENABLED
+#include "cam_v2_owner/cam_v2_owner.hpp"
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifdef AFD_CAM_V2_ENABLED
+  afd_plugin::cam_v2::bind_cam_v2_module(m);
+#endif
   m.doc() = "AFD Ascend A2E/E2A custom operator bindings";
 #ifdef AFD_ASYNC_REGISTERED_BUFFERS
   m.attr("uses_afd_async_registered_buffers") = true;

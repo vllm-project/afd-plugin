@@ -136,3 +136,28 @@ if(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
     INSTALL_RPATH "$ORIGIN;$ORIGIN/../torch/lib;$ORIGIN/../torch_npu/lib;${ASCEND_HOME_PATH}/lib64")
   install(TARGETS afd_plugin_mega_C LIBRARY DESTINATION afd_plugin)
 endif()
+
+# Compile the optional CAM V2 bindings into the existing Ascend module.
+if((AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
+   AND "$ENV{AFD_CAM_V2_ENABLE}" STREQUAL "1")
+  set(CAM_V2_OWNER_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/cam_v2_owner")
+  execute_process(
+    COMMAND "${PYTHON_EXECUTABLE}" -B "${AFD_NPU_CSRC_DIR}/scripts/stage_cam_v2_owner.py"
+      --source "$ENV{AFD_CAM_V2_DEEPEP_SOURCE}" --output "${CAM_V2_OWNER_INCLUDE}"
+    RESULT_VARIABLE CAM_V2_STAGE_RESULT)
+  if(NOT CAM_V2_STAGE_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to stage pinned CAM V2 owner headers")
+  endif()
+  target_sources(afd_plugin_ascend_C PRIVATE
+    cam_v2_owner/register.cpp cam_v2_owner/cam_v2_owner.cpp torch_binding_cam_v2.cpp)
+  target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_CAM_V2_ENABLED=1)
+  set_source_files_properties(torch_binding_cam_v2.cpp PROPERTIES
+    COMPILE_DEFINITIONS AFD_CAM_V2_PROVIDER=1)
+  target_include_directories(afd_plugin_ascend_C PRIVATE
+    "${ASCEND_HOME_PATH}/aarch64-linux/include"
+    "${ASCEND_HOME_PATH}/aarch64-linux/asc" "${ASCEND_HOME_PATH}/aarch64-linux/asc/include"
+    "${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" "${CAM_V2_OWNER_INCLUDE}"
+    "${AFD_NPU_CSRC_DIR}/ascend_kernels" "${AFD_NPU_CSRC_DIR}/ascend_kernels/utils/op_kernel")
+  target_link_directories(afd_plugin_ascend_C PRIVATE "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
+  target_link_libraries(afd_plugin_ascend_C PRIVATE hcomm topoaddrinfo)
+endif()

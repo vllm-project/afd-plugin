@@ -139,6 +139,11 @@ allowed-unresolved-imports = ["torch.**", "vllm.**"]
 extend-glob = ["error_log.h"]
 extend-ignore-re = ['\[ERRORx\]']
 
+# HCCL reports the Layer 1 network type as the literal CLOS.
+[tool.typos.type.afd-layer1-topology]
+extend-glob = ["native_afd_baseline.py"]
+extend-ignore-words-re = ["(?i)^clos$"]
+
 [tool.typos.default]
 extend-ignore-words-re = [
     # Ascend domain terms checked as plain words in docs/comments.
