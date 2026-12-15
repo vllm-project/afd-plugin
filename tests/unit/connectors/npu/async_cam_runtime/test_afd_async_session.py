@@ -62,15 +62,20 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
 
 
 @pytest.mark.parametrize(
-    ("sent", "received", "message"),
+    ("sent", "received", "receive_rounds", "message"),
     [
-        # A rejected send can also leave CombineRecv waiting until timeout.
-        ([3, 4], [3, 7], "DispatchSend failed on rank 0, layer 7: state=3, error=4"),
-        ([2, 0], [3, 4], r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
+        # The send's BAD_ROUTE must take precedence over the receive's BAD_TASK.
+        (
+            [3, 4],
+            [3, 2],
+            [1, 0, 1],
+            "DispatchSend failed on rank 0, layer 7: state=3, error=4",
+        ),
+        ([2, 0], [3, 4], [1, 1, 1], r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
     ],
 )
-def test_attention_step_keeps_round_counts_and_reports_first_error_at_exit(
-    monkeypatch, registered_runtime, sent, received, message
+def test_attention_step_rejects_only_the_receive_for_a_failed_send(
+    monkeypatch, registered_runtime, sent, received, receive_rounds, message
 ):
     torch, runtime = registered_runtime
     session, tasks, returns = cpu_registered_attention(
@@ -93,10 +98,12 @@ def test_attention_step_keeps_round_counts_and_reports_first_error_at_exit(
                 session.dispatch(context, x, ids, weights, 1)
                 session.combine(0, context)
 
-    # All three transfers keep their requested geometry until the step reports
-    # the error. The failed step still prevents reuse by a subsequent step.
+    # Only the matching receive can be rejected at admission. Later dispatches
+    # in this step keep their round counts until the batched check reports failure.
     assert [unpack("<16I", task)[6] for task in tasks] == [1, 1, 1]
-    assert returns == tasks
+    assert [unpack("<16I", task)[6] for task in returns] == receive_rounds
+    with pytest.raises(RuntimeError, match="pending return"), session.attention_step():
+        pytest.fail("The failed session admitted another step")
     with pytest.raises(RuntimeError, match="pending return"):
         session.dispatch(context, x, ids, weights, 1)
     with pytest.raises(RuntimeError, match="Outstanding"):

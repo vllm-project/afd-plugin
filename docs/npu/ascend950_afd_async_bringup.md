@@ -101,8 +101,8 @@ and CAM V2, keep the standard 4096-row window and record each wheel's commit.
 | Revision | Status handling |
 | --- | --- |
 | `1bbbb35b` (parent of #743 on the target branch) | Host checks at every layer |
-| `9e21af67` (#743 as merged) | Device guards plus one batched host check |
-| This revision | One batched host check with no per-layer guards |
+| `9e21af67` (#743 as merged) | Slot-reuse and single-round receive guards, one batched host check |
+| This revision | Single-round receive guard and one batched host check |
 
 Verify output tokens first. Capture matching steady-state decode steps with
 `AFD_NPU_ATTENTION_PROFILER_ENABLE=1` and set
@@ -111,7 +111,16 @@ separate `AFD_NPU_ATTENTION_PROFILER_DIR` for each run. Compare host gaps
 around CombineRecv, device time for the guard comparison, reduction and
 masked fill, and CombineRecv kernel duration separately. Measure total step
 latency with profiling disabled. Compare the last two runs to isolate the
-cost of the guards.
+slot-reuse guard. With 43 single-round transfers, expect 42 fewer guard
+invocations and 43 remaining checks before CombineRecv.
+
+Before removing the receive guard, run a separate 950 TP2 failure case.
+Reject a single-round send on just one Attention rank before it publishes
+its ledger. Record elapsed time to error and exit on every rank, verify
+that the source reports the original send error, and confirm that the next
+step cannot reuse the slot. Require all ranks to release their registered
+buffers and HCCL groups and exit within the configured shutdown grace
+period. Record any timeout or forced termination as a failure.
 
 ### DeepEP reference pipeline
 

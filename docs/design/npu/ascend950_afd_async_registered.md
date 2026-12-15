@@ -84,18 +84,18 @@ each dispatch and return. The outermost step reads the pairs together and
 reports the first failure in submission order. Direct calls outside a step
 check each transfer immediately.
 
-For a single round the receiving stream waits for the send event.
+For a single round the receiving stream waits for the send event, then checks
+the send status on device. If the send failed, the check sets the matching
+receive's local round count to zero. CombineRecv rejects that task before
+waiting for a ledger. The batched check reports the original send error first.
 For multiple rounds, CombineRecv starts as soon as the inputs are ready and
 returns credit to the separate send stream before joining its completion.
-The next dispatch waits for the previous return before reusing the slot.
 
-Stream events order work independently of transfer status. The model path
-leaves the requested round counts unchanged until the step ends. A rejected
-send can leave CombineRecv waiting for a missing ledger until the native
-timeout, and later transfers in the same step may already have been submitted.
-The step checks the send status before the associated receive status, so a
-receive timeout cannot mask the original send error. Failed or interrupted
-steps retain ownership of outstanding resources.
+The next dispatch waits for the previous return before reusing the slot.
+It keeps its requested round count even if an earlier transfer failed.
+Later work in the same step can therefore be submitted before the host sees
+the error. Failed or interrupted steps retain ownership of outstanding
+resources. The local receive check alone cannot guarantee peer shutdown.
 
 FFN reads transaction headers on the host in eager mode. The owner admits capacity for
 a whole expert group and its aligned rows. It enforces its own rank, shape,
