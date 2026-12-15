@@ -804,6 +804,42 @@ def test_worker_rejects_deployment_before_device_initialization(
     assert npu_worker.events == []
 
 
+@pytest.mark.parametrize(
+    "dp,offload,shared,local",
+    [(2, False, False, True), (1, False, False, False), (2, True, True, False)],
+)
+def test_async_dspark_engram_groups(
+    ffn_owners, monkeypatch, dp, offload, shared, local
+):
+    observed = []
+
+    class NativeWorker:
+        def _init_worker_distributed_environment(self):
+            observed.append(self.vllm_config.engram_config)
+
+    monkeypatch.setattr(
+        sys.modules["vllm_ascend.worker.worker"], "NPUWorker", NativeWorker
+    )
+    runner = ModuleType("afd_plugin.v1.worker.npu.attention_model_runner_v2")
+    runner.AFDNPUAttentionModelRunnerV2 = object
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
+    module = load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.attention_worker")
+    worker = module.AFDNPUAttentionWorker.__new__(module.AFDNPUAttentionWorker)
+    config = worker.vllm_config = npu_dspark_config()
+    config.model_config.architecture = "DeepseekV41ForCausalLM"
+    config.parallel_config.data_parallel_size = dp
+    config.additional_config["afd"].update(
+        num_attention_ranks=dp, ffn_compute_backend="mega_ffn"
+    )
+    engram = config.engram_config = SimpleNamespace(
+        cpu_offload=offload, dp_shared_memory=shared, embedding_across_dp=False
+    )
+    worker._init_worker_distributed_environment()
+    assert observed == [None if local else engram]
+    assert worker.vllm_config is config
+    assert config.engram_config is engram
+
+
 def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     worker = npu_worker.worker
     worker.init_device()

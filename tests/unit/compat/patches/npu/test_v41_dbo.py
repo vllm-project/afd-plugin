@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from afd_plugin.compat.patches.npu import v41_dbo
+from afd_plugin.validation import validate_npu_model_runner_v2_config
 
 
 @pytest.fixture
@@ -118,6 +119,77 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
     else:
         afd["connector_extra_config"]["dynamicQuant"] = 1
     assert not v41_dbo.allows_v41_dbo(config)
+
+
+@pytest.fixture
+def dspark(config):
+    config.model_config.hf_config = SimpleNamespace(
+        architectures=[config.model_config.architecture]
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    config.engram_config.cpu_offload = False
+    config.use_v2_model_runner = True
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.enable_elastic_ep = False
+    config.parallel_config.enable_eplb = False
+    config.parallel_config.use_ubatching = True
+    config.parallel_config.data_parallel_size = 2
+    config.additional_config["afd"].update(num_attention_ranks=2, num_ffn_ranks=2)
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        enforce_eager=True,
+        target_model_config=config.model_config,
+        draft_model_config=SimpleNamespace(architecture="DSparkDraftModel"),
+    )
+    return config
+
+
+@pytest.mark.parametrize("attention,ffn", [(1, 1), (2, 2), (2, 4)])
+def test_dspark_target_dbo_admission(dspark, attention, ffn):
+    dspark.parallel_config.data_parallel_size = attention
+    dspark.additional_config["afd"].update(
+        num_attention_ranks=attention, num_ffn_ranks=ffn
+    )
+    assert v41_dbo.allows_v41_dbo(dspark)
+    validate_npu_model_runner_v2_config(
+        dspark, expected_role="attention", device_type="npu"
+    )
+
+
+@pytest.mark.parametrize("change", ["graph", "mtp", "disabled", "role", "dp"])
+def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
+    if change == "graph":
+        dspark.speculative_config.enforce_eager = False
+    elif change == "mtp":
+        dspark.speculative_config.method = "mtp"
+    elif change == "disabled":
+        monkeypatch.delenv("P2_V41_DBO")
+    elif change == "role":
+        dspark.additional_config["afd"]["role"] = "ffn"
+    else:
+        dspark.parallel_config.data_parallel_size = 1
+    assert not v41_dbo.allows_v41_dbo(dspark)
+
+
+def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
+    calls = []
+    dspark.engram_config.verify_model_config = calls.append
+    dspark.engram_config.resolve_dp_shared_memory = calls.append
+    dspark.engram_config.verify_parallel_config = calls.append
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(VllmConfig=object))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.config.vllm",
+        SimpleNamespace(logger=SimpleNamespace(info_once=lambda *args: None)),
+    )
+    dspark.model_config = dspark.speculative_config.draft_model_config
+    v41_dbo._resolve_and_verify_engram_config(dspark)
+    assert calls == [
+        dspark.speculative_config.target_model_config,
+        dspark.parallel_config,
+        dspark.parallel_config,
+    ]
+    assert not v41_dbo.allows_v41_dbo(dspark)
 
 
 @pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "hbm"])

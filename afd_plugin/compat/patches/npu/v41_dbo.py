@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from copy import copy
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
@@ -47,28 +48,45 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
     model = config.model_config
     text = model.hf_text_config
     engram = config.engram_config
+    spec = config.speculative_config
+    if spec is None:
+        # Preserve the standalone DBO scope, including its shutdown policy.
+        if not (
+            text.num_hidden_layers == _TARGET_LAYERS
+            and list(text.engram_layer_ids or ()) == [1]
+            and text.n_routed_experts == _TARGET_EXPERTS
+            and parallel.data_parallel_size == afd.get("num_ffn_ranks") == 1
+        ):
+            return False
+    elif not (
+        getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "enforce_eager", False)
+        and getattr(spec, "draft_model_config", None) is not None
+        and text.model_type in ("deepseek_v41", "deepseek_v41_text")
+        and text.engram_layer_ids
+        and (
+            parallel.data_parallel_size == 1
+            or (engram is not None and not engram.cpu_offload)
+        )
+    ):
+        return False
     return (
         model.enforce_eager
         and not model.supports_multimodal_inputs
         and not model.is_encoder_decoder
         and not model.enable_prompt_embeds
-        and config.speculative_config is None
         and not config.cache_config.enable_prefix_caching
         and engram is not None
         and not getattr(engram, "disk_offload", False)
         and not engram.dp_shared_memory
         and not engram.embedding_across_dp
-        and text.num_hidden_layers == _TARGET_LAYERS
-        and list(text.engram_layer_ids or ()) == [1]
-        and text.n_routed_experts == _TARGET_EXPERTS
         and parallel.enable_dbo
         and parallel.num_ubatches == _UBATCHES
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
-        and parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size
         == parallel.decode_context_parallel_size
         == 1
-        and afd.get("num_attention_ranks") == afd.get("num_ffn_ranks") == 1
+        and afd.get("num_attention_ranks") == parallel.data_parallel_size
         and afd.get("async_dp") is True
         and afd.get("compute_gate_on_attention") is True
         and afd.get("ffn_compute_backend") == "mega_ffn"
@@ -78,17 +96,28 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
 
 
 # Upstream: vllm/config/vllm.py (62d4bc3c). The guarded case already has
-# explicit Engram settings and no draft. Keep all three native checks until
+# explicit Engram settings. Keep all three native checks until
 # upstream accepts plugin-owned Engram preparation. Signature unchanged.
 def _resolve_and_verify_engram_config(self) -> None:
     from vllm.config import VllmConfig
     from vllm.config.vllm import logger
 
     # ### PATCH START: only the AFD runner owns this two-way partition.
-    if not allows_v41_dbo(self):
+    # A derived draft inherits the target's Engram settings. Validate those
+    # against the target without enabling microbatching on the draft itself.
+    target = self
+    spec = self.speculative_config
+    if (
+        getattr(spec, "method", None) == "dspark"
+        and self.model_config is not None
+        and self.model_config is spec.draft_model_config
+    ):
+        target = copy(self)
+        target.model_config = spec.target_model_config
+    if not allows_v41_dbo(target):
         return VllmConfig._afd_original_engram(self)
     # ### PATCH END
-    self.engram_config.verify_model_config(self.model_config)
+    self.engram_config.verify_model_config(target.model_config)
     self.engram_config.resolve_dp_shared_memory(self.parallel_config)
     self.engram_config.verify_parallel_config(self.parallel_config)
     logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))

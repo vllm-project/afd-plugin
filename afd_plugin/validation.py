@@ -8,6 +8,7 @@ import os
 import struct
 from typing import TYPE_CHECKING, Final
 
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -270,7 +271,9 @@ def validate_npu_model_runner_v2_config(
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO requires exactly two ubatches"
             )
-        if vllm_config.speculative_config is not None:
+        if vllm_config.speculative_config is not None and not allows_v41_dbo(
+            vllm_config
+        ):
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO does not support speculative decoding"
             )
