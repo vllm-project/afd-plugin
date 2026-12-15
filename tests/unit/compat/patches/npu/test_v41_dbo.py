@@ -40,7 +40,10 @@ def config(monkeypatch):
             decode_context_parallel_size=1,
         ),
         engram_config=SimpleNamespace(
-            cpu_offload=True, dp_shared_memory=False, embedding_across_dp=False
+            cpu_offload=True,
+            disk_offload=False,
+            dp_shared_memory=False,
+            embedding_across_dp=False,
         ),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         speculative_config=None,
@@ -73,6 +76,7 @@ def config(monkeypatch):
         "overlap",
         "graph",
         "shared",
+        "disk",
         "experts",
         "platform",
         "plugin",
@@ -102,6 +106,8 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
         config.model_config.enforce_eager = False
     elif change == "shared":
         config.engram_config.dp_shared_memory = True
+    elif change == "disk":
+        config.engram_config.disk_offload = True
     elif change == "experts":
         config.model_config.hf_text_config.n_routed_experts = 128
     elif change == "platform":
@@ -113,7 +119,9 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
     assert not v41_dbo.allows_v41_dbo(config)
 
 
-def test_revalidation_keeps_native_checks(config, monkeypatch):
+@pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "hbm"])
+def test_revalidation_keeps_native_checks(config, monkeypatch, cpu_offload):
+    config.engram_config.cpu_offload = cpu_offload
     calls = []
 
     class Config:

@@ -55,7 +55,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
         and config.speculative_config is None
         and not config.cache_config.enable_prefix_caching
         and engram is not None
-        and engram.cpu_offload
+        and not getattr(engram, "disk_offload", False)
         and not engram.dp_shared_memory
         and not engram.embedding_across_dp
         and text.num_hidden_layers == _TARGET_LAYERS

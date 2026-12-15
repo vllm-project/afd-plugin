@@ -141,9 +141,14 @@ Keep vLLM at `62d4bc3c` and vLLM-Ascend at `7dcdb690`. Include `afd` in
 `VLLM_PLUGINS` before startup. On the Attention side set `P2_V41_DBO=1`
 and pass `--enable-dbo --ubatch-size 2 --enforce-eager`. The opt-in covers
 text-only 1A1F with three target layers, 384 routed experts, Engram on layer 1,
-private CPU offload, single-rank parallel groups and persistent Async CAM
+private CPU offload or HBM storage, single-rank parallel groups and persistent Async CAM
 MegaFFN with Attention routing and `dynamicQuant=0`. Keep prefix caching,
 prompt embeddings, decoder replay and speculative decoding disabled.
+
+For HBM storage, pass
+`--engram-config '{"cpu_offload":false,"dp_shared_memory":false}'` to both
+roles. Budget HBM on the Attention rank for the entire table and allow host
+memory for checkpoint loading. Disk offload is unsupported.
 
 The parent prepares one lookup and mask. Each child uses its own token
 views, RoPE and sparse indices. The FFN side stays on its normal path.
