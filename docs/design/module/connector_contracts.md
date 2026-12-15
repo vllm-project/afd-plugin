@@ -341,11 +341,11 @@ Mega's fused FFN operation owns its receive/compute/send transaction; the public
 FFN receive/send methods reject Pull use.
 
 On Ascend 950, the default [registered-buffer session](../npu/ascend950_afd_async_registered.md)
-orders single-slot reuse on the device. The outermost `attention_step()`
-checks the status of every send and return before the forward result leaves
-the runner. A failed transfer blocks further publication on that slot.
-Standalone calls check status at each combine. The opt-in CAM V2 PA/DA
-sessions own their own window and completion rules.
+orders single-slot reuse on device streams across layers and forward steps.
+The native operators write their status outputs into the owner's buffers.
+Attention leaves these outputs on device for both model and standalone
+calls. It drains the last return before destroying the registered windows.
+The opt-in CAM V2 PA/DA sessions own their own window and completion rules.
 
 Worker/feature admission follows
 [validation ownership](plugin_boundary.md#adding-or-moving-a-check): the
@@ -476,10 +476,10 @@ separate registered windows. The managed scheduler packs whole sources into
 capacity-checked departures; aggregate traffic from all A need not fit one
 compute departure. This reasoning depends on that whole-source split contract.
 
-MegaFFN source microbatch IDs occupy16 bits in the packed source identity.
-Reuse follows successful CombineRecv and source completion synchronization;
-failed returns retain the pending lease and prevent a new dispatch. Native
-non-MegaFFN sequence behavior remains32-bit. CPU tests in
+MegaFFN source microbatch IDs occupy 16 bits in the packed source identity.
+The source must submit a matching CombineRecv before the next dispatch,
+including at ID wrap. Stream dependencies order reuse after the return.
+Native non-MegaFFN sequences remain 32-bit. CPU tests in
 `tests/unit/connectors/npu/async_cam_runtime/test_afd_async_session.py` cover
-padding-boundary oracles, topology-independent source geometry and pending/error
-reuse. Device completion visibility and multi-host reuse require real E2E tests.
+padding boundaries, source geometry, pairing and wrap. Device completion
+visibility and multi-host reuse require real E2E tests.

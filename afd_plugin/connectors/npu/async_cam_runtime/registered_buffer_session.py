@@ -55,7 +55,6 @@ if TYPE_CHECKING:
     )
 
 _TASK = Struct("<16I")
-_TASK_ROUNDS_WORD = 6
 _STATUS_WORDS = 8
 _ABI_VERSION = 2
 _LOCAL_ROUNDS = 1
@@ -63,7 +62,6 @@ _EXPERT_ALIGNMENT = 32
 _AIV_CORES = 32
 _TIMEOUT_SECONDS = 120
 _TRANSPORT_RESERVE = 256 << 20
-_TRANSFER_DONE = [2, 0]
 
 
 def megaffn_source_window(
@@ -124,7 +122,6 @@ class SourceRound:
     rows: int
     rounds: int
     stream: torch.npu.Stream
-    status: torch.Tensor | None
 
 
 class RegisteredBufferSession(CAMSession):
@@ -172,8 +169,6 @@ class RegisteredBufferSession(CAMSession):
         self.backend_rows = backend_rows
         self.owner: AFDBuffer | None = None
         self.pending: SourceRound | None = None
-        self._defer_status = False
-        self._step_status: list[tuple[int, torch.Tensor]] = []
         self._return_stream: torch.npu.Stream | None = None
         self.current_slice: AFDTransferContext | None = None
         self.continuation = False
@@ -265,47 +260,18 @@ class RegisteredBufferSession(CAMSession):
 
     @property
     def has_pending_attention(self) -> bool:
-        return self.pending is not None or (
-            not self._defer_status and bool(self._step_status)
-        )
+        return self.pending is not None
 
     @contextmanager
     def attention_step(self) -> Iterator[None]:
-        if self._defer_status:
-            yield
-            return
-        if self.pending is not None or self._step_status:
-            raise RuntimeError("AFD_ASYNC source slot still owns a pending return")
-        self._defer_status = True
-        try:
-            yield
-            if self.pending is not None:
-                raise RuntimeError("AFD_ASYNC attention step ended before CombineRecv")
-            if self._step_status:
-                # Returns are ordered across streams. Read every pair once,
-                # reporting the original failure before any rejected successor.
-                self._wait_for_return(torch.npu.current_stream(self.device))
-                statuses = torch.stack([pair for _, pair in self._step_status]).tolist()
-                for (layer, _), (sent, received) in zip(
-                    self._step_status, statuses, strict=True
-                ):
-                    self._validate_status(layer, sent, received)
-                self._step_status.clear()
-                self._return_stream = None
-        finally:
-            # An aborted or failed step retains its slot and registered storage.
-            self._defer_status = False
+        yield
+        # A receive hook may run on a different stream from the model runner.
+        if self._return_stream is not None:
+            self._wait_for_return(torch.npu.current_stream(self.device))
 
     def _wait_for_return(self, stream: torch.npu.Stream) -> None:
         if self._return_stream is not None and stream != self._return_stream:
             stream.wait_stream(self._return_stream)
-
-    def _guard_task(self, task: torch.Tensor, status: torch.Tensor) -> None:
-        # Both arch35 kernels reject num_comm_rounds == 0 at admission, before
-        # publishing work or waiting on a ledger. Keep this decision on device.
-        failed = (status[:, :2] != self.transfer_done).any()
-        rounds = task.view(torch.int32).narrow(0, _TASK_ROUNDS_WORD, 1)
-        rounds.masked_fill_(failed.reshape(1), 0)
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         return (
@@ -352,9 +318,6 @@ class RegisteredBufferSession(CAMSession):
         if t.world_rank < t.attn_size:
             o.prepare_combine_recv(round_step=False, fair_round_robin=False)
             self.send_stream = torch.npu.Stream(device=self.device)
-            self.transfer_done = torch.tensor(
-                _TRANSFER_DONE, dtype=torch.int32, device=self.device
-            )
             self.sf = torch.empty(1, dtype=torch.int16, device=device)
             self.progress = torch.empty(0, dtype=torch.uint8, device=device)
         else:
@@ -487,16 +450,7 @@ class RegisteredBufferSession(CAMSession):
             pin_memory=self.device.type == "npu",
         ).to(self.device, non_blocking=True)
         current = torch.npu.current_stream(self.device)
-        status = None
-        if self._defer_status:
-            if self._step_status:
-                self._wait_for_return(current)
-                self._guard_task(task, self._step_status[-1][1])
-            # Native status outputs are caller-owned. A separate pair per
-            # transfer prevents later layers overwriting an earlier failure.
-            status = torch.empty(
-                (2, _STATUS_WORDS), dtype=torch.int32, device=self.device
-            )
+        self._wait_for_return(current)
         idx = torch.full(
             (self.capacity, self.topk), -1, dtype=torch.int64, device=self.device
         )
@@ -523,7 +477,6 @@ class RegisteredBufferSession(CAMSession):
             rows=rows,
             rounds=rounds,
             stream=current,
-            status=status,
         )
         # MegaFFN's source identity reserves 16 bits for microbatch_idx.
         # The previous return gates publication even across a wrapped ID.
@@ -551,7 +504,7 @@ class RegisteredBufferSession(CAMSession):
                 o.round_ledger,
                 o.workspace,
                 o.jetty_ptrs,
-                status[0] if status is not None else o.send_status.view(torch.int32),
+                o.send_status.view(torch.int32),
                 self.group,
                 c["num_ranks"],
                 c["num_experts"],
@@ -577,20 +530,10 @@ class RegisteredBufferSession(CAMSession):
                 "AFD_ASYNC return does not match the outstanding source slot"
             )
         o, c = self._registered_owner, self.cfg
-        # A single round publishes its ledger and returns independently. If it
-        # rejects the task, there is no ledger for a blocking receive to consume.
-        # A multi-round send can need credit from this receive to reuse its slot.
-        if p.status is not None:
-            if not self._defer_status:
-                raise RuntimeError("Cannot resume an aborted AFD_ASYNC attention step")
-            current = torch.npu.current_stream(self.device)
-            current.wait_event(p.sent if p.rounds == 1 else p.inputs_ready)
-            if p.rounds == 1:
-                self._guard_task(p.task, p.status[:1])
-        elif p.rounds == 1:
-            self._check_dispatch_status(p)
-        else:
-            torch.npu.current_stream(self.device).wait_event(p.inputs_ready)
+        # Multi-round sends can need credit from this receive. Join them
+        # only after CombineRecv has been submitted.
+        current = torch.npu.current_stream(self.device)
+        current.wait_event(p.sent if p.rounds == 1 else p.inputs_ready)
         log_cam_op_values(
             "afd_async_combine_recv_arch35",
             "inputs",
@@ -609,7 +552,7 @@ class RegisteredBufferSession(CAMSession):
             p.output,
             p.indices,
             p.weights,
-            p.status[1] if p.status is not None else o.recv_status.view(torch.int32),
+            o.recv_status.view(torch.int32),
             self.progress,
             self.group,
             c["num_experts"],
@@ -624,55 +567,20 @@ class RegisteredBufferSession(CAMSession):
             c["timeout_cycles"],
             c["num_vec_cores"],
         )
-        if p.status is not None:
-            if p.rounds > 1:
-                current.wait_event(p.sent)
-            # The allocation stream must not recycle the source tensors while
-            # a receive hook on another stream is still consuming them.
-            if p.stream != current:
-                p.stream.wait_stream(current)
-                p.output.record_stream(current)
-            self._return_stream = current
-            self._step_status.append((p.context.metadata.layer_idx, p.status))
-        else:
-            recv_status = o.recv_status.view(torch.int32)[:2].tolist()
-            if p.rounds > 1:
-                self._check_dispatch_status(p)
-            self._validate_status(p.context.metadata.layer_idx, None, recv_status)
+        if p.rounds > 1:
+            current.wait_event(p.sent)
+        # The allocation stream must not recycle source tensors while a
+        # receive hook on another stream is still consuming them.
+        if p.stream != current:
+            p.stream.wait_stream(current)
+            p.output.record_stream(current)
+        self._return_stream = current
         combined = p.output[: p.rows]
         log_cam_op_values(
             "afd_async_combine_recv_arch35", "outputs", combined_x=combined
         )
         self.pending = None
         return combined
-
-    def _check_dispatch_status(self, pending: SourceRound) -> None:
-        rank = self.topology.world_rank
-        layer = pending.context.metadata.layer_idx
-        try:
-            pending.sent.synchronize()
-            status = self._registered_owner.send_status.view(torch.int32)[:3].tolist()
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"AFD_ASYNC DispatchSend synchronization failed on rank {rank}, "
-                f"layer {layer}, rounds={pending.rounds}: {exc}"
-            ) from exc
-        self._validate_status(layer, status, None)
-
-    def _validate_status(
-        self, layer: int, sent: list[int] | None, received: list[int] | None
-    ) -> None:
-        rank = self.topology.world_rank
-        if sent is not None and sent[:2] != _TRANSFER_DONE:
-            raise RuntimeError(
-                f"AFD_ASYNC DispatchSend failed on rank {rank}, layer {layer}: "
-                f"state={sent[0]}, error={sent[1]}, round={sent[2]}"
-            )
-        if received is not None and received[:2] != _TRANSFER_DONE:
-            raise RuntimeError(
-                f"AFD_ASYNC CombineRecv failed on rank {rank}, "
-                f"layer {layer}: {received[:2]}"
-            )
 
     def _transaction(self) -> list[int]:
         return (
@@ -857,12 +765,16 @@ class RegisteredBufferSession(CAMSession):
             )
         if (
             self.pending is not None
-            or self._step_status
             or self.current_slice is not None
             or self.continuation
         ):
             raise RuntimeError("Outstanding AFD_ASYNC transaction during shutdown")
         if self.owner is not None:
+            # Combine returns after submission. Drain the last return (which
+            # also joins the send) before destroying the registered windows.
+            if self._return_stream is not None:
+                self._return_stream.synchronize()
+                self._return_stream = None
             self.owner.destroy()
             self.owner = None
 

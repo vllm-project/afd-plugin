@@ -436,7 +436,6 @@ def cpu_registered_attention(
     session.device, session.group = torch.device("cpu"), "cpu-test"
     session.layout = SimpleNamespace(layers=(0,))
     session.send_stream = MagicMock()
-    session.transfer_done = torch.tensor([2, 0], dtype=torch.int32)
     storage = torch.zeros(32, dtype=torch.int32)
     session.owner = SimpleNamespace(
         **{
@@ -452,9 +451,9 @@ def cpu_registered_attention(
             )
         }
     )
-    session.owner.send_status = torch.zeros(8, dtype=torch.int32)
-    session.owner.send_status[0] = 2
-    session.owner.recv_status = session.owner.send_status.clone()
+    # Native status outputs must accept writes without requiring host reads.
+    session.owner.send_status = torch.empty(32, dtype=torch.uint8, device="meta")
+    session.owner.recv_status = torch.empty_like(session.owner.send_status)
     session.cfg = dict(
         num_ranks=1,
         num_experts=2,
@@ -468,11 +467,11 @@ def cpu_registered_attention(
 
     def publish(*args):
         tasks.append(bytes(args[5].tolist()))
-        args[11].copy_(session.owner.send_status)
+        args[11].zero_()
 
     def combine(*args):
         returns.append(bytes(args[1].tolist()))
-        args[10].copy_(session.owner.recv_status)
+        args[10].zero_()
 
     session.ops = SimpleNamespace(
         afd_async_dispatch_send_arch35=publish,

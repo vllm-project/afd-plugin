@@ -78,19 +78,21 @@ on each rank. Select `CAMAsyncAFDConnector`, eager execution and BF16 routed
 transport. The W4A8/W8A8 FFN quantizes the received BF16 rows locally.
 The connector negotiates the model's layer IDs, divides Attention ranks
 into TP members of each DP, and enables independent communication rounds.
-Each Attention rank reuses one physical slot. In the registered-buffer
-model path, `attention_step()` collects a separate device status pair for
-each dispatch and return. The outermost step reads the pairs together and
-reports the first failure in submission order. Direct calls outside a step
-check each transfer immediately.
+Each Attention rank reuses one physical slot. The native operators write to
+the owner's send and receive status buffers. Both the model and direct callers
+leave these outputs on device. There is no per-layer guard or step-end status
+readback.
 
-For a single round the receiving stream waits on the publication event.
-If dispatch failed, a device-side check sets the local task's round count to
-zero. Both operators reject zero rounds before publishing or waiting for a
-ledger. The same check guards the next dispatch against a failed predecessor.
+For a single round the receiving stream waits for the send event.
 For multiple rounds, CombineRecv starts as soon as the inputs are ready and
 returns credit to the separate send stream before joining its completion.
-Failed or interrupted steps retain ownership of outstanding resources.
+
+The model stream joins the return stream at step exit. The next dispatch
+uses the same dependency across step boundaries. Shutdown drains the final
+return before releasing the registered storage. These dependencies order
+work without checking transfer success. A rejected send may leave CombineRecv
+waiting for a ledger until the native timeout. Python does not report errors
+that are signaled only through the status buffers.
 
 FFN reads transaction headers on the host in eager mode. The owner admits capacity for
 a whole expert group and its aligned rows. It enforces its own rank, shape,

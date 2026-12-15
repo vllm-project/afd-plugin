@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Registered transport geometry, slot ownership and transfer errors."""
+"""Registered transport geometry, slot ownership and transfer headers."""
 
 import logging
 import sys
+from contextlib import nullcontext
 from itertools import product
 from struct import unpack
 from types import SimpleNamespace
@@ -34,90 +35,9 @@ def registered_runtime(monkeypatch):
     return torch, runtime
 
 
-@pytest.mark.parametrize(
-    ("sync_error", "message"),
-    [(None, "state=3, error=4, round=0"), (RuntimeError("507035"), "507035")],
-)
-def test_failed_single_round_reports_source_before_waiting_for_return(
-    sync_error, message, registered_runtime
-):
-    torch, runtime = registered_runtime
-    topology = SimpleNamespace(world_rank=3, attn_size=4)
-    session = runtime.RegisteredBufferSession(None, topology, 4096, 6, 4096, 2, 16384)
-    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=7))
-    session.pending = SimpleNamespace(
-        rounds=1,
-        status=None,
-        context=context,
-        sent=SimpleNamespace(synchronize=Mock(side_effect=sync_error)),
-    )
-    session.owner = SimpleNamespace(
-        send_status=torch.tensor([3, 4, 0], dtype=torch.int32)
-    )
-    session.cfg = {}
-    with pytest.raises(
-        RuntimeError, match=rf"DispatchSend.*rank 3, layer 7.*{message}"
-    ):
-        session.combine(0, context)
-
-
-@pytest.mark.parametrize(
-    ("failed_status", "message"),
-    [
-        ("send_status", "DispatchSend failed on rank 0, layer 7: state=3, error=4"),
-        ("recv_status", r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
-    ],
-)
-def test_attention_step_preserves_first_error_and_blocks_slot_reuse(
-    monkeypatch, registered_runtime, failed_status, message
-):
-    torch, runtime = registered_runtime
-    session, tasks, returns = cpu_registered_attention(
-        monkeypatch, runtime, torch, megaffn=False
-    )
-    session.layout = SimpleNamespace(layers=(0, 7, 8))
-    x = torch.ones((1, 4), dtype=torch.bfloat16)
-    ids, weights = torch.tensor([[0, 1]]), torch.ones((1, 2))
-    failure = vars(session.owner)[failed_status]
-
-    with pytest.raises(RuntimeError, match=message), session.attention_step():
-        for layer in session.layout.layers:
-            context = SimpleNamespace(
-                metadata=SimpleNamespace(stage_idx=0, layer_idx=layer)
-            )
-            failure[:2] = torch.tensor([3, 4] if layer == 7 else [2, 0])
-            with session.attention_step():
-                session.dispatch(context, x, ids, weights, 1)
-                session.combine(0, context)
-
-    # A zero-round task fails native admission before publishing to the peer.
-    assert [unpack("<16I", task)[6] for task in tasks] == [1, 1, 0]
-    # The failed send has no ledger. Its own receive must reject immediately.
-    assert unpack("<16I", returns[1])[6] == (0 if failed_status == "send_status" else 1)
-    with pytest.raises(RuntimeError, match="pending return"):
-        session.dispatch(context, x, ids, weights, 1)
-    with pytest.raises(RuntimeError, match="Outstanding"):
-        session.prepare_close(True)
-
-
-def test_aborted_attention_step_cannot_resume_an_unmatched_dispatch(
-    monkeypatch, registered_runtime
-):
-    torch, runtime = registered_runtime
-    session, _, _ = cpu_registered_attention(monkeypatch, runtime, torch, megaffn=False)
-    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
-    x = torch.ones((1, 4), dtype=torch.bfloat16)
-    with (
-        pytest.raises(RuntimeError, match="before CombineRecv"),
-        session.attention_step(),
-    ):
-        session.dispatch(context, x, torch.tensor([[0, 1]]), torch.ones((1, 2)), 1)
-    with pytest.raises(RuntimeError, match="aborted"):
-        session.combine(0, context)
-
-
-def test_attention_step_reuses_slot_for_single_and_multiple_rounds(
-    monkeypatch, registered_runtime
+@pytest.mark.parametrize("in_forward", [True, False])
+def test_attention_reuses_slot_without_reading_status(
+    monkeypatch, registered_runtime, in_forward
 ):
     torch, runtime = registered_runtime
     session, tasks, returns = cpu_registered_attention(
@@ -127,7 +47,7 @@ def test_attention_step_reuses_slot_for_single_and_multiple_rounds(
     x = torch.ones((65, 4), dtype=torch.bfloat16)
     ids, weights = torch.tensor([[0, 1]]).expand(65, -1), torch.ones((65, 2))
     for lengths in ((65, 1), (0, 65)):
-        with session.attention_step():
+        with session.attention_step() if in_forward else nullcontext():
             for rows in lengths:
                 session.dispatch(context, x[:rows], ids, weights, rows)
                 assert session.combine(0, context).shape == (rows, 4)
@@ -340,7 +260,7 @@ def test_window_bound_matches_exhaustive_small_expert_routes(registered_runtime)
 
 
 @pytest.mark.parametrize("megaffn,next_id", [(True, 0), (False, 65536)])
-def test_source_id_wrap_waits_for_successful_return(
+def test_source_id_wrap_requires_matching_combine(
     monkeypatch, registered_runtime, megaffn, next_id
 ):
     torch, runtime = registered_runtime
@@ -355,12 +275,12 @@ def test_source_id_wrap_waits_for_successful_return(
     assert unpack("<16I", tasks[-1])[3] == 65535
     with pytest.raises(RuntimeError, match="pending return"):
         session.dispatch(context, x, idx, weights, 1)
-    session.owner.recv_status[0] = 3
-    with pytest.raises(RuntimeError, match="CombineRecv failed"):
-        session.combine(0, context)
+    with pytest.raises(RuntimeError, match="does not match"):
+        session.combine(1, context)
+    with pytest.raises(RuntimeError, match="Outstanding"):
+        session.prepare_close(True)
     with pytest.raises(RuntimeError, match="pending return"):
         session.dispatch(context, x, idx, weights, 1)
-    session.owner.recv_status[0] = 2
     session.combine(0, context)
     session.dispatch(context, x, idx, weights, 1)
     assert [unpack("<16I", task)[3] for task in tasks] == [65535, next_id]
