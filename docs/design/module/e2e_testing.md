@@ -385,7 +385,8 @@ standalone FFN service. Over M2N the FFN receives routes, not token IDs, so
 there is no A/F Hash input to pair. Each concurrent round instead records
 the top candidates' logprobs of every generated token and compares them with
 the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
-runs once before the cells. The control uses DP4/EP4 to fit 80 GB devices.
+runs once before the cells. The control uses the FFN's experts kernel, and
+DP4/EP4 to fit 80 GB devices.
 Both runs pass the exact-answer check, so their tokens align. The phase
 fails when the cell lists too few of the control's candidates, or when the
 mean logprob gap over the candidates both list is too large; both limits are

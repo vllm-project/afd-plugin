@@ -37,6 +37,8 @@ DSV4_GPU_DEEPEP_M2N_FFN_ARGS = ("--moe-backend", "marlin")
 # with it. DP4/EP4 puts a quarter of the routed experts on each GPU; the
 # DP2/EP2 controls below hold about 77 GiB of weights per GPU.
 DSV4_GPU_NATIVE_REFERENCE_SCENARIO = "baseline-dsv4-flash-eager-dp4"
+# The control runs the FFN's experts kernel; `auto` varies by GPU and packages.
+DSV4_GPU_NATIVE_REFERENCE_ARGS = DSV4_GPU_DEEPEP_M2N_FFN_ARGS
 DSV4_GPU_TOP_LOGPROBS = 20
 # Limits against the native control over those candidates: the smallest share
 # of the control's candidates that a case must list too, and the largest mean

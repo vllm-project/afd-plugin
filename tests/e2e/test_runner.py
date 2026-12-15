@@ -671,6 +671,30 @@ def test_dsv4_native_parity_fails_when_the_other_candidates_differ(
         )
 
 
+def test_dsv4_native_control_runs_the_ffn_experts_kernel(tmp_path):
+    """`auto` picks the experts kernel by GPU, so the control pins the FFN's."""
+    environment = CaseEnvironment(
+        model="/models/dsv4",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+
+    def baseline_command(case_id):
+        case = dsv4_cases.build_case(case_id, environment)
+        return runner.deployment.resolve(case, environment).command("baseline")
+
+    command = baseline_command(dsv4_cases.GPU_NATIVE_REFERENCE_ID)
+    assert command[command.index("--moe-backend") + 1] == "marlin"
+    for case_id in dsv4_cases.GPU_DEEPEP_M2N_IDS:
+        ffn = dsv4_cases.build_case(case_id, environment).deployment.ffn
+        assert ffn is not None
+        assert ffn.vllm_args == dsv4_gpu_config.DSV4_GPU_NATIVE_REFERENCE_ARGS
+    # The P2P cases' baselines keep vLLM's choice.
+    assert "--moe-backend" not in baseline_command("baseline-dsv4-flash-eager")
+
+
 @pytest.fixture
 def multi_pod_runtime(host_case_runtime, tmp_path):
     """Real TCPStore peers and owned service/evaluator CLIs; no device simulation."""

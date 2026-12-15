@@ -171,7 +171,13 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
         served_model_name_prefix="dsv4-flash-gpu",
         deployment=Deployment(
             backend="gpu",
-            attention=Role(attention_ranks, execution=execution),
+            attention=Role(
+                attention_ranks,
+                execution=execution,
+                vllm_args=gpu_config.DSV4_GPU_NATIVE_REFERENCE_ARGS
+                if case_id == GPU_NATIVE_REFERENCE_ID
+                else (),
+            ),
             ffn=None
             if baseline
             else Role(
