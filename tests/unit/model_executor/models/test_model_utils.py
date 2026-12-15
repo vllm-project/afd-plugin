@@ -31,6 +31,58 @@ def test_dspark_registration_preserves_native_text_config_alias(
     assert original.hf_config.architectures == ["DSparkDraftModel"]
 
 
+def _v41_config(role):
+    config = npu_dspark_config(role=role)
+    afd = config.additional_config["afd"]
+    afd["ffn_compute_backend"] = "mega_ffn"
+    afd["connector_extra_config"]["dynamicQuant"] = 0
+    target = config.model_config.hf_text_config
+    target.model_type = "deepseek_v41_text"
+    target.num_experts_per_tok, target.n_routed_experts = 6, 384
+    original = config.speculative_config.draft_model_config.hf_config
+    original.architectures = ["DeepseekV41DSparkModel"]
+    original.num_experts_per_tok, original.n_routed_experts = 3, 128
+    return config
+
+
+@pytest.mark.parametrize(
+    ("role", "architecture"),
+    [("attention", "AFDDeepseekV41DSparkModel"), ("ffn", "AFDV41DraftExperts")],
+)
+@pytest.mark.parametrize(
+    "attention,ffn,extra",
+    [
+        (1, 1, {"dynamicQuant": 0}),
+        (2, 2, {"dynamicQuant": 0}),
+        (2, 2, {}),
+        (2, 2, {"dynamicQuant": "0"}),
+        (1, 2, {"dynamicQuant": 0}),
+        (2, 4, {"dynamicQuant": 0}),
+        (4, 2, {"dynamicQuant": 0}),
+    ],
+)
+def test_v41_dspark_role_owns_its_draft_only(
+    configure_dspark, role, architecture, attention, ffn, extra
+):
+    config = _v41_config(role)
+    config.additional_config["afd"].update(
+        num_attention_ranks=attention, num_ffn_ranks=ffn, connector_extra_config=extra
+    )
+    original = config.speculative_config.draft_model_config.hf_config
+    configure_dspark(config)
+    assert config.speculative_config.draft_model_config.hf_config.architectures == [
+        architecture
+    ]
+    assert original.architectures == ["DeepseekV41DSparkModel"]
+
+
+def test_v41_rejects_insufficient_experts_for_cam_padding(configure_dspark):
+    config = _v41_config("ffn")
+    config.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 5
+    with pytest.raises(ValueError, match="distinct draft experts"):
+        configure_dspark(config)
+
+
 def test_dspark_rejects_connector_without_draft_ffn_loader(
     configure_dspark, dspark_config
 ):

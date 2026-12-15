@@ -64,6 +64,15 @@ _TIMEOUT_SECONDS = 120
 _TRANSPORT_RESERVE = 256 << 20
 
 
+def _unused_route_ids(indices: torch.Tensor, wire_topk: int) -> torch.Tensor:
+    # DispatchSend and CombineRecv validate every live column, even at zero
+    # weight. At most K of the first wire_topk IDs occur in a K-wide row.
+    pool = torch.arange(wire_topk, device=indices.device, dtype=indices.dtype)
+    used = (indices.unsqueeze(-1) == pool).any(dim=1)
+    scores = pool.float() + used.float() * wire_topk
+    return scores.topk(wire_topk - indices.size(1), dim=1, largest=False).indices
+
+
 def megaffn_source_window(
     capacity: int, topk: int, local_experts: int, physical_rows: int
 ) -> int:
@@ -142,8 +151,10 @@ class RegisteredBufferSession(CAMSession):
         backend_rows: int,
         *,
         megaffn: bool = False,
+        draft_layout: tuple[int, int, int] | None = None,
     ):
         self.startup, self.topology = startup, topology
+        self.draft_layout = draft_layout
         self.hidden, self.topk, self.capacity, self.tp = hidden, topk, capacity, tp
         if not 0 < capacity <= AFD_ASYNC_MAX_SOURCE_ROWS:
             raise ValueError(
@@ -192,6 +203,7 @@ class RegisteredBufferSession(CAMSession):
             self.backend_rows,
             hccl_mib,
             int(self.megaffn),
+            *(self.draft_layout or ()),
         )
 
     def await_registration(self, timeout_seconds: int) -> None:
@@ -455,8 +467,33 @@ class RegisteredBufferSession(CAMSession):
             (self.capacity, self.topk), -1, dtype=torch.int64, device=self.device
         )
         weight = torch.zeros_like(idx, dtype=torch.float32)
-        idx[:valid_rows].copy_(indices[:valid_rows])
-        weight[:valid_rows].copy_(weights[:valid_rows])
+        if (
+            indices.ndim != 2
+            or indices.shape != weights.shape
+            or indices.size(0) < valid_rows
+            or not 0 < indices.size(1) <= self.topk
+        ):
+            raise ValueError("AFD_ASYNC routing does not fit registered geometry")
+        route_width = indices.size(1)
+        idx[:valid_rows, :route_width].copy_(indices[:valid_rows])
+        weight[:valid_rows, :route_width].copy_(weights[:valid_rows])
+        if valid_rows and route_width < self.topk:
+            idx[:valid_rows, route_width:].copy_(
+                _unused_route_ids(indices[:valid_rows], self.topk)
+            )
+        if valid_rows and self.draft_layout is not None:
+            first_draft, local_count, _ = self.draft_layout
+            if context.metadata.layer_idx >= first_draft:
+                # Pad in model ID space first. Keep a single wire ID tensor for
+                # DispatchSend and CombineRecv, including the zero-weight slots.
+                live = idx[:valid_rows]
+                stride = self.topology.expert_per_rank
+                # Each preceding FFN rank leaves stride - local_count unused IDs.
+                rank = torch.div(live, local_count, rounding_mode="floor")
+                wire = live + rank * (stride - local_count)
+                # Reject out-of-directory IDs via the existing CAM range check.
+                ranks = self.topology.ffn_size
+                live.copy_(torch.where(rank < ranks, wire, ranks * stride))
         mask = torch.arange(self.capacity, device=self.device) < valid_rows
         output = torch.zeros(
             (self.capacity, self.hidden), dtype=torch.bfloat16, device=self.device

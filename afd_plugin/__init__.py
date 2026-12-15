@@ -120,6 +120,13 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
     "DeepseekV41ForCausalLM": (
         "afd_plugin.model_executor.models.npu.deepseek_v41:AFDDeepseekV41ForCausalLM"
     ),
+    "V41DraftExperts": (
+        "afd_plugin.model_executor.models.npu.deepseek_v41_dspark:AFDV41DraftExperts"
+    ),
+    "DeepseekV41DSparkModel": (
+        "afd_plugin.model_executor.models.npu.deepseek_v41_dspark:"
+        "AFDDeepseekV41DSparkModel"
+    ),
     "DSparkDraftModel": (
         "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
         "AFDDSparkDeepseekV4ForCausalLM"

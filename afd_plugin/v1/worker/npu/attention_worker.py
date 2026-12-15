@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import Any
 
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -23,7 +24,8 @@ from afd_plugin.compat.npu import (
 )
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.compat.npu.runtime_config import configure_async_cam_dbo
-from afd_plugin.config import AFD_ASYNC_CONNECTOR
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo, is_v41_attention
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, is_afd_async_dp
 from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
@@ -46,6 +48,33 @@ class AFDNPUAttentionWorker(NPUWorker):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         apply_afd_ascend_patches_if_needed()
         super().__init__(*args, **kwargs)
+
+    def _init_worker_distributed_environment(self) -> None:
+        config = self.vllm_config
+        engram = config.engram_config
+        dspark = getattr(config.speculative_config, "method", None) == "dspark"
+        if not (
+            engram is not None
+            and config.parallel_config.data_parallel_size > 1
+            and config.parallel_config.tensor_parallel_size == 1
+            and is_v41_attention(config)
+            and is_afd_async_dp(config)
+            and ((dspark and not engram.cpu_offload) or allows_v41_dbo(config))
+            and not engram.dp_shared_memory
+            and not engram.embedding_across_dp
+        ):
+            return super()._init_worker_distributed_environment()
+
+        # Async A ranks can be idle independently. A sharded Engram table would
+        # require every rank to enter the same hash gather on each forward.
+        # Suppress only Engram group creation, then load a full table per A.
+        group_config = copy(config)
+        group_config.engram_config = None
+        self.vllm_config = group_config
+        try:
+            super()._init_worker_distributed_environment()
+        finally:
+            self.vllm_config = config
 
     def init_device(self) -> None:
         afd_config = assert_compatible_afd_stack(

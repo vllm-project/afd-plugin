@@ -8,7 +8,12 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import _MODEL_REGISTRATIONS, _QWEN3_5_MODEL_REGISTRATIONS
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    parse_afd_config,
+    uses_v41_dspark_layout,
+)
+from afd_plugin.config_utils import cam_dynamic_quant
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -92,7 +97,8 @@ def configure_afd_dspark(vllm_config: VllmConfig) -> None:
     """Resolve the native DSpark config through the role-local AFD model."""
     speculative = vllm_config.speculative_config
     if speculative is not None and speculative.method == "dspark":
-        if parse_afd_config(vllm_config).connector != AFD_ASYNC_CONNECTOR:
+        afd = parse_afd_config(vllm_config)
+        if afd.connector != AFD_ASYNC_CONNECTOR:
             raise ValueError("AFD DSpark requires CAMAsyncAFDConnector")
         target = vllm_config.model_config.hf_text_config
         draft = speculative.draft_model_config.hf_text_config
@@ -105,12 +111,34 @@ def configure_afd_dspark(vllm_config: VllmConfig) -> None:
             ),
             ("n_routed_experts", target.n_routed_experts, draft.n_routed_experts),
         )
+        variable_layout = uses_v41_dspark_layout(
+            vllm_config,
+            afd,
+            dynamic_quant=cam_dynamic_quant(afd.connector_extra_config),
+        )
         for field, target_value, draft_value in schemas:
+            if (
+                variable_layout
+                and field != "hidden_size"
+                and 0 < draft_value <= target_value
+            ):
+                continue
             if target_value != draft_value:
                 raise ValueError(
                     f"DSpark CAM transport {field} mismatch: "
                     f"target={target_value}, draft={draft_value}"
                 )
+        if variable_layout:
+            if draft.n_routed_experts < target.num_experts_per_tok:
+                raise ValueError("DSpark needs distinct draft experts for CAM padding")
+            draft_config = deepcopy(speculative.draft_model_config)
+            draft_config.hf_config.architectures = [
+                "AFDV41DraftExperts"
+                if afd.is_ffn_server
+                else "AFDDeepseekV41DSparkModel"
+            ]
+            speculative.draft_model_config = draft_config
+            return
         speculative.draft_model_config = get_afd_model_config(
             speculative.draft_model_config, device_type="npu"
         )

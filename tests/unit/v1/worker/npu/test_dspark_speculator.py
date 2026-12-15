@@ -3,10 +3,11 @@
 """Draft graph scopes preserve independent AFD batches and native preparation."""
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
@@ -15,6 +16,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: E402
     AttentionState,
     BatchExecutionDescriptor,
 )
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils  # noqa: E402
 
 from afd_plugin.v1.worker.npu import dspark_speculator  # noqa: E402
 from tests.unit.fakes.npu_attention import (  # noqa: E402
@@ -22,6 +24,46 @@ from tests.unit.fakes.npu_attention import (  # noqa: E402
     forward_context,
     metadata_runner,
 )
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_v41_draft_sharing_bounds_comparison_workspace(monkeypatch, match):
+    spec = dspark_speculator.AFDDSparkSpeculator
+    worker = spec.__new__(spec)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41_text")
+        )
+    )
+    target = SimpleNamespace(weight=torch.zeros(9, 4))
+    draft = SimpleNamespace(weight=target.weight.clone())
+    if not match:
+        draft.weight[-1, -1] = 1
+    owner = SimpleNamespace(has_own_embed_tokens=True)
+    original = eagle_utils._should_share
+    equal = torch.equal
+    sizes = []
+
+    def compare(a, b):
+        sizes.append(a.numel())
+        return equal(a, b)
+
+    def load(self, model, names):
+        check = eagle_utils._should_share
+        assert check(owner, "has_own_embed_tokens", draft, target) is match
+        assert not check(owner, "has_own_embed_tokens", None, target)
+        assert check(owner, "has_own_lm_head", None, None)
+        raise RuntimeError("load interrupted")
+
+    monkeypatch.setattr(torch, "equal", compare)
+    monkeypatch.setattr(dspark_speculator, "_COMPARE_BYTES", 64, raising=False)
+    monkeypatch.setattr(
+        dspark_speculator.AscendDSparkSpeculator, "load_draft_model", load
+    )
+    with pytest.raises(RuntimeError, match="load interrupted"):
+        worker.load_draft_model(target, set())
+    assert eagle_utils._should_share is original
+    assert max(sizes) <= 16 and sum(sizes) == target.weight.numel()
 
 
 @pytest.mark.parametrize("fail", [False, True])

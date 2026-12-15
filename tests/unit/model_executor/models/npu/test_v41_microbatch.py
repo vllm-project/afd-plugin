@@ -52,12 +52,11 @@ def test_only_the_parent_produces_lookup_views(stage, monkeypatch):
         SimpleNamespace(token_slice=slice(0, 2)),
         SimpleNamespace(token_slice=slice(2, 5)),
     ]
-    rows, mask = torch.arange(10).reshape(5, 2), torch.arange(5)
+    rows = {layer: torch.arange(10).reshape(5, 2) + layer for layer in (1, 14)}
+    mask = torch.arange(5)
     state._engram_inputs = {"padded_tokens": 5}
     state.model = SimpleNamespace(
-        prepare_engram_inputs=lambda **kw: dict(
-            engram_lookups={1: rows}, engram_mask=mask
-        )
+        prepare_engram_inputs=lambda **kw: dict(engram_lookups=rows, engram_mask=mask)
     )
     monkeypatch.setattr(
         stage, "get_forward_context", lambda: SimpleNamespace(ubatch_slices=slices)
@@ -69,7 +68,10 @@ def test_only_the_parent_produces_lookup_views(stage, monkeypatch):
     views = state.prepare_ubatch_views(slices)
     for view, span in zip(views, slices, strict=True):
         state._prepare_engram_before_forward(None, (), view)
-        assert view["engram_lookups"][1].data_ptr() == rows[span.token_slice].data_ptr()
+        for layer, table in rows.items():
+            lookup = view["engram_lookups"][layer]
+            assert lookup.data_ptr() == table[span.token_slice].data_ptr()
+            assert torch.equal(lookup, table[span.token_slice])
         assert torch.equal(view["engram_mask"], mask[span.token_slice])
     with pytest.raises(RuntimeError, match="parent"):
         state.prepare_ubatch_views(slices)

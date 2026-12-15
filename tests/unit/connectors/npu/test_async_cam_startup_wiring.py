@@ -37,7 +37,11 @@ from tests.unit.fakes.async_ffn import (
     service_model,
 )
 from tests.unit.fakes.graph import Graph
-from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
+from tests.unit.fakes.vllm_config import (
+    npu_dspark_config,
+    npu_v41_dbo_config,
+    npu_vllm_config,
+)
 
 
 @pytest.fixture
@@ -804,6 +808,65 @@ def test_worker_rejects_deployment_before_device_initialization(
     assert npu_worker.events == []
 
 
+@pytest.fixture
+def engram_worker(ffn_owners, monkeypatch):
+    observed = []
+
+    class NativeWorker:
+        def _init_worker_distributed_environment(self):
+            observed.append(self.vllm_config.engram_config)
+
+    monkeypatch.setattr(
+        sys.modules["vllm_ascend.worker.worker"], "NPUWorker", NativeWorker
+    )
+    runner = ModuleType("afd_plugin.v1.worker.npu.attention_model_runner_v2")
+    runner.AFDNPUAttentionModelRunnerV2 = object
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
+    module = load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.attention_worker")
+    worker = module.AFDNPUAttentionWorker.__new__(module.AFDNPUAttentionWorker)
+    return worker, observed
+
+
+@pytest.mark.parametrize(
+    "dp,offload,shared,local",
+    [(2, False, False, True), (1, False, False, False), (2, True, True, False)],
+)
+def test_async_dspark_engram_groups(engram_worker, dp, offload, shared, local):
+    worker, observed = engram_worker
+    config = worker.vllm_config = npu_dspark_config()
+    config.model_config.architecture = "DeepseekV41ForCausalLM"
+    config.parallel_config.data_parallel_size = dp
+    config.additional_config["afd"].update(
+        num_attention_ranks=dp, ffn_compute_backend="mega_ffn"
+    )
+    engram = config.engram_config = SimpleNamespace(
+        cpu_offload=offload, dp_shared_memory=shared, embedding_across_dp=False
+    )
+    worker._init_worker_distributed_environment()
+    assert observed == [None if local else engram]
+    assert worker.vllm_config is config
+    assert config.engram_config is engram
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("offload", [False, True], ids=["hbm", "host"])
+def test_standalone_dbo_uses_local_engram_only_when_enabled(
+    engram_worker, monkeypatch, enabled, offload
+):
+    worker, observed = engram_worker
+    monkeypatch.setenv("P2_V41_DBO", "1" if enabled else "0")
+    monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
+    sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")
+    config = worker.vllm_config = npu_v41_dbo_config(
+        attention=2, ffn=4, cpu_offload=offload
+    )
+    engram = config.engram_config
+    worker._init_worker_distributed_environment()
+    assert observed == [None if enabled else engram]
+    assert worker.vllm_config is config
+    assert config.engram_config is engram
+
+
 def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     worker = npu_worker.worker
     worker.init_device()
@@ -1380,6 +1443,7 @@ def service_runner(monkeypatch):
         is_initialized=False,
         dynamic_quant=0,
         topk=2,
+        ffn_size=1,
         topology=SimpleNamespace(role_rank=0),
         release_megaffn_service=lambda: None,
         graph_startup=AsyncCAMGraphStartup(2, 2, 3),
@@ -1644,6 +1708,35 @@ def test_service_rejects_unbound_pull_retirement(service_runner):
     runner.session.requires_drain = True
     with pytest.raises(ValueError, match="Pull"):
         runner._initialize_compute_backend()
+
+
+@pytest.mark.parametrize("wrong_rank", [False, True])
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_service_checks_loaded_draft_expert_ownership(
+    service_runner, wrong_rank, ranks
+):
+    runner, connector, service, _ = service_runner
+    connector.ffn_size, connector.expert_per_rank = ranks, 2
+    connector.topology.role_rank = ranks - 1
+    connector.linear_draft_layout = lambda: (3, 1, 1)
+    runner.draft_model = service_model(runner.device, start=3, count=1)
+    for moe in runner.model.layers.values():
+        moe.experts.routed_experts.expert_map = SimpleNamespace(
+            tolist=lambda: [-1, -1] * (ranks - 1) + [0, 1]
+        )
+    for moe in runner.draft_model.layers.values():
+        ids = [-1] * ranks
+        ids[0 if wrong_rank else -1] = 0
+        moe.experts.routed_experts.expert_map = SimpleNamespace(tolist=ids.copy)
+    runner._compute_backend = None
+    if wrong_rank:
+        with pytest.raises(
+            ValueError, match=f"F{ranks - 1} layer 3 expert map mismatch"
+        ):
+            runner._initialize_compute_backend()
+    else:
+        runner._initialize_compute_backend()
+        assert service.args.n_routed_experts == 9
 
 
 @pytest.mark.parametrize("draft_ids", [(), (43, 44, 45)])

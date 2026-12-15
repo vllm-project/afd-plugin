@@ -29,6 +29,47 @@ def cam(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "layer,dspark,expected", [(2, True, 6), (3, True, 3), (5, True, 3), (3, False, 6)]
+)
+def test_v41_draft_uses_logical_k_before_registered_buffer_padding(
+    cam, layer, dspark, expected
+):
+    connector = cam.create().connector
+    registered = cam.connector_module.RegisteredBufferSession
+
+    class Session(registered):
+        def send_attention(self, *args):
+            pass
+
+    connector._session = Session.__new__(Session)
+    connector.topk = 6
+    connector.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="deepseek_v41", num_hidden_layers=3
+            )
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_experts_per_tok=3)
+            ),
+        ),
+    )
+    if not dspark:
+        connector.vllm_config.speculative_config = None
+    metadata = cam.metadata.AFDTransferMetadata.create_attention_metadata(
+        layer_idx=layer, stage_idx=0, seq_len=3
+    )
+    context = cam.metadata.AFDTransferContext(metadata=metadata)
+    hidden = _FakeTensor((3, 16))
+    with pytest.raises(ValueError, match="topk_ids shape"):
+        connector.send_attn_output(hidden, context, **_topk_payload(3, 9 - expected))
+    connector.send_attn_output(hidden, context, **_topk_payload(3, expected))
+    assert context.states.topk == 6
+
+
 def test_async_connector_calls_cam_shaped_ops(cam):
     h = cam.create(pcp_size=3)
     connector, fake_torch = h.connector, h.torch

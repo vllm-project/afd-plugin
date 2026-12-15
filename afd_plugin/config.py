@@ -297,6 +297,24 @@ def connector_extra_config_from_source(source: Any) -> dict[str, Any]:
     return connector_extra_config_from_mapping(afd_raw)
 
 
+def uses_v41_dspark_layout(
+    vllm_config: VllmConfig, afd_config: AFDConfig, *, dynamic_quant: int
+) -> bool:
+    """Keep CAM admission and draft model selection on the same expert layout."""
+    spec = vllm_config.speculative_config
+    return (
+        spec is not None
+        and vllm_config.model_config.hf_text_config.model_type
+        in ("deepseek_v41", "deepseek_v41_text")
+        and spec.method == "dspark"
+        and afd_config.connector == AFD_ASYNC_CONNECTOR
+        and afd_config.ffn_compute_backend == "mega_ffn"
+        and dynamic_quant == 0
+        and vllm_config.model_config.enforce_eager
+        and spec.enforce_eager
+    )
+
+
 def is_afd_active(source: Any) -> bool:
     """Return true only when a present AFD config passes common validation."""
 
@@ -331,7 +349,8 @@ def validate_afd_config(
     if config.mega_ffn_execution_mode != "persistent":
         raise ValueError("MegaFFN currently supports only persistent execution")
     if config.ffn_compute_backend == "mega_ffn" and (
-        config.connector != AFD_ASYNC_CONNECTOR or not config.async_dp
+        config.connector != AFD_ASYNC_CONNECTOR
+        or not config.async_dp
         or not config.compute_gate_on_attention
     ):
         raise ValueError("MegaFFN requires async CAM and compute_gate_on_attention")
@@ -389,5 +408,6 @@ __all__ = [
     "is_afd_active",
     "parse_afd_config",
     "parse_optional_afd_config",
+    "uses_v41_dspark_layout",
     "validate_afd_config",
 ]

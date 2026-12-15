@@ -160,6 +160,21 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             parallel_config.data_parallel_rank = dp_rank
             # ### PATCH START: AFD async-DP Attention engine selection
             if _is_afd_async_attention_config(vllm_config):
+                # DP workers build the draft in separate processes. The engine
+                # must also keep all MTP SWA layers when grouping cache specs.
+                spec = getattr(vllm_config, "speculative_config", None)
+                if (
+                    spec is not None
+                    and spec.method == "dspark"
+                    and vllm_config.device_config.device_type == "npu"
+                    and vllm_config.model_config.hf_text_config.model_type
+                    in ("deepseek_v41", "deepseek_v41_text")
+                ):
+                    from afd_plugin.model_executor.models.npu.deepseek_v41_dspark import (
+                        install_draft_cache_grouping,
+                    )
+
+                    install_draft_cache_grouping()
                 engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
             else:
                 engine_core = engine_core_module.DPEngineCoreProc(*args, **kwargs)

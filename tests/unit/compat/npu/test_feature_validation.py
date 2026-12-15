@@ -161,6 +161,46 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize(
+    "attention,ffn,draft_experts,extra",
+    [
+        (1, 2, 128, {"dynamicQuant": 0}),
+        (2, 2, 128, {"dynamicQuant": 0}),
+        (2, 2, 128, {}),
+        (2, 2, 128, {"dynamicQuant": "0"}),
+        (2, 2, 127, {"dynamicQuant": 0}),
+        (2, 4, 128, {"dynamicQuant": 0}),
+        (4, 2, 128, {"dynamicQuant": 0}),
+        (1, 3, 128, {"dynamicQuant": 0}),
+    ],
+)
+def test_a5_v41_dspark_requires_even_draft_shards(
+    a5_bf16, role, attention, ffn, draft_experts, extra
+):
+    config = npu_dspark_config(role=role)
+    afd = config.additional_config["afd"]
+    afd.update(
+        num_attention_ranks=attention, num_ffn_ranks=ffn, ffn_compute_backend="mega_ffn"
+    )
+    afd["connector_extra_config"] = extra
+    config.parallel_config.data_parallel_size = (
+        attention if role == "attention" else ffn
+    )
+    config.model_config.dtype = a5_bf16
+    config.model_config.hf_config.architectures = ["DeepseekV41ForCausalLM"]
+    config.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    config.model_config.hf_text_config.n_routed_experts = 384
+    config.speculative_config.draft_model_config.hf_text_config.n_routed_experts = (
+        draft_experts
+    )
+    if draft_experts % ffn == 0:
+        fail_if_unsupported_npu_afd_features(config)
+    else:
+        with pytest.raises(ValueError, match="draft experts divisible"):
+            fail_if_unsupported_npu_afd_features(config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
     "architecture", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
 )
 def test_a5_v41_eager_admission(a5_bf16, role, architecture):
