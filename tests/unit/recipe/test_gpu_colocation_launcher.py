@@ -93,6 +93,14 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     )
 
 
+def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
+    nccl = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
+    pod = commands(nccl)
+
+    for role in ("ffn.log", "attn.log"):
+        assert '"connector_extra_config": {"transport": "nccl"}' in pod[role]
+
+
 def test_ffn_args_reach_the_service_as_given() -> None:
     ffn = commands(QWEN3_GRAPH, FFN_ARGS="--max-num-seqs 8")["ffn.log"]
 

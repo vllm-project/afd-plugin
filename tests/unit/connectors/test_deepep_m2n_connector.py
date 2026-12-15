@@ -31,7 +31,9 @@ from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     AgreedExperts,
     DeepEPM2NConfig,
+    StagePlan,
     bucket_ladder,
+    ignored_options,
     local_handshake_info,
     local_model_info,
     plan_stage,
@@ -64,6 +66,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     RankPlacement,
     plan_transport_layout,
 )
+from afd_plugin.connectors.gpu.deepep_m2n.nccl import NcclTransport  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     NetworkConfig,
     RankTopology,
@@ -677,6 +680,73 @@ def test_handshake_rejects_mismatched_network_config():
 
     with pytest.raises(RuntimeError, match="disagree on network"):
         validate_handshake(infos, layout, NetworkConfig())
+
+
+ADA = (8, 9)
+
+
+@pytest.mark.parametrize(
+    ("ffn_size", "attn_size", "hosts"),
+    [(2, 2, "aaaa"), (2, 2, "aaab"), (3, 3, "abbaab"), (2, 2, "abab")],
+    ids=["one-host", "unequal-hosts", "uneven-ffn-per-host", "interleaved"],
+)
+def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
+    ffn_size, attn_size, hosts
+):
+    """With the NCCL transport, SM89 ranks in placements afdEP-comm rejects
+    (unequal hosts, uneven FFN ranks per host) pass the handshake; the lanes
+    get the role world ``[F0.., A0..]`` and a plan without GIN.
+
+    Why: NCCL reaches every peer by itself, so it must run on the L4 CI and
+    on any pod layout, and the lanes must see every rank where the plugin's
+    layout puts it.
+    """
+    layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
+    infos = _handshake(layout, hosts=hosts)
+    for info in infos:
+        info["sm"] = list(ADA)
+
+    result = validate_handshake(infos, layout, NetworkConfig(), NcclTransport.traits)
+
+    assert result.transport.is_identity
+    assert not result.network_plan.use_gin
+
+
+def test_nccl_handshake_still_rejects_pre_ampere_gpus():
+    """An SM75 rank fails the NCCL transport's handshake.
+
+    Why: vLLM's FFN kernels and the BF16 model need SM80 or newer.
+    """
+    layout = DeepEPM2NLayout(ffn_size=1, attn_size=1, num_experts=128)
+
+    with pytest.raises(RuntimeError, match="SM80 or newer"):
+        validate_handshake(
+            _handshake(layout, {(1, "sm"): [7, 5]}),
+            layout,
+            NetworkConfig(),
+            NcclTransport.traits,
+        )
+
+
+def test_nccl_transport_reports_the_deepep_options_it_ignores():
+    """Options set away from their defaults that NCCL has no use for are
+    reported; the ones it reads are not.
+
+    Why: a deployment tuned for afdEP-comm (SMs, QPs, GIN) must not believe
+    the tuning applies after switching to NCCL.
+    """
+    config = DeepEPM2NConfig.from_mapping(
+        {
+            "transport": "nccl",
+            "num_sms": 20,
+            "network": {"gin": "on"},
+            "num_lanes": 2,
+            "expert_num_sms": 100,
+        }
+    )
+
+    assert ignored_options(config, NcclTransport.traits) == ["network", "num_sms"]
+    assert ignored_options(config, load_transport("afdep").traits) == []
 
 
 def test_config_parses_network_section_and_tunables():
@@ -1770,6 +1840,42 @@ def test_combine_sm_handoff_turns_on_only_for_dbo_in_one_nvlink_domain(
     connector._init_combine_sm_handoff()
 
     assert connector.combine_sm_handoff is enabled
+
+
+class _CountingFFNLane(_FFNLane):
+    """A lane that takes eager token counts (``TokenCountsLane``)."""
+
+    def __init__(self, index: int = 0) -> None:
+        super().__init__(index)
+        self.counts: list[tuple[int, ...]] = []
+
+    def use_token_counts(self, tokens_per_attention_rank):
+        self.counts.append(tokens_per_attention_rank)
+
+
+def test_connector_hands_token_counts_only_for_eager_stages(monkeypatch):
+    """An FFN receive in an eager stage hands the lane the stage's per-rank
+    token counts; a CUDA-graph stage does not.
+
+    Why: a transport with host-side sizes (NCCL) must size an eager prefill
+    by its tokens, but a captured stage by the bucket its graph fixed.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    lane = _CountingFFNLane()
+    connector.lanes = [lane]
+
+    for graph_mode in (False, True):
+        connector.stage_plans = {
+            0: StagePlan(
+                tokens_per_attn_rank=(3, 5),
+                bucket=8,
+                do_cpu_sync=False,
+                graph_mode=graph_mode,
+            )
+        }
+        connector.recv_attn_output(0)
+
+    assert lane.counts == [(3, 5)]
 
 
 class _FFNLaneWithoutCombineStream(_FFNLane):

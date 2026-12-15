@@ -12,7 +12,9 @@ the role API the connector calls: Attention ranks ``source_dispatch`` and
 ``connector_extra_config.transport`` names the transport. The registry maps
 the name to the module that implements it, imported only when the connector
 initializes, so a transport's library is needed only where that transport is
-selected.
+selected. A transport's ``TransportTraits`` tell the connector's handshake
+what the transport needs from the deployment (GPU generation, NVLink
+placement, receive layouts).
 """
 
 from __future__ import annotations
@@ -22,7 +24,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -32,6 +42,7 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.gpu.deepep_m2n.network import NetworkPlan
 
 AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
+NCCL_TRANSPORT: Final[str] = "nccl"
 DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
 # Transport name -> (module, class). Imported lazily by ``load_transport``.
 TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
@@ -39,6 +50,10 @@ TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         AFDEP_COMM_TRANSPORT: (
             "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
             "AfdepCommTransport",
+        ),
+        NCCL_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.nccl",
+            "NcclTransport",
         ),
     }
 )
@@ -163,6 +178,24 @@ class M2NLane(Protocol[HandleT]):
 
 
 @runtime_checkable
+class TokenCountsLane(Protocol):
+    """Optional lane capability: exact per-source sizes for eager stages.
+
+    A transport whose transfer sizes are host values every rank must agree on
+    (NCCL) sends ``bucket`` rows per Attention rank by default. Before an
+    eager (not CUDA-graph) stage's dispatch, the connector hands such a lane
+    the stage plan's token count of every Attention rank, which every rank
+    derives from the same control payload; that dispatch and its combine
+    then move exactly those rows. A dispatch without a preceding call uses
+    the bucket.
+    """
+
+    def use_token_counts(self, tokens_per_attention_rank: tuple[int, ...]) -> None:
+        """Size the next dispatch and its combine by these counts."""
+        ...
+
+
+@runtime_checkable
 class CombineStreamLane(Protocol):
     """Optional lane capability that ``combine_sm_handoff`` needs.
 
@@ -242,8 +275,42 @@ class LaneBuildContext:
     gpu_timeout_s: int
 
 
+@dataclass(frozen=True)
+class TransportTraits:
+    """What a transport needs from the deployment, read by the handshake.
+
+    The defaults are afdEP-comm's (DeepEP V2).
+
+    Attributes:
+        min_compute_capability: Oldest GPU ``(major, minor)`` the transport
+            runs on; the handshake rejects older ranks.
+        nvlink_placement: The transport addresses ranks by NVLink domain: the
+            handshake orders the ranks domain by domain
+            (``plan_transport_layout``) and plans RDMA between domains
+            (``plan_network``). Otherwise the lanes see the role world
+            ``[F0.., A0..]`` in any placement and the transport picks the
+            path to each peer itself.
+        expert_major_receive: The transport can deliver rows grouped per
+            local expert. Otherwise the FFN receives token-major rows, also
+            when its experts would read grouped rows in place.
+        ignored_options: ``connector_extra_config`` keys the transport does
+            not read; the connector warns when one is set.
+    """
+
+    min_compute_capability: tuple[int, int] = (9, 0)
+    nvlink_placement: bool = True
+    expert_major_receive: bool = True
+    ignored_options: frozenset[str] = frozenset()
+
+
+# afdEP-comm's traits, the default of every transport.
+DEFAULT_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits()
+
+
 class M2NTransport(ABC):
     """A dispatch/combine backend of the DeepEP M2N connector."""
+
+    traits: ClassVar[TransportTraits] = DEFAULT_TRANSPORT_TRAITS
 
     @abstractmethod
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[Any]:

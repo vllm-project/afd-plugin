@@ -42,6 +42,13 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
+# The DeepEP M2N deployments on the NCCL transport (`transport: nccl`).
+DEEPEP_M2N_NCCL_SCENARIOS = (
+    "afd-deepep-m2n-nccl-eager-2a2f",
+    "afd-deepep-m2n-nccl-graph-2a2f",
+    "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+)
+NCCL_TRANSPORT_CONFIG = (("transport", "nccl"),)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # DeepEP M2N with the FFN service on vLLM's Humming experts
 # (`--moe-backend humming`) and the FP8 payload. Humming runs only quantized
@@ -125,6 +132,9 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-marlin-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-eager-2a2f": (False, False, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
     }
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
@@ -134,7 +144,8 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
         or case_id in DEEPEP_M2N_FP8_SCENARIOS
     )
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
+    nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
+    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or nccl
     deployment = execution.deployment(
         backend="gpu",
         attention=(a_dp, a_tp),
@@ -150,6 +161,8 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     )
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
+    if nccl:
+        deployment = replace(deployment, connector_extra_config=NCCL_TRANSPORT_CONFIG)
     if humming:
         assert deployment.ffn is not None
         deployment = replace(
@@ -210,6 +223,7 @@ if __name__ == "__main__":
                 *DEEPEP_M2N_SCENARIOS,
                 *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
                 *DEEPEP_M2N_FP8_SCENARIOS,
+                *DEEPEP_M2N_NCCL_SCENARIOS,
             ),
         )
     )

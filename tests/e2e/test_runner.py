@@ -883,6 +883,34 @@ def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
     assert sorted(twins) == sorted(cases.DEEPEP_M2N_SCENARIOS)
 
 
+@pytest.mark.parametrize(
+    "cases, model, case_id",
+    [
+        pytest.param(cases, model, case_id, id=f"{_family(cases)}-{case_id}")
+        for cases, model in ((qwen3_cases, "/models/qwen3"), (v2_cases, "/models/v2"))
+        for case_id in cases.DEEPEP_M2N_NCCL_SCENARIOS
+    ],
+)
+def test_nccl_cases_launch_their_deepep_m2n_twin_on_the_nccl_transport(
+    tmp_path, cases, model, case_id
+):
+    environment = CaseEnvironment(
+        model=model,
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    twin = cases.build_case(case_id.replace("-nccl-", "-", 1), environment)
+    case = cases.build_case(case_id, environment)
+    _, record = runner.prepare_case(case, environment)
+
+    assert replace(case.deployment, connector_extra_config=()) == twin.deployment
+    for command in record["commands"].values():
+        config = json.loads(command[command.index("--additional-config") + 1])
+        assert config["afd"]["connector_extra_config"] == {"transport": "nccl"}
+
+
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():
     ids = qwen3_cases.MULTI_POD_IDS
     service = [case_id for case_id in ids if "-faas-" in case_id]

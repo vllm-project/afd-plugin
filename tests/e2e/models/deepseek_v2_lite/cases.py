@@ -53,6 +53,15 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
+# The DeepEP M2N deployments on the NCCL transport (`transport: nccl`): NCCL
+# point-to-point only, no DeepEP, so they also run on SM80/SM89 GPUs (L4).
+DEEPEP_M2N_NCCL_SCENARIOS = (
+    "afd-deepep-m2n-nccl-eager-2a2f",
+    "afd-deepep-m2n-nccl-graph-2a2f",
+    "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+    "afd-deepep-m2n-nccl-graph-tp2-2a2f",
+)
+NCCL_TRANSPORT_CONFIG = (("transport", "nccl"),)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 GPU_IDS = (
     "baseline-graph",
@@ -98,7 +107,11 @@ def stable_ids(backend: str) -> tuple[str, ...]:
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     backend = environment.device_backend
     allowed = stable_ids(backend) + (
-        (*DEEPEP_M2N_SCENARIOS, *DEEPEP_M2N_FFN_SERVICE_SCENARIOS)
+        (
+            *DEEPEP_M2N_SCENARIOS,
+            *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+            *DEEPEP_M2N_NCCL_SCENARIOS,
+        )
         if backend == "gpu"
         else ()
     )
@@ -164,13 +177,18 @@ def _build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
+        "afd-deepep-m2n-nccl-eager-2a2f": (False, False, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
     }
     backend = environment.device_backend
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     comparison = case_id in V2_DBO_COMPARISON_SCENARIOS
     ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
+    nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
+    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or nccl
     minimum_samples = SMOKE_MAX_SAMPLES if comparison or dbo else 1
     sample_limit = (
         V2_DBO_SAMPLE_LIMIT
@@ -200,6 +218,8 @@ def _build_case(case_id: str, environment: CaseEnvironment) -> Case:
         deployment = replace(deployment, max_num_seqs=CAPTURE_SIZE)
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
+    if nccl:
+        deployment = replace(deployment, connector_extra_config=NCCL_TRANSPORT_CONFIG)
     return Case(
         id=case_id,
         model="DeepSeek-V2-Lite",
@@ -254,6 +274,7 @@ if __name__ == "__main__":
                         *NPU_IDS,
                         *DEEPEP_M2N_SCENARIOS,
                         *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+                        *DEEPEP_M2N_NCCL_SCENARIOS,
                     )
                 )
             ),
