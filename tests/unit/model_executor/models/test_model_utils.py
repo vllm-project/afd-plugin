@@ -49,13 +49,13 @@ def _v41_config(role):
     ("role", "architecture"),
     [("attention", "AFDDeepseekV41DSparkModel"), ("ffn", "AFDV41DraftExperts")],
 )
-@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("attention,ffn", [(1, 1), (2, 2), (1, 2), (2, 4), (4, 2)])
 def test_v41_dspark_role_owns_its_draft_only(
-    configure_dspark, role, architecture, ranks
+    configure_dspark, role, architecture, attention, ffn
 ):
     config = _v41_config(role)
     config.additional_config["afd"].update(
-        num_attention_ranks=ranks, num_ffn_ranks=ranks
+        num_attention_ranks=attention, num_ffn_ranks=ffn
     )
     original = config.speculative_config.draft_model_config.hf_config
     configure_dspark(config)

@@ -255,8 +255,8 @@ class MegaFFNServiceBackend:
             "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids
         )
         draft_layout = (
-            connector.ep2_draft_layout()
-            if draft_model is not None and connector.ffn_size == 2
+            connector.linear_draft_layout()
+            if draft_model is not None and connector.ffn_size > 1
             else None
         )
         bundles = validate_expert_weight_bundles(

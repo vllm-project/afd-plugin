@@ -104,8 +104,12 @@ def test_draft_padding_uses_distinct_live_experts(
 
 
 @pytest.mark.parametrize("layer", [2, 3, 5])
-def test_ep2_dispatch_and_combine_share_wire_ids(
-    monkeypatch, registered_runtime, layer
+@pytest.mark.parametrize(
+    "ranks,expected",
+    [(2, [[0, 63, 192], [228, 255, 1]]), (4, [[0, 127, 192], [292, 319, 1]])],
+)
+def test_dispatch_and_combine_share_wire_ids(
+    monkeypatch, registered_runtime, layer, ranks, expected
 ):
     torch, runtime = registered_runtime
     session, _, _ = cpu_registered_attention(
@@ -116,15 +120,14 @@ def test_ep2_dispatch_and_combine_share_wire_ids(
         topk=6,
         backend_rows=16384,
         experts=384,
-        ranks=2,
-        draft_layout=(3, 64, 3),
+        ranks=ranks,
+        draft_layout=(3, 128 // ranks, 3),
     )
     session.layout = SimpleNamespace(layers=tuple(range(6)))
     send = session.ops.afd_async_dispatch_send_arch35 = Mock()
     recv = session.ops.afd_async_combine_recv_arch35 = Mock()
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=layer))
     original = [[0, 63, 64], [100, 127, 1]]
-    expected = [[0, 63, 192], [228, 255, 1]]
     if layer == 2:
         original = expected = [row + [191, 192, 383] for row in original]
     ids = torch.tensor(original + [original[0]])
@@ -145,7 +148,7 @@ def test_ep2_dispatch_and_combine_share_wire_ids(
     assert (wire[2:] == -1).all()
     assert all(len(set(row)) == 6 for row in wire[:2].tolist())
     if layer >= 3:
-        assert (wire[:2] % 192 < 64).all()
+        assert (wire[:2] % (384 // ranks) < 128 // ranks).all()
         assert not scales[:, 3:].count_nonzero()
 
 

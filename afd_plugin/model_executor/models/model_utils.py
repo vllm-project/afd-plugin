@@ -108,7 +108,6 @@ def configure_afd_dspark(vllm_config: VllmConfig) -> None:
         )
         variable_layout = (
             target.model_type in ("deepseek_v41", "deepseek_v41_text")
-            and (afd.num_attention_ranks, afd.num_ffn_ranks) in ((1, 1), (2, 2))
             and afd.ffn_compute_backend == "mega_ffn"
             and afd.connector_extra_config.get("dynamicQuant") == 0
             and vllm_config.model_config.enforce_eager

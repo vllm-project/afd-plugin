@@ -488,10 +488,12 @@ class RegisteredBufferSession(CAMSession):
                 # DispatchSend and CombineRecv, including the zero-weight slots.
                 live = idx[:valid_rows]
                 stride = self.topology.expert_per_rank
-                shift = stride - local_count
-                wire = torch.where(live < local_count, live, live + shift)
+                # Each preceding FFN rank leaves stride - local_count unused IDs.
+                rank = torch.div(live, local_count, rounding_mode="floor")
+                wire = live + rank * (stride - local_count)
                 # Reject out-of-directory IDs via the existing CAM range check.
-                live.copy_(torch.where(live < 2 * local_count, wire, 2 * stride))
+                ranks = self.topology.ffn_size
+                live.copy_(torch.where(rank < ranks, wire, ranks * stride))
         mask = torch.arange(self.capacity, device=self.device) < valid_rows
         output = torch.zeros(
             (self.capacity, self.hidden), dtype=torch.bfloat16, device=self.device

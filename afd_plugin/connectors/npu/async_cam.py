@@ -360,9 +360,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = select_cam_backend(pull=extra_info.ffn_mega_moe)
         self._session = self._create_session(backend, extra_info)
 
-    def ep2_draft_layout(self) -> tuple[int, int, int] | None:
-        """First draft layer, local expert count and logical K for linear EP2."""
-        if self.ffn_size != 2:
+    def linear_draft_layout(self) -> tuple[int, int, int] | None:
+        """First draft layer, local expert count and logical K for linear EP."""
+        if self.ffn_size == 1:
             return None
         spec = self.vllm_config.speculative_config
         if spec is None or spec.method != "dspark":
@@ -413,7 +413,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.tp_size,
                 cam_receive_capacity(),
                 megaffn=self.afd_config.ffn_compute_backend == "mega_ffn",
-                draft_layout=self.ep2_draft_layout(),
+                draft_layout=self.linear_draft_layout(),
             )
         if backend is CAMBackend.PULL:
             return PullCAMSession(

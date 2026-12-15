@@ -205,8 +205,6 @@ def _fail_if_unsupported_npu_afd_async_features(
         and vllm_config.model_config.hf_text_config.model_type
         in ("deepseek_v41", "deepseek_v41_text")
         and speculative_config.method == "dspark"
-        and (afd_config.num_attention_ranks, afd_config.num_ffn_ranks)
-        in ((1, 1), (2, 2))
         and afd_config.ffn_compute_backend == "mega_ffn"
         and extra_info.dynamic_quant == 0
         and vllm_config.model_config.enforce_eager
