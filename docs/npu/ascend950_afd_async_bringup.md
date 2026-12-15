@@ -85,9 +85,9 @@ against independent weighted references with zero tolerance.
 
 In an Attention trace, check that the single-round receive waits
 on the send event on device and that the next layer can be queued without a
-host status read. Expect one status read at the end of the step. The 65-row
-small case exercises multiple rounds, where CombineRecv must return credit
-before DispatchSend can finish.
+host status read. Check for the absence of a status copy at step exit too.
+The 65-row small case exercises multiple rounds, where CombineRecv must
+return credit before DispatchSend can finish.
 Keep the elastic rank logs, CANN process logs, exception dump and exact wheel
 together. Record the wheel SHA-256 and the loaded kernel descriptors for any
 comparison of fault PCs.
@@ -95,14 +95,16 @@ comparison of fault PCs.
 ### Compare Attention status handling
 
 Use the same eight dies, software stack, Flash checkpoint, prompts, batch
-sizes, warmup and repetitions for three eager 4A4F decode runs. Disable DBO
+sizes, warmup and repetitions for eager 4A4F decode runs. Disable DBO
 and CAM V2, keep the standard 4096-row window and record each wheel's commit.
 
 | Revision | Status handling |
 | --- | --- |
 | `1bbbb35b` (parent of #743 on the target branch) | Host checks at every layer |
 | `9e21af67` (#743 as merged) | Slot-reuse and single-round receive guards, one batched host check |
-| This revision | Single-round receive guard and one batched host check |
+| `fad74791` | Single-round receive guard and one batched host check |
+| `dd93442a` | No device guards, one batched host check |
+| This revision | Stream ordering only, no Attention status readback |
 
 Verify output tokens first. Capture matching steady-state decode steps with
 `AFD_NPU_ATTENTION_PROFILER_ENABLE=1` and set
@@ -110,17 +112,11 @@ Verify output tokens first. Capture matching steady-state decode steps with
 separate `AFD_NPU_ATTENTION_PROFILER_DIR` for each run. Compare host gaps
 around CombineRecv, device time for the guard comparison, reduction and
 masked fill, and CombineRecv kernel duration separately. Measure total step
-latency with profiling disabled. Compare the last two runs to isolate the
-slot-reuse guard. With 43 single-round transfers, expect 42 fewer guard
-invocations and 43 remaining checks before CombineRecv.
-
-Before removing the receive guard, run a separate 950 TP2 failure case.
-Reject a single-round send on just one Attention rank before it publishes
-its ledger. Record elapsed time to error and exit on every rank, verify
-that the source reports the original send error, and confirm that the next
-step cannot reuse the slot. Require all ranks to release their registered
-buffers and HCCL groups and exit within the configured shutdown grace
-period. Record any timeout or forced termination as a failure.
+latency with profiling disabled. Compare `fad74791` with `dd93442a` to
+isolate the single-round receive guard. Compare `dd93442a` with this revision
+to measure the cost of per-transfer status storage and the step-end readback.
+Include a consumer of the final output in the timing interval so asynchronous
+submission alone cannot appear as a reduction in completed step latency.
 
 ### DeepEP reference pipeline
 

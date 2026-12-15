@@ -249,8 +249,8 @@ def run_v1(torch, dist, args, rank, ranks, device, phases):
         if source:
             context = AFDTransferContext(AFDTransferMetadata(1, i % 2, [args.tokens]))
             session.dispatch(context, x, topk, weights, args.tokens)
-            session._check_dispatch_status(session.pending)
-        # DS has synchronized and verified status on every A.
+            # This isolated benchmark starts DR only after DS on every A.
+            session.send_stream.synchronize()
         dist.barrier()
         if not source:
             payload = session.receive(wait=False)
