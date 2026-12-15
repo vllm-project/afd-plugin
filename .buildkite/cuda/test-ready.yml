@@ -24,39 +24,38 @@ steps:
   - group: ":card_index_dividers: NVSHMEM · 1A1F"
     depends_on: upload-ready-pipeline
     steps:
-      - label: "NVSHMEM · 1A1F · eager"
+      - label: "NVSHMEM · 1A1F · UCX · eager"
         timeout_in_minutes: 10
         mirror_hardwares: l4_2
         commands:
-          - &l4_topology |
-            nvidia-smi topo -m || true
-            python - <<'PY'
-            import torch
-            import vllm
-
-            devices = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
-            print("Visible GPUs", devices)
-            assert len(devices) >= 2 and all("L4" in name.split() for name in devices[:2])
-            for src, dst in [(0, 1), (1, 0)]:
-                print(f"CUDA P2P {src} -> {dst}", torch.cuda.can_device_access_peer(src, dst))
-            PY
-          - >-
-            NVSHMEM_DEBUG=INFO pytest -sv
-            "tests/gpu/test_async_gpu.py::test_async_gpu_two_stage_transport_and_shared_outputs[eager-1-1]"
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh ucx eager"
         notify:
           - github_check:
-              name: "ready / NVSHMEM · 1A1F · eager"
-      - label: "NVSHMEM · 1A1F · CUDA Graph"
+              name: "ready / NVSHMEM · 1A1F · UCX · eager"
+      - label: "NVSHMEM · 1A1F · UCX · CUDA Graph"
         timeout_in_minutes: 10
         mirror_hardwares: l4_2
         commands:
-          - *l4_topology
-          - >-
-            NVSHMEM_DEBUG=INFO pytest -sv
-            "tests/gpu/test_async_gpu.py::test_async_gpu_two_stage_transport_and_shared_outputs[graph-1-1]"
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh ucx graph"
         notify:
           - github_check:
-              name: "ready / NVSHMEM · 1A1F · CUDA Graph"
+              name: "ready / NVSHMEM · 1A1F · UCX · CUDA Graph"
+      - label: "NVSHMEM · 1A1F · SYSMEM · eager"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh sysmem eager"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · SYSMEM · eager"
+      - label: "NVSHMEM · 1A1F · SYSMEM · CUDA Graph"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh sysmem graph"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · SYSMEM · CUDA Graph"
 
   - group: ":card_index_dividers: E2E Test"
     depends_on: upload-ready-pipeline
