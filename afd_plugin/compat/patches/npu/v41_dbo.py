@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
 from afd_plugin.config import AFD_ASYNC_CONNECTOR
+from afd_plugin.config_utils import cam_dynamic_quant
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -49,6 +50,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
     text = model.hf_text_config
     engram = config.engram_config
     spec = config.speculative_config
+    extra = afd.get("connector_extra_config") or {}
     if spec is None:
         # Preserve the standalone DBO scope, including its shutdown policy.
         if not (
@@ -56,6 +58,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
             and list(text.engram_layer_ids or ()) == [1]
             and text.n_routed_experts == _TARGET_EXPERTS
             and parallel.data_parallel_size == afd.get("num_ffn_ranks") == 1
+            and extra.get("dynamicQuant") == 0
         ):
             return False
     elif not (
@@ -64,6 +67,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
         and getattr(spec, "draft_model_config", None) is not None
         and text.model_type in ("deepseek_v41", "deepseek_v41_text")
         and text.engram_layer_ids
+        and cam_dynamic_quant(extra) == 0
         and (
             parallel.data_parallel_size == 1
             or (engram is not None and not engram.cpu_offload)
@@ -91,7 +95,6 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
         and afd.get("compute_gate_on_attention") is True
         and afd.get("ffn_compute_backend") == "mega_ffn"
         and afd.get("mega_ffn_execution_mode") == "persistent"
-        and (afd.get("connector_extra_config") or {}).get("dynamicQuant") == 0
     )
 
 

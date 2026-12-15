@@ -82,6 +82,7 @@ def config(monkeypatch):
         "experts",
         "platform",
         "plugin",
+        "missing_quant",
         "quant",
     ],
 )
@@ -116,6 +117,8 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
         sys.modules["vllm.platforms"].current_platform.device_type = "cuda"
     elif change == "plugin":
         monkeypatch.setenv("VLLM_PLUGINS", "ascend")
+    elif change == "missing_quant":
+        del afd["connector_extra_config"]["dynamicQuant"]
     else:
         afd["connector_extra_config"]["dynamicQuant"] = 1
     assert not v41_dbo.allows_v41_dbo(config)
@@ -144,11 +147,20 @@ def dspark(config):
     return config
 
 
-@pytest.mark.parametrize("attention,ffn", [(1, 1), (2, 2), (2, 4)])
-def test_dspark_target_dbo_admission(dspark, attention, ffn):
+@pytest.mark.parametrize(
+    "attention,ffn,extra",
+    [
+        (1, 1, {"dynamicQuant": 0}),
+        (2, 2, {"dynamicQuant": 0}),
+        (2, 2, {}),
+        (2, 2, {"dynamicQuant": "0"}),
+        (2, 4, {"dynamicQuant": 0}),
+    ],
+)
+def test_dspark_target_dbo_admission(dspark, attention, ffn, extra):
     dspark.parallel_config.data_parallel_size = attention
     dspark.additional_config["afd"].update(
-        num_attention_ranks=attention, num_ffn_ranks=ffn
+        num_attention_ranks=attention, num_ffn_ranks=ffn, connector_extra_config=extra
     )
     assert v41_dbo.allows_v41_dbo(dspark)
     validate_npu_model_runner_v2_config(
@@ -156,7 +168,7 @@ def test_dspark_target_dbo_admission(dspark, attention, ffn):
     )
 
 
-@pytest.mark.parametrize("change", ["graph", "mtp", "disabled", "role", "dp"])
+@pytest.mark.parametrize("change", ["graph", "mtp", "disabled", "role", "dp", "quant"])
 def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
     if change == "graph":
         dspark.speculative_config.enforce_eager = False
@@ -166,6 +178,8 @@ def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
         monkeypatch.delenv("P2_V41_DBO")
     elif change == "role":
         dspark.additional_config["afd"]["role"] = "ffn"
+    elif change == "quant":
+        dspark.additional_config["afd"]["connector_extra_config"]["dynamicQuant"] = "1"
     else:
         dspark.parallel_config.data_parallel_size = 1
     assert not v41_dbo.allows_v41_dbo(dspark)

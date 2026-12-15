@@ -27,8 +27,8 @@ from torch import Tensor
 
 from afd_plugin.config import AFDConfig
 from afd_plugin.config_utils import (
+    cam_dynamic_quant,
     coerce_extra_bool,
-    coerce_extra_int,
     coerce_extra_positive_int,
     coerce_optional_extra_positive_int,
 )
@@ -216,10 +216,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             ffn_mega_moe=coerce_extra_bool(
                 raw.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
             ),
-            dynamic_quant=coerce_extra_int(
-                raw.get("dynamicQuant", 0),
-                field_name="dynamicQuant",
-            ),
+            dynamic_quant=cam_dynamic_quant(raw),
             attn_ranks_per_dp=coerce_extra_positive_int(
                 raw.get(ATTN_RANKS_PER_DP_CONFIG_KEY, 1),
                 field_name=ATTN_RANKS_PER_DP_CONFIG_KEY,

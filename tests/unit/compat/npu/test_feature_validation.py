@@ -161,18 +161,27 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize(
-    "attention,ffn,draft_experts",
-    [(1, 2, 128), (2, 2, 128), (2, 2, 127), (2, 4, 128), (4, 2, 128), (1, 3, 128)],
+    "attention,ffn,draft_experts,extra",
+    [
+        (1, 2, 128, {"dynamicQuant": 0}),
+        (2, 2, 128, {"dynamicQuant": 0}),
+        (2, 2, 128, {}),
+        (2, 2, 128, {"dynamicQuant": "0"}),
+        (2, 2, 127, {"dynamicQuant": 0}),
+        (2, 4, 128, {"dynamicQuant": 0}),
+        (4, 2, 128, {"dynamicQuant": 0}),
+        (1, 3, 128, {"dynamicQuant": 0}),
+    ],
 )
 def test_a5_v41_dspark_requires_even_draft_shards(
-    a5_bf16, role, attention, ffn, draft_experts
+    a5_bf16, role, attention, ffn, draft_experts, extra
 ):
     config = npu_dspark_config(role=role)
     afd = config.additional_config["afd"]
     afd.update(
         num_attention_ranks=attention, num_ffn_ranks=ffn, ffn_compute_backend="mega_ffn"
     )
-    afd["connector_extra_config"]["dynamicQuant"] = 0
+    afd["connector_extra_config"] = extra
     config.parallel_config.data_parallel_size = (
         attention if role == "attention" else ffn
     )

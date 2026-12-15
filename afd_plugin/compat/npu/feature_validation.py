@@ -18,6 +18,7 @@ from afd_plugin.config import (
     MEGA_CONNECTOR,
     AFDConfig,
     parse_afd_config,
+    uses_v41_dspark_layout,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.backend import (
     CAMBackend,
@@ -200,15 +201,8 @@ def _fail_if_unsupported_npu_afd_async_features(
 
     parallel_config = vllm_config.parallel_config
     speculative_config = vllm_config.speculative_config
-    experimental_dspark = (
-        speculative_config is not None
-        and vllm_config.model_config.hf_text_config.model_type
-        in ("deepseek_v41", "deepseek_v41_text")
-        and speculative_config.method == "dspark"
-        and afd_config.ffn_compute_backend == "mega_ffn"
-        and extra_info.dynamic_quant == 0
-        and vllm_config.model_config.enforce_eager
-        and speculative_config.enforce_eager
+    experimental_dspark = uses_v41_dspark_layout(
+        vllm_config, afd_config, dynamic_quant=extra_info.dynamic_quant
     )
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     backend = select_cam_backend(pull=extra_info.ffn_mega_moe)

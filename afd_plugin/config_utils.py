@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import SupportsInt, cast
 
 
@@ -40,6 +41,11 @@ def coerce_extra_int(value: object, *, field_name: str) -> int:
         ) from exc
 
 
+def cam_dynamic_quant(extra: Mapping[str, object]) -> int:
+    """Read CAM quantization before worker startup without importing the NPU runtime."""
+    return coerce_extra_int(extra.get("dynamicQuant", 0), field_name="dynamicQuant")
+
+
 def coerce_extra_positive_int(value: object, *, field_name: str) -> int:
     """Parse a strictly positive integer connector option."""
 
@@ -62,6 +68,7 @@ def coerce_optional_extra_positive_int(
 
 
 __all__ = [
+    "cam_dynamic_quant",
     "coerce_extra_bool",
     "coerce_extra_int",
     "coerce_extra_positive_int",

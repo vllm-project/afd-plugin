@@ -8,7 +8,12 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import _MODEL_REGISTRATIONS, _QWEN3_5_MODEL_REGISTRATIONS
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    parse_afd_config,
+    uses_v41_dspark_layout,
+)
+from afd_plugin.config_utils import cam_dynamic_quant
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -106,12 +111,10 @@ def configure_afd_dspark(vllm_config: VllmConfig) -> None:
             ),
             ("n_routed_experts", target.n_routed_experts, draft.n_routed_experts),
         )
-        variable_layout = (
-            target.model_type in ("deepseek_v41", "deepseek_v41_text")
-            and afd.ffn_compute_backend == "mega_ffn"
-            and afd.connector_extra_config.get("dynamicQuant") == 0
-            and vllm_config.model_config.enforce_eager
-            and speculative.enforce_eager
+        variable_layout = uses_v41_dspark_layout(
+            vllm_config,
+            afd,
+            dynamic_quant=cam_dynamic_quant(afd.connector_extra_config),
         )
         for field, target_value, draft_value in schemas:
             if (
