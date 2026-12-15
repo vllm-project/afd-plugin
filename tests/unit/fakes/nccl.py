@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""In-process stand-in for the NCCL communicators of the M2N NCCL transport.
+"""In-process loopback for the M2N NCCL transport's ``PeerExchange``.
 
-``LoopbackNetwork`` connects the ``PeerExchange`` of every rank of one lane in
-one process: a send copies its tensor into the (source, destination) mailbox
-at once, and a receive takes the oldest message of its (source, destination)
-pair, as NCCL matches point-to-point transfers between two peers in order.
-Tests drive the ranks in the connector's order (every sender's phase before
-the receivers'), so no receive waits. Sizes and dtypes must match exactly,
-as NCCL needs them to; this checks the transfer plan, not device behavior.
+A send copies its tensor into the (source, destination) mailbox; a receive
+takes that pair's oldest message, which must match its shape and dtype, as
+NCCL matches point-to-point transfers in order. Tests run every sender before
+its receivers.
 """
 
 from __future__ import annotations

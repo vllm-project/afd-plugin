@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""GPU tests for ``DeepEPM2NAFDConnector`` on the NCCL transport.
+"""Device tests for ``DeepEPM2NAFDConnector`` with ``transport: nccl``.
 
-The scenarios and checks of ``test_deepep_m2n_gpu.py`` (``deepep_m2n_harness``)
-with ``transport: nccl``: FFN ranks check the received rows exactly and the
-experts output against fp32 math, Attention ranks the combined output against
-a dense MoE reference, in eager mode, with two lanes, under
-``torch.compile`` and after CUDA-graph replay. The NCCL transport needs no
-DeepEP, so these run on SM80 or newer (FP8 payloads on SM89 or newer, such as
-L4) and on any interconnect; one test forces NCCL's shared-memory and socket
-paths on the same host.
+Purpose: dispatch, vLLM's experts and combine over NCCL produce the reference
+output on SM80+ GPUs (FP8 on SM89+). FFN ranks check the received rows exactly
+and the experts output against fp32 math; Attention ranks check the combined
+output against a dense MoE reference. Scenarios come from
+``deepep_m2n_harness``.
 """
 
 from __future__ import annotations
@@ -60,9 +57,7 @@ GRAPH_LAYERS = 3
 DBO_SLEEP_CYCLES = 10_000_000
 CLOSE_BLOCK_S = 1.0
 CLOSE_JOIN_S = 5.0
-# Environments that make NCCL take another path between ranks of one host:
-# shared memory through the host, or TCP sockets through the host's NIC, as
-# between hosts without NVLink, PCIe peer access or RDMA.
+# Force NCCL onto shared memory or TCP sockets between ranks of one host.
 NCCL_PATHS = {
     "shm": {"NCCL_P2P_DISABLE": "1"},
     "socket": {
@@ -100,7 +95,7 @@ def _run(
     experts: str = TRITON_EXPERTS,
     payload_format: str = BF16,
 ) -> None:
-    """Run ``scenario`` on every rank over NCCL; every rank must pass."""
+    """Run ``scenario`` on every rank with ``transport: nccl``; all must pass."""
     _skip_unless_supported(topology, payload_format, experts)
     if scenario_args is None:
         scenario_args = {
@@ -147,15 +142,8 @@ def _cases(cases: list[Case]) -> list[dict[str, Any]]:
 def test_transport_and_vllm_experts(
     ffn_size, attn_size, payload_format, experts, tmp_path
 ):
-    """Standard cases (even, uneven, decode, empty, mixed; eager stages sized
-    by their tokens, graph-mode stages by the bucket) through dispatch, vLLM's
-    experts and combine. DeepGEMM experts, which would read rows grouped per
-    expert, get token rows over NCCL and permute them themselves.
-
-    Why: the core claim, on the smallest deployment a 2-GPU host runs and on
-    the shapes the DeepEP tests use; and the transport must not hand
-    DeepGEMM a grouped layout it cannot deliver.
-    """
+    """Purpose: the standard cases (even, uneven, decode, empty, mixed) match
+    the references through Triton and DeepGEMM experts on token-major rows."""
     _run(
         M2NTopology(ffn_size, attn_size),
         tmp_path,
@@ -166,25 +154,16 @@ def test_transport_and_vllm_experts(
 
 @pytest.mark.parametrize("path", sorted(NCCL_PATHS))
 def test_transport_over_shared_memory_and_sockets(path, monkeypatch, tmp_path):
-    """The standard 2F2A cases with NCCL forced onto shared memory, then onto
-    TCP sockets.
-
-    Why: the transport exists for deployments without NVLink or RDMA between
-    the roles; one host can exercise those paths only with them forced.
-    """
+    """Purpose: the transport is correct over NCCL shared memory and TCP
+    sockets."""
     for name, value in NCCL_PATHS[path].items():
         monkeypatch.setenv(name, value)
     _run(M2NTopology(2, 2), tmp_path)
 
 
 def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
-    """Attention TP2 (one DP rank of two TP peers) with 2 FFN ranks and two
-    lanes: each TP peer sends its padded slice, and every token's routes reach
-    the FFN once.
-
-    Why: TP peers hold the same tokens; the eager token counts are per TP
-    slice, and a doubled or lost slice would corrupt the output silently.
-    """
+    """Purpose: with Attention TP2, each TP peer's slice reaches the FFN exactly
+    once."""
     topology = M2NTopology(2, 2, attn_tp_size=2)
     cases = standard_cases(topology.attn_dp_size, CAPACITY) + lane_cases(
         topology.attn_dp_size, CAPACITY
@@ -199,12 +178,8 @@ def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
 
 
 def test_hot_ffn_rank_routing(tmp_path):
-    """Every top-k choice on FFN rank 0's experts: rank 1 receives every
-    token with only ``-1`` ids and must reply zeros.
-
-    Why: Attention adds every FFN rank's reply; a rank with no route for a
-    token must not add anything to it.
-    """
+    """Purpose: an FFN rank that owns none of a token's experts adds nothing
+    to its output."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -214,12 +189,8 @@ def test_hot_ffn_rank_routing(tmp_path):
 
 @pytest.mark.parametrize("payload_format", [BF16, FP8], ids=["bf16", "fp8"])
 def test_two_lanes_dbo_order(payload_format, tmp_path):
-    """Two lanes with different token counts (including an empty lane);
-    Attention dispatches both lanes, then combines both.
-
-    Why: each lane has its own communicator; the lanes' transfers must not
-    match each other's messages.
-    """
+    """Purpose: two lanes in flight (DBO order, one lane may be empty) keep
+    their transfers apart."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -230,12 +201,8 @@ def test_two_lanes_dbo_order(payload_format, tmp_path):
 
 
 def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(tmp_path):
-    """Four MoE layers in vLLM's DBO order with the FFN's deferred sends and
-    every E0 stretched by a GPU sleep; C1(L-1) must finish before E0(L).
-
-    Why: DBO overlaps nothing if one lane's NCCL transfers wait for the other
-    lane's experts.
-    """
+    """Purpose: in eager DBO, one lane's transfers do not wait for the other
+    lane's experts."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -251,14 +218,8 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(tmp_path):
 
 
 def test_dbo_graph_capture_reuses_sent_rows(tmp_path):
-    """vLLM's DBO order captured in one graph per side and replayed with
-    fresh inputs, then steps of 2 and 8 layers whose FFN drops each layer's
-    rows once sent: every replay is checked, and the FFN capture's memory
-    must not grow with the layer count.
-
-    Why: the NCCL transfers of both lanes are captured; a buffer the
-    allocator reused too early, or one kept per layer, shows up only here.
-    """
+    """Purpose: DBO captured in a CUDA graph replays correctly, and the FFN's
+    capture memory does not grow with the layer count."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -281,13 +242,8 @@ def test_dbo_graph_capture_reuses_sent_rows(tmp_path):
     ids=["1lane-bf16", "2lanes-fp8", "1lane-fp8-hot"],
 )
 def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path):
-    """One graph per bucket (1, 8, 64, 256) of several MoE layers, replayed
-    3 times with fresh inputs; every layer checked after each replay.
-
-    Why: decode runs from replays; NCCL transfer sizes and buffer addresses
-    are fixed at capture, so a bucket-sized block that changed with the
-    tokens, or a buffer reused across layers, shows up only here.
-    """
+    """Purpose: per-bucket CUDA graphs of several MoE layers replay correctly
+    with fresh inputs."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -304,12 +260,8 @@ def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path)
 
 
 def test_torch_compile_attention_side(tmp_path):
-    """Attention's send and receive inside ``torch.compile(fullgraph=True)``
-    for 64, 1 and 17/22 tokens per rank.
-
-    Why: vLLM compiles the Attention model; the custom ops must keep the
-    NCCL lane calls intact.
-    """
+    """Purpose: Attention's dispatch and combine work under
+    ``torch.compile(fullgraph=True)``."""
     cases = [
         Case("even64", (64, 64)),
         Case("decode1", (1, 1)),
@@ -324,14 +276,8 @@ def test_torch_compile_attention_side(tmp_path):
 
 
 def test_close_cancels_a_blocked_control_receive(tmp_path):
-    """Closing the control plane stops an FFN receive blocked on the idle
-    control group and leaves the bootstrap group usable; the NCCL lanes then
-    close cleanly.
-
-    Why: the FFN worker's shutdown joins its receive thread for 5 s, and the
-    lanes' NCCL ids travelled over the bootstrap group: the abort must reach
-    only the control group.
-    """
+    """Purpose: closing the control plane stops a blocked FFN receive and the
+    NCCL lanes then close cleanly."""
     topology = M2NTopology(2, 2)
     _skip_unless_supported(topology, BF16, TRITON_EXPERTS)
     results = run_ranks(

@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Unit tests for the DeepEP M2N connector's NCCL transport (``nccl.py``).
+"""Unit tests for the DeepEP M2N NCCL transport (``nccl.py``).
 
-Every rank's lane runs in one process on CPU tensors, joined by the loopback
-communicator of ``tests.unit.fakes.nccl``: the tests check what each side
-sends and receives (block sizes, ids, padding, the combine sum), not device
-behavior, which ``tests/gpu/test_deepep_m2n_nccl_gpu.py`` covers.
+Purpose: the lanes send and receive the right blocks (sizes, ids, padding,
+combine sum). Every rank's lane runs in one process on CPU tensors over the
+loopback in ``tests.unit.fakes.nccl``.
 """
 
 from __future__ import annotations
@@ -64,8 +63,8 @@ def _lanes(
 
 
 def _inputs(tokens: int, seed: int, fp8: bool = False):
-    """``source_dispatch`` arguments: rows, int32 global ids (distinct per
-    token), fp32 weights, and FP8 scales for an FP8 payload."""
+    """``source_dispatch`` arguments: rows, distinct global ids, weights and,
+    for FP8, scales."""
     generator = torch.Generator().manual_seed(seed)
     x = torch.randn(tokens, HIDDEN, generator=generator).to(torch.bfloat16)
     ids = torch.zeros((tokens, TOP_K), dtype=torch.int32)
@@ -84,16 +83,9 @@ def _inputs(tokens: int, seed: int, fp8: bool = False):
     ids=["bucket", "eager-one-empty", "eager-uneven"],
 )
 def test_round_trip_sums_every_ffn_rank_s_weighted_rows(counts):
-    """2F2A: each FFN rank receives every Attention rank's tokens with its own
-    experts as local slots; replies that weight each row by its local routes
-    (and leave garbage in rows with none) combine on Attention to ``x`` times
-    the token's total weight. With token counts (an eager stage) the blocks
-    hold exactly the tokens; without, every block holds the bucket.
-
-    Why: the combine adds every FFN rank's reply, so a row a rank must not
-    answer has to arrive as zero; and both ends must size every transfer
-    alike from host values alone.
-    """
+    """Purpose: 2F2A combine returns ``x`` times each token's total weight,
+    with bucket-sized or exact eager blocks; rows an FFN rank does not own
+    are zeroed even when its reply holds garbage there."""
     bucket = 6
     tokens = counts or (4, 6)
     ffn, attention, network = _lanes(2, 2)
@@ -124,14 +116,8 @@ def test_round_trip_sums_every_ffn_rank_s_weighted_rows(counts):
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_ffn_receives_rows_bit_exact_with_local_ids_and_padding(fp8):
-    """1F2A with a bucket of 4: Attention rank 0 sends 3 tokens, rank 1 sends
-    2. The FFN gets both blocks back to back at bucket size: the tokens bit
-    for bit (FP8 bytes and scales), their ids as local slots, and padding rows
-    with zero rows and only ``-1`` ids.
-
-    Why: the experts read the rows in place and skip only ``-1`` routes, so
-    padding must route nowhere and real rows must arrive unchanged.
-    """
+    """Purpose: the FFN receives rows and FP8 scales bit for bit, ids as local
+    slots, and zero padding rows with only ``-1`` ids."""
     ffn, attention, _ = _lanes(1, 2, fp8=fp8)
     inputs = [_inputs(3, 1, fp8), _inputs(2, 2, fp8)]
     for lane, (x, ids, weights, scale) in zip(attention, inputs, strict=True):
@@ -154,12 +140,8 @@ def test_ffn_receives_rows_bit_exact_with_local_ids_and_padding(fp8):
 
 
 def test_second_ffn_rank_sees_only_its_experts_as_local_slots():
-    """With 2 FFN ranks of 4 experts, FFN rank 1 maps global ids 4..7 to slots
-    0..3 and every other id to ``-1``.
-
-    Why: the FFN wires add the rank's first expert back to the local slots; an
-    id of another rank that stayed non-negative would run the wrong expert.
-    """
+    """Purpose: FFN rank 1 maps its global ids 4..7 to slots 0..3 and others
+    to ``-1``."""
     ffn, attention, _ = _lanes(2, 1)
     ids = torch.tensor([[0, 4, 7, 3]], dtype=torch.int32)
     attention[0].source_dispatch(
@@ -176,12 +158,8 @@ def test_second_ffn_rank_sees_only_its_experts_as_local_slots():
 
 
 def test_token_counts_size_only_the_next_exchange():
-    """Counts handed to a lane size one dispatch and its combine; the next
-    dispatch uses the bucket again.
-
-    Why: the connector hands counts only for eager stages; a CUDA-graph stage
-    after them must keep the bucket its capture fixed.
-    """
+    """Purpose: token counts size one dispatch and its combine; the next
+    exchange uses the bucket."""
     ffn, attention, network = _lanes(1, 1)
     for lane in ffn + attention:
         lane.use_token_counts((2,))
@@ -199,12 +177,8 @@ def test_token_counts_size_only_the_next_exchange():
 
 
 def test_eager_stage_with_no_tokens_moves_nothing():
-    """Counts of zero for every Attention rank: no transfer is issued, the
-    FFN receives zero rows and Attention collects ``[0, hidden]``.
-
-    Why: NCCL rejects nothing here, but every rank must skip the same empty
-    transfers or the next exchange would match the wrong message.
-    """
+    """Purpose: an eager stage with no tokens on any rank issues no transfer
+    and collects ``[0, hidden]``."""
     ffn, attention, network = _lanes(2, 2)
     for lane in ffn + attention:
         lane.use_token_counts((0, 0))
@@ -232,11 +206,7 @@ def test_eager_stage_with_no_tokens_moves_nothing():
     ],
 )
 def test_lane_misuse_raises(call, message):
-    """Misuse fails loudly on the rank that makes it.
-
-    Why: a rank that sent more rows than its peers expect, or skipped a
-    combine, would hang or corrupt every later exchange.
-    """
+    """Purpose: lane misuse raises on the rank that makes it."""
     ffn, attention, _ = _lanes(1, 1)
     lane = attention[0]
     x, ids, weights, _ = _inputs(3, 0)
@@ -256,14 +226,8 @@ def test_lane_misuse_raises(call, message):
 
 
 def test_transport_is_registered_with_its_traits():
-    """``transport: nccl`` loads the NCCL transport, which runs on SM80, takes
-    any placement and receives token rows only, and its lanes take eager
-    token counts.
-
-    Why: the handshake reads these traits to accept an L4/A100 deployment and
-    skip NVLink placement; the connector hands counts only to lanes that take
-    them.
-    """
+    """Purpose: ``transport: nccl`` loads ``NcclTransport`` with SM80, any
+    placement and token-major traits, and its lanes take token counts."""
     transport = load_transport("nccl")
 
     assert isinstance(transport, NcclTransport)

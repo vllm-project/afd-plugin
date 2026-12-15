@@ -693,14 +693,8 @@ ADA = (8, 9)
 def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
     ffn_size, attn_size, hosts
 ):
-    """With the NCCL transport, SM89 ranks in placements afdEP-comm rejects
-    (unequal hosts, uneven FFN ranks per host) pass the handshake; the lanes
-    get the role world ``[F0.., A0..]`` and a plan without GIN.
-
-    Why: NCCL reaches every peer by itself, so it must run on the L4 CI and
-    on any pod layout, and the lanes must see every rank where the plugin's
-    layout puts it.
-    """
+    """Purpose: with ``transport: nccl``, SM89 ranks in any host placement
+    pass the handshake with the role-world layout and no GIN."""
     layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
     infos = _handshake(layout, hosts=hosts)
     for info in infos:
@@ -713,10 +707,7 @@ def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
 
 
 def test_nccl_handshake_still_rejects_pre_ampere_gpus():
-    """An SM75 rank fails the NCCL transport's handshake.
-
-    Why: vLLM's FFN kernels and the BF16 model need SM80 or newer.
-    """
+    """Purpose: with ``transport: nccl``, an SM75 rank fails the handshake."""
     layout = DeepEPM2NLayout(ffn_size=1, attn_size=1, num_experts=128)
 
     with pytest.raises(RuntimeError, match="SM80 or newer"):
@@ -729,12 +720,8 @@ def test_nccl_handshake_still_rejects_pre_ampere_gpus():
 
 
 def test_nccl_transport_reports_the_deepep_options_it_ignores():
-    """Options set away from their defaults that NCCL has no use for are
-    reported; the ones it reads are not.
-
-    Why: a deployment tuned for afdEP-comm (SMs, QPs, GIN) must not believe
-    the tuning applies after switching to NCCL.
-    """
+    """Purpose: options set that ``nccl`` does not use are reported; options it
+    uses are not."""
     config = DeepEPM2NConfig.from_mapping(
         {
             "transport": "nccl",
@@ -1843,7 +1830,7 @@ def test_combine_sm_handoff_turns_on_only_for_dbo_in_one_nvlink_domain(
 
 
 class _CountingFFNLane(_FFNLane):
-    """A lane that takes eager token counts (``TokenCountsLane``)."""
+    """FFN lane that records the token counts it is given."""
 
     def __init__(self, index: int = 0) -> None:
         super().__init__(index)
@@ -1854,12 +1841,8 @@ class _CountingFFNLane(_FFNLane):
 
 
 def test_connector_hands_token_counts_only_for_eager_stages(monkeypatch):
-    """An FFN receive in an eager stage hands the lane the stage's per-rank
-    token counts; a CUDA-graph stage does not.
-
-    Why: a transport with host-side sizes (NCCL) must size an eager prefill
-    by its tokens, but a captured stage by the bucket its graph fixed.
-    """
+    """Purpose: the connector gives the lane per-rank token counts for eager
+    stages only."""
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
     lane = _CountingFFNLane()
     connector.lanes = [lane]

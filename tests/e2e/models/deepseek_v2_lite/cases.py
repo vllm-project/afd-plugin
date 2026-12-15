@@ -53,8 +53,7 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
-# The DeepEP M2N deployments on the NCCL transport (`transport: nccl`): NCCL
-# point-to-point only, no DeepEP, so they also run on SM80/SM89 GPUs (L4).
+# DeepEP M2N deployments with `transport: nccl`; they run on SM80+ GPUs (L4).
 DEEPEP_M2N_NCCL_SCENARIOS = (
     "afd-deepep-m2n-nccl-eager-2a2f",
     "afd-deepep-m2n-nccl-graph-2a2f",

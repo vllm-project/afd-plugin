@@ -6,7 +6,7 @@ single-deployment definitions (63 CUDA: 27 V2-Lite, 19 Qwen3 MoE, 9 Qwen3.6
 MoE, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use
 model-local Case builders; CI selects 18 existing node IDs across ready/merge
-(7) and weekly (11) gates, while the DSV4.1 watch is a manual/periodic gate.
+(8) and weekly (10) gates, while the DSV4.1 watch is a manual/periodic gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -60,7 +60,7 @@ python -m pytest tests/e2e/test_runner.py
 DeepSeek-V2-Lite selects scenario IDs from `AFD_E2E_BACKEND` at pytest
 collection time, so export the matching backend before running each block.
 
-GPU ready/merge gate (7 cases):
+GPU ready/merge gate (8 cases):
 
 ```bash
 export HF_HOME=/path/to/huggingface
@@ -75,7 +75,8 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]"
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
 ```
 
 NPU manual validation (4 cases; select the P2P entry or explicit node IDs):
@@ -130,12 +131,11 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   [`.agents/skills/run-e2e/resources/k8-multi-pod.md`](../../.agents/skills/run-e2e/resources/k8-multi-pod.md).
   For connector-only device tests without a model, see [GPU device tests](../gpu/README.md).
 
-The `nccl` transport (`transport: nccl`, no DeepEP; SM80+, so 4x L4 fits
-DeepSeek-V2-Lite) runs the `vllm serve` scenarios as
-`afd-deepep-m2n-nccl-*-2a2f`: `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
+The `afd-deepep-m2n-nccl-*-2a2f` cases run on the `nccl` transport
+(`transport: nccl`, SM80+, fits 4x L4): `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
 graph-dbo) and `test_deepseek_v2_lite_deepep_m2n_nccl` (eager, graph,
-graph-dbo, graph-tp2). Each launches the same deployment as its DeepEP twin
-with only the transport changed.
+graph-dbo, graph-tp2). Each launches the deployment of its
+`afd-deepep-m2n-*` case with `transport: nccl` set on both roles.
 
 Every `afdep` scenario has a service twin. The `vllm serve` cases stay for comparison
 until the GPU FFN Worker path is removed
@@ -170,7 +170,7 @@ scope and known DeepSeek-V2-Lite DBO shutdown limitations.
 
 ### Weekly GSM8K
 
-Weekly CI runs 12 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py`,
+Weekly CI runs 11 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py`,
 `tests/gpu/test_ffn_faas_gpu.py` and, on 4x L4,
 `tests/gpu/test_deepep_m2n_nccl_gpu.py`:
 
@@ -188,10 +188,9 @@ python -m pytest -q -s \
   "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n[afd-deepep-m2n-graph-dbo-2a2f]" \
   "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service[afd-deepep-m2n-faas-graph-dbo-2a2f]"
 
-# DeepSeek-V2-Lite DeepEP M2N on the NCCL transport, graph and graph+DBO (4x L4)
+# DeepSeek-V2-Lite DeepEP M2N on the NCCL transport, graph (4x L4)
 python -m pytest -q -s \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]"
 ```
 
 Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.

@@ -122,10 +122,10 @@ def test_deepseek_v2_lite_deepep_m2n_ffn_service(scenario: str, tmp_path: Path) 
 
 
 @pytest.mark.e2e
-# DeepEP M2N on the NCCL transport: no DeepEP, so SM80+ GPUs (L4) run it.
 @pytest.mark.parametrize(
     "scenario", DEEPEP_M2N_NCCL_SCENARIOS, ids=DEEPEP_M2N_NCCL_SCENARIOS
 )
 def test_deepseek_v2_lite_deepep_m2n_nccl(scenario: str, tmp_path: Path) -> None:
+    """Purpose: DeepEP M2N with ``transport: nccl`` passes GSM8K."""
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)

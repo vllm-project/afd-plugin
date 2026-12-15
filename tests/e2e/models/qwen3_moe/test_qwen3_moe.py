@@ -106,7 +106,7 @@ def test_qwen3_moe_deepep_m2n_ffn_service(scenario: str, tmp_path: Path) -> None
     "scenario", DEEPEP_M2N_NCCL_SCENARIOS, ids=DEEPEP_M2N_NCCL_SCENARIOS
 )
 def test_qwen3_moe_deepep_m2n_nccl(scenario: str, tmp_path: Path) -> None:
-    """DeepEP M2N on the NCCL transport (no DeepEP)."""
+    """Purpose: DeepEP M2N with ``transport: nccl`` passes GSM8K."""
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)
 

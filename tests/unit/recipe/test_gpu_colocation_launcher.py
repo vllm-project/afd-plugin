@@ -94,6 +94,7 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
 
 
 def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
+    """Purpose: the NCCL recipe passes ``transport: nccl`` to both roles."""
     nccl = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
     pod = commands(nccl)
 
