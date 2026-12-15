@@ -694,7 +694,7 @@ def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
     ffn_size, attn_size, hosts
 ):
     """Purpose: with ``transport: nccl``, SM89 ranks in any host placement
-    pass the handshake with the role-world layout and no GIN."""
+    should pass the handshake, with the role-world layout and no GIN."""
     layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
     infos = _handshake(layout, hosts=hosts)
     for info in infos:
@@ -707,7 +707,8 @@ def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
 
 
 def test_nccl_handshake_still_rejects_pre_ampere_gpus():
-    """Purpose: with ``transport: nccl``, an SM75 rank fails the handshake."""
+    """Purpose: with ``transport: nccl``, an SM75 rank should fail the
+    handshake with an SM80 message."""
     layout = DeepEPM2NLayout(ffn_size=1, attn_size=1, num_experts=128)
 
     with pytest.raises(RuntimeError, match="SM80 or newer"):
@@ -720,8 +721,8 @@ def test_nccl_handshake_still_rejects_pre_ampere_gpus():
 
 
 def test_nccl_transport_reports_the_deepep_options_it_ignores():
-    """Purpose: options set that ``nccl`` does not use are reported; options it
-    uses are not."""
+    """Purpose: options set that ``nccl`` does not use should be reported;
+    options it uses should not."""
     config = DeepEPM2NConfig.from_mapping(
         {
             "transport": "nccl",
@@ -1841,8 +1842,8 @@ class _CountingFFNLane(_FFNLane):
 
 
 def test_connector_hands_token_counts_only_for_eager_stages(monkeypatch):
-    """Purpose: the connector gives the lane per-rank token counts for eager
-    stages only."""
+    """Purpose: the connector should give the lane per-rank token counts for
+    eager stages, and none for CUDA-graph stages."""
     connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
     lane = _CountingFFNLane()
     connector.lanes = [lane]

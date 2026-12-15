@@ -83,9 +83,9 @@ def _inputs(tokens: int, seed: int, fp8: bool = False):
     ids=["bucket", "eager-one-empty", "eager-uneven"],
 )
 def test_round_trip_sums_every_ffn_rank_s_weighted_rows(counts):
-    """Purpose: 2F2A combine returns ``x`` times each token's total weight,
-    with bucket-sized or exact eager blocks; rows an FFN rank does not own
-    are zeroed even when its reply holds garbage there."""
+    """Purpose: 2A2F: combine should return ``x`` times each token's total
+    weight. For bucket-sized or exact eager blocks, rows that an FFN rank does
+    not own should be zeroed regardless of the input."""
     bucket = 6
     tokens = counts or (4, 6)
     ffn, attention, network = _lanes(2, 2)
@@ -116,8 +116,9 @@ def test_round_trip_sums_every_ffn_rank_s_weighted_rows(counts):
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_ffn_receives_rows_bit_exact_with_local_ids_and_padding(fp8):
-    """Purpose: the FFN receives rows and FP8 scales bit for bit, ids as local
-    slots, and zero padding rows with only ``-1`` ids."""
+    """Purpose: 2A1F: the FFN should receive rows and FP8 scales bit for bit,
+    with ids as local slots. Padding rows should be zero with only ``-1``
+    ids."""
     ffn, attention, _ = _lanes(1, 2, fp8=fp8)
     inputs = [_inputs(3, 1, fp8), _inputs(2, 2, fp8)]
     for lane, (x, ids, weights, scale) in zip(attention, inputs, strict=True):
@@ -140,8 +141,8 @@ def test_ffn_receives_rows_bit_exact_with_local_ids_and_padding(fp8):
 
 
 def test_second_ffn_rank_sees_only_its_experts_as_local_slots():
-    """Purpose: FFN rank 1 maps its global ids 4..7 to slots 0..3 and others
-    to ``-1``."""
+    """Purpose: 1A2F: FFN rank 1 should map global ids 4..7 to slots 0..3,
+    and every other id to ``-1``."""
     ffn, attention, _ = _lanes(2, 1)
     ids = torch.tensor([[0, 4, 7, 3]], dtype=torch.int32)
     attention[0].source_dispatch(
@@ -158,8 +159,8 @@ def test_second_ffn_rank_sees_only_its_experts_as_local_slots():
 
 
 def test_token_counts_size_only_the_next_exchange():
-    """Purpose: token counts size one dispatch and its combine; the next
-    exchange uses the bucket."""
+    """Purpose: token counts should size only the next dispatch and its
+    combine; the exchange after that should use the bucket."""
     ffn, attention, network = _lanes(1, 1)
     for lane in ffn + attention:
         lane.use_token_counts((2,))
@@ -177,8 +178,8 @@ def test_token_counts_size_only_the_next_exchange():
 
 
 def test_eager_stage_with_no_tokens_moves_nothing():
-    """Purpose: an eager stage with no tokens on any rank issues no transfer
-    and collects ``[0, hidden]``."""
+    """Purpose: an eager stage with no tokens on any rank should issue no
+    transfer, and Attention should collect ``[0, hidden]``."""
     ffn, attention, network = _lanes(2, 2)
     for lane in ffn + attention:
         lane.use_token_counts((0, 0))
@@ -206,7 +207,8 @@ def test_eager_stage_with_no_tokens_moves_nothing():
     ],
 )
 def test_lane_misuse_raises(call, message):
-    """Purpose: lane misuse raises on the rank that makes it."""
+    """Purpose: lane misuse (too many tokens, out-of-order calls, wrong
+    counts, wrong role) should raise on the rank that makes it."""
     ffn, attention, _ = _lanes(1, 1)
     lane = attention[0]
     x, ids, weights, _ = _inputs(3, 0)
@@ -226,8 +228,9 @@ def test_lane_misuse_raises(call, message):
 
 
 def test_transport_is_registered_with_its_traits():
-    """Purpose: ``transport: nccl`` loads ``NcclTransport`` with SM80, any
-    placement and token-major traits, and its lanes take token counts."""
+    """Purpose: ``transport: nccl`` should load ``NcclTransport`` with SM80,
+    any-placement and token-major traits, and its lanes should take token
+    counts."""
     transport = load_transport("nccl")
 
     assert isinstance(transport, NcclTransport)

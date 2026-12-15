@@ -894,8 +894,8 @@ def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
 def test_nccl_cases_launch_their_deepep_m2n_twin_on_the_nccl_transport(
     tmp_path, cases, model, case_id
 ):
-    """Purpose: each NCCL case is its DeepEP M2N case with
-    ``transport: nccl`` on both roles."""
+    """Purpose: each NCCL case should launch its DeepEP M2N case's deployment
+    with ``transport: nccl`` on both roles."""
     environment = CaseEnvironment(
         model=model,
         vllm_bin="vllm",

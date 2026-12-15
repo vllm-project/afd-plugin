@@ -142,8 +142,9 @@ def _cases(cases: list[Case]) -> list[dict[str, Any]]:
 def test_transport_and_vllm_experts(
     ffn_size, attn_size, payload_format, experts, tmp_path
 ):
-    """Purpose: the standard cases (even, uneven, decode, empty, mixed) match
-    the references through Triton and DeepGEMM experts on token-major rows."""
+    """Purpose: for the standard cases (even, uneven, decode, empty, mixed),
+    received rows, expert outputs and combined output should match the
+    references, with Triton and DeepGEMM experts on token-major rows."""
     _run(
         M2NTopology(ffn_size, attn_size),
         tmp_path,
@@ -154,16 +155,16 @@ def test_transport_and_vllm_experts(
 
 @pytest.mark.parametrize("path", sorted(NCCL_PATHS))
 def test_transport_over_shared_memory_and_sockets(path, monkeypatch, tmp_path):
-    """Purpose: the transport is correct over NCCL shared memory and TCP
-    sockets."""
+    """Purpose: with NCCL forced onto shared memory or TCP sockets, the
+    standard 2A2F cases should match the references."""
     for name, value in NCCL_PATHS[path].items():
         monkeypatch.setenv(name, value)
     _run(M2NTopology(2, 2), tmp_path)
 
 
 def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
-    """Purpose: with Attention TP2, each TP peer's slice reaches the FFN exactly
-    once."""
+    """Purpose: with Attention TP2, each TP peer's slice should reach the FFN
+    exactly once, so the combined output matches the reference."""
     topology = M2NTopology(2, 2, attn_tp_size=2)
     cases = standard_cases(topology.attn_dp_size, CAPACITY) + lane_cases(
         topology.attn_dp_size, CAPACITY
@@ -178,8 +179,8 @@ def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
 
 
 def test_hot_ffn_rank_routing(tmp_path):
-    """Purpose: an FFN rank that owns none of a token's experts adds nothing
-    to its output."""
+    """Purpose: with every route on FFN rank 0, FFN rank 1 should reply zeros
+    and add nothing to the combined output."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -189,8 +190,8 @@ def test_hot_ffn_rank_routing(tmp_path):
 
 @pytest.mark.parametrize("payload_format", [BF16, FP8], ids=["bf16", "fp8"])
 def test_two_lanes_dbo_order(payload_format, tmp_path):
-    """Purpose: two lanes in flight (DBO order, one lane may be empty) keep
-    their transfers apart."""
+    """Purpose: with two lanes in flight in DBO order (one may be empty), each
+    lane's output should match its own reference."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -201,8 +202,8 @@ def test_two_lanes_dbo_order(payload_format, tmp_path):
 
 
 def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(tmp_path):
-    """Purpose: in eager DBO, one lane's transfers do not wait for the other
-    lane's experts."""
+    """Purpose: in eager DBO, one lane's combine should finish before the
+    other lane's stretched experts, so the lanes overlap."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -218,8 +219,9 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(tmp_path):
 
 
 def test_dbo_graph_capture_reuses_sent_rows(tmp_path):
-    """Purpose: DBO captured in a CUDA graph replays correctly, and the FFN's
-    capture memory does not grow with the layer count."""
+    """Purpose: DBO captured in a CUDA graph should match the references on
+    every replay, and the FFN's capture memory should not grow with the layer
+    count."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -242,8 +244,8 @@ def test_dbo_graph_capture_reuses_sent_rows(tmp_path):
     ids=["1lane-bf16", "2lanes-fp8", "1lane-fp8-hot"],
 )
 def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path):
-    """Purpose: per-bucket CUDA graphs of several MoE layers replay correctly
-    with fresh inputs."""
+    """Purpose: per-bucket CUDA graphs of several MoE layers should match the
+    references on every replay with fresh inputs."""
     _run(
         M2NTopology(2, 2),
         tmp_path,
@@ -260,8 +262,8 @@ def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path)
 
 
 def test_torch_compile_attention_side(tmp_path):
-    """Purpose: Attention's dispatch and combine work under
-    ``torch.compile(fullgraph=True)``."""
+    """Purpose: Attention's dispatch and combine under
+    ``torch.compile(fullgraph=True)`` should match the references."""
     cases = [
         Case("even64", (64, 64)),
         Case("decode1", (1, 1)),
@@ -276,8 +278,8 @@ def test_torch_compile_attention_side(tmp_path):
 
 
 def test_close_cancels_a_blocked_control_receive(tmp_path):
-    """Purpose: closing the control plane stops a blocked FFN receive and the
-    NCCL lanes then close cleanly."""
+    """Purpose: closing the control plane should stop a blocked FFN receive
+    within the join timeout, and the NCCL lanes should then close cleanly."""
     topology = M2NTopology(2, 2)
     _skip_unless_supported(topology, BF16, TRITON_EXPERTS)
     results = run_ranks(
