@@ -87,12 +87,22 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"kNumTopk + group_lane_idx]);\n",
         b"""                if (group_lane_idx < kNumTopk) {
                     const int64_t expert_idx = topk_idx[token_idx * kNumTopk + group_lane_idx];
-                    if (expert_idx != -1 and (expert_idx < kNumExperts / 2 or expert_idx >= kNumExperts))
+                    if (expert_idx != -1 and (expert_idx < 0 or expert_idx >= kNumExperts))
                         record_error_and_trap_simt(error_status, layout::kInvalidCommMetadata);
                     else
                         dst_expert_idx = static_cast<int>(expert_idx);
                 }
 """,  # noqa: E501
+    )
+    # Keep histogram indices in the model domain. Convert to a world rank
+    # only at the peer lookup. AFD never enters the cached dispatch path.
+    replace(
+        "logical_expert_destination",
+        b"auto dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / "
+        b"kNumExpertsPerRank : -1;",
+        b"auto dst_rank_idx = dst_expert_idx >= 0 ? "
+        b"(kNumRanks - kNumExperts / kNumExpertsPerRank) + "
+        b"dst_expert_idx / kNumExpertsPerRank : -1;",
     )
     replace(
         "split_aiv_and_peer_tables",
@@ -101,7 +111,9 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"thread_idx, device_context->scaleup_jetties,\n"
         b"                              thread_idx < rank_idx ? thread_idx : "
         b"thread_idx - 1, error_status);\n",
-        b"    if (thread_idx >= kNumRanks / 2 and thread_idx < kNumRanks)\n"
+        b"    if (thread_idx >= (kNumRanks - kNumExperts / kNumExpertsPerRank) "
+        b"and thread_idx < "
+        b"kNumRanks)\n"
         b"        handle::HcommPeerInfo::load_peer_info(ub_layout->peer_info + "
         b"thread_idx, device_context->scaleup_jetties,\n"
         b"            afd::kAfdPeerTableOffset + (thread_idx < rank_idx ? thread_idx : "
@@ -114,7 +126,7 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"    // Write SQEs\n",
         b"""    // Use the Native AIV that owns the completed prefix for each physical F.
     for (int peer_idx = vec_core_idx + thread_idx * kNumVecCores; peer_idx < kNumRanks; peer_idx += kNumVecCores * kNumThreads) {
-        if (peer_idx < kNumRanks / 2)
+        if (peer_idx < (kNumRanks - kNumExperts / kNumExpertsPerRank))
             continue;
         auto* count = layout::get_sym_ptr(
             workspace_layout.get_barrier_signals(), *device_context,
@@ -135,9 +147,10 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     if (vec_core_idx == 0 and thread_idx < kNumExperts) {
         const auto status = reduction::simt::wait_ready(
             workspace_layout.get_local_expert_histogram_ptr(thread_idx), kNumVecCores);
-        const auto dst_rank_idx = thread_idx / kNumExpertsPerRank;
-        if (dst_rank_idx >= kNumRanks / 2) {
-            const auto dst_expert_idx = thread_idx - dst_rank_idx * kNumExpertsPerRank;
+        const auto ffn_rank = thread_idx / kNumExpertsPerRank;
+        const auto dst_rank_idx = (kNumRanks - kNumExperts / kNumExpertsPerRank) + ffn_rank;
+        {
+            const auto dst_expert_idx = thread_idx - ffn_rank * kNumExpertsPerRank;
             auto* count = layout::get_sym_ptr(
                 workspace_layout.get_barrier_signals(), *device_context,
                 &dispatch_control->source[rank_idx].expert_counts.value[dst_expert_idx], dst_rank_idx);
@@ -186,18 +199,30 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"    const int rank_idx,\n",
     )
     replace(
+        "decode_dispatch_geometry",
+        b"template <int kNumRanks, int kNumExperts, int kNumTopk,\n",
+        b"template <int kWireId, int kNumExperts, int kNumTopk,\n",
+    )
+    replace(
+        "dispatch_rank_span",
+        b"    const int sf_hidden_stride) {\n",
+        b"    const int sf_hidden_stride) {\n"
+        b"    constexpr int kNumRanks = AfdNativeCapacity::RankSpan(kWireId);\n",
+    )
+    replace(
         "afd_scope_contract",
         b"    EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);\n"
         b"    EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0);\n",
         b"    EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);\n"
-        b"    EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0);\n"
-        b"    EP_STATIC_ASSERT(kNumRanks == afd::kAfdMinPhysicalRanks or kNumRanks == "
-        b"afd::kAfdMaxPhysicalRanks);\n"
-        b"    EP_STATIC_ASSERT(kNumExperts / kNumRanks <= "
+        b"    EP_STATIC_ASSERT(kNumExperts < 512 and kNumExperts % "
+        b"afd::FfnCount<kWireId>() == 0);\n"
+        b"    EP_STATIC_ASSERT(AfdNativeCapacity::ValidWorld(kWireId));\n"
+        b"    EP_STATIC_ASSERT(kNumExperts / afd::FfnCount<kWireId>() <= "
         b"afd::kAfdMaxExpertsPerRank);\n"
         b"    EP_STATIC_ASSERT(not kCachedMode and not kDoCPUSync and not "
         b"kDoBarrier);\n"
-        b"    EP_DEVICE_ASSERT(0 <= rank_idx and rank_idx < kNumRanks / 2);\n"
+        b"    EP_DEVICE_ASSERT(0 <= rank_idx and rank_idx < "
+        b"afd::FfnStart<kWireId>());\n"
         b"    EP_DEVICE_ASSERT(dispatch_control != nullptr and generation != 0);\n",
     )
     replace(
@@ -244,8 +269,8 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     }
 
     // One writer per target peer. Keep the local all-AIV completion fence.
-    const bool publisher = vec_core_idx < kNumRanks / 2;
-    const int peer_idx = vec_core_idx + kNumRanks / 2;
+    const bool publisher = vec_core_idx < afd::FfnCount<kWireId>();
+    const int peer_idx = vec_core_idx + afd::FfnStart<kWireId>();
     // Only generation publishes Ready. Initialize other fields before the join
     // just like the per-peer counts. The same writer issues both stores.
     __gm__ uint64_t* release_word = nullptr;
@@ -272,12 +297,21 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     )
 
     replace(
+        "local_expert_bound",
+        b"math::min(kNumTopk, kNumExperts / kNumRanks) +\n"
+        b"                         static_cast<int64_t>(kExpertAlignment "
+        b"- 1) * (kNumExperts / kNumRanks)",
+        b"math::min(kNumTopk, kNumExperts / afd::FfnCount<kWireId>()) +\n"
+        b"                         static_cast<int64_t>(kExpertAlignment - 1) * "
+        b"(kNumExperts / afd::FfnCount<kWireId>())",
+    )
+    replace(
         "share_aiv_token_bound_with_native_simt",
         b"                                   kNumVecCores, kNumThreads, "
         b"kNumSGEPairsPerSQE, kNumTimeoutCycles>>(\n",
         b"                                   kNumVecCores, kNumThreads, "
         b"kNumSGEPairsPerSQE, kNumTimeoutCycles,\n"
-        b"                                   kNumExperts / kNumRanks, "
+        b"                                   kNumExperts / afd::FfnCount<kWireId>(), "
         b"kNumMaxTokensPerVecCore>>(\n",
     )
     replace(
@@ -293,7 +327,8 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     replace(
         "role_dispatch_layout",
         b'#include "afd_native_dispatch_protocol.hpp"\n',
-        b'#include "afd_native_dispatch_protocol.hpp"\n#include "cam_v2_role_layout_device.hpp"\n',
+        b'#include "afd_native_dispatch_protocol.hpp"\n'
+        b'#include "cam_v2_role_layout_device.hpp"\n',
     )
     replace(
         "role_dispatch_ready_destination",
@@ -304,12 +339,14 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"                workspace_layout.get_barrier_signals(), *device_context,\n"
         b"                &dispatch_control->source[rank_idx].ready, peer_idx);\n"
         b"            auto* remote = reinterpret_cast<decltype(symmetric_ready)>(\n"
-        b"                reinterpret_cast<uint64_t>(symmetric_ready) + remote_window_delta);\n",
+        b"                reinterpret_cast<uint64_t>(symmetric_ready) + "
+        b"remote_window_delta);\n",
     )
     replace(
         "role_dispatch_packed_source_lane",
         b"    ).get_rank_buffer(rank_idx);\n",
-        b"    ).get_rank_buffer(afd::role_source_ordinal(role.source_mask, rank_idx));\n",
+        b"    ).get_rank_buffer(afd::role_source_ordinal("
+        b"role.source_mask, rank_idx));\n",
     )
     replace(
         "role_dispatch_read_peer_stride",
@@ -317,20 +354,25 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"""    const auto role = afd::read_role_layout(workspace);
     int64_t remote_window_delta = 0;
     if (role.version == afd::kRoleLayoutVersion) {
-        const auto offset = reinterpret_cast<uint64_t>(buffer) - reinterpret_cast<uint64_t>(workspace);
+        const auto offset = reinterpret_cast<uint64_t>(buffer) -
+            reinterpret_cast<uint64_t>(workspace);
         // Match a window start and reuse the peer's negotiated stride.
         // Fixed bounds avoid a 64-bit divide or a per-token slot calculation.
         uint32_t window = role.window_count;
         #pragma unroll
         for (uint32_t slot = 0; slot < afd::kDaWindowLimit; ++slot) {
-            if (slot < role.window_count && offset == afd::kRoleWindowHeader + slot * role.local_stride)
+            if (slot < role.window_count &&
+                offset == afd::kRoleWindowHeader + slot * role.local_stride)
                 window = slot;
         }
         EP_DEVICE_ASSERT((role.tokens_per_window == kNumMaxTokensPerRank ||
-            role.tokens_per_window == afd::kDaWindowTokens) && num_tokens <= role.tokens_per_window &&
-            role.window_count <= afd::kDaWindowLimit && role.local_stride > 0 && window < role.window_count &&
+            role.tokens_per_window == afd::kDaWindowTokens) &&
+                num_tokens <= role.tokens_per_window &&
+            role.window_count <= afd::kDaWindowLimit && role.local_stride > 0 &&
+                window < role.window_count &&
             (role.source_mask & (1u << rank_idx)));
-        remote_window_delta = window * (static_cast<int64_t>(role.remote_stride) - static_cast<int64_t>(role.local_stride));
+        remote_window_delta = window * (static_cast<int64_t>(role.remote_stride) -
+            static_cast<int64_t>(role.local_stride));
     }
 
     const auto wire_capacity = role.version == afd::kRoleLayoutVersion ?
@@ -359,8 +401,10 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
     )
     replace(
         "role_dispatch_pass_remote_window_delta",
-        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - reinterpret_cast<uint64_t>(workspace),\n",
-        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - reinterpret_cast<uint64_t>(workspace) +\n"
+        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - "
+        b"reinterpret_cast<uint64_t>(workspace),\n",
+        b"            reinterpret_cast<uint64_t>(recv_buffer.base) - "
+        b"reinterpret_cast<uint64_t>(workspace) +\n"
         b"                remote_window_delta,\n",
     )
 

@@ -224,7 +224,7 @@ def ffn(torch, owner, arena, store, base, generations, rank, ranks, device, args
         assert busy == [phase.generation, mask, 1, -1], busy
         prefixes = tuple(
             torch.full((n,), native.PREFIX_SENTINEL, dtype=torch.int32, device=device)
-            for n in (ranks, native.STORAGE_EXPERTS // ranks)
+            for n in (ranks, native.experts_on_ffn(ranks))
         )
         result = ops.afd_dispatch_recv_da_v2(
             arena["buffer"],

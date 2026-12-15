@@ -44,7 +44,7 @@ template <int Ranks>
 __aicore__ __forceinline__ bool valid_da_window_selection(GM_ADDR workspace, uint64_t base, uint32_t members)
 {
     const auto slots = AscendC::ReadGmByPassDCache(&pa_window_directory(workspace)->window_count);
-    if (slots == 2) return base == 0 && (members >> Ranks) == 0;
+    if (slots == 2) return base == 0 && (static_cast<uint64_t>(members) >> Ranks) == 0;
     return slots >= 1 && slots <= kAfdPaWindowLimit && base < slots && (members >> (Ranks / 2)) == 0;
 }
 
@@ -67,7 +67,7 @@ __aicore__ __forceinline__ bool read_da_dual_active(__gm__ AfdFfnActive* active,
     const auto selected = AscendC::ReadGmByPassDCache(&active->mask);
     generation = AscendC::ReadGmByPassDCache(&active->generation);
     mask = static_cast<uint32_t>(selected);
-    return selected != 0 && selected < (1u << Ranks) && generation != 0 &&
+    return selected != 0 && selected < (uint64_t{1} << Ranks) && generation != 0 &&
         AscendC::ReadGmByPassDCache(&active->transport_slot) == kDaDualTransportTag;
 }
 

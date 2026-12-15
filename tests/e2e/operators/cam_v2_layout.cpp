@@ -24,18 +24,78 @@ static_assert(RoleWindowStride(RolePayloadBytes(8,false,true,2,true))==282*MiB);
 static_assert(RoleWindowStride(RolePayloadBytes(8,false,false,2,true))==18*MiB);
 static_assert(sizeof(RoleLayout) == 128);
 static_assert(sizeof(cam_v2::MqScheduleInput) == 112 && sizeof(cam_v2::MqGmmInput) == 56);
-static_assert(sizeof(cam_v2::SelectedWindow) == 128);
-static_assert(cam_v2::kMaxRows == 1024 && cam_v2::kMaxDepartures == 512);
+static_assert(sizeof(cam_v2::SelectedWindow) == 384);
+static_assert(cam_v2::kMaxRows == 1536 && cam_v2::kMaxDepartures == 768);
+
+static_assert(kFlash41.scalePairs == 80);
+static_assert(ReturnRecordBytes(kFlash41) == 10272);
+static_assert(DispatchMetadataBytes(true, kFlash41) == 256);
+static_assert(kFlash41.LocalExperts(4) == 192 && kFlash41.LocalExperts(8) == 96);
+static_assert(kFlash.LocalExperts(4) == 128 && kFlash.LocalExperts(8) == 64);
+static_assert(Flash41::kExperts < kSimtThreads && Flash::kExperts < kSimtThreads);
+
+void check_rectangular_layout()
+{
+    static_assert(!ValidWorld((int64_t{1} << 32) + 4));
+    static_assert(!ValidWorld(8 - (int64_t{1} << 32)));
+    for (auto model : {kFlash, kFlash41}) {
+        for (int f = kMinFfnRanks; f <= kMaxFfnRanks; ++f) {
+            for (const int slots : {4, 8, 16}) {
+                const int world = LayoutId(slots, f);
+                const auto key = WireKey(world, model.index);
+                assert((key != 0) == (model.experts % f == 0));
+                if (!key) continue;
+                const int local = model.LocalExperts(world);
+                assert(PrefixSlots(world) == 2 * slots);
+                assert(FfnRanks(world) == f && SourceSlots(world) == slots);
+                for (int e = 0; e < model.experts; ++e) {
+                    const auto owner = SourceSlots(world) + e / local;
+                    assert(owner < RankSpan(world) && (owner - SourceSlots(world)) * local + e % local == e);
+                }
+                for (int count = 1; count <= slots; ++count) {
+                    for (bool pa : {false, true}) {
+                        for (bool quantized : {false, true}) {
+                            auto tokens = pa ? kPaCommunicationRoundTokens : kDaWindowTokens;
+                            auto inbox = RolePayloadBytes(world, false, pa, count, quantized, model);
+                            auto reply = RolePayloadBytes(world, true, pa, count, quantized, model);
+                            assert(inbox == int64_t{count} * tokens *
+                                (model.hidden * (quantized ? 1 : 2) + DispatchMetadataBytes(quantized, model)));
+                            assert(reply == int64_t{f < model.topK ? f : model.topK} * tokens * ReturnRecordBytes(model));
+                            assert(ReturnGeometry(reply, world).index == model.index);
+                            assert(IsRoleInboxBytes(inbox, world, pa, model));
+                            assert(!IsRoleInboxBytes(inbox + 1, world, pa, model));
+                        }
+                    }
+                }
+                assert(cam_v2::PollWords(world) >= int64_t{4} * slots * local * cam_v2::kInputWords);
+                assert(cam_v2::DepartureWords(world) >= int64_t{2} * slots * local * 7 + 1);
+            }
+        }
+    }
+    static_assert(LayoutId(4, 8) != LayoutId(8, 4));
+    static_assert(!ValidWorld(LayoutId(12, 8)));
+    for (uint32_t width = 1; width <= kMaxSourceSlots; ++width) {
+        for (uint32_t mask = 0; mask < (1u << kMaxSourceSlots); ++mask) {
+            bool ok = true;
+            for (uint32_t rank = 0; rank < kMaxSourceSlots; ++rank) {
+                if (!(mask & (1U << rank))) continue;
+                for (uint32_t i = 0; i < width; ++i)
+                    ok &= static_cast<bool>(mask & (1U << (rank / width * width + i)));
+            }
+            assert(CompleteDpGroups(mask, width) == ok);
+        }
+    }
+}
 
 int main()
 {
+    check_rectangular_layout();
     // Include non-contiguous sources. Check endpoints with different strides
     // and the last accessible byte, not just the nominal payload.
     for (int ranks : {4, 8}) {
         const int sources = ranks / 2;
         for (int mask = 1; mask < (1 << sources); ++mask) {
             const int count = __builtin_popcount(static_cast<unsigned>(mask));
-            if (count != sources && count != sources / 2) continue;
             int ordinal = 0;
             for (int a = 0; a < sources; ++a) {
                 const bool enabled = mask & (1 << a);
@@ -45,6 +105,11 @@ int main()
             for (bool pa : {false, true}) {
                 for (bool source : {false, true}) {
                   for (bool quantized : {false, true}) {
+                    const auto wide = RolePayloadBytes(ranks, source, pa, count, quantized, kFlash41);
+                    assert(wide == int64_t{pa ? 32768 : 512} *
+                        (source ? sources * 10272 : count * (quantized ? 5376 : 10336)));
+                    assert(!IsRolePayloadBytes(wide, ranks, source, pa, quantized, kFlash));
+                    if (source) assert(ReturnGeometry(wide, ranks).index == kFlash41.index);
                     const auto bytes = RolePayloadBytes(ranks, source, pa, count, quantized);
                     const auto stride = RoleWindowStride(bytes);
                     const auto expected = int64_t{pa ? 32768 : 512} *
@@ -56,6 +121,7 @@ int main()
                         assert(!IsRoleInboxBytes(bytes - 1, ranks, pa));
                     }
                     assert(bytes == expected);
+                    if (source) assert(ReturnGeometry(bytes, ranks).index == kFlash.index);
                     assert(stride == (12 + 2 * ((expected + 2*MiB - 1)/(2*MiB))) * MiB);
                     for (int windows = 1; windows <= (pa ? 1 : 3); ++windows) {
                         const auto last = (windows - 1) * stride + kRoleWindowHeader + bytes - 1;

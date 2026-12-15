@@ -24,8 +24,8 @@ from native_afd_dispatch_recv import (
     ALIGNMENT,
     CAPACITY,
     HIDDEN,
-    STORAGE_EXPERTS,
     TOPK,
+    experts_on_ffn,
 )
 
 
@@ -117,7 +117,7 @@ def run_v2(torch, args, control, store, rank, ranks, device, phases):
         operands = x, sf, topk, weights
     else:
         counts = fixture.expected_recv(first, ranks, rank)
-        row_capacity = ranks // 2 * first.capacity * TOPK + STORAGE_EXPERTS // ranks * (
+        row_capacity = ranks // 2 * first.capacity * TOPK + experts_on_ffn(ranks) * (
             ALIGNMENT - 1
         )
         expert_y = torch.empty(
@@ -125,7 +125,7 @@ def run_v2(torch, args, control, store, rank, ranks, device, phases):
         )
         prefixes = (
             torch.empty(ranks, dtype=torch.int32, device=device),
-            torch.empty(STORAGE_EXPERTS // ranks, dtype=torch.int32, device=device),
+            torch.empty(experts_on_ffn(ranks), dtype=torch.int32, device=device),
         )
     copy = fixture.device_to_host_copy()
     ffn = tuple(range(ranks // 2, ranks))
@@ -242,8 +242,6 @@ def run_v1(torch, dist, args, rank, ranks, device, phases):
     emit("paired_owner", rank, arm="v1", cfg=session.cfg, owner_sha256=owner_sha)
     if source:
         x, _, topk, weights = fixed_inputs(torch, phases[0], rank, ranks, device)
-        # V1 uses expert IDs 0..255. V2 reserves that range for the A ranks.
-        topk = topk - ACTIVE_EXPERTS
     for i, _phase in enumerate(phases):
         verify = i in (0, len(phases) - 1)
         if source:

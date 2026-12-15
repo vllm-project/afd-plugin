@@ -45,8 +45,8 @@ from stage4_slice_runner import (
     verify_receipts,
 )
 
-PIECE_OFFSET_BYTES = 9 * 1024 * 1024 + 128
-PIECE_LAYOUT = struct.Struct("<7Q6I12i")
+PIECE_OFFSET_BYTES = 9 * 1024 * 1024 + 256
+PIECE_LAYOUT = struct.Struct("<7Q6I48i")
 
 
 def copy_bytes(tensor, offset, length):
@@ -104,7 +104,7 @@ def read_piece(arena, prefixes):
                 "source_begin",
                 "source_count",
             ),
-            (words[0], *words[7:13], words[13:17], words[17:21]),
+            (words[0], *words[7:13], words[13:29], words[29:45]),
             strict=True,
         )
     )

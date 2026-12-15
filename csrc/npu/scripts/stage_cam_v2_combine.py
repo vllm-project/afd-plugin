@@ -61,6 +61,13 @@ class SourceEdits:
 
 def transform_send(original: bytes) -> tuple[bytes, list[str]]:
     edits = SourceEdits(COMBINE_SEND, original)
+    edits.replace(
+        "cs_partition_count",
+        b"template <int kNumRanks, int kNumTopk, int kHidden, int "
+        b"kNumMaxTokensPerRank, int kNumVecCores,",
+        b"template <int kNumRanks, int kFfnRanks, int kNumTopk, int kHidden, "
+        b"int kNumMaxTokensPerRank, int kNumVecCores,",
+    )
     edits.add_protocol_includes()
     edits.replace(
         "diagnostic_cs_pause_include",
@@ -101,7 +108,8 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"    const uint32_t expected_sources, const uint64_t generation, const bool "
         b"publish_done = true,\n"
         b"    const __gm__ uint64_t* per_source_generation = nullptr, const int "
-        b"return_round_base = 0, const uint64_t da_window_stride = 0, const uint64_t da_base_slot = 0) {\n",
+        b"return_round_base = 0, const uint64_t da_window_stride = 0, "
+        b"const uint64_t da_base_slot = 0) {\n",
     )
     edits.replace(
         "compact_pa_cs_template_and_round_base",
@@ -116,7 +124,8 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"kHasTopkWeights>\n",
         b"          int kNumTokensPerTask, typename ub_layout_t, bool "
         b"kHasTopkWeights,\n"
-        b"          bool kPaDeviceReturn, int kReturnTokensPerRank, bool kDaDual>\n",
+        b"          bool kPaDeviceReturn, int kReturnTokensPerRank, bool "
+        b"kDaDual, int kFfnRanks>\n",
     )
     edits.replace(
         "compact_pa_cs_wqe_round_base",
@@ -137,7 +146,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"                                                 kNumVecCores, "
         b"kNumTokensPerTask, UBLayout, kHasTopkWeights,\n"
         b"                                                 kPaDeviceReturn, "
-        b"kReturnTokensPerRank, kDaDual>>(\n"
+        b"kReturnTokensPerRank, kDaDual, kFfnRanks>>(\n"
         b"            dim3(kNumTokensPerTask * warpSize, 1, 1),\n"
         b"            ub, src_metadata, x, send_buffer, combine_recv_buffer, "
         b"topk_weight_u32,\n"
@@ -159,8 +168,9 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"                                     src_token_idx < kReturnTokensPerRank - "
         b"return_round_base);\n"
         b"                }\n"
-        b"                const auto return_group = kPaDeviceReturn ? rank_idx - "
-        b"kNumRanks / 2 : slot_group_idx;\n"
+        b"                const auto return_group = kPaDeviceReturn ? "
+        b"(kFfnRanks <= kNumTopk ? rank_idx - "
+        b"(kNumRanks / 2) : master_topk_idx) : slot_group_idx;\n"
         b"                const auto remote_offset =\n"
         b"                    (static_cast<int64_t>(return_group) * "
         b"kReturnTokensPerRank +\n"
@@ -173,10 +183,11 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"    EP_STATIC_ASSERT(kNumMaxTokensPerRank > 0);\n",
         b"    EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);\n"
         b"    EP_STATIC_ASSERT(kNumMaxTokensPerRank > 0);\n"
-        b"    EP_STATIC_ASSERT(kNumRanks == afd::kAfdMinPhysicalRanks or kNumRanks == "
+        b"    EP_STATIC_ASSERT(kNumRanks >= afd::kAfdMinPhysicalRanks and kNumRanks <= "
         b"afd::kAfdMaxPhysicalRanks);\n"
         b"    EP_STATIC_ASSERT(not kDoBarrier);\n"
-        b"    EP_DEVICE_ASSERT(rank_idx >= kNumRanks / 2 and rank_idx < kNumRanks);\n"
+        b"    EP_DEVICE_ASSERT(rank_idx >= kNumRanks / 2 and rank_idx < "
+        b"kNumRanks / 2 + kFfnRanks);\n"
         b"    EP_DEVICE_ASSERT(return_control != nullptr and generation != 0);\n"
         b"    EP_DEVICE_ASSERT((expected_sources >> (kNumRanks / 2)) == 0);\n",
     )
@@ -250,7 +261,7 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         #pragma unroll
         for (int source_rank = 0; source_rank < kNumRanks / 2; ++source_rank) {
             if ((expected_sources & (1u << source_rank)) != 0) {
-                const auto done_offset = reinterpret_cast<uint64_t>(&return_control->source[relative_f].generation)
+                const auto done_offset = reinterpret_cast<uint64_t>(&return_control->source[relative_f % 4].sector[relative_f / 4].generation)
                     - registered_base;
                 auto* done = reinterpret_cast<__gm__ uint64_t*>(
                     AscendC::ReadGmByPassDCache(device_context->scaleup_peer_ptrs + source_rank) + done_offset);
@@ -267,26 +278,34 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         (
             "dual_cs_peer_descriptor",
             b"&ub->peer_infos[task.rank_idx]",
-            b"&ub->peer_infos[kDaDual ? task.rank_idx % (kNumRanks / 2) : "
-            b"task.rank_idx]",
+            (
+                b"&ub->peer_infos[kDaDual ? task.rank_idx % (kNumRanks / 2) : "
+                b"task.rank_idx]"
+            ),
         ),
         (
             "dual_cs_source_id",
             b"src_token_global_idx - task.rank_idx * kNumMaxTokensPerRank",
-            b"src_token_global_idx - (kDaDual ? task.rank_idx % (kNumRanks / 2) : "
-            b"task.rank_idx) * kNumMaxTokensPerRank",
+            (
+                b"src_token_global_idx - (kDaDual ? task.rank_idx % (kNumRanks / 2) : "
+                b"task.rank_idx) * kNumMaxTokensPerRank"
+            ),
         ),
         (
             "dual_cs_remote_offset",
             b"peer_info_words[4] + combine_recv_buffer_offset + remote_offset;",
-            b"peer_info_words[4] + combine_recv_buffer_offset + remote_offset +\n"
-            b"                    (kDaDual ? (da_base_slot + task.rank_idx / (kNumRanks / 2)) * "
-            b"da_window_stride : 0);",
+            (
+                b"peer_info_words[4] + combine_recv_buffer_offset + remote_offset +\n"
+                b"                    (kDaDual ? (da_base_slot + "
+                b"task.rank_idx / (kNumRanks / 2)) * "
+                b"da_window_stride : 0);"
+            ),
         ),
         (
             "dual_cs_root_mask",
             b"(expected_sources >> (kNumRanks / 2)) == 0",
-            b"(expected_sources >> (kDaDual ? kNumRanks : kNumRanks / 2)) == 0",
+            b"(uint64_t(expected_sources) >> "
+            b"(kDaDual ? kNumRanks : kNumRanks / 2)) == 0",
         ),
         (
             "dual_cs_prefix_mask",
@@ -321,10 +340,13 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         (
             "dual_cs_done_address",
             b"device_context->scaleup_peer_ptrs + source_rank) + done_offset);",
-            b"device_context->scaleup_peer_ptrs + (kDaDual ? source_rank % (kNumRanks "
-            b"/ 2) : source_rank)) +\n"
-            b"                    done_offset + (kDaDual ? (da_base_slot + source_rank / (kNumRanks / "
-            b"2)) * da_window_stride : 0));",
+            (
+                b"device_context->scaleup_peer_ptrs + (kDaDual ? source_rank % "
+                b"(kNumRanks / 2) : source_rank)) +\n"
+                b"                    done_offset + (kDaDual ? (da_base_slot "
+                b"+ source_rank / (kNumRanks / "
+                b"2)) * da_window_stride : 0));"
+            ),
         ),
         (
             "dual_cs_static_sq_bound",
@@ -336,12 +358,15 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
     edits.replace(
         "role_cs_peer_mask_arg",
         b"                        __gm__ layout::ErrorStatusSlot* error_status) {\n",
-        b"                        __gm__ layout::ErrorStatusSlot* error_status, uint32_t peer_mask) {\n",
+        b"                        __gm__ layout::ErrorStatusSlot* "
+        b"error_status, uint32_t peer_mask) {\n",
     )
     edits.replace(
         "role_cs_load_selected_peers_only",
-        b"            error_status);\n        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
-        b"            error_status, expected_sources | (kDaDual ? expected_sources >> (kNumRanks / 2) : 0));\n"
+        b"            error_status);\n"
+        b"        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
+        b"            error_status, expected_sources | (kDaDual ? "
+        b"expected_sources >> (kNumRanks / 2) : 0));\n"
         b"        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
     )
     return edits.finish()
@@ -350,6 +375,11 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
 def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
     edits = SourceEdits(COMBINE_RECV, original)
     edits.add_protocol_includes()
+    edits.replace(
+        "decode_combine_geometry",
+        b"template <bool kOutputFP32, int kNumRanks, int kNumExperts, int kNumTopk,",
+        b"template <bool kOutputFP32, int kWireId, int kNumExperts, int kNumTopk,",
+    )
     edits.replace(
         "aot_cr_callable_signature",
         b"__global__ __vector__ void combine_reduce_epilogue_impl(\n",
@@ -364,20 +394,25 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
         b"static_cast<int>(sizeof(bfloat16_t))>\n",
     )
     edits.replace(
-        "compact_pa_check_original_route",
-        b"            const auto dst_rank_idx = expert_idx / (kNumExperts / "
-        b"kNumRanks);\n",
-        b"            const auto dst_rank_idx = expert_idx / (kNumExperts / "
-        b"kNumRanks);\n"
-        b"            if constexpr (kPaDeviceReturn) {\n"
-        b"                if (dst_rank_idx < kNumRanks / 2 || dst_rank_idx >= "
-        b"kNumRanks) {\n"
-        b"                    "
-        b"record_error_and_trap(layout::DeviceContext::get_error_status(*device_context),\n"
-        b"                        layout::kInvalidCommMetadata);\n"
-        b"                    return;\n"
-        b"                }\n"
-        b"            }\n",
+        "logical_expert_count",
+        b"kNumExperts % kNumRanks == 0",
+        b"kNumExperts % afd::FfnCount<kWireId>() == 0",
+    )
+    edits.replace(
+        "logical_expert_for_rank_dedup",
+        b"            if (expert_idx < 0)\n"
+        b"                continue;\n"
+        b"            const auto dst_rank_idx = expert_idx / "
+        b"(kNumExperts / kNumRanks);\n",
+        b"""            if (expert_idx == -1)
+                continue;
+            if (expert_idx < 0 or expert_idx >= kNumExperts) {
+                record_error_and_trap(layout::DeviceContext::get_error_status(*device_context),
+                    layout::kInvalidCommMetadata);
+                return;
+            }
+            const auto dst_rank_idx = expert_idx / (kNumExperts / afd::FfnCount<kWireId>());
+""",  # noqa: E501
     )
     edits.replace(
         "compact_pa_cr_address",
@@ -386,13 +421,12 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
         b"kNumTopk + slot_idx];\n"
         b"                slot_group_idx = expert_idx / (kNumExperts / kNumRanks);\n"
         b"            }\n",
-        b"            if constexpr (kPaDeviceReturn or kNumRanks < kNumTopk) {\n"
-        b"                const auto expert_idx = combined_topk_idx[token_idx * "
-        b"kNumTopk + slot_idx];\n"
-        b"                slot_group_idx = expert_idx / (kNumExperts / kNumRanks);\n"
-        b"                if constexpr (kPaDeviceReturn)\n"
-        b"                    slot_group_idx -= kNumRanks / 2;\n"
-        b"            }\n",
+        b"""            if constexpr (kPaDeviceReturn ? afd::FfnCount<kWireId>() <= kNumTopk : kNumRanks < kNumTopk) {
+                const auto expert_idx = combined_topk_idx[token_idx * kNumTopk + slot_idx];
+                slot_group_idx = expert_idx / (kNumExperts / afd::FfnCount<kWireId>());
+                if constexpr (!kPaDeviceReturn) slot_group_idx += afd::FfnStart<kWireId>();
+            }
+""",  # noqa: E501
     )
     edits.replace(
         "receiver_completion_arguments",
@@ -406,7 +440,8 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
         b"    const int rank_idx,\n"
         b"    const int num_combined_tokens,\n"
         b"    const uint32_t expected_f_mask,\n"
-        b"    const uint64_t generation) {\n",
+        b"    const uint64_t generation) {\n"
+        b"    constexpr int kNumRanks = AfdNativeCapacity::RankSpan(kWireId);\n",
     )
     edits.replace(
         "wait_for_selected_f_generations",
@@ -418,11 +453,11 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
         b"layout::EPSignals*>(workspace)->barrier_signals, *device_context, "
         b"vec_core_idx, rank_idx);\n",
         b"""    (void)workspace;
-    EP_STATIC_ASSERT(kNumRanks == afd::kAfdMinPhysicalRanks or kNumRanks == afd::kAfdMaxPhysicalRanks);
+    EP_STATIC_ASSERT(AfdNativeCapacity::ValidWorld(kWireId));
     EP_STATIC_ASSERT(not kDoBarrier);
-    EP_DEVICE_ASSERT(rank_idx >= 0 and rank_idx < kNumRanks / 2);
+    EP_DEVICE_ASSERT(rank_idx >= 0 and rank_idx < afd::FfnStart<kWireId>());
     EP_DEVICE_ASSERT(return_control != nullptr and generation != 0);
-    EP_DEVICE_ASSERT((expected_f_mask >> (kNumRanks / 2)) == 0);
+    EP_DEVICE_ASSERT((expected_f_mask >> afd::FfnCount<kWireId>()) == 0);
     if (expected_f_mask != 0) {
         // For DA every consumer checks all selected F before reading any row.
         // Core zero participates even with zero tokens. PA has a separate ledger.
@@ -431,9 +466,9 @@ def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
             const auto error_status = layout::DeviceContext::get_error_status(*device_context);
             comm::scalar::timeout_while<kNumTimeoutCycles>([&](const bool&) __aicore__ {
                 #pragma unroll
-                for (int relative_f = 0; relative_f < kNumRanks / 2; ++relative_f) {
+                for (int relative_f = 0; relative_f < afd::FfnCount<kWireId>(); ++relative_f) {
                     const uint32_t bit = 1u << relative_f;
-                    const auto* done = &return_control->source[relative_f].generation;
+                    const auto* done = &return_control->source[relative_f % 4].sector[relative_f / 4].generation;
                     if ((remaining & bit) != 0 and
                         AscendC::ReadGmByPassDCache(const_cast<__gm__ uint64_t*>(done)) == generation)
                         remaining &= ~bit;

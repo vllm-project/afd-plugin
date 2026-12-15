@@ -4,6 +4,11 @@
 #include "aclnn_afd_async_dispatch_send_v2.h"
 #include "aclnnInner_afd_async_dispatch_send_v2.h"
 
+// The public op signatures did not change. Mark the matching V2 provider so
+// a wheel cannot silently send logical expert IDs to a physical-ID kernel.
+extern "C" __attribute__((visibility("default"))) void AfdCamV2LogicalExpertsAbi1() {}
+extern "C" __attribute__((visibility("default"))) void AfdCamV2RoleTableAbi2() {}
+
 aclnnStatus aclnnAfdAsyncDispatchSendV2GetWorkspaceSize(
     const aclTensor* x, const aclTensor* sf, const aclTensor* topkIdx, const aclTensor* topkWeights,
     const aclTensor* recvBuffer, const aclTensor* nativeWorkspace, const aclTensor* deviceContext,

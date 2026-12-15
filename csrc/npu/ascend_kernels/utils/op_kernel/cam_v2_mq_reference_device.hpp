@@ -16,16 +16,16 @@ using namespace __cce_simt;
 // Flag large counts for exact admission. Even if every input row flags,
 // neither a per-thread sum nor the warp reduction can overflow int32.
 constexpr int kCheckDaCapacity = 1 << 16;
-static_assert(kCheckDaCapacity <= INT32_MAX / kMaxRows);
-static_assert(kMaxLanes < 32);
-static_assert((2 * kMaxLanes + 2) * sizeof(uint32_t) <= sizeof(MqScheduleOutput::entries));
+static_assert(kCheckDaCapacity <= INT32_MAX / (kMaxSources * kMaxRows));
+static_assert(kMaxLanes <= 64);
+static_assert((2 * kMaxLanes + 4) * sizeof(uint32_t) <= sizeof(MqScheduleOutput::entries));
 
 // Emit selected rows in the original (window, expert) order. The scalar
 // side checks the selected extent and publishes count only after this warp.
 template <uint32_t Sources>
 __simt_vf__ __aicore__ __launch_bounds__(32) void pack_departures(
     __gm__ MqScheduleInput* rows, __gm__ MqGmmInput* entries,
-    uint32_t count, uint32_t selected, uint64_t layer, uint32_t phase)
+    uint32_t count, uint32_t selected_lo, uint32_t selected_hi, uint64_t layer, uint32_t phase)
 {
     const int tid = static_cast<int>(threadIdx.x);
     int offset = 0;
@@ -33,7 +33,8 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void pack_departures(
         const uint32_t i = start + tid;
         uint32_t lane = 0;
         if (i < count) lane = static_cast<uint32_t>(asc_ldcg(&rows[i].instance_id)) - 1;
-        const bool keep = i < count && (selected & (1U << lane));
+        const uint32_t word = lane < 32 ? selected_lo : selected_hi;
+        const bool keep = i < count && (word & (1U << (lane % 32)));
         const int prefix = deep_ep::simt::warp_inclusive_sum(keep ? 1 : 0, tid);
         if (keep) {
             auto* dest = reinterpret_cast<__gm__ uint64_t*>(&entries[offset + prefix - 1]);
@@ -60,15 +61,16 @@ __aicore__ inline void complete_scheduler_warp()
 
 // The unused output entries are private until count is published. One
 // interval per lane suffices because records must be strictly ordered.
-template <uint32_t Sources, uint32_t Experts>
+template <uint32_t Sources, uint32_t Experts, class Input>
 __simt_vf__ __aicore__ __launch_bounds__(32) void verify_schedule_rows(
-    __gm__ PollOutput* poll, uint32_t count, uint32_t slots, __gm__ uint32_t* index)
+    __gm__ Input* poll, uint32_t count, uint32_t slots, __gm__ uint32_t* index)
 {
     constexpr uint32_t lanes = Sources * (1 + kDaSlots);
     const int tid = static_cast<int>(threadIdx.x);
     auto* rows = poll->rows;
     int errors = 0;
-    int mask = 0;
+    // A fully populated word is valid. Keep validation separate from both halves.
+    uint32_t lo = 0, hi = 0;
     int da_rows = 0;
     for (uint32_t i = tid; i < count; i += 32) {
         const uint64_t id = asc_ldcg(&rows[i].instance_id);
@@ -91,7 +93,8 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void verify_schedule_rows(
             const uint64_t prev = asc_ldcg(&rows[i - 1].instance_id);
             if (prev > id || (prev == id && asc_ldcg(&rows[i - 1].expert_id) >= e)) ++errors;
         }
-        mask |= 1 << lane;
+        if (lane < 32) lo |= 1U << lane;
+        else hi |= 1U << (lane - 32);
         // An out-of-policy count disables the shortcut. Keep the exact
         // capacity calculation for such rows and any tightly sized case.
         if (lane >= Sources) {
@@ -110,30 +113,39 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void verify_schedule_rows(
     }
     const int summed = deep_ep::simt::warp_inclusive_sum(da_rows, tid);
     #pragma unroll
-    for (int step = 1; step < 32; step *= 2) mask |= deep_ep::simt::exchange(mask, tid ^ step);
+    for (int step = 1; step < 32; step *= 2) {
+        lo |= deep_ep::simt::exchange(lo, tid ^ step);
+        if constexpr (lanes > 32) hi |= deep_ep::simt::exchange(hi, tid ^ step);
+    }
     if (tid == 31) {
-        asc_stcg(index + lanes * 2, invalid ? 0xffffffffU : static_cast<uint32_t>(mask));
+        asc_stcg(index + lanes * 2, lo);
+        asc_stcg(index + lanes * 2 + 2, hi);
+        asc_stcg(index + lanes * 2 + 3, static_cast<uint32_t>(invalid));
         asc_stcg(index + lanes * 2 + 1, static_cast<uint32_t>(summed));
     }
     asc_threadfence();
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 class ReferenceScheduler {
+    using Storage = ScheduleStorage<Ranks / 2, Spec::kFfn>;
+    using Input = typename Storage::Input;
+    using Output = typename Storage::Output;
     static constexpr uint32_t Sources = Ranks / 2;
-    static constexpr uint32_t Experts = 512 / Ranks;
+    static constexpr uint32_t Experts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
+    static_assert(2 * Sources * Experts <= Output::capacity);
     static constexpr uint32_t Lanes = (1 + kDaSlots) * Sources;
 
 public:
-    __aicore__ inline void run(__gm__ PollOutput* poll, GM_ADDR pa_workspace,
-        GM_ADDR da_workspace, __gm__ MqScheduleOutput* output, __gm__ uint64_t* pick,
+    __aicore__ inline void run(__gm__ Input* poll, GM_ADDR pa_workspace,
+        GM_ADDR da_workspace, __gm__ Output* output, __gm__ uint64_t* pick,
         const PollArgs& cfg)
     {
         ac::WriteGmByPassDCache(&output->count, uint64_t{0});
         auto* snapshot = poll->snapshot;
         int64_t status = kBadSnapshot;
         SelectedWindow result{};
-        uint32_t selected = 0;
+        uint64_t selected = 0;
         bool da = false;
         const uint32_t slots = ac::ReadGmByPassDCache(snapshot + 9);
         const uint32_t count = ac::ReadGmByPassDCache(&poll->count);
@@ -141,7 +153,7 @@ public:
             ac::ReadGmByPassDCache(snapshot) == kPollMagic &&
             ac::ReadGmByPassDCache(snapshot + 1) == kPollAbi &&
             !ac::ReadGmByPassDCache(snapshot + 3) &&
-            slots <= kDaSlots && count <= kMaxRows && index(poll, count, slots, output)) {
+            slots <= kDaSlots && count <= Input::capacity && index(poll, count, slots, output)) {
             status = kIdle;
             if (cfg.da_mask) {
                 da = true;
@@ -155,7 +167,7 @@ public:
         if (status == kPicked) {
             // A snapshot may be replayed with a narrower caller mask. Validate
             // physical lanes (including the DA slot) before publishing anything.
-            const uint32_t permitted = da ? cfg.da_mask << Sources : cfg.pa_mask;
+            const uint64_t permitted = da ? cfg.da_mask << Sources : cfg.pa_mask;
             const uint64_t chosen = result.state == ContinuePa ? result.member_mask : selected;
             if ((chosen & ~static_cast<uint64_t>(permitted)) || result.model_layer >= cfg.layers) {
                 write_pick(pick, {}, false, kBadSnapshot);
@@ -163,15 +175,16 @@ public:
             }
             uint64_t out_count = 0;
             for (uint32_t lane = 0; lane < Lanes; ++lane) {
-                if (selected & (1U << lane)) out_count += end_[lane] - start_[lane];
+                if (selected & (uint64_t{1} << lane)) out_count += end_[lane] - start_[lane];
             }
-            if (out_count > kMaxDepartures) {
+            if (out_count > Output::capacity) {
                 write_pick(pick, {}, false, kBadSnapshot);
                 return;
             }
             if (out_count != 0) {
                 asc_vf_call<pack_departures<Sources>>(dim3(32, 1, 1), poll->rows, output->entries,
-                    count, selected, result.model_layer, da ? 2U : 1U);
+                    count, static_cast<uint32_t>(selected), static_cast<uint32_t>(selected >> 32),
+                    result.model_layer, da ? 2U : 1U);
                 complete_scheduler_warp();
             }
             handoff_fence();
@@ -187,7 +200,7 @@ public:
             #pragma unroll
             for (uint32_t i = 0; i < Ranks; ++i) {
                 const auto lane = lane_base + i;
-                const uint64_t generation = lane < Lanes && (selected & (1U << lane))
+                const uint64_t generation = lane < Lanes && (selected & (uint64_t{1} << lane))
                     ? ac::ReadGmByPassDCache(&poll->observations[lane].generation) : 0;
                 ac::WriteGmByPassDCache(&handoff->selected.members[i], generation);
             }
@@ -199,18 +212,20 @@ public:
     }
 
 private:
-    __aicore__ inline bool index(__gm__ PollOutput* poll, uint32_t count, uint32_t slots,
-        __gm__ MqScheduleOutput* output)
+    __aicore__ inline bool index(__gm__ Input* poll, uint32_t count, uint32_t slots,
+        __gm__ Output* output)
     {
         if (count == 0) return true;
         auto* scratch = reinterpret_cast<__gm__ uint32_t*>(output->entries);
-        asc_vf_call<verify_schedule_rows<Sources, Experts>>(dim3(32, 1, 1), poll, count, slots, scratch);
+        asc_vf_call<verify_schedule_rows<Sources, Experts, Input>>(dim3(32, 1, 1), poll, count, slots, scratch);
         complete_scheduler_warp();
-        const auto active = ac::ReadGmByPassDCache(scratch + Lanes * 2);
-        if (active == 0xffffffffU) return false;
+        if (ac::ReadGmByPassDCache(scratch + Lanes * 2 + 3)) return false;
+        uint64_t active = ac::ReadGmByPassDCache(scratch + Lanes * 2);
+        if constexpr (Lanes > 32)
+            active |= static_cast<uint64_t>(ac::ReadGmByPassDCache(scratch + Lanes * 2 + 2)) << 32;
         da_rows_ = ac::ReadGmByPassDCache(scratch + Lanes * 2 + 1);
         for (uint32_t lane = 0; lane < Lanes; ++lane) {
-            if (!(active & (1U << lane))) continue;
+            if (!(active & (uint64_t{1} << lane))) continue;
             start_[lane] = ac::ReadGmByPassDCache(scratch + 2 * lane);
             end_[lane] = ac::ReadGmByPassDCache(scratch + 2 * lane + 1);
         }
@@ -222,14 +237,15 @@ private:
         return da ? lane - (1 + base) * Sources : lane;
     }
 
-    __aicore__ inline bool ready(__gm__ PollOutput* poll, uint32_t lane) const
+    __aicore__ inline bool ready(__gm__ Input* poll, uint32_t lane) const
     {
         return ac::ReadGmByPassDCache(&poll->observations[lane].generation) &&
-            (end_[lane] || (ac::ReadGmByPassDCache(poll->snapshot + 8) & (1U << lane)));
+            (end_[lane] || (ac::ReadGmByPassDCache(poll->snapshot +
+                (lane < 32 ? kLowControls : kHighControls)) & (1U << (lane % 32))));
     }
 
-    __aicore__ static inline void add(__gm__ PollOutput* poll, uint32_t lane,
-        bool da, SelectedWindow& result, uint32_t& selected)
+    __aicore__ static inline void add(__gm__ Input* poll, uint32_t lane,
+        bool da, SelectedWindow& result, uint64_t& selected)
     {
         auto* obs = poll->observations + lane;
         const auto generation = ac::ReadGmByPassDCache(&obs->generation);
@@ -237,11 +253,31 @@ private:
         result.generation = result.generation < generation ? generation : result.generation;
         result.model_layer = ac::ReadGmByPassDCache(&obs->model_layer);
         result.member_mask |= uint64_t{1} << member;
-        selected |= 1U << lane;
+        selected |= uint64_t{1} << lane;
     }
 
-    __aicore__ inline int64_t select_pa(__gm__ PollOutput* poll, GM_ADDR workspace,
-        SelectedWindow& result, uint32_t& selected)
+    // One lane per TP member. Never combine layers, generations, slots
+    // or PA rounds to satisfy the readiness of a single Attention DP.
+    __aicore__ inline bool group_ready(__gm__ Input* poll, uint32_t first, uint32_t width, bool pa) const
+    {
+        if (!ready(poll, first)) return false;
+        auto* head = poll->observations + first;
+        for (uint32_t i = 1; i < width; ++i) {
+            auto* lane = head + i;
+            if (!ready(poll, first + i) ||
+                ac::ReadGmByPassDCache(&lane->generation) != ac::ReadGmByPassDCache(&head->generation) ||
+                ac::ReadGmByPassDCache(&lane->model_layer) != ac::ReadGmByPassDCache(&head->model_layer))
+                return false;
+            if (pa && (ac::ReadGmByPassDCache(&lane->pa_base) != ac::ReadGmByPassDCache(&head->pa_base) ||
+                ac::ReadGmByPassDCache(&lane->pa_round) != ac::ReadGmByPassDCache(&head->pa_round) ||
+                ac::ReadGmByPassDCache(&lane->pa_quantum) != ac::ReadGmByPassDCache(&head->pa_quantum)))
+                return false;
+        }
+        return true;
+    }
+
+    __aicore__ inline int64_t select_pa(__gm__ Input* poll, GM_ADDR workspace,
+        SelectedWindow& result, uint64_t& selected)
     {
         const auto phase = ac::ReadGmByPassDCache(&deep_ep::afd::ffn_active(workspace)->phase);
         if (ac::ReadGmByPassDCache(poll->snapshot + 6)) {
@@ -260,6 +296,24 @@ private:
         const auto mask = ac::ReadGmByPassDCache(poll->snapshot + 4);
         const bool independent = ac::ReadGmByPassDCache(poll->snapshot + 5) != 0;
         if (!mask || mask >= (1U << Sources)) return kBadSnapshot;
+        const uint32_t width = deep_ep::afd::read_role_layout(workspace).dp_width;
+        if (width) {
+            if (width > Sources || !deep_ep::afd::CompleteDpGroups(mask, width)) return kBadSnapshot;
+            const auto prior = ac::ReadGmByPassDCache(&deep_ep::afd::ffn_active(workspace)->mask);
+            const auto groups = Sources / width;
+            uint32_t start = 0;
+            for (uint32_t g = 0; g < groups; ++g) {
+                if (prior & (1U << (g * width))) start = g + 1;
+            }
+            for (uint32_t offset = 0; offset < groups; ++offset) {
+                const auto first = ((start + offset) % groups) * width;
+                if (!(mask & (1U << first)) || !group_ready(poll, first, width, true)) continue;
+                for (uint32_t i = 0; i < width; ++i) add(poll, first + i, false, result, selected);
+                result.state = Approved;
+                return kPicked;
+            }
+            return kIdle;
+        }
         for (uint32_t lane = 0; lane < Sources; ++lane) {
             if (!(mask & (1U << lane))) continue;
             if (!ready(poll, lane)) {
@@ -276,8 +330,8 @@ private:
         return selected ? kPicked : kIdle;
     }
 
-    __aicore__ inline int64_t select_da(__gm__ PollOutput* poll, uint32_t capacity, uint32_t slots,
-        GM_ADDR workspace, SelectedWindow& result, uint32_t& selected)
+    __aicore__ inline int64_t select_da(__gm__ Input* poll, uint32_t capacity, uint32_t slots,
+        GM_ADDR workspace, SelectedWindow& result, uint64_t& selected)
     {
         const auto phase = ac::ReadGmByPassDCache(&deep_ep::afd::ffn_active(workspace)->phase);
         if (phase != deep_ep::afd::kAfdFfnEmpty && phase != deep_ep::afd::kAfdFfnRetired) return kIdle;
@@ -288,36 +342,47 @@ private:
         // subset fits. Tight capacities keep the exact ordered admission.
         const bool fits = da_rows_ < kCheckDaCapacity &&
             da_rows_ + Experts * (kExpertAlignment - 1) <= capacity;
+        const auto role = deep_ep::afd::read_role_layout(workspace);
+        const uint32_t width = role.dp_width ? role.dp_width : 1;
+        if (width > Sources || !deep_ep::afd::CompleteDpGroups(role.source_mask, width)) return kBadSnapshot;
         uint32_t experts[Experts]{};
         uint32_t padded = 0;
         bool over_capacity = false;
         for (uint32_t offset = 0; offset < slots; ++offset) {
             const uint32_t slot = (old_slot + 1 + offset) % slots;
             if (selected && slots != 2) break;
-            for (uint32_t source = 0; source < Sources; ++source) {
+            for (uint32_t source = 0; source + width <= Sources; source += width) {
                 const uint32_t lane = (slot + 1) * Sources + source;
-                if (!ready(poll, lane) || (selected &&
+                if (!group_ready(poll, lane, width, false) || (selected &&
                     ac::ReadGmByPassDCache(&poll->observations[lane].model_layer) != result.model_layer)) continue;
                 if (!fits) {
-                    uint32_t extra = 0;
-                    for (uint32_t i = start_[lane]; i < end_[lane]; ++i) {
-                        auto* row = poll->rows + i;
-                        const auto e = ac::ReadGmByPassDCache(&row->expert_id);
-                        const auto n = ac::ReadGmByPassDCache(&row->tokens);
-                        extra += align_rows(experts[e] + n) - align_rows(experts[e]);
+                    // Each lane's rows are contiguous. Account for repeated
+                    // experts across the DP exactly, then roll back the whole
+                    // group if it would overflow. No partial selection.
+                    uint32_t candidate = padded;
+                    for (uint32_t m = lane; m < lane + width; ++m) {
+                        for (uint32_t i = start_[m]; i < end_[m]; ++i) {
+                            auto* row = poll->rows + i;
+                            const auto e = ac::ReadGmByPassDCache(&row->expert_id);
+                            const auto n = ac::ReadGmByPassDCache(&row->tokens);
+                            candidate += align_rows(experts[e] + n) - align_rows(experts[e]);
+                            experts[e] += n;
+                        }
                     }
-                    if (padded + extra > capacity) {
+                    if (candidate > capacity) {
+                        for (uint32_t m = lane; m < lane + width; ++m) {
+                            for (uint32_t i = start_[m]; i < end_[m]; ++i) {
+                                auto* row = poll->rows + i;
+                                experts[ac::ReadGmByPassDCache(&row->expert_id)] -= ac::ReadGmByPassDCache(&row->tokens);
+                            }
+                        }
                         over_capacity = true;
                         continue;
                     }
-                    for (uint32_t i = start_[lane]; i < end_[lane]; ++i) {
-                        auto* row = poll->rows + i;
-                        experts[ac::ReadGmByPassDCache(&row->expert_id)] += ac::ReadGmByPassDCache(&row->tokens);
-                    }
-                    padded += extra;
+                    padded = candidate;
                 }
                 result.da_base_slot = slots == 2 ? 0 : slot;
-                add(poll, lane, true, result, selected);
+                for (uint32_t i = 0; i < width; ++i) add(poll, lane + i, true, result, selected);
             }
         }
         result.state = Approved;

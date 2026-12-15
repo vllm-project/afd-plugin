@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 import cam_v2_route_oracle as oracle
-from native_afd_dispatch_round import emit, import_extension
+from native_afd_dispatch_round import emit, experts_on_ffn, import_extension
 
 HIDDEN = 4096
 TOPK = 6
@@ -102,10 +102,10 @@ def source_inputs(torch, device, rank, rows, seed, ranks=None):
     token = torch.arange(rows, dtype=torch.int32, device=device)
     feature = torch.arange(HIDDEN, dtype=torch.int32, device=device)
     x = ((token[:, None] + 3 * rank + 13 * seed) % 31 + 1 + feature % 5).bfloat16()
-    topk = (256 + torch.arange(TOPK, dtype=torch.int64, device=device)).repeat(rows, 1)
+    topk = torch.arange(TOPK, dtype=torch.int64, device=device).repeat(rows, 1)
     if ranks is not None:
         # Cover every return stripe without changing the exact one-F sum.
-        topk += (token[:, None] % (ranks // 2)) * (512 // ranks)
+        topk += (token[:, None] % (ranks // 2)) * experts_on_ffn(ranks)
     weights = torch.ones((rows, TOPK), dtype=torch.float32, device=device)
     return x, topk, weights
 
@@ -293,10 +293,10 @@ def materialize_and_send(
 ):
     ops = torch.ops.afd_async_op_lib
     rank_prefix = torch.zeros(ranks, dtype=torch.int32, device=device)
-    expert_prefix = torch.zeros(512 // ranks, dtype=torch.int32, device=device)
+    expert_prefix = torch.zeros(experts_on_ffn(ranks), dtype=torch.int32, device=device)
     direct = not pa and arena.get("test_direct_groups", False)
     groups = (
-        torch.full((512 // ranks,), -1, dtype=torch.int64, device=device)
+        torch.full((experts_on_ffn(ranks),), -1, dtype=torch.int64, device=device)
         if pa or direct
         else None
     )

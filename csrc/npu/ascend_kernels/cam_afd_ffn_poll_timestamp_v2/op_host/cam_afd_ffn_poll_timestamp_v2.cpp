@@ -15,15 +15,16 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, PollArgs& config)
     const auto* pa_mask = attrs->GetInt(1);
     const auto* da_mask = attrs->GetInt(2);
     const auto* model_layers = attrs->GetInt(3);
-    if (!physical_ranks || (*physical_ranks != 4 && *physical_ranks != 8) ||
-        !pa_mask || !da_mask || !model_layers || *model_layers < 1 || *model_layers > 64)
+    if (!physical_ranks || !AfdNativeCapacity::ValidWorld(*physical_ranks) ||
+        !pa_mask || !da_mask || !model_layers || *model_layers < 1 || *model_layers > AfdNativeCapacity::kMaxLayers)
         return false;
-    const auto sources = *physical_ranks / 2;
+    const auto sources = AfdNativeCapacity::SourceSlots(*physical_ranks);
     if (*pa_mask < 0 || *pa_mask >= (1LL << sources) ||
         *da_mask < 0 || *da_mask >= (1LL << (kDaSlots * sources)) ||
         (!*pa_mask && !*da_mask)) return false;
-    config = {static_cast<uint32_t>(*pa_mask), static_cast<uint32_t>(*da_mask),
-        static_cast<uint32_t>(*model_layers), static_cast<uint32_t>(*physical_ranks), 0};
+    config = {static_cast<uint32_t>(*pa_mask),
+        static_cast<uint32_t>(*model_layers), static_cast<uint32_t>(*physical_ranks), 0,
+        static_cast<uint64_t>(*da_mask)};
     return true;
 }
 
@@ -54,7 +55,7 @@ static ge::graphStatus Tiling(gert::TilingContext* context)
         !IsType(context->GetInputDesc(2), ge::DT_UINT8) ||
         !IsType(context->GetInputDesc(3), ge::DT_UINT8) ||
         !IsType(context->GetInputDesc(4), ge::DT_INT64) ||
-        !IsVector(context->GetOutputShape(0), kPollWords) ||
+        !IsVector(context->GetOutputShape(0), PollWords(cfg.ranks)) ||
         false) return ge::GRAPH_FAILED;
     auto* tiling = context->GetTilingData<PollArgs>();
     auto* workspace = context->GetWorkspaceSizes(1);
@@ -73,8 +74,10 @@ IMPL_OP_OPTILING(CamAfdFfnPollTimestampV2).Tiling(Tiling).TilingParse<CompileInf
 namespace ge {
 static graphStatus InferShape(gert::InferShapeContext* context)
 {
+    PollArgs cfg{};
+    if (!ReadConfig(context->GetAttrs(), cfg)) return GRAPH_FAILED;
     context->GetOutputShape(0)->SetDimNum(1);
-    context->GetOutputShape(0)->SetDim(0, kPollWords);
+    context->GetOutputShape(0)->SetDim(0, PollWords(cfg.ranks));
     return GRAPH_SUCCESS;
 }
 static graphStatus InferType(gert::InferDataTypeContext* context)

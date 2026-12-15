@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #pragma once
 
+#include "afd_native_capacity.h"
 #include <cstdint>
 
 namespace AfdNativeFfnPiecePlanConfig {
-constexpr int32_t kExperts = 512;
-constexpr int32_t kAlignment = 32;
+constexpr int32_t kAlignment = AfdNativeCapacity::kExpertRowsAlignment;
 constexpr int32_t kReturnControlBytes = 512;
 constexpr int32_t kResultWords = 6;
 enum ResultWord { kStatus, kGeneration, kPieceIndex, kFinalPiece, kValidRows, kPhysicalRows };

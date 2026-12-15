@@ -11,14 +11,20 @@ namespace afd {
 constexpr int kAfdMaxReturnSources = 4;
 constexpr std::size_t kAfdReturnAlignment = 128;
 
-struct alignas(kAfdReturnAlignment) AfdReturnSource {
+// Preserve the first four Done offsets. A separate 32-byte sector
+// within each 128-byte block holds each additional F completion.
+struct alignas(32) AfdReturnSector {
     std::uint64_t generation;
 };
 
-// One inbound return control plane per A. Sources are indexed by the
-// physical F rank minus the lower-half A rank count. The owner reserves
-// the same aligned offset in the symmetric UB_MEM arena on every rank
-// and initializes every generation to zero.
+struct alignas(kAfdReturnAlignment) AfdReturnSource {
+    AfdReturnSector sector[4];
+};
+static_assert(sizeof(AfdReturnSector) == 32);
+
+// Each A has one inbound control plane. FFN ordinal f is stored in
+// source[f % 4].sector[f / 4]. This preserves the first four offsets
+// and the size of the control plane. Every generation starts at zero.
 //
 // Each F publishes the transaction generation after its local AIVs have
 // completed their sends, including a zero-token contribution for a selected

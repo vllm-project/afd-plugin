@@ -16,9 +16,20 @@ extern "C" __global__ __aicore__ void cam_afd_ffn_reference_scheduler_v2(
     GET_TILING_DATA_WITH_STRUCT(CamV2MqTilingData, cfg, tiling);
     (void)workspace;
     AscendC::InitSocState();
-    auto* input = reinterpret_cast<__gm__ PollOutput*>(poll);
     auto* output = reinterpret_cast<__gm__ MqScheduleOutput*>(departures);
     auto* result = reinterpret_cast<__gm__ uint64_t*>(pick);
-    if (cfg.ranks == 4) ReferenceScheduler<4>{}.run(input, pa_workspace, da_workspace, output, result, cfg);
-    else ReferenceScheduler<8>{}.run(input, pa_workspace, da_workspace, output, result, cfg);
+    auto* role = cfg.pa_mask ? pa_workspace : da_workspace;
+    const auto experts = deep_ep::afd::read_role_layout(role).routed_experts;
+#define DISPATCH_LAYOUT(key, world, model, bf, fp) \
+    if (cfg.ranks == AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>::kLayoutId && (experts ? experts : AfdNativeCapacity::Flash::kExperts) == AfdNativeCapacity::model::kExperts) { \
+        using Storage = ScheduleStorage<AfdNativeCapacity::SourceSlots(world), AfdNativeCapacity::FfnRanks(world)>; \
+        auto* snapshot = reinterpret_cast<__gm__ Storage::Input*>(poll); \
+        auto* records = reinterpret_cast<__gm__ Storage::Output*>(departures); \
+        ReferenceScheduler<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>{}.run(snapshot, pa_workspace, da_workspace, records, result, cfg); \
+        return; \
+    }
+    CAM_V2_WIRE_SPECS(DISPATCH_LAYOUT)
+#undef DISPATCH_LAYOUT
+    AscendC::WriteGmByPassDCache(&output->count, uint64_t{0});
+    AscendC::WriteGmByPassDCache(result + kPickStatus, static_cast<uint64_t>(kBadSnapshot));
 }

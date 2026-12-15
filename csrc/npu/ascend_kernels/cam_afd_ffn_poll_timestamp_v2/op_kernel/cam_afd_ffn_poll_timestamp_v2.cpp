@@ -18,6 +18,16 @@ extern "C" __global__ __aicore__ void cam_afd_ffn_poll_timestamp_v2(
     AscendC::InitSocState();
     auto* latest = reinterpret_cast<__gm__ Observation*>(timestamps);
     auto* result = reinterpret_cast<__gm__ PollOutput*>(poll);
-    if (cfg.ranks == 4) poll_windows<4>(pa_control, pa_workspace, da_control, da_workspace, latest, result, cfg);
-    else poll_windows<8>(pa_control, pa_workspace, da_control, da_workspace, latest, result, cfg);
+    auto* role = cfg.pa_mask ? pa_workspace : da_workspace;
+    const auto experts = deep_ep::afd::read_role_layout(role).routed_experts;
+#define DISPATCH_LAYOUT(key, world, model, bf, fp) \
+    if (cfg.ranks == AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>::kLayoutId && (experts ? experts : AfdNativeCapacity::Flash::kExperts) == AfdNativeCapacity::model::kExperts) { \
+        using Storage = ScheduleStorage<AfdNativeCapacity::SourceSlots(world), AfdNativeCapacity::FfnRanks(world)>; \
+        auto* snapshot = reinterpret_cast<__gm__ Storage::Input*>(poll); \
+        poll_windows<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>(pa_control, pa_workspace, da_control, da_workspace, latest, snapshot, cfg); \
+        return; \
+    }
+    CAM_V2_WIRE_SPECS(DISPATCH_LAYOUT)
+#undef DISPATCH_LAYOUT
+    AscendC::WriteGmByPassDCache(result->snapshot + 2, 0U);
 }

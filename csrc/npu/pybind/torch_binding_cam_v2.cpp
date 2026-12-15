@@ -51,9 +51,10 @@ using deep_ep::afd::kAfdPlanFrozenPa;
 using deep_ep::afd::kAfdUseFrozenDa;
 using deep_ep::afd::kAfdUseFrozenSources;
 
-bool valid_piece_rows(int64_t ranks, int64_t rows)
+bool valid_piece_rows(int64_t ranks, int64_t rows,
+    AfdNativeCapacity::Geometry model = AfdNativeCapacity::kFlash)
 {
-    const int64_t padded = ranks / 2 * kMaxTokensPerRank * kTopK + kExperts / ranks * (kExpertAlignment - 1);
+    const int64_t padded = AfdNativeCapacity::SourceSlots(ranks) * kMaxTokensPerRank * model.topK + model.LocalExperts(ranks) * (kExpertAlignment - 1);
     const auto max_aligned = (padded + kExpertAlignment - 1) / kExpertAlignment * kExpertAlignment;
     return rows > 0 && rows <= max_aligned && rows % kExpertAlignment == 0;
 }
@@ -107,8 +108,14 @@ DispatchRecvOutputs dispatch_recv_impl(
     int64_t physical_ranks, int64_t rank, int64_t rows, bool fp8, int64_t expected_sources, int64_t generation,
     const at::Tensor* group_list = nullptr)
 {
-    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    TORCH_CHECK(rank >= physical_ranks / 2 && rank < physical_ranks, "Expected an FFN rank");
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    TORCH_CHECK(rank >= AfdNativeCapacity::SourceSlots(physical_ranks) && rank < AfdNativeCapacity::RankSpan(physical_ranks), "Expected an FFN rank");
+    const auto model = AfdNativeCapacity::PrefixGeometry(expert_prefix.numel(), physical_ranks);
+    TORCH_CHECK(rank_prefix.dim() == 1 &&
+        rank_prefix.numel() == AfdNativeCapacity::PrefixSlots(physical_ranks), "Invalid CAM V2 source prefix");
+    TORCH_CHECK(AfdNativeCapacity::WireKey(physical_ranks, model.index) &&
+        expert_prefix.numel() == model.LocalExperts(physical_ranks),
+        "Unsupported CAM V2 local expert count");
     const auto device = recv_buffer.device();
     TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1, "Expected an NPU receive buffer");
     for (const auto* input : {&recv_buffer, &native_workspace, &rank_prefix, &expert_prefix, &device_context, &control}) {
@@ -125,31 +132,32 @@ DispatchRecvOutputs dispatch_recv_impl(
         TORCH_CHECK(at::get_overlap_status(native_workspace, *input) == at::MemOverlapStatus::No,
             "Native DR workspace must be disjoint from read-only inputs");
     }
-    const int64_t dedup_capacity = physical_ranks / 2 * kMaxTokensPerRank;
-    const int64_t raw_capacity = dedup_capacity * kTopK;
-    const int64_t padded_capacity = raw_capacity + kExperts / physical_ranks * (kExpertAlignment - 1);
+    const int64_t dedup_capacity = AfdNativeCapacity::SourceSlots(physical_ranks) * kMaxTokensPerRank;
+    const int64_t raw_capacity = dedup_capacity * model.topK;
+    const int64_t padded_capacity = raw_capacity + model.LocalExperts(physical_ranks) * (kExpertAlignment - 1);
     const bool autoPlanPa = expected_sources == kAfdPlanFrozenPa;
     const bool bounded = expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenDa || autoPlanPa;
     const bool frozen = expected_sources == kAfdUseFrozenSources || bounded;
     TORCH_CHECK(frozen ? generation == 0 :
-        (expected_sources >= 0 && expected_sources < (1LL << (physical_ranks / 2)) &&
+        (expected_sources >= 0 && expected_sources < (1LL << (AfdNativeCapacity::SourceSlots(physical_ranks))) &&
             (generation != 0 || expected_sources == 0)), "Invalid DR generation or expected source mask");
     const bool paInput = (expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
-        (recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8) ||
-         (autoPlanPa && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, true, fp8)));
+        (recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8, model) ||
+         (autoPlanPa && deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, true, fp8, model)));
     const bool compactDa = expected_sources == kAfdUseFrozenDa &&
-        deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, false, fp8);
+        deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, false, false, fp8, model);
     TORCH_CHECK(!autoPlanPa || (paInput && group_list != nullptr),
         "Device PA DR requires the F input window and a group list");
     if (!paInput && !compactDa) {
+        TORCH_CHECK(!model.index, "This transport shape requires compact role windows");
         check_dispatch_window(recv_buffer, physical_ranks, fp8, generation == 0 && expected_sources == 0);
     }
-    TORCH_CHECK(bounded ? valid_piece_rows(physical_ranks, rows) : rows >= padded_capacity,
+    TORCH_CHECK(bounded ? valid_piece_rows(physical_ranks, rows, model) : rows >= padded_capacity,
         "Invalid output capacity for the selected Native DR mode");
     if (group_list != nullptr) {
         TORCH_CHECK(bounded && group_list->device() == device &&
             group_list->scalar_type() == at::kLong &&
-            group_list->is_contiguous() && group_list->dim() == 1 && group_list->numel() == kExperts / physical_ranks &&
+            group_list->is_contiguous() && group_list->dim() == 1 && group_list->numel() == model.LocalExperts(physical_ranks) &&
             reinterpret_cast<uintptr_t>(group_list->data_ptr()) % kExpertAlignment == 0,
             "Expected a contiguous int64 GMM group list on the receive device");
         for (const auto* input : {&recv_buffer, &native_workspace, &rank_prefix, &expert_prefix, &device_context, &control}) {
@@ -159,10 +167,10 @@ DispatchRecvOutputs dispatch_recv_impl(
     }
     const c10_npu::NPUGuard device_guard(device);
     const auto options = recv_buffer.options();
-    auto recv_x = at::empty({rows, kHidden}, options.dtype(fp8 ? at::kFloat8_e4m3fn : at::kBFloat16));
-    auto recv_sf = at::empty({fp8 ? rows : 1, fp8 ? kFp8ScalePacks : 1}, options.dtype(at::kShort));
+    auto recv_x = at::empty({rows, model.hidden}, options.dtype(fp8 ? at::kFloat8_e4m3fn : at::kBFloat16));
+    auto recv_sf = at::empty({fp8 ? rows : 1, fp8 ? model.scalePairs : 1}, options.dtype(at::kShort));
     auto recv_weights = at::empty({rows}, options.dtype(at::kFloat));
-    auto recv_metadata = at::empty({dedup_capacity, kTopK + 2}, options.dtype(at::kInt));
+    auto recv_metadata = at::empty({dedup_capacity, model.topK + 2}, options.dtype(at::kInt));
     const int64_t fp8_flag = fp8;
     const OwnerByteView inbox{recv_buffer}, scratch{native_workspace}, context_view{device_context}, control_view{control};
     const auto groups = group_list ? std::optional<at::Tensor>(*group_list) : std::nullopt;
@@ -253,11 +261,11 @@ at::Tensor ffn_poll(const at::Tensor& control, int64_t physical_ranks)
 
 void validate_mq_config(int64_t physical_ranks, int64_t pa_mask, int64_t da_mask, int64_t layers)
 {
-    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    const auto sources = physical_ranks / 2;
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    const auto sources = AfdNativeCapacity::SourceSlots(physical_ranks);
     TORCH_CHECK(pa_mask >= 0 && pa_mask < (1LL << sources) && da_mask >= 0 &&
         da_mask < (1LL << (::cam_v2::kDaSlots * sources)) && (pa_mask || da_mask) &&
-        layers > 0 && layers <= 64, "Invalid CAM V2 MQ scheduler configuration");
+        layers > 0 && layers <= AfdNativeCapacity::kMaxLayers, "Invalid CAM V2 MQ scheduler configuration");
 }
 
 void validate_mq_words(const at::Tensor& words, const at::Device& device, int64_t extent)
@@ -279,7 +287,7 @@ at::Tensor ffn_poll_timestamp(const at::Tensor& pa_control, const at::Tensor& pa
         pa_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
         da_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes, "Invalid CAM V2 Poll owner views");
     const c10_npu::NPUGuard guard(device);
-    auto poll = at::empty({::cam_v2::kPollWords}, timestamps.options());
+    auto poll = at::empty({::cam_v2::PollWords(physical_ranks)}, timestamps.options());
     const OwnerByteView pa_control_view{pa_control}, pa_workspace_view{pa_workspace};
     const OwnerByteView da_control_view{da_control}, da_workspace_view{da_workspace};
     EXEC_NPU_CMD(aclnnCamAfdFfnPollTimestampV2, pa_control_view, pa_workspace_view,
@@ -294,12 +302,12 @@ std::tuple<at::Tensor, at::Tensor> ffn_reference_scheduler(const at::Tensor& pa_
     validate_mq_config(physical_ranks, pa_mask, da_mask, layers);
     const auto device = pa_workspace.device();
     check_owner_views(device, {&pa_workspace, &da_workspace});
-    validate_mq_words(poll, device, ::cam_v2::kPollWords);
+    validate_mq_words(poll, device, ::cam_v2::PollWords(physical_ranks));
     TORCH_CHECK(pa_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
         da_workspace.numel() == deep_ep::afd::kAfdFfnWorkspaceBytes &&
         (!da_mask || da_capacity > 0) && da_capacity <= INT32_MAX, "Invalid CAM V2 Scheduler owner views");
     const c10_npu::NPUGuard guard(device);
-    auto departures = at::empty({::cam_v2::kDepartureWords}, poll.options());
+    auto departures = at::empty({::cam_v2::DepartureWords(physical_ranks)}, poll.options());
     auto pick = at::empty({::cam_v2::kPickWords}, poll.options());
     const OwnerByteView pa_view{pa_workspace}, da_view{da_workspace};
     EXEC_NPU_CMD(aclnnCamAfdFfnReferenceSchedulerV2, pa_view, da_view, poll, physical_ranks,
@@ -313,9 +321,9 @@ at::Tensor ffn_scheduler_impl(const at::Tensor& control, const at::Tensor& nativ
 {
     using deep_ep::afd::kAfdFfnWorkspaceBytes;
     TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    const auto sources = physical_ranks / 2;
+    const auto sources = AfdNativeCapacity::SourceSlots(physical_ranks);
     const auto mask_width = da_rows > 0 ? deep_ep::afd::kAfdPaWindowLimit * sources : sources;
-    TORCH_CHECK(rank >= sources && rank < physical_ranks &&
+    TORCH_CHECK(rank >= sources && rank < AfdNativeCapacity::RankSpan(physical_ranks) &&
         expected_sources > 0 && expected_sources < (1LL << mask_width), "Invalid F rank or A source mask");
     const auto device = control.device();
     check_owner_views(device, {&control, &native_workspace});
@@ -372,7 +380,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> ffn_piece_plan(const at::Tensor& 
     int64_t physical_ranks, int64_t rank, int64_t qalloc)
 {
     TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    TORCH_CHECK(rank >= physical_ranks / 2 && rank < physical_ranks && valid_piece_rows(physical_ranks, qalloc),
+    TORCH_CHECK(rank >= AfdNativeCapacity::SourceSlots(physical_ranks) && rank < AfdNativeCapacity::RankSpan(physical_ranks) && valid_piece_rows(physical_ranks, qalloc),
         "Invalid F rank or Native slice capacity");
     const auto device = buffer.device();
     check_owner_views(device, {&buffer, &native_workspace, &control, &return_control});
@@ -389,7 +397,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> ffn_piece_plan(const at::Tensor& 
         "Invalid Native planning workspace or control extent");
     const c10_npu::NPUGuard guard(device);
     auto rank_prefix = at::empty({physical_ranks}, buffer.options().dtype(at::kInt));
-    auto expert_prefix = at::empty({kExperts / physical_ranks}, buffer.options().dtype(at::kInt));
+    auto expert_prefix = at::empty({AfdNativeCapacity::kFlash.LocalExperts(physical_ranks)}, buffer.options().dtype(at::kInt));
     constexpr int64_t kPlanWords = 6;
     auto plan = at::empty({kPlanWords}, buffer.options().dtype(at::kLong));
     const OwnerByteView inbox{buffer}, scratch{native_workspace}, ready{control}, done{return_control};
@@ -404,6 +412,8 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
     const at::Tensor& control, int64_t physical_ranks, int64_t rank, int64_t num_tokens, int64_t generation,
     const at::Tensor* credit, std::optional<int64_t> model_layer = std::nullopt, int64_t pa_round_tokens = 0)
 {
+    TORCH_CHECK(x.dim() == 2, "CAM V2 expects a matrix");
+    const auto model = AfdNativeCapacity::InputGeometry(x.size(1));
     const bool pa_device = pa_round_tokens != 0;
     TORCH_CHECK(!pa_device || (credit != nullptr && model_layer &&
         kMaxTokensPerRank == AfdNativeCapacity::kPaCommunicationRoundTokens &&
@@ -411,8 +421,8 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
         AfdNativeCapacity::ValidPaBaseGeneration(static_cast<uint64_t>(generation),
             static_cast<int32_t>(pa_round_tokens))), "Invalid PA device round geometry or epoch");
     TORCH_CHECK(!model_layer || (*model_layer >= 0 && *model_layer <= INT32_MAX), "Invalid model layer");
-    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    TORCH_CHECK(rank >= 0 && rank < physical_ranks / 2 && generation != 0, "Expected an A rank and generation");
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    TORCH_CHECK(rank >= 0 && rank < AfdNativeCapacity::SourceSlots(physical_ranks) && generation != 0, "Expected an A rank and generation");
     const auto capacity = pa_device ? AfdNativeCapacity::kPaMaxMicrobatchTokens : kMaxTokensPerRank;
     TORCH_CHECK(num_tokens >= 0 && num_tokens <= capacity, "Invalid logical token count");
     const auto device = x.device();
@@ -422,25 +432,26 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
     }
     const bool fp8 = x.scalar_type() == at::kFloat8_e4m3fn;
     TORCH_CHECK(fp8 || x.scalar_type() == at::kBFloat16, "Expected Native BF16 or FP8 E4M3FN activation");
-    TORCH_CHECK(x.dim() == 2 && x.size(0) >= std::max<int64_t>(1, num_tokens) && x.size(1) == kHidden &&
-            x.is_contiguous() && topk_idx.dim() == 2 && topk_idx.size(0) == x.size(0) && topk_idx.size(1) == kTopK &&
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= std::max<int64_t>(1, num_tokens) && x.size(1) == model.hidden &&
+            x.is_contiguous() && topk_idx.dim() == 2 && topk_idx.size(0) == x.size(0) && topk_idx.size(1) == model.topK &&
             topk_weights.sizes() == topk_idx.sizes() && topk_idx.scalar_type() == at::kLong &&
             topk_weights.scalar_type() == at::kFloat && topk_idx.is_contiguous() && topk_weights.is_contiguous(),
         "Invalid Native DS activation or route shape");
     TORCH_CHECK(sf.dim() == 2 && sf.scalar_type() == at::kShort &&
-            (fp8 ? sf.size(0) == x.size(0) && sf.size(1) == kFp8ScalePacks : sf.numel() == 1),
+            (fp8 ? sf.size(0) == x.size(0) && sf.size(1) == model.scalePairs : sf.numel() == 1),
         "Expected packed Native SF or the BF16 dummy SF");
     for (const auto* tensor : {&recv_buffer, &native_workspace, &device_context, &control}) {
         TORCH_CHECK(tensor->dim() == 1 && tensor->is_contiguous() && tensor->scalar_type() == at::kByte,
             "Expected a contiguous owner byte vector");
     }
     if (pa_device) {
-        TORCH_CHECK(recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8),
+        TORCH_CHECK(recv_buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, fp8, model),
             "Expected the A role's full PA return window");
-    } else if (deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, true, false)) {
+    } else if (deep_ep::afd::IsRolePayloadBytes(recv_buffer.numel(), physical_ranks, true, false, false, model)) {
         TORCH_CHECK(num_tokens <= deep_ep::afd::kDaWindowTokens && credit == nullptr,
             "Compact DA DS requires at most 512 tokens in a DA window");
     } else {
+        TORCH_CHECK(!model.index, "This transport shape requires compact role windows");
         check_dispatch_window(recv_buffer, physical_ranks, fp8);
     }
     if (credit != nullptr) {
@@ -459,11 +470,11 @@ std::tuple<at::Tensor, at::Tensor> dispatch_send_impl(
     }
     const c10_npu::NPUGuard device_guard(device);
     // Native sends the activation separately from one packed metadata record.
-    const auto metadata_bytes = AfdNativeCapacity::DispatchMetadataBytes(fp8);
+    const auto metadata_bytes = AfdNativeCapacity::DispatchMetadataBytes(fp8, model);
     const int64_t sf_token_stride = fp8 ? sf.stride(0) : 0;
     const int64_t sf_hidden_stride = fp8 ? sf.stride(1) : 0;
     auto metadata = at::empty({x.size(0), metadata_bytes}, x.options().dtype(at::kByte));
-    auto dst_slot = at::empty({x.size(0), kTopK}, x.options().dtype(at::kInt));
+    auto dst_slot = at::empty({x.size(0), model.topK}, x.options().dtype(at::kInt));
     auto dst_gsge = at::empty_like(dst_slot);
     const OwnerByteView inbox{recv_buffer}, scratch{native_workspace}, context_view{device_context}, control_view{control};
     const int64_t use_pa_slot = credit != nullptr;
@@ -522,25 +533,28 @@ at::Tensor combine_send_impl(const at::Tensor& x, const at::Tensor& weights, con
     const at::Tensor& device_context, const at::Tensor& return_control, int64_t physical_ranks, int64_t rank,
     int64_t expected_sources, int64_t generation)
 {
-    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    const auto sources = physical_ranks / 2;
+    TORCH_CHECK(x.dim() == 2, "CAM V2 expects a matrix");
+    const auto model = AfdNativeCapacity::InputGeometry(x.size(1));
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    const auto sources = AfdNativeCapacity::SourceSlots(physical_ranks);
     const bool autoPlanPa = expected_sources == kAfdPlanFrozenPa;
     const bool bounded = expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenDa || autoPlanPa;
     const bool frozen = expected_sources == kAfdUseFrozenSources || bounded;
     const bool valid_ticket = frozen ? generation == 0 :
         generation != 0 && expected_sources >= 0 && expected_sources < (1LL << sources);
-    TORCH_CHECK(rank >= sources && rank < physical_ranks && valid_ticket, "Invalid CS rank, membership or generation");
+    TORCH_CHECK(rank >= sources && rank < AfdNativeCapacity::RankSpan(physical_ranks) && valid_ticket, "Invalid CS rank, membership or generation");
     const auto device = x.device();
     check_owner_views(device, {&buffer, &workspace, &device_context, &return_control});
     if (return_control.numel() == deep_ep::afd::kAfdPaDeviceReturnControlBytes) {
         TORCH_CHECK((expected_sources == kAfdUseFrozenPiece || expected_sources == kAfdUseFrozenSources || autoPlanPa) &&
-            (AfdNativeCapacity::IsPaDeviceFInputBytes(buffer.numel(), physical_ranks) ||
-             deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, true)),
+            (AfdNativeCapacity::IsPaDeviceFInputBytes(buffer.numel(), physical_ranks, model) ||
+             deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, true, model)),
             "Expected a frozen PA device transaction and the F role's input window");
     } else {
         TORCH_CHECK(!autoPlanPa, "Device PA CS requires the PA round ledger");
         if (expected_sources != kAfdUseFrozenDa ||
-            !deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, false)) {
+            !deep_ep::afd::IsRoleInboxBytes(buffer.numel(), physical_ranks, false, model)) {
+            TORCH_CHECK(!model.index, "This transport shape requires compact role windows");
             check_return_window(buffer, physical_ranks);
         }
     }
@@ -548,17 +562,17 @@ at::Tensor combine_send_impl(const at::Tensor& x, const at::Tensor& weights, con
         TORCH_CHECK(tensor->device() == device && tensor->is_contiguous(),
             "Expected contiguous Native CS operands on the owner device");
     }
-    TORCH_CHECK(x.dim() == 2 && x.size(1) == kHidden && x.scalar_type() == at::kBFloat16 &&
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == model.hidden && x.scalar_type() == at::kBFloat16 &&
         weights.dim() == 1 && weights.size(0) == x.size(0) && weights.scalar_type() == at::kFloat,
         "Expected preweighted BF16 expert rows and Native FP32 weight sidecar");
-    TORCH_CHECK(!bounded || valid_piece_rows(physical_ranks, x.size(0)),
+    TORCH_CHECK(!bounded || valid_piece_rows(physical_ranks, x.size(0), model),
         "Invalid input capacity for the Native CS slice");
-    TORCH_CHECK(src_metadata.dim() == 2 && src_metadata.size(1) == kTopK + 2 &&
+    TORCH_CHECK(src_metadata.dim() == 2 && src_metadata.size(1) == model.topK + 2 &&
         src_metadata.size(0) >= sources * kMaxTokensPerRank && src_metadata.scalar_type() == at::kInt &&
-        rank_prefix.dim() == 1 && rank_prefix.size(0) == physical_ranks && rank_prefix.scalar_type() == at::kInt,
+        rank_prefix.dim() == 1 && rank_prefix.size(0) == AfdNativeCapacity::PrefixSlots(physical_ranks) && rank_prefix.scalar_type() == at::kInt,
         "Expected Native source metadata and rank prefix");
     const c10_npu::NPUGuard device_guard(device);
-    auto send_buffer = at::empty({sources * kMaxTokensPerRank, AfdNativeCapacity::kReturnRecordBytes},
+    auto send_buffer = at::empty({sources * kMaxTokensPerRank, AfdNativeCapacity::ReturnRecordBytes(model)},
         x.options().dtype(at::kByte));
     const OwnerByteView inbox{buffer}, scratch{workspace}, context_view{device_context}, done{return_control};
     EXEC_NPU_CMD(aclnnAfdAsyncCombineSendV2, x, weights, src_metadata, rank_prefix, inbox, scratch,
@@ -612,10 +626,11 @@ std::tuple<at::Tensor, at::Tensor> combine_recv_impl(const at::Tensor& topk_idx,
     const at::Tensor& device_context, const at::Tensor& return_control, int64_t physical_ranks, int64_t rank,
     int64_t num_tokens, int64_t expected_f, int64_t generation, const at::Tensor* credit, int64_t pa_round_tokens = 0)
 {
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    const auto model = deep_ep::afd::ReturnGeometry(buffer.numel(), physical_ranks);
     const bool pa_device = pa_round_tokens != 0;
-    TORCH_CHECK(physical_ranks == 4 || physical_ranks == 8, "Expected 4 or 8 physical ranks");
-    const auto f = physical_ranks / 2;
-    TORCH_CHECK(rank >= 0 && rank < f && generation != 0 && expected_f >= 0 && expected_f < (1LL << f),
+    const auto f = AfdNativeCapacity::FfnRanks(physical_ranks);
+    TORCH_CHECK(rank >= 0 && rank < AfdNativeCapacity::SourceSlots(physical_ranks) && generation != 0 && expected_f >= 0 && expected_f < (1LL << f),
         "Invalid CR rank, membership or generation");
     const auto device = topk_idx.device();
     check_owner_views(device, {&buffer, &device_context, &return_control});
@@ -624,12 +639,13 @@ std::tuple<at::Tensor, at::Tensor> combine_recv_impl(const at::Tensor& topk_idx,
             AfdNativeCapacity::ValidPaRoundTokens(pa_round_tokens) &&
             AfdNativeCapacity::ValidPaBaseGeneration(static_cast<uint64_t>(generation),
                 static_cast<int32_t>(pa_round_tokens)) &&
-            buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, false),
+            buffer.numel() == AfdNativeCapacity::PaDevicePayloadBytes(physical_ranks, rank, false, model),
             "Invalid PA device return geometry or epoch");
-    } else if (deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, true, false)) {
+    } else if (deep_ep::afd::IsRolePayloadBytes(buffer.numel(), physical_ranks, true, false, false, model)) {
         TORCH_CHECK(num_tokens <= deep_ep::afd::kDaWindowTokens && credit == nullptr,
             "Compact DA CR requires at most 512 tokens in a DA window");
     } else {
+        TORCH_CHECK(!model.index, "This transport shape requires compact role windows");
         check_return_window(buffer, physical_ranks);
     }
     if (credit != nullptr) {
@@ -640,11 +656,11 @@ std::tuple<at::Tensor, at::Tensor> combine_recv_impl(const at::Tensor& topk_idx,
     }
     const auto capacity = pa_device ? AfdNativeCapacity::kPaMaxMicrobatchTokens : kMaxTokensPerRank;
     TORCH_CHECK(num_tokens >= 0 && num_tokens <= capacity && topk_idx.dim() == 2 &&
-        topk_idx.size(0) >= std::max<int64_t>(1, num_tokens) && topk_idx.size(1) == kTopK &&
+        topk_idx.size(0) >= std::max<int64_t>(1, num_tokens) && topk_idx.size(1) == model.topK &&
         topk_idx.scalar_type() == at::kLong && topk_idx.is_contiguous(), "Expected the original Native route indices");
     const c10_npu::NPUGuard device_guard(device);
-    auto x = at::empty({topk_idx.size(0), kHidden}, topk_idx.options().dtype(at::kBFloat16));
-    auto weights = at::empty({topk_idx.size(0), kTopK}, topk_idx.options().dtype(at::kFloat));
+    auto x = at::empty({topk_idx.size(0), model.hidden}, topk_idx.options().dtype(at::kBFloat16));
+    auto weights = at::empty({topk_idx.size(0), model.topK}, topk_idx.options().dtype(at::kFloat));
     const OwnerByteView inbox{buffer}, context_view{device_context}, done{return_control};
     const int64_t retire_pa_slot = credit != nullptr && !pa_device;
     EXEC_NPU_CMD(aclnnAfdAsyncCombineRecvV2, topk_idx, inbox, context_view, done, physical_ranks, rank,
@@ -770,6 +786,11 @@ pybind11::dict resolve_v2_operator_providers()
     }
     return providers;
 }
+at::Tensor inspect_queue_context(const at::Tensor& context)
+{
+    return ffn_queue_audit(context);
+}
+
 }  // namespace afd_plugin::cam_v2
 
 TORCH_LIBRARY_FRAGMENT(afd_async_op_lib, ops)

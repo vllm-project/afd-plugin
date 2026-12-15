@@ -21,16 +21,13 @@ constexpr int32_t kFourRankBf16 = 1;
 constexpr int32_t kFourRankFp8 = 2;
 constexpr int32_t kEightRankBf16 = 3;
 constexpr int32_t kEightRankFp8 = 4;
-constexpr int32_t kExperts = 512;
 constexpr int32_t kMaxTokensPerRank = AfdNativeCapacity::kMaxTokensPerRank;
-constexpr int32_t kExpertAlignment = 32;
-constexpr int32_t kHidden = AfdNativeCapacity::kHidden;
+constexpr int32_t kExpertAlignment = AfdNativeCapacity::kExpertRowsAlignment;
 constexpr int32_t kTopK = AfdNativeCapacity::kTopK;
-constexpr int32_t kFp8ScalePacks = AfdNativeCapacity::kFp8ScalePacks;
-constexpr int32_t kVecCores = 64;
-constexpr int32_t kNativeUbBytes = 221184;
+constexpr int32_t kVecCores = AfdNativeCapacity::kVectorCores;
+constexpr int32_t kNativeUbBytes = AfdNativeCapacity::kUbBytes;
 constexpr int64_t kNativeContextBytes = 36872;
-constexpr int64_t kDispatchControlBytes = 9216;
+constexpr int64_t kDispatchControlBytes = AfdNativeCapacity::kControlPlaneBytes;
 }  // namespace AfdNativeDispatchRecvConfig
 
 #endif  // AFD_NATIVE_DISPATCH_RECV_TILING_H

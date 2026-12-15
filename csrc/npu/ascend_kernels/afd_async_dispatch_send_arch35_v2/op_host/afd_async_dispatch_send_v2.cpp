@@ -31,9 +31,10 @@ struct DispatchConfig {
     bool usePaSlot;
     uint32_t modelLayer;
     uint32_t paCommRoundTokens;
+    AfdNativeCapacity::Geometry model;
 };
 
-bool ReadConfig(const gert::RuntimeAttrs* attrs, DispatchConfig& config)
+bool ReadConfig(const gert::RuntimeAttrs* attrs, DispatchConfig& config, const gert::Shape* operand)
 {
     if (attrs == nullptr) {
         return false;
@@ -55,8 +56,8 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, DispatchConfig& config)
     }
     if (ranks == nullptr || rank == nullptr || tokens == nullptr || tokenStride == nullptr ||
         hiddenStride == nullptr || generation == nullptr || *generation == 0 ||
-        (*ranks != deep_ep::afd::kAfdMinPhysicalRanks && *ranks != deep_ep::afd::kAfdMaxPhysicalRanks) ||
-        *rank < 0 || *rank >= *ranks / 2 || *tokens < 0 ||
+        !AfdNativeCapacity::ValidWorld(*ranks) ||
+        *rank < 0 || *rank >= AfdNativeCapacity::SourceSlots(*ranks) || *tokens < 0 ||
         *tokens > (quantum == 0 ? kMaxTokensPerRank : AfdNativeCapacity::kPaMaxMicrobatchTokens) ||
         (quantum != 0 &&
          !AfdNativeCapacity::ValidPaBaseGeneration(static_cast<uint64_t>(*generation), static_cast<int32_t>(quantum))) ||
@@ -66,7 +67,10 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, DispatchConfig& config)
     }
     config = {*ranks, *rank, *tokens, *tokenStride, *hiddenStride, static_cast<uint64_t>(*generation),
         usePaSlot != nullptr && *usePaSlot == 1, modelLayer ? static_cast<uint32_t>(*modelLayer) : 0,
-        static_cast<uint32_t>(quantum)};
+        static_cast<uint32_t>(quantum), AfdNativeCapacity::kFlash};
+    if (!operand || operand->GetDimNum() != 2) return false;
+    config.model = AfdNativeCapacity::InputGeometry(operand->GetDim(1));
+    if (operand->GetDim(1) != config.model.hidden) return false;
     return true;
 }
 
@@ -80,7 +84,7 @@ bool ValidScaleStrides(const DispatchConfig& config)
 
 int64_t GetProvidedRows(const gert::Shape* shape, const DispatchConfig& config)
 {
-    if (shape == nullptr || shape->GetDimNum() != 2 || shape->GetDim(1) != kHidden) {
+    if (shape == nullptr || shape->GetDimNum() != 2 || shape->GetDim(1) != config.model.hidden) {
         return 0;
     }
     const auto rows = shape->GetDim(0);
@@ -106,12 +110,12 @@ bool IsVectorWithCapacity(const gert::StorageShape* shape, int64_t capacity)
 bool IsRegisteredBuffer(const gert::StorageShape* shape, const DispatchConfig& config, bool fp8)
 {
     const auto bytes = config.paCommRoundTokens == 0
-        ? AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, fp8)
-        : AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, fp8);
+        ? AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, fp8, config.model)
+        : AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, fp8, config.model);
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
         (shape->GetStorageShape().GetDim(0) == bytes ||
          (config.paCommRoundTokens == 0 && config.numTokens <= deep_ep::afd::kDaWindowTokens &&
-          deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), config.ranks, true, false)));
+          deep_ep::afd::IsRolePayloadBytes(shape->GetStorageShape().GetDim(0), config.ranks, true, false, false, config.model)));
 }
 
 void SetMatrix(gert::Shape* shape, int64_t rows, int64_t cols)
@@ -128,22 +132,23 @@ static ge::graphStatus TilingForAfdNativeDispatchSend(gert::TilingContext* conte
     DispatchConfig config{};
     const auto* xStorage = context->GetInputShape(kX);
     const auto* xDesc = context->GetInputDesc(kX);
-    if (!ReadConfig(context->GetAttrs(), config) || xStorage == nullptr || xDesc == nullptr) {
+    const auto* modelInput = context->GetInputShape(kX);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, &modelInput->GetStorageShape()) || xStorage == nullptr || xDesc == nullptr) {
         return ge::GRAPH_FAILED;
     }
     const auto rows = GetProvidedRows(&xStorage->GetStorageShape(), config);
     const bool fp8 = xDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
     if (rows == 0 || (!fp8 && xDesc->GetDataType() != ge::DT_BF16) || (fp8 && !ValidScaleStrides(config)) ||
-        !IsStorageMatrix(context->GetInputShape(kSf), fp8 ? rows : 1, fp8 ? kFp8ScalePacks : 1) ||
-        !IsStorageMatrix(context->GetInputShape(kTopkIdx), rows, kTopK) ||
-        !IsStorageMatrix(context->GetInputShape(kTopkWeights), rows, kTopK) ||
+        !IsStorageMatrix(context->GetInputShape(kSf), fp8 ? rows : 1, fp8 ? config.model.scalePairs : 1) ||
+        !IsStorageMatrix(context->GetInputShape(kTopkIdx), rows, config.model.topK) ||
+        !IsStorageMatrix(context->GetInputShape(kTopkWeights), rows, config.model.topK) ||
         !IsRegisteredBuffer(context->GetInputShape(kRecvBuffer), config, fp8) ||
         !IsVectorWithCapacity(context->GetInputShape(kNativeWorkspace), kNativeWorkspaceBytes) ||
         !IsVectorWithCapacity(context->GetInputShape(kDeviceContext), kNativeContextBytes) ||
         !IsVectorWithCapacity(context->GetInputShape(kControl), sizeof(deep_ep::afd::AfdDispatchControl)) ||
-        !IsStorageMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8)) ||
-        !IsStorageMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, kTopK) ||
-        !IsStorageMatrix(context->GetOutputShape(kDstGsgeIdx), rows, kTopK) ||
+        !IsStorageMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8, config.model)) ||
+        !IsStorageMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, config.model.topK) ||
+        !IsStorageMatrix(context->GetOutputShape(kDstGsgeIdx), rows, config.model.topK) ||
         platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv() < kVecCores) {
         return ge::GRAPH_FAILED;
     }
@@ -165,8 +170,9 @@ static ge::graphStatus TilingForAfdNativeDispatchSend(gert::TilingContext* conte
     tiling->paCommRoundTokens = config.paCommRoundTokens;
     workspace[0] = 0;
     context->SetBlockDim(kVecCores);
-    context->SetTilingKey(config.ranks == deep_ep::afd::kAfdMinPhysicalRanks
-        ? (fp8 ? kFourRankFp8 : kFourRankBf16) : (fp8 ? kEightRankFp8 : kEightRankBf16));
+    const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
+    if (!wire) return ge::GRAPH_FAILED;
+    context->SetTilingKey(2 * wire - 1 + static_cast<uint32_t>(fp8));
     return ge::GRAPH_SUCCESS;
 }
 
@@ -185,20 +191,21 @@ namespace ge {
 static graphStatus InferAfdNativeDispatchSendShape(gert::InferShapeContext* context)
 {
     DispatchConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config)) {
+    const auto* modelInput = context->GetInputShape(kX);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, modelInput)) {
         return GRAPH_FAILED;
     }
     const auto rows = GetProvidedRows(context->GetInputShape(kX), config);
     const auto* sf = context->GetInputShape(kSf);
-    const bool fp8 = IsMatrix(sf, rows, kFp8ScalePacks);
+    const bool fp8 = IsMatrix(sf, rows, config.model.scalePairs);
     if (rows == 0 || (fp8 ? !ValidScaleStrides(config) : !IsMatrix(sf, 1, 1)) ||
-        !IsMatrix(context->GetInputShape(kTopkIdx), rows, kTopK) ||
-        !IsMatrix(context->GetInputShape(kTopkWeights), rows, kTopK)) {
+        !IsMatrix(context->GetInputShape(kTopkIdx), rows, config.model.topK) ||
+        !IsMatrix(context->GetInputShape(kTopkWeights), rows, config.model.topK)) {
         return GRAPH_FAILED;
     }
-    SetMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8));
-    SetMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, kTopK);
-    SetMatrix(context->GetOutputShape(kDstGsgeIdx), rows, kTopK);
+    SetMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8, config.model));
+    SetMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, config.model.topK);
+    SetMatrix(context->GetOutputShape(kDstGsgeIdx), rows, config.model.topK);
     return GRAPH_SUCCESS;
 }
 

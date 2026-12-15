@@ -17,6 +17,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session impor
     RegisteredBufferSession,
     RegisteredBufferSlice,
 )
+from afd_plugin.distributed.cam_v2_pd import cam_v2_layout_id, cam_v2_source_slots
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -27,10 +28,11 @@ if TYPE_CHECKING:
     )
 
 
-CAM_V2_HIDDEN_SIZE = 4096
+# Transport specializations in afd_native_capacity.h, independent of the model
+# adapter. A kernel shape alone does not imply end-to-end model support.
+CAM_V2_TRANSPORT_SHAPES = frozenset({(4096, 256, 6), (5120, 384, 6)})
+CAM_V2_SIMT_THREADS = 512
 MXFP8_BLOCK_SIZE = 32
-CAM_V2_TOPK = 6
-CAM_V2_ACTIVE_EXPERTS = 256
 CAM_V2_SOURCE_ROWS = 32768
 EXPERT_ALIGNMENT = 32
 CAM_V2_TIMEOUT_SECONDS = 120
@@ -83,18 +85,29 @@ class CamV2A5Session(RegisteredBufferSession):
         capacity: int,
         tp: int,
         backend_rows: int,
+        *,
+        role_sources: int | None = None,
     ) -> None:
         super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
-        if (hidden, topk, topology.expert_per_rank * topology.ffn_size) != (
-            CAM_V2_HIDDEN_SIZE,
-            CAM_V2_TOPK,
-            CAM_V2_ACTIVE_EXPERTS,
-        ):
+        self.routed_experts = topology.expert_per_rank * topology.ffn_size
+        if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
+            raise ValueError("CAM V2 requires fewer than 512 routed experts")
+        geometry = (hidden, self.routed_experts, topk)
+        if geometry not in CAM_V2_TRANSPORT_SHAPES:
             raise ValueError(
-                "The CAM V2 Flash package requires H4096, K6 and 256 routed experts"
+                f"Unsupported CAM V2 (hidden, routed experts, top-k) {geometry}, "
+                f"compiled shapes are {sorted(CAM_V2_TRANSPORT_SHAPES)}"
             )
-        if (topology.attn_size, topology.ffn_size) not in {(2, 2), (4, 4)}:
-            raise ValueError("The CAM V2 Flash package requires 2A2F or 4A4F")
+        # The native device tables have source slots before the FFN ranks.
+        # Unoccupied slots never allocate windows or participate in startup.
+        self.source_slots = cam_v2_source_slots(
+            topology.attn_size if role_sources is None else role_sources,
+            topology.ffn_size,
+        )
+        self.transport_ranks = cam_v2_layout_id(self.source_slots, topology.ffn_size)
+        self.transport_rank = topology.world_rank
+        if topology.world_rank >= topology.attn_size:
+            self.transport_rank += self.source_slots - topology.attn_size
         self._cam_v2_pending: CamV2Source | None = None
         self._attention_step_active = False
         self._attention_failed = False
@@ -130,7 +143,7 @@ class CamV2A5Session(RegisteredBufferSession):
 
     def _da_mask(self, physical_mask: int) -> int:
         return sum(
-            physical_mask << (slot * self.topology.attn_size)
+            physical_mask << (slot * self.source_slots)
             for slot in range(self.da_window_count)
         )
 
@@ -179,8 +192,7 @@ class CamV2A5Session(RegisteredBufferSession):
     def dispatch_operands(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.dispatch_fp8:
             return x, self.sf
-        # Eager worker only. Transport expects 64 pairs of E8M0 bytes per
-        # H4096 row. View the bytes as packed SF without numerical conversion.
+        # View E8M0 bytes in pairs without numerical conversion.
         import torch_npu
 
         data, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
@@ -217,18 +229,12 @@ class CamV2A5Session(RegisteredBufferSession):
         with torch.npu.stream(self.stream):
             if valid_rows:
                 x_input = x[:valid_rows].contiguous()
-                active_indices = indices[:valid_rows]
-                topk = torch.where(
-                    active_indices >= 0,
-                    active_indices + CAM_V2_ACTIVE_EXPERTS,
-                    active_indices,
-                )
+                topk = indices[:valid_rows].contiguous()
                 topk_weights = weights[:valid_rows].contiguous()
             else:
                 x_input = x.new_zeros((1, self.hidden))
                 topk = indices.new_full((1, self.topk), -1)
                 topk_weights = weights.new_zeros((1, self.topk))
-            t = self.topology
             arena = self._da_arenas[window]
             generation = self.sequence + 1
             wire = self.dispatch_operands(x_input)
@@ -241,8 +247,8 @@ class CamV2A5Session(RegisteredBufferSession):
                 arena["device_context"],
                 arena["control"],
                 None,
-                t.world_size,
-                t.world_rank,
+                self.transport_ranks,
+                self.transport_rank,
                 valid_rows,
                 generation,
                 self.layer_slot[context.metadata.layer_idx],
@@ -273,8 +279,8 @@ class CamV2A5Session(RegisteredBufferSession):
                 arena["device_context"],
                 arena["return_control"],
                 None,
-                t.world_size,
-                t.world_rank,
+                self.transport_ranks,
+                self.transport_rank,
                 pending.logical_rows,
                 (1 << t.ffn_size) - 1,
                 pending.generation,

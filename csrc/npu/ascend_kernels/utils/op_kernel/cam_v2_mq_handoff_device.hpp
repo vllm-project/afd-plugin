@@ -18,7 +18,7 @@ __aicore__ inline __gm__ Handoff* handoff_at(GM_ADDR workspace)
     return reinterpret_cast<__gm__ Handoff*>(workspace + kHandoffOffset);
 }
 
-template <int kRanks>
+template <int kRanks, class Spec>
 __aicore__ inline bool bind_selected_window(GM_ADDR workspace, GM_ADDR control,
     bool da, uint32_t rows, __gm__ Handoff* handoff, uint32_t* validated_records = nullptr)
 {
@@ -34,7 +34,7 @@ __aicore__ inline bool bind_selected_window(GM_ADDR workspace, GM_ADDR control,
     auto* active = ffn_active(workspace);
     const auto phase_now = AscendC::ReadGmByPassDCache(&active->phase);
     const auto layer_limit = AscendC::ReadGmByPassDCache(&handoff->layer_limit);
-    if (!layer_limit || layer_limit > 64 ||
+    if (!layer_limit || layer_limit > AfdNativeCapacity::kMaxLayers ||
         (da && AscendC::ReadGmByPassDCache(&handoff->da_rows) != rows)) return false;
     const auto layer = AscendC::ReadGmByPassDCache(&selected->model_layer);
     const auto expected_generation = AscendC::ReadGmByPassDCache(&selected->generation);
@@ -72,7 +72,7 @@ __aicore__ inline bool bind_selected_window(GM_ADDR workspace, GM_ADDR control,
         if (maximum != expected_generation) return false;
         uint64_t actual_generation = 0, actual_mask = 0, phase = 0, actual_layer = 0;
         const auto result = da ?
-            SelectDualDa<kRanks>(ctl, selected->members, workspace, active, mask, rows,
+            SelectDualDa<kRanks, Spec>(ctl, selected->members, workspace, active, mask, rows,
                 layer_limit, actual_generation, actual_mask, phase, actual_layer, true, base_slot, validated_records) :
             SelectPaDevice(ctl, selected->members, active, directory, workspace, kSources, owner_mask,
                 layer_limit, actual_generation, actual_mask, phase, actual_layer, mask);

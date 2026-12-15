@@ -59,7 +59,7 @@ def prepare(
         da.QALLOC,
     )
     counts = torch.full(
-        (native.STORAGE_EXPERTS // ranks,), -1, dtype=torch.int64, device=device
+        (native.experts_on_ffn(ranks),), -1, dtype=torch.int64, device=device
     )
     output = ops.afd_dispatch_recv_piece_gmm_v2(
         arena["buffer"],
@@ -147,7 +147,7 @@ def finish(
     positions, record_index, sources, tokens, original_weights = native.landed_rows(
         phase, needed, ranks, rank, mapped
     )
-    local_count = native.STORAGE_EXPERTS // ranks
+    local_count = native.experts_on_ffn(ranks)
     routes = (
         native.expert_routes(tokens, sources[:, None], ranks, phase)
         - rank * local_count
@@ -227,7 +227,7 @@ def on_attention(torch, owner, arenas, store, phases, rank, ranks, device, fp8):
 
 def on_ffn(torch, owner, arenas, streams, store, phases, rank, ranks, device, fp8):
     ops = torch.ops.afd_ascend
-    matrices = ff.layered_weights(torch, device, native.STORAGE_EXPERTS // ranks)
+    matrices = ff.layered_weights(torch, device, native.experts_on_ffn(ranks))
     torch.npu.current_stream(device).synchronize()
     for phase in phases:
         store.wait(phase, range(ranks // 2), "layered_sent")

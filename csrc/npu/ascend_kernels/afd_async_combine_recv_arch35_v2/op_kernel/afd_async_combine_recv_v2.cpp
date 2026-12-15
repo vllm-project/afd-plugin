@@ -22,7 +22,7 @@ __aicore__ __forceinline__ bool MatchPaDeviceSlotZero(
     GM_ADDR buffer, GM_ADDR returnControl, GM_ADDR deviceContext, int32_t rank)
 {
     using namespace deep_ep::afd;
-    if (deviceContext == nullptr || rank < 0 || rank >= Ranks / 2) {
+    if (deviceContext == nullptr || rank < 0 || rank >= deep_ep::afd::FfnStart<Ranks>()) {
         return false;
     }
     auto* context = reinterpret_cast<__gm__ deep_ep::layout::DeviceContext*>(deviceContext);
@@ -36,7 +36,7 @@ __aicore__ __forceinline__ bool MatchPaDeviceSlotZero(
         AscendC::ReadGmByPassDCache(&pa_window_directory(reinterpret_cast<GM_ADDR>(base))->window_count) == 1;
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_ADDR deviceContext,
     GM_ADDR returnControl, GM_ADDR combinedX, GM_ADDR combinedWeights, const AfdNativeCombineRecvTilingData& tiling)
 {
@@ -50,7 +50,7 @@ __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, G
         report_invalid_ffn_active(deviceContext);
         return;
     }
-    constexpr int32_t kAllF = (1 << (Ranks / 2)) - 1;
+    constexpr int32_t kAllF = (1 << (deep_ep::afd::FfnCount<Ranks>())) - 1;
     auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(returnControl + kAfdPaDeviceRoundLedgerOffset);
     const int finalSlot = (rounds - 1) % kAfdPaDeviceSignalSlots;
     const auto finalGeneration = generation + static_cast<uint64_t>(rounds - 1);
@@ -77,8 +77,8 @@ __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, G
                 }
                 complete = true;
                 #pragma unroll
-                for (int f = 0; f < Ranks / 2; ++f) {
-                    auto& signal = ledger->signals[finalSlot][f];
+                for (int f = 0; f < deep_ep::afd::FfnCount<Ranks>(); ++f) {
+                    auto& signal = ledger->signals[finalSlot][f % 4].sector[f / 4];
                     const auto done = AscendC::ReadGmByPassDCache(&signal.done);
                     const auto consumed = AscendC::ReadGmByPassDCache(&signal.consumed);
                     complete = complete && done == finalGeneration && consumed == finalGeneration;
@@ -107,7 +107,7 @@ __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, G
     }
 
     // The return ledger covers the whole microbatch, so perform Native reduction once.
-    deep_ep::afd_combine_recv_impl<false, Ranks, kExperts, kTopK, kHidden, kPaMaxTokensPerRank, kNativeUbBytes,
+    deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, kPaMaxTokensPerRank, kNativeUbBytes,
         kVecCores, kNativeTimeoutCycles, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
         reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
@@ -123,17 +123,17 @@ __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, G
     }
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_ADDR deviceContext,
     GM_ADDR returnControl, GM_ADDR combinedX, GM_ADDR combinedWeights, const AfdNativeCombineRecvTilingData& tiling)
 {
     if (tiling.paCommRoundTokens != 0) {
-        RunPaDeviceCombineRecv<Ranks>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tiling);
+        RunPaDeviceCombineRecv<Ranks, Spec>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tiling);
         return;
     }
     // The legacy physical-rank layout is incompatible with the compact F slots,
     // even when a caller supplies a narrow view of the owner's control area.
-    if (deep_ep::afd::pa_slot_views_match<true>(buffer, returnControl, deviceContext, tiling.rank)) {
+    if (deep_ep::afd::pa_slot_views_match<Ranks, true>(buffer, returnControl, deviceContext, tiling.rank)) {
         auto* ledger = reinterpret_cast<__gm__ deep_ep::afd::AfdPaDeviceRoundLedger*>(
             returnControl + deep_ep::afd::kAfdPaDeviceRoundLedgerOffset);
         if (AscendC::ReadGmByPassDCache(&ledger->mode) != 0) {
@@ -147,7 +147,7 @@ __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_
     const auto ownerBase = AscendC::ReadGmByPassDCache(context->scaleup_peer_ptrs + tiling.rank);
     const auto role = deep_ep::afd::read_role_layout(reinterpret_cast<__gm__ void*>(ownerBase));
     if (role.source_mask) {
-        deep_ep::afd_combine_recv_impl<false, Ranks, kExperts, kTopK, kHidden, deep_ep::afd::kDaWindowTokens,
+        deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, deep_ep::afd::kDaWindowTokens,
             kNativeUbBytes, kVecCores, kNativeTimeoutCycles, false, true>(
             reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
             reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
@@ -159,14 +159,14 @@ __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_
     auto expectedF = static_cast<uint32_t>(tiling.expectedF);
     if (tiling.usePaSlot != 0) {
         AscendC::InitSocState();
-        if (!deep_ep::afd::pa_slot_views_match(buffer, returnControl, deviceContext, tiling.rank) ||
+        if (!deep_ep::afd::pa_slot_views_match<Ranks>(buffer, returnControl, deviceContext, tiling.rank) ||
             !deep_ep::afd::admit_pa_slot<true, Ranks>(credit, localReturns, tiling.generation, expectedF)) {
             return;
         }
         // The exact generation was observed above, so run the local Native reduction.
         expectedF = 0;
     }
-    deep_ep::afd_combine_recv_impl<false, Ranks, kExperts, kTopK, kHidden, kMaxTokensPerRank, kNativeUbBytes,
+    deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kNativeUbBytes,
         kVecCores, kNativeTimeoutCycles, false>(
         reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
         reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
@@ -183,12 +183,13 @@ extern "C" __global__ __aicore__ void afd_async_combine_recv_v2(GM_ADDR topkIdx,
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     REGISTER_TILING_DEFAULT(AfdNativeCombineRecvTilingData);
-    REGISTER_TILING_FOR_TILINGKEY("TILING_KEY_VAR <= 2", AfdNativeCombineRecvTilingData);
+    REGISTER_TILING_FOR_TILINGKEY("TILING_KEY_VAR <= 41", AfdNativeCombineRecvTilingData);
     GET_TILING_DATA_WITH_STRUCT(AfdNativeCombineRecvTilingData, tilingData, tiling);
     (void)workspace;
-    if (TILING_KEY_IS(1)) {
-        RunNativeCombineRecv<4>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData);
-    } else if (TILING_KEY_IS(2)) {
-        RunNativeCombineRecv<8>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData);
+#define RUN_CAM_V2(key, world, model, bf, fp) \
+    if (TILING_KEY_IS(key)) { \
+        RunNativeCombineRecv<world, AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData); \
     }
+    CAM_V2_WIRE_SPECS(RUN_CAM_V2)
+#undef RUN_CAM_V2
 }

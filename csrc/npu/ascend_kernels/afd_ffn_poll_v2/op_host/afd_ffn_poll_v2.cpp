@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 
+#include "../op_kernel/afd_native_capacity.h"
 #include "../op_kernel/afd_native_ffn_poll_tiling.h"
 #include "register/op_def_registry.h"
 
@@ -8,7 +9,7 @@ namespace {
 enum Input { kControl };
 enum Output { kObservation };
 
-constexpr int64_t kControlBytes = 9216;
+constexpr int64_t kControlBytes = AfdNativeCapacity::kControlPlaneBytes;
 constexpr int64_t kVectorWords = 4;
 constexpr uint32_t kTilingKey = 0;
 

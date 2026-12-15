@@ -21,7 +21,11 @@
 #include <acl/acl_base.h>
 #include <c10/util/Exception.h>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
+#ifdef AFD_CAM_V2_PROVIDER
+#include <link.h>
+#endif
 #include <functional>
 #include <type_traits>
 #include <vector>
@@ -180,9 +184,49 @@ inline void *GetOpApiLibHandler(const char *libName) {
   return handler;
 }
 
+#ifdef AFD_CAM_V2_PROVIDER
+// dlsym(handle, ...) also searches dependencies. Only the selected OPP may
+// supply its ABI markers, operator or workspace entry points.
+inline void *GetCamV2Export(void *handler, const char *name) {
+  if (!handler) {
+    return nullptr;
+  }
+  auto *address = dlsym(handler, name);
+  link_map *provider = nullptr;
+  Dl_info symbol{};
+  if (!address || dlinfo(handler, RTLD_DI_LINKMAP, &provider) != 0 ||
+      !provider || !dladdr(address, &symbol) ||
+      symbol.dli_fbase != reinterpret_cast<void *>(provider->l_addr)) {
+    return nullptr;
+  }
+  return address;
+}
+#endif
+
 inline void *GetOpApiFuncAddr(const char *apiName) {
   const char *custOpApiLibName = GetCustOpApiLibName();
+#ifdef AFD_CAM_V2_PROVIDER
+  // Validate once on first use, outside the per-call operator path.
+  static auto custOpApiHandler = [](const char *path) {
+    auto handler = GetOpApiLibHandler(path);
+    TORCH_CHECK(GetCamV2Export(handler, "AfdCamV2LogicalExpertsAbi1") &&
+                    GetCamV2Export(handler, "AfdCamV2RoleTableAbi2"),
+                "CAM V2 requires a matching logical-expert OPP with full DP admission. Rebuild the V2 ",
+                "OPP and wheel together and check AFD_CAM_V2_OPAPI_LIB_PATH: ",
+                path ? path : "(unset)");
+    return handler;
+  }(custOpApiLibName);
+  // This translation unit only submits CAM V2 operators. ACL descriptor
+  // utilities and thread-local memory helpers can still use libopapi.
+  if (std::strncmp(apiName, "aclnn", 5) == 0) {
+    auto *address = GetCamV2Export(custOpApiHandler, apiName);
+    TORCH_CHECK(address, "CAM V2 provider does not export ", apiName,
+                ": ", custOpApiLibName);
+    return address;
+  }
+#else
   static auto custOpApiHandler = GetOpApiLibHandler(custOpApiLibName);
+#endif
   if (custOpApiHandler != nullptr) {
     auto funcAddr =
         GetOpApiFuncAddrInLib(custOpApiHandler, custOpApiLibName, apiName);

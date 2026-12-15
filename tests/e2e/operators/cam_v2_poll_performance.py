@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from cam_v2_role_windows import finish_source, import_extension, post, source_inputs
+from native_afd_dispatch_recv import ACTIVE_EXPERTS, TOPK, experts_on_ffn
 
 DA_ROWS = 8192
 GENERATION_BASE = 8192
@@ -18,13 +19,13 @@ DA_PHASE = 2
 
 
 def expected_rows(rank, sources, tokens, spread, generation, layer):
-    width = 256 // sources
+    width = ACTIVE_EXPERTS // sources
     result = []
     for src in range(sources):
         counts = [0] * width
         for t in range(rank - sources, tokens, sources):
-            start = ((t // sources) * 6 + src * 13) if spread else 0
-            for k in range(6):
+            start = ((t // sources) * TOPK + src * 13) if spread else 0
+            for k in range(TOPK):
                 counts[(start + k) % width] += 1
         for e, n in enumerate(counts):
             if n:
@@ -90,10 +91,10 @@ def main() -> None:
                 x, _, weights = operands
                 routes = [
                     [
-                        256
-                        + (t % sources) * (256 // sources)
-                        + ((t // sources) * 6 + rank * 13 + k) % (256 // sources)
-                        for k in range(6)
+                        (t % sources) * (ACTIVE_EXPERTS // sources)
+                        + ((t // sources) * TOPK + rank * 13 + k)
+                        % (ACTIVE_EXPERTS // sources)
+                        for k in range(TOPK)
                     ]
                     for t in range(tokens)
                 ]
@@ -105,7 +106,9 @@ def main() -> None:
         else:
             timestamps = torch.zeros(128, dtype=torch.int64, device=device)
             rank_prefix = torch.empty(world, dtype=torch.int32, device=device)
-            expert_prefix = torch.empty(512 // world, dtype=torch.int32, device=device)
+            expert_prefix = torch.empty(
+                experts_on_ffn(world), dtype=torch.int32, device=device
+            )
         dist.barrier()
         for iteration in range(args.warmup + args.samples):
             generation = (
