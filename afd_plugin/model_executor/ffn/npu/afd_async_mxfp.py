@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import os
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -146,11 +145,6 @@ class AfdAsyncMXFPExecutor:
                     "Device-selected MXFP layers require the same SwiGLU clamp"
                 )
             self._layered_clamp = limits.pop()
-            self._layered_slots = slots
-            self._layered_oracle = (
-                os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYER_ORACLE") == "1"
-            )
-            self._verified_slots: set[int] = set()
             self._gate_up_initialized = False
             bank13, bank2 = [], []
             for layer in slots:
@@ -231,7 +225,7 @@ class AfdAsyncMXFPExecutor:
         rows: torch.Tensor,
         group_list: torch.Tensor,
         layer: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
         *,
         dispatch_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -240,6 +234,7 @@ class AfdAsyncMXFPExecutor:
         )
 
         if rows.size(0) == 0:
+            assert output is not None
             return output
         gmm = torch.ops.afd_ascend.grouped_matmul_layered
         gate_up = self._layered_gate_up(rows, group_list, layer, dispatch_scale)
@@ -265,29 +260,14 @@ class AfdAsyncMXFPExecutor:
             group_list,
             mid_scale,
         )
-        if value.shape != output.shape or value.dtype != output.dtype:
-            raise ValueError(
-                "Device-selected MXFP output does not match the completed route slice"
-            )
-        output.copy_(value)
-        if self._layered_oracle and len(self._verified_slots) < 2:
-            slot = int(layer.item())
-            if slot not in self._verified_slots:
-                model_layer = self._layered_slots[slot]
-                reference = self._run_layer(
-                    self.layers[model_layer], rows, group_list, dispatch_scale
+        if output is not None:
+            if value.shape != output.shape or value.dtype != output.dtype:
+                raise ValueError(
+                    "Device-selected MXFP output does not match "
+                    "the completed route slice"
                 )
-                torch.testing.assert_close(value, reference, atol=0, rtol=0)
-                self._verified_slots.add(slot)
-                cam_logger.info(
-                    "CAM V2 device layer matched native packed weights "
-                    "slot=%d layer=%d rows=%d dispatch=%s",
-                    slot,
-                    model_layer,
-                    rows.size(0),
-                    "mxfp8" if dispatch_scale is not None else "bf16",
-                )
-        return output
+            output.copy_(value)
+        return value if output is None else output
 
     def __call__(
         self,

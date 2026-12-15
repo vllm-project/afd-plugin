@@ -2081,21 +2081,56 @@ def test_service_graph_failure_retries_lease_release_without_device_stop(
     assert "close" in events
 
 
+@pytest.mark.parametrize("role", ["pa", "da", "shared_ffn"])
+def test_cam_v2_connector_round_trip(modules, role):
+    _, connector, _ = modules
+    parse = connector.AFDAsyncExtraInfo.from_mapping
+    common = {"cam_v2_pd_role": role, "attn_ranks_per_dp": 2, "dynamicQuant": 0}
+    assert parse(common).to_mapping() == {
+        **common,
+        "dispatch_dtype": "mxfp8",
+        "pa_comm_round_tokens": 32768,
+        "attention_topology": "mixed",
+    }
+    override = {
+        **common,
+        "dispatch_dtype": "bf16",
+        "pa_comm_round_tokens": 512,
+        "attention_topology": "da" if role == "da" else "pa",
+    }
+    assert parse(override).to_mapping() == override
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"dispatch_dtype": "fp8"},
+        {"pa_comm_round_tokens": 0},
+        {"pa_comm_round_tokens": 32769},
+        {"attention_topology": "both"},
+        {"dynamicQuant": 1},
+    ],
+)
+def test_cam_v2_connector_rejects_invalid_options(modules, option):
+    _, connector, _ = modules
+    with pytest.raises(ValueError):
+        connector.AFDAsyncExtraInfo.from_mapping({"cam_v2_pd_role": "pa", **option})
+
+
+def test_cam_v2_settings_require_role(modules):
+    _, connector, _ = modules
+    with pytest.raises(ValueError, match="cam_v2_pd_role"):
+        connector.AFDAsyncExtraInfo.from_mapping({"dispatch_dtype": "bf16"})
+
+
 @pytest.fixture
 def cam_v2_session(monkeypatch, modules):
     prefix = "afd_plugin.connectors.npu.async_cam_runtime"
     load_host_module(monkeypatch, prefix + ".cam_v2_a5_session")
     pd = load_host_module(monkeypatch, prefix + ".cam_v2_a5_pd_session")
-    monkeypatch.setenv("AFD_CAM_V2_A5_ROLE_WINDOWS", "1")
-    monkeypatch.setenv("AFD_CAM_V2_A5_DA_DUAL_WINDOW", "1")
-    monkeypatch.setenv("AFD_CAM_V2_A5_PD_TOPOLOGY", "mixed")
-    monkeypatch.setenv("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", "dp1")
-    monkeypatch.delenv("AFD_CAM_V2_A5_PA_QALLOC", raising=False)
-    monkeypatch.delenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", raising=False)
-    monkeypatch.delenv("AFD_CAM_V2_A5_DISPATCH_FP8", raising=False)
-    monkeypatch.delenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", raising=False)
+    monkeypatch.delenv("BATCH_SIZE_FACTOR", raising=False)
 
-    def create(n=4, role="shared_ffn", windows=2, budget=262144):
+    def create(n=4, role="shared_ffn", windows=1, tp=2, **settings):
         topology = SimpleNamespace(attn_size=n, ffn_size=n, expert_per_rank=256 // n)
         return pd.CamV2A5PDSession(
             AsyncCAMGraphStartup(0, n, n * 2),
@@ -2103,111 +2138,103 @@ def cam_v2_session(monkeypatch, modules):
             4096,
             6,
             32768,
-            1,
-            budget,
+            tp,
             pd_role=role,
             da_window_count=windows,
+            **settings,
         )
 
     return create
 
 
-@pytest.mark.parametrize("n", [2, 4])
 @pytest.mark.parametrize(
-    "quantum,rows", [(1, 192), (128, 480), (512, 1856), (32768, 117984)]
+    "n,tp,quantum,rows",
+    [
+        (4, 2, 32768, 59008),
+        (4, 1, 32768, 59008),
+        (4, 2, 16384, 29504),
+        (4, 2, 8192, 14752),
+        (4, 2, 512, 928),
+        (2, 1, 32768, 117984),
+        (2, 1, 128, 480),
+        (4, 2, 1, 192),
+        (4, 2, 127, 256),
+    ],
 )
-def test_cam_v2_all_roles_negotiate_same_pa_budget(
-    cam_v2_session, monkeypatch, n, quantum, rows
-):
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(quantum))
+def test_cam_v2_capacity_per_dp(cam_v2_session, n, tp, quantum, rows):
     signatures = {
-        cam_v2_session(n, role).allocation_signature("128")
+        cam_v2_session(
+            n, role, tp=tp, pa_comm_round_tokens=quantum
+        ).allocation_signature("128")
         for role in ("pa", "da", "shared_ffn")
     }
     pa = (1 << (n // 2)) - 1
     da = ((1 << n) - 1) ^ pa
-    assert signatures == {(32768, 262144, "128", quantum, rows, 1, pa, da, 0)}
+    assert signatures == {
+        (
+            32768,
+            "128",
+            quantum,
+            (quantum + tp - 1) // tp,
+            rows,
+            pa,
+            da,
+            int(n == 4 and tp == 1),
+            "mxfp8",
+        )
+    }
 
 
 @pytest.mark.parametrize(
-    "layout,quantum,factor,budget,rows",
+    "quantum,factor,rows",
     [
-        ("dp1", 32768, "1.2", 262144, 117984),
-        ("dp2_tp1", 32768, "1.2", 262144, 59008),
-        ("dp1", 128, "1", 262144, 384),
-        ("dp1", 320, "1.1", 262144, 1056),
-        ("dp1", 320, "1.10000000000000001", 262144, 1088),
-        ("dp1", 1, "2.5", 262144, 192),
-        ("dp1", 32768, "6", 4127, 4096),
+        (32768, "1", 49152),
+        (640, "1.1", 1056),
+        (640, "1.10000000000000001", 1088),
+        (1, "2.5", 192),
+        (32768, "6", 294912),
     ],
 )
 def test_cam_v2_factor_negotiates_aligned_budget(
-    cam_v2_session, monkeypatch, layout, quantum, factor, budget, rows
+    cam_v2_session, monkeypatch, quantum, factor, rows
 ):
-    monkeypatch.setenv("AFD_CAM_V2_A5_PD_ATTENTION_LAYOUT", layout)
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(quantum))
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", factor)
-    signatures = {
-        cam_v2_session(role=role, budget=budget).allocation_signature("128")
-        for role in ("pa", "da", "shared_ffn")
-    }
-    assert {signature[3:5] for signature in signatures} == {(quantum, rows)}
+    monkeypatch.setenv("BATCH_SIZE_FACTOR", factor)
+    assert (
+        cam_v2_session(pa_comm_round_tokens=quantum).allocation_signature("128")[4]
+        == rows
+    )
 
 
-def test_cam_v2_rejects_ambiguous_pa_budget(cam_v2_session, monkeypatch):
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR", "1.2")
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_QALLOC", "512")
-    with pytest.raises(ValueError, match="Configure only one"):
-        cam_v2_session()
-
-
-@pytest.mark.parametrize("windows", [1, 2, 3])
-def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, monkeypatch, windows):
-    session = cam_v2_session(role="da", windows=windows, budget=4127)
+@pytest.mark.parametrize("windows,rows", [(1, 8128), (2, 14272), (3, 8128)])
+def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, windows, rows):
+    session = cam_v2_session(role="da", windows=windows)
     assert session.capacity == 512 and session.da_window_count == windows
-    assert session.allocation_signature("128")[4] == 4096
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_QALLOC", "192")
-    assert cam_v2_session().allocation_signature("128")[4] == 192
+    assert session.da_rows == rows
+    assert session.pa_rows == 59008
+
+
+@pytest.mark.parametrize("quantum", [0, 32769])
+def test_cam_v2_rejects_invalid_round(cam_v2_session, quantum):
+    with pytest.raises(ValueError, match="pa_comm_round_tokens"):
+        cam_v2_session(pa_comm_round_tokens=quantum)
 
 
 @pytest.mark.parametrize(
-    "option,value,reason",
-    [
-        ("ROUND_TOKENS", 0, "PA round tokens"),
-        ("ROUND_TOKENS", 32769, "PA round tokens"),
-        ("QALLOC", 160, "Q_alloc"),
-        ("QALLOC", 193, "Q_alloc"),
-        ("QALLOC", 262176, "Q_alloc"),
-        ("COMPUTE_CAPACITY_FACTOR", "NaN", "CAPACITY_FACTOR"),
-        ("COMPUTE_CAPACITY_FACTOR", "infinity", "CAPACITY_FACTOR"),
-        ("COMPUTE_CAPACITY_FACTOR", "text", "CAPACITY_FACTOR"),
-        ("COMPUTE_CAPACITY_FACTOR", "0.9", "CAPACITY_FACTOR"),
-        ("COMPUTE_CAPACITY_FACTOR", "6.000001", "CAPACITY_FACTOR"),
-    ],
+    "factor", ["NaN", "infinity", "text", "0.9", "6.000001", "1_0", "0.03125"]
 )
-def test_cam_v2_rejects_invalid_pa_budget(
-    cam_v2_session, monkeypatch, option, value, reason
-):
-    monkeypatch.setenv("AFD_CAM_V2_A5_PA_" + option, str(value))
-    with pytest.raises(ValueError, match=reason):
+def test_cam_v2_rejects_invalid_pa_budget(cam_v2_session, monkeypatch, factor):
+    monkeypatch.setenv("BATCH_SIZE_FACTOR", factor)
+    with pytest.raises(ValueError, match="BATCH_SIZE_FACTOR"):
         cam_v2_session()
 
 
-def test_cam_v2_mxfp8_requires_device_scale_consumer(cam_v2_session, monkeypatch):
-    monkeypatch.setenv("AFD_CAM_V2_A5_DISPATCH_FP8", "1")
-    monkeypatch.setenv("AFD_CAM_V2_A5_DEVICE_LAYERED", "0")
-    with pytest.raises(ValueError, match="FP8 dispatch requires"):
-        cam_v2_session()
-
-
-def test_cam_v2_mxfp8_collective_contract(cam_v2_session, monkeypatch):
-    monkeypatch.setenv("AFD_CAM_V2_A5_DEVICE_LAYERED", "1")
+def test_cam_v2_mxfp8_collective_contract(cam_v2_session):
     baseline = cam_v2_session().allocation_signature("128")
-    monkeypatch.setenv("AFD_CAM_V2_A5_DISPATCH_FP8", "1")
+    assert baseline[-1] == "mxfp8"
     for role in ("pa", "da", "shared_ffn"):
-        assert cam_v2_session(role=role).allocation_signature("128") == baseline + (
-            "mxfp8",
-        )
+        assert cam_v2_session(role=role, dispatch_dtype="bf16").allocation_signature(
+            "128"
+        ) == baseline[:-1] + ("bf16",)
 
 
 @pytest.mark.parametrize("windows", [0, 4])

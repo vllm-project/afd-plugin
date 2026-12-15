@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Sequential PA-to-DA Flash pilot with one set of shared FFN model weights."""
+"""Role-specific CAM V2 transport sharing one FFN weight bank."""
 
 from __future__ import annotations
 
 import os
 from decimal import Decimal, InvalidOperation
-from time import monotonic, monotonic_ns
+from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,6 +17,7 @@ from afd_plugin.connectors.metadata import (
     AFDTransferContext,
     AFDTransferMetadata,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.backend import RegisteredExpertBatch
 from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
     CAM_V2_ACTIVE_EXPERTS,
     CAM_V2_SOURCE_ROWS,
@@ -27,15 +29,13 @@ from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
     CamV2SourceMode,
     cam_logger,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import LayerRows
 from afd_plugin.distributed.cam_v2_pd import (
     DA_MAX_WINDOWS,
     DA_WINDOW_TOKENS,
-    DA_WINDOWS,
+    PA_ROUND_LIMIT,
     CamV2PDRole,
     cam_v2_independent_pa_sources,
     cam_v2_role_source_masks,
-    cam_v2_role_windows_enabled,
 )
 
 if TYPE_CHECKING:
@@ -48,17 +48,43 @@ if TYPE_CHECKING:
 # Byte offsets asserted by the PA build's afd_native_ffn_active.hpp. Read
 # transaction control only after the stream which owns the update completes.
 _ACTIVE = 9 * 1024 * 1024
-_PIECE = _ACTIVE + 128
-_PIECE_PHYSICAL_ROWS = _PIECE + 72
 _RETIRED = 3
-_MATERIALIZED = 5
 _NEXT_PIECE = 6
 _PA = "pa"
 _DA = "da"
 # Observation is eight uint64 words for each source in each PA/DA window.
 _POLL_TIMESTAMP_WORDS = (1 + DA_MAX_WINDOWS) * 4 * 8
-_PA_FACTOR = "AFD_CAM_V2_A5_PA_COMPUTE_CAPACITY_FACTOR"
-_PA_ROWS = "AFD_CAM_V2_A5_PA_QALLOC"
+_PA_FACTOR = "BATCH_SIZE_FACTOR"
+_PROVIDER = "AFD_CAM_V2_OPAPI_LIB_PATH"
+
+
+def _configure_provider() -> None:
+    """Resolve the V2 library before the first lazy ACLNN symbol lookup."""
+    explicit = os.environ.get(_PROVIDER)
+    if explicit:
+        if not Path(explicit).is_file():
+            raise RuntimeError(f"Invalid {_PROVIDER}: {explicit}")
+        return
+    roots = [
+        Path(p)
+        for p in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
+        if p
+    ]
+    roots.append(
+        Path(__file__).resolve().parents[3]
+        / "_cann_ops_custom_v2/vendors/afd-plugin-v2"
+    )
+    candidates = {
+        lib.resolve()
+        for root in roots
+        if (lib := root / "op_api/lib/libafd_async_opapi_v2.so").is_file()
+    }
+    if len(candidates) != 1:
+        raise RuntimeError(
+            f"Expected one CAM V2 operator library, found {len(candidates)}. "
+            f"Set {_PROVIDER} explicitly."
+        )
+    os.environ[_PROVIDER] = str(candidates.pop())
 
 
 def _control_view(
@@ -67,21 +93,24 @@ def _control_view(
     return workspace[byte_offset : byte_offset + size].view(dtype)
 
 
-def _reference_capacity(
-    source_rows: int, topk: int, ffn_ranks: int, pa_ranks: int
-) -> int:
-    # The device planner still fits whole tokens including expert padding.
-    # Use the exact ratio so an aligned boundary never gains an extra tile.
+def _pa_capacity(dp_tokens: int, topk: int, ffn_ranks: int) -> int:
+    """One PA DP per transaction, independent of TP width and other DPs."""
     try:
-        factor = Decimal(os.environ.get(_PA_FACTOR, "1.2"))
+        value = os.environ.get(_PA_FACTOR, "1.2")
+        if not value.isascii() or "_" in value:
+            raise ValueError(f"Invalid {_PA_FACTOR}")
+        factor = Decimal(value)
     except InvalidOperation as exc:
         raise ValueError(f"Invalid {_PA_FACTOR}") from exc
     if not factor.is_finite() or not 1 <= factor <= topk:
         raise ValueError(f"{_PA_FACTOR} must be between 1 and topk ({topk})")
+    # Exact decimal arithmetic avoids allocating another block at a boundary.
     mul, div = factor.as_integer_ratio()
-    numerator = pa_ranks * source_rows * topk * mul
+    numerator = dp_tokens * topk * mul
     denominator = ffn_ranks * div * EXPERT_ALIGNMENT
-    return (numerator + denominator - 1) // denominator * EXPERT_ALIGNMENT
+    blocks = (numerator + denominator - 1) // denominator
+    # One token may touch topk distinct experts. Keep all its routes together.
+    return max(topk, blocks) * EXPERT_ALIGNMENT
 
 
 class CamV2A5PDSession(CamV2A5Session):
@@ -97,103 +126,91 @@ class CamV2A5PDSession(CamV2A5Session):
         topk: int,
         capacity: int,
         tp: int,
-        backend_rows: int,
         *,
         pd_role: CamV2PDRole,
-        da_window_count: int = DA_WINDOWS,
+        da_window_count: int = 1,
+        attention_topology: str = "mixed",
+        dispatch_dtype: str = "mxfp8",
+        pa_comm_round_tokens: int = PA_ROUND_LIMIT,
     ) -> None:
-        super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
-        self.pd_role = pd_role
-        self.role_windows = cam_v2_role_windows_enabled()
         if not 1 <= da_window_count <= DA_MAX_WINDOWS:
             raise ValueError(
                 f"CAM V2 DA requires between 1 and {DA_MAX_WINDOWS} windows"
             )
-        if da_window_count != DA_WINDOWS and not (
-            self.role_windows and self.da_dual_enabled
-        ):
-            raise ValueError("Custom DA window counts require compact role windows")
-        self.da_window_count = da_window_count
-        self.independent_pa = cam_v2_independent_pa_sources(topology.attn_size)
-        pa_mask, da_mask = cam_v2_role_source_masks(topology.attn_size)
+        if not 1 <= pa_comm_round_tokens <= PA_ROUND_LIMIT:
+            raise ValueError(f"pa_comm_round_tokens must be in [1, {PA_ROUND_LIMIT}]")
+        if dispatch_dtype not in ("mxfp8", "bf16"):
+            raise ValueError("dispatch_dtype must be mxfp8 or bf16")
+        self.independent_pa = cam_v2_independent_pa_sources(
+            topology.attn_size, attention_topology, tp
+        )
+        pa_mask, da_mask = cam_v2_role_source_masks(
+            topology.attn_size, attention_topology
+        )
         self._source_masks = {_PA: pa_mask, _DA: da_mask}
         if pd_role != "shared_ffn" and not self._source_masks[pd_role]:
             raise ValueError(f"CAM V2 PD role {pd_role} is disabled")
-        if self.role_windows and da_mask and not self.da_dual_enabled:
-            raise ValueError("Compact DA requires AFD_CAM_V2_A5_DA_DUAL_WINDOW=1")
-        if self.role_windows and pd_role == _DA:
+        # The device ABI expresses round length per TP rank. Round up partial
+        # TP groups like the Attention token layout, without counting TP twice.
+        self.pa_round_tokens = (pa_comm_round_tokens + tp - 1) // tp
+        self.pa_comm_round_tokens = pa_comm_round_tokens
+        self.pa_rows = _pa_capacity(pa_comm_round_tokens, topk, topology.ffn_size)
+        maximum = (
+            topology.attn_size * CAM_V2_SOURCE_ROWS * topk
+            + topology.expert_per_rank * (EXPERT_ALIGNMENT - 1)
+        )
+        self.pa_rows = min(self.pa_rows, maximum)
+        super().__init__(startup, topology, hidden, topk, capacity, tp, self.pa_rows)
+        self.pd_role = pd_role
+        self.da_window_count = da_window_count
+        self.dispatch_fp8 = dispatch_dtype == "mxfp8"
+        if pd_role == _DA:
             self.capacity = min(self.capacity, DA_WINDOW_TOKENS)
-        self._trace_enabled = os.environ.get("AFD_CAM_V2_A5_PD_TRACE") == "1"
-        self.device_layered = os.environ.get("AFD_CAM_V2_A5_DEVICE_LAYERED") == "1"
-        self.dispatch_fp8 = os.environ.get("AFD_CAM_V2_A5_DISPATCH_FP8") == "1"
-        if self.dispatch_fp8 and not (self.device_layered and self.role_windows):
-            raise ValueError(
-                "FP8 dispatch requires compact windows and device layer selection"
-            )
-        self.pa_round_tokens = int(
-            os.environ.get("AFD_CAM_V2_A5_PA_ROUND_TOKENS", str(CAM_V2_SOURCE_ROWS))
-        )
-        minimum_rows = topk * EXPERT_ALIGNMENT
-        if _PA_FACTOR in os.environ and _PA_ROWS in os.environ:
-            raise ValueError(f"Configure only one of {_PA_FACTOR} and {_PA_ROWS}")
-        # Independent DPs never share a PA transaction. Keep existing default
-        # allocations unchanged unless the deployment opts in to a factor.
-        pa_members = pa_mask.bit_count()
-        if self.independent_pa and _PA_FACTOR in os.environ:
-            pa_members = 1
-        default_rows = min(
-            self.qalloc,
-            max(
-                minimum_rows,
-                _reference_capacity(
-                    self.pa_round_tokens, topk, topology.ffn_size, pa_members
-                ),
-            ),
-        )
-        self.pa_rows = int(os.environ.get(_PA_ROWS, str(default_rows)))
-        if not 1 <= self.pa_round_tokens <= CAM_V2_SOURCE_ROWS:
-            raise ValueError(
-                "PA round tokens must be in the configured Native source window"
-            )
-        if (
-            not minimum_rows <= self.pa_rows <= self.qalloc
-            or self.pa_rows % EXPERT_ALIGNMENT
-        ):
-            raise ValueError(
-                "PA Q_alloc must fit one token's aligned routes "
-                "and the eager FFN budget"
-            )
         self._pa_span = (
             CAM_V2_SOURCE_ROWS + self.pa_round_tokens - 1
         ) // self.pa_round_tokens
         self._owners: dict[str, CamV2Owner] = {}
-        self._pa_shadow_written = False
         self._arenas: dict[str, dict[str, torch.Tensor]] = {}
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
         self._poll_timestamps: torch.Tensor | None = None
 
+    @property
+    def da_rows(self) -> int:
+        # The reference scheduler can coalesce both slots for two windows.
+        # With three windows it selects only one slot index per transaction.
+        slots = 2 if self.da_window_count == 2 else 1
+        sources = self._source_masks[_DA].bit_count()
+        if not sources:
+            return 0
+        rows = sources * slots * DA_WINDOW_TOKENS * self.topk
+        padding = self.topology.expert_per_rank * (EXPERT_ALIGNMENT - 1)
+        return (
+            (rows + padding + EXPERT_ALIGNMENT - 1)
+            // EXPERT_ALIGNMENT
+            * EXPERT_ALIGNMENT
+        )
+
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
-        signature = super().allocation_signature(hccl_mib) + (
+        # DA ranks negotiate their window count separately via da_offer.
+        return (
+            CAM_V2_SOURCE_ROWS,
+            hccl_mib,
+            self.pa_comm_round_tokens,
             self.pa_round_tokens,
             self.pa_rows,
-            int(self.role_windows),
             self._source_masks[_PA],
             self._source_masks[_DA],
             int(self.independent_pa),
+            "mxfp8" if self.dispatch_fp8 else "bf16",
         )
-        return signature + ("mxfp8",) if self.dispatch_fp8 else signature
 
     def initialize(self, device: str, group_name: str) -> None:
         if self.startup.mode != "eager":
             raise ValueError("CAM V2 PD requires eager execution")
         from afd_plugin import _C_ascend
 
-        provider = os.environ.get("AFD_CAM_V2_OPAPI_LIB_PATH", "")
-        if not os.path.isfile(provider):
-            raise RuntimeError(
-                "AFD_CAM_V2_OPAPI_LIB_PATH must point to the native-only PD provider"
-            )
+        _configure_provider()
         self.device = torch.device(device)
         self.ops = torch.ops.afd_ascend
         self.comm_ops = torch.ops.afd_async_op_lib
@@ -208,9 +225,7 @@ class CamV2A5PDSession(CamV2A5Session):
         t = self.topology
         for path, windows in ((_PA, 1), (_DA, self.da_window_count)):
             mask = self._source_masks[path]
-            if self.role_windows and (
-                not mask or self.pd_role not in (path, "shared_ffn")
-            ):
+            if not mask or self.pd_role not in (path, "shared_ffn"):
                 continue
             pa_mode = path == _PA
             owner = _C_ascend.CamV2Owner.create(
@@ -225,17 +240,13 @@ class CamV2A5PDSession(CamV2A5Session):
                 1,
                 pa_mode,
                 mask if pa_mode else 0,
-                mask if self.role_windows else 0,
+                mask,
                 self.independent_pa and pa_mode,
             )
             self._owners[path] = owner
             owner.wait_peer_ready(self.store)
             audit = owner.audit()
-            capacity = (
-                DA_WINDOW_TOKENS
-                if self.role_windows and path == _DA
-                else CAM_V2_SOURCE_ROWS
-            )
+            capacity = DA_WINDOW_TOKENS if path == _DA else CAM_V2_SOURCE_ROWS
             if audit["network_layer"] != 1 or audit["capacity"] != capacity:
                 raise RuntimeError(f"CAM V2 PD owner geometry mismatch: {audit}")
             if self.dispatch_fp8:
@@ -248,7 +259,7 @@ class CamV2A5PDSession(CamV2A5Session):
                     audit["arena_bytes"],
                 )
             self._arenas[path] = owner.tensors(slot=0)
-            if path == _DA and self.da_dual_enabled:
+            if path == _DA:
                 self._bind_da_arenas(owner, self._arenas[path], audit)
             cam_logger.info(
                 "CAM V2 PD transport registered path=%s role=%s rank=%d "
@@ -269,22 +280,16 @@ class CamV2A5PDSession(CamV2A5Session):
         active = (
             next(iter(self._arenas)) if self.pd_role == "shared_ffn" else self.pd_role
         )
-        if not self.role_windows and self.pd_role == "shared_ffn":
-            active = _DA
         self.owner, self.arena = self._owners[active], self._arenas[active]
         self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
-        if (
-            self.pd_role == "shared_ffn"
-            and self.role_windows
-            and (os.environ.get("AFD_CAM_V2_A5_REFERENCE_SCHEDULER", "1") == "1")
-        ):
+        if self.pd_role == "shared_ffn":
             self._poll_timestamps = torch.zeros(
                 _POLL_TIMESTAMP_WORDS, dtype=torch.int64, device=self.device
             )
 
     @property
     def source_uses_da_windows(self) -> bool:
-        return self.da_dual_enabled and self.pd_role == _DA
+        return self.pd_role == _DA
 
     def _check_owner(self) -> None:
         for path, owner in self._owners.items():
@@ -301,6 +306,7 @@ class CamV2A5PDSession(CamV2A5Session):
         weights: torch.Tensor,
         valid_rows: int,
     ) -> None:
+        self._require_usable_attention()
         if self.pd_role == "da":
             super().dispatch(context, x, indices, weights, valid_rows)
             return
@@ -318,12 +324,20 @@ class CamV2A5PDSession(CamV2A5Session):
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
             self.stream.wait_stream(current)
+            for tensor in (x, indices, weights):
+                tensor.record_stream(self.stream)
         with torch.npu.stream(self.stream):
-            if valid_rows:
-                x_input = x[:valid_rows].contiguous()
-                active = indices[:valid_rows]
-                topk = torch.where(active >= 0, active + CAM_V2_ACTIVE_EXPERTS, active)
-                weights = weights[:valid_rows].contiguous()
+            # A TP group must publish the same number of generations on
+            # every rank. A partial final shard still takes part in the last
+            # round, but its padding must not create any expert routes.
+            if rows:
+                x_input = x.contiguous()
+                topk = torch.where(
+                    indices >= 0, indices + CAM_V2_ACTIVE_EXPERTS, indices
+                )
+                if valid_rows < rows:
+                    topk[valid_rows:] = -1
+                weights = weights.contiguous()
             else:
                 x_input = x.new_zeros((1, self.hidden))
                 topk = indices.new_full((1, self.topk), -1)
@@ -342,7 +356,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 a["slot_credit"],
                 t.world_size,
                 t.world_rank,
-                valid_rows,
+                rows,
                 generation,
                 self.layer_slot[context.metadata.layer_idx],
                 self.pa_round_tokens,
@@ -360,27 +374,9 @@ class CamV2A5PDSession(CamV2A5Session):
             )
             self.sequence += 1
 
-    def _trace_source(self, path: str, pending: CamV2Source) -> None:
-        if self._trace_enabled:
-            quantum = self.pa_round_tokens if path == _PA else CAM_V2_SOURCE_ROWS
-            rounds = 1 + max(0, pending.logical_rows - 1) // quantum
-            cam_logger.info(
-                "CAM V2 PD trace source_done role=%s rank=%d generation=%d "
-                "rows=%d rounds=%d at_ns=%d",
-                path,
-                self.topology.world_rank,
-                pending.generation,
-                pending.logical_rows,
-                rounds,
-                monotonic_ns(),
-            )
-
     def combine(self, stage: int, context: AFDTransferContext | None) -> torch.Tensor:
         if self.pd_role == "da":
-            da_source = self._source_for_combine(stage, context)
-            output = super().combine(stage, context)
-            self._trace_source(_DA, da_source)
-            return output
+            return super().combine(stage, context)
         pending = self._cam_v2_pending
         if (
             pending is None
@@ -398,7 +394,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 a["slot_credit"],
                 t.world_size,
                 t.world_rank,
-                pending.logical_rows,
+                pending.output_rows,
                 (1 << t.ffn_size) - 1,
                 pending.generation,
                 self.pa_round_tokens,
@@ -408,35 +404,13 @@ class CamV2A5PDSession(CamV2A5Session):
             else:
                 output = values.new_zeros((pending.output_rows, self.hidden))
                 output[: pending.logical_rows].copy_(values[: pending.logical_rows])
-            self.stream.synchronize()
-            self._check_owner()
-            self._cam_v2_pending = None
-        current = torch.npu.current_stream(self.device)
-        if current != self.stream:
-            current.wait_stream(self.stream)
-        self._trace_source(_PA, pending)
-        shadow = os.environ.get("AFD_CAM_V2_PD_SHADOW_DIR")
-        if (
-            shadow
-            and not self._pa_shadow_written
-            and os.path.isfile(os.path.join(shadow, "trace.enabled"))
-        ):
-            import numpy as np
-
-            rows = pending.logical_rows
-            np.savez(
-                os.path.join(shadow, f"A{t.world_rank}-g{pending.generation}.npz"),
-                x=pending.x[:rows].view(torch.uint16).cpu().numpy(),
-                topk=pending.indices[:rows].cpu().numpy(),
-                weights=pending.weights[:rows].cpu().numpy(),
-                output=output[:rows].view(torch.uint16).cpu().numpy(),
-                generation=pending.generation,
-                model_layer=pending.context.metadata.layer_idx,
-            )
-            self._pa_shadow_written = True
+        self._submit_attention_return(output)
+        self._cam_v2_pending = None
         return output
 
-    def _select_reference(self) -> tuple[str, int, torch.Tensor, str] | None:
+    def _select(self) -> tuple[str, int, torch.Tensor] | None:
+        if self._pa_selection is not None:
+            return (_PA, *self._pa_selection)
         fallback = next(iter(self._arenas.values()))
         pa = self._arenas.get(_PA, fallback)
         da = self._arenas.get(_DA, fallback)
@@ -456,7 +430,7 @@ class CamV2A5PDSession(CamV2A5Session):
             da["workspace"],
             poll,
             *policy,
-            self.qalloc,
+            self.da_rows,
         )
         generation, selected, status, _, da_selected = pick.tolist()
         if status == 0:
@@ -467,56 +441,9 @@ class CamV2A5PDSession(CamV2A5Session):
             )
         model_layer = pick[3:4]
         if da_selected:
-            return (_DA, generation, model_layer, "")
+            return (_DA, generation, model_layer)
         self._pa_selection = (generation, model_layer)
-        return (_PA, *self._pa_selection, "")
-
-    def _select(self) -> tuple[str, int, torch.Tensor, str] | None:
-        if self._pa_selection is not None:
-            return (_PA, *self._pa_selection, "")
-        if self._poll_timestamps is not None:
-            return self._select_reference()
-        t = self.topology
-        for path, rows in ((_DA, self.qalloc), (_PA, 0)):
-            if path not in self._arenas:
-                continue
-            mask = self._source_masks[path]
-            if path == _DA:
-                mask = self._da_mask(mask)
-            a = self._arenas[path]
-            observation = self.ops.afd_ffn_poll_v2(a["control"], t.world_size)
-            picked, model_layer = self.ops.afd_ffn_scheduler_layered_v2(
-                a["control"],
-                a["workspace"],
-                observation,
-                t.world_size,
-                t.world_rank,
-                mask,
-                rows,
-                len(self.layers),
-            )
-            generation, selected, _, status = picked.tolist()
-            if status == 1:
-                if generation <= 0 or selected == 0 or selected & ~mask:
-                    raise RuntimeError(
-                        f"CAM V2 PD {path} returned invalid source membership"
-                    )
-                if path == _PA:
-                    # The PA layer stays frozen across pieces. Keep a device
-                    # tensor independent of the Scheduler's output allocation.
-                    self._pa_selection = (generation, model_layer.clone())
-                    return (_PA, *self._pa_selection, "")
-                return (
-                    path,
-                    generation,
-                    model_layer,
-                    self._trace_dual_members(a, selected),
-                )
-            if status not in (0, -2):
-                raise RuntimeError(
-                    f"CAM V2 PD {path} scheduler returned status {status}"
-                )
-        return None
+        return (_PA, *self._pa_selection)
 
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
         if self.pd_role != "shared_ffn" or self.current_slice is not None:
@@ -535,7 +462,7 @@ class CamV2A5PDSession(CamV2A5Session):
                     raise TimeoutError(
                         "CAM V2 PD timed out waiting for either Attention role"
                     )
-            path, generation, index, members = selection
+            path, generation, index = selection
             a = self._arenas[path]
             rank_prefix = torch.empty(
                 t.world_size, device=self.device, dtype=torch.int32
@@ -551,91 +478,59 @@ class CamV2A5PDSession(CamV2A5Session):
                 a["device_context"],
                 a["control"],
             )
-            groups = torch.empty(
+            # If DR rejects a selected transaction before writing group counts,
+            # the asynchronous compute path must still see a safe empty group list.
+            groups = torch.zeros(
                 t.expert_per_rank, device=self.device, dtype=torch.int64
             )
-            if path == _PA:
-                x, sf, weights, metadata = (
-                    self.comm_ops.afd_async_dispatch_recv_arch35_v2(
-                        *args,
-                        groups,
-                        t.world_size,
-                        t.world_rank,
-                        self.pa_rows,
-                        self.dispatch_fp8,
-                        CamV2SourceMode.PREFILL,
-                    )
-                )
-                active_generation, _, phase = _control_view(
-                    a["workspace"], _ACTIVE, 24, torch.int64
-                ).tolist()
-                if (active_generation, phase) != (generation, _MATERIALIZED):
-                    raise RuntimeError(
-                        f"CAM V2 PD PA DR failed to materialize generation {generation}"
-                    )
-                rows = int(
-                    _control_view(
-                        a["workspace"], _PIECE_PHYSICAL_ROWS, 4, torch.int32
-                    ).item()
-                )
-                row_budget = self.pa_rows
-            else:
-                x, sf, weights, metadata = (
-                    self.comm_ops.afd_async_dispatch_recv_arch35_v2(
-                        *args,
-                        groups,
-                        t.world_size,
-                        t.world_rank,
-                        self.qalloc,
-                        self.dispatch_fp8,
-                        CamV2SourceMode.DECODE,
-                    )
-                )
-                # DR emits aligned physical counts. The last valid end already
-                # includes the padding of all preceding experts.
-                last_end = int(expert_prefix[-1].item())
-                rows = (last_end + EXPERT_ALIGNMENT - 1) // EXPERT_ALIGNMENT
-                rows *= EXPERT_ALIGNMENT
-                row_budget = self.qalloc
-                if self._poll_timestamps is not None and self.da_dual_trace:
-                    members = self._trace_dual_members(
-                        a,
-                        int(
-                            _control_view(
-                                a["workspace"], _ACTIVE + 8, 8, torch.int64
-                            ).item()
-                        ),
-                    )
-            self._check_owner()
-            if not 0 <= rows <= row_budget:
-                raise RuntimeError(
-                    f"CAM V2 PD {path} returned an invalid physical row extent"
-                )
-            if self.device_layered:
-                layer = -1
-                state = CamV2Slice(
-                    generation,
-                    0,
-                    (),
-                    rank_prefix,
-                    weights,
-                    metadata,
-                    index,
+            rows = self.pa_rows if path == _PA else self.da_rows
+            mode = CamV2SourceMode.PREFILL if path == _PA else CamV2SourceMode.DECODE
+            hidden, sf, weights, metadata = (
+                self.comm_ops.afd_async_dispatch_recv_arch35_v2(
+                    *args,
                     groups,
-                    members,
-                    dispatch_scale=sf[:rows] if self.dispatch_fp8 else None,
+                    t.world_size,
+                    t.world_rank,
+                    rows,
+                    self.dispatch_fp8,
+                    mode,
                 )
-            else:
-                layer = self.layers[int(index.item())]
-                grouped = (LayerRows(layer, 0, tuple(groups.tolist())),) if rows else ()
-                state = CamV2Slice(
-                    generation, 0, grouped, rank_prefix, weights, metadata
-                )
+            )
+            state = CamV2Slice(
+                generation,
+                0,
+                (),
+                rank_prefix,
+                weights,
+                metadata,
+                index,
+                groups,
+                dispatch_scale=sf if self.dispatch_fp8 else None,
+            )
             self._slice_path = path
             self.current_slice = AFDTransferContext(
-                AFDTransferMetadata(layer, 0, [rows]), state
+                AFDTransferMetadata(-1, 0, [rows]), state
             )
-            return AFDA2FTransferPayload(x[:rows], self.current_slice)
+        current = torch.npu.current_stream(self.device)
+        if current != self.stream:
+            current.wait_stream(self.stream)
+            hidden.record_stream(current)
+            groups.record_stream(current)
+            index.record_stream(current)
+            if self.dispatch_fp8:
+                sf.record_stream(current)
+        return AFDA2FTransferPayload(hidden, self.current_slice)
+
+    def poll_experts(self) -> RegisteredExpertBatch | None:
+        payload = self.receive(wait=False)
+        if payload is None:
+            return None
+        state = payload.context.states
+        assert isinstance(state, CamV2Slice)
+        # Layered GMM already returns storage in the layout CombineSend consumes.
+        return RegisteredExpertBatch(
+            payload.context, payload.hidden_states, state.groups, None
+        )
 
     def send_ffn(self, result: torch.Tensor, context: AFDTransferContext) -> None:
         state = context.states
@@ -652,31 +547,18 @@ class CamV2A5PDSession(CamV2A5Session):
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
             self.stream.wait_stream(current)
+            result.record_stream(self.stream)
         t, a = self.topology, self._arenas[path]
         with torch.npu.stream(self.stream):
-            weighted = result.new_empty(
-                (self.pa_rows if path == _PA else self.qalloc, self.hidden)
+            from afd_plugin.model_executor.ffn.npu.cam_v2_preweight import (
+                apply_route_weights,
             )
-            weighted[:rows] = (result.float() * state.weights[:rows, None]).bfloat16()
-            trace_sources = ""
-            if self._trace_enabled and not (path == _DA and self.da_dual_enabled):
-                _, mask, _ = _control_view(
-                    a["workspace"], _ACTIVE, 24, torch.int64
-                ).tolist()
-                # offsetof(AfdFfnActive, da_source_generations) == 64 in build-30.
-                source_epochs = (
-                    [state.transaction] * t.attn_size
-                    if path == _PA
-                    else _control_view(
-                        a["workspace"], _ACTIVE + 64, 32, torch.int64
-                    ).tolist()
-                )
-                trace_sources = ",".join(
-                    f"{source}:{source_epochs[source]}"
-                    for source in range(t.attn_size)
-                    if mask & (1 << source)
-                )
-            trace_final = True
+
+            weighted = torch.empty_like(result)
+            assert state.device_group_list is not None
+            apply_route_weights(
+                result, state.weights, state.device_group_list, weighted
+            )
             args = (
                 weighted,
                 state.weights,
@@ -704,38 +586,14 @@ class CamV2A5PDSession(CamV2A5Session):
                         f"CAM V2 PD PA CS failed to commit "
                         f"generation {state.transaction}"
                     )
-                trace_final = phase == _RETIRED
-                if trace_final:
+                if phase == _RETIRED:
                     self._pa_selection = None
             else:
                 self.comm_ops.afd_async_combine_send_arch35_v2(
                     *args, CamV2SourceMode.DECODE
                 )
-            self.stream.synchronize()
+                self.stream.synchronize()
             self._check_owner()
-        if path == _DA and state.da_members and self.da_dual_trace:
-            assert state.device_layer_index is not None
-            cam_logger.info(
-                "CAM V2 DA ffn_done rank=%d layer_slot=%d selected=%s rows=%d at_ns=%d",
-                self.topology.world_rank,
-                state.device_layer_index.item(),
-                state.da_members,
-                rows,
-                monotonic_ns(),
-            )
-        if (
-            self._trace_enabled
-            and trace_final
-            and not (path == _DA and self.da_dual_enabled)
-        ):
-            cam_logger.info(
-                "CAM V2 PD trace ffn_done role=%s rank=%d sources=%s rows=%d at_ns=%d",
-                path,
-                t.world_rank,
-                trace_sources,
-                rows,
-                monotonic_ns(),
-            )
         self._slice_path = None
         self.current_slice = None
 
@@ -783,7 +641,4 @@ class CamV2A5PDSession(CamV2A5Session):
                 owner.close(self.store)
                 del self._owners[path]
         self.owner = None
-        if self.role_windows:
-            cam_logger.info("CAM V2 PD role owners released rank=%d", t.world_rank)
-        else:
-            cam_logger.info("CAM V2 PD both owners released rank=%d", t.world_rank)
+        cam_logger.info("CAM V2 PD role owners released rank=%d", t.world_rank)

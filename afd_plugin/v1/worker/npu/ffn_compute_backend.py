@@ -344,7 +344,9 @@ class MegaFFNServiceBackend:
         # Managed CAM uses budget scheduling. Its model-wide layer domain must
         # include configured draft IDs, independently of local registration.
         # This is not a Target/Draft SLO progress estimate.
-        self._model_total_layers = connector.vllm_config.model_config.hf_config.num_hidden_layers
+        self._model_total_layers = (
+            connector.vllm_config.model_config.hf_config.num_hidden_layers
+        )
         if draft_model is not None:
             draft_limit = draft_model.get_ffn_layer_id_limit()
             if type(draft_limit) is not int or draft_limit <= 0:
@@ -548,6 +550,8 @@ class CamV2ComputeBackend:
     instead of timing out in rendezvous.
     """
 
+    _fixed_capacity_ffn = False
+
     def __init__(
         self,
         afd_config: AFDConfig,
@@ -642,8 +646,8 @@ class CamV2ComputeBackend:
         from afd_plugin.compat.npu.afd_async_mxfp_stack import (
             load_afd_async_ffn_extension,
         )
-        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
-            CamV2A5Session,
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+            CamV2A5PDSession,
         )
         from afd_plugin.model_executor.ffn.npu.afd_async_mxfp import (
             AfdAsyncMXFPExecutor,
@@ -657,7 +661,7 @@ class CamV2ComputeBackend:
             raise ValueError(
                 "MXFP4 BF16 Push requires the Ascend 950 AFD_ASYNC session"
             )
-        device_layered = isinstance(session, CamV2A5Session) and session.device_layered
+        self._fixed_capacity_ffn = isinstance(session, CamV2A5PDSession)
         if not isinstance(model, AFDDeepseekV4ForCausalLM):
             raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
         load_afd_async_ffn_extension()
@@ -668,7 +672,9 @@ class CamV2ComputeBackend:
         self._registered_work = session.registered_work
         self._layer_ids = tuple(layer_ids)
         self._afd_async_executor = AfdAsyncMXFPExecutor(
-            layers_by_id, connector.expert_per_rank, device_layered=device_layered
+            layers_by_id,
+            connector.expert_per_rank,
+            device_layered=self._fixed_capacity_ffn,
         )
         cam_logger.info(
             "AFD_ASYNC W4A8MXFP executor: world_rank=%d layers=%d local_experts=%d",
@@ -742,6 +748,7 @@ class CamV2ComputeBackend:
                     dispatch_scale=state.dispatch_scale,
                 )
             else:
+                assert batch.output is not None
                 output = executor(batch.hidden_states, batch.groups, batch.output)
             self._connector.send_ffn_output(output, batch.context)
             return FFNTransaction(output, None)
@@ -793,7 +800,8 @@ class CamV2ComputeBackend:
 
     @property
     def needs_eager_fence(self) -> bool:
-        return True
+        # The fixed-capacity session checks completion on its own stream.
+        return not self._fixed_capacity_ffn
 
     @property
     def requires_ordered_shutdown(self) -> bool:

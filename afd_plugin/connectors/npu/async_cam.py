@@ -68,9 +68,9 @@ from afd_plugin.distributed import (
 )
 from afd_plugin.distributed.cam_v2_pd import (
     CAM_V2_PD_ROLE_KEY,
+    PA_ROUND_LIMIT,
     CamV2PDRole,
     cam_v2_role_source_masks,
-    cam_v2_role_windows_enabled,
     parse_cam_v2_pd_role,
 )
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
@@ -106,6 +106,11 @@ AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
 DEFAULT_REGISTRATION_TIMEOUT_S = 1800
 ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
 
+_CAM_V2_OPTIONS: Final = (
+    "dispatch_dtype",
+    "pa_comm_round_tokens",
+    "attention_topology",
+)
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "dynamicQuant",
@@ -114,6 +119,7 @@ _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
         "hccl_buffer_size",
         "registration_timeout_s",
         CAM_V2_PD_ROLE_KEY,
+        *_CAM_V2_OPTIONS,
     },
 )
 
@@ -183,6 +189,9 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     attn_ranks_per_dp: int = 1
     hccl_buffer_size: int | None = None
     cam_v2_pd_role: CamV2PDRole | None = None
+    dispatch_dtype: str = "mxfp8"
+    pa_comm_round_tokens: int = PA_ROUND_LIMIT
+    attention_topology: str = "mixed"
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
 
     @classmethod
@@ -220,12 +229,30 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 field_name="registration_timeout_s",
             ),
             cam_v2_pd_role=parse_cam_v2_pd_role(raw.get(CAM_V2_PD_ROLE_KEY)),
+            dispatch_dtype=raw.get("dispatch_dtype", "mxfp8"),
+            pa_comm_round_tokens=coerce_extra_positive_int(
+                raw.get("pa_comm_round_tokens", PA_ROUND_LIMIT),
+                field_name="pa_comm_round_tokens",
+            ),
+            attention_topology=raw.get("attention_topology", "mixed"),
             hccl_buffer_size=coerce_optional_extra_positive_int(
                 raw.get("hccl_buffer_size"),
                 field_name="hccl_buffer_size",
             ),
         )
 
+        if result.cam_v2_pd_role is None:
+            if any(key in raw for key in _CAM_V2_OPTIONS):
+                raise ValueError("CAM V2 settings require cam_v2_pd_role")
+        else:
+            if result.dynamic_quant != 0:
+                raise ValueError("CAM V2 requires dynamicQuant=0")
+            if result.dispatch_dtype not in ("mxfp8", "bf16"):
+                raise ValueError("dispatch_dtype must be mxfp8 or bf16")
+            if result.attention_topology not in ("mixed", "pa", "da"):
+                raise ValueError("attention_topology must be mixed, pa or da")
+            if result.pa_comm_round_tokens > PA_ROUND_LIMIT:
+                raise ValueError(f"pa_comm_round_tokens must be <= {PA_ROUND_LIMIT}")
         if result.ffn_mega_moe and result.dynamic_quant != 1:
             raise ValueError("ffn_mega_moe requires dynamicQuant=1")
         return result
@@ -241,6 +268,9 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             result["registration_timeout_s"] = self.registration_timeout_s
         if self.cam_v2_pd_role is not None:
             result[CAM_V2_PD_ROLE_KEY] = self.cam_v2_pd_role
+            result["dispatch_dtype"] = self.dispatch_dtype
+            result["pa_comm_round_tokens"] = self.pa_comm_round_tokens
+            result["attention_topology"] = self.attention_topology
         if self.hccl_buffer_size is not None:
             result["hccl_buffer_size"] = self.hccl_buffer_size
         return result
@@ -350,8 +380,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.topk,
                 self.max_num_batched_tokens // self.tp_size,
                 self.tp_size,
-                cam_receive_capacity(),
                 pd_role=extra_info.cam_v2_pd_role,
+                dispatch_dtype=extra_info.dispatch_dtype,
+                pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
+                attention_topology=extra_info.attention_topology,
             )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:
@@ -487,11 +519,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         hccl_mib = self.hccl_buffer_size_mb or os.environ.get("HCCL_BUFFSIZE", "")
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
-        if self.extra_info.cam_v2_pd_role is not None and (
-            cam_v2_role_windows_enabled()
-            and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
-        ):
-            _, da_sources = cam_v2_role_source_masks(self.attn_size)
+        if self.extra_info.cam_v2_pd_role is not None:
+            _, da_sources = cam_v2_role_source_masks(
+                self.attn_size, self.extra_info.attention_topology
+            )
             if da_sources:
                 parallel = self.vllm_config.parallel_config
                 count = 0

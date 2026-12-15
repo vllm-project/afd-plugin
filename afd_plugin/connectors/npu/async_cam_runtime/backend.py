@@ -43,7 +43,7 @@ class RegisteredExpertBatch:
     context: AFDTransferContext
     hidden_states: Tensor
     groups: tuple[LayerRows, ...]
-    output: Tensor
+    output: Tensor | None
 
 
 class RegisteredFFNWork(Protocol):

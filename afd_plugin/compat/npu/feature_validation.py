@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
@@ -27,8 +26,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
 )
 from afd_plugin.distributed.cam_v2_pd import (
-    CAM_V2_PD_ROLE_KEY,
-    cam_v2_role_windows_enabled,
+    configured_da_window_count_enabled,
 )
 from afd_plugin.validation import cam_receive_capacity
 
@@ -253,10 +251,7 @@ def _fail_if_unsupported_npu_afd_async_features(
             )
         cam_v2_da_dbo = (
             afd_config.is_attention_server
-            and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
-            and os.environ.get("AFD_CAM_V2_A5_FLASH") == "1"
-            and os.environ.get("AFD_CAM_V2_A5_DA_DUAL_WINDOW") == "1"
-            and cam_v2_role_windows_enabled()
+            and configured_da_window_count_enabled(afd_config)
         )
         if not vllm_config.model_config.enforce_eager or (
             extra_info.dynamic_quant == 0
@@ -310,7 +305,11 @@ def _fail_if_unsupported_npu_afd_async_features(
                 "only DSV4 DSpark is supported",
             )
 
-    receive_capacity = cam_receive_capacity()
+    # Only the legacy protocols size a global receive buffer from this factor.
+    # V2 plans PA rows per DP and negotiates DA window counts at startup.
+    receive_capacity = (
+        cam_receive_capacity() if extra_info.cam_v2_pd_role is None else None
+    )
     if speculative_config is not None and speculative_config.method == "dspark":
         draft_hf = speculative_config.draft_model_config.hf_config
         query_rows_per_request = speculative_config.num_speculative_tokens + (
@@ -323,7 +322,11 @@ def _fail_if_unsupported_npu_afd_async_features(
                 f"{draft_rows} > {max_num_batched_tokens}"
             )
     # Push chunks whole experts. Pull can split one expert across receive rounds.
-    if backend is CAMBackend.PUSH and receive_capacity < max_num_batched_tokens:
+    if (
+        backend is CAMBackend.PUSH
+        and receive_capacity is not None
+        and receive_capacity < max_num_batched_tokens
+    ):
         raise RuntimeError(
             "CAMAsyncAFDConnector requires BATCH_SIZE_FACTOR to allocate at least "
             f"max_num_batched_tokens={max_num_batched_tokens} "
