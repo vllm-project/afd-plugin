@@ -157,6 +157,7 @@ class _FakeTorch:
 
 def cam_vllm_config(*, tp_size=1, pcp_size=1, extra_config=None, dtype="bf16"):
     return SimpleNamespace(
+        speculative_config=None,
         additional_config={
             "afd": {
                 "connector_extra_config": extra_config
