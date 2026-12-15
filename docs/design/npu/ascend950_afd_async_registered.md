@@ -78,10 +78,21 @@ on each rank. Select `CAMAsyncAFDConnector`, eager execution and BF16 routed
 transport. The W4A8/W8A8 FFN quantizes the received BF16 rows locally.
 The connector negotiates the model's layer IDs, divides Attention ranks
 into TP members of each DP, and enables independent communication rounds.
-The first integration reuses a single physical slot per Attention rank.
-It serializes slot reuse through CombineRecv, uses a separate send stream to
-allow return credit to advance during multi-round sends, and reads FFN
-transaction headers on the host in eager mode. The owner admits capacity for
+Each Attention rank reuses one physical slot. In the registered-buffer
+model path, `attention_step()` collects a separate device status pair for
+each dispatch and return. The outermost step reads the pairs together and
+reports the first failure in submission order. Direct calls outside a step
+check each transfer immediately.
+
+For a single round the receiving stream waits on the publication event.
+If dispatch failed, a device-side check sets the local task's round count to
+zero. Both operators reject zero rounds before publishing or waiting for a
+ledger. The same check guards the next dispatch against a failed predecessor.
+For multiple rounds, CombineRecv starts as soon as the inputs are ready and
+returns credit to the separate send stream before joining its completion.
+Failed or interrupted steps retain ownership of outstanding resources.
+
+FFN reads transaction headers on the host in eager mode. The owner admits capacity for
 a whole expert group and its aligned rows. It enforces its own rank, shape,
 memory and AIV limits.
 

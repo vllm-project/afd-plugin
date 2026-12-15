@@ -5,7 +5,7 @@
 import argparse
 import os
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from time import monotonic
 
@@ -46,6 +46,10 @@ class Profile:
 
 SMALL = Profile(2, 2, 1, 256, 4, 2, 65, 64, (2, 5))
 FLASH = Profile(4, 4, 2, 4096, 256, 6, 4096, 262144, tuple(range(43)))
+CROSS_STREAM_WINDOW = 32
+# The third round forces the sender to reuse the first ledger bank.
+MULTI_ROUND_ROWS = 2 * CROSS_STREAM_WINDOW + 1
+CROSS_STREAM_PAIRS = ((7, MULTI_ROUND_ROWS), (MULTI_ROUND_ROWS, 7))
 
 
 def check_last_dispatch_records(session, ids, weights):
@@ -83,17 +87,7 @@ def check_last_dispatch_records(session, ids, weights):
         )
 
 
-def source_round(session, profile, rank, step, rows, device):
-    dp_rank, tp_rank = divmod(rank, profile.tp)
-    # The FFN scheduler gathers every TP member of a DP at the same layer,
-    # including members that publish zero rows in the first communication round.
-    layer = (
-        profile.layers[0]
-        if step == 0
-        else profile.layers[(dp_rank + step) % len(profile.layers)]
-    )
-    n = rows if step == 0 or rank == 0 else (0 if step == 1 else min(rows, 7))
-    context = AFDTransferContext(AFDTransferMetadata(layer, step, [n]))
+def source_tensors(profile, rank, step, n, device):
     token = torch.arange(n, device=device)[:, None]
     slot = torch.arange(profile.topk, device=device)
     # The profile pass uses the same balanced expert IDs as the model's dummy gate.
@@ -106,17 +100,78 @@ def source_round(session, profile, rank, step, rows, device):
     column = torch.arange(profile.hidden, device=device)
     # X in {-1, 0, 1} times an integer gain <= 251 is exactly representable in BF16.
     x = ((token * 7 + column + rank + step) % 17 % 3 - 1).bfloat16()
+    return x, ids, weights
+
+
+def weighted_reference(layer, x, ids, weights):
+    gains = 1 + (layer + ids) % 251
+    return (x.float() * (gains * weights).sum(dim=1, keepdim=True)).bfloat16()
+
+
+def source_round(session, profile, rank, step, rows, device):
+    dp_rank, tp_rank = divmod(rank, profile.tp)
+    # The FFN scheduler gathers every TP member of a DP at the same layer,
+    # including members that publish zero rows in the first communication round.
+    layer = (
+        profile.layers[0]
+        if step == 0
+        else profile.layers[(dp_rank + step) % len(profile.layers)]
+    )
+    n = rows if step == 0 or rank == 0 else (0 if step == 1 else min(rows, 7))
+    context = AFDTransferContext(AFDTransferMetadata(layer, step, [n]))
+    x, ids, weights = source_tensors(profile, rank, step, n, device)
     print(
         f"rank={rank} step={step} layer={layer} valid_rows={n} dispatch "
         f"dp={dp_rank} tp_member={tp_rank}",
         flush=True,
     )
-    session.dispatch(context, x, ids, weights, n)
-    actual = session.combine(step, context)
+    # Reuse the single slot inside one model step. Opposite inputs expose an
+    # overwritten return without inserting a host fence between transfers.
+    with session.attention_step():
+        session.dispatch(context, -x, ids, weights, n)
+        first = session.combine(step, context)
+        session.dispatch(context, x, ids, weights, n)
+        actual = session.combine(step, context)
     check_last_dispatch_records(session, ids, weights)
-    gains = 1 + (layer + ids) % 251
-    expected = (x.float() * (gains * weights).sum(dim=1, keepdim=True)).bfloat16()
+    expected = weighted_reference(layer, x, ids, weights)
+    torch.testing.assert_close(first, -expected, rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def cross_stream_round(session, profile, rank, step, device):
+    source = torch.npu.current_stream(device)
+    receiver = torch.npu.Stream(device=device)
+    assert receiver != source and receiver != session.send_stream
+    assert session.window == CROSS_STREAM_WINDOW
+    lengths = CROSS_STREAM_PAIRS[step]
+    transfers = []
+    expected = []
+    for index, rows in enumerate(lengths):
+        layer = profile.layers[index]
+        context = AFDTransferContext(AFDTransferMetadata(layer, step, [rows]))
+        x, ids, weights = source_tensors(profile, rank, index, rows, device)
+        transfers.append((context, x, ids, weights))
+        expected.append(weighted_reference(layer, x, ids, weights))
+
+    consumed = []
+    with session.attention_step():
+        for context, x, ids, weights in transfers:
+            session.dispatch(context, x, ids, weights, x.size(0))
+            with torch.npu.stream(receiver):
+                result = session.combine(step, context)
+            # Exercise the session's return dependency before the next dispatch
+            # or step exit can wait on the receiver. Release the original storage.
+            assert torch.npu.current_stream(device) == source
+            consumed.append(result.clone())
+            del result
+
+    for actual, reference in zip(consumed, expected, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    print(
+        f"rank={rank} step={step} cross-stream rows={lengths} "
+        f"window={session.window} BF16 outputs passed",
+        flush=True,
+    )
 
 
 def serve_round(session, store, keys, rank, step, local_experts):
@@ -150,11 +205,25 @@ def serve_round(session, store, keys, rank, step, local_experts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("small", "dsv4-flash"), default="small")
-    parser.add_argument(
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
         "--rows", type=int, help="first-step rows per source, up to profile capacity"
+    )
+    workload.add_argument(
+        "--cross-stream",
+        action="store_true",
+        help="exercise single/multi-round slot reuse with a separate receive stream",
     )
     args = parser.parse_args()
     profile = SMALL if args.profile == "small" else FLASH
+    if args.cross_stream:
+        # The standard Flash window spans the full source capacity. Narrow it
+        # only in this independent run, with the same geometry on all ranks.
+        profile = replace(
+            profile,
+            capacity=MULTI_ROUND_ROWS,
+            backend_rows=profile.sources * CROSS_STREAM_WINDOW,
+        )
     rows = profile.capacity if args.rows is None else args.rows
     if not 1 <= rows <= profile.capacity:
         parser.error(f"--rows must be in 1..{profile.capacity}")
@@ -187,7 +256,8 @@ def main():
         signature="identity-by-expert", layer_ids=profile.layers
     )
     store = dist.distributed_c10d._get_default_store()
-    startup.initialize(store, f"afd_async_v2:{args.profile}:{rows}:bf16")
+    mode = "cross-stream" if args.cross_stream else str(rows)
+    startup.initialize(store, f"afd_async_v2:{args.profile}:{mode}:bf16")
     session = RegisteredBufferSession(
         startup,
         topology,
@@ -203,13 +273,17 @@ def main():
         session.initialize(device, group_name)
         print(f"rank={rank} profile={args.profile} cfg={session.cfg}", flush=True)
         dist.barrier()
-        for step in range(3):
+        steps = len(CROSS_STREAM_PAIRS) if args.cross_stream else 3
+        for step in range(steps):
             keys = [
                 f"afd_async-roundtrip/{startup.session_epoch}/{step}/{a}"
                 for a in range(profile.sources)
             ]
             if is_source:
-                source_round(session, profile, rank, step, rows, device)
+                if args.cross_stream:
+                    cross_stream_round(session, profile, rank, step, device)
+                else:
+                    source_round(session, profile, rank, step, rows, device)
                 store.set(keys[rank], "done")
             else:
                 serve_round(session, store, keys, role_rank, step, experts)
