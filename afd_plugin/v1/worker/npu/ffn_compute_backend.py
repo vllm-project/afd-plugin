@@ -254,9 +254,52 @@ class MegaFFNServiceBackend:
         logger.info(
             "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids
         )
-        bundles = validate_expert_weight_bundles(
-            merge_expert_weight_bundles(model, draft_model)
+        draft_layout = (
+            connector.ep2_draft_layout()
+            if draft_model is not None and connector.ffn_size == 2
+            else None
         )
+        bundles = validate_expert_weight_bundles(
+            merge_expert_weight_bundles(model, draft_model),
+            allow_variable_expert_count=draft_model is not None
+            and (connector.ffn_size == 1 or draft_layout is not None),
+        )
+        if draft_layout is not None and draft_model is not None:
+            first_draft, draft_count, _ = draft_layout
+            rank = connector.topology.role_rank
+            target_layers = model.get_mxfp_expert_layers()
+            draft_layers = draft_model.get_mxfp_expert_layers()
+            if tuple(bundles) != tuple(layer_ids):
+                raise ValueError(
+                    "MegaFFN expert shards differ from CAM layer directory"
+                )
+            for layer, bundle in bundles.items():
+                count = (
+                    draft_count if layer >= first_draft else connector.expert_per_rank
+                )
+                if bundle.num_local_experts != count:
+                    raise ValueError(
+                        f"MegaFFN F{rank} layer {layer} expected {count} experts, "
+                        f"got {bundle.num_local_experts}"
+                    )
+                # Verify the loader's actual global-to-local map before giving
+                # the compact bank a linear directory derived from CAM rank.
+                layers = draft_layers if layer >= first_draft else target_layers
+                expert_map = layers[layer].experts.routed_experts.expert_map
+                expected = [-1] * (connector.ffn_size * count)
+                expected[rank * count : (rank + 1) * count] = range(count)
+                if expert_map is None or expert_map.tolist() != expected:
+                    raise ValueError(
+                        f"MegaFFN F{rank} layer {layer} expert map mismatch"
+                    )
+                logger.info(
+                    "MegaFFN F%d layer=%d linear shard=[%d,%d) count=%d",
+                    rank,
+                    layer,
+                    rank * count,
+                    (rank + 1) * count,
+                    count,
+                )
         logger.info("MegaFFN bundle export complete layers=%s", tuple(bundles))
         for bundle in bundles.values():
             if (
@@ -286,8 +329,9 @@ class MegaFFNServiceBackend:
             )
         first = bundles[min(bundles)]
         local_experts = first.num_local_experts
-        # Bundle validation already proved homogeneity, so any layer's values
-        # stand in for the whole set; the canonical (lowest) layer is used.
+        total_experts = sum(bundle.num_local_experts for bundle in bundles.values())
+        if any(bundle.num_local_experts > local_experts for bundle in bundles.values()):
+            raise ValueError("Expert bundle exceeds CAM session expert capacity")
         self._swiglu_limit = limits.pop()
         f_side_scaling = self._ffn_side_scaling(first)
         # Two explicit argument sets: packing needs the per-layer expert count
@@ -328,13 +372,13 @@ class MegaFFNServiceBackend:
         )
         logger.info(
             "MegaFFN WeightBank ready groups=%d device=%s",
-            local_experts * len(bundles),
+            total_experts,
             self.device,
         )
         service_args = MegaFfnArgs(
             hidden_size=first.hidden_size,
             moe_intermediate_size=first.intermediate_size,
-            n_routed_experts=local_experts * len(bundles),
+            n_routed_experts=total_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )

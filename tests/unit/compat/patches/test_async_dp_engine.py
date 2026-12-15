@@ -265,6 +265,30 @@ def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
     assert engine.shutdown_called is True
 
 
+@pytest.mark.parametrize("method", ["dspark", "mtp", None])
+def test_v41_async_dp_draft_cache_installed_in_engine(monkeypatch, method):
+    patch = _load_patch_module(monkeypatch)
+    core = sys.modules["vllm.v1.engine.core"]
+    config = _config()
+    config.model_config.hf_text_config = SimpleNamespace(model_type="deepseek_v41_text")
+    config.speculative_config = SimpleNamespace(method=method) if method else None
+    calls = []
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.model_executor.models.npu.deepseek_v41_dspark",
+        SimpleNamespace(install_draft_cache_grouping=lambda: calls.append("install")),
+    )
+    init = core.EngineCoreProc.__init__
+
+    def record_init(*args, **kwargs):
+        calls.append("engine")
+        init(*args, **kwargs)
+
+    monkeypatch.setattr(core.EngineCoreProc, "__init__", record_init)
+    patch.run_engine_core(vllm_config=config, dp_rank=1)
+    assert calls == (["install", "engine"] if method == "dspark" else ["engine"])
+
+
 def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -341,6 +365,7 @@ def test_attention_reclaims_shutdown_signal(
 
     def worker_init(*args, **kwargs):
         engine = base(*args, **kwargs)
+
         def install_worker_handler():
             handlers[signals.SIGTERM] = lambda *_: ignored.append(True)
 
@@ -363,7 +388,9 @@ def test_attention_reclaims_shutdown_signal(
         monkeypatch.setattr(patch, "EngineCoreProc", worker_init)
     else:
         monkeypatch.setattr(core, "DPEngineCoreProc", worker_init)
-    patch.run_engine_core(vllm_config=_config(async_dp=async_dp, device_type=device_type))
+    patch.run_engine_core(
+        vllm_config=_config(async_dp=async_dp, device_type=device_type)
+    )
 
     assert core.last_engine.shutdown_called
     if async_dp and device_type == "npu":

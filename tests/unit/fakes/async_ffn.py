@@ -354,7 +354,7 @@ def fake_megaffn_service(monkeypatch, events):
     return service
 
 
-def service_model(device):
+def service_model(device, *, start=0, count=2):
     """Three BF16 expert layers exporting backend-standardized bundles.
 
     Shapes follow the BF16 bundle contract: w13=[E, H, 2I], w2=[E, I, H]
@@ -370,10 +370,10 @@ def service_model(device):
             experts=SimpleNamespace(
                 routed_experts=SimpleNamespace(
                     w13_weight=SimpleNamespace(
-                        shape=(2, 64, 128), device=device, dtype="bfloat16"
+                        shape=(count, 64, 128), device=device, dtype="bfloat16"
                     ),
                     w2_weight=SimpleNamespace(
-                        shape=(2, 64, 64), device=device, dtype="bfloat16"
+                        shape=(count, 64, 64), device=device, dtype="bfloat16"
                     ),
                     dynamic_eplb=False,
                     activation=SimpleNamespace(value="silu"),
@@ -388,7 +388,7 @@ def service_model(device):
                 ),
             )
         )
-        for layer in (0, 1, 2)
+        for layer in range(start, start + 3)
     }
 
     def bundles():
@@ -403,24 +403,42 @@ def service_model(device):
 
     return SimpleNamespace(
         layers=layers,
-        get_experts_layer_indices=lambda: (0, 1, 2),
+        get_experts_layer_indices=lambda: tuple(layers),
+        get_ffn_layer_id_limit=lambda: start + 3,
+        get_mxfp_expert_layers=lambda: layers,
         get_expert_weight_bundles=bundles,
     )
 
 
 def cpu_registered_attention(
-    monkeypatch, runtime, torch, *, megaffn, capacity=32, backend_rows=128
+    monkeypatch,
+    runtime,
+    torch,
+    *,
+    megaffn,
+    capacity=32,
+    backend_rows=128,
+    topk=2,
+    experts=2,
+    ranks=1,
+    draft_layout=None,
 ):
     """Real Host dispatch/combine with CPU tensors and simulated NPU boundaries."""
     session = runtime.RegisteredBufferSession(
         None,
-        SimpleNamespace(attn_size=1, expert_per_rank=2, world_rank=0),
+        SimpleNamespace(
+            attn_size=ranks,
+            ffn_size=ranks,
+            expert_per_rank=experts // ranks,
+            world_rank=0,
+        ),
         4,
-        2,
+        topk,
         capacity,
         1,
         backend_rows,
         megaffn=megaffn,
+        draft_layout=draft_layout,
     )
     current = MagicMock()
     monkeypatch.setattr(
@@ -455,8 +473,8 @@ def cpu_registered_attention(
     session.owner.send_status = torch.empty(32, dtype=torch.uint8, device="meta")
     session.owner.recv_status = torch.empty_like(session.owner.send_status)
     session.cfg = dict(
-        num_ranks=1,
-        num_experts=2,
+        num_ranks=ranks,
+        num_experts=experts,
         num_tokens_per_tile=32,
         timeout_cycles=1000,
         num_vec_cores=8,

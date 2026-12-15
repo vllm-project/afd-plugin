@@ -1380,6 +1380,7 @@ def service_runner(monkeypatch):
         is_initialized=False,
         dynamic_quant=0,
         topk=2,
+        ffn_size=1,
         topology=SimpleNamespace(role_rank=0),
         release_megaffn_service=lambda: None,
         graph_startup=AsyncCAMGraphStartup(2, 2, 3),
@@ -1644,6 +1645,29 @@ def test_service_rejects_unbound_pull_retirement(service_runner):
     runner.session.requires_drain = True
     with pytest.raises(ValueError, match="Pull"):
         runner._initialize_compute_backend()
+
+
+@pytest.mark.parametrize("wrong_rank", [False, True])
+def test_ep2_service_checks_loaded_draft_expert_ownership(service_runner, wrong_rank):
+    runner, connector, service, _ = service_runner
+    connector.ffn_size, connector.expert_per_rank = 2, 2
+    connector.topology.role_rank = 1
+    connector.ep2_draft_layout = lambda: (3, 1, 1)
+    runner.draft_model = service_model(runner.device, start=3, count=1)
+    for moe in runner.model.layers.values():
+        moe.experts.routed_experts.expert_map = SimpleNamespace(
+            tolist=lambda: [-1, -1, 0, 1]
+        )
+    for moe in runner.draft_model.layers.values():
+        ids = [0, -1] if wrong_rank else [-1, 0]
+        moe.experts.routed_experts.expert_map = SimpleNamespace(tolist=ids.copy)
+    runner._compute_backend = None
+    if wrong_rank:
+        with pytest.raises(ValueError, match="F1 layer 3 expert map mismatch"):
+            runner._initialize_compute_backend()
+    else:
+        runner._initialize_compute_backend()
+        assert service.args.n_routed_experts == 9
 
 
 @pytest.mark.parametrize("draft_ids", [(), (43, 44, 45)])

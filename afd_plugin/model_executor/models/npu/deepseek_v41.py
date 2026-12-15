@@ -53,7 +53,15 @@ def _checkpoint_weight_roles(name: str) -> frozenset[str]:
 class AFDDeepseekV41MoE(nn.Module):
     """Keep V4.1's gate/shared MLP and send native routes through existing CAM."""
 
-    def __init__(self, *, config, vllm_config, prefix: str, layer_idx: int):
+    def __init__(
+        self,
+        *,
+        config,
+        vllm_config,
+        prefix: str,
+        layer_idx: int,
+        is_draft_layer: bool = False,
+    ):
         super().__init__()
         self.config = config
         self.gate = native.GateLinear(
@@ -70,10 +78,10 @@ class AFDDeepseekV41MoE(nn.Module):
                 torch.empty(config.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-            if config.vision_n_layers > 0
+            if not is_draft_layer and config.vision_n_layers > 0
             else None
         )
-        uses_hash = layer_idx < config.num_hash_layers
+        uses_hash = not is_draft_layer and layer_idx < config.num_hash_layers
         self.gate.tid2eid = (
             nn.Parameter(
                 torch.zeros(
@@ -224,12 +232,17 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             reduce_results=not self.use_sequence_parallel_moe,
         )
 
+        # ### PATCH START: preserve mtp.i names but use F's global CAM domain.
         self.mlp = AFDDeepseekV41MoE(
             config=config,
             vllm_config=vllm_config,
             prefix=f"{prefix}.mlp",
-            layer_idx=layer_idx,
+            layer_idx=config.num_hidden_layers + layer_idx
+            if is_draft_layer
+            else layer_idx,
+            is_draft_layer=is_draft_layer,
         )
+        # ### PATCH END: global CAM layer IDs.
         self.input_layernorm = native.RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = native.RMSNorm(
             config.hidden_size, eps=self.norm_eps

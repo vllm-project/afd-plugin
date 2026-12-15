@@ -71,6 +71,84 @@ def test_registered_dispatch_rejects_missing_or_wrong_layout(
         )
 
 
+@pytest.mark.parametrize("valid", [0, 4])
+def test_draft_padding_uses_distinct_live_experts(
+    monkeypatch, registered_runtime, valid
+):
+    torch, runtime = registered_runtime
+    session, _, _ = cpu_registered_attention(
+        monkeypatch,
+        runtime,
+        torch,
+        megaffn=True,
+        topk=6,
+        backend_rows=16384,
+        experts=384,
+    )
+    send = session.ops.afd_async_dispatch_send_arch35 = Mock()
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    ids = torch.tensor([[0, 1, 2], [3, 4, 5], [127, 1, 4], [22, 23, 24], [1, 2, 3]])
+    weights = torch.tensor([[0.25, 0.5, 0.75]]).repeat(5, 1)
+    session.dispatch(
+        context, torch.zeros((5, 4), dtype=torch.bfloat16), ids, weights, valid
+    )
+    wire_ids, wire_weights, mask = send.call_args.args[2:5]
+    assert mask.tolist() == [i < valid for i in range(5)]
+    assert torch.equal(wire_ids[:valid, :3], ids[:valid])
+    assert torch.equal(wire_weights[:valid, :3], weights[:valid])
+    assert all(len(set(row)) == 6 for row in wire_ids[:valid].tolist())
+    assert ((wire_ids[:valid] >= 0) & (wire_ids[:valid] < 128)).all()
+    assert (wire_ids[valid:] == -1).all()
+    assert not wire_weights[:, 3:].count_nonzero()
+    assert not wire_weights[valid:].count_nonzero()
+
+
+@pytest.mark.parametrize("layer", [2, 3, 5])
+def test_ep2_dispatch_and_combine_share_wire_ids(
+    monkeypatch, registered_runtime, layer
+):
+    torch, runtime = registered_runtime
+    session, _, _ = cpu_registered_attention(
+        monkeypatch,
+        runtime,
+        torch,
+        megaffn=True,
+        topk=6,
+        backend_rows=16384,
+        experts=384,
+        ranks=2,
+        draft_layout=(3, 64, 3),
+    )
+    session.layout = SimpleNamespace(layers=tuple(range(6)))
+    send = session.ops.afd_async_dispatch_send_arch35 = Mock()
+    recv = session.ops.afd_async_combine_recv_arch35 = Mock()
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=layer))
+    original = [[0, 63, 64], [100, 127, 1]]
+    expected = [[0, 63, 192], [228, 255, 1]]
+    if layer == 2:
+        original = expected = [row + [191, 192, 383] for row in original]
+    ids = torch.tensor(original + [original[0]])
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    session.dispatch(
+        context, torch.zeros((3, 4), dtype=torch.bfloat16), ids, weights, 2
+    )
+    session.combine(0, context)
+    wire, scales = send.call_args.args[2:4]
+    assert wire[:2, : ids.size(1)].tolist() == expected
+    # Dispatch takes the input extent, Combine the full registered capacity.
+    combined_ids, combined_weights = recv.call_args.args[8:10]
+    assert torch.equal(combined_ids[: len(ids)], wire)
+    assert torch.equal(combined_weights[: len(ids)], scales)
+    assert (combined_ids[len(ids) :] == -1).all()
+    assert not combined_weights[len(ids) :].count_nonzero()
+    assert ids[:2].tolist() == original
+    assert (wire[2:] == -1).all()
+    assert all(len(set(row)) == 6 for row in wire[:2].tolist())
+    if layer >= 3:
+        assert (wire[:2] % 192 < 64).all()
+        assert not scales[:, 3:].count_nonzero()
+
+
 def test_registered_dispatch_uses_only_valid_tail_rows(monkeypatch, registered_runtime):
     torch, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(

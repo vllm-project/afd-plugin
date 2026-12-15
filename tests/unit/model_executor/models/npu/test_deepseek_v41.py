@@ -3,6 +3,7 @@
 """CPU role ownership and bundle exports; no Device execution is simulated."""
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,100 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
+from tests.unit.fakes.async_ffn import load_host_module
+
+
+@pytest.fixture
+def draft_loader(monkeypatch):
+    class NativeDraft(torch.nn.Module):
+        def load_weights(self, weights):
+            return {name for name, _ in weights}
+
+    native = SimpleNamespace(
+        DeepseekV41DSparkModel=torch.nn.Module,
+        DSparkDeepseekV41ForCausalLM=NativeDraft,
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.models.deepseek_v41", SimpleNamespace(dspark=native)
+    )
+    module = load_host_module(
+        monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41_dspark"
+    )
+    model = module.AFDV41DraftExperts.__new__(module.AFDV41DraftExperts)
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(num_dspark_layers=1)
+    model.config = SimpleNamespace(n_routed_experts=2)
+    return model
+
+
+@pytest.mark.parametrize("stage", ["ffn", "mlp"])
+def test_draft_loads_only_routed_expert_weights_and_scales(draft_loader, stage):
+    keys = {
+        f"mtp.0.{stage}.experts.{expert}.w{proj}.{kind}"
+        for expert in range(2)
+        for proj in (1, 2, 3)
+        for kind in ("weight", "scale")
+    }
+    other = {
+        "layers.0.ffn.experts.0.w1.weight",
+        "mtp.0.ffn.shared_experts.w1.weight",
+        "mtp.0.ffn.gate.weight",
+        "mtp.0.attn.wq_a.weight",
+    }
+    assert draft_loader.load_weights((k, None) for k in keys | other) == keys
+
+
+@pytest.mark.parametrize("keys", [[], ["mtp.0.ffn.experts.0.w1.weight"]])
+def test_draft_rejects_incomplete_expert_weights(draft_loader, keys):
+    with pytest.raises(ValueError, match="incomplete V4.1 draft"):
+        draft_loader.load_weights((k, None) for k in keys)
+
+
+def test_draft_rejects_duplicate_shard_alias(draft_loader):
+    keys = ["mtp.0.ffn.experts.0.w1.weight", "mtp.0.mlp.experts.0.gate_proj.weight"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        draft_loader.load_weights((key, None) for key in keys)
+
+
+@pytest.mark.parametrize("sources", [1, 3])
+def test_draft_cache_uses_distinct_physical_slots(monkeypatch, sources):
+    pytest.importorskip("vllm_ascend")
+    from vllm_ascend.core import kv_cache_config_builder as builder
+    from vllm_ascend.models.deepseek_v41 import cache_config as cache
+
+    from afd_plugin.model_executor.models.npu.deepseek_v41_dspark import (
+        install_draft_cache_grouping,
+    )
+
+    monkeypatch.setattr(cache, "uses_a5_packed_cache", lambda: True)
+    specs = {}
+    for layer in range(sources):
+        prefix = f"model.layers.{layer}.self_attn"
+        specs[prefix + ".long_kv_cache"] = cache.make_mla_cache_spec(
+            block_size=128, head_size=512, compress_ratio=4
+        )
+        specs[prefix + ".indexer.k_cache"] = cache.make_index_cache_spec(
+            block_size=128, head_size=128, compress_ratio=4
+        )
+    drafts = [f"mtp.{i}.self_attn.swa_cache" for i in range(3)]
+    for name in drafts + [f"model.layers.{i}.self_attn.swa_cache" for i in range(3)]:
+        specs[name] = cache.make_swa_cache_spec(
+            block_size=128,
+            window_size=128,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_dtype="auto",
+        )
+    monkeypatch.setattr(builder, "group_cache_specs", cache.group_cache_specs)
+    install_draft_cache_grouping()
+    install_draft_cache_grouping()
+    grouped = builder.group_cache_specs(specs)
+    if sources == 3:
+        assert grouped == cache.group_cache_specs(specs)
+    groups = cache.make_cache_groups(grouped)
+    _, slots = cache._get_worker_layer_tuples(groups)
+    assert sorted(name for slot in slots for name in slot) == sorted(specs)
+    assert all(len(set(slot).intersection(drafts)) <= 1 for slot in slots)
 
 
 @pytest.fixture
@@ -183,6 +278,12 @@ def test_decoder_constructor_does_not_allocate_native_routed_experts(adapter):
     assert layer.layer_idx == layer.mlp.layer_idx == 2
     assert layer.engram is None
     assert layer.hc_ffn_fn.shape == (24, 32)
+
+    config.num_hidden_layers = 3
+    draft = cls(vllm_config, "mtp.2", config=config, is_draft_layer=True)
+    assert draft.layer_idx == 2
+    assert draft.mlp.layer_idx == 5
+    assert draft.engram is None
 
 
 @pytest.mark.parametrize("uses_hash", [False, True])

@@ -360,6 +360,22 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         backend = select_cam_backend(pull=extra_info.ffn_mega_moe)
         self._session = self._create_session(backend, extra_info)
 
+    def ep2_draft_layout(self) -> tuple[int, int, int] | None:
+        """First draft layer, local expert count and logical K for linear EP2."""
+        if self.ffn_size != 2:
+            return None
+        spec = self.vllm_config.speculative_config
+        if spec is None or spec.method != "dspark":
+            return None
+        target = self.vllm_config.model_config.hf_text_config
+        if target.model_type not in ("deepseek_v41", "deepseek_v41_text"):
+            return None
+        draft = spec.draft_model_config.hf_text_config
+        count, remainder = divmod(draft.n_routed_experts, self.ffn_size)
+        if remainder or not 0 < count <= self.expert_per_rank:
+            raise ValueError("Draft experts must fit equal CAM rank partitions")
+        return target.num_hidden_layers, count, draft.num_experts_per_tok
+
     def _create_session(
         self, backend: CAMBackend, extra_info: AFDAsyncExtraInfo
     ) -> PushCAMSession | PullCAMSession | RegisteredBufferSession:
@@ -397,6 +413,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.tp_size,
                 cam_receive_capacity(),
                 megaffn=self.afd_config.ffn_compute_backend == "mega_ffn",
+                draft_layout=self.ep2_draft_layout(),
             )
         if backend is CAMBackend.PULL:
             return PullCAMSession(
@@ -616,6 +633,19 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """Run the target vLLM-Ascend router on Attention."""
         return select_cam_experts(**kwargs)
 
+    def _routing_topk(self, layer_idx: int) -> int:
+        """Check logical K before RegisteredBufferSession pads to wire K."""
+        if isinstance(self._session, RegisteredBufferSession):
+            spec = self.vllm_config.speculative_config
+            if spec is not None and spec.method == "dspark":
+                target = self.vllm_config.model_config.hf_text_config
+                if (
+                    target.model_type in ("deepseek_v41", "deepseek_v41_text")
+                    and layer_idx >= target.num_hidden_layers
+                ):
+                    return spec.draft_model_config.hf_text_config.num_experts_per_tok
+        return self.topk
+
     def send_attn_output(
         self,
         hidden_states: Tensor,
@@ -651,7 +681,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             topk_ids,
             topk_weights,
             batch_size=states.batch_size,
-            topk=states.topk,
+            topk=self._routing_topk(metadata.layer_idx),
         )
         if states.batch_size > self.max_num_batched_tokens // self.tp_size:
             raise ValueError(

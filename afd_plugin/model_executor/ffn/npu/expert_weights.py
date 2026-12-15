@@ -344,9 +344,7 @@ def expert_weight_bundle(
         num_local_experts=int(w13.shape[0]),
         activation=str(routed.activation.value),
         swiglu_limit=float(
-            moe_config.swiglu_limit
-            if moe_config.swiglu_limit is not None
-            else 0.0
+            moe_config.swiglu_limit if moe_config.swiglu_limit is not None else 0.0
         ),
         swiglu_alpha=moe_config.swiglu_alpha,
         swiglu_beta=moe_config.swiglu_beta,
@@ -360,6 +358,8 @@ def expert_weight_bundle(
 
 def validate_expert_weight_bundles(
     bundles: Mapping[int, ExpertWeightBundle],
+    *,
+    allow_variable_expert_count: bool = False,
 ) -> dict[int, ExpertWeightBundle]:
     """Validate exported bundles and return them keyed by ascending layer.
 
@@ -396,6 +396,8 @@ def validate_expert_weight_bundles(
             "shared_experts",
             "dynamic_eplb",
         ):
+            if field == "num_local_experts" and allow_variable_expert_count:
+                continue
             if getattr(bundle, field) != getattr(canonical, field):
                 raise ValueError(
                     f"expert bundle layer {layer}: {field} differs from layer "
@@ -441,8 +443,7 @@ def _validate_bundle(layer: int, bundle: ExpertWeightBundle) -> None:
                 )
             if shape[0] != experts_dim:
                 raise ValueError(
-                    prefix
-                    + f"{name} leads with {shape[0]} experts, "
+                    prefix + f"{name} leads with {shape[0]} experts, "
                     f"expected {experts_dim}"
                 )
             if tensor.dtype != dtype:
@@ -467,8 +468,7 @@ def _validate_bundle(layer: int, bundle: ExpertWeightBundle) -> None:
                 raise ValueError(prefix + f"missing {name}")
             if tuple(tensor.shape) != shape:
                 raise ValueError(
-                    prefix
-                    + f"{name} requires shape {shape}, got {tuple(tensor.shape)}"
+                    prefix + f"{name} requires shape {shape}, got {tuple(tensor.shape)}"
                 )
             if tensor.dtype != dtype:
                 raise ValueError(

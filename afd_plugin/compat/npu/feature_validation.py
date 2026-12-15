@@ -200,6 +200,18 @@ def _fail_if_unsupported_npu_afd_async_features(
 
     parallel_config = vllm_config.parallel_config
     speculative_config = vllm_config.speculative_config
+    experimental_dspark = (
+        speculative_config is not None
+        and vllm_config.model_config.hf_text_config.model_type
+        in ("deepseek_v41", "deepseek_v41_text")
+        and speculative_config.method == "dspark"
+        and (afd_config.num_attention_ranks, afd_config.num_ffn_ranks)
+        in ((1, 1), (2, 2))
+        and afd_config.ffn_compute_backend == "mega_ffn"
+        and extra_info.dynamic_quant == 0
+        and vllm_config.model_config.enforce_eager
+        and speculative_config.enforce_eager
+    )
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     backend = select_cam_backend(pull=extra_info.ffn_mega_moe)
     if get_ascend_device_type() == AscendDeviceType.A5:
@@ -246,7 +258,11 @@ def _fail_if_unsupported_npu_afd_async_features(
             )
         if extra_info.ffn_mega_moe:
             raise RuntimeError("Ascend 950 AFD_ASYNC requires Push transport")
-        if extra_info.dynamic_quant == 0 and speculative_config is not None:
+        if (
+            extra_info.dynamic_quant == 0
+            and speculative_config is not None
+            and not experimental_dspark
+        ):
             raise RuntimeError(
                 "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
             )
@@ -275,7 +291,10 @@ def _fail_if_unsupported_npu_afd_async_features(
         )
     if speculative_config is not None:
         if speculative_config.method == "dspark":
-            if vllm_config.model_config.hf_text_config.model_type != "deepseek_v4":
+            if (
+                not experimental_dspark
+                and vllm_config.model_config.hf_text_config.model_type != "deepseek_v4"
+            ):
                 raise RuntimeError("AFD DSpark supports only DeepSeek-V4 on NPU")
             # The shared MRV2 validator owns PP/CP and static EP constraints.
             # Keep only the additional target/draft restrictions here.
@@ -314,6 +333,11 @@ def _fail_if_unsupported_npu_afd_async_features(
     )
     if speculative_config is not None and speculative_config.method == "dspark":
         draft_hf = speculative_config.draft_model_config.hf_config
+        if experimental_dspark and (
+            speculative_config.draft_model_config.hf_text_config.n_routed_experts
+            % afd_config.num_ffn_ranks
+        ):
+            raise ValueError("Async CAM requires draft experts divisible by FFN ranks")
         query_rows_per_request = speculative_config.num_speculative_tokens + (
             not getattr(draft_hf, "sample_from_anchor", True)
         )
