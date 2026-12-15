@@ -87,11 +87,31 @@ In an Attention trace, check that the single-round receive waits
 on the send event on device and that the next layer can be queued without a
 host status read. Expect one status read at the end of the step. The 65-row
 small case exercises multiple rounds, where CombineRecv must return credit
-before DispatchSend can finish. Compare the dispatch-to-receive gaps and the
-whole step time at the same row count, including the device status checks.
+before DispatchSend can finish.
 Keep the elastic rank logs, CANN process logs, exception dump and exact wheel
 together. Record the wheel SHA-256 and the loaded kernel descriptors for any
 comparison of fault PCs.
+
+### Compare Attention status handling
+
+Use the same eight dies, software stack, Flash checkpoint, prompts, batch
+sizes, warmup and repetitions for three eager 4A4F decode runs. Disable DBO
+and CAM V2, keep the standard 4096-row window and record each wheel's commit.
+
+| Revision | Status handling |
+| --- | --- |
+| `1bbbb35b` (parent of #743 on the target branch) | Host checks at every layer |
+| `9e21af67` (#743 as merged) | Device guards plus one batched host check |
+| This revision | One batched host check with no per-layer guards |
+
+Verify output tokens first. Capture matching steady-state decode steps with
+`AFD_NPU_ATTENTION_PROFILER_ENABLE=1` and set
+`AFD_NPU_ATTENTION_PROFILER_SKIP_FIRST` to skip startup and warmup. Use a
+separate `AFD_NPU_ATTENTION_PROFILER_DIR` for each run. Compare host gaps
+around CombineRecv, device time for the guard comparison, reduction and
+masked fill, and CombineRecv kernel duration separately. Measure total step
+latency with profiling disabled. Compare the last two runs to isolate the
+cost of the guards.
 
 ### DeepEP reference pipeline
 

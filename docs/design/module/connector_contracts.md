@@ -343,7 +343,8 @@ FFN receive/send methods reject Pull use.
 On Ascend 950, the default [registered-buffer session](../npu/ascend950_afd_async_registered.md)
 orders single-slot reuse on the device. The outermost `attention_step()`
 checks the status of every send and return before the forward result leaves
-the runner. A failed transfer blocks further publication on that slot.
+the runner. Later transfers in the same step can already be queued when an
+error is detected. A failed step prevents reuse in the next step.
 Standalone calls check status at each combine. The opt-in CAM V2 PA/DA
 sessions own their own window and completion rules.
 

@@ -436,7 +436,6 @@ def cpu_registered_attention(
     session.device, session.group = torch.device("cpu"), "cpu-test"
     session.layout = SimpleNamespace(layers=(0,))
     session.send_stream = MagicMock()
-    session.transfer_done = torch.tensor([2, 0], dtype=torch.int32)
     storage = torch.zeros(32, dtype=torch.int32)
     session.owner = SimpleNamespace(
         **{

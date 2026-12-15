@@ -62,14 +62,15 @@ def test_failed_single_round_reports_source_before_waiting_for_return(
 
 
 @pytest.mark.parametrize(
-    ("failed_status", "message"),
+    ("sent", "received", "message"),
     [
-        ("send_status", "DispatchSend failed on rank 0, layer 7: state=3, error=4"),
-        ("recv_status", r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
+        # A rejected send can also leave CombineRecv waiting until timeout.
+        ([3, 4], [3, 7], "DispatchSend failed on rank 0, layer 7: state=3, error=4"),
+        ([2, 0], [3, 4], r"CombineRecv failed on rank 0, layer 7: \[3, 4\]"),
     ],
 )
-def test_attention_step_preserves_first_error_and_blocks_slot_reuse(
-    monkeypatch, registered_runtime, failed_status, message
+def test_attention_step_keeps_round_counts_and_reports_first_error_at_exit(
+    monkeypatch, registered_runtime, sent, received, message
 ):
     torch, runtime = registered_runtime
     session, tasks, returns = cpu_registered_attention(
@@ -78,22 +79,24 @@ def test_attention_step_preserves_first_error_and_blocks_slot_reuse(
     session.layout = SimpleNamespace(layers=(0, 7, 8))
     x = torch.ones((1, 4), dtype=torch.bfloat16)
     ids, weights = torch.tensor([[0, 1]]), torch.ones((1, 2))
-    failure = vars(session.owner)[failed_status]
 
     with pytest.raises(RuntimeError, match=message), session.attention_step():
         for layer in session.layout.layers:
             context = SimpleNamespace(
                 metadata=SimpleNamespace(stage_idx=0, layer_idx=layer)
             )
-            failure[:2] = torch.tensor([3, 4] if layer == 7 else [2, 0])
+            session.owner.send_status[:2] = torch.tensor(sent if layer == 7 else [2, 0])
+            session.owner.recv_status[:2] = torch.tensor(
+                received if layer == 7 else [2, 0]
+            )
             with session.attention_step():
                 session.dispatch(context, x, ids, weights, 1)
                 session.combine(0, context)
 
-    # A zero-round task fails native admission before publishing to the peer.
-    assert [unpack("<16I", task)[6] for task in tasks] == [1, 1, 0]
-    # The failed send has no ledger. Its own receive must reject immediately.
-    assert unpack("<16I", returns[1])[6] == (0 if failed_status == "send_status" else 1)
+    # All three transfers keep their requested geometry until the step reports
+    # the error. The failed step still prevents reuse by a subsequent step.
+    assert [unpack("<16I", task)[6] for task in tasks] == [1, 1, 1]
+    assert returns == tasks
     with pytest.raises(RuntimeError, match="pending return"):
         session.dispatch(context, x, ids, weights, 1)
     with pytest.raises(RuntimeError, match="Outstanding"):

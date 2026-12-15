@@ -55,7 +55,6 @@ if TYPE_CHECKING:
     )
 
 _TASK = Struct("<16I")
-_TASK_ROUNDS_WORD = 6
 _STATUS_WORDS = 8
 _ABI_VERSION = 2
 _LOCAL_ROUNDS = 1
@@ -282,8 +281,8 @@ class RegisteredBufferSession(CAMSession):
             if self.pending is not None:
                 raise RuntimeError("AFD_ASYNC attention step ended before CombineRecv")
             if self._step_status:
-                # Returns are ordered across streams. Read every pair once,
-                # reporting the original failure before any rejected successor.
+                # Report the first error in submission order, including a
+                # rejected send whose matching receive subsequently timed out.
                 self._wait_for_return(torch.npu.current_stream(self.device))
                 statuses = torch.stack([pair for _, pair in self._step_status]).tolist()
                 for (layer, _), (sent, received) in zip(
@@ -299,13 +298,6 @@ class RegisteredBufferSession(CAMSession):
     def _wait_for_return(self, stream: torch.npu.Stream) -> None:
         if self._return_stream is not None and stream != self._return_stream:
             stream.wait_stream(self._return_stream)
-
-    def _guard_task(self, task: torch.Tensor, status: torch.Tensor) -> None:
-        # Both arch35 kernels reject num_comm_rounds == 0 at admission, before
-        # publishing work or waiting on a ledger. Keep this decision on device.
-        failed = (status[:, :2] != self.transfer_done).any()
-        rounds = task.view(torch.int32).narrow(0, _TASK_ROUNDS_WORD, 1)
-        rounds.masked_fill_(failed.reshape(1), 0)
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         return (
@@ -352,9 +344,6 @@ class RegisteredBufferSession(CAMSession):
         if t.world_rank < t.attn_size:
             o.prepare_combine_recv(round_step=False, fair_round_robin=False)
             self.send_stream = torch.npu.Stream(device=self.device)
-            self.transfer_done = torch.tensor(
-                _TRANSFER_DONE, dtype=torch.int32, device=self.device
-            )
             self.sf = torch.empty(1, dtype=torch.int16, device=device)
             self.progress = torch.empty(0, dtype=torch.uint8, device=device)
         else:
@@ -491,7 +480,6 @@ class RegisteredBufferSession(CAMSession):
         if self._defer_status:
             if self._step_status:
                 self._wait_for_return(current)
-                self._guard_task(task, self._step_status[-1][1])
             # Native status outputs are caller-owned. A separate pair per
             # transfer prevents later layers overwriting an earlier failure.
             status = torch.empty(
@@ -577,16 +565,15 @@ class RegisteredBufferSession(CAMSession):
                 "AFD_ASYNC return does not match the outstanding source slot"
             )
         o, c = self._registered_owner, self.cfg
-        # A single round publishes its ledger and returns independently. If it
-        # rejects the task, there is no ledger for a blocking receive to consume.
+        # The single-round event orders publication. Inside attention_step(),
+        # a rejected send can leave the receive waiting for the ledger until
+        # the native timeout. Direct calls still check the send immediately.
         # A multi-round send can need credit from this receive to reuse its slot.
         if p.status is not None:
             if not self._defer_status:
                 raise RuntimeError("Cannot resume an aborted AFD_ASYNC attention step")
             current = torch.npu.current_stream(self.device)
             current.wait_event(p.sent if p.rounds == 1 else p.inputs_ready)
-            if p.rounds == 1:
-                self._guard_task(p.task, p.status[:1])
         elif p.rounds == 1:
             self._check_dispatch_status(p)
         else:
