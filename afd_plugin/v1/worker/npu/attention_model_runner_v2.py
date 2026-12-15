@@ -339,6 +339,15 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     ) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
         if not self.connector.is_initialized:
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.use_dspark()
+                and self.model_config.hf_text_config.model_type
+                in ("deepseek_v41", "deepseek_v41_text")
+            ):
+                # With Engram in HBM the draft loader's cached blocks can
+                # starve HCCL, which allocates outside the PyTorch pool.
+                torch.npu.empty_cache()
             self.connector.init_afd_connector()
 
     # Native MRV2 imports its factory by value; scope that binding while

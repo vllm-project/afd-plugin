@@ -15,6 +15,7 @@ from vllm.v1.worker.dp_utils import should_skip_dp_coordination  # noqa: E402
 
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (  # noqa: E402
     AFDNPUAttentionModelRunnerV2,
+    NPUModelRunnerV2,
 )
 from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
@@ -30,6 +31,38 @@ def metadata_runner():
     runner._afd_transaction_counter = 0
     runner._is_warmup = runner._afd_is_profile = False
     return runner
+
+
+@pytest.mark.parametrize(
+    "model_type,method,initialized,expected",
+    [
+        ("deepseek_v41_text", "dspark", False, ["load", "release", "connect"]),
+        ("deepseek_v41", "dspark", False, ["load", "release", "connect"]),
+        ("deepseek_v41", None, False, ["load", "connect"]),
+        ("deepseek_v4", "dspark", False, ["load", "connect"]),
+        ("deepseek_v41", "dspark", True, ["load"]),
+    ],
+)
+def test_release_draft_loading_cache_before_cam(
+    metadata_runner, monkeypatch, model_type, method, initialized, expected
+):
+    import torch
+
+    calls = []
+    monkeypatch.setattr(NPUModelRunnerV2, "load_model", lambda *_: calls.append("load"))
+    monkeypatch.setattr(torch.npu, "empty_cache", lambda: calls.append("release"))
+    runner = metadata_runner
+    runner.speculative_config = (
+        SimpleNamespace(use_dspark=lambda: method == "dspark") if method else None
+    )
+    runner.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type=model_type)
+    )
+    runner.connector = SimpleNamespace(
+        is_initialized=initialized, init_afd_connector=lambda: calls.append("connect")
+    )
+    runner.load_model()
+    assert calls == expected
 
 
 def _context(num_tokens):
