@@ -36,8 +36,9 @@ case "$transport" in
         export LD_LIBRARY_PATH="$nvlib:$deps/libucx/lib:${LD_LIBRARY_PATH:-}"
         python -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$nvlib/nvshmem_transport_ucx.so.3"
         nvcc --version
+        read -r -a includes <<< "$(python -m pybind11 --includes)"
         nvcc -std=c++17 -arch=sm_89 -rdc=true -shared -Xcompiler=-fPIC \
-            $(python -m pybind11 --includes) -I"$nvlib/../include" \
+            "${includes[@]}" -I"$nvlib/../include" \
             csrc/gpu/async_transport.cu -L"$nvlib" -lnvshmem_device \
             -l:libnvshmem_host.so.3 -lcuda -o afd_plugin/_C_gpu_async.so
         python -c 'from afd_plugin import _C_gpu_async; print(_C_gpu_async)'
