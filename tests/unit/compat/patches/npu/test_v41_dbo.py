@@ -3,6 +3,7 @@
 """CPU regression checks for the two independent vLLM admission paths."""
 
 import sys
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -155,20 +156,65 @@ def test_revalidation_keeps_native_checks(config, monkeypatch, cpu_offload):
     assert len(Config._get_dbo_unsupported_features(config)) == 2
 
 
-@pytest.mark.parametrize("pending", [False, True])
-def test_drain_precedes_cancel_only_for_pending_clients(config, monkeypatch, pending):
-    events = []
-    client = SimpleNamespace(
-        vllm_config=config,
-        output_handler="cancel",
-        output_processor=SimpleNamespace(has_unfinished_requests=lambda: pending),
-        engine_core=SimpleNamespace(shutdown=lambda timeout: events.append(timeout)),
-    )
+@pytest.fixture
+def async_llm(monkeypatch):
+    class AsyncLLM:
+        def __init__(self, config, pending=False):
+            self.vllm_config = config
+            self.events = []
+            self.output_handler = self.events
+            self.output_processor = SimpleNamespace(
+                has_unfinished_requests=lambda: pending
+            )
+            self.engine_core = SimpleNamespace(
+                shutdown=lambda timeout: self.events.append(timeout)
+            )
+
+        def shutdown(self, timeout=None):
+            self.engine_core.shutdown(timeout=timeout)
+            self.events.append("cancel")
+
     module = SimpleNamespace(
-        AsyncLLM=SimpleNamespace(),
+        AsyncLLM=AsyncLLM,
         shutdown_prometheus=lambda: None,
-        cancel_task_threadsafe=events.append,
+        cancel_task_threadsafe=lambda events: events.append("cancel"),
     )
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(__version__="0.34.0"))
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", module)
-    v41_dbo.shutdown(client, timeout=30)
-    assert events == ([30, "cancel"] if pending else ["cancel", 30])
+    return AsyncLLM
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_drain_precedes_cancel_only_for_pending_clients(config, async_llm, pending):
+    v41_dbo.install_shutdown(config)
+    client = async_llm(config, pending)
+    client.shutdown(timeout=30)
+    assert client.events == ([30, "cancel"] if pending else ["cancel", 30])
+
+
+def test_flag_off_leaves_native_shutdown_installed(config, async_llm, monkeypatch):
+    monkeypatch.delenv("P2_V41_DBO")
+    native = async_llm.shutdown
+    v41_dbo.install_shutdown(config)
+    assert async_llm.shutdown is native
+
+
+@pytest.mark.parametrize("opt_out", ["flag", "config"])
+def test_mixed_clients_keep_native_shutdown_for_opt_out(
+    config, async_llm, monkeypatch, opt_out
+):
+    v41_dbo.install_shutdown(config)
+    enabled = async_llm(config)
+    other = deepcopy(config)
+    if opt_out == "flag":
+        monkeypatch.delenv("P2_V41_DBO")
+    else:
+        other.parallel_config.enable_dbo = False
+    v41_dbo.install_shutdown(other)
+    disabled = async_llm(other)
+    disabled.shutdown(timeout=30)
+    assert disabled.events == [30, "cancel"]
+
+    monkeypatch.setenv("P2_V41_DBO", "1")
+    enabled.shutdown(timeout=30)
+    assert enabled.events == ["cancel", 30]

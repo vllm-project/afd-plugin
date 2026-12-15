@@ -112,6 +112,7 @@ def _get_dbo_unsupported_features(self) -> list[str]:
 
 
 # Upstream: vllm/v1/engine/async_llm.py (62d4bc3c). Preserve active drains.
+# Delegate other instances to preserve the installed shutdown implementation.
 # Remove once native shutdown retires the idle MP reader before socket close.
 def shutdown(self, timeout: float | None = None) -> None:
     from vllm.v1.engine.async_llm import (
@@ -120,8 +121,11 @@ def shutdown(self, timeout: float | None = None) -> None:
         shutdown_prometheus,
     )
 
-    if not is_v41_attention(getattr(self, "vllm_config", None)):
+    # ### PATCH START: registration is class-wide, but DBO is per engine.
+    config = getattr(self, "vllm_config", None)
+    if config is None or not allows_v41_dbo(config):
         return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
+    # ### PATCH END
     shutdown_prometheus()
     if renderer := getattr(self, "renderer", None):
         renderer.shutdown()
@@ -167,7 +171,7 @@ def install_config_checks() -> None:
 
 
 def install_shutdown(config: VllmConfig) -> None:
-    if not is_v41_attention(config) or not _compatible_runtime():
+    if not allows_v41_dbo(config) or not _compatible_runtime():
         return
     from vllm.v1.engine.async_llm import AsyncLLM
 
