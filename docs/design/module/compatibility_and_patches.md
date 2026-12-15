@@ -140,10 +140,17 @@ not the package dependency policy.
 Keep vLLM at `62d4bc3c` and vLLM-Ascend at `7dcdb690`. Include `afd` in
 `VLLM_PLUGINS` before startup. On the Attention side set `P2_V41_DBO=1`
 and pass `--enable-dbo --ubatch-size 2 --enforce-eager`. The opt-in covers
-text-only 1A1F with three target layers, 384 routed experts, Engram on layer 1,
-private CPU offload or HBM storage, single-rank parallel groups and persistent Async CAM
-MegaFFN with Attention routing and `dynamicQuant=0`. Keep prefix caching,
-prompt embeddings, decoder replay and speculative decoding disabled.
+text-only V4.1 with Engram and persistent Async CAM MegaFFN with Attention
+routing and `dynamicQuant=0`. The model supplies the layer count, Engram layer
+IDs and routed expert count. Use one Attention rank per DP replica (TP=1),
+with PP, PCP and DCP set to 1. The FFN rank count must divide the routed
+expert count. Keep prefix caching, prompt embeddings and decoder replay disabled.
+
+Each asynchronous Attention rank needs a complete private Engram table so a
+lookup never waits for an idle DP peer. Budget for one copy per Attention
+rank in HBM or, for standalone DBO with private CPU offload, in host memory.
+With eager DSpark, the FFN rank count must also divide the draft expert
+count and multi-rank Attention requires HBM tables.
 
 For HBM storage, pass
 `--engram-config '{"cpu_offload":false,"dp_shared_memory":false}'` to both
@@ -158,7 +165,7 @@ The optional `P2_ENGRAM_REGISTER_MIB=4096` setting works independently of
 DBO. Private host buffers round down to a whole number of gather chunks.
 Shared host buffers register one gather chunk per mapping on each rank.
 Leaving the setting unset or zero keeps native allocation. Shared allocation
-support does not extend the DBO gate to 2A2F.
+support is independent of DBO, which requires private tables.
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 

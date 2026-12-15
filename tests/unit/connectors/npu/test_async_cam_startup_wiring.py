@@ -37,7 +37,11 @@ from tests.unit.fakes.async_ffn import (
     service_model,
 )
 from tests.unit.fakes.graph import Graph
-from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
+from tests.unit.fakes.vllm_config import (
+    npu_dspark_config,
+    npu_v41_dbo_config,
+    npu_vllm_config,
+)
 
 
 @pytest.fixture
@@ -804,13 +808,8 @@ def test_worker_rejects_deployment_before_device_initialization(
     assert npu_worker.events == []
 
 
-@pytest.mark.parametrize(
-    "dp,offload,shared,local",
-    [(2, False, False, True), (1, False, False, False), (2, True, True, False)],
-)
-def test_async_dspark_engram_groups(
-    ffn_owners, monkeypatch, dp, offload, shared, local
-):
+@pytest.fixture
+def engram_worker(ffn_owners, monkeypatch):
     observed = []
 
     class NativeWorker:
@@ -825,6 +824,15 @@ def test_async_dspark_engram_groups(
     monkeypatch.setitem(sys.modules, runner.__name__, runner)
     module = load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.attention_worker")
     worker = module.AFDNPUAttentionWorker.__new__(module.AFDNPUAttentionWorker)
+    return worker, observed
+
+
+@pytest.mark.parametrize(
+    "dp,offload,shared,local",
+    [(2, False, False, True), (1, False, False, False), (2, True, True, False)],
+)
+def test_async_dspark_engram_groups(engram_worker, dp, offload, shared, local):
+    worker, observed = engram_worker
     config = worker.vllm_config = npu_dspark_config()
     config.model_config.architecture = "DeepseekV41ForCausalLM"
     config.parallel_config.data_parallel_size = dp
@@ -836,6 +844,25 @@ def test_async_dspark_engram_groups(
     )
     worker._init_worker_distributed_environment()
     assert observed == [None if local else engram]
+    assert worker.vllm_config is config
+    assert config.engram_config is engram
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("offload", [False, True], ids=["hbm", "host"])
+def test_standalone_dbo_uses_local_engram_only_when_enabled(
+    engram_worker, monkeypatch, enabled, offload
+):
+    worker, observed = engram_worker
+    monkeypatch.setenv("P2_V41_DBO", "1" if enabled else "0")
+    monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
+    sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")
+    config = worker.vllm_config = npu_v41_dbo_config(
+        attention=2, ffn=4, cpu_offload=offload
+    )
+    engram = config.engram_config
+    worker._init_worker_distributed_environment()
+    assert observed == [None if enabled else engram]
     assert worker.vllm_config is config
     assert config.engram_config is engram
 

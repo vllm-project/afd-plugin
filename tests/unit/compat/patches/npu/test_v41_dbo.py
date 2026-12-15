@@ -10,6 +10,7 @@ import pytest
 
 from afd_plugin.compat.patches.npu import v41_dbo
 from afd_plugin.validation import validate_npu_model_runner_v2_config
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config
 
 
 @pytest.fixture
@@ -21,48 +22,7 @@ def config(monkeypatch):
         "vllm.platforms",
         SimpleNamespace(current_platform=SimpleNamespace(device_type="npu")),
     )
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture="DeepseekV41ForCausalLM",
-            enforce_eager=True,
-            supports_multimodal_inputs=False,
-            is_encoder_decoder=False,
-            enable_prompt_embeds=False,
-            hf_text_config=SimpleNamespace(
-                num_hidden_layers=3, n_routed_experts=384, engram_layer_ids=[1]
-            ),
-        ),
-        parallel_config=SimpleNamespace(
-            enable_dbo=True,
-            num_ubatches=2,
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-        ),
-        engram_config=SimpleNamespace(
-            cpu_offload=True,
-            disk_offload=False,
-            dp_shared_memory=False,
-            embedding_across_dp=False,
-        ),
-        cache_config=SimpleNamespace(enable_prefix_caching=False),
-        speculative_config=None,
-        additional_config={
-            "afd": dict(
-                connector="CAMAsyncAFDConnector",
-                role="attention",
-                num_attention_ranks=1,
-                num_ffn_ranks=1,
-                async_dp=True,
-                compute_gate_on_attention=True,
-                ffn_compute_backend="mega_ffn",
-                mega_ffn_execution_mode="persistent",
-                connector_extra_config={"dynamicQuant": 0},
-            )
-        },
-    )
+    return npu_v41_dbo_config()
 
 
 @pytest.mark.parametrize(
@@ -74,19 +34,19 @@ def config(monkeypatch):
         "prefix",
         "encoder",
         "vision",
-        "multi_dp",
+        "rank_mismatch",
         "overlap",
         "graph",
         "shared",
         "disk",
-        "experts",
+        "no_engram",
         "platform",
         "plugin",
         "missing_quant",
         "quant",
     ],
 )
-def test_only_verified_target_is_admitted(config, monkeypatch, change):
+def test_standalone_dbo_rejects_incompatible_config(config, monkeypatch, change):
     assert v41_dbo.allows_v41_dbo(config)
     afd = config.additional_config["afd"]
     if change == "off":
@@ -101,7 +61,8 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
         config.model_config.is_encoder_decoder = True
     elif change == "vision":
         config.model_config.supports_multimodal_inputs = True
-    elif change == "multi_dp":
+    elif change == "rank_mismatch":
+        config.engram_config.cpu_offload = False
         config.parallel_config.data_parallel_size = 2
     elif change == "overlap":
         config.parallel_config.num_ubatches = 3
@@ -111,8 +72,8 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
         config.engram_config.dp_shared_memory = True
     elif change == "disk":
         config.engram_config.disk_offload = True
-    elif change == "experts":
-        config.model_config.hf_text_config.n_routed_experts = 128
+    elif change == "no_engram":
+        config.model_config.hf_text_config.engram_layer_ids = []
     elif change == "platform":
         sys.modules["vllm.platforms"].current_platform.device_type = "cuda"
     elif change == "plugin":
@@ -125,26 +86,51 @@ def test_only_verified_target_is_admitted(config, monkeypatch, change):
 
 
 @pytest.fixture
-def dspark(config):
-    config.model_config.hf_config = SimpleNamespace(
-        architectures=[config.model_config.architecture]
-    )
-    config.model_config.hf_text_config.model_type = "deepseek_v41_text"
+def target(config):
     config.engram_config.cpu_offload = False
-    config.use_v2_model_runner = True
-    config.parallel_config.enable_expert_parallel = True
-    config.parallel_config.enable_elastic_ep = False
-    config.parallel_config.enable_eplb = False
     config.parallel_config.use_ubatching = True
     config.parallel_config.data_parallel_size = 2
     config.additional_config["afd"].update(num_attention_ranks=2, num_ffn_ranks=2)
-    config.speculative_config = SimpleNamespace(
+    return config
+
+
+@pytest.mark.parametrize(
+    "layers,engram_ids,experts,attention,ffn",
+    [
+        (43, [1], 384, 1, 1),
+        (3, [0, 2], 384, 1, 1),
+        (3, [1], 128, 1, 1),
+        (3, [1], 384, 2, 2),
+        (43, [1, 14], 256, 2, 4),
+        (43, [1, 14], 384, 4, 12),
+    ],
+)
+def test_standalone_dbo_accepts_model_layout(
+    target, layers, engram_ids, experts, attention, ffn
+):
+    text = target.model_config.hf_text_config
+    text.num_hidden_layers = layers
+    text.engram_layer_ids = engram_ids
+    text.n_routed_experts = experts
+    target.parallel_config.data_parallel_size = attention
+    target.additional_config["afd"].update(
+        num_attention_ranks=attention, num_ffn_ranks=ffn
+    )
+    assert v41_dbo.allows_v41_dbo(target)
+    validate_npu_model_runner_v2_config(
+        target, expected_role="attention", device_type="npu"
+    )
+
+
+@pytest.fixture
+def dspark(target):
+    target.speculative_config = SimpleNamespace(
         method="dspark",
         enforce_eager=True,
-        target_model_config=config.model_config,
+        target_model_config=target.model_config,
         draft_model_config=SimpleNamespace(architecture="DSparkDraftModel"),
     )
-    return config
+    return target
 
 
 @pytest.mark.parametrize(

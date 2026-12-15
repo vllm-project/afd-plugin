@@ -325,6 +325,43 @@ def attention_moe_vllm_config(
     return config
 
 
+def npu_v41_dbo_config(*, attention=1, ffn=1, cpu_offload=True):
+    config = npu_vllm_config(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+        data_parallel_size=attention,
+        num_ffn_ranks=ffn,
+        enable_dbo=True,
+        num_ubatches=2,
+        extra_config={"dynamicQuant": 0},
+    )
+    afd = config.additional_config["afd"]
+    afd.update(
+        async_dp=afd.pop("async"),
+        ffn_compute_backend="mega_ffn",
+        mega_ffn_execution_mode="persistent",
+    )
+    model = config.model_config
+    model.architecture = "DeepseekV41ForCausalLM"
+    model.hf_config.architectures = [model.architecture]
+    model.hf_text_config.model_type = "deepseek_v41_text"
+    model.hf_text_config.num_hidden_layers = 3
+    model.hf_text_config.n_routed_experts = 384
+    model.hf_text_config.engram_layer_ids = [1]
+    model.supports_multimodal_inputs = False
+    model.is_encoder_decoder = False
+    model.enable_prompt_embeds = False
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    config.engram_config = SimpleNamespace(
+        cpu_offload=cpu_offload,
+        disk_offload=False,
+        dp_shared_memory=False,
+        embedding_across_dp=False,
+    )
+    return config
+
+
 def npu_dspark_config(*, role="attention", draft_eager=True, tp_size=1):
     hf = SimpleNamespace(
         architectures=["DSparkDraftModel"],

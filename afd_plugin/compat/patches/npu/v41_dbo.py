@@ -16,8 +16,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 _V41_ARCHITECTURES = ("DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM")
-_TARGET_LAYERS = 3
-_TARGET_EXPERTS = 384
 _UBATCHES = 2
 
 
@@ -52,21 +50,13 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
     spec = config.speculative_config
     extra = afd.get("connector_extra_config") or {}
     if spec is None:
-        # Preserve the standalone DBO scope, including its shutdown policy.
-        if not (
-            text.num_hidden_layers == _TARGET_LAYERS
-            and list(text.engram_layer_ids or ()) == [1]
-            and text.n_routed_experts == _TARGET_EXPERTS
-            and parallel.data_parallel_size == afd.get("num_ffn_ranks") == 1
-            and extra.get("dynamicQuant") == 0
-        ):
+        if extra.get("dynamicQuant") != 0:
             return False
     elif not (
         getattr(spec, "method", None) == "dspark"
         and getattr(spec, "enforce_eager", False)
         and getattr(spec, "draft_model_config", None) is not None
         and text.model_type in ("deepseek_v41", "deepseek_v41_text")
-        and text.engram_layer_ids
         and cam_dynamic_quant(extra) == 0
         and (
             parallel.data_parallel_size == 1
@@ -80,6 +70,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
         and not model.is_encoder_decoder
         and not model.enable_prompt_embeds
         and not config.cache_config.enable_prefix_caching
+        and bool(text.engram_layer_ids)
         and engram is not None
         and not getattr(engram, "disk_offload", False)
         and not engram.dp_shared_memory
