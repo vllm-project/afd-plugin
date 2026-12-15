@@ -94,7 +94,11 @@ on the inputs vLLM's DeepEP V2 receive hands the kernel under DP+EP. It runs:
 
 - Kernels vLLM pairs with DeepEP V2 (Triton, DeepGEMM, Humming). With
   `--moe-backend auto` vLLM picks among them as for native DeepEP V2
-  (DeepGEMM on block-FP8 experts).
+  (DeepGEMM on block-FP8 experts). Triton's weight-only int4/int8 kernel
+  (`TritonWNA16Experts`) fails at load: it adds the outputs of the routes it
+  skips, stale values when routes go to other FFN ranks
+  ([vllm#54083](https://github.com/vllm-project/vllm/pull/54083), open). Use
+  `--moe-backend marlin` for those experts.
 - Marlin, a `Standard` kernel, only when `--moe-backend marlin` names it, as
   vLLM runs it under allgather EP. Other `Standard` kernels fail at load.
 

@@ -570,7 +570,9 @@ prepare/finalize (`model_executor/ffn/gpu/wires/`), which hands the kernel
 what vLLM's DeepEP V2 receive would. Kernels vLLM pairs with DeepEP V2
 (`PaddedStandard`) use the `deepep_v2` wire; Marlin, the one allow-listed
 `Standard` kernel, uses the `standard` wire (a sentinel expert mapped to
-`-1`, as vLLM runs it under allgather EP); any other kernel fails at load. The
+`-1`, as vLLM runs it under allgather EP); vLLM's `TritonWNA16Experts`
+(unmasked `moe_sum`, vllm-project/vllm#54083) and any other kernel fail at
+load. The
 FFN calls the kernel's private steps (`_prepare`, `_fused_experts`,
 `_finalize`) so the output lands in the connector's buffer, and `reserve`
 grows vLLM's workspaces for the connector's `max_received_rows` before graph

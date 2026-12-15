@@ -107,6 +107,17 @@ _FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
 STANDARD_EXPERTS: Final = frozenset(
     f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("marlin_moe.MarlinExperts",)
 )
+# vLLM's PaddedStandard experts kernels that the FFN rejects, by exact class
+# (their parents may be fine). TritonWNA16Experts (int4/int8 weight-only, which
+# `auto` can pick) drops the ``-1`` routes when it aligns the rows but then
+# sums every top-k slot with the unmasked ``moe_sum``: the dropped slots'
+# workspace rows are never written, so with routes held on other FFN ranks
+# stale values join the output, with no error. vLLM fixed TritonExperts in
+# vllm-project/vllm#58051 but left this subclass; the fix for it is
+# vllm-project/vllm#54083 (open). Remove the entry once the pinned vLLM has it.
+UNMASKED_PADDED_EXPERTS: Final = frozenset(
+    f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("triton_moe.TritonWNA16Experts",)
+)
 
 
 class _ReceivedRowsMoEConfig(FusedMoEConfig):
@@ -375,7 +386,15 @@ def _wire_for(
 ) -> type[DeepEPV2WorkerPrepareAndFinalize]:
     """The wire the layer reads the rows as: vLLM's DeepEP V2 receive for
     kernels that take padded rows, the Standard contract for the allowed
-    ``Standard`` kernels; any other kernel fails closed."""
+    ``Standard`` kernels; a kernel that sums dropped routes and any other
+    kernel fail closed."""
+    if _qualified_name(kernel_cls) in UNMASKED_PADDED_EXPERTS:
+        raise RuntimeError(
+            f"{where}: {kernel_cls.__name__} adds the outputs of routes it "
+            "skipped (vLLM's unmasked moe_sum, vllm-project/vllm#54083), so "
+            "rows routed to other FFN ranks would add stale values: choose "
+            "another --moe-backend (marlin for weight-only int4/int8 experts)"
+        )
     activation_format = kernel_cls.activation_format()
     if activation_format.is_superset(DeepEPV2WorkerPrepareAndFinalize.FORMAT):
         return DeepEPV2WorkerPrepareAndFinalize
@@ -721,6 +740,7 @@ class FFNRoutedExperts:
 
 __all__ = [
     "STANDARD_EXPERTS",
+    "UNMASKED_PADDED_EXPERTS",
     "DecomposedRoutedExperts",
     "FFNRoutedExperts",
     "decomposed_routed_experts",
