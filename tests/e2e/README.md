@@ -1,8 +1,8 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 75
-single-deployment definitions (54 CUDA: 22 V2-Lite, 15 Qwen3 MoE, 9 Qwen3.6
+MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 77
+single-deployment definitions (56 CUDA: 23 V2-Lite, 16 Qwen3 MoE, 9 Qwen3.6
 MoE, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P,
 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use
 model-local Case builders; CI selects 16 existing node IDs across ready/merge
