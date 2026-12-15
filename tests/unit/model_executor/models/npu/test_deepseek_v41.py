@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
 from afd_plugin.model_executor.ffn.npu.expert_weights import expert_weight_bundle
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
@@ -38,6 +39,7 @@ def adapter():
         DeepseekV41MoE=torch.nn.Module,
     )
     namespace = dict(
+        allows_v41_dbo=allows_v41_dbo,
         torch=torch,
         nn=torch.nn,
         native=native,
@@ -161,6 +163,7 @@ def test_decoder_constructor_does_not_allocate_native_routed_experts(adapter):
         hc_eps=1e-6,
     )
     vllm_config = SimpleNamespace(
+        additional_config={},
         cache_config=None,
         quant_config=None,
         parallel_config=SimpleNamespace(

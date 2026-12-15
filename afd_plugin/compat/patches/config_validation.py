@@ -108,7 +108,10 @@ def create_engine_config(
             apply_afd_ascend_engine_core_config_patch_if_needed,
             apply_afd_async_dp_engine_patch_if_needed,
         )
+        from afd_plugin.compat.patches.npu.v41_dbo import install_shutdown
 
+        if is_afd_npu:
+            install_shutdown(config)
         apply_afd_async_dp_engine_patch_if_needed(config)
         apply_afd_ascend_engine_core_config_patch_if_needed(config)
     # ### PATCH END: AFD post-config setup

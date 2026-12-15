@@ -93,6 +93,15 @@ class NPUUBatchRunner(UBatchRunner):
                             kernel_block_size=kernel_block_sizes[group_idx],
                             num_metadata_builders=1,
                         )
+                # The native runner prepares only its original group list.
+                # Each stage owns fresh builders and needs the same immutable
+                # compressor source tables. Eager tasks execute inline.
+                if hasattr(model_state, "prepare_ubatch_views"):
+                    from types import SimpleNamespace
+
+                    from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
+
+                    prepare_v41_source_rope(SimpleNamespace(attn_groups=groups))
                 self.stage_attn_groups.append(groups)
 
     # Upstream: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
@@ -153,7 +162,15 @@ class NPUUBatchRunner(UBatchRunner):
                 buffer[: table.shape[0]].copy_(table)
                 for buffer, table in zip(buffers, block_tables, strict=True)
             )
+        extra = None
+        if hasattr(self.model_state, "prepare_ubatch_views"):
+            from afd_plugin.model_executor.models.npu.v41_microbatch import (
+                V41StageMetadata,
+            )
+
+            extra = V41StageMetadata(input_batch.positions[:num_input_tokens])
         metadata = build_attn_metadata(
+            model_specific_attn_metadata=extra,
             attn_groups=self.stage_attn_groups[ubatch_idx],
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -212,6 +229,9 @@ class NPUUBatchRunner(UBatchRunner):
         dp_sync_state: DPSyncState | None = None,
         for_capture: bool = False,
     ) -> UBatchState:
+        prepare_parent = getattr(self.model_state, "prepare_ubatch_parent", None)
+        if prepare_parent is not None:
+            prepare_parent(input_batch, batch_desc.cg_mode, for_capture)
         previous_override = self.model_state.__dict__.get("prepare_attn")
         self.model_state.prepare_attn = self._prepare_attn
         try:
@@ -290,7 +310,21 @@ class NPUUBatchRunner(UBatchRunner):
         is_profile = get_mrv2_in_profile_run()
         capture_graph: UpdatableGraph | None = None
 
+        # The parent ForwardContext is still installed here. Consume pending
+        # inputs before native MRV2 slices kwargs and clears the context.
+        state = getattr(self, "model_state", None)
+        prepare_views = getattr(state, "prepare_ubatch_views", None)
+        views = prepare_views(ubatch_state.slices) if prepare_views else None
+        if views is not None:
+            model_inputs = {
+                k: v
+                for k, v in model_inputs.items()
+                if k != "lookback_token_ids" and not k.startswith("engram_")
+            }
+
         def forward(**inputs):
+            if views is not None:
+                inputs.update(views[ubatching.dbo_current_ubatch_id()])
             with (
                 use_ubatch_capture_graph(capture_graph)
                 if capture_graph is not None

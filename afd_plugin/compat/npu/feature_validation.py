@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -257,6 +258,7 @@ def _fail_if_unsupported_npu_afd_async_features(
             extra_info.dynamic_quant == 0
             and (parallel_config.enable_dbo or parallel_config.use_ubatching)
             and not cam_v2_da_dbo
+            and not allows_v41_dbo(vllm_config)
         ):
             raise RuntimeError(
                 "Ascend 950 Async CAM requires eager execution without DBO or ubatching"
