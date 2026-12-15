@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import cudagraph as dflash_cudagraph
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
@@ -150,6 +151,44 @@ def _use_afd_draft_replay(
             del manager.run_fullgraph
 
 
+_COMPARE_BYTES = 32 * 1024 * 1024
+
+
+@contextmanager
+def _bounded_weight_comparison() -> Iterator[None]:
+    # Upstream: vLLM 62d4bc3c, eagle/utils.py::_should_share. Its low-memory
+    # fallback checks is_cuda. NPU equal can allocate several GiB of scratch
+    # on a full vocabulary matrix when Engram already occupies most of HBM.
+    # Remove once upstream bounds comparison workspace on NPU.
+    original = eagle_utils._should_share
+
+    def should_share(eagle, flag, draft, target):
+        left = getattr(draft, "weight", None)
+        right = getattr(target, "weight", None)
+        if not (
+            getattr(eagle, flag, False)
+            and isinstance(left, torch.Tensor)
+            and isinstance(right, torch.Tensor)
+            and left.ndim == 2
+            and left.shape == right.shape
+            and left.nbytes > _COMPARE_BYTES
+        ):
+            return original(eagle, flag, draft, target)
+        rows = max(1, _COMPARE_BYTES // (left.size(1) * left.element_size()))
+        return all(
+            torch.equal(a, b)
+            for a, b in zip(left.split(rows), right.split(rows), strict=True)
+        )
+
+    # ### PATCH START: synchronous draft loading only.
+    eagle_utils._should_share = should_share
+    try:
+        yield
+    finally:
+        eagle_utils._should_share = original
+    # ### PATCH END
+
+
 class AFDDSparkSpeculator(AscendDSparkSpeculator):
     def __init__(
         self,
@@ -162,6 +201,15 @@ class AFDDSparkSpeculator(AscendDSparkSpeculator):
         super().__init__(vllm_config, device)
         self.afd_context = afd_context
         self.afd_runner = afd_runner
+
+    def load_draft_model(self, target_model, target_attn_layer_names):
+        model_type = self.vllm_config.model_config.hf_text_config.model_type
+        with (
+            _bounded_weight_comparison()
+            if model_type in ("deepseek_v41", "deepseek_v41_text")
+            else nullcontext()
+        ):
+            return super().load_draft_model(target_model, target_attn_layer_names)
 
     # Upstream: vLLM 62d4bc3c DFlashSpeculator.capture, inherited by Ascend
     # 7dcdb690 DSpark. Signature matches. Delegate native context/KV and Markov
