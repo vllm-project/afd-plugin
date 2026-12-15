@@ -100,19 +100,12 @@ logger = logging.getLogger(__name__)
 # vLLM's experts kernels in the Standard format (not PaddedStandard) that the
 # FFN runs on received rows, as the ``standard`` wire (every id a valid
 # expert). vLLM's DeepEP V2 pairs only PaddedStandard kernels; any other
-# Standard kernel fails at load. Qualified names, so the FFN imports no
+# Standard kernel fails at load. A kernel joins the list only after it has run
+# on the ``standard`` wire on a device. Qualified names, so the FFN imports no
 # optional kernel package.
 _FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
 STANDARD_EXPERTS: Final = frozenset(
-    f"{_FUSED_MOE_EXPERTS}.{name}"
-    for name in (
-        "marlin_moe.MarlinExperts",
-        "cutlass_moe.CutlassExpertsFp8",
-        "cutlass_moe.CutlassExpertsFp4",
-        "cutlass_moe.CutlassExpertsMxfp4",
-        "cutlass_moe.CutlassExpertsW4A8Fp8",
-        "flashinfer_cutlass_moe.FlashInferExperts",
-    )
+    f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("marlin_moe.MarlinExperts",)
 )
 
 
@@ -123,8 +116,8 @@ class _ReceivedRowsMoEConfig(FusedMoEConfig):
     ``PaddedStandard`` (vLLM's DeepEP V2 format) instead of ``Standard``, so
     vLLM's backend oracle only picks experts kernels that accept padded rows,
     as it does for native DeepEP V2. An explicit backend keeps ``Standard``,
-    so the oracle also accepts a ``Standard`` kernel (Marlin, CUTLASS), which
-    the FFN runs as the ``standard`` wire if it is on the allow-list.
+    so the oracle also accepts a ``Standard`` kernel, which the FFN runs as
+    the ``standard`` wire if it is on the allow-list (Marlin).
     """
 
     __slots__ = ()

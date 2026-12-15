@@ -168,8 +168,8 @@ class CPUExperts(FusedMoEExpertsModular):
 
 
 class CPUStandardExperts(CPUExperts):
-    """A kernel in vLLM's ``Standard`` format (Marlin, CUTLASS): every id must
-    be a valid expert; the expert map marks the ones held elsewhere."""
+    """A kernel in vLLM's ``Standard`` format (Marlin): every id must be a
+    valid expert; the expert map marks the ones held elsewhere."""
 
     @staticmethod
     def activation_format() -> FusedMoEActivationFormat:
@@ -459,7 +459,7 @@ def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
     - ``PaddedStandard`` (vLLM's DeepEP V2 receive): global ids (local slot +
       the rank's first expert), ``-1`` for routes elsewhere and rows past the
       received count, the layer's own expert map and expert count.
-    - ``Standard`` (Marlin, CUTLASS): every id a valid expert; inactive routes
+    - ``Standard`` (Marlin): every id a valid expert; inactive routes
       and padding rows go to a sentinel expert ``E``, which one extra map entry
       sends to ``-1``.
     - One FFN rank (2A1F, no EP): vLLM builds no map; global ids equal the
@@ -540,10 +540,7 @@ def test_the_standard_allow_list_names_vllm_kernel_classes():
     """Why: a renamed or moved vLLM class would silently drop off the list."""
     for name in routed_experts.STANDARD_EXPERTS:
         module, cls_name = name.rsplit(".", 1)
-        try:
-            kernel_cls = getattr(importlib.import_module(module), cls_name)
-        except ImportError as error:
-            pytest.skip(f"{module} needs an optional package: {error}")
+        kernel_cls = getattr(importlib.import_module(module), cls_name)
         assert kernel_cls.activation_format() == FusedMoEActivationFormat.Standard, name
 
 

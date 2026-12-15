@@ -562,18 +562,19 @@ every MoE layer of every model gets a modular kernel (the rows are already
 routed) and a monolithic `--moe-backend` fails before the weights load. With
 `--moe-backend auto` the layer's activation format is `PaddedStandard`, so
 vLLM's oracle picks what it picks for native DeepEP V2; an explicit backend
-may also name a `Standard` kernel.
+may also name Marlin, a `Standard` kernel.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
 runs each MoE layer as vLLM's `FusedMoEKernel` of its experts kernel and a wire
 prepare/finalize (`model_executor/ffn/gpu/wires/`), which hands the kernel
 what vLLM's DeepEP V2 receive would. Kernels vLLM pairs with DeepEP V2
-(`PaddedStandard`) use the `deepep_v2` wire; the allow-listed `Standard`
-kernels use the `standard` wire (a sentinel expert mapped to `-1`, as vLLM
-runs them under allgather EP); any other kernel fails at load. The FFN calls
-the kernel's private steps (`_prepare`, `_fused_experts`, `_finalize`) so the
-output lands in the connector's buffer, and `reserve` grows vLLM's workspaces
-for the connector's `max_received_rows` before graph capture. The
+(`PaddedStandard`) use the `deepep_v2` wire; Marlin, the one allow-listed
+`Standard` kernel, uses the `standard` wire (a sentinel expert mapped to
+`-1`, as vLLM runs it under allgather EP); any other kernel fails at load. The
+FFN calls the kernel's private steps (`_prepare`, `_fused_experts`,
+`_finalize`) so the output lands in the connector's buffer, and `reserve`
+grows vLLM's workspaces for the connector's `max_received_rows` before graph
+capture. The
 `ExpertsSpec` the FFN reports to `init_afd_connector()` carries the wire
 format: FP8 block-128 when every layer takes block-FP8 input, as vLLM's
 DeepEP V2 quantizes before dispatch, else BF16.

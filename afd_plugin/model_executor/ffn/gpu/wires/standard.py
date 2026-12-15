@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """vLLM's Standard contract on the FFN: the ``standard`` wire.
 
-``Standard``-format experts kernels (Marlin, CUTLASS, FlashInfer CUTLASS) are
-not specified for ``-1`` ids or padding rows. vLLM runs them under EP only
+``Standard``-format experts kernels (the FFN runs Marlin) are not specified
+for ``-1`` ids or padding rows. vLLM runs them under EP only
 with the allgather all2all: every id is a valid expert and the layer's
 expert map sends experts held elsewhere to ``-1``.
 
