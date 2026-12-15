@@ -228,8 +228,10 @@ def register_afd() -> None:
         from afd_plugin.compat.patches.npu.ascend_config import (
             apply_afd_ascend_config_patch,
         )
+        from afd_plugin.compat.patches.npu.v41_dbo import install_config_checks
 
         apply_afd_ascend_config_patch()
+        install_config_checks()
 
     from vllm.model_executor.models import ModelRegistry
 

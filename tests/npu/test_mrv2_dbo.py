@@ -55,6 +55,8 @@ def _exercise(fault, cam_layers=0, capture=False):
     torch.npu.set_device(0)
     runner = object.__new__(NPUUBatchRunner)
     runner.vllm_config = VllmConfig()
+    # vLLM 62d4bc3c reads the model dtype even for eager thread tests.
+    runner.vllm_config.model_config = SimpleNamespace(dtype=torch.float32)
     if cam_layers:
         runner.vllm_config.additional_config = {
             "afd": {

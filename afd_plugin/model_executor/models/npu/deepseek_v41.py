@@ -21,6 +21,7 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
 
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     ExpertWeightBundle,
@@ -152,6 +153,21 @@ class AFDDeepseekV41MoE(nn.Module):
         )
 
 
+class AFDDeepseekV41Attention(native.DeepseekV41Attention):
+    """Resolve sparse index and A5 packed length buffers on the owning thread."""
+
+    @property
+    def shared_state(self):
+        if self._stage_states is not None:
+            return self._stage_states.current()
+        return self._native_state
+
+    @shared_state.setter
+    def shared_state(self, state):
+        self._native_state = state
+        self._stage_states = None
+
+
 class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -194,6 +210,8 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
 
         attn_cls = self.attention_cls
+        if attn_cls is native.DeepseekV41Attention and allows_v41_dbo(vllm_config):
+            attn_cls = AFDDeepseekV41Attention
 
         self.self_attn = attn_cls(
             vllm_config=vllm_config,
@@ -251,9 +269,37 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
     # A 侧完全沿用 V4.1 Model.forward：Engram、共享 Attention 状态和延迟 HC。
     decoder_layer_cls = AFDDeepseekV41DecoderLayer
 
+    def __init__(self, *, vllm_config, prefix=""):
+        from afd_plugin.compat.patches.npu.engram_uva import use_chunked_registration
+
+        with use_chunked_registration(vllm_config):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.uses_engram_dbo = allows_v41_dbo(vllm_config)
+        if self.uses_engram_dbo:
+            from afd_plugin.model_executor.models.npu.v41_microbatch import (
+                V41AttentionStates,
+            )
+
+            # Parent lookup and both child reads share the ordered compute stream.
+            self._engram_overlap_enabled = False
+            states = V41AttentionStates(self.shared_attention_state)
+            self.shared_attention_state = states
+            for layer in self.layers:
+                if isinstance(layer, AFDDeepseekV41DecoderLayer):
+                    layer.self_attn._stage_states = states
+
 
 class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
     model_cls = AFDDeepseekV41Model
+
+    def get_model_state_cls(self):
+        if self.afd_role == "attention" and self.model.uses_engram_dbo:
+            from afd_plugin.model_executor.models.npu.v41_microbatch import (
+                AFDEngramModelState,
+            )
+
+            return AFDEngramModelState
+        return super().get_model_state_cls()
 
     # Native model/Engram construction is too large to duplicate. A delegates
     # unchanged; F constructs only MoE owners consumed by the native loader.
