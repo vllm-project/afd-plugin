@@ -42,7 +42,9 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
-# DeepEP M2N deployments with `transport: nccl`; they run on SM80+ GPUs.
+# The FFN service deployments with `transport: nccl`: no afdEP-comm, SM80+
+# GPUs. At FFN EP2 each rank holds ~29 GB of BF16 experts, so they need GPUs
+# larger than an L4 (validated on H100).
 DEEPEP_M2N_NCCL_SCENARIOS = (
     "afd-deepep-m2n-nccl-eager-2a2f",
     "afd-deepep-m2n-nccl-graph-2a2f",
@@ -140,11 +142,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     execution = DECODE_GRAPH if graph else EAGER
     humming = case_id in DEEPEP_M2N_HUMMING_SCENARIOS
     marlin = case_id in DEEPEP_M2N_MARLIN_SCENARIOS
+    nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
     ffn_service = (
         case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
         or case_id in DEEPEP_M2N_FP8_SCENARIOS
+        or nccl
     )
-    nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
     deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or nccl
     deployment = execution.deployment(
         backend="gpu",

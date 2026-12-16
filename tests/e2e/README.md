@@ -132,10 +132,13 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   For connector-only device tests without a model, see [GPU device tests](../gpu/README.md).
 
 The `afd-deepep-m2n-nccl-*-2a2f` cases run on the `nccl` transport
-(`transport: nccl`, SM80+, fits 4x L4): `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
+(`transport: nccl`, SM80+): `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
 graph-dbo) and `test_deepseek_v2_lite_deepep_m2n_nccl` (eager, graph,
 graph-dbo, graph-tp2). Each launches the deployment of its
-`afd-deepep-m2n-*` case with `transport: nccl` set on both roles.
+`afd-deepep-m2n-faas-*` case, the FFN on the standalone FFN service as the
+`_nccl` recipe runs it, with `transport: nccl` set on both roles. Only the
+DeepSeek-V2-Lite cases fit 4x L4; the Qwen3 MoE cases need larger GPUs
+(at FFN EP2 each FFN rank holds ~29 GB of BF16 experts).
 
 Every `afdep` scenario has a service twin. The `vllm serve` cases stay for comparison
 until the GPU FFN Worker path is removed

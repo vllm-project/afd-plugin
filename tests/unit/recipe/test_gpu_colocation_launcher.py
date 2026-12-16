@@ -93,14 +93,27 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     )
 
 
-def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
-    """Purpose: the NCCL recipe should pass ``transport: nccl`` to both
-    roles."""
-    nccl = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
-    pod = commands(nccl)
+NCCL_RECIPE = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
 
+
+def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
+    """Purpose: the NCCL recipe should start the FFN on the standalone FFN
+    service, as its E2E case does, and pass ``transport: nccl`` to both
+    roles."""
+    pod = commands(NCCL_RECIPE)
+
+    assert SERVICE in pod["ffn.log"]
     for role in ("ffn.log", "attn.log"):
         assert '"connector_extra_config": {"transport": "nccl"}' in pod[role]
+
+
+def test_nccl_recipe_still_takes_a_worker_launch() -> None:
+    """Purpose: ``FFN_LAUNCH=worker`` should still override the NCCL
+    recipe's service launch."""
+    ffn = commands(NCCL_RECIPE, FFN_LAUNCH="worker")["ffn.log"]
+
+    assert ffn.startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
+    assert '"connector_extra_config": {"transport": "nccl"}' in ffn
 
 
 def test_ffn_args_reach_the_service_as_given() -> None:

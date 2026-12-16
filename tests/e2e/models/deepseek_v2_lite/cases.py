@@ -53,7 +53,8 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
-# DeepEP M2N deployments with `transport: nccl`; they run on SM80+ GPUs (L4).
+# The FFN service deployments with `transport: nccl`, as the `_nccl` recipe
+# runs them: no afdEP-comm, SM80+ GPUs; DeepSeek-V2-Lite fits 4x L4.
 DEEPEP_M2N_NCCL_SCENARIOS = (
     "afd-deepep-m2n-nccl-eager-2a2f",
     "afd-deepep-m2n-nccl-graph-2a2f",
@@ -185,8 +186,8 @@ def _build_case(case_id: str, environment: CaseEnvironment) -> Case:
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     comparison = case_id in V2_DBO_COMPARISON_SCENARIOS
-    ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
     nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
+    ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS or nccl
     deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or nccl
     minimum_samples = SMOKE_MAX_SAMPLES if comparison or dbo else 1
     sample_limit = (

@@ -461,7 +461,8 @@ the DeepSeek-V2-Lite
   cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
   service. The `afd-deepep-m2n-nccl-*` cases of Qwen3 MoE and
-  DeepSeek-V2-Lite run on the `nccl` transport.
+  DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
+  DeepSeek-V2-Lite ones fit 4x L4.
 - CI: ready runs the DeepSeek-V2-Lite `afd-deepep-m2n-nccl-graph-dbo-2a2f`
   case on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
   H100, and the `nccl` device tests and DeepSeek-V2-Lite graph case on L4.

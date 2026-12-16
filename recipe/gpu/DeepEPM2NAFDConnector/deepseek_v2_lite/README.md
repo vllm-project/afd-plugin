@@ -42,7 +42,8 @@ These match the DeepSeek-V2-Lite DeepEP M2N E2E cases
 point-to-point transfers only, with no afdEP-comm, so it runs on SM80 or
 newer GPUs such as 4x L4 and needs no DeepEP install (see
 [Transports](../../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#transports)).
-It matches the E2E case `afd-deepep-m2n-nccl-graph-2a2f`
+It sets `FFN_LAUNCH=faas`, so the FFN runs on the standalone FFN service,
+and matches the E2E case `afd-deepep-m2n-nccl-graph-2a2f`
 (`test_deepseek_v2_lite_deepep_m2n_nccl`). It is a functional fallback: every
 FFN rank receives every token.
 
