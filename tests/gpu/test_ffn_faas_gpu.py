@@ -73,9 +73,8 @@ GRAPH_REPLAYS = 3
 HOST = "127.0.0.1"
 EXTRA_CONFIG = {"capacity_tokens_per_rank": CAPACITY}
 FP8_PAYLOAD = "fp8_block128_fp32"
-# The FP8 payload needs FFN experts that take FP8 input. On H100, `auto` picks
-# FlashInfer CUTLASS for block-FP8 weights, which takes BF16 input only, so the
-# M2N handshake would reject the payload; the FP8 recipes pin DeepGEMM too.
+# The FP8 case pins DeepGEMM, as the FP8 recipes do; the FFN then reports the
+# FP8 payload, since DeepGEMM takes FP8 input.
 FP8_MOE_BACKEND = "deep_gemm"
 # Short DeepEP and rendezvous timeouts for the Attention-first failure case.
 PEER_EXIT_EXTRA_CONFIG = {**EXTRA_CONFIG, "cpu_timeout_s": 10, "gpu_timeout_s": 10}
@@ -519,9 +518,8 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
     request, tmp_path, graph, fp8
 ):
     checkpoint = request.getfixturevalue("fp8_checkpoint" if fp8 else "checkpoint")
-    extra_config: dict[str, Any] = (
-        {**EXTRA_CONFIG, "payload_format": FP8_PAYLOAD} if fp8 else EXTRA_CONFIG
-    )
+    # The FP8 checkpoint's DeepGEMM experts take the FP8 wire.
+    extra_config: dict[str, Any] = EXTRA_CONFIG
     attention_args = {"eager_steps": EAGER_STEPS, "graph": graph, "exit_early": False}
     group_port, afd_port, master_port = free_ports(3)
     status_file = tmp_path / "ffn.json"

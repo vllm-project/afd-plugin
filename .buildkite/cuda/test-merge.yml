@@ -13,7 +13,7 @@ steps:
             tests/npu/test_afd_async_performance.py
             tests/npu/test_afd_async_golden.py
             tests/npu/test_gmm_layered_performance.py
-          - "pytest -sv tests/gpu/test_attention_routing.py"
+          - "pytest -sv tests/gpu/test_attention_routing.py tests/gpu/test_expert_ids_gpu.py"
         mirror_hardwares: l4_1
 
   - group: ":card_index_dividers: E2E Test"

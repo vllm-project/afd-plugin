@@ -19,7 +19,7 @@ from tests.conftest import (
 from tests.e2e.environment import model_case_command
 from tests.e2e.models.qwen3_moe.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
-    DEEPEP_M2N_HUMMING_SCENARIOS,
+    DEEPEP_M2N_FP8_SCENARIOS,
     DEEPEP_M2N_SCENARIOS,
     SCENARIOS,
 )
@@ -28,7 +28,7 @@ GSM8K_DATASET_ID = "openai/gsm8k"
 GSM8K_DATASET_CONFIG = "main"
 QWEN3_MOE_REPO_ID = "Qwen/Qwen3-30B-A3B"
 QWEN3_MOE_FP8_REPO_ID = "Qwen/Qwen3-30B-A3B-FP8"
-# Local path of the block-FP8 checkpoint the Humming cases serve.
+# Local path of the block-FP8 checkpoint the Humming and Marlin cases serve.
 FP8_MODEL_ENV = "AFD_GPU_E2E_FP8_MODEL"
 
 
@@ -110,12 +110,13 @@ def _fp8_model_path() -> str:
 
 @pytest.mark.e2e
 @pytest.mark.parametrize(
-    "scenario", DEEPEP_M2N_HUMMING_SCENARIOS, ids=DEEPEP_M2N_HUMMING_SCENARIOS
+    "scenario", DEEPEP_M2N_FP8_SCENARIOS, ids=DEEPEP_M2N_FP8_SCENARIOS
 )
-def test_qwen3_moe_deepep_m2n_humming(
+def test_qwen3_moe_deepep_m2n_fp8_experts(
     scenario: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The FFN runs vLLM's Humming experts on the block-FP8 checkpoint."""
+    """The FFN runs vLLM's Humming (``deepep_v2`` wire) or Marlin
+    (``standard`` wire) experts on the block-FP8 checkpoint."""
     monkeypatch.setenv("AFD_GPU_E2E_MODEL", _fp8_model_path())
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)
