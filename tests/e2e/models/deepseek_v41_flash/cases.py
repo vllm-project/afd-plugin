@@ -1,23 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""DeepSeek-V4.1 AFD watch Case construction."""
+"""DeepSeek-V4.1 Case construction: the NPU watch and the CUDA DeepEP M2N cases."""
 
 from __future__ import annotations
 
 from tests.e2e.case import (
     CLEANUP_PROFILE_STRICT,
+    EXECUTION_EAGER,
     EXECUTION_FULL_DECODE_GRAPH,
     Case,
     CaseEnvironment,
     Deployment,
+    FfnService,
+    Gsm8kSettings,
+    Gsm8kTask,
+    Mrv2Check,
     Phase,
     Role,
 )
-from tests.e2e.models.deepseek_v41_flash import config
+from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.deepseek_v4_flash.config import DSV4_CONCURRENT_REQUESTS
+from tests.e2e.models.deepseek_v41_flash import config, gpu_config
 from tests.e2e.models.deepseek_v41_flash.watch import WatchTask
+
+GPU_IDS = gpu_config.DSV41_GPU_SCENARIOS
+GSM8K_SAMPLES = 7
+GSM8K_THRESHOLD = 0.27
 
 
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
+    if environment.device_backend == "gpu" and case_id in GPU_IDS:
+        return _gpu_case(case_id)
     if case_id != config.DSV41_WATCH_SCENARIO:
         raise ValueError(f"unsupported DeepSeek-V4.1 case {case_id!r}")
     if environment.device_backend != "npu":
@@ -55,7 +68,63 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     )
 
 
+def _gpu_case(case_id: str) -> Case:
+    """Native control or AFD over DeepEP M2N with the FFN on the service."""
+    native, graph, ranks, ffn_ranks = gpu_config.DSV41_GPU_SCENARIO_SETTINGS[case_id]
+    execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
+    checks = () if native else (Mrv2Check(("attention", "ffn"), graph=graph),)
+    phases = [
+        Phase(
+            f"concurrent-{index + 1}",
+            CompletionTask(
+                first_request_index=index * DSV4_CONCURRENT_REQUESTS,
+                answer_repetitions=gpu_config.DSV41_GPU_ANSWER_REPETITIONS,
+            ),
+            checks,
+        )
+        for index in range(gpu_config.DSV41_GPU_CONCURRENT_ROUNDS)
+    ]
+    phases.append(
+        Phase(
+            "gsm8k",
+            Gsm8kTask(
+                Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
+            ),
+            checks,
+        )
+    )
+    moe_args = gpu_config.DSV41_GPU_MOE_ARGS
+    return Case(
+        id=case_id,
+        model=config.DSV41_MODEL_NAME,
+        served_model_name_prefix="dsv41-flash-gpu",
+        deployment=Deployment(
+            backend="gpu",
+            attention=Role(
+                ranks, execution=execution, vllm_args=moe_args if native else ()
+            ),
+            ffn=None
+            if native
+            else Role(ffn_ranks, execution=execution, vllm_args=moe_args),
+            connector=None if native else "DeepEPM2NAFDConnector",
+            compute_gate_on_attention=not native,
+            ffn_service=None
+            if native
+            else FfnService(
+                gpu_config.DSV41_GPU_FFN_SERVICE_BACKEND,
+                afd_timeout_s=gpu_config.DSV41_GPU_AFD_TIMEOUT_S,
+            ),
+            cudagraph_capture_size=gpu_config.DSV41_GPU_CAPTURE_SIZE if graph else None,
+            max_num_seqs=gpu_config.DSV41_GPU_MAX_NUM_SEQS,
+            max_num_batched_tokens=gpu_config.DSV41_GPU_MAX_BATCHED_TOKENS,
+            termination_timeout_s=gpu_config.DSV41_GPU_TERMINATION_TIMEOUT_S,
+        ),
+        common_vllm_args=gpu_config.DSV41_GPU_COMMON_ARGS,
+        phases=tuple(phases),
+    )
+
+
 if __name__ == "__main__":
     from tests.e2e.runner import case_main
 
-    raise SystemExit(case_main(build_case, (config.DSV41_WATCH_SCENARIO,)))
+    raise SystemExit(case_main(build_case, (config.DSV41_WATCH_SCENARIO, *GPU_IDS)))

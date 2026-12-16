@@ -38,6 +38,14 @@ Supported models:
   experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which has
   not been run with DeepSeek-V4). Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. No recipe or E2E case runs it yet.
+- DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), text-only with
+  `--language-model-only` and `--no-swa-bounded-replay`, at Attention TP 1 and
+  without DBO. Attention runs the gate, the shared experts and Engram; the FFN
+  builds only the routed experts. On the FFN, set `--moe-backend marlin` for
+  the MXFP4 experts. Attention keeps the Engram tables (about 190 GiB) in
+  host memory. See the
+  [recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md)
+  and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -415,8 +423,9 @@ the DeepSeek-V2-Lite
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only DeepSeek-V4.1 at
+  Attention TP1 without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

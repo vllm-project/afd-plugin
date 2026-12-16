@@ -8,7 +8,6 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
-    _DEEPSEEK_V41_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -30,6 +29,7 @@ if TYPE_CHECKING:
 
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
+    "DeepseekV41ForCausalLM": "AFDDeepseekV41RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
 }
 
@@ -80,14 +80,6 @@ def get_afd_model_config(
         ):
             raise ValueError(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
-                f"got device_type={device_type!r}",
-            )
-        if (
-            model_arch.removeprefix("AFD") in _DEEPSEEK_V41_MODEL_REGISTRATIONS
-            and device_type != "npu"
-        ):
-            raise ValueError(
-                "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
                 f"got device_type={device_type!r}",
             )
         if model_arch in _MODEL_REGISTRATIONS:

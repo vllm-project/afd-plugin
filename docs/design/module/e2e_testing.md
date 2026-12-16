@@ -45,6 +45,8 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
+  - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -378,6 +380,15 @@ not alter the production control payload or data plane.
 GSM8K does not require bounded Hash coverage. FFN health reporting defers while
 native execution or evidence submission is in flight; the publication lock
 never waits for GPU execution or the sampled ID copies.
+
+CUDA DeepSeek-V4.1-Flash has its own suite in
+`tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
+DP6/EP6 eager control and AFD 2A4F eager/graph over DeepEP M2N with the FFN on
+the standalone service. Both paths run the MXFP4 experts on Marlin, text only
+and without SWA bounded replay. Each case runs the CUDA V4 concurrent rounds
+and GSM8K; the AFD cases also check graph execution on both roles. V4.1 has
+no Hash layers, so there is no Hash-input pairing. See the
+[commands](../../../tests/e2e/README.md#dsv41-flash-cuda-qualification).
 
 The 2A1F cases use three of the four devices (two Attention ranks and one
 FFN rank). DeepSeek-V2-Lite eager/graph remain local-only; its graph+DBO

@@ -58,6 +58,8 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV2RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
+    "DeepseekV41ForCausalLM",
+    "DeepseekV41RoutedExperts",
 )
 
 
@@ -198,13 +200,14 @@ def validate_gpu_model_runner_v2_config(
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
         # AFD pins DeepSeek-V4's sequence parallelism off, so every Attention
-        # TP rank would send all the tokens.
+        # TP rank would send all the tokens; V4.1 over TP > 1 is unvalidated.
         if parallel.tensor_parallel_size != 1 and any(
-            architecture.removeprefix("AFD") == "DeepseekV4ForCausalLM"
+            architecture.removeprefix("AFD")
+            in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
             for architecture in architectures
         ):
             raise RuntimeError(
-                f"AFD DeepSeek-V4 with {afd_config.connector} requires "
+                f"AFD DeepSeek-V4 and V4.1 with {afd_config.connector} require "
                 "tensor_parallel_size=1"
             )
     validate_no_pp_or_cp(vllm_config)

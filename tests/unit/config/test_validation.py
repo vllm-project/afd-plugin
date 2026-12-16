@@ -288,7 +288,13 @@ def test_routed_transport_preserves_runner_and_gate_policy(
 
 
 @pytest.mark.parametrize(
-    "architecture", ["DeepseekV4ForCausalLM", "AFDDeepseekV4ForCausalLM"]
+    "architecture",
+    [
+        "DeepseekV4ForCausalLM",
+        "AFDDeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
+        "AFDDeepseekV41ForCausalLM",
+    ],
 )
 def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, architecture):
     mrv2_config.additional_config["afd"].update(
@@ -325,6 +331,10 @@ def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, archit
         ),
         pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
         pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
+        pytest.param("DeepseekV41ForCausalLM", True, id="deepseek-v41"),
+        pytest.param("AFDDeepseekV41ForCausalLM", True, id="afd-deepseek-v41"),
+        pytest.param("DeepseekV41RoutedExperts", True, id="deepseek-v41-routed"),
+        pytest.param("AFDDeepseekV41RoutedExperts", True, id="afd-deepseek-v41-routed"),
     ],
 )
 def test_routed_transport_requires_model_that_routes_on_attention(
