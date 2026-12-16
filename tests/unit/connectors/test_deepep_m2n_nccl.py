@@ -14,15 +14,23 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from afd_plugin.connectors.gpu.deepep_m2n import nccl  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     ATTENTION_ROLE,
     FFN_ROLE,
+    role_world_layout,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.nccl import (  # noqa: E402
     NcclLane,
     NcclTransport,
+    pynccl_unavailable_reason,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
+    NetworkConfig,
+    flat_network_plan,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    LaneBuildContext,
     TokenCountsLane,
     load_transport,
 )
@@ -238,3 +246,97 @@ def test_transport_is_registered_with_its_traits():
     assert not transport.traits.nvlink_placement
     assert not transport.traits.expert_major_receive
     assert isinstance(_lanes(1, 1)[0][0], TokenCountsLane)
+
+
+class _Group:
+    """The ``rank()``/``size()`` of one rank's CPU group."""
+
+    def __init__(self, rank: int, size: int) -> None:
+        self._rank, self._size = rank, size
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return self._size
+
+
+def _build_context(rank: int, ffn_size: int, attn_size: int) -> LaneBuildContext:
+    world = ffn_size + attn_size
+    return LaneBuildContext(
+        group=_Group(rank, world),  # type: ignore[arg-type]
+        num_lanes=2,
+        transport_layout=role_world_layout(ffn_size, attn_size),
+        network_plan=flat_network_plan(world, NetworkConfig()),
+        ffn_ranks=ffn_size,
+        attention_ranks=attn_size,
+        num_experts=NUM_EXPERTS,
+        hidden_size=HIDDEN,
+        top_k=TOP_K,
+        capacity_tokens_per_rank=8,
+        expert_alignment=1,
+        token_major=True,
+        use_fp8_payload=False,
+        num_sms=0,
+        num_qps=0,
+        cpu_timeout_s=0,
+        gpu_timeout_s=0,
+    )
+
+
+DISABLED = "VLLM_DISABLE_PYNCCL is set"
+
+
+@pytest.mark.parametrize(
+    ("reasons", "named"),
+    [
+        ((None, None, DISABLED, DISABLED), ["attention rank 0", "attention rank 1"]),
+        ((DISABLED, DISABLED, None, None), ["ffn rank 0", "ffn rank 1"]),
+        ((DISABLED,) * 4, ["ffn rank 0", "attention rank 1"]),
+        (
+            (None, None, None, "the NCCL library does not load (x)"),
+            ["attention rank 1"],
+        ),
+    ],
+    ids=["attention-off", "ffn-off", "both-off", "one-rank-no-library"],
+)
+def test_every_rank_fails_before_any_communicator_without_pynccl(
+    reasons, named, monkeypatch
+):
+    """Purpose: when any rank cannot run PyNCCL, every rank of a 2A2F world
+    should fail ``build_lanes`` naming the ranks without it, and none should
+    create a communicator (where its peers would wait forever)."""
+    created = []
+    monkeypatch.setattr(nccl, "gather_pynccl_reasons", lambda group: list(reasons))
+    monkeypatch.setattr(
+        nccl, "new_communicator", lambda group, device: created.append(group)
+    )
+
+    for rank in range(4):
+        with pytest.raises(RuntimeError, match="needs PyNCCL on every rank") as error:
+            NcclTransport().build_lanes(_build_context(rank, 2, 2))
+        for name in named:
+            assert name in str(error.value)
+
+    assert created == []
+
+
+def test_pynccl_reason_reports_the_disable_switch_and_a_missing_library(
+    monkeypatch,
+):
+    """Purpose: a rank should report ``VLLM_DISABLE_PYNCCL`` and an NCCL
+    library that does not load as reasons, and nothing when PyNCCL works."""
+
+    class _Library:
+        def __init__(self) -> None:
+            raise OSError("libnccl.so.2: cannot open")
+
+    monkeypatch.setenv("VLLM_DISABLE_PYNCCL", "1")
+    assert pynccl_unavailable_reason() == DISABLED
+
+    monkeypatch.setenv("VLLM_DISABLE_PYNCCL", "0")
+    monkeypatch.setattr(nccl, "NCCLLibrary", lambda: None)
+    assert pynccl_unavailable_reason() is None
+
+    monkeypatch.setattr(nccl, "NCCLLibrary", _Library)
+    assert "libnccl.so.2: cannot open" in str(pynccl_unavailable_reason())

@@ -492,6 +492,9 @@ All transports:
 `nccl`:
 
 - SM80 or newer on every rank; the handshake rejects older GPUs.
+- vLLM's PyNCCL on every rank (`VLLM_DISABLE_PYNCCL` unset, NCCL library
+  loadable); otherwise every rank fails at startup, naming the ranks without
+  it.
 - Any rank placement.
 - The FFN receives rows token-major; DeepGEMM experts permute them.
 - Each FFN rank receives every Attention rank's tokens.

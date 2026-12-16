@@ -12,14 +12,15 @@ Attention rank's tokens.
 Wire (dense, token-major; the FFN's ``RoutedRows`` as afdEP-comm delivers
 them, so the FFN wires are unchanged):
     Dispatch: every Attention rank sends the same block to every FFN rank:
-    its rows (BF16, or FP8 bytes and block-128 fp32 scales), their global
+    its rows (BF16, or FP8 and block-128 fp32 scales), their global
     top-k expert ids (int32, ``-1`` on padding rows) and weights (fp32). An
     FFN rank receives all Attention ranks' blocks back to back, turns the ids
     into local slots (``-1`` for experts on other ranks) and hands the rows
     to its experts as one token-major receive.
     Combine: the FFN zeroes the rows of tokens with no local expert and sends
     each Attention rank its block back; Attention sums the FFN ranks' partial
-    rows in fp32, as DeepEP's combine does.
+    rows in fp32, as DeepEP's combine does, and hands the connector the fp32
+    sum, which it casts once into its output.
 
 Block sizes:
     NCCL transfer sizes are host values both ends must agree on; every rank
@@ -43,10 +44,15 @@ from typing import Final, Protocol, TypeAlias
 
 import torch
 import torch.distributed as dist
+import vllm.envs as envs
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 
-from afd_plugin.connectors.gpu.deepep_m2n.layout import ATTENTION_ROLE, FFN_ROLE
+from afd_plugin.connectors.gpu.deepep_m2n.layout import (
+    ATTENTION_ROLE,
+    FFN_ROLE,
+    TransportLayout,
+)
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     LaneBuildContext,
     M2NLanes,
@@ -60,8 +66,7 @@ INACTIVE_EXPERT: Final = -1
 IDS_DTYPE: Final = torch.int32
 WEIGHTS_DTYPE: Final = torch.float32
 COMBINE_DTYPE: Final = torch.bfloat16
-# FP8 rows travel as bytes: NCCL before 2.24 has no FP8 type.
-FP8_WIRE_DTYPE: Final = torch.uint8
+SUM_DTYPE: Final = torch.float32
 # Nothing in the transport needs more than NCCL and vLLM's FFN kernels.
 NCCL_MIN_COMPUTE_CAPABILITY: Final = (8, 0)
 # DeepEP kernel, RDMA and timeout settings; NCCL has none of them.
@@ -105,12 +110,57 @@ class PyNcclExchange:
         self.communicator.destroy()
 
 
+def pynccl_unavailable_reason() -> str | None:
+    """Why this process cannot build a ``PyNcclCommunicator``, or ``None``.
+
+    vLLM returns a disabled communicator under ``VLLM_DISABLE_PYNCCL``: it
+    never joins ``ncclCommInitRank`` and its transfers do nothing.
+    """
+    if envs.VLLM_DISABLE_PYNCCL:
+        return "VLLM_DISABLE_PYNCCL is set"
+    try:
+        NCCLLibrary()
+    except Exception as error:
+        return f"the NCCL library does not load ({error})"
+    return None
+
+
+def check_pynccl_everywhere(
+    reasons: Sequence[str | None], layout: TransportLayout
+) -> None:
+    """Raise if any transport rank cannot run PyNCCL.
+
+    ``reasons`` holds every transport rank's ``pynccl_unavailable_reason``.
+    Every rank checks the same list, so all fail together, before any of
+    them blocks in ``ncclCommInitRank`` for a peer that never joins.
+    """
+    failed = [
+        f"{role} rank {role_rank}: {reason}"
+        for (role, role_rank), reason in zip(layout.order, reasons, strict=True)
+        if reason is not None
+    ]
+    if failed:
+        raise RuntimeError(
+            "DeepEP M2N transport 'nccl' needs PyNCCL on every rank; "
+            + "; ".join(failed)
+        )
+
+
+def gather_pynccl_reasons(group: dist.ProcessGroup) -> list[str | None]:
+    """Collective (gloo): every rank's ``pynccl_unavailable_reason``."""
+    reasons: list[str | None] = [None] * group.size()
+    dist.all_gather_object(reasons, pynccl_unavailable_reason(), group=group)
+    return reasons
+
+
 def new_communicator(
     group: dist.ProcessGroup, device: torch.device
 ) -> PyNcclCommunicator:
     """Collective: an NCCL communicator over ``group``'s ranks, in its order.
 
     Group rank 0 mints the NCCL id and broadcasts it over ``group`` (gloo).
+    Call ``check_pynccl_everywhere`` first: a rank without PyNCCL would
+    otherwise leave its peers in ``ncclCommInitRank``.
     """
     rank = group.rank()
     unique_id: list[bytes | None] = [
@@ -120,9 +170,12 @@ def new_communicator(
     ]
     dist.broadcast_object_list(unique_id, group=group, group_src=NCCL_ROOT_RANK)
     assert unique_id[0] is not None
-    return PyNcclCommunicator.from_unique_id_bytes(
+    communicator = PyNcclCommunicator.from_unique_id_bytes(
         unique_id[0], rank, group.size(), device
     )
+    if communicator.disabled:
+        raise RuntimeError("vLLM returned a disabled PyNCCL communicator")
+    return communicator
 
 
 @dataclass(frozen=True)
@@ -255,10 +308,8 @@ class NcclLane:
         if self._use_fp8_payload:
             if x_scale is None:
                 raise ValueError("an FP8 payload needs x_scale")
-            payload = [
-                _padded(x.view(FP8_WIRE_DTYPE), rows, 0),
-                _padded(x_scale, rows, 0),
-            ]
+            # PyNCCL moves FP8 tensors as bytes itself.
+            payload = [_padded(x, rows, 0), _padded(x_scale, rows, 0)]
         else:
             payload = [_padded(x, rows, 0)]
         payload += [
@@ -270,7 +321,11 @@ class NcclLane:
         self._pending = (tokens, rows)
 
     def source_collect(self) -> torch.Tensor:
-        """Attention: ``[tokens, hidden]`` sum of the FFN ranks' replies."""
+        """Attention: ``[tokens, hidden]`` fp32 sum of the FFN ranks' replies.
+
+        fp32, not bf16: the connector copies the result into its bf16 output
+        anyway, so a bf16 copy here would be one more pass and buffer.
+        """
         self._check_role(ATTENTION_ROLE)
         if self._pending is None:
             raise RuntimeError("source_collect without a dispatch")
@@ -285,7 +340,7 @@ class NcclLane:
             self._exchange.exchange(
                 (), [(replies[i], peer) for i, peer in enumerate(self._ffn_peers)]
             )
-        return replies[:, :tokens].sum(dim=0, dtype=torch.float32).to(COMBINE_DTYPE)
+        return replies[:, :tokens].sum(dim=0, dtype=SUM_DTYPE)
 
     def worker_receive(
         self, *, bucket: int, read_host_counts: bool = False
@@ -296,7 +351,7 @@ class NcclLane:
         num_rows = sum(sizes)
         x = self._empty(
             (num_rows, self._hidden_size),
-            FP8_WIRE_DTYPE if self._use_fp8_payload else COMBINE_DTYPE,
+            FP8_DTYPE if self._use_fp8_payload else COMBINE_DTYPE,
         )
         scale = (
             self._empty((num_rows, self._hidden_size // FP8_BLOCK_SIZE), WEIGHTS_DTYPE)
@@ -321,7 +376,7 @@ class NcclLane:
         is_local = (local >= 0) & (local < self._experts_per_rank)
         local_ids = torch.where(is_local, local, INACTIVE_EXPERT).to(IDS_DTYPE)
         return NcclReceiveResult(
-            recv_x=x.view(FP8_DTYPE) if self._use_fp8_payload else x,
+            recv_x=x,
             recv_scale=scale,
             recv_topk_idx=local_ids,
             recv_topk_weights=weights,
@@ -412,6 +467,7 @@ class NcclTransport(M2NTransport):
         if not context.token_major:
             raise RuntimeError("the NCCL transport receives token-major rows only")
         layout = context.transport_layout
+        check_pynccl_everywhere(gather_pynccl_reasons(context.group), layout)
         role, role_rank = layout.order[context.group.rank()]
         device = torch.device("cuda", torch.cuda.current_device())
         lanes: list[NcclLane] = []
