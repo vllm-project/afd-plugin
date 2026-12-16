@@ -57,9 +57,12 @@ GRAPH_LAYERS = 3
 DBO_SLEEP_CYCLES = 10_000_000
 CLOSE_BLOCK_S = 1.0
 CLOSE_JOIN_S = 5.0
-# Force NCCL onto shared memory or TCP sockets between ranks of one host.
+# Force NCCL onto shared memory or TCP sockets between ranks of one host. Both
+# paths disable the NIC as well: without it NCCL brings up RDMA even for ranks
+# of one host, and on a host whose RDMA GIDs it cannot pair the exchange fails
+# before shared memory is ever considered.
 NCCL_PATHS = {
-    "shm": {"NCCL_P2P_DISABLE": "1"},
+    "shm": {"NCCL_P2P_DISABLE": "1", "NCCL_IB_DISABLE": "1"},
     "socket": {
         "NCCL_P2P_DISABLE": "1",
         "NCCL_SHM_DISABLE": "1",
