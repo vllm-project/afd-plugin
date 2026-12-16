@@ -77,6 +77,8 @@ class M2NReceiveResult(Protocol[HandleT_co]):
             receive buffer (its rows rounded up to the expert alignment),
             read on the host when the dispatch synced counts; otherwise not
             meaningful.
+        recv_token_count: Device ``[1]`` int32 count of received tokens.
+            Token-major: rows ``[0, count)`` are live, later rows padding.
         handle: The receipt ``worker_reply`` combines with.
     """
 
@@ -97,6 +99,9 @@ class M2NReceiveResult(Protocol[HandleT_co]):
 
     @property
     def recv_counts_host(self) -> list[int]: ...
+
+    @property
+    def recv_token_count(self) -> torch.Tensor: ...
 
     @property
     def handle(self) -> HandleT_co: ...

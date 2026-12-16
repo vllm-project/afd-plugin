@@ -27,9 +27,11 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 from tests.gpu.deepep_m2n_harness import (  # noqa: E402
+    BF16_PAYLOAD,
     CLOSE_FAILED,
     DEEP_GEMM_EXPERTS,
     DEEP_GEMM_TOKEN_EXPERTS,
+    FP8_PAYLOAD,
     NO_RESULT,
     TRITON_EXPERTS,
     Case,
@@ -53,8 +55,8 @@ from tests.unit.fakes.vllm_config import M2NTopology  # noqa: E402
 pytestmark = pytest.mark.gpu
 
 CAPACITY = 256
-BF16 = "bf16"
-FP8 = "fp8_block128_fp32"
+BF16 = BF16_PAYLOAD
+FP8 = FP8_PAYLOAD
 PAYLOADS = [BF16, FP8]
 GRAPH_BUCKETS = [1, 8, 64, CAPACITY]
 GRAPH_REPLAYS = 3
@@ -90,7 +92,9 @@ def _run(
     scenario: Callable[..., dict[str, Any]] = correctness_scenario,
     scenario_args: dict[str, Any] | None = None,
     experts: str = TRITON_EXPERTS,
+    payload_format: str = BF16,
 ) -> None:
+    """``payload_format`` picks the experts' weights; the wire follows."""
     _skip_without_gpus(topology, experts)
     if scenario_args is None:
         scenario_args = {
@@ -103,6 +107,7 @@ def _run(
         {"capacity_tokens_per_rank": CAPACITY, **extra_config},
         tmp_path,
         experts=experts,
+        payload_format=payload_format,
     )
     failures = [
         f"rank {r.world_rank} ({r.role}):\n{r.error}" for r in results if not r.ok
@@ -163,9 +168,10 @@ def test_transport_and_vllm_experts(
     """
     _run(
         M2NTopology(ffn_size, attn_size),
-        {"payload_format": payload_format},
+        {},
         tmp_path,
         experts=experts,
+        payload_format=payload_format,
     )
 
 
@@ -188,9 +194,10 @@ def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
     )
     _run(
         topology,
-        {"payload_format": FP8, "num_lanes": 2},
+        {"num_lanes": 2},
         tmp_path,
         scenario_args={"cases": _cases(cases)},
+        payload_format=FP8,
     )
 
 
@@ -204,9 +211,10 @@ def test_hot_ffn_rank_routing(payload_format, tmp_path):
     """
     _run(
         M2NTopology(2, 2),
-        {"payload_format": payload_format},
+        {},
         tmp_path,
         scenario_args={"cases": _cases(hot_cases(2, CAPACITY))},
+        payload_format=payload_format,
     )
 
 
@@ -224,9 +232,10 @@ def test_two_lanes_dbo_order(ffn_size, attn_size, payload_format, tmp_path):
     topology = M2NTopology(ffn_size, attn_size)
     _run(
         topology,
-        {"payload_format": payload_format, "num_lanes": 2},
+        {"num_lanes": 2},
         tmp_path,
         scenario_args={"cases": _cases(lane_cases(attn_size, CAPACITY))},
+        payload_format=payload_format,
     )
 
 
@@ -245,7 +254,7 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(payload_format, tmp
     """
     _run(
         M2NTopology(2, 2),
-        {"payload_format": payload_format, "num_lanes": 2},
+        {"num_lanes": 2},
         tmp_path,
         scenario=dbo_pipeline_scenario,
         scenario_args={
@@ -254,6 +263,7 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(payload_format, tmp
             "steps": 2,
             "sleep_cycles": DBO_SLEEP_CYCLES,
         },
+        payload_format=payload_format,
     )
 
 
@@ -281,11 +291,7 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
     """
     _run(
         M2NTopology(2, 2),
-        {
-            "payload_format": payload_format,
-            "num_lanes": 2,
-            "combine_sm_handoff": handoff,
-        },
+        {"num_lanes": 2, "combine_sm_handoff": handoff},
         tmp_path,
         scenario=dbo_pipeline_scenario,
         scenario_args={
@@ -296,6 +302,7 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
             "growth_layers": (2, 8),
             "stretch_cycles": DBO_SLEEP_CYCLES // 10,
         },
+        payload_format=payload_format,
     )
 
 
@@ -334,10 +341,7 @@ def test_cuda_graph_capture_and_replay(
     """
     _run(
         M2NTopology(2, 2),
-        {
-            "payload_format": payload_format,
-            "num_lanes": num_lanes,
-        },
+        {"num_lanes": num_lanes},
         tmp_path,
         scenario=graph_scenario,
         scenario_args={
@@ -347,6 +351,7 @@ def test_cuda_graph_capture_and_replay(
             "hot_ffn_rank": hot,
         },
         experts=experts,
+        payload_format=payload_format,
     )
 
 
@@ -364,16 +369,17 @@ def test_torch_compile_attention_side(tmp_path):
     ]
     _run(
         topology,
-        {"payload_format": FP8},
+        {},
         tmp_path,
         scenario=compile_scenario,
         scenario_args={"cases": _cases(cases)},
+        payload_format=FP8,
     )
 
 
 def test_failed_init_reports_and_closes(tmp_path):
-    """FFN rank 0 asks for FP8 while the others use BF16: every rank's init
-    must fail on the handshake, and ``close()`` must then succeed.
+    """FFN rank 0 sets another bucket granularity than the other ranks: every
+    rank's init must fail on the handshake, and ``close()`` must then succeed.
 
     Why: a misconfigured deployment must fail cleanly on all ranks, and
     teardown after a partial init must not raise or hang.
@@ -386,12 +392,12 @@ def test_failed_init_reports_and_closes(tmp_path):
         {"cases": []},
         {"capacity_tokens_per_rank": CAPACITY},
         tmp_path,
-        rank_extra_config={0: {"payload_format": FP8}},
+        rank_extra_config={0: {"bucket_granularity": 2}},
     )
 
     for result in results:
         assert not result.ok, f"rank {result.world_rank} initialized"
-        assert "disagree on payload_format" in result.error, result.error
+        assert "disagree on bucket_granularity" in result.error, result.error
         assert CLOSE_FAILED not in result.error, result.error
 
 

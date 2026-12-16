@@ -35,9 +35,11 @@ than one pod) -- callers never talk to these directly. See
   **`prefill_decode_colocation` only** (attention + FFN workers, no prefill
   split).
   `prefill_decode_disaggregation` recipes are **out of scope**: they need a
-  NIXL-enabled image plus a proxy, and resolve a `SCRIPT_DIR`-relative path
-  that this skill's flat script mount (step 4b) breaks. Ask the user for a
-  different workflow for disaggregation.
+  NIXL-enabled image plus a proxy, and their launcher
+  (`recipe/gpu/common/afd_disaggregation.sh`) loads `afd_colocation.sh` and
+  `tools/proxy_server.py` from the repository, which this skill's flat script
+  mount (step 4b) doesn't provide. Ask the user for a different workflow for
+  disaggregation.
 - Recipes are short shell scripts on the shared launcher
   `recipe/gpu/common/afd_colocation.sh` (see `recipe/gpu/common/README.md`);
   the recipe ConfigMap ships both files (step 4b).

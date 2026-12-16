@@ -1,6 +1,7 @@
 # Copied from https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py
 
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #
 # Tutorial: Using the Load Balance Proxy Server Example
 #
@@ -128,7 +129,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
 from typing import Any, cast
@@ -147,7 +148,7 @@ except ImportError:
     pass
 
 
-class ServerRole(str, Enum):
+class ServerRole(StrEnum):
     PREFILL = "prefill"
     DECODE = "decode"
 
@@ -1314,6 +1315,32 @@ async def reset_prefix_cache(request: Request):
     if failures:
         return JSONResponse(status_code=500, content={"failed": failures})
     return Response(status_code=200)
+
+
+@app.get("/v1/models")
+async def list_models():
+    """Forward the OpenAI model listing to the first decode instance that answers.
+
+    OpenAI clients and benchmark preflights query /v1/models on the endpoint
+    they drive; prefill and decode serve the same model name.
+    """
+    runtime = get_runtime()
+    await runtime.sync_clients()
+    snapshot = runtime.scheduler.get_snapshot()
+    for server in snapshot["decode_instances"]:
+        base_url = build_server_url(server["host"], server["port"])
+        try:
+            client = await runtime.get_client(
+                ServerRole.DECODE, server_key(server["host"], server["port"])
+            )
+            resp = await client.get(f"{base_url}/v1/models")
+            resp.raise_for_status()
+            return JSONResponse(content=resp.json())
+        except Exception as e:
+            logger.error("/v1/models failed for %s: %s", base_url, e)
+    return JSONResponse(
+        status_code=503, content={"error": "no decode instance answered"}
+    )
 
 
 @app.get("/healthcheck")

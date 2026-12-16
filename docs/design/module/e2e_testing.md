@@ -81,7 +81,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-66 existing definitions: 53 CUDA and 13 NPU. Stable node IDs and the 16
+80 existing definitions: 59 CUDA and 21 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -378,6 +378,20 @@ not alter the production control payload or data plane.
 GSM8K does not require bounded Hash coverage. FFN health reporting defers while
 native execution or evidence submission is in flight; the publication lock
 never waits for GPU execution or the sampled ID copies.
+
+Two DeepEP M2N cells, `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`,
+run the same three phases with the gate on Attention and the FFN on the
+standalone FFN service. Over M2N the FFN receives routes, not token IDs, so
+there is no A/F Hash input to pair. Each concurrent round instead records
+the top candidates' logprobs of every generated token and compares them with
+the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
+runs once before the cells. The control uses the FFN's experts kernel, and
+DP4/EP4 to fit 80 GB devices.
+Both runs pass the exact-answer check, so their tokens align. The phase
+fails when the cell lists too few of the control's candidates, or when the
+mean logprob gap over the candidates both list is too large; both limits are
+model-local. A cell run without a control
+(`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`) is a debug run and cannot qualify.
 
 The 2A1F cases use three of the four devices (two Attention ranks and one
 FFN rank). DeepSeek-V2-Lite eager/graph remain local-only; its graph+DBO
