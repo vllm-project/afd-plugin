@@ -178,7 +178,9 @@ def test_config_defaults_and_round_trip():
     ("raw", "message"),
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
-        ({"transport": "nccl"}, "transport must be one of"),
+        # gloo stays unsupported: a transport only moves rows, and gloo cannot
+        # cancel a blocked receive.
+        ({"transport": "gloo"}, "transport must be one of"),
         # Not options: --moe-backend picks the kernel, the kernel the layout.
         (
             {"expert_backend": "deepgemm"},
