@@ -365,9 +365,6 @@ BUILD_EXPERT_FIXED_ARGS = (
     "enable_eplb",
     "num_redundant_experts",
     "is_sequence_parallel",
-    "n_shared_experts",
-    "fuse_shared_experts",
-    "shared_expert_gate",
 )
 # Serializes use_remote_experts_factory(); reentrant, so a nested swap raises.
 _FACTORY_SWAP_LOCK = threading.RLock()

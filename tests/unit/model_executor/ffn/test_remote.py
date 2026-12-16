@@ -47,6 +47,8 @@ SHARED_EXPERTS_SCALE = 3.0
 MICROBATCH_HANDOFF_TIMEOUT_S = 30
 # Safety net for the factory-swap threads; the tests never wait this long.
 SWAP_THREAD_TIMEOUT_S = 30
+# A second swap that does not wait reaches vLLM's factory well within this.
+SECOND_SWAP_WAIT_S = 0.2
 # FusedMoEFactory arguments the AFD factory fixes for a weightless runner.
 RESERVED_FACTORY_ARGUMENTS = (
     "quant_config",
@@ -690,14 +692,6 @@ def test_remote_experts_factory_reaches_only_its_thread(native_model):
     assert native_model.FusedMoEFactory is _vllm_factory
 
 
-def _swap_is_owned() -> bool:
-    """Whether another thread owns the experts-factory swap; never keeps it."""
-    if remote._FACTORY_SWAP_LOCK.acquire(blocking=False):
-        remote._FACTORY_SWAP_LOCK.release()
-        return False
-    return True
-
-
 def test_remote_experts_factory_is_owned_before_vllm_factory_is_read(
     monkeypatch, native_model
 ):
@@ -707,14 +701,17 @@ def test_remote_experts_factory_is_owned_before_vllm_factory_is_read(
     Why: two swaps that both read vLLM's factory would install over each
     other, and one would build local experts.
     """
-    read_factory, release = threading.Event(), threading.Event()
+    read_factory, read_again, release = (threading.Event() for _ in range(3))
 
     class PausingFusedMoE:
-        """Pauses the first identity check, after the model's factory is read."""
+        """Pauses the first identity check, after the model's factory is read,
+        and records any later one."""
 
         def __getattr__(self, name: str):
             assert name == "FusedMoEFactory", name
-            if not read_factory.is_set():
+            if read_factory.is_set():
+                read_again.set()
+            else:
                 read_factory.set()
                 assert release.wait(timeout=SWAP_THREAD_TIMEOUT_S)
             return _vllm_factory
@@ -734,9 +731,11 @@ def test_remote_experts_factory_is_owned_before_vllm_factory_is_read(
     threads[0].start()
     try:
         assert read_factory.wait(timeout=SWAP_THREAD_TIMEOUT_S)
-        assert _swap_is_owned()
         threads.append(threading.Thread(target=swap_and_build, daemon=True))
         threads[1].start()
+        # The second swap must not check vLLM's factory while the first
+        # owns the swap.
+        assert not read_again.wait(timeout=SECOND_SWAP_WAIT_S)
     finally:
         release.set()
         for thread in threads:

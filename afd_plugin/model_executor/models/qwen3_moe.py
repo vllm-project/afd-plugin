@@ -207,7 +207,7 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 # build_expert() sets itself.
                 def remote_experts(**kwargs: Any) -> "MoERunner":
                     for name in BUILD_EXPERT_FIXED_ARGS:
-                        kwargs.pop(name, None)
+                        del kwargs[name]
                     if not afd_config.compute_gate_on_attention:
                         kwargs["gate"] = None
                     return build_expert(vllm_config, **kwargs)

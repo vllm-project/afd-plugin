@@ -128,6 +128,7 @@ def test_attention_moe_sends_hidden_states_through_weightless_runner(
     output = moe(hidden_states)
 
     assert list(moe.parameters()) == []
+    assert moe.experts.shared_experts is None
     assert built.config.compilation_config.static_all_moe_layers == [
         f"{QWEN_LAYER_PREFIX}.mlp.experts"
     ]
@@ -142,7 +143,8 @@ def test_attention_moe_with_routes_owns_gate_and_gated_shared_expert(
     build_attention_qwen_layer,
 ):
     """Under DeepEP M2N, Attention owns the native gate and the gated shared
-    expert, at their checkpoint names, and the runner applies that same gate.
+    expert, at their checkpoint names, and the runner gets that same gate and
+    shared expert.
 
     Why: Attention routes with the checkpoint's gate and runs the shared
     expert; the FFN runs only the routed experts.
@@ -155,7 +157,27 @@ def test_attention_moe_with_routes_owns_gate_and_gated_shared_expert(
         "shared_expert.weight",
     }
     assert moe.experts.gate is moe.gate
+    assert moe.shared_expert in moe.experts.shared_experts.modules()
     assert list(moe.experts.buffers()) == []
+
+
+def test_m2n_attention_rejects_a_shared_expert_fused_into_the_experts(
+    monkeypatch, build_attention_qwen_layer
+):
+    """Under DeepEP M2N, Attention refuses a shared expert that vLLM fuses
+    into the experts kernel.
+
+    Why: the runner runs only the shared expert it is given, so a fused one
+    would run nowhere and the layer would lose its output.
+    """
+    monkeypatch.setattr(
+        adapter.next_native,
+        "resolve_layer_fused_shared_expert",
+        lambda *_args, **_kwargs: True,
+    )
+
+    with pytest.raises(RuntimeError, match="fused into the experts kernel"):
+        build_attention_qwen_layer(connector=DEEPEP_M2N_CONNECTOR)
 
 
 @pytest.mark.parametrize(

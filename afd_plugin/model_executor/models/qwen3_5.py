@@ -84,9 +84,17 @@ def _checkpoint_weight_roles(
     raise RuntimeError(f"unclassified Qwen MoE checkpoint weight: {name}")
 
 
+# The shared-expert arguments vLLM's Qwen3-Next MoE block passes to its experts
+# factory; build_expert() sets them itself.
+_SHARED_EXPERT_FACTORY_ARGS = (
+    "n_shared_experts",
+    "fuse_shared_experts",
+    "shared_expert_gate",
+)
+
+
 class _TokenSplitMoEParallelConfig:
-    """The parallel config of vLLM v0.34.0's ``Qwen3NextSparseMoeBlock`` with
-    its token split on; it holds only the fields the block's constructor reads.
+    """vLLM's parallel config with the MoE token split on.
 
     The GPU validator rejects ``use_sequence_parallel_moe``, so vLLM never
     splits Attention's tokens itself. Under DeepEP M2N at Attention TP > 1,
@@ -97,9 +105,11 @@ class _TokenSplitMoEParallelConfig:
     use_sequence_parallel_moe = True
 
     def __init__(self, parallel_config: ParallelConfig) -> None:
-        self.enable_expert_parallel = parallel_config.enable_expert_parallel
-        self.enable_eplb = parallel_config.enable_eplb
-        self.eplb_config = parallel_config.eplb_config
+        self._parallel_config = parallel_config
+
+    def __getattr__(self, name: str) -> Any:
+        # Every other field is vLLM's.
+        return getattr(self._parallel_config, name)
 
 
 class MissingAttentionStage(nn.Module):
@@ -203,8 +213,15 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
             # Drops the gate unless Attention computes it, and what
             # build_expert() sets itself.
             def remote_experts(**kwargs: Any) -> "MoERunner":
-                for name in BUILD_EXPERT_FIXED_ARGS:
-                    kwargs.pop(name, None)
+                # The runner runs the shared expert it is given (DeepEP M2N);
+                # one fused into the experts kernel would run nowhere.
+                if kwargs["fuse_shared_experts"]:
+                    raise RuntimeError(
+                        "AFD Qwen3.5/3.6 does not support a shared expert "
+                        "fused into the experts kernel"
+                    )
+                for name in (*BUILD_EXPERT_FIXED_ARGS, *_SHARED_EXPERT_FACTORY_ARGS):
+                    del kwargs[name]
                 if not afd_config.compute_gate_on_attention:
                     kwargs["gate"] = None
                 return build_expert(vllm_config, **kwargs)

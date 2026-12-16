@@ -465,7 +465,8 @@ gate and the gated shared expert, sends the routes and runs the shared expert;
 FFN loads the gate and shared expert too but runs only routed experts. At
 Attention TP > 1 the block is built from a parallel-config view with vLLM's
 token split on, so vLLM builds the shared expert whole and each TP rank runs it
-on its own slice.
+on its own slice. A shared expert that vLLM would fuse into the experts kernel
+is refused: the runner runs only the shared expert it is given.
 
 This path is CUDA-only, text-only, and requires `--language-model-only`,
 `compute_gate_on_attention=true` with DeepEP M2N and `false` otherwise, and
