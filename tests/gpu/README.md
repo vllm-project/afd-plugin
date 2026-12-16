@@ -61,7 +61,8 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 - Hopper (SM90) or newer GPUs on one node. Every case needs at most 4 GPUs;
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.
-- vLLM with the plugin installed and afdEP-comm (the `afdep` extra). The FFN
+- vLLM with the plugin installed and afdEP-comm (the `afdep` extra); NIXL
+  with AFD mode for `AFD_DEEPEP_M2N_TRANSPORT=nixl_afd`. The FFN
   ranks run vLLM's Triton experts and, in the `deepgemm` cases, vLLM's
   DeepGEMM experts on both receive layouts; those cases skip where vLLM does
   not support DeepGEMM. See
@@ -85,6 +86,10 @@ pytest -sv -m gpu tests/gpu -k fp8
 # DBO (two lanes) or CUDA graph cases
 pytest -sv -m gpu tests/gpu -k "lanes or dbo"
 pytest -sv -m gpu tests/gpu -k "graph"
+
+# Connector tests on another transport (default afdep)
+AFD_DEEPEP_M2N_TRANSPORT=nixl_afd pytest -sv -m gpu tests/gpu/test_deepep_m2n_gpu.py
+# (the combine_sm_handoff cases skip: the handoff stays off with nixl_afd)
 
 # One case
 pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_vllm_experts[2F2A-fp8]"

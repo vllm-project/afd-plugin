@@ -96,9 +96,12 @@ python -m pytest -q -s \
 
 ### DeepEP M2N scenarios
 
-Requires four SM90+ GPUs and `afdEP-comm` (see
+Requires four SM90+ GPUs and `afdEP-comm`, or NIXL for `nixl_afd` (see
 [DeepEP M2N installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)).
-All cases run 2A2F with `compute_gate_on_attention=true`:
+For the Qwen3-30B-A3B cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g. `nixl_afd`) sets
+the connector's transport; unset, it is the default `afdep`. With `nixl_afd`,
+the Humming, Marlin and multi-pod cases skip (not run with it yet). All cases
+run 2A2F with `compute_gate_on_attention=true`:
 
 | Scenario | Attention | Execution |
 | --- | --- | --- |

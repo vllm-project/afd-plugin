@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.gpu.deepep_m2n.network import NetworkPlan
 
 AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
+NIXL_AFD_TRANSPORT: Final[str] = "nixl_afd"
 DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
 # Transport name -> (module, class). Imported lazily by ``load_transport``.
 TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
@@ -39,6 +40,10 @@ TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         AFDEP_COMM_TRANSPORT: (
             "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
             "AfdepCommTransport",
+        ),
+        NIXL_AFD_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.nixl_afd",
+            "NixlAFDTransport",
         ),
     }
 )

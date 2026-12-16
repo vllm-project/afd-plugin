@@ -117,6 +117,11 @@ def test_qwen3_moe_deepep_m2n_fp8_experts(
 ) -> None:
     """The FFN runs vLLM's Humming (``deepep_v2`` wire) or Marlin
     (``standard`` wire) experts on the block-FP8 checkpoint."""
+    if os.environ.get("AFD_DEEPEP_M2N_TRANSPORT") == "nixl_afd":
+        pytest.skip(
+            "nixl_afd has not run this case yet: "
+            "https://github.com/vllm-project/afd-plugin/issues/735"
+        )
     monkeypatch.setenv("AFD_GPU_E2E_MODEL", _fp8_model_path())
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)
