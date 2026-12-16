@@ -554,7 +554,6 @@ def local_handshake_info(
 
 _MUST_MATCH = (
     "protocol",
-    "transport",
     "hidden_size",
     "dtype",
     "num_experts",
@@ -600,6 +599,12 @@ def _check_ffn_deployment(
         )
 
 
+def _require_match(infos: list[dict[str, Any]], key: str) -> None:
+    values = {str(info[key]) for info in infos}
+    if len(values) != 1:
+        raise RuntimeError(f"ranks disagree on {key}: {sorted(values)}")
+
+
 def validate_handshake(
     infos: list[dict[str, Any]],
     layout: DeepEPM2NLayout,
@@ -615,6 +620,10 @@ def validate_handshake(
         raise RuntimeError(
             f"handshake has {len(infos)} ranks, expected {layout.union_size}"
         )
+    # Before the per-rank checks: each rank applies its own transport's
+    # traits, so a transport mismatch would otherwise surface as a GPU
+    # generation error on some ranks.
+    _require_match(infos, "transport")
     for world_rank, info in enumerate(infos):
         expected_role = "ffn" if world_rank < layout.ffn_size else "attention"
         if info["world_rank"] != world_rank or info["role"] != expected_role:
@@ -629,9 +638,7 @@ def validate_handshake(
                 f"the transport needs SM{major}{minor} or newer"
             )
     for key in _MUST_MATCH:
-        values = {str(info[key]) for info in infos}
-        if len(values) != 1:
-            raise RuntimeError(f"ranks disagree on {key}: {sorted(values)}")
+        _require_match(infos, key)
     if not infos[0]["compute_gate_on_attention"]:
         raise RuntimeError(
             "DeepEP M2N routes tokens on Attention: set "

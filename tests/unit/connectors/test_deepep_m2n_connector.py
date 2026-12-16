@@ -72,6 +72,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     RankTopology,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    DEFAULT_TRANSPORT_TRAITS,
     load_transport,
 )
 from afd_plugin.connectors.metadata import ExpertsSpec  # noqa: E402
@@ -685,6 +686,7 @@ def test_handshake_rejects_mismatched_network_config():
 
 
 ADA = (8, 9)
+NCCL_CONFIG = DeepEPM2NConfig.from_mapping({"transport": "nccl"})
 
 
 @pytest.mark.parametrize(
@@ -698,7 +700,7 @@ def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
     """Purpose: with ``transport: nccl``, SM89 ranks in any host placement
     should pass the handshake, with the role-world layout and no GIN."""
     layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
-    infos = _handshake(layout, hosts=hosts)
+    infos = _handshake(layout, hosts=hosts, config=NCCL_CONFIG)
     for info in infos:
         info["sm"] = list(ADA)
 
@@ -715,11 +717,32 @@ def test_nccl_handshake_still_rejects_pre_ampere_gpus():
 
     with pytest.raises(RuntimeError, match="SM80 or newer"):
         validate_handshake(
-            _handshake(layout, {(1, "sm"): [7, 5]}),
+            _handshake(layout, {(1, "sm"): [7, 5]}, config=NCCL_CONFIG),
             layout,
             NetworkConfig(),
             NcclTransport.traits,
         )
+
+
+@pytest.mark.parametrize("sm", [HOPPER, ADA], ids=["sm90", "sm89"])
+@pytest.mark.parametrize("nccl_role", ["ffn", "attention"])
+def test_handshake_rejects_mixed_afdep_and_nccl_ranks(nccl_role, sm):
+    """Purpose: when one role selects ``nccl`` and the other ``afdep``,
+    every rank (whichever transport's traits it applies) should fail on the
+    transport disagreement, also on SM89 where ``afdep`` ranks are too old."""
+    layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=96)
+    afdep = _handshake(layout)
+    nccl = _handshake(layout, config=NCCL_CONFIG)
+    infos = [
+        nccl_info if nccl_info["role"] == nccl_role else afdep_info
+        for afdep_info, nccl_info in zip(afdep, nccl, strict=True)
+    ]
+    for info in infos:
+        info["sm"] = list(sm)
+
+    for traits in (DEFAULT_TRANSPORT_TRAITS, NcclTransport.traits):
+        with pytest.raises(RuntimeError, match="ranks disagree on transport"):
+            validate_handshake(infos, layout, NetworkConfig(), traits)
 
 
 def test_nccl_transport_reports_the_deepep_options_it_ignores():
