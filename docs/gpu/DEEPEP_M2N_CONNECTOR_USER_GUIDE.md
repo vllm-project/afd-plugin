@@ -130,8 +130,9 @@ role API in
 [`transport.py`](../../afd_plugin/connectors/gpu/deepep_m2n/transport.py);
 the connector keeps the stage plans, lane streams and experts. afdEP-comm
 ([`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py))
-is the default and only transport, and is imported only when the connector
-initializes.
+is the default; NIXL
+([`nixl_afd.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nixl_afd.py)) is the
+other. A transport is imported only when the connector initializes.
 
 ### Control plane
 
@@ -195,6 +196,10 @@ The connector needs three components in addition to the plugin and vLLM:
      python -m afdep doctor --build
    ```
 
+   With `transport: nixl_afd`, NIXL takes afdEP-comm's place: a NIXL
+   build whose `nixl.runtime.ep` has AFD mode (AFD roles and `connect_ranks`); across NVLink
+   domains, a build with hybrid AFD.
+
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
    checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
    `vllm/vllm-openai` image. It compiles its kernels on first use, so the
@@ -255,18 +260,18 @@ follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm) or `"nixl_afd"` (NIXL; `num_sms`, `num_qps` and `network` are not supported yet and must stay at their defaults). Must match on both roles; the handshake rejects ranks that disagree. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
-| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
+| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport lane each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
 | `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
-| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
-| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
+| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. `afdep` only for now. |
+| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only for now. |
 | `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
 | `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains) it stays off with a warning. |
 | `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
-| `network` | `object` | see below | Fabric settings. |
+| `network` | `object` | see below | Fabric settings. `afdep` only for now. |
 
 `network` keys:
 
@@ -426,7 +431,9 @@ the DeepSeek-V2-Lite
   [`tests/unit/connectors/test_deepep_m2n_connector.py`](../../tests/unit/connectors/test_deepep_m2n_connector.py)
   runs against a fake afdEP module when afdEP-comm is not installed;
   [`test_deepep_m2n_layout.py`](../../tests/unit/connectors/test_deepep_m2n_layout.py)
-  checks the placement table above.
+  checks the placement table above;
+  [`test_deepep_m2n_nixl_afd.py`](../../tests/unit/connectors/test_deepep_m2n_nixl_afd.py)
+  checks how the NIXL transport builds its buffers.
 - GPU connector tests: [`tests/gpu`](../../tests/gpu/README.md) checks
   dispatch, the FFN's experts (Triton, and DeepGEMM in both receive
   layouts) and combine against references on one node.

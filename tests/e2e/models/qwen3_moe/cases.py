@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import replace
 
@@ -167,6 +168,14 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         deployment = replace(
             deployment,
             ffn=replace(deployment.ffn, vllm_args=("--moe-backend=marlin",)),
+        )
+    if deepep and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT")):
+        deployment = replace(
+            deployment,
+            connector_extra_config=(
+                *deployment.connector_extra_config,
+                ("transport", transport),
+            ),
         )
     return Case(
         id=case_id,
