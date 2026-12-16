@@ -306,7 +306,7 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
         topk_ids=None,
         topk_weights=torch.ones(10, 1),
         expert_ends=torch.tensor(ALIGNED_ENDS, dtype=torch.int32),
-        expert_alignment=4,
+        expert_input_alignment=4,
     )
 
     assert rows.top_k == 1
@@ -329,7 +329,7 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
             {
                 "topk_ids": None,
                 "expert_ends": torch.tensor([4], dtype=torch.int32),
-                "expert_alignment": 0,
+                "expert_input_alignment": 0,
             },
             "must be positive",
         ),
@@ -337,7 +337,11 @@ def test_routed_rows_derive_slot_ids_and_counts_from_aligned_groups():
     ids=["no-routes", "grouped-top-k", "alignment"],
 )
 def test_routed_rows_reject_contradictory_layouts(kwargs, message):
-    fields = {"x": torch.zeros(4, 4), "x_scale": None, "topk_weights": None}
+    fields = {
+        "x": torch.zeros(4, 4),
+        "x_scale": None,
+        "topk_weights": torch.ones(4, 1),
+    }
 
     with pytest.raises(ValueError, match=message):
         RoutedRows(**fields, **kwargs)
