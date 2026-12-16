@@ -43,7 +43,7 @@ afd_colocation_serve "$@"
 | `MODEL_PATH` | Default weights directory or HF id. |
 | `MODE` | `graph` (`FULL_DECODE_ONLY` CUDA graphs of `CUDAGRAPH_CAPTURE_SIZES`, the largest being the maximum capture size) or `eager` (`--enforce-eager`). |
 | `SERVE_ARGS` | Array of model and tuning flags passed to both roles (DBO, `--enable-ep-weight-filter`, batch limits, dtype, ...); the FFN service gets them without the request shaping (see [FFN launch](#ffn-launch)). |
-| `CONNECTOR_CONFIG` | Optional `connector_extra_config` members, for example `'"payload_format": "fp8_block128_fp32"'`. |
+| `CONNECTOR_CONFIG` | Optional `connector_extra_config` members, for example `'"num_sms": 32'`. |
 
 The launcher always adds `--enable-expert-parallel`, `--trust-remote-code`,
 `--cpu-distributed-timeout-seconds 3600` and `afd_process_group_timeout_s:
