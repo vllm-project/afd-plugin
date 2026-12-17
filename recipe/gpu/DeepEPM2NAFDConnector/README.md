@@ -37,6 +37,11 @@ pod. The `prefill_decode_disaggregation` scripts run on the shared
 see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
 
+The recipes run the FFN on the
+[standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md) by
+default; `FFN_LAUNCH=worker` runs it as `vllm serve` instead. See
+[FFN launch](../common/README.md#ffn-launch).
+
 ## Prerequisites
 
 - SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
@@ -53,12 +58,14 @@ see the
   export AFDEP_NCCL_ROOT=$NCCL LD_LIBRARY_PATH=$NCCL/lib:${LD_LIBRARY_PATH:-}
   ```
 
-- Free ports `6239` (AFD rendezvous), `18000` (Attention API) and `18001`
-  (FFN, serves no requests); across pods also `13345` (Attention DP RPC) and
-  `13355` (FFN DP RPC).
+- Free ports `6239` (AFD rendezvous), `6240` (the FFN service's `torchrun`
+  world), `18000` (Attention API) and `18001` up to `18000` plus the pod's FFN
+  GPUs (the FFN service ranks' management API, or the `vllm serve` FFN's API
+  on `18001`); across pods also `13345` (Attention DP RPC) and `13355`
+  (`vllm serve` FFN DP RPC).
 
-The scripts call `vllm serve` directly rather than through `uv run`, so they
-use the environment that holds afdEP-comm.
+The scripts call `vllm serve` and `torchrun` directly rather than through
+`uv run`, so they use the environment that holds afdEP-comm.
 
 ## Layout
 

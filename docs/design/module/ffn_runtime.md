@@ -254,7 +254,6 @@ table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
 - **V**: service case only, no FFN Worker case.
-- **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
   on `vllm serve` with `FFN_LAUNCH=worker`.
@@ -266,8 +265,8 @@ table marks service cases.
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
-| Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
-| Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
+| Qwen3-235B-A22B-FP8 | 2A2F | R | R | – | R | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
+| Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | R | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
@@ -315,9 +314,9 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 
 ### Gaps
 
-- **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
-  `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
-  that payload too, but no recipe or E2E case runs FP8 on it yet.
+- **FP8.** The Qwen3-235B-A22B-FP8 recipes run the FFN on the service, on
+  DeepGEMM with the `fp8_block128_fp32` payload, but no E2E case runs that
+  model: with two FFN ranks it needs H200-class GPUs.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
@@ -326,8 +325,6 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the
   service, without DBO. `auto` picks Humming on Hopper, which no case runs.
-  The evidence for this path predates the FFN's `wires/` prepare/finalize, so
-  V4-Flash on the `standard` wire is carried over rather than re-validated.
 
 ## Initialization and empty KV cache
 

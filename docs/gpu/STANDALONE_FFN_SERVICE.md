@@ -12,7 +12,7 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, or DeepSeek-V4-Flash's MXFP4 experts on Marlin (`--moe-backend marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
@@ -32,9 +32,11 @@ Routing, shared experts and dense layers run on Attention.
 | `Qwen3MoeForCausalLM` (every layer MoE, no shared experts) | `AFDQwen3MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only: gate and routed experts |
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
+| `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
 
-Qwen3.5/3.6 F holds the gate and shared expert of vLLM's native block but never
-runs them (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
+Qwen3.5/3.6 and DeepSeek-V4 F hold the gate and shared experts of vLLM's
+native block but never run them (about 0.27 GiB per rank for
+Qwen3.6-35B-A3B).
 
 ## Architecture
 
@@ -62,10 +64,12 @@ and 0.78 GiB per rank for DeepSeek-V2-Lite).
 
 ## Launch
 
-Keep the Attention half of an existing recipe under
-`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` or `deepseek_v2_lite/`
-unchanged and replace only the FFN half. Example: 2A2F, graph and DBO on one
-node, Attention on GPUs 0 and 1, F on GPUs 2 and 3:
+The [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md)
+start F this way by default (`FFN_LAUNCH=faas`); the launcher's
+[FFN launch](../../recipe/gpu/common/README.md#ffn-launch) section maps their
+`vllm serve` FFN flags to the service. By hand, keep Attention's `vllm serve`
+unchanged and start F as below. Example: 2A2F, graph and DBO on one node,
+Attention on GPUs 0 and 1, F on GPUs 2 and 3:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
