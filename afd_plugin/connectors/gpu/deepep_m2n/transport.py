@@ -279,7 +279,8 @@ class LaneBuildContext:
 class TransportTraits:
     """What a transport needs from the deployment, read by the handshake.
 
-    The defaults are afdEP-comm's (DeepEP V2).
+    Every transport declares its own (``M2NTransport.traits``): none is
+    inherited from another transport.
 
     Attributes:
         min_compute_capability: Oldest GPU ``(major, minor)`` the transport
@@ -297,20 +298,37 @@ class TransportTraits:
             not read; the connector warns when one is set.
     """
 
-    min_compute_capability: tuple[int, int] = (9, 0)
-    nvlink_placement: bool = True
-    expert_major_receive: bool = True
+    min_compute_capability: tuple[int, int]
+    nvlink_placement: bool
+    expert_major_receive: bool
     ignored_options: frozenset[str] = frozenset()
 
 
-# afdEP-comm's traits, the default of every transport.
-DEFAULT_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits()
+# afdEP-comm's (DeepEP V2) traits. Here rather than in afdep_comm.py, so the
+# handshake and its tests read them without afdEP-comm installed.
+AFDEP_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
+    min_compute_capability=(9, 0),
+    nvlink_placement=True,
+    expert_major_receive=True,
+)
 
 
 class M2NTransport(ABC):
-    """A dispatch/combine backend of the DeepEP M2N connector."""
+    """A dispatch/combine backend of the DeepEP M2N connector.
 
-    traits: ClassVar[TransportTraits] = DEFAULT_TRANSPORT_TRAITS
+    A transport class sets ``traits``; defining one without them raises
+    ``TypeError``, so a new transport cannot run under another's GPU and
+    placement requirements by omission.
+    """
+
+    traits: ClassVar[TransportTraits]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not isinstance(cls.__dict__.get("traits"), TransportTraits):
+            raise TypeError(
+                f"transport {cls.__name__} must set traits to its TransportTraits"
+            )
 
     @abstractmethod
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[Any]:

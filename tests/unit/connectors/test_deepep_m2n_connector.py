@@ -72,7 +72,8 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     RankTopology,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
-    DEFAULT_TRANSPORT_TRAITS,
+    AFDEP_TRANSPORT_TRAITS,
+    M2NTransport,
     load_transport,
 )
 from afd_plugin.connectors.metadata import ExpertsSpec  # noqa: E402
@@ -541,7 +542,10 @@ def test_handshake_resolves_attention_transport_settings(attn_size, tp_size):
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=attn_size, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, attn_tp_size=tp_size), layout, NetworkConfig()
+        _handshake(layout, attn_tp_size=tp_size),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert (
@@ -575,7 +579,12 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, overrides), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, overrides),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 @pytest.mark.parametrize(
@@ -598,7 +607,12 @@ def test_handshake_rejects_mismatches(overrides, message):
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, overrides), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, overrides),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 def test_handshake_plans_gin_across_nvlink_domains():
@@ -611,7 +625,10 @@ def test_handshake_plans_gin_across_nvlink_domains():
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, hosts="aabb"), layout, NetworkConfig()
+        _handshake(layout, hosts="aabb"),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert result.network_plan.use_gin
@@ -633,7 +650,10 @@ def test_handshake_gives_interleaved_pods_the_per_domain_transport():
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, hosts="abab"), layout, NetworkConfig()
+        _handshake(layout, hosts="abab"),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert result.transport.order == (
@@ -669,7 +689,12 @@ def test_handshake_rejects_unsupported_domain_layouts(
     layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, hosts=hosts), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, hosts=hosts),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 def test_handshake_rejects_mismatched_network_config():
@@ -682,7 +707,7 @@ def test_handshake_rejects_mismatched_network_config():
     infos[1]["network"] = "something else"
 
     with pytest.raises(RuntimeError, match="disagree on network"):
-        validate_handshake(infos, layout, NetworkConfig())
+        validate_handshake(infos, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
 
 
 ADA = (8, 9)
@@ -740,7 +765,7 @@ def test_handshake_rejects_mixed_afdep_and_nccl_ranks(nccl_role, sm):
     for info in infos:
         info["sm"] = list(sm)
 
-    for traits in (DEFAULT_TRANSPORT_TRAITS, NcclTransport.traits):
+    for traits in (AFDEP_TRANSPORT_TRAITS, NcclTransport.traits):
         with pytest.raises(RuntimeError, match="ranks disagree on transport"):
             validate_handshake(infos, layout, NetworkConfig(), traits)
 
@@ -760,6 +785,29 @@ def test_nccl_transport_reports_the_deepep_options_it_ignores():
 
     assert ignored_options(config, NcclTransport.traits) == ["network", "num_sms"]
     assert ignored_options(config, load_transport("afdep").traits) == []
+
+
+def test_every_transport_declares_its_own_traits():
+    """Purpose: each registered transport should carry its own traits
+    (afdEP-comm SM90 with NVLink placement, NCCL SM80 in any placement), and
+    defining a transport without traits should fail instead of inheriting
+    another transport's requirements."""
+    assert load_transport("afdep").traits is AFDEP_TRANSPORT_TRAITS
+    assert load_transport("nccl").traits is NcclTransport.traits
+    assert (
+        AFDEP_TRANSPORT_TRAITS.min_compute_capability,
+        AFDEP_TRANSPORT_TRAITS.nvlink_placement,
+    ) == ((9, 0), True)
+    assert (
+        NcclTransport.traits.min_compute_capability,
+        NcclTransport.traits.nvlink_placement,
+    ) == ((8, 0), False)
+
+    with pytest.raises(TypeError, match="must set traits"):
+
+        class _NoTraits(M2NTransport):
+            def build_lanes(self, context):
+                raise NotImplementedError
 
 
 def test_config_parses_network_section_and_tunables():
@@ -1142,7 +1190,7 @@ def test_handshake_rejects_ffn_deployments_that_misplace_experts(key, value):
     with pytest.raises(
         RuntimeError, match=f"FFN world rank 1 is deployed with .*{key}"
     ):
-        validate_handshake(infos, layout, NetworkConfig())
+        validate_handshake(infos, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
 
 
 def test_handshake_requires_gate_on_attention():
@@ -1158,9 +1206,9 @@ def test_handshake_requires_gate_on_attention():
     )
 
     with pytest.raises(RuntimeError, match="disagree on compute_gate_on_attention"):
-        validate_handshake(mixed, layout, NetworkConfig())
+        validate_handshake(mixed, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
     with pytest.raises(RuntimeError, match="compute_gate_on_attention=true"):
-        validate_handshake(neither, layout, NetworkConfig())
+        validate_handshake(neither, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
 
 
 TRITON_EXPERTS = {"experts": "TritonExperts"}

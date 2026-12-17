@@ -122,7 +122,6 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
-    DEFAULT_TRANSPORT_TRAITS,
     TRANSPORTS,
     CombineGridHandle,
     CombineStreamLane,
@@ -609,7 +608,7 @@ def validate_handshake(
     infos: list[dict[str, Any]],
     layout: DeepEPM2NLayout,
     network: NetworkConfig,
-    traits: TransportTraits = DEFAULT_TRANSPORT_TRAITS,
+    traits: TransportTraits,
 ) -> HandshakeResult:
     """Fail fast, before any buffer allocation, if ranks disagree.
 
