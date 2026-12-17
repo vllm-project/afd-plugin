@@ -153,6 +153,9 @@ ranks):
 NCCL picks the path to each peer (NVLink, PCIe, shared memory,
 InfiniBand/RoCE or sockets); its `NCCL_*` environment variables apply.
 
+`nccl` is meant for the FFN on the standalone FFN service: its recipe
+(`_nccl`, `FFN_LAUNCH=faas`) and its E2E cases run it there.
+
 ### Control plane
 
 Attention rank 0 sends each step's `AFDControlPayload` to every FFN rank.
