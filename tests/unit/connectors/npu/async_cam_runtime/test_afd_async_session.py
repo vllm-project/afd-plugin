@@ -397,15 +397,34 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
                     runtime.megaffn_source_window(capacity, topk, experts, physical)
 
 
-def test_registered_core_width_and_signature(registered_runtime, monkeypatch):
+@pytest.mark.parametrize(
+    ("attn_size", "ffn_size", "draft_layout"),
+    [(1, 1, None), (2, 1, None), (1, 2, None), (2, 2, None), (2, 2, (3, 1, 1))],
+)
+def test_registered_core_width_and_signature(
+    registered_runtime, monkeypatch, attn_size, ffn_size, draft_layout
+):
     _, runtime = registered_runtime
     topology = SimpleNamespace(
-        attn_size=1, ffn_size=1, expert_per_rank=2, world_rank=0, role="attention"
+        attn_size=attn_size,
+        ffn_size=ffn_size,
+        expert_per_rank=2,
+        world_rank=0,
+        role="attention",
     )
 
     def session(config=None, mega=True):
         return runtime.RegisteredBufferSession(
-            None, topology, 64, 2, 32, 1, 128, megaffn=mega, core_config=config
+            None,
+            topology,
+            64,
+            2,
+            32,
+            1,
+            128,
+            megaffn=mega,
+            core_config=config,
+            draft_layout=draft_layout,
         )
 
     cfg = runtime.MegaFFNCoreConfig

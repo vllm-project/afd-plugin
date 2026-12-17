@@ -30,7 +30,6 @@ from afd_plugin.connectors.npu.async_cam_runtime.io_log import (
     log_cam_op_values,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.megaffn_cores import (
-    DEFAULT_COMMUNICATION_AIVS,
     DeviceCores,
     MegaFFNCoreConfig,
 )
@@ -182,17 +181,9 @@ class RegisteredBufferSession(CAMSession):
         if self.window < 1:
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.megaffn = megaffn
-        # Keep the legacy layout for draft and multi-rank deployments.
-        managed = (
-            megaffn
-            and draft_layout is None
-            and topology.attn_size == topology.ffn_size == 1
-        )
-        if core_config is not None and not managed:
-            raise ValueError(
-                "megaffn_core_config requires single-window 1A1F without draft"
-            )
-        self.core_config = (core_config or MegaFFNCoreConfig()) if managed else None
+        if core_config is not None and not megaffn:
+            raise ValueError("megaffn_core_config requires MegaFFN")
+        self.core_config = (core_config or MegaFFNCoreConfig()) if megaffn else None
         self.aic_num: int | None = None
         self.service_leased = False
         self.backend_rows = backend_rows
@@ -215,7 +206,7 @@ class RegisteredBufferSession(CAMSession):
     def communication_aivs(self) -> int:
         if self.core_config is not None:
             return self.core_config.communication_aiv_num
-        return DEFAULT_COMMUNICATION_AIVS if self.megaffn else _AIV_CORES
+        return _AIV_CORES
 
     def resolve_cores(self, device: int) -> None:
         assert self.core_config is not None
