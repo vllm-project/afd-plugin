@@ -26,16 +26,58 @@ Native remains the default. This recipe
 requires the matching registered-buffer AFD extension, AFDBuffer and MegaKernel
 Poll/DR/CS build; an old compact-CAM wheel cannot supply this binding.
 
+## Migrating an existing deployment
+
+**Omitting `megaffn_core_config` now selects `auto`.** The same launch command
+can therefore produce a different core allocation. Previously, registering
+8 communication AIVs limited each F to 4 compute AICs. Each F now sizes its
+compute budget from local device and process limits. This keeps the transport
+width from capping the number of complete MIX groups available for computation.
+
+1. Before restarting the workers, deploy a matching MegaFFN Python package,
+   native binding, builder, Host runtime and AICPU manager on every F.
+   The registered-owner service API alone is insufficient. Check the
+   [required interfaces](#paired-runtime-and-shutdown) below. An older runtime
+   without the device-aware budget resolver fails before HCCL group creation,
+   even when this option is omitted.
+2. Keep `{"dynamicQuant": 0}` for automatic sizing. To set a fixed budget, add
+   `megaffn_core_config` to `additional_config.afd.connector_extra_config`
+   on both roles. The following example requests 9 total AICs
+   per F, including one Poll group, leaving 8 complete MIX groups.
+
+   ```json
+   {
+     "dynamicQuant": 0,
+     "megaffn_core_config": {
+       "mode": "manual",
+       "communication_aiv_num": 8,
+       "aic_num": 9
+     }
+   }
+   ```
+
+3. Restart A and F together. Check the `CAM cores` logs for the same
+   `requested_aivs` on all ranks and the resolved `aic_num` on each F.
+   Manual budgets that exceed local capacity fail without silent fallback.
+
+`mode` defaults to `auto`. Set `aic_num` only in `manual` mode.
+`communication_aiv_num` defaults to 8 and must be a positive even integer
+up to 64. A needs twice that many AIVs for concurrent DispatchSend and
+CombineRecv. F must fit the communication subset within its compute groups.
+Only the communication width must match across ranks for this option.
+
 ## Initialization and ownership
 
 ```mermaid
 flowchart TD
   Model[Loaded Target / Draft expert bundles] --> Pack[Validate and pack WeightBank]
   Pack --> Plan[FFNGraphPlan startup negotiation]
-  Plan --> Init[HCCL initialization and one AFDBuffer per rank]
+  Plan --> Cores[Check communication width and admit each local core budget]
+  Cores --> Init[HCCL initialization and one AFDBuffer per rank]
   Init --> Bind[Connector.prepare_megaffn_service]
   Bind --> Graph[Build graph with registered IO and private workspace]
-  Graph --> Start[Start Persistent once]
+  Graph --> Check[Check launch thread and actual MIX stream limits]
+  Check --> Start[Start Persistent once]
   Start --> Ready[A/F startup readiness barrier]
   Ready --> Run[Host submits service epochs]
 ```
@@ -74,10 +116,12 @@ external DR/CS in the MegaFFN path. The existing BF16/MXFP4_E8M0 bundle
 converter, layer-major WeightBank and model SwiGLU limit are reused.
 The registered receive window reserves `capacity * topk` logical rows and
 `cam_receive_capacity()` physical rows; the MegaKernel owner validator rejects
-incompatible capacities. The current service uses the verified four-AIC/eight-AIV
-partition and 256 planner task slots; source lanes come from the registered
-owner. AFD maps Attention ranks first, followed by FFN ranks, and records each
-source lane's DP/TP member identity. Experts use contiguous, even F-rank shards.
+incompatible capacities. DR and CS use a subset of the Consumer AIVs when
+the registered communication width is smaller than the compute allocation.
+These AIVs can still participate in computation. The service starts with
+256 planner task slots. Source lanes come from the registered owner.
+AFD maps Attention ranks first, followed by FFN ranks, and records each source
+lane's DP/TP member identity. Experts use contiguous, even F-rank shards.
 
 ## Configuration constraints and validation scope
 
@@ -99,22 +143,28 @@ source lane's DP/TP member identity. Experts use contiguous, even F-rank shards.
 
 ## Paired runtime and shutdown
 
-Use the public MegaKernel service API from MR [#873](https://open.codehub.huawei.com/innersource/Computing_Technology_Innovation_Hub_G/AI_Infra/megakernel/merge_requests/873),
-commit `981b036e1d2fff71a7dae42067a09efa5505ebb2`, or a subsequent version
-retaining the same API for 1A1F. Multi-F additionally requires the accompanying
-MegaKernel Multi-F Support changes (not contained in that base commit): zero-row
-CONTROL admission, publication budgeting, cross-generation lane reuse and
-internal Poll Snapshot ABI 3. The Multi-F revision is pending publication; do
-not deploy this AFD change as a standalone assertion of Multi-F support.
-The binding requires registered Owner resources and
-`build_graph(mode="service", persistent=True, owner=..., weights=...,
-model_config=..., group_name=...)`, `start_persistent()`, `submit_service()`,
-`request_service_stop()`, `stop_persistent()` and `service_lifecycle()`.
+- Before HCCL initialization, AFD checks communication width across ranks and
+  A-side AIV availability. Each F calls
+  `resolve_aic_budget(device_id=..., communication_aivs=..., requested=...)`
+  from `blockrt.models.mega_ffn.cam_service`.
+  MegaFFN checks AIC, AIV and AICPU resources and returns a local AIC budget
+  including Poll. AFD passes `requested=None` for auto and propagates admission
+  failures to peers before any rank enters HCCL.
+- After registration, AFD passes the resolved budget through the binding to
+  `MegaFfnRunner.build_graph(mode="service", persistent=True, owner=...,
+  weights=..., model_config=..., group_name=..., aic_num=...)`.
+  The owner supplies the registered communication width. MegaFFN checks the
+  launch thread and the actual MIX stream before launching Persistent.
+- The service also requires `start_persistent()`, `submit_service()`,
+  `request_service_stop()`, `stop_persistent()` and `service_lifecycle()`.
+  Multi-F additionally requires zero-row CONTROL admission, publication
+  budgeting, cross-generation lane reuse and internal Poll Snapshot ABI 3.
+
 Terminal `ServiceStopResult` values are control results, not FFN output Tensors.
 AFD supplies model layer IDs, local expert count and SwiGLU limit; MegaKernel
-owns service configuration and its private DR/CS workspace. Use the paired
-repository version instead of machine-specific worktree paths. See the compact
-[compatibility notes](megaffn_cam_compatibility.json) for the tested stack.
+owns service configuration and its private DR/CS workspace. The
+[compatibility notes](megaffn_cam_compatibility.json) distinguish current API
+requirements from the historical device tests below.
 
 ```text
 Worker shutdown event -> request_service_stop() -> Device Poll Exit / Drain
