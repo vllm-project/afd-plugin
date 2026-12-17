@@ -56,11 +56,22 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
     "DeepseekV2RoutedExperts",
+    "Gemma4ForCausalLM",
+    "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
     "DeepseekV41ForCausalLM",
     "DeepseekV41RoutedExperts",
 )
+# Routing models that run only at Attention TP1. DeepSeek-V4 (AFD pins its
+# sequence-parallel MoE split off) and Gemma 4 (it has none) would send all the
+# tokens from every Attention TP rank; DeepSeek-V4.1 is unvalidated at TP > 1.
+# Values name the model in errors.
+ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
+    "Gemma4ForCausalLM": "Gemma 4",
+}
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -199,17 +210,16 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
-        # AFD pins DeepSeek-V4's sequence parallelism off, so every Attention
-        # TP rank would send all the tokens; V4.1 over TP > 1 is unvalidated.
-        if parallel.tensor_parallel_size != 1 and any(
-            architecture.removeprefix("AFD")
-            in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
-            for architecture in architectures
-        ):
-            raise RuntimeError(
-                f"AFD DeepSeek-V4 and V4.1 with {afd_config.connector} require "
-                "tensor_parallel_size=1"
+        # V4 and Gemma 4 check this too, but only after distributed init.
+        for architecture in architectures:
+            model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
             )
+            if model is not None and parallel.tensor_parallel_size != 1:
+                raise RuntimeError(
+                    f"AFD {model} with {afd_config.connector} requires "
+                    "tensor_parallel_size=1"
+                )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (

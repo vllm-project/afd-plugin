@@ -18,15 +18,16 @@ Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`; DeepSeek-V4.1-Flash provides
 `2a4f_{eager,graph,graph_dspark}_dp2tp1.sh` on six GPUs. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
-the standalone FFN service. DeepSeek-V4-Flash provides
-`2a2f_{eager,graph}_dp2tp1.sh`. Each model README lists its exact filenames
-and defaults.
+the standalone FFN service. DeepSeek-V4-Flash and Gemma 4 26B-A4B (its text
+model) provide `2a2f_{eager,graph}_dp2tp1.sh`. Each model README lists its exact
+filenames and defaults.
 
 ```text
 .
 ├── deepseek_v2_lite/       # BF16 payload
 ├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
 ├── deepseek_v41_flash/     # BF16 payload, MXFP4 experts on Marlin
+├── gemma4_26b_a4b/         # BF16 payload, text model
 ├── qwen3_30b_a3b/          # BF16 payload
 └── qwen3_235b_a22b_fp8/    # FP8 payload (fp8_block128_fp32)
 ```
