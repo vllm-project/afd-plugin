@@ -36,9 +36,9 @@ caller's (the lane's) stream. Buffers come from the caching allocator on that
 stream, so a CUDA-graph capture keeps them in its pool.
 
 Startup:
-    Both roles gather every rank's PyNCCL availability and, on FFN ranks, the
-    allocator setting a receive cannot run with, over the transport's gloo
-    group before any communicator exists. A rank that cannot run the
+    Every rank reports its PyNCCL availability and whether its PyTorch
+    allocator runs with ``expandable_segments:True`` over the transport's
+    gloo group, before any communicator exists. A rank that cannot run the
     transport then fails its peers with a message naming it, instead of
     leaving them in ``ncclCommInitRank`` or in an exchange that never
     completes.
@@ -46,7 +46,6 @@ Startup:
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias
@@ -54,6 +53,10 @@ from typing import Final, Protocol, TypeAlias
 import torch
 import torch.distributed as dist
 import vllm.envs as envs
+from vllm.device_allocator.alloc_conf import (
+    expandable_segments_enabled,
+    expandable_segments_enabled_from_env,
+)
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 
@@ -83,14 +86,12 @@ NCCL_IGNORED_OPTIONS: Final = frozenset(
     {"num_sms", "num_qps", "cpu_timeout_s", "gpu_timeout_s", "network"}
 )
 NCCL_ROOT_RANK: Final = 0
-# PyTorch allocator settings an NCCL receive cannot run with. Unlike a dead
-# peer, which leaves a rank waiting in NCCL with no timeout, a rank detects
-# this on itself: ``expandable_segments:True`` maps and unmaps physical pages
-# behind a virtual address, so a receive buffer's pages move out from under the
-# transfer that already holds its address. torch renamed the variable; both
-# names are read.
-ALLOCATOR_ENV_VARS: Final = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
-UNSUPPORTED_ALLOCATOR_SETTING: Final = "expandable_segments:True"
+# An FFN rank whose PyTorch allocator ran with ``expandable_segments:True``
+# hung on its first exchange with no error, its peers waiting in NCCL.
+# Attention receives the combine into the same caching-allocator buffers, so
+# every rank is checked. Unlike a dead peer, which leaves a rank waiting with
+# no timeout, a rank can detect this setting on itself at startup.
+EXPANDABLE_SEGMENTS_SETTING: Final = "expandable_segments:True"
 
 # One point-to-point transfer: a contiguous tensor and the peer's rank in the
 # lane's communicator.
@@ -142,49 +143,44 @@ def pynccl_unavailable_reason() -> str | None:
     return None
 
 
-def allocator_unavailable_reason(role: str) -> str | None:
-    """Why this process's allocator cannot back an NCCL receive, or ``None``.
+def uses_expandable_segments() -> bool:
+    """Whether this process's PyTorch allocator runs with expandable segments.
 
-    Only FFN ranks allocate the buffers NCCL writes into, and only they have
-    the recorded hang, so Attention ranks are not checked.
+    vLLM's reader of the live allocator settings, which sees runtime writes;
+    when it cannot read them, the environment in torch's precedence
+    (``PYTORCH_ALLOC_CONF`` before ``PYTORCH_CUDA_ALLOC_CONF``).
     """
-    if role != FFN_ROLE:
-        return None
-    for name in ALLOCATOR_ENV_VARS:
-        settings = os.environ.get(name, "").replace(" ", "").casefold()
-        if UNSUPPORTED_ALLOCATOR_SETTING.casefold() in settings:
-            return f"{name} sets {UNSUPPORTED_ALLOCATOR_SETTING}"
-    return None
+    live = expandable_segments_enabled()
+    return expandable_segments_enabled_from_env() if live is None else live
 
 
 @dataclass(frozen=True)
 class StartupReasons:
-    """Why one transport rank cannot run the transport.
+    """What one transport rank reports to the startup preflight.
 
     Attributes:
-        pynccl: Why the rank cannot build a ``PyNcclCommunicator``.
-        allocator: Why the rank's allocator cannot back an NCCL receive.
+        pynccl: Why the rank cannot build a ``PyNcclCommunicator``, or
+            ``None``.
+        expandable_segments: The rank's allocator runs with
+            ``expandable_segments:True``.
     """
 
     pynccl: str | None
-    allocator: str | None
+    expandable_segments: bool
 
 
-def local_startup_reasons(role: str) -> StartupReasons:
+def local_startup_reasons() -> StartupReasons:
     """What this process reports to the startup preflight (no collective)."""
     return StartupReasons(
         pynccl=pynccl_unavailable_reason(),
-        allocator=allocator_unavailable_reason(role),
+        expandable_segments=uses_expandable_segments(),
     )
 
 
-def gather_startup_reasons(
-    group: dist.ProcessGroup, layout: TransportLayout
-) -> list[StartupReasons]:
+def gather_startup_reasons(group: dist.ProcessGroup) -> list[StartupReasons]:
     """Collective (gloo): every transport rank's ``StartupReasons``."""
-    role, _ = layout.order[group.rank()]
-    reasons = [StartupReasons(None, None)] * group.size()
-    dist.all_gather_object(reasons, local_startup_reasons(role), group=group)
+    reasons = [StartupReasons(None, False)] * group.size()
+    dist.all_gather_object(reasons, local_startup_reasons(), group=group)
     return reasons
 
 
@@ -196,8 +192,8 @@ def check_startup_everywhere(
     ``reasons`` holds every transport rank's ``StartupReasons``. Every rank
     checks the same list, so all fail together and name the ranks that would
     otherwise block them: a rank without PyNCCL never joins
-    ``ncclCommInitRank``, and an FFN rank that receives into an expandable
-    segment hangs on its first exchange with no error.
+    ``ncclCommInitRank``, and a rank with expandable segments can hang on its
+    first exchange with no error.
     """
     without_pynccl = [
         f"{role} rank {role_rank}: {record.pynccl}"
@@ -210,15 +206,15 @@ def check_startup_everywhere(
             + "; ".join(without_pynccl)
         )
     with_expandable_segments = [
-        f"{role} rank {role_rank}: {record.allocator}"
+        f"{role} rank {role_rank}"
         for (role, role_rank), record in zip(layout.order, reasons, strict=True)
-        if record.allocator is not None
+        if record.expandable_segments
     ]
     if with_expandable_segments:
         raise RuntimeError(
-            "DeepEP M2N transport 'nccl' cannot run with "
-            f"{UNSUPPORTED_ALLOCATOR_SETTING} on an FFN rank; unset it there: "
-            + "; ".join(with_expandable_segments)
+            f"DeepEP M2N transport 'nccl' cannot run with "
+            f"{EXPANDABLE_SEGMENTS_SETTING}; unset it in PYTORCH_ALLOC_CONF or "
+            "PYTORCH_CUDA_ALLOC_CONF on: " + "; ".join(with_expandable_segments)
         )
 
 
@@ -536,7 +532,7 @@ class NcclTransport(M2NTransport):
         if not context.token_major:
             raise RuntimeError("the NCCL transport receives token-major rows only")
         layout = context.transport_layout
-        check_startup_everywhere(gather_startup_reasons(context.group, layout), layout)
+        check_startup_everywhere(gather_startup_reasons(context.group), layout)
         role, role_rank = layout.order[context.group.rank()]
         device = torch.device("cuda", torch.cuda.current_device())
         lanes: list[NcclLane] = []

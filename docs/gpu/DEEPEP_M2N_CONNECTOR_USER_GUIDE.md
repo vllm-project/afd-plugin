@@ -503,9 +503,11 @@ All transports:
 - `num_sms`, `num_qps`, `cpu_timeout_s`, `gpu_timeout_s` and `network` are
   ignored, with a warning.
 - No timeout: a rank whose peer died waits in NCCL until it is killed.
-- No `expandable_segments:True` on an FFN rank (`PYTORCH_ALLOC_CONF` or
-  `PYTORCH_CUDA_ALLOC_CONF`); otherwise every rank fails at startup, naming
-  the FFN ranks that set it, because their first receive would hang instead.
+- No `expandable_segments:True` on any rank (`PYTORCH_ALLOC_CONF`, or
+  `PYTORCH_CUDA_ALLOC_CONF` when the former is unset); otherwise every rank
+  fails at startup, naming the ranks that set it. An FFN rank with it hung
+  on its first receive with no error, and Attention receives the combine
+  into the same kind of buffers.
 
 ### Recovering from a startup failure
 

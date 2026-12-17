@@ -6,8 +6,8 @@
 # (transport: nccl; no DeepEP or afdEP-comm, SM80 or newer such as 4x L4),
 # 2A2F FULL_DECODE_ONLY CUDA graphs: FFN DP2 x TP1 on the standalone FFN
 # service (FFN_LAUNCH=faas) and Attention DP2 x TP1.
-# expandable_segments:True on the FFN is rejected at startup (the pages of a
-# receive buffer move under the transfer that holds its address).
+# expandable_segments:True on any rank is rejected at startup (an FFN rank
+# with it hung on its first NCCL receive).
 # Settings and running in a pod: recipe/gpu/common/README.md
 # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
 

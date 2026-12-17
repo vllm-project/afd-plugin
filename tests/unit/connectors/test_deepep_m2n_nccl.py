@@ -14,6 +14,8 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.device_allocator.alloc_conf import ALLOC_CONF_ENV_VARS  # noqa: E402
+
 from afd_plugin.connectors.gpu.deepep_m2n import nccl  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     ATTENTION_ROLE,
@@ -285,7 +287,7 @@ def _build_context(rank: int, ffn_size: int, attn_size: int) -> LaneBuildContext
 
 
 DISABLED = "VLLM_DISABLE_PYNCCL is set"
-EXPANDABLE = "PYTORCH_CUDA_ALLOC_CONF sets expandable_segments:True"
+ENABLED = "expandable_segments:True"
 
 
 @pytest.mark.parametrize(
@@ -307,9 +309,12 @@ def test_every_rank_fails_before_any_communicator_without_pynccl(
     """Purpose: when any rank cannot run PyNCCL, every rank of a 2A2F world
     should fail ``build_lanes`` naming the ranks without it, and none should
     create a communicator (where its peers would wait forever)."""
-    records = [nccl.StartupReasons(pynccl=reason, allocator=None) for reason in reasons]
+    records = [
+        nccl.StartupReasons(pynccl=reason, expandable_segments=False)
+        for reason in reasons
+    ]
     created = []
-    monkeypatch.setattr(nccl, "gather_startup_reasons", lambda group, layout: records)
+    monkeypatch.setattr(nccl, "gather_startup_reasons", lambda group: records)
     monkeypatch.setattr(
         nccl, "new_communicator", lambda group, device: created.append(group)
     )
@@ -323,26 +328,30 @@ def test_every_rank_fails_before_any_communicator_without_pynccl(
     assert created == []
 
 
-@pytest.mark.parametrize("allocator_env_var", nccl.ALLOCATOR_ENV_VARS)
-def test_one_ffn_rank_with_expandable_segments_fails_every_rank(
-    allocator_env_var, monkeypatch
+@pytest.mark.parametrize(
+    ("expandable_rank", "named"),
+    [(1, "ffn rank 1"), (2, "attention rank 0")],
+    ids=["ffn", "attention"],
+)
+def test_one_rank_with_expandable_segments_fails_every_rank(
+    expandable_rank, named, monkeypatch
 ):
-    """Purpose: with PyNCCL working and ``expandable_segments:True`` on one FFN
-    rank only, every rank of a 2A2F world should fail ``build_lanes`` naming
-    that FFN rank, and none should create a communicator: its first receive
-    would otherwise hang with no error."""
+    """Purpose: with PyNCCL working and ``expandable_segments:True`` on one
+    rank of a 2A2F world, FFN or Attention, every rank should fail
+    ``build_lanes`` naming that rank only, and none should create a
+    communicator: its first exchange could otherwise hang with no error."""
     monkeypatch.setattr(nccl, "pynccl_unavailable_reason", lambda: None)
-    expandable_ffn_rank = 1
 
-    def gather(group, layout):
-        """Each rank's record, read from that rank's environment."""
+    def gather(group):
+        """Each rank's record, read from that rank's live allocator."""
         records = []
-        for rank, (role, _) in enumerate(layout.order):
-            for name in nccl.ALLOCATOR_ENV_VARS:
-                monkeypatch.delenv(name, raising=False)
-            if rank == expandable_ffn_rank:
-                monkeypatch.setenv(allocator_env_var, "expandable_segments:True")
-            records.append(nccl.local_startup_reasons(role))
+        for rank in range(group.size()):
+            monkeypatch.setattr(
+                nccl,
+                "expandable_segments_enabled",
+                lambda enabled=rank == expandable_rank: enabled,
+            )
+            records.append(nccl.local_startup_reasons())
         return records
 
     created = []
@@ -356,33 +365,56 @@ def test_one_ffn_rank_with_expandable_segments_fails_every_rank(
             RuntimeError, match="cannot run with expandable_segments:True"
         ) as error:
             NcclTransport().build_lanes(_build_context(rank, 2, 2))
-        assert f"ffn rank {expandable_ffn_rank}: {allocator_env_var}" in str(
-            error.value
-        )
-        assert "ffn rank 0" not in str(error.value)
+        message = str(error.value)
+        assert message.endswith(f"on: {named}")
 
     assert created == []
 
 
 @pytest.mark.parametrize(
-    ("value", "role", "expected"),
+    ("live", "env", "expected"),
     [
-        ("expandable_segments:True", FFN_ROLE, EXPANDABLE),
-        ("max_split_size_mb:512,expandable_segments:True", FFN_ROLE, EXPANDABLE),
-        ("expandable_segments:false", FFN_ROLE, None),
-        ("expandable_segments:True", ATTENTION_ROLE, None),
+        (True, {}, True),
+        (False, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, False),
+        (None, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, True),
+        (
+            None,
+            {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512," + ENABLED},
+            True,
+        ),
+        (
+            None,
+            {
+                "PYTORCH_ALLOC_CONF": "expandable_segments:False",
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        (None, {}, False),
     ],
-    ids=["ffn", "ffn-among-others", "disabled", "attention"],
+    ids=[
+        "live-on",
+        "live-off-wins-over-env",
+        "env-cuda-var",
+        "env-among-others",
+        "env-generic-var-takes-precedence",
+        "unset",
+    ],
 )
-def test_expandable_segments_is_reported_on_ffn_ranks_only(
-    value, role, expected, monkeypatch
+def test_expandable_segments_reads_the_live_allocator_then_the_environment(
+    live, env, expected, monkeypatch
 ):
-    """Purpose: an FFN rank should report ``expandable_segments:True`` wherever
-    it sits in the allocator settings, and an Attention rank should report
-    nothing, so only the ranks that receive over NCCL fail."""
-    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", value)
+    """Purpose: a rank should report the allocator's live
+    ``expandable_segments`` setting, including a runtime write, and only when
+    that cannot be read the environment in torch's precedence
+    (``PYTORCH_ALLOC_CONF`` before ``PYTORCH_CUDA_ALLOC_CONF``)."""
+    for name in ALLOC_CONF_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(nccl, "expandable_segments_enabled", lambda: live)
 
-    assert nccl.allocator_unavailable_reason(role) == expected
+    assert nccl.uses_expandable_segments() is expected
 
 
 def test_pynccl_reason_reports_the_disable_switch_and_a_missing_library(
