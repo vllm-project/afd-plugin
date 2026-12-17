@@ -329,13 +329,16 @@ def test_models_built_on_other_threads_keep_vllm_experts(
     assert adapter.native.FusedMoEFactory is vllm_factory
 
 
-def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
+def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
     """The FFN role builds only vLLM's gelu_tanh experts, at their native
     paths, and loads the checkpoint's fused expert tensors into them.
 
     Why: Attention owns everything else; the FFN runs the routes it receives
     with vLLM's experts kernel and the model's activation.
     """
+    # The shell builds its experts through the adapter's own fused_moe name;
+    # cpu_m2n redirects only remote's past an Ascend patch.
+    monkeypatch.setattr(adapter, "fused_moe", remote.fused_moe)
     shell = _build(adapter.AFDGemma4RoutedExperts, _m2n_config("ffn"))
     gate_up = torch.randn(NUM_EXPERTS, 2 * MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE)
     down = torch.randn(NUM_EXPERTS, HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE)
