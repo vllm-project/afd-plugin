@@ -433,6 +433,7 @@ class MegaFFNServiceBackend:
                     "swiglu_limit": self._swiglu_limit,
                 },
                 group_name=binding.group_name,
+                **({"aic_num": binding.aic_num} if binding.aic_num is not None else {}),
             )
         except Exception as exc:
             # No daemon was launched; the connector can reclaim its allocation.

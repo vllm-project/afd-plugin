@@ -54,6 +54,126 @@ def modules(monkeypatch):
     return load_async_modules(monkeypatch)
 
 
+@pytest.fixture
+def core_world(modules, monkeypatch):
+    _, cam, _ = modules
+    monkeypatch.setattr(
+        sys.modules["afd_plugin.compat.npu.ops"],
+        "uses_afd_async_registered_buffers",
+        lambda: True,
+    )
+    # Only attention may access ACL via the plugin. The backend below exposes
+    # a different local budget on each F without sharing its device limits.
+    vector_only = SimpleNamespace(
+        get_device_info=lambda device, attr: ({201: 48}[attr], 0),
+        get_device_res_limit=lambda device, kind: ({1: 48}[kind], 0),
+        get_res_in_current_thread=lambda kind: ({1: 48}[kind], 0),
+        get_stream_res_limit=lambda stream, kind: ({1: 48}[kind], 0),
+    )
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=vector_only))
+
+    def world(attn, ffn, draft=False, *, fault=None, manual=None):
+        def resolve(*, device_id, communication_aivs, requested):
+            if device_id == attn and fault == "probe":
+                raise RuntimeError("device probe failed")
+            limit = {attn: 24, attn + 1: 20}[device_id]
+            if requested and requested > limit:
+                raise ValueError("budget exceeds local limit")
+            if communication_aivs != 8:
+                raise ValueError("unexpected communication width")
+            return requested or limit
+
+        monkeypatch.setitem(
+            sys.modules,
+            "blockrt.models.mega_ffn.cam_service",
+            SimpleNamespace(resolve_aic_budget=resolve),
+        )
+        peers = []
+        for rank in range(attn + ffn):
+            extra = {"dynamicQuant": 0}
+            if rank == attn and fault == "width":
+                extra["megaffn_core_config"] = {"communication_aiv_num": 16}
+            elif manual is not None:
+                extra["megaffn_core_config"] = {"mode": "manual", "aic_num": manual}
+            cfg = npu_vllm_config(
+                role="attention" if rank < attn else "ffn",
+                connector="CAMAsyncAFDConnector",
+                num_attention_ranks=attn,
+                num_ffn_ranks=ffn,
+                extra_config=extra,
+                async_dp=True,
+                compute_gate_on_attention=True,
+            )
+            cfg.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+            cfg.model_config.dtype = cam.torch.bfloat16
+            cfg.model_config.hf_config.hidden_size = 64
+            cfg.model_config.hf_config.n_routed_experts = 2 * ffn
+            cfg.model_config.hf_config.num_hidden_layers = 3
+            if draft:
+                cfg.model_config.hf_text_config.model_type = "deepseek_v41"
+                cfg.model_config.hf_text_config.num_hidden_layers = 3
+                cfg.speculative_config = SimpleNamespace(
+                    method="dspark",
+                    draft_model_config=SimpleNamespace(
+                        hf_text_config=SimpleNamespace(
+                            n_routed_experts=2, num_experts_per_tok=1
+                        )
+                    ),
+                )
+            peer = cam.CAMAsyncAFDConnector(
+                rank,
+                rank,
+                cfg,
+                parse_afd_config(cfg),
+                rank if rank < attn else rank - attn,
+            )
+            peers.append(peer)
+        return peers
+
+    return world
+
+
+def _admit_world(peers):
+    for peer in peers:
+        peer.graph_startup.plan = FFNGraphPlan(
+            signature="mega_ffn", layer_ids=(0, 1, 2), requires_service_start=True
+        )
+    store = MemoryStore()
+    with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+        futures = [pool.submit(peer._initialize_graph_startup, store) for peer in peers]
+        return [future.exception(timeout=5) for future in futures]
+
+
+@pytest.mark.parametrize(
+    ("attn", "ffn", "draft"),
+    [(1, 1, False), (2, 1, False), (1, 2, False), (2, 2, False), (2, 2, True)],
+)
+@pytest.mark.parametrize("manual", [None, 9])
+def test_core_admission_keeps_ffn_budgets_local(core_world, attn, ffn, draft, manual):
+    peers = core_world(attn, ffn, draft, manual=manual)
+    assert _admit_world(peers) == [None] * len(peers)
+    assert [p.ffn_session().aic_num for p in peers] == [None] * attn + (
+        [manual] * ffn if manual else [24, 20][:ffn]
+    )
+    if draft:
+        assert all(p.ffn_session().draft_layout == (3, 1, 1) for p in peers)
+
+
+@pytest.mark.parametrize(
+    ("fault", "manual", "message"),
+    [
+        ("width", None, "transport signatures"),
+        ("probe", None, "device probe failed"),
+        (None, 21, "budget exceeds local limit"),
+    ],
+)
+def test_core_admission_fails_all_peers_before_hccl(core_world, fault, manual, message):
+    errors = _admit_world(core_world(2, 2, fault=fault, manual=manual))
+    for error in errors:
+        assert isinstance(error, (ValueError, RuntimeError))
+        assert message in str(error)
+
+
 @pytest.mark.parametrize("different", ["registered_rows", "hccl_mib"])
 def test_afd_async_peers_reject_different_allocations_before_hccl(
     modules, monkeypatch, different
@@ -1583,22 +1703,9 @@ def test_megaffn_build_failure_publishes_executor_error_to_peer(modules, monkeyp
         runner.shutdown()
 
 
-@pytest.mark.parametrize("device_type", ["A3"])
-def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
-    modules, monkeypatch, device_type
-):
-    group, cam, runtime = modules
-    backend_module = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
-    events = []
-    fake_megaffn_service(monkeypatch, events)
-    ops = sys.modules["afd_plugin.compat.npu.ops"]
-    monkeypatch.setattr(
-        ops, "uses_afd_async_registered_buffers", lambda: device_type == "A5"
-    )
-    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = device_type
-    monkeypatch.setattr(cam, "cam_receive_capacity", lambda: 32)
-    monkeypatch.setattr(cam, "create_hccl_process_group_options", lambda size: size)
-
+@pytest.fixture
+def service_rendezvous(modules, monkeypatch):
+    group, cam, _ = modules
     store = MemoryStore()
     monkeypatch.setattr(
         group,
@@ -1606,35 +1713,13 @@ def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
         lambda method, rank, world_size, **kw: iter([(store, rank, world_size)]),
     )
     monkeypatch.setattr(group, "PrefixStore", lambda name, backend: backend)
-    create_group = Mock(side_effect=AssertionError("unexpected HCCL group creation"))
+    create_group = Mock(return_value=(MagicMock(), None))
     monkeypatch.setattr(group, "_new_process_group_helper", create_group)
+    monkeypatch.setattr(cam, "create_hccl_process_group_options", lambda size: size)
+    return store, create_group
 
-    peers = []
-    for role in ("attention", "ffn"):
-        config = npu_vllm_config(
-            role=role,
-            connector="CAMAsyncAFDConnector",
-            async_dp=True,
-            compute_gate_on_attention=True,
-            extra_config={"dynamicQuant": 0 if device_type == "A5" else 1},
-        )
-        config.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
-        config.model_config.dtype = cam.torch.bfloat16
-        config.model_config.hf_config.hidden_size = 64
-        config.model_config.hf_config.n_routed_experts = 2
-        peers.append(
-            cam.CAMAsyncAFDConnector(0, 0, config, parse_afd_config(config), 0)
-        )
-    attention, ffn = peers
-    assert (attention.world_rank, ffn.world_rank) == (0, 1)
-    session_type = (
-        cam.RegisteredBufferSession if device_type == "A5" else cam.PushCAMSession
-    )
-    assert all(isinstance(peer.ffn_session(), session_type) for peer in peers)
-    device = SimpleNamespace(type="npu", index=0)
-    runner = runtime.AsyncNPUFFNModelRunner(ffn.vllm_config, device, ffn)
-    runner.attach_model(service_model(device), parameter_bytes=0)
 
+def _start_service_peers(attention, runner, store, monkeypatch):
     # Bound Store polling even if a regression forgets to publish a plan/error.
     # Use a common join deadline with no executor context that can wait forever.
     deadline = time.monotonic() + 3
@@ -1666,6 +1751,53 @@ def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
     for thread in threads:
         thread.join(timeout=max(0, deadline + 1 - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads), "A/F startup did not exit"
+    return errors
+
+
+@pytest.mark.parametrize("device_type", ["A3"])
+def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
+    modules, monkeypatch, device_type, service_rendezvous
+):
+    _, cam, runtime = modules
+    backend_module = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    events = []
+    fake_megaffn_service(monkeypatch, events)
+    ops = sys.modules["afd_plugin.compat.npu.ops"]
+    monkeypatch.setattr(
+        ops, "uses_afd_async_registered_buffers", lambda: device_type == "A5"
+    )
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = device_type
+    monkeypatch.setattr(cam, "cam_receive_capacity", lambda: 32)
+    store, create_group = service_rendezvous
+    create_group.side_effect = AssertionError("unexpected HCCL group creation")
+
+    peers = []
+    for role in ("attention", "ffn"):
+        config = npu_vllm_config(
+            role=role,
+            connector="CAMAsyncAFDConnector",
+            async_dp=True,
+            compute_gate_on_attention=True,
+            extra_config={"dynamicQuant": 0 if device_type == "A5" else 1},
+        )
+        config.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+        config.model_config.dtype = cam.torch.bfloat16
+        config.model_config.hf_config.hidden_size = 64
+        config.model_config.hf_config.n_routed_experts = 2
+        peers.append(
+            cam.CAMAsyncAFDConnector(0, 0, config, parse_afd_config(config), 0)
+        )
+    attention, ffn = peers
+    assert (attention.world_rank, ffn.world_rank) == (0, 1)
+    session_type = (
+        cam.RegisteredBufferSession if device_type == "A5" else cam.PushCAMSession
+    )
+    assert all(isinstance(peer.ffn_session(), session_type) for peer in peers)
+    device = SimpleNamespace(type="npu", index=0)
+    runner = runtime.AsyncNPUFFNModelRunner(ffn.vllm_config, device, ffn)
+    runner.attach_model(service_model(device), parameter_bytes=0)
+
+    errors = _start_service_peers(attention, runner, store, monkeypatch)
 
     reason = "CAM MegaFFN service communication binding is not available"
     assert set(errors) == {"attention", "ffn"}
@@ -2334,3 +2466,100 @@ def test_cam_v2_mxfp8_collective_contract(cam_v2_session):
 def test_cam_v2_rejects_windows_outside_supported_range(cam_v2_session, windows):
     with pytest.raises(ValueError, match="between 1 and 3"):
         cam_v2_session(windows=windows)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"mode": "auto"},
+        {"mode": "auto", "communication_aiv_num": 16},
+        {"mode": "manual", "aic_num": 9},
+    ],
+)
+def test_megaffn_core_config_roundtrip(modules, config):
+    _, connector, _ = modules
+    parse = connector.AFDAsyncExtraInfo.from_mapping
+    assert "megaffn_core_config" not in parse({}).to_mapping()
+    parsed = parse({"megaffn_core_config": config})
+    assert parse(parsed.to_mapping()) == parsed
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        {"mode": "invalid"},
+        {"mode": "manual"},
+        {"aic_num": 9},
+        {"mode": "manual", "aic_num": True},
+        {"mode": "manual", "aic_num": -1},
+        {"communication_aiv_num": 3},
+        {"communication_aiv_num": 66},
+        {"communication_aiv_num": False},
+        {"communication_aiv_num": 0},
+        {"communication_aiv_num": "8"},
+        {"partition": [1, 27]},
+    ],
+)
+def test_invalid_megaffn_core_config(modules, config):
+    _, connector, _ = modules
+    with pytest.raises(ValueError):
+        connector.AFDAsyncExtraInfo.from_mapping({"megaffn_core_config": config})
+
+
+@pytest.fixture
+def registered_service_peers(modules, monkeypatch, core_world, service_rendezvous):
+    _, cam, runtime = modules
+    store, create_group = service_rendezvous
+    sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+    devices = [SimpleNamespace(type="npu", index=i) for i in range(2)]
+    monkeypatch.setattr(
+        cam.torch,
+        "device",
+        {"npu": devices[0], "npu:0": devices[0], "npu:1": devices[1]}.__getitem__,
+    )
+
+    # Stub only the transport allocation. The registered sessions construct
+    # the real owner and binding from the buffers returned for each rank.
+    buffers = [MagicMock(), MagicMock()]
+    for buf in buffers:
+        buf.recv_x.element_size.return_value = 2
+        buf.camConfig.return_value = {"num_vec_cores": 8, "num_hidden_bytes": 64 * 2}
+    monkeypatch.setitem(
+        sys.modules,
+        "deep_ep",
+        SimpleNamespace(AFDBuffer=lambda rank, *_: buffers[rank]),
+    )
+    service = fake_megaffn_service(monkeypatch, [])
+    service.build_graph = Mock(wraps=service.build_graph)
+
+    def start(manual):
+        attention, ffn = core_world(1, 1, manual=manual)
+        runner = runtime.AsyncNPUFFNModelRunner(ffn.vllm_config, devices[1], ffn)
+        runner.attach_model(service_model(devices[1]), parameter_bytes=0)
+        return _start_service_peers(attention, runner, store, monkeypatch)
+
+    return start, service, buffers[1], create_group
+
+
+@pytest.mark.parametrize(("manual", "expected"), [(None, 24), (9, 9)])
+def test_registered_ffn_budget_reaches_service_graph(
+    registered_service_peers, manual, expected
+):
+    start, service, ffn_buffer, _ = registered_service_peers
+    assert start(manual) == {}
+    args = service.build_graph.call_args.kwargs
+    assert args["aic_num"] == expected
+    assert args["owner"].allocation is ffn_buffer
+    assert args["owner"].cfg["num_vec_cores"] == 8
+    assert "aic_num" not in args["model_config"]
+
+
+def test_rejected_ffn_budget_stops_both_peers_before_hccl(registered_service_peers):
+    start, _, _, create_group = registered_service_peers
+    errors = start(25)
+    assert set(errors) == {"attention", "ffn"}
+    for error in errors.values():
+        assert isinstance(error, (ValueError, RuntimeError))
+        assert "budget exceeds local limit" in str(error)
+    create_group.assert_not_called()

@@ -254,7 +254,7 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
     owner.destroy = Mock()
     session.owner = owner
     binding = session.prepare_megaffn_service((0, 2), 2, session.device)
-    assert len(binding) == 5  # owner, group, topk, rank, device; no internal config
+    assert binding[1:] == ("group", 2, 0, session.device, None)
     assert binding[0].allocation is owner
     assert binding[0].recv_x is owner.recv_x
     assert binding[0].combine_x is owner.combine_x
@@ -302,7 +302,7 @@ def test_registered_geometry_can_admit_a_whole_skewed_source(registered_runtime,
     _, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(
         None,
-        SimpleNamespace(attn_size=attn, expert_per_rank=32),
+        SimpleNamespace(attn_size=attn, ffn_size=1, expert_per_rank=32),
         64,
         2,
         32,
@@ -395,3 +395,44 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
             else:
                 with pytest.raises(ValueError, match="one source token"):
                     runtime.megaffn_source_window(capacity, topk, experts, physical)
+
+
+def test_attention_admits_only_vector_resources_without_megaffn(
+    registered_runtime, monkeypatch
+):
+    torch, runtime = registered_runtime
+    stream = 1 << 36
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda _: SimpleNamespace(npu_stream=stream)),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "blockrt.models.mega_ffn.cam_service", None)
+    rt = SimpleNamespace(
+        get_device_info=lambda device, attr: ({201: 48}[attr], 0),
+        get_device_res_limit=lambda device, kind: ({1: 44}[kind], 0),
+        get_res_in_current_thread=lambda kind: ({1: 40}[kind], 0),
+        get_stream_res_limit=lambda handle, kind: ({(stream, 1): 24}[handle, kind], 0),
+    )
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
+    topology = SimpleNamespace(
+        attn_size=1, ffn_size=1, expert_per_rank=2, world_rank=0, role="attention"
+    )
+
+    def session(config=None, mega=True):
+        return runtime.RegisteredBufferSession(
+            None, topology, 64, 2, 32, 1, 128, megaffn=mega, core_config=config
+        )
+
+    cfg = runtime.MegaFFNCoreConfig
+    default = session()
+    assert default.communication_aivs == 8
+    assert session(mega=False).communication_aivs == 32
+    default.resolve_cores(0)
+    assert default.aic_num is None
+    with pytest.raises(ValueError, match="CombineRecv.*available 24"):
+        session(cfg("auto", 16)).resolve_cores(0)
+    rt.get_res_in_current_thread = lambda kind: (0, 17)
+    with pytest.raises(RuntimeError, match="get_res_in_current_thread.*rc=17"):
+        default.resolve_cores(0)

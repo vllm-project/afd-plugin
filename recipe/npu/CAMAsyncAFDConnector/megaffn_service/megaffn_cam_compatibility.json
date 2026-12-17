@@ -1,12 +1,12 @@
 {
-  "scope": "Multi-F integration on merged PR #707; component admission is distinct from hardware validation.",
+  "scope": "Registered Async CAM MegaFFN service. The configuration and validation sections record historical Multi-F runs before independent core sizing.",
   "paired_versions": {
-    "afd": "PR #707 merged baseline plus pending Multi-F Support changes",
+    "afd": "Registered buffers with pre-HCCL core admission. Omitting megaffn_core_config selects auto.",
     "megakernel": {
-      "mr": 873,
-      "commit": "981b036e1d2fff71a7dae42067a09efa5505ebb2",
-      "requirement": "Registered Owner + model_config service graph, two-phase Stop and ServiceStopResult contract; no local worktree dependency.",
-      "multif_requirement": "Pending Multi-F Support increment on MR #873: CONTROL, publication budget, lane reuse, Stop observation fix, Poll Snapshot ABI 3; base commit alone does not provide these capabilities."
+      "requirement": "Deploy matching Python, native binding, builder, Host runtime and AICPU manager. Registered owner, model_config, two-phase Stop and ServiceStopResult are required.",
+      "budget": "blockrt.models.mega_ffn.cam_service.resolve_aic_budget(device_id=..., communication_aivs=..., requested=...) returns the local AIC budget including Poll. Auto passes requested=None.",
+      "launch": "MegaFfnRunner.build_graph(..., owner=..., aic_num=...) and Persistent launch checks for the actual submission thread and MIX stream.",
+      "multif_requirement": "Zero-row CONTROL admission, publication budgeting, cross-generation lane reuse and internal Poll Snapshot ABI 3."
     },
     "vllm": {
       "version": "0.34.0+empty",
@@ -50,7 +50,7 @@
     "multif_drain": "Both compute/CONTROL mirror directions: real stage=6/inflight=8 trigger; stopped_drained/two transactions on compute F, numerical comparison passed, stop_verified=true on both F, all four ranks exited 0 after cleanup.",
     "source_skew": "Six real publications: A0 completed two before A1 first Dispatch; different layer orders, mixed and zero routes, lane reuse, numerical comparison and final release passed.",
     "shutdown_boundary": "Workers and launchers exited 0. API output-handler EngineDeadError remains after EngineCore join; not an error-free full-server shutdown claim.",
-    "provenance": "Independent worktrees and coherent A5 build from MR873 baseline plus uncommitted Multi-F increments. Exact build/source hashes are retained in experiment evidence, not machine-specific deployment requirements."
+    "provenance": "Historical A5 build with additional Multi-F changes, predating independent core sizing. Exact build/source hashes are retained in experiment evidence, not machine-specific deployment requirements."
   },
   "remaining_gates": [
     "Native exact-build Eager control blocked in baseline and review by prepare_combine_recv AIV quota assertion.",
