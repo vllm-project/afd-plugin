@@ -239,7 +239,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
-63 single-deployment cases and 16 multi-pod cases. Each recipe and case
+66 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -275,11 +275,14 @@ table marks service cases.
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
+| GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-4a4f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
 Attention TP2 rows because its adapter rejects both.
+The GLM-5.3 row is not GPU-validated on the FFN service yet. GLM-5.x runs
+its FFN on the service only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
 
@@ -317,6 +320,7 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
 | Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
 
 ### Gaps
 
@@ -324,9 +328,9 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
   `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
   that payload too, but no recipe or E2E case runs FP8 on it yet.
 - **`--ubatch-size 2`.** No recipe or case runs it.
-- **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
-  GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
-  in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
+  DeepEP M2N refuses it at startup (it is not in
+  `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the
