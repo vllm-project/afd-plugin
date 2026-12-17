@@ -33,6 +33,7 @@ validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/recipe/test_gpu_colocation_launcher.py"
+  - "tests/unit/recipe/test_gpu_pd_multipod_launcher.py"
   - "tests/unit/recipe/test_gpu_disaggregation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
@@ -238,7 +239,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 44 recipes,
 69 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -275,16 +276,17 @@ table marks service cases.
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
-| GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
+| GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | R | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f`, `4a4f_{eager,graph,graph_mtp,dbo,mtp_dbo}_dp4tp1.sh` |
+| GLM-5.3 (block-128 FP8), FFN `--moe-backend deep_gemm` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F` (gb200) or `0A8F,0A8F,8A0F,8A0F` (h100); two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
-Attention TP2 rows because its adapter rejects both.
-The GLM-5.3 row is not GPU-validated on the FFN service yet; its 8-GPU cases
-run outside CI. Its `graph-mtp` cases add MTP (3 draft tokens) on Attention,
-which this matrix has no column for. GLM-5.x runs its FFN on the service
-only; the `vllm serve` FFN Worker is rejected.
+Attention TP2 rows because its adapter rejects both. The GLM-5.3 rows are not
+GPU-validated on the FFN service yet; their 8-GPU cases run outside CI. The
+`graph-mtp` cases and the MTP recipes run the draft (3 tokens) on Attention
+only, which this matrix has no column for. GLM-5.x runs its FFN on the
+service only; `FFN_LAUNCH=worker` (the `vllm serve` FFN Worker) is rejected.
 
 ### P2P
 
@@ -322,13 +324,15 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
 | Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
-| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager, graph | `baseline-eager`, `native_dp8.sh` |
+| GLM-5.3 (block-128 FP8) | P/D: DP8 (gb200) or DP32 (h100) instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
+| GLM-5.3 (block-128 FP8) | P/D: 1P1D and 2P2D, one DP4 engine per pod | eager prefill, graph decode, optional MTP | `1p1d_dp4tp1.sh`, `2p2d_dp4tp1.sh` |
 
 ### Gaps
 
 - **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
   `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
-  that payload too, but no recipe or E2E case runs FP8 on it yet.
+  that payload too; only the GLM-5.3 recipes, not GPU-validated, run FP8 on it.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
   DeepEP M2N refuses it at startup (it is not in
