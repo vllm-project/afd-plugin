@@ -288,17 +288,33 @@ def test_routed_transport_preserves_runner_and_gate_policy(
 
 
 @pytest.mark.parametrize(
-    "architecture", ["DeepseekV4ForCausalLM", "AFDDeepseekV4ForCausalLM"]
+    "architecture, model",
+    [
+        ("DeepseekV4ForCausalLM", "DeepSeek-V4"),
+        ("AFDDeepseekV4ForCausalLM", "DeepSeek-V4"),
+        ("Gemma4ForCausalLM", "Gemma 4"),
+        ("AFDGemma4ForCausalLM", "Gemma 4"),
+    ],
 )
-def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, architecture):
+def test_routed_transport_requires_attention_tp1_for_v4_and_gemma4(
+    mrv2_config, architecture, model
+):
     mrv2_config.additional_config["afd"].update(
         connector="DeepEPM2NAFDConnector",
         compute_gate_on_attention=True,
-        num_attention_ranks=4,
+        num_attention_ranks=2,
+    )
+    mrv2_config.parallel_config.data_parallel_size = 1
+    mrv2_config.parallel_config.tensor_parallel_size = 2
+    # DP1/TP2 with matching rank counts passes every other check (Qwen3 MoE).
+    validate_gpu_model_runner_v2_config(
+        mrv2_config, expected_role="attention", device_type="cuda"
     )
     mrv2_config.model_config.hf_config.architectures = [architecture]
-    mrv2_config.parallel_config.tensor_parallel_size = 2
-    with pytest.raises(RuntimeError, match="DeepSeek-V4 .* tensor_parallel_size=1"):
+    with pytest.raises(
+        RuntimeError,
+        match=f"AFD {model} with DeepEPM2NAFDConnector requires tensor_parallel_size=1",
+    ):
         validate_gpu_model_runner_v2_config(
             mrv2_config, expected_role="attention", device_type="cuda"
         )
@@ -319,6 +335,12 @@ def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, archit
         pytest.param("AFDDeepseekV2RoutedExperts", True, id="afd-deepseek-v2-routed"),
         pytest.param("DeepseekV3ForCausalLM", False, id="deepseek-v3"),
         pytest.param("AFDDeepseekV3ForCausalLM", False, id="afd-deepseek-v3"),
+        pytest.param("Gemma4ForCausalLM", True, id="gemma4"),
+        pytest.param("AFDGemma4ForCausalLM", True, id="afd-gemma4"),
+        pytest.param("Gemma4RoutedExperts", True, id="gemma4-routed"),
+        pytest.param("AFDGemma4RoutedExperts", True, id="afd-gemma4-routed"),
+        # The checkpoint's multimodal class; AFD serves the text-only one.
+        pytest.param("Gemma4ForConditionalGeneration", False, id="gemma4-multimodal"),
         pytest.param("Qwen3_5MoeForConditionalGeneration", True, id="qwen3-5-moe"),
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"

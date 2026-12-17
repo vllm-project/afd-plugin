@@ -138,6 +138,15 @@ _QWEN_MODEL_REGISTRATIONS = {
     ),
 }
 
+_GEMMA4_MODEL_REGISTRATIONS = {
+    "Gemma4ForCausalLM": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4ForCausalLM"
+    ),
+    "Gemma4RoutedExperts": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
+    ),
+}
+
 _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     {
         "Qwen3_5MoeForConditionalGeneration": (
@@ -161,6 +170,7 @@ _DEEPSEEK_V41_MODEL_REGISTRATIONS = MappingProxyType(
 _MODEL_REGISTRATIONS = MappingProxyType(
     {
         **_DEEPSEEK_MODEL_REGISTRATIONS,
+        **_GEMMA4_MODEL_REGISTRATIONS,
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
         **_DEEPSEEK_V41_MODEL_REGISTRATIONS,
@@ -265,6 +275,7 @@ __all__ = [
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
     "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
+    "_GEMMA4_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",
