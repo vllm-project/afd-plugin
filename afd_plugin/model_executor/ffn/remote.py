@@ -367,7 +367,7 @@ BUILD_EXPERT_FIXED_ARGS = (
     "is_sequence_parallel",
 )
 # Serializes use_remote_experts_factory(); reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
+FACTORY_SWAP_LOCK = threading.RLock()
 
 
 class _NativeMoEModel(Protocol):
@@ -387,7 +387,7 @@ def use_remote_experts_factory(
     (RFC #630, option B). A lock is held until vLLM's factory is restored, also
     on error. Other threads keep vLLM's factory; an already replaced one raises.
     """
-    with _FACTORY_SWAP_LOCK:
+    with FACTORY_SWAP_LOCK:
         native_factory = native_model.FusedMoEFactory
         if native_factory is not fused_moe.FusedMoEFactory:
             raise RuntimeError(
