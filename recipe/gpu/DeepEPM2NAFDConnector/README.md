@@ -16,7 +16,7 @@ Recipe names encode their layout, DP/TP shape, and mode. DeepSeek-V2-Lite and
 Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 `2a2f_eager_dp1tp2.sh`; Qwen3-235B-A22B-FP8 provides `2a2f` eager, graph and
 DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`; DeepSeek-V4.1-Flash provides
-`2a4f_{eager,graph}_dp2tp1.sh` on six GPUs. DeepSeek-V2-Lite also provides
+`2a4f_{eager,graph,graph_dspark}_dp2tp1.sh` on six GPUs. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash provides
 `2a2f_{eager,graph}_dp2tp1.sh`. Each model README lists its exact filenames

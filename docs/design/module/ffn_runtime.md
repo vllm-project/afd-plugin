@@ -236,7 +236,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 32 recipes,
 62 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -275,6 +275,7 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | R | – | – | `2a4f_graph_dspark_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported.
 

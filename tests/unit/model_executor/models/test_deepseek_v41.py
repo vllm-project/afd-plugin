@@ -483,6 +483,21 @@ def test_ffn_shell_keeps_the_mxfp4_scale_bytes(cpu_m2n):
     assert torch.equal(scales[5, :rows], exponents)
 
 
+def _speculative(
+    method: str = "dspark",
+    architecture: str = adapter.DSPARK_DRAFT_ARCHITECTURE,
+    adaptive: bool = False,
+) -> SimpleNamespace:
+    """A vLLM speculative config as V4.1's checkpoint resolves it."""
+    return SimpleNamespace(
+        use_dspark=lambda: method == "dspark",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        ),
+        enable_adaptive_verification=adaptive,
+    )
+
+
 def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     """A platform, AFD config and vLLM config that the V4.1 check accepts."""
     return SimpleNamespace(
@@ -512,7 +527,17 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         ("vllm.kernel_config.moe_backend", "deep_gemm_mega_moe", "MegaMoE"),
         ("vllm.parallel_config.enable_dbo", True, "DBO"),
         ("vllm.parallel_config.use_ubatching", True, "microbatching"),
-        ("vllm.speculative_config", SimpleNamespace(), "speculative decoding"),
+        ("vllm.speculative_config", _speculative(method="mtp"), "only DSpark"),
+        (
+            "vllm.speculative_config",
+            _speculative(architecture="DSparkDraftModel"),
+            "own drafter",
+        ),
+        (
+            "vllm.speculative_config",
+            _speculative(adaptive=True),
+            "adaptive verification",
+        ),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
         ("vllm.cache_config.swa_bounded_replay", True, "--no-swa-bounded-replay"),
         (
@@ -532,7 +557,9 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         "megamoe",
         "dbo",
         "ubatching",
-        "speculative",
+        "other-speculator",
+        "other-drafter",
+        "adaptive-verification",
         "lora",
         "bounded-replay",
         "specialized-decode",
@@ -544,7 +571,9 @@ def test_unsupported_modes_fail_closed(
 ):
     """Why: these modes are outside the validated CUDA DeepEP M2N scope.
     MegaMoE and the specialized decode run vLLM's experts past the remote
-    ones, and bounded replay sends fewer tokens to the later layers."""
+    ones, and bounded replay sends fewer tokens to the later layers. Of the
+    speculators, only V4.1's own DSpark drafter runs on Attention alone, and
+    adaptive verification profiles the target without the FFN's control data."""
     scope = _supported_scope()
     *parents, field = setting.split(".")
     target = scope
@@ -566,3 +595,66 @@ def test_ffn_role_ignores_attention_only_settings(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(adapter, "current_platform", scope.platform)
 
     adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+@pytest.mark.parametrize("is_attention", [True, False], ids=["attention", "ffn"])
+def test_only_attention_runs_the_dspark_drafter(
+    monkeypatch: pytest.MonkeyPatch, is_attention
+):
+    """Attention accepts V4.1's own DSpark drafter; the FFN role refuses any
+    speculative config.
+
+    Why: the drafter runs whole on Attention and never reaches the FFN, which
+    holds only the target's experts.
+    """
+    scope = _supported_scope(is_attention=is_attention)
+    scope.vllm.speculative_config = _speculative()
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    if is_attention:
+        adapter._validate_supported_config(scope.vllm, scope.afd)
+    else:
+        with pytest.raises(RuntimeError, match="Attention role only"):
+            adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def test_drafter_experts_stay_whole_on_each_attention_rank(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+):
+    """Inside the drafter scope, vLLM's experts layer holds all 128 drafter
+    experts on a rank whose DP group has two ranks with expert parallelism on,
+    and vLLM's factory is back afterwards.
+
+    Why: AFD Attention runs with expert parallelism over its DP ranks; the
+    drafter's experts sharded there would exchange tokens between the
+    Attention ranks at every draft step.
+    """
+    monkeypatch.setattr(
+        parallel_state,
+        "_DP",
+        SimpleNamespace(
+            world_size=2,
+            rank_in_group=1,
+            is_first_rank=False,
+            is_last_rank=True,
+            device_communicator=None,
+        ),
+    )
+    config = _m2n_config("attention")
+    config.parallel_config.enable_expert_parallel = True
+
+    with set_current_vllm_config(config), adapter.use_local_drafter_experts():
+        experts = adapter.v4_native.FusedMoEFactory(
+            num_experts=128,
+            top_k=3,
+            hidden_size=HIDDEN_SIZE,
+            intermediate_size=MOE_INTERMEDIATE_SIZE,
+            prefix="mtp.0.ffn.experts",
+            ckpt_names=("w1", "w2", "w3"),
+        )
+
+    parallel = experts.moe_config.moe_parallel_config
+    assert experts.routed_experts.local_num_experts == 128
+    assert experts.routed_experts.w13_weight.shape[0] == 128
+    assert (parallel.use_ep, parallel.dp_size) == (False, 1)
+    assert adapter.v4_native.FusedMoEFactory is fused_moe.FusedMoEFactory

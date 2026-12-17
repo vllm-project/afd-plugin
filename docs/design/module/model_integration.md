@@ -452,9 +452,22 @@ This path is CUDA-only, DeepEP M2N only, text-only (`--language-model-only`)
 and Attention TP1. Attention also requires `--no-swa-bounded-replay`: in eager
 prefill steps vLLM runs the layers after the last KV source on a smaller
 replay batch, which the per-layer exchange cannot follow. DBO and
-microbatching (unsupported with Engram), speculative decoding, LoRA, MegaMoE
-and the specialized decode (`decode_backend`) are rejected during
-construction.
+microbatching (unsupported with Engram), LoRA, MegaMoE and the specialized
+decode (`decode_backend`) are rejected during construction, and so is any
+speculative decoding but the checkpoint's own DSpark drafter
+(`DSparkV41DraftModel`, without adaptive verification), which Attention runs
+alone.
+
+DSpark's drafter stages are DeepSeek V4 decoder layers with their own routed
+experts (3 stages of 128), built through the same factory name. vLLM would
+build them with the target's expert parallelism, sharded over the Attention DP
+group; `use_local_drafter_experts()` builds them whole on each Attention rank
+(tensor, data and context parallel sizes of 1), so the drafter never exchanges
+tokens with other ranks and never reaches the FFN. The Attention runner loads
+the drafter through
+[`gpu_deepseek_v41_dspark.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dspark.py).
+A verify step is an ordinary step of 1 + 5 tokens per request over the
+per-layer exchange.
 
 ### Qwen3 MoE CUDA boundary
 

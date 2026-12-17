@@ -7,8 +7,9 @@ the model.
 
 ```text
 prefill_decode_colocation/
-├── 2a4f_eager_dp2tp1.sh   # eager, FFN DP4/TP1, Attention DP2/TP1
-└── 2a4f_graph_dp2tp1.sh   # graph, FFN DP4/TP1, Attention DP2/TP1
+├── 2a4f_eager_dp2tp1.sh          # eager, FFN DP4/TP1, Attention DP2/TP1
+├── 2a4f_graph_dp2tp1.sh          # graph, FFN DP4/TP1, Attention DP2/TP1
+└── 2a4f_graph_dspark_dp2tp1.sh   # graph + DSpark speculative decoding
 ```
 
 ## Defaults
@@ -19,7 +20,7 @@ prefill_decode_colocation/
 | `--max-num-seqs` | 64 per Attention DP rank |
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
-| `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64 |
+| `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64; DSpark: 48,96,192,384 (8 to 64 requests of 6 tokens) |
 | Model flags (`SERVE_ARGS`) | `--tokenizer-mode deepseek_v41 --language-model-only --no-swa-bounded-replay --no-enable-prefix-caching` |
 | FFN `--moe-backend` (`FFN_ARGS`) | `marlin` |
 | Payload | BF16 (no `connector_extra_config`) |
@@ -47,8 +48,21 @@ tokens and one 8-token graph.
   `deep_gemm` takes precedence, and older builds fail V4.1's indexer during
   CUDA graph profiling.
 
+## DSpark speculative decoding
+
+`2a4f_graph_dspark_dp2tp1.sh` adds `--speculative-config '{"method":"dspark"}'`
+on Attention: vLLM's drafter is the checkpoint's `mtp.*` stages (3 stages of
+128 routed experts, 5 draft tokens per step). Each Attention rank holds the
+whole drafter, about 8 GiB, and drafts on its own; its MXFP4 experts run on
+Marlin (`--moe-backend marlin` on Attention). A verify step sends 6 tokens per
+request through the FFN, so the CUDA graph sizes cover 8 to 64 requests. The
+FFN gets no speculative config. With vLLM 0.34.0 and the change on `95c3d1f9`,
+H100 runs of this recipe at 1A4F and 2A4F scored 94% on 100 GSM8K questions
+and accepted 46-47% of drafted tokens, as plain vLLM with DSpark does. No E2E
+case covers it yet.
+
 ## Limitations
 
 - Attention TP must be 1; `ATTN_TP=2` fails at startup.
-- No DBO, speculative decoding or image input.
+- No DBO or image input. Speculative decoding is DSpark only.
 - See the connector guide for the full list of requirements.

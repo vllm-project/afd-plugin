@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -1437,6 +1437,7 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
 
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.connector = Connector()
+    runner.speculative_config = None
     monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
 
     runner.load_model(load_dummy_weights=True, model=injected_model)
@@ -1444,6 +1445,61 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
     assert runner.model is (injected_model if inject_model else native_model)
     assert events == ["native_load:True", "connector_init"]
     assert runner.connector.is_initialized
+
+
+@pytest.mark.parametrize(
+    ("method", "architecture", "scoped"),
+    [
+        ("dspark", "DSparkV41DraftModel", True),
+        ("dspark", "DSparkDraftModel", False),
+        ("mtp", "DSparkV41DraftModel", False),
+    ],
+    ids=["v41-dspark", "v4-dspark", "other-method"],
+)
+def test_v2_load_model_loads_only_a_v41_dspark_drafter_in_its_scope(
+    monkeypatch, method, architecture, scoped
+):
+    """Why: on Attention, V4.1's DSpark drafter must load with all its experts
+    on the rank (the scope binds that load), and no other speculator may."""
+    gpu_dspark = pytest.importorskip(
+        "afd_plugin.compat.patches.gpu_deepseek_v41_dspark"
+    )
+    events: list[str] = []
+    speculator = object()
+
+    @contextmanager
+    def drafter_scope(bound_speculator):
+        assert bound_speculator is speculator
+        events.append("scope_enter")
+        yield
+        events.append("scope_exit")
+
+    class Connector:
+        is_initialized = False
+
+        def init_afd_connector(self):
+            events.append("connector_init")
+            self.is_initialized = True
+
+    def native_load(self, load_dummy_weights=False, *args, model=None, **kwargs):
+        events.append("native_load")
+
+    runner = object.__new__(AFDAttentionModelRunnerV2)
+    runner.connector = Connector()
+    runner.speculator = speculator
+    runner.speculative_config = SimpleNamespace(
+        use_dspark=lambda: method == "dspark",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        ),
+    )
+    monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
+    monkeypatch.setattr(gpu_dspark, "use_v41_dspark_drafter", drafter_scope)
+
+    runner.load_model()
+
+    loads = ["scope_enter", "native_load", "scope_exit"] if scoped else ["native_load"]
+    assert events == [*loads, "connector_init"]
 
 
 def test_v2_constructor_rejects_missing_control_plane_and_cleans_native(

@@ -8,10 +8,15 @@ experts: vLLM's V4.1 MoE block builds them through DeepSeek V4's
 while the model is constructed. The gate, the shared experts, attention, mHC
 and Engram stay vLLM's own on Attention, where DeepEP M2N routes. The FFN role
 builds only the experts (``AFDDeepseekV41RoutedExperts``).
+
+DSpark speculative decoding runs on Attention alone: vLLM's drafter (the
+checkpoint's ``mtp.*`` stages) builds its own experts through the same name,
+and ``use_local_drafter_experts`` keeps all of them on each Attention rank.
 """
 
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
@@ -39,6 +44,8 @@ from afd_plugin.model_executor.models.model_utils import (
 )
 
 FFN_STAGE = "ffn"
+# vLLM's architecture for V4.1's own DSpark drafter, which the checkpoint ships.
+DSPARK_DRAFT_ARCHITECTURE = "DSparkV41DraftModel"
 # Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
 _FACTORY_SWAP_LOCK = threading.RLock()
 
@@ -78,9 +85,8 @@ def _validate_supported_config(
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_dbo or parallel_config.use_ubatching:
         raise RuntimeError("DeepSeek-V4.1 Engram does not support DBO or microbatching")
-    reject_unsupported_features(
-        vllm_config, "DeepSeek-V4.1", "speculative decoding", "LoRA"
-    )
+    reject_unsupported_features(vllm_config, "DeepSeek-V4.1", "LoRA")
+    _validate_speculative_decoding(vllm_config, afd_config)
     if not afd_config.is_attention_server:
         return
     # In eager prefill steps, vLLM runs the layers after the last KV source on
@@ -100,6 +106,93 @@ def _validate_supported_config(
         raise RuntimeError(
             "AFD DeepSeek-V4.1 serves the text model: pass --language-model-only",
         )
+
+
+def _validate_speculative_decoding(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> None:
+    """Accept only V4.1's own DSpark drafter, which Attention runs alone."""
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None:
+        return
+    # The drafter never reaches the FFN; its experts stay on Attention.
+    if not afd_config.is_attention_server:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 speculative decoding runs on the Attention role only"
+        )
+    if not speculative_config.use_dspark():
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 supports only DSpark speculative decoding "
+            "(method dspark)"
+        )
+    architectures = speculative_config.draft_model_config.hf_config.architectures
+    if DSPARK_DRAFT_ARCHITECTURE not in (architectures or ()):
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 DSpark needs the checkpoint's own drafter "
+            f"({DSPARK_DRAFT_ARCHITECTURE}), got {architectures}"
+        )
+    # vLLM profiles adaptive verification with a dummy target forward during
+    # graph capture, where AFD sends no control data to the FFN.
+    if speculative_config.enable_adaptive_verification:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 does not support DSpark adaptive verification"
+        )
+
+
+@contextmanager
+def _serve_v4_experts_factory(
+    make: Callable[[Callable[..., nn.Module]], Callable[..., nn.Module]],
+) -> Iterator[None]:
+    """Serve DeepSeek V4's ``FusedMoEFactory`` name with ``make(vllm_factory)``
+    for this thread while the block runs; other threads keep vLLM's factory.
+
+    The block owns the swap from reading vLLM's factory until restoring it, so
+    other swaps wait; the lock is reentrant, so a nested swap raises.
+    """
+    with _FACTORY_SWAP_LOCK:
+        vllm_factory = v4_native.FusedMoEFactory
+        if vllm_factory is not fused_moe.FusedMoEFactory:
+            raise RuntimeError("deepseek_v4.FusedMoEFactory is already replaced")
+        owner = threading.get_ident()
+        factory = make(vllm_factory)
+
+        def scoped_factory(**kwargs: Any) -> nn.Module:
+            # Models built on other threads keep vLLM's experts.
+            if threading.get_ident() != owner:
+                return vllm_factory(**kwargs)
+            return factory(**kwargs)
+
+        v4_native.FusedMoEFactory = scoped_factory
+        try:
+            yield
+        finally:
+            v4_native.FusedMoEFactory = vllm_factory
+
+
+@contextmanager
+def use_local_drafter_experts() -> Iterator[None]:
+    """Build the DSpark drafter's experts whole on this Attention rank.
+
+    vLLM's V4.1 drafter stages are DeepSeek V4 decoder layers whose experts go
+    through the same factory name, with the target's parallel settings: an
+    Attention rank would shard them over the Attention DP group and exchange
+    tokens with the other Attention ranks at every draft step. Built with
+    tensor, data and context parallel sizes of 1, every Attention rank holds
+    all the drafter's experts (3 stages of 128) and drafts on its own.
+    """
+
+    def local_experts(
+        vllm_factory: Callable[..., nn.Module],
+    ) -> Callable[..., nn.Module]:
+        def build(**kwargs: Any) -> nn.Module:
+            kwargs.update(tp_size=1, dp_size=1, pcp_size=1)
+            return vllm_factory(**kwargs)
+
+        return build
+
+    with _serve_v4_experts_factory(local_experts):
+        yield
 
 
 def _build_experts(vllm_config: VllmConfig, _layer_idx: int, prefix: str) -> nn.Module:
@@ -149,29 +242,21 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
-        # This constructor owns the swap from reading vLLM's factory until
-        # restoring it; other constructors wait.
-        with _FACTORY_SWAP_LOCK:
-            native_factory = v4_native.FusedMoEFactory
-            if native_factory is not fused_moe.FusedMoEFactory:
-                raise RuntimeError("deepseek_v4.FusedMoEFactory is already replaced")
-            owner = threading.get_ident()
 
-            def remote_experts(**kwargs: Any) -> nn.Module:
-                # Models built on other threads keep vLLM's experts.
-                if threading.get_ident() != owner:
-                    return native_factory(**kwargs)
+        def remote_experts(
+            _vllm_factory: Callable[..., nn.Module],
+        ) -> Callable[..., nn.Module]:
+            def build(**kwargs: Any) -> nn.Module:
                 for name in BUILD_EXPERT_FIXED_ARGS:
                     kwargs.pop(name, None)
                 return build_expert(
                     vllm_config, apply_routed_scale_to_output=False, **kwargs
                 )
 
-            v4_native.FusedMoEFactory = remote_experts
-            try:
-                super().__init__(vllm_config=vllm_config, prefix=prefix)
-            finally:
-                v4_native.FusedMoEFactory = native_factory
+            return build
+
+        with _serve_v4_experts_factory(remote_experts):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     # The remote experts hold no parameters; the FFN role loads their tensors.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -189,4 +274,8 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
         )
 
 
-__all__ = ["AFDDeepseekV41ForCausalLM", "AFDDeepseekV41RoutedExperts"]
+__all__ = [
+    "AFDDeepseekV41ForCausalLM",
+    "AFDDeepseekV41RoutedExperts",
+    "use_local_drafter_experts",
+]
