@@ -502,8 +502,9 @@ All transports:
 - `num_sms`, `num_qps`, `cpu_timeout_s`, `gpu_timeout_s` and `network` are
   ignored, with a warning.
 - No timeout: a rank whose peer died waits in NCCL until it is killed.
-- Do not set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on the FFN:
-  FFN ranks that move rows over NCCL with it hang on their first step.
+- No `expandable_segments:True` on an FFN rank (`PYTORCH_ALLOC_CONF` or
+  `PYTORCH_CUDA_ALLOC_CONF`); otherwise every rank fails at startup, naming
+  the FFN ranks that set it, because their first receive would hang instead.
 
 ### Recovering from a startup failure
 

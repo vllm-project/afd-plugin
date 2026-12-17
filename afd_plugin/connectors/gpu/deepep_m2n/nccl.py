@@ -34,10 +34,19 @@ Each lane has its own communicator, so the two DBO lanes never share an NCCL
 queue; each phase issues all of a rank's transfers in one NCCL group on the
 caller's (the lane's) stream. Buffers come from the caching allocator on that
 stream, so a CUDA-graph capture keeps them in its pool.
+
+Startup:
+    Both roles gather every rank's PyNCCL availability and, on FFN ranks, the
+    allocator setting a receive cannot run with, over the transport's gloo
+    group before any communicator exists. A rank that cannot run the
+    transport then fails its peers with a message naming it, instead of
+    leaving them in ``ncclCommInitRank`` or in an exchange that never
+    completes.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias
@@ -74,6 +83,14 @@ NCCL_IGNORED_OPTIONS: Final = frozenset(
     {"num_sms", "num_qps", "cpu_timeout_s", "gpu_timeout_s", "network"}
 )
 NCCL_ROOT_RANK: Final = 0
+# PyTorch allocator settings an NCCL receive cannot run with. Unlike a dead
+# peer, which leaves a rank waiting in NCCL with no timeout, a rank detects
+# this on itself: ``expandable_segments:True`` maps and unmaps physical pages
+# behind a virtual address, so a receive buffer's pages move out from under the
+# transfer that already holds its address. torch renamed the variable; both
+# names are read.
+ALLOCATOR_ENV_VARS: Final = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+UNSUPPORTED_ALLOCATOR_SETTING: Final = "expandable_segments:True"
 
 # One point-to-point transfer: a contiguous tensor and the peer's rank in the
 # lane's communicator.
@@ -125,32 +142,84 @@ def pynccl_unavailable_reason() -> str | None:
     return None
 
 
-def check_pynccl_everywhere(
-    reasons: Sequence[str | None], layout: TransportLayout
-) -> None:
-    """Raise if any transport rank cannot run PyNCCL.
+def allocator_unavailable_reason(role: str) -> str | None:
+    """Why this process's allocator cannot back an NCCL receive, or ``None``.
 
-    ``reasons`` holds every transport rank's ``pynccl_unavailable_reason``.
-    Every rank checks the same list, so all fail together, before any of
-    them blocks in ``ncclCommInitRank`` for a peer that never joins.
+    Only FFN ranks allocate the buffers NCCL writes into, and only they have
+    the recorded hang, so Attention ranks are not checked.
     """
-    failed = [
-        f"{role} rank {role_rank}: {reason}"
-        for (role, role_rank), reason in zip(layout.order, reasons, strict=True)
-        if reason is not None
+    if role != FFN_ROLE:
+        return None
+    for name in ALLOCATOR_ENV_VARS:
+        settings = os.environ.get(name, "").replace(" ", "").casefold()
+        if UNSUPPORTED_ALLOCATOR_SETTING.casefold() in settings:
+            return f"{name} sets {UNSUPPORTED_ALLOCATOR_SETTING}"
+    return None
+
+
+@dataclass(frozen=True)
+class StartupReasons:
+    """Why one transport rank cannot run the transport.
+
+    Attributes:
+        pynccl: Why the rank cannot build a ``PyNcclCommunicator``.
+        allocator: Why the rank's allocator cannot back an NCCL receive.
+    """
+
+    pynccl: str | None
+    allocator: str | None
+
+
+def local_startup_reasons(role: str) -> StartupReasons:
+    """What this process reports to the startup preflight (no collective)."""
+    return StartupReasons(
+        pynccl=pynccl_unavailable_reason(),
+        allocator=allocator_unavailable_reason(role),
+    )
+
+
+def gather_startup_reasons(
+    group: dist.ProcessGroup, layout: TransportLayout
+) -> list[StartupReasons]:
+    """Collective (gloo): every transport rank's ``StartupReasons``."""
+    role, _ = layout.order[group.rank()]
+    reasons = [StartupReasons(None, None)] * group.size()
+    dist.all_gather_object(reasons, local_startup_reasons(role), group=group)
+    return reasons
+
+
+def check_startup_everywhere(
+    reasons: Sequence[StartupReasons], layout: TransportLayout
+) -> None:
+    """Raise if any transport rank cannot run the transport.
+
+    ``reasons`` holds every transport rank's ``StartupReasons``. Every rank
+    checks the same list, so all fail together and name the ranks that would
+    otherwise block them: a rank without PyNCCL never joins
+    ``ncclCommInitRank``, and an FFN rank that receives into an expandable
+    segment hangs on its first exchange with no error.
+    """
+    without_pynccl = [
+        f"{role} rank {role_rank}: {record.pynccl}"
+        for (role, role_rank), record in zip(layout.order, reasons, strict=True)
+        if record.pynccl is not None
     ]
-    if failed:
+    if without_pynccl:
         raise RuntimeError(
             "DeepEP M2N transport 'nccl' needs PyNCCL on every rank; "
-            + "; ".join(failed)
+            + "; ".join(without_pynccl)
         )
-
-
-def gather_pynccl_reasons(group: dist.ProcessGroup) -> list[str | None]:
-    """Collective (gloo): every rank's ``pynccl_unavailable_reason``."""
-    reasons: list[str | None] = [None] * group.size()
-    dist.all_gather_object(reasons, pynccl_unavailable_reason(), group=group)
-    return reasons
+    with_expandable_segments = [
+        f"{role} rank {role_rank}: {record.allocator}"
+        for (role, role_rank), record in zip(layout.order, reasons, strict=True)
+        if record.allocator is not None
+    ]
+    if with_expandable_segments:
+        raise RuntimeError(
+            "DeepEP M2N transport 'nccl' cannot run with "
+            f"{UNSUPPORTED_ALLOCATOR_SETTING} on an FFN rank; unset it there: "
+            + "; ".join(with_expandable_segments)
+        )
 
 
 def new_communicator(
@@ -159,7 +228,7 @@ def new_communicator(
     """Collective: an NCCL communicator over ``group``'s ranks, in its order.
 
     Group rank 0 mints the NCCL id and broadcasts it over ``group`` (gloo).
-    Call ``check_pynccl_everywhere`` first: a rank without PyNCCL would
+    Call ``check_startup_everywhere`` first: a rank without PyNCCL would
     otherwise leave its peers in ``ncclCommInitRank``.
     """
     rank = group.rank()
@@ -467,7 +536,7 @@ class NcclTransport(M2NTransport):
         if not context.token_major:
             raise RuntimeError("the NCCL transport receives token-major rows only")
         layout = context.transport_layout
-        check_pynccl_everywhere(gather_pynccl_reasons(context.group), layout)
+        check_startup_everywhere(gather_startup_reasons(context.group, layout), layout)
         role, role_rank = layout.order[context.group.rank()]
         device = torch.device("cuda", torch.cuda.current_device())
         lanes: list[NcclLane] = []

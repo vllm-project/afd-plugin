@@ -6,7 +6,8 @@
 # (transport: nccl; no DeepEP or afdEP-comm, SM80 or newer such as 4x L4),
 # 2A2F FULL_DECODE_ONLY CUDA graphs: FFN DP2 x TP1 on the standalone FFN
 # service (FFN_LAUNCH=faas) and Attention DP2 x TP1.
-# Do not set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on the FFN.
+# expandable_segments:True on the FFN is rejected at startup (the pages of a
+# receive buffer move under the transfer that holds its address).
 # Settings and running in a pod: recipe/gpu/common/README.md
 # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
 
