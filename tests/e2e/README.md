@@ -5,8 +5,8 @@ MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 91
 single-deployment definitions (70 CUDA: 27 V2-Lite, 19 Qwen3 MoE, 9 Qwen3.6
 MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
-entries use model-local Case builders; CI selects 18 existing node IDs across
-ready/merge (8) and weekly (10) gates, while the DSV4.1 watch is a
+entries use model-local Case builders; CI selects 19 existing node IDs across
+ready/merge (8) and weekly (11) gates, while the DSV4.1 watch is a
 manual/periodic gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at

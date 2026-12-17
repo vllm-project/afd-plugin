@@ -82,7 +82,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-91 existing definitions: 70 CUDA and 21 NPU. Stable node IDs and the 18
+91 existing definitions: 70 CUDA and 21 NPU. Stable node IDs and the 19
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -279,8 +279,8 @@ collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
 cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
 five each. The DeepEP M2N NCCL-transport entries add four GPU-only cases for
-DeepSeek and three for Qwen3 MoE. Unfiltered DeepSeek module collection includes its ten DeepEP and
-FFN service IDs even on NPU; NPU runs select the P2P entry or
+DeepSeek and three for Qwen3 MoE. Unfiltered DeepSeek module collection includes its fourteen DeepEP,
+FFN service and NCCL-transport IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the eight-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
