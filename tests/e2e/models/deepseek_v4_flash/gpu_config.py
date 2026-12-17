@@ -22,6 +22,34 @@ DSV4_GPU_HASH_WINDOWS = tuple(
     f"concurrent-{index + 1}" for index in range(DSV4_GPU_CONCURRENT_ROUNDS)
 )
 DSV4_GPU_ANSWER_REPETITIONS = 8
+# DeepEP M2N: Attention routes every layer (the Hash layers by token ID) and
+# runs the shared experts; the standalone FFN service runs the MXFP4 routed
+# experts, with their SwiGLU clamp, on vLLM's Marlin kernel.
+DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-eager-2a2f"
+DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-graph-2a2f"
+DSV4_GPU_DEEPEP_M2N_SCENARIOS = (
+    DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO,
+    DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO,
+)
+DSV4_GPU_FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
+DSV4_GPU_DEEPEP_M2N_FFN_ARGS = ("--moe-backend", "marlin")
+# Native control of the DeepEP M2N cases, which compare their token logprobs
+# with it. DP4/EP4 puts a quarter of the routed experts on each GPU; the
+# DP2/EP2 controls below hold about 77 GiB of weights per GPU.
+DSV4_GPU_NATIVE_REFERENCE_SCENARIO = "baseline-dsv4-flash-eager-dp4"
+# The control runs the FFN's experts kernel; `auto` varies by GPU and packages.
+DSV4_GPU_NATIVE_REFERENCE_ARGS = DSV4_GPU_DEEPEP_M2N_FFN_ARGS
+DSV4_GPU_TOP_LOGPROBS = 20
+# Limits against the native control over those candidates: the smallest share
+# of the control's candidates that a case must list too, and the largest mean
+# logprob gap over the shared ones. Set on H100 from five native runs and
+# eleven correct AFD runs: native against native shares 0.86 to 0.89 at 0.58
+# to 0.68 apart, AFD against native 0.86 to 0.90 at 0.55 to 0.72. One Hash
+# layer routed with another token's routes shares 0.82 at 1.2 apart; all
+# three, or top-k weights without the routed scale, share 0.76 or less at 2.2
+# or more apart.
+DSV4_GPU_CANDIDATE_OVERLAP = 0.84
+DSV4_GPU_LOGPROB_TOLERANCE = 1.0
 
 # (native baseline, full-decode graph, DBO, Attention ranks, FFN ranks).
 # Native DP2/TP1/EP2 matches the per-role parallelism of AFD 2A2F.
@@ -59,11 +87,38 @@ DSV4_GPU_SCENARIO_SETTINGS = MappingProxyType(
             DSV4_GPU_ROLE_RANKS,
             DSV4_GPU_ROLE_RANKS,
         ),
+        DSV4_GPU_NATIVE_REFERENCE_SCENARIO: (
+            True,
+            False,
+            False,
+            DSV4_GPU_DEVICE_COUNT,
+            0,
+        ),
+        DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO: (
+            False,
+            False,
+            False,
+            DSV4_GPU_ROLE_RANKS,
+            DSV4_GPU_ROLE_RANKS,
+        ),
+        DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO: (
+            False,
+            True,
+            False,
+            DSV4_GPU_ROLE_RANKS,
+            DSV4_GPU_ROLE_RANKS,
+        ),
     }
 )
 DSV4_GPU_SCENARIOS = tuple(DSV4_GPU_SCENARIO_SETTINGS)
+DSV4_GPU_LOGPROB_SCENARIOS = (
+    DSV4_GPU_NATIVE_REFERENCE_SCENARIO,
+    *DSV4_GPU_DEEPEP_M2N_SCENARIOS,
+)
 DSV4_GPU_BASIC_SCENARIOS = tuple(
-    name for name, settings in DSV4_GPU_SCENARIO_SETTINGS.items() if not settings[2]
+    name
+    for name, settings in DSV4_GPU_SCENARIO_SETTINGS.items()
+    if not settings[2] and name not in DSV4_GPU_LOGPROB_SCENARIOS
 )
 DSV4_GPU_DBO_SCENARIOS = tuple(
     name for name, settings in DSV4_GPU_SCENARIO_SETTINGS.items() if settings[2]

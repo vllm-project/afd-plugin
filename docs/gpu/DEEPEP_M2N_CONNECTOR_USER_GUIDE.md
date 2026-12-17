@@ -37,9 +37,10 @@ Supported models:
 - DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the
   gate, including the hash layers' routing by token ID, and the shared
   experts. On the FFN, set `--moe-backend marlin`, which runs V4-Flash's MXFP4
-  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which has
-  not been run with DeepSeek-V4). Attention warms up for minutes, so raise
-  `afd_process_group_timeout_s`. No recipe or E2E case runs it yet.
+  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which no
+  E2E case runs). Attention warms up for minutes, so raise
+  `afd_process_group_timeout_s`. See the
+  [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
