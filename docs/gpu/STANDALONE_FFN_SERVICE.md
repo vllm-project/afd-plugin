@@ -12,7 +12,7 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights, or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend humming` or `marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
@@ -33,6 +33,7 @@ Routing, shared experts and dense layers run on Attention.
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
+| `GlmMoeDsaForCausalLM` (GLM-5.x, service only; not GPU-validated on the service) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
 Qwen3.5/3.6 F holds the gate and shared expert of vLLM's native block but never
 runs them (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
