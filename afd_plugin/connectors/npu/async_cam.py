@@ -59,6 +59,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
     AFDAsyncTransferState,
     _validate_topk_payload,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.megaffn_cores import MegaFFNCoreConfig
 from afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session import (
     RegisteredBufferSession,
 )
@@ -100,6 +101,7 @@ class MegaFFNServiceBinding:
     num_topk: int
     recv_rank: int
     device: torch.device
+    aic_num: int | None = None
 
 
 AFD_ASYNC_CAM_GROUP_NAME = "afd_async_cam"
@@ -114,6 +116,7 @@ _CAM_V2_OPTIONS: Final = (
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "dynamicQuant",
+        "megaffn_core_config",
         "ffn_mega_moe",
         ATTN_RANKS_PER_DP_CONFIG_KEY,
         "hccl_buffer_size",
@@ -193,6 +196,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     pa_comm_round_tokens: int = PA_ROUND_LIMIT
     attention_topology: str = "mixed"
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
+    megaffn_core_config: MegaFFNCoreConfig | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> AFDAsyncExtraInfo:
@@ -217,6 +221,11 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 raw.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
             ),
             dynamic_quant=cam_dynamic_quant(raw),
+            megaffn_core_config=(
+                MegaFFNCoreConfig.from_mapping(raw["megaffn_core_config"])
+                if "megaffn_core_config" in raw
+                else None
+            ),
             attn_ranks_per_dp=coerce_extra_positive_int(
                 raw.get(ATTN_RANKS_PER_DP_CONFIG_KEY, 1),
                 field_name=ATTN_RANKS_PER_DP_CONFIG_KEY,
@@ -259,6 +268,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             "dynamicQuant": self.dynamic_quant,
             ATTN_RANKS_PER_DP_CONFIG_KEY: self.attn_ranks_per_dp,
         }
+        if self.megaffn_core_config is not None:
+            result["megaffn_core_config"] = self.megaffn_core_config.to_mapping()
         if self.ffn_mega_moe:
             result["ffn_mega_moe"] = True
         if self.registration_timeout_s != DEFAULT_REGISTRATION_TIMEOUT_S:
@@ -376,6 +387,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     def _create_session(
         self, backend: CAMBackend, extra_info: AFDAsyncExtraInfo
     ) -> PushCAMSession | PullCAMSession | RegisteredBufferSession:
+        if extra_info.megaffn_core_config is not None and (
+            self.afd_config.ffn_compute_backend != "mega_ffn"
+            or backend is not CAMBackend.REGISTERED_BUFFER
+            or extra_info.cam_v2_pd_role is not None
+        ):
+            raise ValueError(
+                "megaffn_core_config requires registered Async CAM MegaFFN"
+            )
         if extra_info.cam_v2_pd_role is not None:
             if (
                 backend is not CAMBackend.REGISTERED_BUFFER
@@ -411,6 +430,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 cam_receive_capacity(),
                 megaffn=self.afd_config.ffn_compute_backend == "mega_ffn",
                 draft_layout=self.linear_draft_layout(),
+                core_config=extra_info.megaffn_core_config,
             )
         if backend is CAMBackend.PULL:
             return PullCAMSession(
@@ -549,6 +569,18 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.graph_startup.initialize(store, signature)
         else:
             self.graph_startup.initialize(store, signature)
+        # This store callback runs before ProcessGroupHCCL construction.
+        # Do not let the peer enter HCCL if local resource admission fails.
+        if (
+            isinstance(self._session, RegisteredBufferSession)
+            and self._session.core_config
+        ):
+            try:
+                self._session.resolve_cores(self.local_rank)
+                self.graph_startup.phase("megaffn-cores")
+            except Exception as exc:
+                self.graph_startup.fail(exc)
+                raise
         if self.graph_startup.mode == "full":
             try:
                 if self.max_num_batched_tokens // self.tp_size > CAM_MAX_SOURCE_ROWS:

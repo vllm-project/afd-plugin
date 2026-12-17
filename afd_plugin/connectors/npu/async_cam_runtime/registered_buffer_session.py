@@ -29,6 +29,11 @@ from afd_plugin.connectors.npu.async_cam_runtime.io_log import (
     cam_logger,
     log_cam_op_values,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.megaffn_cores import (
+    DEFAULT_COMMUNICATION_AIVS,
+    DeviceCores,
+    MegaFFNCoreConfig,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
     COMPLETE,
@@ -151,6 +156,7 @@ class RegisteredBufferSession(CAMSession):
         backend_rows: int,
         *,
         megaffn: bool = False,
+        core_config: MegaFFNCoreConfig | None = None,
         draft_layout: tuple[int, int, int] | None = None,
     ):
         self.startup, self.topology = startup, topology
@@ -176,6 +182,18 @@ class RegisteredBufferSession(CAMSession):
         if self.window < 1:
             raise ValueError("AFD_ASYNC receive capacity cannot fit one row per source")
         self.megaffn = megaffn
+        # Keep the legacy layout for draft and multi-rank deployments.
+        managed = (
+            megaffn
+            and draft_layout is None
+            and topology.attn_size == topology.ffn_size == 1
+        )
+        if core_config is not None and not managed:
+            raise ValueError(
+                "megaffn_core_config requires single-window 1A1F without draft"
+            )
+        self.core_config = (core_config or MegaFFNCoreConfig()) if managed else None
+        self.aic_num: int | None = None
         self.service_leased = False
         self.backend_rows = backend_rows
         self.owner: AFDBuffer | None = None
@@ -193,6 +211,42 @@ class RegisteredBufferSession(CAMSession):
     def topk_dtype(self) -> torch.dtype:
         return torch.int64
 
+    @property
+    def communication_aivs(self) -> int:
+        if self.core_config is not None:
+            return self.core_config.communication_aiv_num
+        return DEFAULT_COMMUNICATION_AIVS if self.megaffn else _AIV_CORES
+
+    def resolve_cores(self, device: int) -> None:
+        assert self.core_config is not None
+        caps = DeviceCores.query(device)
+        width = self.communication_aivs
+        t = self.topology
+        if t.world_rank < t.attn_size:
+            if 2 * width > caps.aiv:
+                raise ValueError(
+                    f"DispatchSend and CombineRecv need {2 * width} AIVs, "
+                    f"available {caps.aiv}"
+                )
+        else:
+            from blockrt.models.mega_ffn.cam_service import resolve_aic_budget
+
+            self.aic_num = resolve_aic_budget(
+                width,
+                self.core_config.aic_num,
+                aic=caps.aic,
+                aiv=caps.aiv,
+                aicpu=caps.aicpu,
+            )
+        cam_logger.info(
+            "CAM cores role=%s available=%s mode=%s requested_aivs=%d aic_num=%s",
+            t.role,
+            caps,
+            self.core_config.mode,
+            width,
+            self.aic_num,
+        )
+
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
         from afd_plugin import __version__
 
@@ -203,6 +257,8 @@ class RegisteredBufferSession(CAMSession):
             self.backend_rows,
             hccl_mib,
             int(self.megaffn),
+            # Only transport geometry crosses ranks. The block budget is local to F.
+            *((self.communication_aivs,) if self.core_config else ()),
             *(self.draft_layout or ()),
         )
 
@@ -319,7 +375,7 @@ class RegisteredBufferSession(CAMSession):
             t.expert_per_rank * t.ffn_size,
             self.capacity,
             False,
-            8 if self.megaffn else _AIV_CORES,
+            self.communication_aivs,
             _TIMEOUT_SECONDS,
             _TIMEOUT_SECONDS,
             torch.npu.mem_get_info(self.device)[0],
@@ -355,6 +411,14 @@ class RegisteredBufferSession(CAMSession):
                 o.compileFFNSchedulerOnly()
                 o.compileComputeReadyOnly()
         self.cfg = o.camConfig()
+        if self.core_config is not None:
+            actual = self.cfg["num_vec_cores"]
+            if actual != self.communication_aivs:
+                raise RuntimeError(
+                    f"AFDBuffer AIV mismatch requested={self.communication_aivs} "
+                    f"actual={actual}"
+                )
+            cam_logger.info("CAM role=%s registered_aivs=%d", t.role, actual)
         cam_logger.info(
             "AFD_ASYNC AFD registered buffers: role=%s world_rank=%d schema=%s "
             "lane_rows=%d layers=%d",
@@ -411,7 +475,12 @@ class RegisteredBufferSession(CAMSession):
         )
         self.service_leased = True
         return MegaFFNServiceBinding(
-            owner, self.group, self.topk, self.topology.role_rank, self.device
+            owner,
+            self.group,
+            self.topk,
+            self.topology.role_rank,
+            self.device,
+            self.aic_num,
         )
 
     def release_megaffn_service(self):

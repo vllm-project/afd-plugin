@@ -2334,3 +2334,59 @@ def test_cam_v2_mxfp8_collective_contract(cam_v2_session):
 def test_cam_v2_rejects_windows_outside_supported_range(cam_v2_session, windows):
     with pytest.raises(ValueError, match="between 1 and 3"):
         cam_v2_session(windows=windows)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"mode": "auto"},
+        {"mode": "auto", "communication_aiv_num": 16},
+        {"mode": "manual", "aic_num": 9},
+    ],
+)
+def test_megaffn_core_config_roundtrip(modules, config):
+    _, connector, _ = modules
+    parse = connector.AFDAsyncExtraInfo.from_mapping
+    assert "megaffn_core_config" not in parse({}).to_mapping()
+    parsed = parse({"megaffn_core_config": config})
+    assert parse(parsed.to_mapping()) == parsed
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        {"mode": "invalid"},
+        {"mode": "manual"},
+        {"aic_num": 9},
+        {"mode": "manual", "aic_num": True},
+        {"mode": "manual", "aic_num": -1},
+        {"communication_aiv_num": 3},
+        {"communication_aiv_num": 66},
+        {"communication_aiv_num": False},
+        {"communication_aiv_num": 0},
+        {"communication_aiv_num": "8"},
+        {"partition": [1, 27]},
+    ],
+)
+def test_invalid_megaffn_core_config(modules, config):
+    _, connector, _ = modules
+    with pytest.raises(ValueError):
+        connector.AFDAsyncExtraInfo.from_mapping({"megaffn_core_config": config})
+
+
+def test_megaffn_forwards_local_budget_once(service_runner):
+    from dataclasses import replace
+
+    runner, connector, service, _ = service_runner
+    binding = connector.prepare_megaffn_service(
+        layer_ids=(0, 1, 2), local_experts=2, device=runner.device
+    )
+    connector.prepare_megaffn_service = Mock(return_value=replace(binding, aic_num=9))
+    service.build_graph = Mock(wraps=service.build_graph)
+    runner.initialize_afd_connector()
+    service.build_graph.assert_called_once()
+    args = service.build_graph.call_args.kwargs
+    assert args["aic_num"] == 9
+    assert args["owner"] is binding.owner
+    assert "aic_num" not in args["model_config"]

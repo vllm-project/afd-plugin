@@ -254,7 +254,7 @@ def test_binding_retains_allocation_and_blocks_close(monkeypatch, registered_run
     owner.destroy = Mock()
     session.owner = owner
     binding = session.prepare_megaffn_service((0, 2), 2, session.device)
-    assert len(binding) == 5  # owner, group, topk, rank, device; no internal config
+    assert binding[1:] == ("group", 2, 0, session.device, None)
     assert binding[0].allocation is owner
     assert binding[0].recv_x is owner.recv_x
     assert binding[0].combine_x is owner.combine_x
@@ -302,7 +302,7 @@ def test_registered_geometry_can_admit_a_whole_skewed_source(registered_runtime,
     _, runtime = registered_runtime
     session = runtime.RegisteredBufferSession(
         None,
-        SimpleNamespace(attn_size=attn, expert_per_rank=32),
+        SimpleNamespace(attn_size=attn, ffn_size=1, expert_per_rank=32),
         64,
         2,
         32,
@@ -395,3 +395,64 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
             else:
                 with pytest.raises(ValueError, match="one source token"):
                     runtime.megaffn_source_window(capacity, topk, experts, physical)
+
+
+def test_registered_core_width_and_signature(registered_runtime, monkeypatch):
+    _, runtime = registered_runtime
+    topology = SimpleNamespace(
+        attn_size=1, ffn_size=1, expert_per_rank=2, world_rank=0, role="attention"
+    )
+
+    def session(config=None, mega=True):
+        return runtime.RegisteredBufferSession(
+            None, topology, 64, 2, 32, 1, 128, megaffn=mega, core_config=config
+        )
+
+    cfg = runtime.MegaFFNCoreConfig
+    default = session()
+    assert default.communication_aivs == 8
+    assert session(mega=False).communication_aivs == 32
+    signature = default.allocation_signature("256")
+    assert session(cfg("manual", 8, 9)).allocation_signature("256") == signature
+    assert session(cfg("auto", 16)).allocation_signature("256") != signature
+    caps = runtime.DeviceCores(12, 24, 2)
+    monkeypatch.setattr(runtime.DeviceCores, "query", lambda device: caps)
+    default.resolve_cores(0)
+    assert default.aic_num is None
+    with pytest.raises(ValueError, match="CombineRecv"):
+        session(cfg("auto", 16)).resolve_cores(0)
+
+
+def test_megaffn_device_limit_intersection(registered_runtime, monkeypatch):
+    torch, runtime = registered_runtime
+    import ctypes
+
+    # Provide different caps at each scope and a 64-bit stream handle.
+    stream = 1 << 36
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda _: SimpleNamespace(npu_stream=stream)),
+        raising=False,
+    )
+
+    def respond(values):
+        def query(*args):
+            if isinstance(args[0], ctypes.c_void_p):
+                assert args[0].value == stream
+            args[-1]._obj.value = values[args[-2]]
+            return 0
+
+        return query
+
+    lib = SimpleNamespace(
+        aclrtGetDeviceInfo=respond({1: 3, 102: 24, 201: 48}),
+        aclrtGetDeviceResLimit=respond([20, 44]),
+        aclrtGetResInCurrentThread=respond([18, 40]),
+        aclrtGetStreamResLimit=respond([19, 34]),
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: lib)
+    assert runtime.DeviceCores.query(0) == runtime.DeviceCores(18, 34, 3)
+    lib.aclrtGetResInCurrentThread = lambda *_: 1
+    with pytest.raises(RuntimeError, match="aclrtGetResInCurrentThread"):
+        runtime.DeviceCores.query(0)
