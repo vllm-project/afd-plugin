@@ -33,7 +33,9 @@ ATTN_SHUTDOWN_TIMEOUT_S=10
 # flags in DP, and in NODES and NODE_RANK the role's pod count and this pod's
 # index among them. A role spread over pods is led by its first pod; the
 # others run headless from their start rank (the leader must omit it, or vLLM
-# selects hybrid load balancing and rejects the headless peers).
+# selects hybrid load balancing and rejects the headless peers). Headless pods
+# serve no API, and vLLM rejects --api-server-count > 0 with --headless, so they
+# get 0 (after SERVE_ARGS, so it overrides a recipe's --api-server-count 1).
 role_dp() {
     local tp=$1 host=$2 port=$3 i pods=0 start=0 lead=-1 before=0
     shift 3
@@ -50,7 +52,8 @@ role_dp() {
     DP=(--tensor-parallel-size "$tp" --data-parallel-size $((TOTAL / tp)))
     ((pods > 1)) && DP+=(--data-parallel-size-local $((n[K] / tp))
         --data-parallel-address "$host" --data-parallel-rpc-port "$port")
-    ((pods > 1 && K != lead)) && DP+=(--headless --data-parallel-start-rank $((start / tp)))
+    ((pods > 1 && K != lead)) && DP+=(--headless --data-parallel-start-rank $((start / tp))
+        --api-server-count 0)
     return 0
 }
 
@@ -64,15 +67,18 @@ JSON
 }
 
 # service_flags <flag>... -> FLAGS: the flags without Attention's request
-# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len). The FFN
-# service plans every step and graph capture from Attention's control
-# payloads, so, as in the E2E harness (tests/e2e/deployment.py), it gets none.
+# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len) and
+# without --api-server-count. The FFN service plans every step and graph
+# capture from Attention's control payloads, so, as in the E2E harness
+# (tests/e2e/deployment.py), it gets none, and it runs no API server (its
+# engine parser rejects the front-end flag).
 service_flags() {
     FLAGS=()
     while (($#)); do
         case $1 in
-            --max-num-seqs|--max-num-batched-tokens|--max-model-len) shift ;;  # and its value
-            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*) ;;
+            --max-num-seqs|--max-num-batched-tokens|--max-model-len|--api-server-count)
+                shift ;;  # and its value
+            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*|--api-server-count=*) ;;
             *) FLAGS+=("$1") ;;
         esac
         (($#)) && shift
