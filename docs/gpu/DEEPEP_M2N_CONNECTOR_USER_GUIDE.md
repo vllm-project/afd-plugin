@@ -41,6 +41,10 @@ Supported models:
   E2E case runs). Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. See the
   [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
+- Gemma 4 MoE (`Gemma4ForCausalLM`, through
+  `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
+  at Attention TP1 and without DBO. Attention runs the dense MLP and the
+  router of every layer.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -439,7 +443,8 @@ for Qwen3-30B-A3B-FP8 (FP8 payload), the FFN side
 can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
 constructs no vLLM Worker; see the
-[standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
+[standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md). Text-only
+Gemma 4 26B-A4B is validated with the FFN on that service only.
 
 For prefill/decode disaggregation (2P1A1F, with the FFN on the service), see
 the DeepSeek-V2-Lite
@@ -466,7 +471,8 @@ the DeepSeek-V2-Lite
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
   service. The `afd-deepep-m2n-nccl-*` cases of Qwen3 MoE and
   DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
-  DeepSeek-V2-Lite ones fit 4x L4.
+  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
+  on the standalone FFN service only.
 - CI: ready runs the DeepSeek-V2-Lite `afd-deepep-m2n-nccl-graph-dbo-2a2f`
   case on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
   H100, and the `nccl` device tests and DeepSeek-V2-Lite graph case on L4.
@@ -475,8 +481,9 @@ the DeepSeek-V2-Lite
 
 All transports:
 
-- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only Gemma 4 MoE at
+  Attention TP1 without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

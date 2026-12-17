@@ -10,6 +10,7 @@ runs ``vllm serve``.
 
 from __future__ import annotations
 
+import shlex
 import shutil
 from pathlib import Path
 
@@ -36,7 +37,9 @@ def launcher_recipes(*patterns: str) -> list[Path]:
 BF16_M2N_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_30b_a3b/{STAGE}/*.sh",
     f"DeepEPM2NAFDConnector/deepseek_v2_lite/{STAGE}/*.sh",
+    f"DeepEPM2NAFDConnector/gemma4_26b_a4b/{STAGE}/*.sh",
 )
+GEMMA4_RECIPES = [r for r in BF16_M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b"]
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
@@ -60,8 +63,9 @@ def recipe_id(recipe: Path) -> str:
 
 
 def test_recipe_sets_are_found() -> None:
-    assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 8
+    assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 10
     assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
+    assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
 
 
@@ -120,6 +124,21 @@ def test_nccl_recipe_still_takes_a_worker_launch() -> None:
 
     assert ffn.startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
     assert '"connector_extra_config": {"transport": "nccl"}' in ffn
+
+
+@pytest.mark.parametrize("recipe", GEMMA4_RECIPES, ids=recipe_id)
+def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
+    """The checkpoint names Gemma 4's multimodal class, so both roles, the FFN
+    service included, take the text-model override. Attention runs Triton
+    attention: vLLM 0.34's default FA4 corrupts Gemma 4's output on H100."""
+    pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
+
+    for args in pod.values():
+        assert args[args.index("--hf-overrides") + 1] == (
+            '{"architectures": ["Gemma4ForCausalLM"]}'
+        )
+    attention = pod["attn.log"]
+    assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
 
 
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)

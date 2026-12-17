@@ -132,6 +132,12 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
             "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
             "AFDDSparkDeepseekV4ForCausalLM"
         ),
+        "AFDGemma4ForCausalLM": (
+            "afd_plugin.model_executor.models.gemma4:AFDGemma4ForCausalLM"
+        ),
+        "AFDGemma4RoutedExperts": (
+            "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
+        ),
         "AFDQwen3MoeForCausalLM": (
             "afd_plugin.model_executor.models.qwen3_moe:AFDQwen3MoeForCausalLM"
         ),
