@@ -273,6 +273,12 @@ class NcclReceiveResult:
     handle: NcclHandle
 
 
+def _capturing() -> bool:
+    """Whether the current CUDA stream is capturing a graph (``False``
+    without CUDA)."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 def _padded(tensor: torch.Tensor, rows: int, fill: float) -> torch.Tensor:
     """``tensor`` with ``fill`` rows appended up to ``rows``, contiguous (no
     copy when it already is and has them)."""
@@ -341,7 +347,18 @@ class NcclLane:
 
     def use_token_counts(self, tokens_per_attention_rank: tuple[int, ...]) -> None:
         """``TokenCountsLane``: size the next dispatch and its combine by
-        these counts instead of the bucket."""
+        these counts instead of the bucket.
+
+        Eager stages only. A CUDA graph keeps the transfer sizes it was
+        captured with, while the peers size each replay from the stage plan,
+        so counts handed during a capture would mismatch every replay that
+        follows (NCCL checks no sizes and waits with no timeout).
+        """
+        if _capturing():
+            raise RuntimeError(
+                "eager token counts during a CUDA-graph capture: a captured "
+                "exchange keeps its capture-time sizes on every replay"
+            )
         if len(tokens_per_attention_rank) != len(self._attention_peers):
             raise ValueError(
                 f"{len(tokens_per_attention_rank)} token counts for "

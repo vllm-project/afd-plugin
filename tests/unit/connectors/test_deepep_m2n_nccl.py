@@ -187,6 +187,24 @@ def test_token_counts_size_only_the_next_exchange():
     assert rows[::3] == [2, 8]
 
 
+def test_token_counts_are_refused_during_a_cuda_graph_capture(monkeypatch):
+    """Purpose: handing eager token counts while a CUDA graph is capturing
+    should raise and leave the lane unchanged, so the captured exchange keeps
+    the bucket its peers replay with instead of capture-time counts."""
+    ffn, attention, network = _lanes(1, 1)
+    monkeypatch.setattr(nccl.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(nccl.torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    for lane in ffn + attention:
+        with pytest.raises(RuntimeError, match="during a CUDA-graph capture"):
+            lane.use_token_counts((2,))
+
+    monkeypatch.setattr(nccl.torch.cuda, "is_current_stream_capturing", lambda: False)
+    attention[0].source_dispatch(*_inputs(2, 0)[:3], bucket=8)
+    ffn[0].worker_receive(bucket=8)
+    assert [rows for src, _, rows in network.sent if src == 1][0] == 8
+
+
 def test_eager_stage_with_no_tokens_moves_nothing():
     """Purpose: an eager stage with no tokens on any rank should issue no
     transfer, and Attention should collect ``[0, hidden]``."""

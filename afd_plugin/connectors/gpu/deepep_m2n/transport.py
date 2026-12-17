@@ -191,7 +191,11 @@ class TokenCountsLane(Protocol):
     """
 
     def use_token_counts(self, tokens_per_attention_rank: tuple[int, ...]) -> None:
-        """Size the next dispatch and its combine by these counts."""
+        """Size the next dispatch and its combine by these counts.
+
+        Raises ``RuntimeError`` during a CUDA-graph capture, whose exchanges
+        keep their capture-time sizes on every replay.
+        """
         ...
 
 
