@@ -43,6 +43,7 @@ from afd_plugin.connectors import (
     AFDRoutedExpertsConnector,
 )
 from afd_plugin.forward_context import use_afd_metadata_provider
+from afd_plugin.model_executor.models.model_utils import has_v41_dspark_drafter
 from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
     _resolve_world_ranks,
@@ -488,7 +489,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # Delegation exception: native loading and model injection remain in super;
     # only the AFD connector handshake follows native loading.
     # Removal plan: remove when native loading supports connector lifecycle hooks
-    # and vLLM builds a drafter's experts with the drafter's own parallelism.
+    # and vLLM can load a drafter without the target's expert parallelism.
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -497,15 +498,8 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
         **kwargs,
     ) -> None:
         # ### PATCH START: load a DeepSeek-V4.1 DSpark drafter on Attention alone.
-        speculative_config = self.speculative_config
         drafter: AbstractContextManager[None] = nullcontext()
-        if (
-            speculative_config is not None
-            and speculative_config.use_dspark()
-            # vLLM's architecture for V4.1's own drafter.
-            and "DSparkV41DraftModel"
-            in (speculative_config.draft_model_config.hf_config.architectures or ())
-        ):
+        if has_v41_dspark_drafter(self.speculative_config):
             # GPU-only speculator import must not extend the shared NPU boundary.
             from afd_plugin.compat.patches.gpu_deepseek_v41_dspark import (
                 use_v41_dspark_drafter,

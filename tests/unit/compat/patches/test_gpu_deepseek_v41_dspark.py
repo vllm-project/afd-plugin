@@ -30,7 +30,9 @@ from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 # deepseek-ai/DeepSeek-V4.1-Flash: the drafter's model config reports the
 # target's 384 routed experts; each drafter stage has its own 128 (ids 0-127).
 TARGET_EXPERTS = 384
-DRAFTER_EXPERT = 100
+DRAFTER_EXPERTS = 128
+# In rank 0's half of either count, so rank 1's filter skips it.
+DRAFTER_EXPERT = 10
 
 
 @pytest.fixture
@@ -48,25 +50,35 @@ def attention_rank_1(monkeypatch: pytest.MonkeyPatch):
     return config
 
 
-def _expert_ids_the_loader_keeps() -> set[int] | None:
+def _expert_ids_the_loader_keeps(
+    counted_experts: int = TARGET_EXPERTS,
+) -> set[int] | None:
     """The experts vLLM's weight loader reads for the drafter (None: all)."""
     loader = DefaultModelLoader(LoadConfig())
     loader._init_ep_weight_filter(
         nn.Module(),
-        SimpleNamespace(is_moe=True, get_num_experts=lambda: TARGET_EXPERTS),
+        SimpleNamespace(is_moe=True, get_num_experts=lambda: counted_experts),
     )
     return loader.local_expert_ids
 
 
-def test_target_config_filters_out_the_drafters_experts(attention_rank_1):
-    """Under the target's config, vLLM's loader keeps rank 1's share of 384
-    experts, which holds none of the drafter's.
+@pytest.mark.parametrize(
+    "counted_experts",
+    [TARGET_EXPERTS, DRAFTER_EXPERTS],
+    ids=["target-count", "drafter-count"],
+)
+def test_ep_weight_filter_skips_experts_the_whole_drafter_needs(
+    attention_rank_1, counted_experts
+):
+    """With the EP weight filter on, vLLM's loader keeps only rank 1's share of
+    the experts it counts: the target's 384 in vLLM 0.34, or the drafter's own
+    128 with the open fixes vllm#66045 and vllm#72728.
 
-    Why: this is the upstream behavior the patch works around; once vLLM sizes
-    a drafter's filter by the drafter, the patch can go.
+    Why: this is the upstream behavior the patch works around. Counting the
+    drafter's experts does not end it, because the rank holds all of them.
     """
     with set_current_vllm_config(attention_rank_1):
-        kept = _expert_ids_the_loader_keeps()
+        kept = _expert_ids_the_loader_keeps(counted_experts)
 
     assert kept is not None
     assert DRAFTER_EXPERT not in kept

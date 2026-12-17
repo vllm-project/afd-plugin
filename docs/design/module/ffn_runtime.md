@@ -184,16 +184,16 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
-  DeepSeek-V2 and Gemma 4 use the shared `AFDFFNExpertsModel` FFN-only shell
-  (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts` and
-  `AFDGemma4RoutedExperts`) for both standalone `ffn_faas` and the DeepEP M2N
-  `AFDFFNWorker` path. Each shell builds only the MoE layers' native sparse
-  blocks at `model.layers.<i>.mlp` (Gemma 4: only the experts, at
+  DeepSeek-V2, DeepSeek-V4.1 and Gemma 4 use the shared `AFDFFNExpertsModel`
+  FFN-only shell (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts`,
+  `AFDDeepseekV41RoutedExperts` and `AFDGemma4RoutedExperts`) for both standalone
+  `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell builds only the
+  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (only the experts
+  for DeepSeek-V4.1, at `model.layers.<i>.ffn.experts`, and for Gemma 4, at
   `model.layers.<i>.experts`). It leaves dense layers empty, omits shared
   experts, embedding, final norm and LM head, and loads through vLLM's
-  `DefaultModelLoader`, so the EP
-  weight filter, FusedMoE expert loading, and strict loaded-weights check run
-  unchanged. Qwen3.5/3.6 has no shell, so F loads
+  `DefaultModelLoader`, so the EP weight filter, FusedMoE expert loading, and
+  strict loaded-weights check run unchanged. Qwen3.5/3.6 has no shell, so F loads
   `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
   native MoE block and no embedding, norms or LM head.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the

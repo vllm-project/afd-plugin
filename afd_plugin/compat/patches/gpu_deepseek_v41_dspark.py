@@ -38,8 +38,11 @@ from afd_plugin.model_executor.models.deepseek_v41 import use_local_drafter_expe
 # Upstream: vllm/v1/worker/gpu/spec_decode/dspark/speculator.py,
 # DSparkSpeculator.load_draft_model; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 # (vLLM 0.34.0).
-# Removal plan: remove when vLLM sizes a drafter's experts and weight filter
-# by the drafter's own expert count and parallel settings.
+# Removal plan: remove both parts together, once vLLM can load a drafter
+# without the target's expert parallelism; nothing upstream offers that yet.
+# vllm#70841 reports the filter's wrong expert count, but its open fixes
+# (vllm#66045, vllm#72728) would still keep only this rank's share of the
+# drafter's experts, so the filter stays off here after they land.
 def _load_draft_model(
     self,
     target_model: torch.nn.Module,

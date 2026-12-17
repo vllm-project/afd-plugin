@@ -42,7 +42,9 @@ from afd_plugin.model_executor.ffn.remote import (
     use_remote_experts_factory,
 )
 from afd_plugin.model_executor.models.model_utils import (
+    V41_DSPARK_DRAFT_ARCHITECTURE,
     AFDCausalLMHooks,
+    has_v41_dspark_drafter,
     reject_unsupported_features,
 )
 
@@ -50,8 +52,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 FFN_STAGE = "ffn"
-# vLLM's architecture for V4.1's own DSpark drafter, which the checkpoint ships.
-DSPARK_DRAFT_ARCHITECTURE = "DSparkV41DraftModel"
 
 # The checkpoint's routed-expert tensors (``layers.<i>.ffn.experts.<e>.w1.weight``
 # and their scales), which only the FFN role loads.
@@ -125,16 +125,11 @@ def _validate_speculative_decoding(
         raise RuntimeError(
             "AFD DeepSeek-V4.1 speculative decoding runs on the Attention role only"
         )
-    if not speculative_config.use_dspark():
+    if not has_v41_dspark_drafter(speculative_config):
         raise RuntimeError(
-            "AFD DeepSeek-V4.1 supports only DSpark speculative decoding "
-            "(method dspark)"
-        )
-    architectures = speculative_config.draft_model_config.hf_config.architectures
-    if DSPARK_DRAFT_ARCHITECTURE not in (architectures or ()):
-        raise RuntimeError(
-            "AFD DeepSeek-V4.1 DSpark needs the checkpoint's own drafter "
-            f"({DSPARK_DRAFT_ARCHITECTURE}), got {architectures}"
+            "AFD DeepSeek-V4.1 supports only DSpark speculative decoding with "
+            "the checkpoint's own drafter "
+            f"(method dspark, {V41_DSPARK_DRAFT_ARCHITECTURE})"
         )
     # vLLM profiles adaptive verification with a dummy target forward during
     # graph capture, where AFD sends no control data to the FFN.

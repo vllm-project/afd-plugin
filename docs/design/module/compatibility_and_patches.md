@@ -155,8 +155,12 @@ and the filter, which takes its expert count from the target's config (384),
 would skip the drafter's own experts (ids 0-127) on every rank but the first.
 The copy builds the drafter's experts whole on the rank
 (`use_local_drafter_experts` in the V4.1 adapter) and loads them with the
-filter off. Remove it when vLLM sizes a drafter's experts and weight filter by
-the drafter. Regressions live in
+filter off. Both parts stay until vLLM can load a drafter without the target's
+expert parallelism, which nothing upstream offers yet. The filter's wrong
+expert count is [vllm#70841](https://github.com/vllm-project/vllm/issues/70841),
+but its open fixes ([vllm#66045](https://github.com/vllm-project/vllm/pull/66045)
+and [vllm#72728](https://github.com/vllm-project/vllm/pull/72728)) would still
+load only the rank's share of the drafter's experts. Regressions live in
 [`test_gpu_deepseek_v41_dspark.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v41_dspark.py)
 and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
 

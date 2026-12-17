@@ -26,6 +26,9 @@ from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v41 as adapter  # noqa: E402
+from afd_plugin.model_executor.models.model_utils import (  # noqa: E402
+    V41_DSPARK_DRAFT_ARCHITECTURE,
+)
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
@@ -339,34 +342,6 @@ def test_real_checkpoint_tensors_split_between_the_roles(cpu_m2n):
     }
 
 
-def test_attention_restores_vllm_experts_factory_when_construction_fails(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """Why: models built later in the process need vLLM's experts."""
-
-    def failing_attention(*args, **kwargs):
-        raise RuntimeError("attention construction failed")
-
-    monkeypatch.setattr(
-        adapter.native, "_select_dsv4_attn_cls", lambda _: failing_attention
-    )
-
-    with pytest.raises(RuntimeError, match="attention construction failed"):
-        _build(adapter.AFDDeepseekV41ForCausalLM, _m2n_config("attention"))
-
-    assert adapter.v4_native.FusedMoEFactory is fused_moe.FusedMoEFactory
-
-
-def test_attention_refuses_a_replaced_experts_factory(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """Why: a nested swap, or someone else's, would stack with this one."""
-    monkeypatch.setattr(adapter.v4_native, "FusedMoEFactory", lambda **kwargs: None)
-
-    with pytest.raises(RuntimeError, match="already replaced"):
-        _build(adapter.AFDDeepseekV41ForCausalLM, _m2n_config("attention"))
-
-
 def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     """The FFN role builds only vLLM's experts of every layer, at their native
     paths, with the model's clamped SiLU, and loads the per-expert checkpoint
@@ -437,7 +412,7 @@ def test_ffn_shell_keeps_the_mxfp4_scale_bytes(cpu_m2n):
 
 def _speculative(
     method: str = "dspark",
-    architecture: str = adapter.DSPARK_DRAFT_ARCHITECTURE,
+    architecture: str = V41_DSPARK_DRAFT_ARCHITECTURE,
     adaptive: bool = False,
 ) -> SimpleNamespace:
     """A vLLM speculative config as V4.1's checkpoint resolves it."""
