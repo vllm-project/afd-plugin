@@ -13,13 +13,20 @@ import pytest
 
 
 def use_cpu_moe_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build CPU test runners with vLLM's factory even after Ascend patches it."""
-    ascend_patch = sys.modules.get("vllm_ascend.patch.platform.patch_fused_moe")
-    if ascend_patch is not None:
-        from afd_plugin.model_executor.ffn import remote
+    """Build CPU test runners with vLLM's factory even after Ascend patches it.
 
-        factory = SimpleNamespace(FusedMoEFactory=ascend_patch._original_FusedMoE)
-        monkeypatch.setattr(remote, "fused_moe", factory)
+    vLLM-Ascend replaces the factory under several vLLM module names. Restore
+    every one: the experts-factory swap compares a model module's name with the
+    package's, and an FFN shell calls the package's directly.
+    """
+    ascend_patch = sys.modules.get("vllm_ascend.patch.platform.patch_fused_moe")
+    if ascend_patch is None:
+        return
+    for name, module in list(sys.modules.items()):
+        if name.startswith("vllm.") and hasattr(module, "FusedMoEFactory"):
+            monkeypatch.setattr(
+                module, "FusedMoEFactory", ascend_patch._original_FusedMoE
+            )
 
 
 def run_moe_runner_on_host(

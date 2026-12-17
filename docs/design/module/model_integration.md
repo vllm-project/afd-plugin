@@ -443,9 +443,10 @@ for the eager Attention DP2/PCP2 and FFN EP4 configuration.
 [`deepseek_v41.py`](../../../afd_plugin/model_executor/models/deepseek_v41.py)
 runs vLLM's own V4.1 model on Attention: attention, mHC, Engram, the gate (with
 its correction and vision biases) and the shared experts. vLLM's V4.1 MoE block
-builds its routed experts through DeepSeek V4's `FusedMoEFactory` name; while
-the Attention model is constructed, that name builds parameter-free remote
-experts with `build_expert()`. DeepEP M2N routes on Attention with vLLM's
+builds its routed experts through DeepSeek V4's `FusedMoEFactory` name. The
+whole Attention model is constructed under `use_remote_experts_factory()`, as
+for DeepSeek V4, so that name builds parameter-free remote experts with
+`build_expert()`. DeepEP M2N routes on Attention with vLLM's
 router, which applies the routed scale to the top-k weights, so the runner does
 not scale the output again. Attention drops the routed-expert tensors at load.
 The FFN role builds only each layer's routed experts

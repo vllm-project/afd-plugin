@@ -14,11 +14,10 @@ checkpoint's ``mtp.*`` stages) builds its own experts through the same name,
 and ``use_local_drafter_experts`` keeps all of them on each Attention rank.
 """
 
-import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -37,17 +36,22 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import BUILD_EXPERT_FIXED_ARGS, build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
     reject_unsupported_features,
 )
 
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
 FFN_STAGE = "ffn"
 # vLLM's architecture for V4.1's own DSpark drafter, which the checkpoint ships.
 DSPARK_DRAFT_ARCHITECTURE = "DSparkV41DraftModel"
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
 
 # The checkpoint's routed-expert tensors (``layers.<i>.ffn.experts.<e>.w1.weight``
 # and their scales), which only the FFN role loads.
@@ -141,36 +145,6 @@ def _validate_speculative_decoding(
 
 
 @contextmanager
-def _serve_v4_experts_factory(
-    make: Callable[[Callable[..., nn.Module]], Callable[..., nn.Module]],
-) -> Iterator[None]:
-    """Serve DeepSeek V4's ``FusedMoEFactory`` name with ``make(vllm_factory)``
-    for this thread while the block runs; other threads keep vLLM's factory.
-
-    The block owns the swap from reading vLLM's factory until restoring it, so
-    other swaps wait; the lock is reentrant, so a nested swap raises.
-    """
-    with _FACTORY_SWAP_LOCK:
-        vllm_factory = v4_native.FusedMoEFactory
-        if vllm_factory is not fused_moe.FusedMoEFactory:
-            raise RuntimeError("deepseek_v4.FusedMoEFactory is already replaced")
-        owner = threading.get_ident()
-        factory = make(vllm_factory)
-
-        def scoped_factory(**kwargs: Any) -> nn.Module:
-            # Models built on other threads keep vLLM's experts.
-            if threading.get_ident() != owner:
-                return vllm_factory(**kwargs)
-            return factory(**kwargs)
-
-        v4_native.FusedMoEFactory = scoped_factory
-        try:
-            yield
-        finally:
-            v4_native.FusedMoEFactory = vllm_factory
-
-
-@contextmanager
 def use_local_drafter_experts() -> Iterator[None]:
     """Build the DSpark drafter's experts whole on this Attention rank.
 
@@ -182,16 +156,12 @@ def use_local_drafter_experts() -> Iterator[None]:
     all the drafter's experts (3 stages of 128) and drafts on its own.
     """
 
-    def local_experts(
-        vllm_factory: Callable[..., nn.Module],
-    ) -> Callable[..., nn.Module]:
-        def build(**kwargs: Any) -> nn.Module:
-            kwargs.update(tp_size=1, dp_size=1, pcp_size=1)
-            return vllm_factory(**kwargs)
+    def local_experts(**kwargs: Any) -> "MoERunner":
+        kwargs.update(tp_size=1, dp_size=1, pcp_size=1)
+        return fused_moe.FusedMoEFactory(**kwargs)
 
-        return build
-
-    with _serve_v4_experts_factory(local_experts):
+    # The same scoped swap, here for experts that vLLM builds on this rank.
+    with use_remote_experts_factory(v4_native, local_experts):
         yield
 
 
@@ -233,9 +203,10 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
 
     # Patch reason: vLLM's V4.1 MoE block builds its routed experts locally,
     # through DeepSeek V4's FusedMoEFactory name.
-    # Patch functionality: while vLLM's constructor runs, that name builds
-    # remote experts with build_expert() for this thread only. vLLM's router
-    # scales the top-k weights, so the runner does not scale the output.
+    # Patch functionality: while vLLM's constructor runs,
+    # use_remote_experts_factory() sends that name's calls to build_expert().
+    # vLLM's router scales the top-k weights, so the runner does not scale the
+    # output.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -243,19 +214,14 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
 
-        def remote_experts(
-            _vllm_factory: Callable[..., nn.Module],
-        ) -> Callable[..., nn.Module]:
-            def build(**kwargs: Any) -> nn.Module:
-                for name in BUILD_EXPERT_FIXED_ARGS:
-                    kwargs.pop(name, None)
-                return build_expert(
-                    vllm_config, apply_routed_scale_to_output=False, **kwargs
-                )
+        def remote_experts(**kwargs: Any) -> "MoERunner":
+            for name in BUILD_EXPERT_FIXED_ARGS:
+                kwargs.pop(name, None)
+            return build_expert(
+                vllm_config, apply_routed_scale_to_output=False, **kwargs
+            )
 
-            return build
-
-        with _serve_v4_experts_factory(remote_experts):
+        with use_remote_experts_factory(v4_native, remote_experts):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     # The remote experts hold no parameters; the FFN role loads their tensors.
