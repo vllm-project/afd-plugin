@@ -1,17 +1,13 @@
-"""Resolve Async CAM transport width and the local MegaFFN block budget."""
+"""Async CAM configuration and attention-side communication admission."""
 
 from __future__ import annotations
 
-import ctypes
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-# acl_rt.h: aclrtGetDeviceInfo attributes and aclrtDevResLimitType.
-_ACL_DEV_ATTR_AICPU_CORE_NUM = 1
-_ACL_DEV_ATTR_CUBE_CORE_NUM = 102
+# acl_rt.h: the attention sender and receiver only consume Vector cores.
 _ACL_DEV_ATTR_VECTOR_CORE_NUM = 201
-_ACL_RT_DEV_RES_CUBE_CORE = 0
 _ACL_RT_DEV_RES_VECTOR_CORE = 1
 
 DEFAULT_COMMUNICATION_AIVS = 8
@@ -55,41 +51,25 @@ class MegaFFNCoreConfig:
         return result
 
 
-@dataclass(frozen=True)
-class DeviceCores:
-    aic: int
-    aiv: int
-    aicpu: int
+def attention_aiv_limit(device: int) -> int:
+    """Conservative co-residency limit for DispatchSend and CombineRecv."""
+    import acl
+    import torch
 
-    @classmethod
-    def query(cls, device: int) -> DeviceCores:
-        """Intersect SoC counts with the CANN device, thread and stream limits."""
-        import torch
+    def checked(name: str, result: tuple[int, int]) -> int:
+        value, rc = result
+        if rc or value <= 0:
+            raise RuntimeError(f"{name} failed on npu:{device} rc={rc} value={value}")
+        return value
 
-        acl = ctypes.CDLL("libascendcl.so")
-        stream = ctypes.c_void_p(torch.npu.current_stream(device).npu_stream)
-
-        def read(name: str, *args: Any) -> int:
-            value = (
-                ctypes.c_int64() if name == "aclrtGetDeviceInfo" else ctypes.c_uint32()
-            )
-            rc = getattr(acl, name)(*args, ctypes.byref(value))
-            if rc or value.value <= 0:
-                raise RuntimeError(
-                    f"{name} failed on npu:{device} rc={rc} value={value.value}"
-                )
-            return value.value
-
-        def available(attr: int, kind: int) -> int:
-            return min(
-                read("aclrtGetDeviceInfo", device, attr),
-                read("aclrtGetDeviceResLimit", device, kind),
-                read("aclrtGetResInCurrentThread", kind),
-                read("aclrtGetStreamResLimit", stream, kind),
-            )
-
-        return cls(
-            available(_ACL_DEV_ATTR_CUBE_CORE_NUM, _ACL_RT_DEV_RES_CUBE_CORE),
-            available(_ACL_DEV_ATTR_VECTOR_CORE_NUM, _ACL_RT_DEV_RES_VECTOR_CORE),
-            read("aclrtGetDeviceInfo", device, _ACL_DEV_ATTR_AICPU_CORE_NUM),
-        )
+    rt = acl.rt
+    vector = _ACL_RT_DEV_RES_VECTOR_CORE
+    stream = torch.npu.current_stream(device).npu_stream
+    return min(
+        checked(
+            "get_device_info", rt.get_device_info(device, _ACL_DEV_ATTR_VECTOR_CORE_NUM)
+        ),
+        checked("get_device_res_limit", rt.get_device_res_limit(device, vector)),
+        checked("get_res_in_current_thread", rt.get_res_in_current_thread(vector)),
+        checked("get_stream_res_limit", rt.get_stream_res_limit(stream, vector)),
+    )

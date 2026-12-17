@@ -54,6 +54,122 @@ def modules(monkeypatch):
     return load_async_modules(monkeypatch)
 
 
+@pytest.fixture
+def core_world(modules, monkeypatch):
+    _, cam, _ = modules
+    monkeypatch.setattr(
+        sys.modules["afd_plugin.compat.npu.ops"],
+        "uses_afd_async_registered_buffers",
+        lambda: True,
+    )
+    # Only attention may access ACL via the plugin. The backend below exposes
+    # a different local budget on each F without sharing its device limits.
+    vector_only = SimpleNamespace(
+        get_device_info=lambda device, attr: ({201: 48}[attr], 0),
+        get_device_res_limit=lambda device, kind: ({1: 48}[kind], 0),
+        get_res_in_current_thread=lambda kind: ({1: 48}[kind], 0),
+        get_stream_res_limit=lambda stream, kind: ({1: 48}[kind], 0),
+    )
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=vector_only))
+
+    def world(attn, ffn, draft=False, *, fault=None, manual=None):
+        def resolve(*, device_id, communication_aivs, requested):
+            if device_id == attn and fault == "probe":
+                raise RuntimeError("device probe failed")
+            limit = {attn: 24, attn + 1: 20}[device_id]
+            if requested and requested > limit:
+                raise ValueError("budget exceeds local limit")
+            if communication_aivs != 8:
+                raise ValueError("unexpected communication width")
+            return requested or limit
+
+        monkeypatch.setitem(
+            sys.modules,
+            "blockrt.models.mega_ffn.cam_service",
+            SimpleNamespace(resolve_aic_budget=resolve),
+        )
+        peers = []
+        for rank in range(attn + ffn):
+            extra = {"dynamicQuant": 0}
+            if rank == attn and fault == "width":
+                extra["megaffn_core_config"] = {"communication_aiv_num": 16}
+            elif manual is not None:
+                extra["megaffn_core_config"] = {"mode": "manual", "aic_num": manual}
+            cfg = npu_vllm_config(
+                role="attention" if rank < attn else "ffn",
+                connector="CAMAsyncAFDConnector",
+                num_attention_ranks=attn,
+                num_ffn_ranks=ffn,
+                extra_config=extra,
+                async_dp=True,
+                compute_gate_on_attention=True,
+            )
+            cfg.additional_config["afd"]["ffn_compute_backend"] = "mega_ffn"
+            cfg.model_config.dtype = cam.torch.bfloat16
+            if draft:
+                cfg.model_config.hf_text_config.model_type = "deepseek_v41"
+                cfg.model_config.hf_text_config.num_hidden_layers = 3
+                cfg.speculative_config = SimpleNamespace(
+                    method="dspark",
+                    draft_model_config=SimpleNamespace(
+                        hf_text_config=SimpleNamespace(
+                            n_routed_experts=2, num_experts_per_tok=1
+                        )
+                    ),
+                )
+            peer = cam.CAMAsyncAFDConnector(
+                rank,
+                rank,
+                cfg,
+                parse_afd_config(cfg),
+                rank if rank < attn else rank - attn,
+            )
+            peer.graph_startup.plan = FFNGraphPlan(
+                signature="mega_ffn", layer_ids=(0, 1, 2), requires_service_start=True
+            )
+            peers.append(peer)
+        return peers
+
+    return world
+
+
+def _admit_world(peers):
+    store = MemoryStore()
+    with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+        futures = [pool.submit(peer._initialize_graph_startup, store) for peer in peers]
+        return [future.exception(timeout=5) for future in futures]
+
+
+@pytest.mark.parametrize(
+    ("attn", "ffn", "draft"),
+    [(1, 1, False), (2, 1, False), (1, 2, False), (2, 2, False), (2, 2, True)],
+)
+@pytest.mark.parametrize("manual", [None, 9])
+def test_core_admission_keeps_ffn_budgets_local(core_world, attn, ffn, draft, manual):
+    peers = core_world(attn, ffn, draft, manual=manual)
+    assert _admit_world(peers) == [None] * len(peers)
+    assert [p.ffn_session().aic_num for p in peers] == [None] * attn + (
+        [manual] * ffn if manual else [24, 20][:ffn]
+    )
+    if draft:
+        assert all(p.ffn_session().draft_layout == (3, 1, 1) for p in peers)
+
+
+@pytest.mark.parametrize(
+    ("fault", "manual", "message"),
+    [
+        ("width", None, "transport signatures"),
+        ("probe", None, "device probe failed"),
+        (None, 21, "budget exceeds local limit"),
+    ],
+)
+def test_core_admission_fails_all_peers_before_hccl(core_world, fault, manual, message):
+    errors = _admit_world(core_world(2, 2, fault=fault, manual=manual))
+    for error in errors:
+        assert isinstance(error, (ValueError, RuntimeError))
+        assert message in str(error)
+
+
 @pytest.mark.parametrize("different", ["registered_rows", "hccl_mib"])
 def test_afd_async_peers_reject_different_allocations_before_hccl(
     modules, monkeypatch, different

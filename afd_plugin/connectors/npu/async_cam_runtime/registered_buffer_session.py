@@ -30,8 +30,8 @@ from afd_plugin.connectors.npu.async_cam_runtime.io_log import (
     log_cam_op_values,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.megaffn_cores import (
-    DeviceCores,
     MegaFFNCoreConfig,
+    attention_aiv_limit,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
@@ -210,29 +210,27 @@ class RegisteredBufferSession(CAMSession):
 
     def resolve_cores(self, device: int) -> None:
         assert self.core_config is not None
-        caps = DeviceCores.query(device)
         width = self.communication_aivs
         t = self.topology
         if t.world_rank < t.attn_size:
-            if 2 * width > caps.aiv:
+            available = attention_aiv_limit(device)
+            if 2 * width > available:
                 raise ValueError(
                     f"DispatchSend and CombineRecv need {2 * width} AIVs, "
-                    f"available {caps.aiv}"
+                    f"available {available}"
                 )
         else:
             from blockrt.models.mega_ffn.cam_service import resolve_aic_budget
 
             self.aic_num = resolve_aic_budget(
-                width,
-                self.core_config.aic_num,
-                aic=caps.aic,
-                aiv=caps.aiv,
-                aicpu=caps.aicpu,
+                device_id=device,
+                communication_aivs=width,
+                requested=self.core_config.aic_num,
             )
         cam_logger.info(
-            "CAM cores role=%s available=%s mode=%s requested_aivs=%d aic_num=%s",
+            "CAM cores role=%s device=%d mode=%s requested_aivs=%d aic_num=%s",
             t.role,
-            caps,
+            device,
             self.core_config.mode,
             width,
             self.aic_num,

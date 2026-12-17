@@ -397,56 +397,10 @@ def test_window_bound_across_alignment_blocks(registered_runtime, capacity):
                     runtime.megaffn_source_window(capacity, topk, experts, physical)
 
 
-@pytest.mark.parametrize(
-    ("attn_size", "ffn_size", "draft_layout"),
-    [(1, 1, None), (2, 1, None), (1, 2, None), (2, 2, None), (2, 2, (3, 1, 1))],
-)
-def test_registered_core_width_and_signature(
-    registered_runtime, monkeypatch, attn_size, ffn_size, draft_layout
+def test_attention_admits_only_vector_resources_without_megaffn(
+    registered_runtime, monkeypatch
 ):
-    _, runtime = registered_runtime
-    topology = SimpleNamespace(
-        attn_size=attn_size,
-        ffn_size=ffn_size,
-        expert_per_rank=2,
-        world_rank=0,
-        role="attention",
-    )
-
-    def session(config=None, mega=True):
-        return runtime.RegisteredBufferSession(
-            None,
-            topology,
-            64,
-            2,
-            32,
-            1,
-            128,
-            megaffn=mega,
-            core_config=config,
-            draft_layout=draft_layout,
-        )
-
-    cfg = runtime.MegaFFNCoreConfig
-    default = session()
-    assert default.communication_aivs == 8
-    assert session(mega=False).communication_aivs == 32
-    signature = default.allocation_signature("256")
-    assert session(cfg("manual", 8, 9)).allocation_signature("256") == signature
-    assert session(cfg("auto", 16)).allocation_signature("256") != signature
-    caps = runtime.DeviceCores(12, 24, 2)
-    monkeypatch.setattr(runtime.DeviceCores, "query", lambda device: caps)
-    default.resolve_cores(0)
-    assert default.aic_num is None
-    with pytest.raises(ValueError, match="CombineRecv"):
-        session(cfg("auto", 16)).resolve_cores(0)
-
-
-def test_megaffn_device_limit_intersection(registered_runtime, monkeypatch):
     torch, runtime = registered_runtime
-    import ctypes
-
-    # Provide different caps at each scope and a 64-bit stream handle.
     stream = 1 << 36
     monkeypatch.setattr(
         torch,
@@ -454,24 +408,31 @@ def test_megaffn_device_limit_intersection(registered_runtime, monkeypatch):
         SimpleNamespace(current_stream=lambda _: SimpleNamespace(npu_stream=stream)),
         raising=False,
     )
-
-    def respond(values):
-        def query(*args):
-            if isinstance(args[0], ctypes.c_void_p):
-                assert args[0].value == stream
-            args[-1]._obj.value = values[args[-2]]
-            return 0
-
-        return query
-
-    lib = SimpleNamespace(
-        aclrtGetDeviceInfo=respond({1: 3, 102: 24, 201: 48}),
-        aclrtGetDeviceResLimit=respond([20, 44]),
-        aclrtGetResInCurrentThread=respond([18, 40]),
-        aclrtGetStreamResLimit=respond([19, 34]),
+    monkeypatch.setitem(sys.modules, "blockrt.models.mega_ffn.cam_service", None)
+    rt = SimpleNamespace(
+        get_device_info=lambda device, attr: ({201: 48}[attr], 0),
+        get_device_res_limit=lambda device, kind: ({1: 44}[kind], 0),
+        get_res_in_current_thread=lambda kind: ({1: 40}[kind], 0),
+        get_stream_res_limit=lambda handle, kind: ({(stream, 1): 24}[handle, kind], 0),
     )
-    monkeypatch.setattr(ctypes, "CDLL", lambda _: lib)
-    assert runtime.DeviceCores.query(0) == runtime.DeviceCores(18, 34, 3)
-    lib.aclrtGetResInCurrentThread = lambda *_: 1
-    with pytest.raises(RuntimeError, match="aclrtGetResInCurrentThread"):
-        runtime.DeviceCores.query(0)
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
+    topology = SimpleNamespace(
+        attn_size=1, ffn_size=1, expert_per_rank=2, world_rank=0, role="attention"
+    )
+
+    def session(config=None, mega=True):
+        return runtime.RegisteredBufferSession(
+            None, topology, 64, 2, 32, 1, 128, megaffn=mega, core_config=config
+        )
+
+    cfg = runtime.MegaFFNCoreConfig
+    default = session()
+    assert default.communication_aivs == 8
+    assert session(mega=False).communication_aivs == 32
+    default.resolve_cores(0)
+    assert default.aic_num is None
+    with pytest.raises(ValueError, match="CombineRecv.*available 24"):
+        session(cfg("auto", 16)).resolve_cores(0)
+    rt.get_res_in_current_thread = lambda kind: (0, 17)
+    with pytest.raises(RuntimeError, match="get_res_in_current_thread.*rc=17"):
+        default.resolve_cores(0)
