@@ -376,42 +376,30 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
         ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
-        ("vllm.parallel_config.enable_dbo", True, "DBO"),
-        ("vllm.parallel_config.use_ubatching", True, "DBO"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
-        ("vllm.speculative_config", SimpleNamespace(), "speculative decoding"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
+        ("vllm.speculative_config.use_gemma4_mtp", lambda: False, "assistant only"),
+        ("afd.is_attention_server", False, "Attention role only"),
     ],
     ids=[
         "not-cuda",
         "p2p",
         "dense-checkpoint",
         "attention-tp2",
-        "dbo",
-        "ubatching",
         "quantized",
-        "speculative",
         "lora",
+        "other-speculator",
+        "ffn-mtp",
     ],
 )
 def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
     """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
-    and Attention TP > 1 would also return wrong outputs without an error."""
-    scope = SimpleNamespace(
-        platform=SimpleNamespace(is_cuda=lambda: True),
-        afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),
-        vllm=SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=_text_config()),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
-            ),
-            quant_config=None,
-            speculative_config=None,
-            lora_config=None,
-        ),
-    )
+    and Attention TP > 1 would also return wrong outputs without an error.
+    Another draft model may hold experts that no role would run, and the FFN
+    role builds only the main model's experts."""
+    scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope
     for parent in parents:
@@ -421,3 +409,25 @@ def test_unsupported_modes_fail_closed(
 
     with pytest.raises(RuntimeError, match=message):
         adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def test_attention_accepts_the_mtp_assistant(monkeypatch: pytest.MonkeyPatch):
+    """Why: the assistant has no experts, so Attention runs all of it."""
+    scope = _attention_with_mtp_scope()
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def _attention_with_mtp_scope() -> SimpleNamespace:
+    return SimpleNamespace(
+        platform=SimpleNamespace(is_cuda=lambda: True),
+        afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR, is_attention_server=True),
+        vllm=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=_text_config()),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            quant_config=None,
+            speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: True),
+            lora_config=None,
+        ),
+    )
