@@ -505,9 +505,11 @@ only the experts (`AFDGemma4RoutedExperts`, `gelu_tanh`) and loads the fused
 
 This path is CUDA-only and DeepEP M2N only, with Attention TP1: the native MoE
 branch has no sequence-parallel split. It rejects P2P, quantized checkpoints,
-the dense Gemma 4 sizes and LoRA during construction. Speculative decoding is
-accepted only as the Gemma 4 MTP assistant on the Attention role: the
-assistant has no experts, so vLLM's speculator loads and runs it there.
+the dense Gemma 4 sizes and LoRA during construction. Attention also needs
+`--attention-backend TRITON_ATTN`: without it, vLLM 0.34 runs Gemma 4 with FA4
+on Hopper, which corrupts its output. Speculative decoding is accepted only as
+the Gemma 4 MTP assistant on the Attention role: the assistant has no experts,
+so vLLM's speculator loads and runs it there.
 
 ## Forward-context contract
 

@@ -21,6 +21,7 @@ from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import gemma4 as native
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
 from afd_plugin.model_executor.ffn.experts_shell import (
@@ -81,6 +82,17 @@ def _validate_supported_config(
     if vllm_config.quant_config is not None:
         raise RuntimeError("AFD Gemma 4 supports unquantized checkpoints only")
     reject_unsupported_features(vllm_config, "Gemma 4", "LoRA")
+    attention_config = vllm_config.attention_config
+    backends = {attention_config.backend, *attention_config.backend_per_kind.values()}
+    # Without a backend choice, vLLM 0.34 runs Gemma 4 with FA4 on Hopper, which
+    # corrupts its output, also without AFD. The FFN role runs no attention.
+    triton_only = backends == {AttentionBackendEnum.TRITON_ATTN}
+    if afd_config.is_attention_server and not triton_only:
+        raise RuntimeError(
+            "AFD Gemma 4 requires --attention-backend TRITON_ATTN on Attention, "
+            "with no other backend per kind: vLLM 0.34's default FA4 attention "
+            "corrupts Gemma 4 output"
+        )
     speculative_config = vllm_config.speculative_config
     if speculative_config is not None:
         # The MTP assistant has no experts. It reads Attention's KV cache,
