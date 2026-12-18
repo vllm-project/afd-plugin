@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import urllib.request
@@ -64,6 +65,25 @@ CAPTURE_SIZE = 8
 MAX_MODEL_LEN = 4096
 
 
+def mtp_accepted_tokens(metrics: str, attention_engines: int) -> dict[str, JsonValue]:
+    """Each Attention engine's accepted draft tokens from vLLM's /metrics text.
+
+    Raises unless every engine reports a finite count above zero.
+    """
+    accepted: dict[str, float] = {}
+    for line in metrics.splitlines():
+        engine = re.search(r'engine="([^"]+)"', line)
+        if line.startswith(MTP_ACCEPTED_TOKENS_METRIC + "{") and engine:
+            accepted[engine[1]] = float(line.rsplit(" ", 1)[1])
+    if len(accepted) != attention_engines or not all(
+        math.isfinite(count) and count > 0 for count in accepted.values()
+    ):
+        raise RuntimeError(
+            f"MTP drafts were not accepted on every Attention engine: {accepted}"
+        )
+    return {**accepted}
+
+
 @dataclass(frozen=True)
 class MtpGsm8kTask:
     """GSM8K, then vLLM's counters: every Attention engine accepted drafts."""
@@ -90,15 +110,7 @@ class MtpGsm8kTask:
             f"{base_url}/metrics", timeout=METRICS_TIMEOUT_S
         ) as response:
             metrics = response.read().decode()
-        accepted: dict[str, JsonValue] = {}
-        for line in metrics.splitlines():
-            engine = re.search(r'engine="([^"]+)"', line)
-            if line.startswith(MTP_ACCEPTED_TOKENS_METRIC + "{") and engine:
-                accepted[engine[1]] = float(line.rsplit(" ", 1)[1])
-        if len(accepted) != self.attention_engines or not all(accepted.values()):
-            raise RuntimeError(
-                f"MTP drafts were not accepted on every Attention engine: {accepted}"
-            )
+        accepted = mtp_accepted_tokens(metrics, self.attention_engines)
         return {**result, "mtp_accepted_tokens": accepted}
 
 
