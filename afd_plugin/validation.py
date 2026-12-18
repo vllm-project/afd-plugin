@@ -245,8 +245,8 @@ def validate_npu_model_runner_v2_config(
     # live in feature_validation and run from both workers before this point.
 
     parallel = vllm_config.parallel_config
-    validate_no_pp_or_cp(vllm_config)
     if cam_v2_pd_placement(vllm_config, afd_config) is None:
+        validate_no_pp_or_cp(vllm_config)
         validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel

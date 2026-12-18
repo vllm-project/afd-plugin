@@ -190,6 +190,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="v41-shutdown",
         ),
         pytest.param(
+            "vllm_ascend.ops.triton.compressor.compressor_triton",
+            None,
+            "_pooled_blocked",
+            "npu.v41_pa_compressor:_pool_with_pcp_history",
+            None,
+            id="v41-pcp-pool",
+        ),
+        pytest.param(
             GPU_UBATCH,
             None,
             "maybe_build_ubatch_runner",
@@ -386,6 +394,8 @@ def test_patch_preserves_upstream_signature(
         pytest.importorskip("vllm_ascend")
     if scope_name == "capture-inputs":
         from vllm.v1.worker.gpu.pcp_manager import PCPManager  # noqa: F401
+    if symbol == "_pooled_blocked":
+        pytest.importorskip("triton")
     target = importlib.import_module(target_module)
     # These call sites import the native definition by value. Its defining
     # module owns the AST, even if the call-site alias has already been patched.
@@ -507,6 +517,10 @@ def test_patch_preserves_upstream_signature(
     with scope:
         patched = getattr(binding, patch_symbol)
         callable_patch = patched.__func__ if inspect.ismethod(patched) else patched
+        if symbol == "_pooled_blocked":
+            # The upstream AST has no decorators. Compare the underlying
+            # Python kernel to preserve Triton's specialization parameters.
+            callable_patch = patched.fn
         namespace = vars(target) | vars(adapter) | locals()
         if target_module == ENGINE_CORE and symbol == "run_busy_loop":
             native_wrapper = target.fault_tolerant_wrapper(callable_patch)

@@ -3,6 +3,7 @@
 """CPU regression checks for the two independent vLLM admission paths."""
 
 import sys
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import pytest
 
 from afd_plugin.compat.patches.npu import v41_dbo
 from afd_plugin.validation import validate_npu_model_runner_v2_config
-from tests.unit.fakes.vllm_config import npu_v41_dbo_config
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config, npu_vllm_config
 
 
 @pytest.fixture
@@ -23,6 +24,152 @@ def config(monkeypatch):
         SimpleNamespace(current_platform=SimpleNamespace(device_type="npu")),
     )
     return npu_v41_dbo_config()
+
+
+@pytest.fixture
+def pa_config(config, monkeypatch):
+    monkeypatch.delenv("P2_V41_DBO")
+    config.additional_config = npu_vllm_config(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+        num_attention_ranks=4,
+        num_ffn_ranks=4,
+        extra_config=dict(
+            dynamicQuant=0,
+            cam_v2_pd_role="pa",
+            attention_topology="pa",
+            attn_ranks_per_dp=2,
+        ),
+    ).additional_config
+    config.engram_config.dp_shared_memory = True
+    config.model_config.multimodal_config = None
+    config.parallel_config.data_parallel_size = 2
+    config.parallel_config.prefill_context_parallel_size = 2
+    return config
+
+
+def test_cam_pa_accepts_two_pcp_stages_without_legacy_flag(pa_config):
+    assert v41_dbo.allows_pa_dbo(pa_config)
+
+
+@pytest.mark.parametrize("dbo", [False, True])
+def test_cam_pa_honors_legacy_aliases_and_connector_defaults(pa_config, dbo):
+    afd = pa_config.additional_config["afd"]
+    afd.pop("role")
+    afd["afd_connector"] = afd.pop("connector")
+    afd.pop("async_dp", None)
+    afd["async"] = "true"
+    afd["compute_gate_on_attention"] = 1
+    extra = afd["connector_extra_config"]
+    extra.pop("dynamicQuant")
+    extra["attn_ranks_per_dp"] = "2"
+    pa_config.parallel_config.enable_dbo = dbo
+
+    assert v41_dbo.is_cam_v2_pa(pa_config)
+    assert v41_dbo.allows_pa_dbo(pa_config) is dbo
+    validate_npu_model_runner_v2_config(
+        pa_config, expected_role="attention", device_type="npu"
+    )
+
+
+@pytest.mark.parametrize("dbo", [False, True])
+@pytest.mark.parametrize(
+    "cpu,shared,across",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
+    ],
+)
+def test_pa_pcp_requires_shared_engram(pa_config, dbo, cpu, shared, across):
+    pa_config.parallel_config.enable_dbo = dbo
+    pa_config.engram_config.cpu_offload = cpu
+    pa_config.engram_config.dp_shared_memory = shared
+    pa_config.engram_config.embedding_across_dp = across
+    assert not v41_dbo.allows_pa_dbo(pa_config)
+    with pytest.raises(ValueError, match="shared Engram"):
+        validate_npu_model_runner_v2_config(
+            pa_config, expected_role="attention", device_type="npu"
+        )
+
+
+def test_pa_pcp_rejects_missing_engram_without_dbo(pa_config):
+    pa_config.parallel_config.enable_dbo = False
+    pa_config.engram_config = None
+    with pytest.raises(ValueError, match="shared Engram"):
+        validate_npu_model_runner_v2_config(
+            pa_config, expected_role="attention", device_type="npu"
+        )
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("dbo", [False, True])
+def test_pa_dp2_pcp1_engram_preflight(pa_config, model_type, shared, dbo):
+    parallel = pa_config.parallel_config
+    parallel.enable_dbo = dbo
+    parallel.num_ubatches = 2 if dbo else 1
+    parallel.prefill_context_parallel_size = 1
+    parallel.data_parallel_size_local = parallel.data_parallel_size
+    afd = pa_config.additional_config["afd"]
+    afd["num_attention_ranks"] = parallel.data_parallel_size
+    afd["connector_extra_config"]["attn_ranks_per_dp"] = 1
+    pa_config.model_config.hf_text_config.model_type = model_type
+    pa_config.engram_config.dp_shared_memory = shared
+    expectation = (
+        nullcontext() if shared else pytest.raises(ValueError, match="shared Engram")
+    )
+    with expectation:
+        validate_npu_model_runner_v2_config(
+            pa_config, expected_role="attention", device_type="npu"
+        )
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize("backend", ["native", "mega_ffn"])
+def test_pa_backend_preflight_without_dbo(pa_config, role, backend):
+    afd = pa_config.additional_config["afd"]
+    afd["afd_connector"] = afd.pop("connector")
+    afd["async"] = "true"
+    afd.update(role=role, ffn_compute_backend=backend)
+    parallel = pa_config.parallel_config
+    parallel.enable_dbo = False
+    if role == "ffn":
+        afd["connector_extra_config"]["cam_v2_pd_role"] = "shared_ffn"
+        parallel.data_parallel_size = 4
+        parallel.prefill_context_parallel_size = 1
+        pa_config.engram_config = None
+    expectation = (
+        nullcontext()
+        if backend == "native"
+        else pytest.raises(ValueError, match="requires native FFN")
+    )
+    with expectation:
+        validate_npu_model_runner_v2_config(
+            pa_config, expected_role=role, device_type="npu"
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cam_v2_pd_role", "da"),
+        ("attention_topology", "mixed"),
+        ("attn_ranks_per_dp", 1),
+        ("dynamicQuant", 1),
+    ],
+)
+def test_cam_pa_rejects_incompatible_placement(pa_config, field, value):
+    pa_config.additional_config["afd"]["connector_extra_config"][field] = value
+    assert not v41_dbo.allows_pa_dbo(pa_config)
+
+
+def test_cam_pa_no_dbo_keeps_local_replay(pa_config):
+    pa_config.parallel_config.enable_dbo = False
+    assert v41_dbo.is_cam_v2_pa(pa_config)
+    assert not v41_dbo.allows_pa_dbo(pa_config)
 
 
 @pytest.mark.parametrize(
@@ -234,9 +381,15 @@ def async_llm(monkeypatch):
         def __init__(self, config, pending=False):
             self.vllm_config = config
             self.events: list[int | str | None] = []
-            self.output_handler = self.events
+            self.pending = pending
+            self.loop = SimpleNamespace(is_running=lambda: False)
+            self.output_handler = SimpleNamespace(
+                get_loop=lambda: self.loop,
+                done=lambda: "cancel" in self.events,
+                cancel=lambda: self.events.append("cancel"),
+            )
             self.output_processor = SimpleNamespace(
-                has_unfinished_requests=lambda: pending
+                has_unfinished_requests=lambda: self.pending
             )
             self.engine_core = SimpleNamespace(
                 shutdown=lambda timeout: self.events.append(timeout)
@@ -249,7 +402,7 @@ def async_llm(monkeypatch):
     module = SimpleNamespace(
         AsyncLLM=AsyncLLM,
         shutdown_prometheus=lambda: None,
-        cancel_task_threadsafe=lambda events: events.append("cancel"),
+        cancel_task_threadsafe=lambda task: not task.done() and task.cancel(),
     )
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(__version__="0.34.0"))
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", module)
@@ -262,6 +415,45 @@ def test_drain_precedes_cancel_only_for_pending_clients(config, async_llm, pendi
     client = async_llm(config, pending)
     client.shutdown(timeout=30)
     assert client.events == ([30, "cancel"] if pending else ["cancel", 30])
+
+
+@pytest.mark.parametrize("role,placement", [("attention", "pa"), ("ffn", "shared_ffn")])
+@pytest.mark.parametrize("pending", [False, True])
+def test_pa_service_drains_only_pending_clients(
+    pa_config, async_llm, pending, role, placement
+):
+    afd = pa_config.additional_config["afd"]
+    afd["role"] = role
+    afd["connector_extra_config"]["cam_v2_pd_role"] = placement
+    pa_config.parallel_config.enable_dbo = False
+    v41_dbo.install_shutdown(pa_config)
+    client = async_llm(pa_config, pending)
+    client.shutdown(timeout=60)
+    assert client.events == ([60, "cancel"] if pending else ["cancel", 60])
+
+
+def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
+    pa_config, async_llm
+):
+    v41_dbo.install_shutdown(pa_config)
+    client = async_llm(pa_config, pending=True)
+    scheduled = []
+    client.loop = SimpleNamespace(
+        is_running=lambda: True,
+        call_soon_threadsafe=scheduled.append,
+        call_later=lambda delay, cb: scheduled.append(cb),
+    )
+
+    def drain(timeout):
+        scheduled.pop()()
+        client.events.append("final response")
+        client.pending = False
+        scheduled.pop()()
+        client.events.append("close IPC")
+
+    client.engine_core.shutdown = drain
+    client.shutdown(timeout=60)
+    assert client.events == ["final response", "cancel", "close IPC"]
 
 
 def test_flag_off_leaves_native_shutdown_installed(config, async_llm, monkeypatch):

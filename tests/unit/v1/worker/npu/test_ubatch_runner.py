@@ -8,16 +8,19 @@ double models 7dcdb690's padded/actual row contract, not its NPU operators.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from contextvars import ContextVar
 from enum import Enum
-from threading import Barrier, Event
+from pathlib import Path
+from threading import Barrier, Event, current_thread
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
 from tests.unit.fakes.async_ffn import load_host_module
 
 np = pytest.importorskip("numpy")
@@ -27,6 +30,133 @@ torch = pytest.importorskip("torch")
 class _GraphMode(Enum):
     NONE = 0
     FULL = 1
+
+
+@pytest.fixture
+def pa_pair():
+    workers = PAStageThreads(timeout_s=5)
+    ready = Barrier(3, timeout=5)
+
+    def park(forward):
+        # Match vLLM's parent/children barrier and cyclic CPU handoff.
+        events = (Event(), Event())
+        contexts = [
+            SimpleNamespace(
+                id=i,
+                ready_barrier=ready,
+                cpu_wait_event=events[i],
+                cpu_signal_event=events[1 - i],
+            )
+            for i in range(2)
+        ]
+        return workers.park(contexts, forward, (0, 1))
+
+    try:
+        yield workers, park
+    finally:
+        workers.close()
+
+
+def test_pa_reuses_stage_threads_with_fresh_contexts(pa_pair):
+    workers, park = pa_pair
+    marker = ContextVar("stage", default=None)
+
+    def stage(ctx, value):
+        ctx.ready_barrier.wait()
+        assert ctx.cpu_wait_event.wait(timeout=5)
+        assert marker.get() is None
+        marker.set(value)
+        ctx.cpu_signal_event.set()
+        return current_thread(), value
+
+    first = park(stage)()
+    second = park(stage)()
+    assert [value for _, value in second] == [0, 1]
+    assert first[0][0] is not first[1][0]
+    assert second == first
+    workers.close()
+    assert all(not thread.is_alive() for thread, _ in first)
+
+
+def test_pa_stop_cancels_a_parked_pair_from_another_thread(pa_pair):
+    workers, park = pa_pair
+    ran = Event()
+
+    def stage(ctx, _):
+        ctx.ready_barrier.wait()
+        assert ctx.cpu_wait_event.wait(timeout=5)
+        if not workers.cancelled:
+            ran.set()
+        ctx.cpu_signal_event.set()
+
+    pending = park(stage)
+    with ThreadPoolExecutor(max_workers=1) as manager:
+        manager.submit(workers.stop, pending).result(timeout=5)
+    assert not ran.is_set()
+    with pytest.raises(RuntimeError, match="cannot be reused"):
+        park(stage)
+
+
+def test_pa_device_setup_failure_reaches_parent_instead_of_broken_barrier(pa_pair):
+    _, park = pa_pair
+
+    def stage(ctx, index):
+        if index == 1:
+            raise ValueError("stage 1 failed to select its device")
+        ctx.ready_barrier.wait()
+
+    with pytest.raises(ValueError, match="stage 1 failed to select its device"):
+        park(stage)
+    with pytest.raises(RuntimeError, match="cannot be reused"):
+        park(stage)
+
+
+@pytest.mark.parametrize("fault", ["timeout", "peer_error"])
+def test_pa_stalled_stage_exits_worker_before_resource_teardown(fault):
+    # Run the fatal path in a child. Only the test harness may time out the
+    # process. A raised exception alone would unwind live device resources.
+    script = """
+import sys
+from threading import Barrier, Event
+from types import SimpleNamespace
+
+from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
+
+ready = Barrier(3, timeout=5)
+events = (Event(), Event())
+contexts = [
+    SimpleNamespace(id=i, ready_barrier=ready, cpu_wait_event=events[i],
+                    cpu_signal_event=events[1-i])
+    for i in (0, 1)
+]
+workers = PAStageThreads(timeout_s=1)
+started = Event()
+
+def stage(ctx, index):
+    ready.wait()
+    if index == 1:
+        started.set()
+        Event().wait()  # Outside the host handoff, so waking the peer cannot help.
+    started.wait()
+    if sys.argv[1] == "peer_error":
+        raise ValueError("stage failed")
+
+with workers.lifecycle:
+    finish = workers.park(contexts, stage, (0, 1))
+    try:
+        finish()
+    finally:
+        print("resource teardown", flush=True)
+"""
+    worker = subprocess.run(
+        [sys.executable, "-c", script, fault],
+        cwd=Path(__file__).resolve().parents[5],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert worker.returncode == 70, worker.stderr
+    assert "resource teardown" not in worker.stdout
 
 
 class _DSAMetadata(SimpleNamespace):

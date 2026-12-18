@@ -56,6 +56,7 @@ class CamV2Source:
     window: int = 0
     # Keep both operands alive across asynchronous sends and window retirement.
     wire: tuple[torch.Tensor, torch.Tensor] | None = None
+    consumer_stream: torch.npu.Stream | None = None
 
 
 @dataclass(slots=True)
@@ -106,6 +107,7 @@ class CamV2A5Session(RegisteredBufferSession):
         )
         self.transport_ranks = cam_v2_layout_id(self.source_slots, topology.ffn_size)
         self.transport_rank = topology.world_rank
+        self._force_eplb_ids: torch.Tensor | None = None
         if topology.world_rank >= topology.attn_size:
             self.transport_rank += self.source_slots - topology.attn_size
         self._cam_v2_pending: CamV2Source | None = None
@@ -181,13 +183,54 @@ class CamV2A5Session(RegisteredBufferSession):
         finally:
             self._attention_step_active = False
 
-    def _submit_attention_return(self, output: torch.Tensor) -> None:
+    def _submit_attention_return(
+        self, output: torch.Tensor, consumer: torch.npu.Stream | None = None
+    ) -> None:
         # A later DS for this window is ordered after CR on self.stream.
         # Only the consuming stream needs a dependency on the output.
-        current = torch.npu.current_stream(self.device)
+        current = (
+            consumer if consumer is not None else torch.npu.current_stream(self.device)
+        )
         if current != self.stream:
             current.wait_stream(self.stream)
             output.record_stream(current)
+
+    def prepare_force_eplb(self) -> None:
+        """Stage synthetic IDs once per Attention source, outside the send loop."""
+        # Lazy imports: CPU-only transport tests do not install vLLM-Ascend.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if not get_ascend_config().enable_force_eplb:
+            return
+        from vllm_ascend.ops.fused_moe.force_eplb import _build_round_robin_topk
+
+        # Include one full period for any source offset. V2 DS and CR use
+        # int64 logical expert IDs, independent of the transport rank layout.
+        extra = (self.routed_experts + self.topk - 1) // self.topk
+        self._force_eplb_ids = _build_round_robin_topk(
+            num_tokens=self.capacity + extra,
+            top_k=self.topk,
+            num_logical_experts=self.routed_experts,
+            ep_size=self.topology.ffn_size,
+            ep_rank=0,
+            dtype=torch.int64,
+            device=self.device,
+        ).flatten()
+
+    def dispatch_ids(self, indices: torch.Tensor, valid_rows: int) -> torch.Tensor:
+        """DS and the matching CR must use identical routes, including padding."""
+        rows = indices.size(0)
+        if self._force_eplb_ids is not None and valid_rows:
+            start = (valid_rows * self.topk + 1) * self.topology.world_rank
+            offset = start % self.routed_experts
+            indices = self._force_eplb_ids.narrow(0, offset, indices.numel()).view_as(
+                indices
+            )
+        if valid_rows == rows:
+            return indices.contiguous()
+        routes = indices.clone(memory_format=torch.contiguous_format)
+        routes[valid_rows:] = -1
+        return routes
 
     def dispatch_operands(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.dispatch_fp8:
@@ -229,7 +272,7 @@ class CamV2A5Session(RegisteredBufferSession):
         with torch.npu.stream(self.stream):
             if valid_rows:
                 x_input = x[:valid_rows].contiguous()
-                topk = indices[:valid_rows].contiguous()
+                topk = self.dispatch_ids(indices[:valid_rows], valid_rows)
                 topk_weights = weights[:valid_rows].contiguous()
             else:
                 x_input = x.new_zeros((1, self.hidden))
