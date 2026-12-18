@@ -60,13 +60,23 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
+    "DeepseekV41ForCausalLM",
+    "DeepseekV41RoutedExperts",
 )
-# Routing models whose MoE block has no sequence-parallel split under AFD (AFD
-# pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
-# send all the tokens: Attention must run TP1. Values name the model in errors.
+# Routing models that run only at Attention TP1. DeepSeek-V4 (AFD pins its
+# sequence-parallel MoE split off) and Gemma 4 (it has none) would send all the
+# tokens from every Attention TP rank; DeepSeek-V4.1 is unvalidated at TP > 1.
+# Values name the model in errors.
 ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
     "Gemma4ForCausalLM": "Gemma 4",
+}
+# CUDA models that run only over a routed-experts connector (DeepEP M2N): their
+# FFN role holds just the routed experts. Values name the model in errors.
+ROUTED_TRANSPORT_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
+    "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
 }
 
 
@@ -206,7 +216,7 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
-        # The models check this too, but only after distributed init.
+        # V4 and Gemma 4 check this too, but only after distributed init.
         for architecture in architectures:
             model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
                 architecture.removeprefix("AFD")
@@ -215,6 +225,16 @@ def validate_gpu_model_runner_v2_config(
                 raise RuntimeError(
                     f"AFD {model} with {afd_config.connector} requires "
                     "tensor_parallel_size=1"
+                )
+    else:
+        # DeepSeek-V4.1 checks this too, but only after distributed init.
+        for architecture in vllm_config.model_config.hf_config.architectures:
+            model = ROUTED_TRANSPORT_ONLY_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
+            )
+            if model is not None:
+                raise RuntimeError(
+                    f"AFD {model} on CUDA requires {' or '.join(DEEPEP_M2N_CONNECTORS)}"
                 )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)

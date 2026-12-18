@@ -1,13 +1,13 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 84
-single-deployment definitions (63 CUDA: 23 V2-Lite, 16 Qwen3 MoE, 9 Qwen3.6
-MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
-Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
-entries use model-local Case builders; CI selects 16 existing node IDs across
-ready/merge (7) and weekly (9) gates, while the DSV4.1 watch is a
-manual/periodic gate.
+MoE and Gemma 4 MoE (CUDA text-only), DeepSeek-V4-Flash (CUDA/NPU), and
+DeepSeek-V4.1-Flash (CUDA/NPU). All 88 single-deployment definitions (67 CUDA:
+23 V2-Lite, 16 Qwen3 MoE, 9 Qwen3.6 MoE, 4 Gemma 4, 11 DSV4 Flash, 4 DSV4.1
+Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P, 1 DSV4.1 sync
+watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries use model-local Case
+builders; CI selects 16 existing node IDs across ready/merge (7) and weekly (9)
+gates, while the DSV4.1 watch is a manual/periodic gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -348,6 +348,50 @@ AFD_E2E_DEVICES=0,1,2,3,4,5,6,7 python -m pytest -q -s \
 Defaults: API port `19380`, AFD port `6456`, startup timeout `1800s` (override
 via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
+
+## DSV4.1 Flash CUDA qualification
+
+`tests/e2e/models/deepseek_v41_flash/test_gpu.py` runs DeepSeek-V4.1-Flash on
+six CUDA GPUs, text only (`--language-model-only`, no SWA bounded replay,
+prefix caching off, 4096 context, 8 sequences, 1024 batch budget). The native
+control runs vLLM DP6/EP6; the AFD cases run 2A4F over `DeepEPM2NAFDConnector`
+with the gate on Attention and the FFN on the standalone FFN service. Both
+paths run the MXFP4 experts on Marlin. Each case runs two rounds of 10
+concurrent arithmetic requests, then GSM8K. As for the DSV4 DeepEP M2N suite,
+the entry first runs the native control, and the AFD eager and graph cases
+compare each concurrent round with the control's over the top 20 candidates of
+every generated token: on average a case must list at least 0.84 of the
+control's candidates, with a logprob gap of at most 0.6 over the candidates
+both list. On H100, native runs share 0.87 to 0.90 of the candidates at 0.39
+to 0.45 apart, and correct AFD runs 0.86 to 0.90 at 0.37 to 0.47. With the
+FFN's routed experts of one MoE layer returning zero, every answer is still
+right, but the run shares 0.78 to 0.80 at 0.73 to 0.77 apart. To run one AFD
+case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
+output path of a finished control run; without it the case is a debug run.
+The DSpark case runs no logprob comparison; after GSM8K it reads vLLM's
+speculative-decoding counters, and every Attention engine must have kept at
+least 20% of its draft tokens:
+
+| Scenario | Shape | Devices |
+| --- | --- | ---: |
+| `baseline-dsv41-flash-eager-dp6` | native DP6/EP6, eager; the logprob control | 6 |
+| `afd-dsv41-flash-deepep-m2n-faas-eager-2a4f` | Attention DP2, FFN service EP4, eager | 6 |
+| `afd-dsv41-flash-deepep-m2n-faas-graph-2a4f` | the same with `FULL_DECODE_ONLY` graphs (bucket 8) | 6 |
+| `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f` | the graph case with DSpark on Attention (bucket 48: 8 requests of 6 tokens) | 6 |
+
+```bash
+export HF_HOME=/path/to/huggingface
+export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3,4,5
+export AFD_GPU_E2E_MODEL=/path/to/DeepSeek-V4.1-Flash
+
+python -m pytest -q -s tests/e2e/models/deepseek_v41_flash/test_gpu.py
+```
+
+Attention keeps the Engram tables (about 190 GiB) in host memory, shared
+through `/dev/shm`: give the host or pod a memory-backed `/dev/shm` of at
+least 200 GiB. Defaults: API/AFD ports `19580`/`6467`, startup timeout `3600s`
+(override via `AFD_GPU_DSV41_E2E_API_PORT`, `AFD_GPU_DSV41_E2E_AFD_PORT`,
+`AFD_GPU_E2E_STARTUP_TIMEOUT`).
 
 ## DSV4 Flash DSpark core cases (local A3)
 

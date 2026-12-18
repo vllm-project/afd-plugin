@@ -8,7 +8,6 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
-    _DEEPSEEK_V41_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -21,7 +20,7 @@ from afd_plugin.config import (
 if TYPE_CHECKING:
     import torch
     from torch import nn
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     from afd_plugin.config import AFDConfig
@@ -30,9 +29,14 @@ if TYPE_CHECKING:
 
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
+    "DeepseekV41ForCausalLM": "AFDDeepseekV41RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
 }
+
+# vLLM's architecture for DeepSeek-V4.1's own DSpark drafter, which the
+# checkpoint ships.
+V41_DSPARK_DRAFT_ARCHITECTURE: Final = "DSparkV41DraftModel"
 
 # No PP, EPLB or SP MoE here: the GPU validator rejects them for every model.
 UnsupportedFeature = Literal["speculative decoding", "LoRA"]
@@ -49,6 +53,21 @@ def reject_unsupported_features(
         raise RuntimeError(f"AFD {model_name} does not support speculative decoding")
     if "LoRA" in unsupported and vllm_config.lora_config is not None:
         raise RuntimeError(f"AFD {model_name} does not support LoRA")
+
+
+def has_v41_dspark_drafter(speculative_config: SpeculativeConfig | None) -> bool:
+    """Whether DSpark runs with the drafter of the DeepSeek-V4.1 target checkpoint."""
+    if speculative_config is None or not speculative_config.use_dspark():
+        return False
+    draft = speculative_config.draft_model_config
+    target = speculative_config.target_model_config
+    # vLLM names this architecture after the target's model type, also for a
+    # draft that the speculative config loads from another model or revision.
+    return (
+        V41_DSPARK_DRAFT_ARCHITECTURE in (draft.hf_config.architectures or ())
+        and draft.model == target.model
+        and draft.revision == target.revision
+    )
 
 
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
@@ -81,14 +100,6 @@ def get_afd_model_config(
         ):
             raise ValueError(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
-                f"got device_type={device_type!r}",
-            )
-        if (
-            model_arch.removeprefix("AFD") in _DEEPSEEK_V41_MODEL_REGISTRATIONS
-            and device_type != "npu"
-        ):
-            raise ValueError(
-                "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
                 f"got device_type={device_type!r}",
             )
         if model_arch in _MODEL_REGISTRATIONS:

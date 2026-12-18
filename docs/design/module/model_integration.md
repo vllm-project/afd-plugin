@@ -32,6 +32,7 @@ upstream_refs:
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.model_executor.models.qwen3_moe"
+  - "vLLM vllm.models.deepseek_v41.nvidia (DeepseekV41ForCausalLM)"
   - "vLLM vllm.model_executor.models.gemma4"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
   - "vLLM vllm.forward_context.ForwardContext"
@@ -186,6 +187,7 @@ hook implementations and router payload.
 | DeepSeek V4 CUDA role boundary | [`deepseek_v4.py`](../../../afd_plugin/model_executor/models/deepseek_v4.py) | [`test_deepseek_v4_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_construction.py), [`test_deepseek_v4_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_proxy.py), [`test_deepseek_v4_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_weight_policy.py) |
 | DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
 | DeepSeek V4.1 Ascend framework adapter | [`npu/deepseek_v41/model.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/model.py), [`npu/deepseek_v41/mega_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/mega_moe.py), [`npu/deepseek_v41/state.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/state.py), [`npu/deepseek_v41/ubatch.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/ubatch.py) | [`test_model.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_model.py), [`test_mega_moe.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_mega_moe.py), [`test_state.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_state.py), [`test_ubatch.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_ubatch.py); host tests for role-specific weights, replay, and microbatch execution |
+| DeepSeek V4.1 CUDA DeepEP M2N adapter | [`deepseek_v41.py`](../../../afd_plugin/model_executor/models/deepseek_v41.py) | [`test_deepseek_v41.py`](../../../tests/unit/model_executor/models/test_deepseek_v41.py) |
 | Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_qwen3_moe_weight_policy.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_weight_policy.py) |
 | Gemma 4 CUDA role boundary | [`gemma4.py`](../../../afd_plugin/model_executor/models/gemma4.py) | [`test_gemma4.py`](../../../tests/unit/model_executor/models/test_gemma4.py) |
 | CUDA routed-experts kernels | [`ffn/gpu/routed_experts.py`](../../../afd_plugin/model_executor/ffn/gpu/routed_experts.py) | [`test_routed_experts.py`](../../../tests/unit/model_executor/ffn/gpu/test_routed_experts.py), FFN expert output vs fp32 math in [`test_deepep_m2n_gpu.py`](../../../tests/gpu/test_deepep_m2n_gpu.py) |
@@ -213,7 +215,8 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `DeepseekV32ForCausalLM` | `AFDDeepseekV32ForCausalLM` | `AFDDeepseekV3ForCausalLM` |
 | `DeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` |
 | `DSparkDraftModel` | Unsupported | `AFDDSparkDeepseekV4ForCausalLM` (Async CAM: eager/native decode Graph A, eager/FULL F) |
-| `DeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` (NPU framework implementation) |
+| `DeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` (NPU framework implementation, or the CUDA DeepEP M2N adapter) |
+| `DeepseekV41RoutedExperts` | `AFDDeepseekV41RoutedExperts` | `AFDDeepseekV41RoutedExperts` (internal FFN-only alias, CUDA) |
 | `Gemma4ForCausalLM` (through `--hf-overrides`) | `AFDGemma4ForCausalLM` | `AFDGemma4ForCausalLM` |
 | `Gemma4RoutedExperts` | `AFDGemma4RoutedExperts` | `AFDGemma4RoutedExperts` (internal FFN-only alias) |
 | `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` |
@@ -225,8 +228,9 @@ Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
 checkpoint architecture and resolve to vLLM's native model class.
 For CUDA FFN workers and standalone GPU FFN services using a routed-experts
-connector, Qwen3 MoE, DeepSeek V2 and Gemma 4 select their internal FFN-only
-shell alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts` /
+connector, Qwen3 MoE, DeepSeek V2, DeepSeek V4.1 and Gemma 4 select their
+internal FFN-only shell alias (`AFDQwen3MoeRoutedExperts` /
+`AFDDeepseekV2RoutedExperts` / `AFDDeepseekV41RoutedExperts` /
 `AFDGemma4RoutedExperts`, backed by `AFDFFNExpertsModel`) instead of the
 CausalLM wrapper.
 
@@ -234,9 +238,9 @@ The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
 V2-derived implementation. DeepSeek V4, DeepSeek V4.1, Qwen3 MoE,
 Qwen3.5/3.6 and Gemma 4 each have a separate wrapper around their matching native
 architecture. These aliases express known compatible architecture families;
-they do not make any wrapper a generic MoE model API. DeepSeek V4.1 has no
-native CUDA implementation, so its alias resolves only on Ascend NPU and
-model-config resolution rejects other device types before model loading.
+they do not make any wrapper a generic MoE model API. As for DeepSeek V4, the
+DeepSeek V4.1 alias resolves to the Ascend adapter on hosts with `torch_npu`
+and to the CUDA DeepEP M2N adapter elsewhere.
 
 ## Role-aware module construction
 
@@ -441,6 +445,46 @@ loads the local routed experts and exports their layer-indexed
 MXFP4 weights through `get_mega_expert_weights(rank)`.
 See the [V4.1 Flash recipe](../../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
 for the eager Attention DP2/PCP2 and FFN EP4 configuration.
+
+### DeepSeek V4.1 CUDA boundary
+
+[`deepseek_v41.py`](../../../afd_plugin/model_executor/models/deepseek_v41.py)
+runs vLLM's own V4.1 model on Attention: attention, mHC, Engram, the gate (with
+its correction and vision biases) and the shared experts. vLLM's V4.1 MoE block
+builds its routed experts through DeepSeek V4's `FusedMoEFactory` name. The
+whole Attention model is constructed under `use_remote_experts_factory()`, as
+for DeepSeek V4, so that name builds parameter-free remote experts with
+`build_expert()`. DeepEP M2N routes on Attention with vLLM's
+router, which applies the routed scale to the top-k weights, so the runner does
+not scale the output again. Attention drops the routed-expert tensors at load.
+The FFN role builds only each layer's routed experts
+(`AFDDeepseekV41RoutedExperts`, an `AFDFFNExpertsModel`) at their native paths
+and with the model's SwiGLU clamp; it never builds the Engram tables.
+
+This path is CUDA-only, DeepEP M2N only, text-only (`--language-model-only`)
+and Attention TP1; the GPU preflight rejects another connector or Attention TP
+before the Workers initialize their devices. Attention also requires
+`--no-swa-bounded-replay`: in eager
+prefill steps vLLM runs the layers after the last KV source on a smaller
+replay batch, which the per-layer exchange cannot follow. DBO and
+microbatching (unsupported with Engram), LoRA, MegaMoE and the specialized
+decode (`decode_backend`) are rejected during construction, and so is any
+speculative decoding but the target checkpoint's own DSpark drafter
+(`DSparkV41DraftModel`, without adaptive verification), which Attention runs
+alone. vLLM gives a draft loaded from another model or revision the same
+architecture name, so the check also compares the draft's model and revision
+with the target's.
+
+DSpark's drafter stages are DeepSeek V4 decoder layers with their own routed
+experts (3 stages of 128), built through the same factory name. vLLM would
+build them with the target's expert parallelism, sharded over the Attention DP
+group; `use_local_drafter_experts()` builds them whole on each Attention rank
+(tensor, data and context parallel sizes of 1), so the drafter never exchanges
+tokens with other ranks and never reaches the FFN. The Attention runner loads
+the drafter through
+[`gpu_deepseek_v41_dspark.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dspark.py).
+A verify step is an ordinary step of 1 + 5 tokens per request over the
+per-layer exchange.
 
 ### Qwen3 MoE CUDA boundary
 

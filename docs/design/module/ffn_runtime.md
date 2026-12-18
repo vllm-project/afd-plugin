@@ -184,16 +184,16 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
-  DeepSeek-V2 and Gemma 4 use the shared `AFDFFNExpertsModel` FFN-only shell
-  (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts` and
-  `AFDGemma4RoutedExperts`) for both standalone `ffn_faas` and the DeepEP M2N
-  `AFDFFNWorker` path. Each shell builds only the MoE layers' native sparse
-  blocks at `model.layers.<i>.mlp` (Gemma 4: only the experts, at
+  DeepSeek-V2, DeepSeek-V4.1 and Gemma 4 use the shared `AFDFFNExpertsModel`
+  FFN-only shell (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts`,
+  `AFDDeepseekV41RoutedExperts` and `AFDGemma4RoutedExperts`) for both standalone
+  `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell builds only the
+  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (only the experts
+  for DeepSeek-V4.1, at `model.layers.<i>.ffn.experts`, and for Gemma 4, at
   `model.layers.<i>.experts`). It leaves dense layers empty, omits shared
   experts, embedding, final norm and LM head, and loads through vLLM's
-  `DefaultModelLoader`, so the EP
-  weight filter, FusedMoE expert loading, and strict loaded-weights check run
-  unchanged. Qwen3.5/3.6 has no shell, so F loads
+  `DefaultModelLoader`, so the EP weight filter, FusedMoE expert loading, and
+  strict loaded-weights check run unchanged. Qwen3.5/3.6 has no shell, so F loads
   `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
   native MoE block and no embedding, norms or LM head.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the
@@ -238,8 +238,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
-63 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 34 recipes,
+67 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -276,6 +276,8 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
@@ -316,6 +318,7 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
+| DeepSeek-V4.1-Flash | DP6 | eager | `baseline-dsv41-flash-eager-dp6` |
 | Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
 
 ### Gaps
