@@ -112,6 +112,7 @@ _CAM_V2_OPTIONS: Final = (
     "dispatch_dtype",
     "pa_comm_round_tokens",
     "attention_topology",
+    "num_pa_dps",
 )
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -195,6 +196,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     dispatch_dtype: str = "mxfp8"
     pa_comm_round_tokens: int = PA_ROUND_LIMIT
     attention_topology: str = "mixed"
+    num_pa_dps: int | None = None
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
     megaffn_core_config: MegaFFNCoreConfig | None = None
 
@@ -241,6 +243,9 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 field_name="pa_comm_round_tokens",
             ),
             attention_topology=raw.get("attention_topology", "mixed"),
+            num_pa_dps=coerce_optional_extra_positive_int(
+                raw.get("num_pa_dps"), field_name="num_pa_dps"
+            ),
             hccl_buffer_size=coerce_optional_extra_positive_int(
                 raw.get("hccl_buffer_size"),
                 field_name="hccl_buffer_size",
@@ -257,6 +262,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 raise ValueError("dispatch_dtype must be mxfp8 or bf16")
             if result.attention_topology not in ("mixed", "pa", "da"):
                 raise ValueError("attention_topology must be mixed, pa or da")
+            if result.num_pa_dps is not None and result.attention_topology != "mixed":
+                raise ValueError("num_pa_dps requires mixed attention_topology")
             if result.pa_comm_round_tokens > PA_ROUND_LIMIT:
                 raise ValueError(f"pa_comm_round_tokens must be <= {PA_ROUND_LIMIT}")
         if result.ffn_mega_moe and result.dynamic_quant != 1:
@@ -279,6 +286,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             result["dispatch_dtype"] = self.dispatch_dtype
             result["pa_comm_round_tokens"] = self.pa_comm_round_tokens
             result["attention_topology"] = self.attention_topology
+            if self.num_pa_dps is not None:
+                result["num_pa_dps"] = self.num_pa_dps
         if self.hccl_buffer_size is not None:
             result["hccl_buffer_size"] = self.hccl_buffer_size
         return result
@@ -396,6 +405,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 "megaffn_core_config requires registered Async CAM MegaFFN"
             )
         if extra_info.cam_v2_pd_role is not None:
+            if self.num_routed_experts % self.ffn_size:
+                raise ValueError("CAM V2 requires equal expert counts across FFN ranks")
             if (
                 backend is not CAMBackend.REGISTERED_BUFFER
                 or self.activation_dtype != torch.bfloat16
@@ -416,6 +427,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 dispatch_dtype=extra_info.dispatch_dtype,
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
                 attention_topology=extra_info.attention_topology,
+                num_pa_dps=extra_info.num_pa_dps,
             )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:
@@ -555,7 +567,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         signature = self._session.signature_prefix + repr(geometry)
         if self.extra_info.cam_v2_pd_role is not None:
             _, da_sources = cam_v2_role_source_masks(
-                self.attn_size, self.extra_info.attention_topology
+                self.attn_size,
+                self.extra_info.attention_topology,
+                self.tp_size,
+                self.extra_info.num_pa_dps,
             )
             if da_sources:
                 parallel = self.vllm_config.parallel_config

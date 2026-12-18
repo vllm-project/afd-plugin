@@ -21,9 +21,26 @@ struct alignas(128) RoleLayout {
     uint64_t remote_stride;
     uint64_t window_count;
     uint64_t tokens_per_window;
-    uint64_t dispatch_fp8; // Formerly reserved. Return rows are always BF16.
+    uint64_t dispatch_fp8;
+    uint64_t routed_experts; // Zero in legacy raw workspaces.
+    uint64_t dp_width;
 };
 static_assert(sizeof(RoleLayout) == 128);
+
+// Check one physical window at a time. A DP spans contiguous A ranks.
+#if defined(__CCE_IS_AICORE__)
+__aicore__
+#endif
+inline bool CompleteDpGroups(uint32_t mask, uint32_t width)
+{
+    if (width == 0 || width > AfdNativeCapacity::kMaxSourceSlots) return false;
+    const auto group = (1u << width) - 1u;
+    while (mask) {
+        if ((mask & group) && (mask & group) != group) return false;
+        mask >>= width;
+    }
+    return true;
+}
 
 constexpr int CountRoleSources(unsigned mask)
 {
@@ -32,16 +49,17 @@ constexpr int CountRoleSources(unsigned mask)
 
 constexpr int RoleSourceOrdinal(unsigned mask, int rank)
 {
-    return rank < 0 || rank >= 4 || !(mask & (1u << rank)) ? -1 :
+    return rank < 0 || rank >= AfdNativeCapacity::kMaxSourceSlots || !(mask & (1u << rank)) ? -1 :
         CountRoleSources(mask & ((1u << rank) - 1));
 }
 
-constexpr int64_t RolePayloadBytes(int ranks, bool source, bool pa, int source_count, bool fp8 = false)
+constexpr int64_t RolePayloadBytes(int ranks, bool source, bool pa, int source_count, bool fp8 = false,
+    AfdNativeCapacity::Geometry model = AfdNativeCapacity::kFlash)
 {
     return (pa ? AfdNativeCapacity::kPaCommunicationRoundTokens : kDaWindowTokens) *
-        (source ? AfdNativeCapacity::PaDeviceReturnGroups(ranks) * AfdNativeCapacity::kReturnRecordBytes :
-         source_count * ((fp8 ? 1 : 2) * AfdNativeCapacity::kHidden +
-                         AfdNativeCapacity::DispatchMetadataBytes(fp8)));
+        (source ? AfdNativeCapacity::PaDeviceReturnGroups(ranks, model) * AfdNativeCapacity::ReturnRecordBytes(model) :
+         source_count * ((fp8 ? 1 : 2) * model.hidden +
+                         AfdNativeCapacity::DispatchMetadataBytes(fp8, model)));
 }
 
 constexpr int64_t RoleWindowStride(int64_t payload)
@@ -50,18 +68,31 @@ constexpr int64_t RoleWindowStride(int64_t payload)
         kRoleWindowAlignment * kRoleWindowAlignment;
 }
 
-constexpr bool IsRolePayloadBytes(int64_t bytes, int ranks, bool source, bool pa, bool fp8 = false)
+constexpr bool IsRolePayloadBytes(int64_t bytes, int ranks, bool source, bool pa, bool fp8 = false,
+    AfdNativeCapacity::Geometry model = AfdNativeCapacity::kFlash)
 {
-    return bytes == RolePayloadBytes(ranks, source, pa, ranks / 2, fp8) ||
-        bytes == RolePayloadBytes(ranks, source, pa, ranks / 4, fp8);
+    return bytes > 0 && bytes % RolePayloadBytes(ranks, source, pa, 1, fp8, model) == 0 &&
+        bytes / RolePayloadBytes(ranks, source, pa, 1, fp8, model) <= (source ? 1 : AfdNativeCapacity::SourceSlots(ranks));
 }
 
 // Combine has no activation format argument. Its input window is owned by
 // the dispatch receiver and CS never infers the return format from it.
-constexpr bool IsRoleInboxBytes(int64_t bytes, int ranks, bool pa)
+constexpr bool IsRoleInboxBytes(int64_t bytes, int ranks, bool pa,
+    AfdNativeCapacity::Geometry model = AfdNativeCapacity::kFlash)
 {
-    return IsRolePayloadBytes(bytes, ranks, false, pa, false) ||
-        IsRolePayloadBytes(bytes, ranks, false, pa, true);
+    return IsRolePayloadBytes(bytes, ranks, false, pa, false, model) ||
+        IsRolePayloadBytes(bytes, ranks, false, pa, true, model);
+}
+
+// CR has no x argument. Its exact (unrounded) return tensor extent
+// distinguishes the two compiled layouts without reading device memory.
+// All callers additionally validate the mode-specific size.
+constexpr AfdNativeCapacity::Geometry ReturnGeometry(int64_t bytes, int ranks)
+{
+    using namespace AfdNativeCapacity;
+    return (bytes == PaDevicePayloadBytes(ranks, 0, false, kFlash41) ||
+        IsRolePayloadBytes(bytes, ranks, true, false, false, kFlash41) ||
+        IsRegisteredPayloadBytes(bytes, ranks, kFlash41)) ? kFlash41 : kFlash;
 }
 
 static_assert(kRoleLayoutOffset + sizeof(RoleLayout) < 10 * 1024 * 1024, "Role layout must fit in the shared workspace");

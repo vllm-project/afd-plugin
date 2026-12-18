@@ -72,6 +72,41 @@ The V2 OPP uses a separate install root, vendor name, and operator API library.
 The V1 wheel and its existing operator API resolver remain independent of
 the V2 install.
 
+### CAM V2 expert IDs and transport shapes
+
+Pass the same `int64` model expert IDs to DispatchSend and CombineRecv.
+Use `-1` for unused routes. Valid IDs are in `[0, n_routed_experts)`.
+Remove any old Attention-rank offset in a direct caller. For example, on
+4A4F with 384 routed experts, expert 96 selects local expert 0 on rank 5.
+The connector already passes logical IDs. The four Torch signatures are
+unchanged, but the ID convention and Poll buffers require matching builds on
+every rank. Upgrade the wheel and the separate V2 OPP together. The V2
+extension rejects a pre-change operator API library at first lookup.
+
+The role-window path selects a compiled specialization from the configured
+hidden size, routed expert count and top-k. It supports (4096, 256, 6) and
+(5120, 384, 6). Each active Attention role has 1 to 16 ranks. FFN has 1 to
+16 ranks with equal contiguous expert shards, so the FFN rank count must
+divide the model's expert count. Attention and FFN counts are independent.
+The 512-thread dispatch kernel requires fewer than 512 real experts. Other
+shapes require matching specializations even if they fit that limit. This
+transport contract does not enable additional model adapters. The standalone
+legacy full-window fixtures remain specific to (4096, 256, 6).
+
+For a mixed deployment, set `connector_extra_config.num_pa_dps` to the
+number of complete prefill DPs on all services. The remaining DPs run
+decode. Omitting this field assigns the first half of the DPs to prefill,
+rounding down. Use `attention_topology=pa` or `da` with no `num_pa_dps` for
+single-role operation. Each DP has `attn_ranks_per_dp` contiguous ranks.
+The scheduler waits for all members of a DP including zero-route members.
+Other DPs can proceed independently. A PA piece belongs to one DP. DA can
+combine several complete DPs of the same layer within its row budget.
+
+Use the session to translate global ranks to role-local table indices.
+The low-level `physical_ranks` field carries a layout ID. See the
+[transport fixtures and layout rules](../../tests/e2e/operators/CAM_V2_REGRESSION.zh.md)
+for direct calls, including the 8- and 16-slot layouts.
+
 ## Pull Mega MC2 dependency
 
 Set `connector_extra_config.ffn_mega_moe=true` on every Attention and FFN

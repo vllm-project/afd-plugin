@@ -2355,13 +2355,29 @@ def cam_v2_session(monkeypatch, modules):
     pd = load_host_module(monkeypatch, prefix + ".cam_v2_a5_pd_session")
     monkeypatch.delenv("BATCH_SIZE_FACTOR", raising=False)
 
-    def create(n=4, role="shared_ffn", windows=1, tp=2, **settings):
-        topology = SimpleNamespace(attn_size=n, ffn_size=n, expert_per_rank=256 // n)
+    def create(
+        n=4,
+        role="shared_ffn",
+        windows=1,
+        tp=2,
+        shape=(4096, 256, 6),
+        ffn=None,
+        **settings,
+    ):
+        hidden, experts, topk = shape
+        partitions = n if ffn is None else ffn
+        rank = n if role == "shared_ffn" else n // 2 if role == "da" else 0
+        topology = SimpleNamespace(
+            attn_size=n,
+            ffn_size=partitions,
+            expert_per_rank=experts // partitions,
+            world_rank=rank,
+        )
         return pd.CamV2A5PDSession(
-            AsyncCAMGraphStartup(0, n, n * 2),
+            AsyncCAMGraphStartup(rank, n, n + partitions),
             topology,
-            4096,
-            6,
+            hidden,
+            topk,
             32768,
             tp,
             pd_role=role,
@@ -2405,9 +2421,32 @@ def test_cam_v2_capacity_per_dp(cam_v2_session, n, tp, quantum, rows):
             pa,
             da,
             int(n == 4 and tp == 1),
+            tp,
+            n * 2,
+            n,
+            "logical_experts_role_table_v3",
             "mxfp8",
         )
     }
+
+
+@pytest.mark.parametrize(
+    "attention,ffn,tp,expected_rows",
+    [
+        (8, 1, 1, 204544),
+        (8, 1, 4, 794368),
+        (4, 2, 2, 397184),
+        (2, 4, 1, 198592),
+        (8, 16, 2, 73728),
+    ],
+)
+def test_cam_v2_pa_limit_only_counts_one_dp(
+    cam_v2_session, monkeypatch, attention, ffn, tp, expected_rows
+):
+    monkeypatch.setenv("BATCH_SIZE_FACTOR", "6")
+    for role in ("pa", "da", "shared_ffn"):
+        session = cam_v2_session(attention, role, tp=tp, ffn=ffn)
+        assert session.allocation_signature("128")[4] == expected_rows
 
 
 @pytest.mark.parametrize(
@@ -2563,3 +2602,52 @@ def test_rejected_ffn_budget_stops_both_peers_before_hccl(registered_service_pee
         assert isinstance(error, (ValueError, RuntimeError))
         assert "budget exceeds local limit" in str(error)
     create_group.assert_not_called()
+
+
+@pytest.mark.parametrize("n,expected", [(2, 9024), (4, 9120)])
+def test_cam_v2_da_rows_cover_local_expert_padding(cam_v2_session, n, expected):
+    session = cam_v2_session(n=n, tp=n // 2, shape=(5120, 384, 6))
+    assert session.da_rows == expected
+
+
+@pytest.mark.parametrize(
+    "shape", [(4096, 384, 6), (5120, 256, 6), (4096, 256, 8), (5120, 512, 6)]
+)
+def test_cam_v2_rejects_missing_specialization(cam_v2_session, shape):
+    with pytest.raises(ValueError, match="CAM V2"):
+        cam_v2_session(shape=shape)
+
+
+@pytest.mark.parametrize(
+    "n,ffn,tp,pa_dps,pa_count,da_count,slots",
+    [
+        (8, 8, 1, 5, 5, 3, 8),
+        (8, 8, 1, 3, 3, 5, 8),
+        (8, 8, 2, 3, 6, 2, 8),
+        (6, 2, 1, 1, 1, 5, 8),
+        (16, 4, 1, 12, 12, 4, 16),
+        (32, 16, 1, 16, 16, 16, 16),
+    ],
+)
+def test_cam_v2_mixed_negotiates_actual_role_counts(
+    cam_v2_session, n, ffn, tp, pa_dps, pa_count, da_count, slots
+):
+    session = cam_v2_session(n=n, ffn=ffn, tp=tp, num_pa_dps=pa_dps)
+    signature = session.allocation_signature("")
+    assert signature[5].bit_count() == pa_count
+    assert signature[6].bit_count() == da_count
+    assert signature[9] == slots << 8 | ffn
+    assert session.da_rows == da_count * 512 * 6 + 32 * ((31 * (256 // ffn) + 31) // 32)
+
+
+@pytest.mark.parametrize("count", [0, -1, 4, 5, True, 1.5])
+def test_cam_v2_mixed_rejects_invalid_pa_dp_count(cam_v2_session, count):
+    with pytest.raises(ValueError, match="num_pa_dps"):
+        cam_v2_session(n=8, tp=2, num_pa_dps=count)
+
+
+def test_cam_v2_pa_dp_count_round_trips(modules):
+    _, connector, _ = modules
+    config = {"cam_v2_pd_role": "shared_ffn", "num_pa_dps": 5}
+    options = connector.AFDAsyncExtraInfo.from_mapping(config)
+    assert options.to_mapping()["num_pa_dps"] == 5

@@ -16,16 +16,17 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, PollArgs& config)
     const auto* da_mask = attrs->GetInt(2);
     const auto* model_layers = attrs->GetInt(3);
     const auto* da_capacity = attrs->GetInt(4);
-    if (!physical_ranks || (*physical_ranks != 4 && *physical_ranks != 8) ||
-        !pa_mask || !da_mask || !model_layers || *model_layers < 1 || *model_layers > 64)
+    if (!physical_ranks || !AfdNativeCapacity::ValidWorld(*physical_ranks) ||
+        !pa_mask || !da_mask || !model_layers || *model_layers < 1 || *model_layers > AfdNativeCapacity::kMaxLayers)
         return false;
-    const auto sources = *physical_ranks / 2;
+    const auto sources = AfdNativeCapacity::SourceSlots(*physical_ranks);
     if (*pa_mask < 0 || *pa_mask >= (1LL << sources) ||
         *da_mask < 0 || *da_mask >= (1LL << (kDaSlots * sources)) ||
         (!*pa_mask && !*da_mask)) return false;
     if (!da_capacity || *da_capacity < 0 || *da_capacity > INT32_MAX) return false;
-    config = {static_cast<uint32_t>(*pa_mask), static_cast<uint32_t>(*da_mask),
-        static_cast<uint32_t>(*model_layers), static_cast<uint32_t>(*physical_ranks), static_cast<uint32_t>(*da_capacity)};
+    config = {static_cast<uint32_t>(*pa_mask),
+        static_cast<uint32_t>(*model_layers), static_cast<uint32_t>(*physical_ranks), static_cast<uint32_t>(*da_capacity),
+        static_cast<uint64_t>(*da_mask)};
     return true;
 }
 
@@ -48,11 +49,11 @@ static ge::graphStatus Tiling(gert::TilingContext* context)
     if (!ReadConfig(context->GetAttrs(), cfg) ||
         !IsVector(context->GetInputShape(0), deep_ep::afd::kAfdFfnWorkspaceBytes) ||
         !IsVector(context->GetInputShape(1), deep_ep::afd::kAfdFfnWorkspaceBytes) ||
-        !IsVector(context->GetInputShape(2), kPollWords) ||
+        !IsVector(context->GetInputShape(2), PollWords(cfg.ranks)) ||
         !IsType(context->GetInputDesc(0), ge::DT_UINT8) ||
         !IsType(context->GetInputDesc(1), ge::DT_UINT8) ||
         !IsType(context->GetInputDesc(2), ge::DT_INT64) ||
-        !IsVector(context->GetOutputShape(0), kDepartureWords) ||
+        !IsVector(context->GetOutputShape(0), DepartureWords(cfg.ranks)) ||
         !IsVector(context->GetOutputShape(1), kPickWords) ||
         false) return ge::GRAPH_FAILED;
     auto* tiling = context->GetTilingData<PollArgs>();
@@ -72,8 +73,10 @@ IMPL_OP_OPTILING(CamAfdFfnReferenceSchedulerV2).Tiling(Tiling).TilingParse<Compi
 namespace ge {
 static graphStatus InferShape(gert::InferShapeContext* context)
 {
+    PollArgs cfg{};
+    if (!ReadConfig(context->GetAttrs(), cfg)) return GRAPH_FAILED;
     context->GetOutputShape(0)->SetDimNum(1);
-    context->GetOutputShape(0)->SetDim(0, kDepartureWords);
+    context->GetOutputShape(0)->SetDim(0, DepartureWords(cfg.ranks));
     context->GetOutputShape(1)->SetDimNum(1);
     context->GetOutputShape(1)->SetDim(0, kPickWords);
     return GRAPH_SUCCESS;

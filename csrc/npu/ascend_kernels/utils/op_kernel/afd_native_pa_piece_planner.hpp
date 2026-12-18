@@ -26,14 +26,13 @@ using namespace deep_ep::afd;
 
 constexpr int kTopkBurstRecords = 128;
 constexpr int kPackedTopkFields = 8;
-constexpr int kWorstSingleRecordRows = kTopK * kAlignment;
 static_assert(kPackedTopkFields * sizeof(int64_t) % 32 == 0);
-static_assert(kTopK <= kPackedTopkFields);
 
-template <int Ranks>
+template <int Ranks, class Spec>
 struct Selection {
-    static constexpr int LocalExperts = kExperts / Ranks;
-    using Prefix = OrderedPrefix<LocalExperts, kTopK, kAlignment>;
+    static_assert(Spec::kTopK <= kPackedTopkFields);
+    static constexpr int LocalExperts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
+    using Prefix = OrderedPrefix<LocalExperts, Spec::kTopK, kAlignment>;
     Histogram<LocalExperts> selected{};
     Plan plan{};
     uint32_t source_begin[Ranks / 2]{};
@@ -41,9 +40,9 @@ struct Selection {
     uint32_t generation_records = 0;
 };
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ bool ReadSources(__gm__ AfdDispatchControl* control, __gm__ AfdFfnPiece* piece,
-    uint32_t mask, uint64_t generation, uint32_t index, Selection<Ranks>& selection)
+    uint32_t mask, uint64_t generation, uint32_t index, Selection<Ranks, Spec>& selection)
 {
     for (int source = 0; source < Ranks / 2; ++source) {
         if ((mask & (1u << source)) != 0 &&
@@ -69,17 +68,17 @@ __aicore__ bool ReadSources(__gm__ AfdDispatchControl* control, __gm__ AfdFfnPie
     return index == 0 || selection.generation_records != 0;
 }
 
-template <int Ranks, int HiddenBytes, int ScaleBytes>
+template <int Ranks, class Spec, int HiddenBytes, int ScaleBytes>
 __aicore__ ResultStatus ScanPackedTopk(GM_ADDR input, uint32_t rank, Budget budget, bool validate_tail,
-    Selection<Ranks>& selection, unsigned role_mask)
+    Selection<Ranks, Spec>& selection, unsigned role_mask)
 {
-    using Prefix = typename Selection<Ranks>::Prefix;
-    constexpr int LocalExperts = Selection<Ranks>::LocalExperts;
-    constexpr int TopkBytes = kTopK * sizeof(int64_t);
+    using Prefix = typename Selection<Ranks, Spec>::Prefix;
+    constexpr int LocalExperts = Selection<Ranks, Spec>::LocalExperts;
+    constexpr int TopkBytes = Spec::kTopK * sizeof(int64_t);
     constexpr int UbRecordBytes = kPackedTopkFields * sizeof(int64_t);
-    const int first_expert = rank * LocalExperts;
+    const int first_expert = (rank - Ranks / 2) * LocalExperts;
     const int end_expert = first_expert + LocalExperts;
-    const auto token_layout = layout::TokenLayout(HiddenBytes, ScaleBytes, kTopK, true);
+    const auto token_layout = layout::TokenLayout(HiddenBytes, ScaleBytes, Spec::kTopK, true);
     const auto inbox = layout::BufferLayout(token_layout, Ranks, kMaxTokensPerRank,
         math::advance_ptr<void>(input, 0));
     const auto staged = reinterpret_cast<__ubuf__ int64_t*>(0);
@@ -96,17 +95,17 @@ __aicore__ ResultStatus ScanPackedTopk(GM_ADDR input, uint32_t rank, Budget budg
             const auto token = inbox.get_rank_buffer(role_source_ordinal(role_mask, source)).get_token_buffer(cursor);
             asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ int32_t*>(staged),
                 reinterpret_cast<__gm__ int32_t*>(token.template get_topk_idx_ptr<__gm__ int64_t>()),
-                count, TopkBytes, 0, (kPackedTopkFields - kTopK) * 2, true,
+                count, TopkBytes, 0, (kPackedTopkFields - Spec::kTopK) * 2, true,
                 static_cast<uint8_t>(LD_L2CacheType::L2_CACHE_HINT_NORMAL_FV),
                 token_layout.get_num_bytes(), UbRecordBytes);
             asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
             for (uint32_t row = 0; row < count && result == kPlanned && (!cut || validate_tail); ++row) {
-                const auto read = [&](uint32_t slot, int32_t (&routes)[kTopK]) __aicore__ {
+                const auto read = [&](uint32_t slot, int32_t (&routes)[Spec::kTopK]) __aicore__ {
                     #pragma unroll
-                    for (int k = 0; k < kTopK; ++k) {
+                    for (int k = 0; k < Spec::kTopK; ++k) {
                         const int64_t expert = staged[slot * kPackedTopkFields + k];
-                        if (expert < -1 || expert >= kExperts) {
+                        if (expert < -1 || expert >= Spec::kExperts) {
                             return false;
                         }
                         routes[k] = first_expert <= expert && expert < end_expert ?
@@ -157,8 +156,8 @@ __aicore__ ResultStatus ScanPackedTopk(GM_ADDR input, uint32_t rank, Budget budg
     return result;
 }
 
-template <int Ranks>
-__aicore__ void WritePiecePrefixes(const Selection<Ranks>& selection, __gm__ int* rank_prefix,
+template <int Ranks, class Spec>
+__aicore__ void WritePiecePrefixes(const Selection<Ranks, Spec>& selection, __gm__ int* rank_prefix,
     __gm__ int* expert_prefix)
 {
     uint32_t left = selection.plan.records;
@@ -169,7 +168,7 @@ __aicore__ void WritePiecePrefixes(const Selection<Ranks>& selection, __gm__ int
         AscendC::WriteGmByPassDCache(rank_prefix + rank, static_cast<int>(selection.plan.records - left));
     }
     uint32_t start = 0;
-    for (int expert = 0; expert < Selection<Ranks>::LocalExperts; ++expert) {
+    for (int expert = 0; expert < Selection<Ranks, Spec>::LocalExperts; ++expert) {
         const auto rows = selection.selected.counts[expert];
         AscendC::WriteGmByPassDCache(expert_prefix + expert, static_cast<int>(start + rows));
         start += math::align(rows, static_cast<uint32_t>(kAlignment));
@@ -194,12 +193,12 @@ __aicore__ __forceinline__ bool MatchPlanWindows(GM_ADDR workspace, GM_ADDR buff
     }
 }
 
-template <int Ranks, int HiddenBytes, int ScaleBytes, bool CheckedPaDeviceSlotZero = false>
+template <int Ranks, int HiddenBytes, int ScaleBytes, bool CheckedPaDeviceSlotZero = false, class Spec = Flash>
 __aicore__ ResultStatus PlanPiece(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR control, GM_ADDR return_control,
     GM_ADDR rank_prefix, GM_ADDR expert_prefix, const AfdNativeFfnPiecePlanTilingData& config,
     uint64_t& generation, uint32_t& index, uint32_t& final, Plan& result)
 {
-    using Prefix = typename Selection<Ranks>::Prefix;
+    using Prefix = typename Selection<Ranks, Spec>::Prefix;
     auto* active = ffn_active(workspace);
     auto* piece = ffn_piece(workspace);
     const auto phase = AscendC::ReadGmByPassDCache(&active->phase);
@@ -232,7 +231,7 @@ __aicore__ ResultStatus PlanPiece(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR con
         AscendC::ReadGmByPassDCache(&piece->qalloc) != config.qalloc)) {
         return kInvalid;
     }
-    Selection<Ranks> selection{};
+    Selection<Ranks, Spec> selection{};
     auto* counts = reinterpret_cast<__gm__ AfdDispatchControl*>(control);
     if (!ReadSources(counts, piece, mask, generation, index, selection)) {
         return kInvalid;
@@ -248,10 +247,12 @@ __aicore__ ResultStatus PlanPiece(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR con
         static_assert(kWholeTotalsOffset >= kAfdFfnDaTrialOffset + sizeof(AfdFfnDaTrialPrefixes));
         static_assert(kWholeTotalsOffset + 3 * sizeof(int) <= kAfdFfnActiveOffset + 4096);
         static_assert(kWholeTotalsOffset + 3 * sizeof(int) <= kAfdFfnWorkspaceBytes);
-        constexpr int LocalExperts = Selection<Ranks>::LocalExperts;
-        static_assert(LocalExperts % 32 == 0);
+        constexpr int LocalExperts = Selection<Ranks, Spec>::LocalExperts;
+        // The prefix warp masks the final partial tile. The native
+        // epilogue still needs a multiple of a 32-byte GM copy block.
+        static_assert(LocalExperts * sizeof(int32_t) % 32 == 0);
         auto* totals = reinterpret_cast<__gm__ int*>(workspace + kWholeTotalsOffset);
-        asc_vf_call<build_checked_pa_prefixes<Ranks, LocalExperts, kAlignment, kTopK>>(
+        asc_vf_call<build_checked_pa_prefixes<Ranks, LocalExperts, kAlignment, Spec::kTopK>>(
             dim3(64, 1, 1), counts, mask, rank_ends, expert_ends, totals);
         asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
@@ -272,8 +273,8 @@ __aicore__ ResultStatus PlanPiece(GM_ADDR buffer, GM_ADDR workspace, GM_ADDR con
         if (whole != Status::Limit) {
             return kInvalid;
         }
-        const auto status = ScanPackedTopk<Ranks, HiddenBytes, ScaleBytes>(buffer, config.rank, budget,
-            index == 0 && config.qalloc < kWorstSingleRecordRows, selection, read_role_layout(workspace).source_mask);
+        const auto status = ScanPackedTopk<Ranks, Spec, HiddenBytes, ScaleBytes>(buffer, config.rank, budget,
+            index == 0 && config.qalloc < Spec::kTopK * kAlignment, selection, read_role_layout(workspace).source_mask);
         if (status != kPlanned) {
             return status;
         }

@@ -14,7 +14,7 @@ QALLOC = 2048
 
 
 def route_inputs(ranks, source):
-    """Use logical expert IDs here. The A5 transport stores them at offset 256."""
+    """Both the independent reference and the transport consume model expert IDs."""
     if ranks not in (4, 8) or not 0 <= source < ranks // 2:
         raise ValueError("expected an Attention source in 2A2F or 4A4F")
     n = ranks // 2
@@ -81,10 +81,9 @@ def check_cpu():
 
 def operands(torch, device, source, ranks):
     x, ids, weights = route_inputs(ranks, source)
-    physical = np.where(ids >= 0, ids + ACTIVE_EXPERTS, -1)
     return (
         torch.from_numpy(x).bfloat16().to(device),
-        torch.from_numpy(physical).to(device),
+        torch.from_numpy(ids).to(device),
         torch.from_numpy(weights).to(device),
     )
 

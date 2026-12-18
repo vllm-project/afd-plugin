@@ -29,6 +29,8 @@ __aicore__ inline RoleLayout read_role_layout(__gm__ void* workspace)
         layout.local_stride = AscendC::ReadGmByPassDCache(&words->local_stride);
         layout.remote_stride = AscendC::ReadGmByPassDCache(&words->remote_stride);
         layout.window_count = AscendC::ReadGmByPassDCache(&words->window_count);
+        layout.dp_width = AscendC::ReadGmByPassDCache(&words->dp_width);
+        layout.routed_experts = AscendC::ReadGmByPassDCache(&words->routed_experts);
         layout.tokens_per_window = AscendC::ReadGmByPassDCache(&words->tokens_per_window);
     }
     return layout;
@@ -39,8 +41,13 @@ __aicore__ inline int role_source_ordinal(unsigned mask, int source)
     if (mask == 0) {
         return source;
     }
-    const auto actual = mask & ((1u << source) - 1);
-    return (actual & 1) + ((actual >> 1) & 1) + ((actual >> 2) & 1);
+    const unsigned lower = (1u << source) - 1u;
+    unsigned bits = mask & lower;
+    if (bits == lower) return source; // dense role-local layout
+    bits -= (bits >> 1) & 0x5555u;
+    bits = (bits & 0x3333u) + ((bits >> 2) & 0x3333u);
+    bits = (bits + (bits >> 4)) & 0x0f0fu;
+    return static_cast<int>((bits + (bits >> 8)) & 0x1fu);
 }
 
 } // namespace deep_ep::afd

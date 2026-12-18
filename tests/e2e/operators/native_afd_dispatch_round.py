@@ -22,10 +22,10 @@ from native_afd_dispatch_recv import (
     CAPACITY,
     HIDDEN,
     SCALE_GROUP,
-    STORAGE_EXPERTS,
     TOPK,
     activation_bits,
     align_up,
+    experts_on_ffn,
 )
 
 FP8_SCALE_PACKS = HIDDEN // SCALE_GROUP * 2
@@ -42,7 +42,8 @@ COMBINE_CHUNK = 64
 PAYLOAD_CHUNK = 512
 CAPACITY_CLASSES = (CAPACITY, 32 * 1024)
 CONTROL_ALIGNMENT_BYTES = 128
-MAX_CONTROL_PEERS = 4
+MAX_CONTROL_PEERS = 4  # Legacy observation and four return sectors.
+MAX_DISPATCH_SOURCES = 16
 DISPATCH_CONTROL_EXPERTS = 512
 DISPATCH_READY_OFFSET = (
     CONTROL_ALIGNMENT_BYTES + DISPATCH_CONTROL_EXPERTS * np.dtype("<u4").itemsize
@@ -139,7 +140,7 @@ def profile_rounds(ranks, capacity=CAPACITY):
 def expert_routes(tokens, source, ranks, phase):
     k = np.arange(TOPK)
     ffn_ranks = ranks // 2
-    local_experts = STORAGE_EXPERTS // ranks
+    local_experts = experts_on_ffn(ranks)
     source_shift = 0 if phase.native_fixture else source
     target = (tokens[:, None] + source_shift + (k >= TOPK // 2)) % ffn_ranks
     if phase.roundtrip_fixture and not phase.native_fixture and ranks == 8:
@@ -149,7 +150,7 @@ def expert_routes(tokens, source, ranks, phase):
     expert = (
         tokens[:, None] // ALIGNMENT + 17 * k + source * phase.source_expert_stride
     ) % local_experts
-    return (ACTIVE_EXPERTS + target * local_experts + expert).astype(np.int64)
+    return (target * local_experts + expert).astype(np.int64)
 
 
 def route_weights(tokens, source, phase):
@@ -169,7 +170,7 @@ def route_weights(tokens, source, phase):
 
 
 def expected_recv(phase, ranks, ffn_rank):
-    experts_per_rank = STORAGE_EXPERTS // ranks
+    experts_per_rank = experts_on_ffn(ranks)
     source_counts = np.zeros(ranks, dtype=np.int32)
     local_counts = np.zeros(experts_per_rank, dtype=np.int32)
     records = []
@@ -177,7 +178,10 @@ def expected_recv(phase, ranks, ffn_rank):
         if not (phase.expected_sources & (1 << source)):
             continue
         token = np.arange(count)
-        local = expert_routes(token, source, ranks, phase) - ffn_rank * experts_per_rank
+        local = (
+            expert_routes(token, source, ranks, phase)
+            - (ffn_rank - ranks // 2) * experts_per_rank
+        )
         active = (local >= 0) & (local < experts_per_rank)
         live = token[active.any(axis=1)]
         source_counts[source] = live.size
@@ -209,8 +213,11 @@ def landed_rows(phase, expected, ranks, rank, metadata):
             np.sort(ids[start:end]), expected.record_ids[start:end]
         )
     sources, tokens = np.divmod(ids, phase.capacity)
-    local_experts = STORAGE_EXPERTS // ranks
-    local = expert_routes(tokens, sources[:, None], ranks, phase) - rank * local_experts
+    local_experts = experts_on_ffn(ranks)
+    local = (
+        expert_routes(tokens, sources[:, None], ranks, phase)
+        - (rank - ranks // 2) * local_experts
+    )
     valid = (local >= 0) & (local < local_experts)
     slots = metadata[:, :TOPK]
     last_k = np.where(valid, np.arange(TOPK), -1).max(axis=1)
@@ -279,14 +286,14 @@ def verify_cpu(ranks, rows, fp8, capacity=CAPACITY):
                 else None
             )
             weights = np.zeros(expected.physical_rows, dtype=np.float32)
-            n_experts = STORAGE_EXPERTS // ranks
+            n_experts = experts_on_ffn(ranks)
             for position, global_id in enumerate(ids):
                 source, token = divmod(global_id, phase.capacity)
                 offers = expert_routes(np.array([token]), source, ranks, phase)[0]
                 value, scale = activation_bits(
                     np.array([token + phase.activation_salt]), source, fp8
                 )
-                for k, expert in enumerate(offers - rank * n_experts):
+                for k, expert in enumerate(offers - (rank - ranks // 2) * n_experts):
                     if 0 <= expert < n_experts:
                         next_row[expert] -= 1
                         row = next_row[expert]
@@ -359,7 +366,7 @@ def bf16_value(bits):
 def preweighted_bits(tokens, sources, experts, routes, weights, ranks, phase):
     hidden = np.arange(HIDDEN)
     if phase.native_fixture:
-        local_expert = experts % (STORAGE_EXPERTS // ranks)
+        local_expert = experts % (experts_on_ffn(ranks))
         raw = (local_expert % 5 + tokens % 3 + sources + 1)[:, None] + hidden % 2
         return bf16_bits(raw.astype(np.float32) * weights[:, None])
     raw = (
@@ -406,7 +413,7 @@ def expected_return(phase, source, ranks, start=0, stop=None):
     )
     count = tokens.size
     experts = expert_routes(tokens, source, ranks, phase)
-    peer = experts // (STORAGE_EXPERTS // ranks)
+    peer = experts // (experts_on_ffn(ranks))
     weights = route_weights(tokens, np.full(count, source), phase)
     out = np.empty((count, HIDDEN), dtype=np.uint16)
     original_k = np.arange(TOPK)
@@ -497,7 +504,7 @@ def verify_profile_return_geometry(ranks, capacity=CAPACITY):
 
 def native_return_bits(tokens, source, ranks, native_weights):
     k = np.arange(TOPK)
-    experts = (tokens[:, None] // ALIGNMENT + 17 * k) % (STORAGE_EXPERTS // ranks)
+    experts = (tokens[:, None] // ALIGNMENT + 17 * k) % (experts_on_ffn(ranks))
     scalar = experts % 5 + tokens[:, None] % 3 + source + 1
     # Stage 0's fixture can also be checked by the known flat baseline formula.
     a = (scalar.astype(np.float32) * native_weights).sum(axis=1, dtype=np.float32)
@@ -964,7 +971,7 @@ def run_combine_send(
 
 def run_ffn(torch, owner, arena, control, phases, rank, ranks, device, fp8):
     ffn0 = ranks // 2
-    experts = STORAGE_EXPERTS // ranks
+    experts = experts_on_ffn(ranks)
     dedup_capacity = ffn0 * phases[0].capacity
     row_capacity = dedup_capacity * TOPK + experts * (ALIGNMENT - 1)
     for phase in phases:
@@ -1034,7 +1041,7 @@ def run_ffn(torch, owner, arena, control, phases, rank, ranks, device, fp8):
 def run_scheduled_ffn(torch, owner, arena, control, phases, rank, ranks, device, fp8):
     ops = torch.ops.afd_ascend
     ffn0 = ranks // 2
-    experts = STORAGE_EXPERTS // ranks
+    experts = experts_on_ffn(ranks)
     row_capacity = ffn0 * phases[0].capacity * TOPK + experts * (ALIGNMENT - 1)
     stream = torch.npu.current_stream(device)
     for phase in phases:
@@ -1172,7 +1179,7 @@ def profile_attention_inputs(torch, phase, rank, ranks, device, fp8, sf_layout):
 
 
 def profile_ffn_inputs(torch, phase, rank, ranks, device):
-    local_experts = STORAGE_EXPERTS // ranks
+    local_experts = experts_on_ffn(ranks)
     row_capacity = ranks // 2 * phase.capacity * TOPK + local_experts * (ALIGNMENT - 1)
     prefixes = (
         torch.empty(ranks, device=device, dtype=torch.int32),
@@ -1187,9 +1194,17 @@ def profile_ffn_inputs(torch, phase, rank, ranks, device):
     return row_capacity, prefixes, expected
 
 
+def control_records(stride):
+    # DS publishes a record per source. The return side still uses four
+    # cache lines with multiple FFN generation sectors per line.
+    return (
+        MAX_DISPATCH_SOURCES if stride == DISPATCH_CONTROL_STRIDE else MAX_CONTROL_PEERS
+    )
+
+
 def read_control_generation(raw, stride, offset, peers, generation):
     if (
-        raw.shape != (MAX_CONTROL_PEERS * stride,)
+        raw.shape != (control_records(stride) * stride,)
         or raw.dtype != np.uint8
         or not raw.flags.c_contiguous
     ):
@@ -1212,9 +1227,10 @@ def verify_control_generation(ranks):
         (DISPATCH_CONTROL_STRIDE, DISPATCH_READY_OFFSET),
         (CONTROL_ALIGNMENT_BYTES, 0),
     ):
-        raw = np.zeros(MAX_CONTROL_PEERS * stride, dtype=np.uint8)
+        records = control_records(stride)
+        raw = np.zeros(records * stride, dtype=np.uint8)
         flags = np.ndarray(
-            (MAX_CONTROL_PEERS,),
+            (records,),
             dtype="<u8",
             buffer=raw,
             offset=offset,
@@ -1313,7 +1329,7 @@ def emit_profile_contract(
         capacity=capacity,
         h=HIDDEN,
         topk=TOPK,
-        physical_experts=STORAGE_EXPERTS,
+        routed_experts=ACTIVE_EXPERTS,
         alignment=ALIGNMENT,
         native_testing_path=str(testing_file),
         native_testing_sha256=testing_sha,

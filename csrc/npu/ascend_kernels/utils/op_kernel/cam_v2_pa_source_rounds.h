@@ -25,7 +25,7 @@ struct PaSourceRound {
 
 struct alignas(128) PaIndependentRounds {
     uint64_t enabled;
-    PaSourceRound last_pick[4];
+    PaSourceRound last_pick[AfdNativeCapacity::kMaxSourceSlots];
 };
 
 constexpr auto kPaIndependentRoundsOffset = kRoleLayoutOffset + sizeof(RoleLayout);

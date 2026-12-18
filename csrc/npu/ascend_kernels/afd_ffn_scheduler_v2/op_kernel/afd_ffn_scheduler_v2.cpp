@@ -198,7 +198,7 @@ __aicore__ inline PickResult Select(
     uint64_t candidate = 0;
     bool waiting = false;
     #pragma unroll
-    for (int source = 0; source < kAfdMaxSources; ++source) {
+    for (int source = 0; source < deep_ep::afd::kLegacySources; ++source) {
         if (static_cast<uint32_t>(source) < sources && (expectedSources & (1u << source)) != 0) {
             const uint64_t seen = AscendC::ReadGmByPassDCache(observation + source);
             if (seen == 0) {
@@ -218,7 +218,7 @@ __aicore__ inline PickResult Select(
         return kMismatch;
     }
     #pragma unroll
-    for (int source = 0; source < kAfdMaxSources; ++source) {
+    for (int source = 0; source < deep_ep::afd::kLegacySources; ++source) {
         if (static_cast<uint32_t>(source) < sources && (expectedSources & (1u << source)) != 0 &&
             AscendC::ReadGmByPassDCache(&control->source[source].ready.generation) != candidate) {
             return kMismatch;
@@ -228,7 +228,7 @@ __aicore__ inline PickResult Select(
 
     bool first = true;
     #pragma unroll
-    for (uint32_t source = 0; source < kAfdMaxSources; ++source) {
+    for (uint32_t source = 0; source < deep_ep::afd::kLegacySources; ++source) {
         if (source >= sources || (expectedSources & (1u << source)) == 0) {
             continue;
         }
@@ -252,7 +252,7 @@ __aicore__ inline bool DaRowsFit(const __gm__ AfdDispatchControl* control, GM_AD
     uint32_t record_bound, uint32_t qalloc)
 {
     constexpr int kAlignment = 32;
-    constexpr int kLocalExperts = 512 / Ranks;
+    constexpr int kLocalExperts = AfdNativeCapacity::Flash::kExperts / FfnCount<Ranks>();
     if (record_bound * AfdNativeCapacity::kTopK + kLocalExperts * (kAlignment - 1) <= qalloc) {
         return true;
     }
@@ -277,7 +277,7 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     const uint32_t MaxPerSource = role.source_mask ? kDaWindowTokens : AfdNativeCapacity::kMaxTokensPerRank;
     const uint32_t MaxRecords = (role.source_mask ? Ranks : Sources) * MaxPerSource;
     constexpr int Alignment = 32;
-    constexpr int LocalExperts = 512 / Ranks;
+    constexpr int LocalExperts = AfdNativeCapacity::Flash::kExperts / FfnCount<Ranks>();
     phase = AscendC::ReadGmByPassDCache(&active->phase);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     generation = AscendC::ReadGmByPassDCache(&active->generation);

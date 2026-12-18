@@ -164,7 +164,7 @@ def attention(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
 
 def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
     ops = torch.ops.afd_ascend
-    experts = native.STORAGE_EXPERTS // ranks
+    experts = native.experts_on_ffn(ranks)
     matrices = layered_weights(torch, device, experts)
     stream = torch.npu.current_stream(device)
     for layer, (arena, phase) in enumerate(zip(arenas, phases, strict=False)):
@@ -203,19 +203,17 @@ def ffn(torch, owner, arenas, pending, phases, rank, ranks, device, fp8):
             expected.physical_rows,
         ]
         group_list = torch.full((experts,), -1, dtype=torch.int64, device=device)
-        recv_x, recv_sf, recv_weights, metadata = (
-            ops.afd_dispatch_recv_piece_gmm_v2(
-                arena["buffer"],
-                arena["workspace"],
-                *prefixes[:2],
-                arena["device_context"],
-                arena["control"],
-                group_list,
-                ranks,
-                rank,
-                da.QALLOC,
-                fp8,
-            )
+        recv_x, recv_sf, recv_weights, metadata = ops.afd_dispatch_recv_piece_gmm_v2(
+            arena["buffer"],
+            arena["workspace"],
+            *prefixes[:2],
+            arena["device_context"],
+            arena["control"],
+            group_list,
+            ranks,
+            rank,
+            da.QALLOC,
+            fp8,
         )
         rows = expected.physical_rows
         layer_index = torch.full((1,), layer, dtype=torch.int64, device=device)

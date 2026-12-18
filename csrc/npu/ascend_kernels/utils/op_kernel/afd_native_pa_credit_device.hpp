@@ -14,13 +14,12 @@
 
 namespace deep_ep::afd {
 
-template <bool MatchPaViewsOnce = false>
+template <int Ranks, bool MatchPaViewsOnce = false>
 __aicore__ __forceinline__ bool pa_slot_views_match(GM_ADDR payload, GM_ADDR return_control, GM_ADDR device_context,
     int32_t rank, GM_ADDR workspace = nullptr)
 {
     constexpr auto kReturnOffset = kAfdFfnWorkspaceBytes + sizeof(AfdDispatchControl);
-    constexpr int32_t kMaxAttentionRanks = 4;
-    if (device_context == nullptr || rank < 0 || rank >= kMaxAttentionRanks) {
+    if (device_context == nullptr || rank < 0 || rank >= FfnStart<Ranks>()) {
         return false;
     }
     if constexpr (MatchPaViewsOnce) {
@@ -60,17 +59,17 @@ __aicore__ __forceinline__ bool admit_pa_slot(__gm__ AfdPaSlotCredit* slot,
         const auto credit = AscendC::ReadGmByPassDCache(&slot->credit_generation);
         bool admitted;
         if constexpr (Receiving) {
-            static_assert(Ranks == 4 || Ranks == 8, "PA Credit requires A5 2A2F or 4A4F");
+            static_assert(AfdNativeCapacity::ValidWorld(Ranks), "Invalid credit geometry");
             uint32_t arrived = 0;
             #pragma unroll
-            for (int peer = 0; peer < Ranks / 2; ++peer) {
+            for (int peer = 0; peer < FfnCount<Ranks>(); ++peer) {
                 const uint32_t bit = 1u << peer;
                 if ((expected_f & bit) != 0 && AscendC::ReadGmByPassDCache(
-                        const_cast<__gm__ uint64_t*>(&return_control->source[peer].generation)) == generation) {
+                        const_cast<__gm__ uint64_t*>(&return_control->source[peer % 4].sector[peer / 4].generation)) == generation) {
                     arrived |= bit;
                 }
             }
-            constexpr uint32_t kAllF = (1u << (Ranks / 2)) - 1;
+            constexpr uint32_t kAllF = (1u << (FfnCount<Ranks>())) - 1;
             admitted = expected_f == kAllF && can_retire_pa_slot(reserved, credit, generation, expected_f, arrived);
         } else {
             admitted = can_reserve_pa_slot(reserved, credit, generation);

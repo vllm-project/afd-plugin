@@ -21,7 +21,7 @@ extern "C" __global__ __aicore__ void afd_ffn_poll_v2(
     auto* incoming = reinterpret_cast<__gm__ AfdDispatchControl*>(control);
     auto* observed = reinterpret_cast<__gm__ uint64_t*>(observation);
     #pragma unroll
-    for (int source = 0; source < kAfdMaxSources; ++source) {
+    for (int source = 0; source < deep_ep::afd::kLegacySources; ++source) {
         const uint64_t generation = static_cast<uint32_t>(source) < sources
             ? AscendC::ReadGmByPassDCache(&incoming->source[source].ready.generation) : 0;
         AscendC::WriteGmByPassDCache(observed + source, generation);

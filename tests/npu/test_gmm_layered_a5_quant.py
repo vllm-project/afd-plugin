@@ -383,18 +383,20 @@ def test_a5_fixed_capacity_route_prefix(ascend950_ops_runtime, dispatch_fp8):
 
 
 @pytest.mark.parametrize(
-    "counts",
+    "counts,hidden",
     [
-        pytest.param((0, 0, 0, 0), id="empty"),
-        pytest.param((32, 0, 64, 32), id="partial"),
-        pytest.param((512, 0, 0, 0), id="full"),
+        pytest.param((0, 0, 0, 0), 4096, id="empty"),
+        pytest.param((32, 0, 64, 32), 4096, id="partial"),
+        pytest.param((512, 0, 0, 0), 4096, id="full"),
+        pytest.param((0,) * 95 + (32,), 5120, id="last-of-96"),
+        pytest.param((0,) * 191 + (32,), 5120, id="last-of-192"),
     ],
 )
-def test_a5_cam_v2_preweight_skips_unused_rows(ascend950_ops_runtime, counts):
+def test_a5_cam_v2_preweight_skips_unused_rows(ascend950_ops_runtime, counts, hidden):
     torch = ascend950_ops_runtime
     from afd_plugin.model_executor.ffn.npu.cam_v2_preweight import apply_route_weights
 
-    capacity, hidden = 512, 4096
+    capacity = 512
     values = (
         torch.arange(capacity * hidden, dtype=torch.float32, device="npu")
         .reshape(capacity, hidden)

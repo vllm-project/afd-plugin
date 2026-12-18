@@ -11,7 +11,7 @@ namespace {
 using namespace AfdNativeFfnPiecePlanConfig;
 enum Input { kBuffer, kWorkspace, kControl, kReturnControl };
 enum Output { kRankPrefix, kExpertPrefix, kPlan };
-constexpr int64_t kDispatchControlBytes = 9216;
+constexpr int64_t kDispatchControlBytes = AfdNativeCapacity::kControlPlaneBytes;
 
 struct ShapeConfig {
     int64_t ranks;
@@ -32,7 +32,7 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
         return false;
     }
     const int64_t maxPadded = *ranks / 2 * AfdNativeCapacity::kMaxTokensPerRank * AfdNativeCapacity::kTopK +
-        kExperts / *ranks * (kAlignment - 1);
+        AfdNativeCapacity::kFlash.LocalExperts(*ranks) * (kAlignment - 1);
     const int64_t maxAligned = (maxPadded + kAlignment - 1) / kAlignment * kAlignment;
     if (*qalloc <= 0 || *qalloc > maxAligned || *qalloc % kAlignment != 0) {
         return false;
@@ -65,7 +65,7 @@ static ge::graphStatus TilingForAfdFfnPiecePlanV2(gert::TilingContext* context)
         (VectorSize(context->GetInputShape(kReturnControl)) != kReturnControlBytes &&
          VectorSize(context->GetInputShape(kReturnControl)) != deep_ep::afd::kAfdPaDeviceReturnControlBytes) ||
         VectorSize(context->GetOutputShape(kRankPrefix)) != config.ranks ||
-        VectorSize(context->GetOutputShape(kExpertPrefix)) != kExperts / config.ranks ||
+        VectorSize(context->GetOutputShape(kExpertPrefix)) != AfdNativeCapacity::kFlash.LocalExperts(config.ranks) ||
         VectorSize(context->GetOutputShape(kPlan)) != kResultWords ||
         !IsType(context->GetInputDesc(kBuffer), ge::DT_UINT8) ||
         !IsType(context->GetInputDesc(kWorkspace), ge::DT_UINT8) ||
@@ -120,7 +120,7 @@ static graphStatus InferAfdFfnPiecePlanV2Shape(gert::InferShapeContext* context)
     rank_prefix->SetDimNum(1);
     rank_prefix->SetDim(0, config.ranks);
     expert_prefix->SetDimNum(1);
-    expert_prefix->SetDim(0, kExperts / config.ranks);
+    expert_prefix->SetDim(0, AfdNativeCapacity::kFlash.LocalExperts(config.ranks));
     plan->SetDimNum(1);
     plan->SetDim(0, kResultWords);
     return GRAPH_SUCCESS;

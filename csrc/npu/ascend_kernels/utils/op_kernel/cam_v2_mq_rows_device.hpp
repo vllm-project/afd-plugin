@@ -35,7 +35,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void compact_experts(
     __gm__ uint32_t* counts, __gm__ uint64_t* rows, __gm__ uint32_t* result,
     uint64_t generation, uint64_t layer, uint32_t tokens, uint32_t lane)
 {
-    static_assert(Experts % 32 == 0 && Sources * Experts * (1 + kDaSlots) <= kMaxRows);
+    static_assert(Experts > 0 && Experts <= AfdNativeCapacity::kMaxRoutedExperts);
     const int tid = static_cast<int>(threadIdx.x);
     int offset = 0;
     int total = 0;
@@ -43,7 +43,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) void compact_experts(
     #pragma unroll
     for (int base = 0; base < static_cast<int>(Experts); base += 32) {
         const int expert = base + tid;
-        const auto n = asc_ldcg(counts + expert);
+        const auto n = expert < static_cast<int>(Experts) ? asc_ldcg(counts + expert) : 0U;
         const bool bad = n > tokens;
         invalid += bad;
         total += bad ? 0 : static_cast<int>(n);

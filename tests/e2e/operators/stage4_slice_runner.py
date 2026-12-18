@@ -99,7 +99,7 @@ def route_matrix(case, token_ids, geometry):
         local = np.where(tokens == 0, np.array([0, 1, 2, 3, 4, 5]), local)
     else:
         raise ValueError(case)
-    return (ACTIVE_EXPERTS + peer * experts + local).astype(np.int64)
+    return (peer * experts + local).astype(np.int64)
 
 
 def fixture_for(ranks, case):
@@ -161,7 +161,7 @@ def preweighted_bits(token_ids, routes, feature_columns=None):
 def peer_partials(fixture, token_ids):
     geo = fixture.geometry
     token_routes = route_matrix(fixture.case, token_ids, geo)
-    peers = (token_routes - ACTIVE_EXPERTS) // geo.experts
+    peers = token_routes // geo.experts
     tiled_ids = np.repeat(token_ids, TOP_K)
     tiled_k = np.tile(np.arange(TOP_K), token_ids.size)
     rows = bf16_value(preweighted_bits(tiled_ids, tiled_k)).reshape(-1, TOP_K, FEATURES)
@@ -191,7 +191,7 @@ def return_bits(fixture, token_ids, peer_order="native"):
 
 def peer_local_routes(fixture, ids, peer):
     geo = fixture.geometry
-    local = route_matrix(fixture.case, ids, geo) - ACTIVE_EXPERTS - peer * geo.experts
+    local = route_matrix(fixture.case, ids, geo) - peer * geo.experts
     return np.where((local >= 0) & (local < geo.experts), local, -1)
 
 

@@ -34,6 +34,59 @@ __aicore__ inline void PublishSelection(__gm__ AfdFfnActive* active, GM_ADDR con
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
+// Validate the whole DP before committing any source progress. Per-rank
+// history survives another DP running at a different layer or round.
+__aicore__ inline PickResult AdmitPaGroup(__gm__ AfdDispatchControl* control,
+    __gm__ uint64_t* observation, __gm__ PaIndependentRounds* history,
+    __gm__ AfdPaDeviceRoundLedger* ledger, uint32_t sources, uint32_t group, uint32_t width,
+    uint32_t layers, uint64_t& generation, uint64_t& model_layer)
+{
+    if (!group || width > sources || !CompleteDpGroups(group, width)) return kMismatch;
+    PaSourceRound rounds[kAfdMaxSources]{};
+    uint32_t count = 0;
+    PaSourceRound first{};
+    for (uint32_t rank = 0; rank < sources; ++rank) {
+        if (!(group & (1U << rank))) continue;
+        auto& source = control->source[rank];
+        auto& ready = source.ready;
+        const auto epoch = AscendC::ReadGmByPassDCache(observation + rank);
+        if (!epoch || epoch != AscendC::ReadGmByPassDCache(&ready.generation)) return kMismatch;
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        const PaSourceRound next{epoch, AscendC::ReadGmByPassDCache(&ready.pa_base_generation),
+            AscendC::ReadGmByPassDCache(&ready.pa_round_index),
+            AscendC::ReadGmByPassDCache(&ready.pa_microbatch_tokens),
+            AscendC::ReadGmByPassDCache(&ready.pa_round_tokens),
+            AscendC::ReadGmByPassDCache(&ready.model_layer)};
+        if (!CanAdmitPaSourceRound(read_pa_source_round(&history->last_pick[rank]), next,
+                AscendC::ReadGmByPassDCache(&source.token_count.value), layers)) return kMismatch;
+        if (count && (next.generation != first.generation || next.base != first.base ||
+            next.layer != first.layer || next.quantum != first.quantum || next.round != first.round ||
+            AfdNativeCapacity::PaRoundCount(next.tokens, next.quantum) !=
+                AfdNativeCapacity::PaRoundCount(first.tokens, first.quantum))) return kMismatch;
+        if (!count) first = next;
+        rounds[rank] = next;
+        ++count;
+    }
+    if (count != width) return kMismatch;
+    for (uint32_t rank = 0; rank < sources; ++rank) {
+        if (!(group & (1U << rank))) continue;
+        const auto& next = rounds[rank];
+        auto* saved = &history->last_pick[rank];
+        AscendC::WriteGmByPassDCache(&saved->generation, next.generation);
+        AscendC::WriteGmByPassDCache(&saved->base, next.base);
+        AscendC::WriteGmByPassDCache(&saved->round, next.round);
+        AscendC::WriteGmByPassDCache(&saved->tokens, next.tokens);
+        AscendC::WriteGmByPassDCache(&saved->quantum, next.quantum);
+        AscendC::WriteGmByPassDCache(&saved->layer, next.layer);
+        AscendC::WriteGmByPassDCache(&ledger->f_total_tokens[rank], next.tokens);
+    }
+    AscendC::WriteGmByPassDCache(&ledger->f_microbatch, first.base);
+    AscendC::WriteGmByPassDCache(&ledger->f_round_tokens, first.quantum);
+    generation = first.generation;
+    model_layer = first.layer;
+    return kSelectionMade;
+}
+
 __aicore__ inline PickResult SelectPaDevice(__gm__ AfdDispatchControl* control,
     __gm__ uint64_t* observation, __gm__ AfdFfnActive* active, __gm__ AfdPaWindowDirectory* directory,
     GM_ADDR workspace, uint32_t sources, uint32_t members, uint32_t layerCount,
@@ -48,6 +101,18 @@ __aicore__ inline PickResult SelectPaDevice(__gm__ AfdDispatchControl* control,
         return kMismatch;
     }
     auto* independent = pa_independent_rounds(workspace);
+    const auto width = read_role_layout(workspace).dp_width;
+    if (width) {
+        if ((approved & ~members) ||
+            AscendC::ReadGmByPassDCache(&independent->enabled) != kPaIndependentRoundsMode ||
+            AdmitPaGroup(control, observation, independent, ledger, sources, approved, width,
+                layerCount, generation, modelLayer) != kSelectionMade) return kMismatch;
+        mask = approved;
+        phase = kAfdFfnSelected;
+        AscendC::WriteGmByPassDCache(&directory->mode[0], kAfdWindowPa);
+        PublishSelection(active, reinterpret_cast<GM_ADDR>(control), 0, generation, mask, modelLayer);
+        return kSelectionMade;
+    }
     if (AscendC::ReadGmByPassDCache(&independent->enabled) == kPaIndependentRoundsMode) {
         if (approved && ((approved & members) != approved || (approved & (approved - 1)))) return kMismatch;
         const auto picked = PickIndependentPaSource(control, observation, ledger, independent,
@@ -159,7 +224,7 @@ __aicore__ inline PickResult SelectPaDevice(__gm__ AfdDispatchControl* control,
     return kSelectionMade;
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __gm__ uint64_t* observation,
     GM_ADDR workspace, __gm__ AfdFfnActive* active, uint32_t eligible, uint32_t qalloc,
     uint32_t layer_count, uint64_t& generation, uint64_t& mask, uint64_t& phase, uint64_t& model_layer,
@@ -170,7 +235,7 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
     const uint32_t maxPerSource = role.source_mask ? kDaWindowTokens : AfdNativeCapacity::kMaxTokensPerRank;
     const uint32_t maxRecords = (role.source_mask ? Ranks : Sources) * maxPerSource;
     constexpr int Alignment = 32;
-    constexpr int LocalExperts = 512 / Ranks;
+    constexpr int LocalExperts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
     phase = AscendC::ReadGmByPassDCache(&active->phase);
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     generation = AscendC::ReadGmByPassDCache(&active->generation);
@@ -184,6 +249,11 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
         reinterpret_cast<GM_ADDR>(control) + da_base_slot * stride);
     auto* history = reinterpret_cast<__gm__ AfdFfnDaHistory*>(workspace + kAfdFfnDaHistoryOffset);
     auto* prefix = reinterpret_cast<__gm__ AfdFfnDaTrialPrefixes*>(workspace + kAfdFfnDaTrialOffset);
+    // Each slot must independently contain complete DPs. An A rank in
+    // another slot cannot satisfy a missing member, even at the same layer.
+    if (role.dp_width && (role.dp_width > Sources || !require_exact ||
+        !CompleteDpGroups(eligible & ((1u << Sources) - 1), role.dp_width) ||
+        !CompleteDpGroups(eligible >> Sources, role.dp_width))) return kMismatch;
     uint64_t epochs[Ranks]{};
     uint32_t selected = 0, records = 0;
     uint64_t selected_generation = 0;
@@ -218,6 +288,7 @@ __aicore__ inline PickResult SelectDualDa(__gm__ AfdDispatchControl* control, __
                 continue;
             }
         }
+        if (role.dp_width && member % Sources % role.dp_width && epochs[member - 1] != epoch) return kMismatch;
         epochs[member] = epoch;
         records += tokens;
         selected |= bit;

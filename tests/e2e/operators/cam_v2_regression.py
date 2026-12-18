@@ -35,23 +35,29 @@ NPU = "tests/npu/test_gmm_layered_a5_quant.py"
 
 def check_layout():
     with tempfile.TemporaryDirectory(prefix="cam-v2-layout-") as work:
-        binary = Path(work) / "layout"
-        subprocess.run(
-            [
-                os.environ.get("CXX", "g++"),
-                "-std=c++17",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-I",
-                ROOT / "csrc/npu/ascend_kernels/utils/op_kernel",
-                HERE / "cam_v2_layout.cpp",
-                "-o",
-                binary,
-            ],
-            check=True,
-        )
-        subprocess.run([binary], check=True)
+        for name in ("cam_v2_layout", "cam_v2_peer_plan"):
+            binary = Path(work) / name
+            subprocess.run(
+                [
+                    os.environ.get("CXX", "g++"),
+                    "-std=c++17",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I",
+                    ROOT / "csrc/npu/ascend_kernels/utils/op_kernel",
+                    "-I",
+                    ROOT / "csrc/npu/ascend_kernels",
+                    "-I",
+                    ROOT / "csrc/npu/pybind/cam_v2_owner",
+                    HERE / f"{name}.cpp",
+                    "-o",
+                    binary,
+                ],
+                check=True,
+            )
+            subprocess.run([binary], check=True)
 
 
 def check_queues():
@@ -278,7 +284,7 @@ def main():
                 expected.add(f"{NPU}::test_a5_mx_layer_selection[{stage}-{variant}]")
         for precision in ("bf16", "mxfp8"):
             expected.add(f"{NPU}::test_a5_fixed_capacity_route_prefix[{precision}]")
-        for case in ("empty", "partial", "full"):
+        for case in ("empty", "partial", "full", "last-of-96", "last-of-192"):
             expected.add(f"{NPU}::test_a5_cam_v2_preweight_skips_unused_rows[{case}]")
         if {
             line for line in result.stdout.splitlines() if line.startswith(NPU + "::")

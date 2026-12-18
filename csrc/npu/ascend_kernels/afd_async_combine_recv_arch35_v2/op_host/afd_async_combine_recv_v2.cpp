@@ -29,9 +29,10 @@ struct ShapeConfig {
     int32_t paCommRoundTokens;
 
     int64_t Rows() const { return numTokens == 0 ? 1 : numTokens; }
+    AfdNativeCapacity::Geometry model;
 };
 
-bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
+bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config, const gert::Shape* operand)
 {
     if (attrs == nullptr) {
         return false;
@@ -50,21 +51,23 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
         return false;
     }
     if (ranks == nullptr || rank == nullptr || numTokens == nullptr || expectedF == nullptr || generation == nullptr ||
-        (*ranks != 4 && *ranks != 8) || *rank < 0 || *rank >= *ranks / 2 ||
+        !AfdNativeCapacity::ValidWorld(*ranks) || *rank < 0 || *rank >= AfdNativeCapacity::SourceSlots(*ranks) ||
         *numTokens < 0 || *numTokens > (pa ? kPaMaxTokensPerRank : kMaxTokensPerRank) || *generation == 0 ||
         (pa && !AfdNativeCapacity::ValidPaBaseGeneration(
             static_cast<uint64_t>(*generation), static_cast<int32_t>(roundSize)))) {
         return false;
     }
-    const int64_t allowedF = (int64_t{1} << (*ranks / 2)) - 1;
+    const int64_t allowedF = (int64_t{1} << AfdNativeCapacity::FfnRanks(*ranks)) - 1;
     if (*expectedF < 0 || *expectedF > allowedF || (pa && *expectedF != allowedF) ||
         (usePaSlot != nullptr && *usePaSlot != 0 && (*usePaSlot != 1 || *expectedF != allowedF))) {
         return false;
     }
-    // The mask indexes the upper-half F ranks relative to the first F.
+    // The mask indexes FFN ranks relative to the first FFN partition.
     config = {*ranks, static_cast<int32_t>(*rank), static_cast<int32_t>(*numTokens),
         static_cast<int32_t>(*expectedF), static_cast<uint64_t>(*generation),
-        usePaSlot != nullptr && *usePaSlot == 1, static_cast<int32_t>(roundSize)};
+        usePaSlot != nullptr && *usePaSlot == 1, static_cast<int32_t>(roundSize), AfdNativeCapacity::kFlash};
+    if (!operand || operand->GetDimNum() != 1) return false;
+    config.model = deep_ep::afd::ReturnGeometry(operand->GetDim(0), config.ranks);
     return true;
 }
 
@@ -81,10 +84,10 @@ bool IsRegisteredBuffer(const gert::StorageShape* shape, const ShapeConfig& conf
     }
     const auto bytes = shape->GetStorageShape().GetDim(0);
     return config.paCommRoundTokens != 0 ?
-        bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, false) :
-        (AfdNativeCapacity::IsRegisteredPayloadBytes(bytes, config.ranks) ||
+        bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, false, config.model) :
+        (AfdNativeCapacity::IsRegisteredPayloadBytes(bytes, config.ranks, config.model) ||
          (config.numTokens <= deep_ep::afd::kDaWindowTokens &&
-          deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, true, false)));
+          deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, true, false, false, config.model)));
 }
 
 bool IsReturnControl(const gert::StorageShape* shape, const ShapeConfig& config)
@@ -117,13 +120,14 @@ namespace optiling {
 static ge::graphStatus TilingForAfdNativeCombineRecv(gert::TilingContext* context)
 {
     ShapeConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config) ||
-        !IsStorageMatrix(context->GetInputShape(kTopkIdx), config.Rows(), kTopK) ||
+    const auto* modelInput = context->GetInputShape(kBuffer);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, &modelInput->GetStorageShape()) ||
+        !IsStorageMatrix(context->GetInputShape(kTopkIdx), config.Rows(), config.model.topK) ||
         !IsRegisteredBuffer(context->GetInputShape(kBuffer), config) ||
         !IsVector(context->GetInputShape(kDeviceContext), kNativeContextBytes) ||
         !IsReturnControl(context->GetInputShape(kReturnControl), config) ||
-        !IsStorageMatrix(context->GetOutputShape(kCombinedX), config.Rows(), kHidden) ||
-        !IsStorageMatrix(context->GetOutputShape(kCombinedWeights), config.Rows(), kTopK) ||
+        !IsStorageMatrix(context->GetOutputShape(kCombinedX), config.Rows(), config.model.hidden) ||
+        !IsStorageMatrix(context->GetOutputShape(kCombinedWeights), config.Rows(), config.model.topK) ||
         platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv() < kVecCores) {
         return ge::GRAPH_FAILED;
     }
@@ -142,7 +146,9 @@ static ge::graphStatus TilingForAfdNativeCombineRecv(gert::TilingContext* contex
     tiling->paCommRoundTokens = config.paCommRoundTokens;
     workspace[0] = 0;
     context->SetBlockDim(kVecCores);
-    context->SetTilingKey(config.ranks == 4 ? kFourRanks : kEightRanks);
+    const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
+    if (!wire) return ge::GRAPH_FAILED;
+    context->SetTilingKey(wire);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -161,11 +167,12 @@ namespace ge {
 static graphStatus InferAfdNativeCombineRecvShape(gert::InferShapeContext* context)
 {
     ShapeConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config) || !IsMatrix(context->GetInputShape(kTopkIdx), config.Rows(), kTopK)) {
+    const auto* modelInput = context->GetInputShape(kBuffer);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, modelInput) || !IsMatrix(context->GetInputShape(kTopkIdx), config.Rows(), config.model.topK)) {
         return GRAPH_FAILED;
     }
-    SetMatrix(context->GetOutputShape(kCombinedX), config.Rows(), kHidden);
-    SetMatrix(context->GetOutputShape(kCombinedWeights), config.Rows(), kTopK);
+    SetMatrix(context->GetOutputShape(kCombinedX), config.Rows(), config.model.hidden);
+    SetMatrix(context->GetOutputShape(kCombinedWeights), config.Rows(), config.model.topK);
     return GRAPH_SUCCESS;
 }
 

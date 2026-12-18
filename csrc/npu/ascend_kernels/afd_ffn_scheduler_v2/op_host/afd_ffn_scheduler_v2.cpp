@@ -10,7 +10,7 @@ namespace {
 enum Input { kControl, kNativeWorkspace, kObservation };
 enum Output { kPick };
 
-constexpr int64_t kControlBytes = 9216;
+constexpr int64_t kControlBytes = AfdNativeCapacity::kControlPlaneBytes;
 constexpr int64_t kVectorWords = 4;
 constexpr uint32_t kTilingKey = 0;
 
@@ -31,7 +31,7 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, AfdNativeFfnSchedulerTilingData
     }
     constexpr int64_t kAlignment = 32;
     const auto maxRows = *ranks / 2 * AfdNativeCapacity::kMaxTokensPerRank * AfdNativeCapacity::kTopK +
-        512 / *ranks * (kAlignment - 1);
+        AfdNativeCapacity::kFlash.LocalExperts(*ranks) * (kAlignment - 1);
     const auto maxAligned = (maxRows + kAlignment - 1) / kAlignment * kAlignment;
     if ((daRows != nullptr && (*daRows < 0 || *daRows > maxAligned || *daRows % kAlignment != 0)) ||
         (layers != nullptr && (*layers < 0 || *layers > INT32_MAX))) {

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #pragma once
 
+#include "afd_native_capacity.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -9,8 +10,9 @@ namespace deep_ep {
 namespace afd {
 
 constexpr int kAfdMinPhysicalRanks = 4;
-constexpr int kAfdMaxPhysicalRanks = 8;
-constexpr int kAfdMaxSources = kAfdMaxPhysicalRanks / 2;
+constexpr int kAfdMaxPhysicalRanks = AfdNativeCapacity::kMaxMembers;
+constexpr int kAfdMaxSources = AfdNativeCapacity::kMaxSourceSlots;
+constexpr int kLegacySources = 4;
 constexpr int kAfdMaxExpertsPerRank = 512;
 constexpr int kAfdPeerTableOffset = 64;
 constexpr std::size_t kAfdControlAlignment = 128;
@@ -62,6 +64,7 @@ struct AfdDispatchControl {
     AfdDispatchSource source[kAfdMaxSources];
 };
 
+static_assert(sizeof(AfdDispatchControl) == AfdNativeCapacity::kControlPlaneBytes);
 static_assert(sizeof(AfdDispatchReady) == kAfdControlAlignment, "Ready ABI size");
 static_assert(offsetof(AfdDispatchReady, generation) == 0, "Ready generation ABI offset");
 static_assert(offsetof(AfdDispatchReady, pa_round_tokens) == 40, "Ready round quantum offset");

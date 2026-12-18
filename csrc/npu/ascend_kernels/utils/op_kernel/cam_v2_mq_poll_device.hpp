@@ -22,10 +22,10 @@ __aicore__ inline void fence()
     ac::DataSyncBarrier<ac::MemDsbT::DDR>();
 }
 
-template <uint32_t kSources, uint32_t kExperts>
+template <uint32_t kSources, uint32_t kExperts, uint32_t MaxRows>
 __aicore__ inline bool scan(__gm__ AfdDispatchSource& source, uint64_t retired, bool pa,
     uint32_t lane, const PollArgs& cfg, __gm__ Observation* latest, __gm__ Observation* current,
-    __gm__ uint64_t* rows, __gm__ uint32_t* result, uint32_t& count, uint32_t& controls)
+    __gm__ uint64_t* rows, __gm__ uint32_t* result, uint32_t& count, uint64_t& controls)
 {
     const uint64_t generation = ac::ReadGmByPassDCache(&source.ready.generation);
     if (generation <= retired) return true;
@@ -39,6 +39,8 @@ __aicore__ inline bool scan(__gm__ AfdDispatchSource& source, uint64_t retired, 
     const uint64_t pa_quantum = pa ? ac::ReadGmByPassDCache(&source.ready.pa_round_tokens) : 0;
     if (tokens > (pa ? AfdNativeCapacity::kPaCommunicationRoundTokens : kDaWindowTokens) || layer >= cfg.layers) return false;
 
+    // Reject an incompatible snapshot before the SIMT warp touches the output.
+    if (count > MaxRows - kExperts) return false;
     const uint32_t begin = count;
     // count is private scratch until the final snapshot release. Leave the
     // previous lane's rows intact when a publication changes during the scan.
@@ -48,7 +50,7 @@ __aicore__ inline bool scan(__gm__ AfdDispatchSource& source, uint64_t retired, 
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     fence();
     const auto added = ac::ReadGmByPassDCache(result);
-    if (added > kExperts || added > kMaxRows - begin) return false;
+    if (added > kExperts || added > MaxRows - begin) return false;
     count += added;
     if (ac::ReadGmByPassDCache(&source.ready.generation) != generation) {
         count = begin; // No row from an unstable publication is visible to AICPU.
@@ -70,17 +72,18 @@ __aicore__ inline bool scan(__gm__ AfdDispatchSource& source, uint64_t retired, 
     ac::WriteGmByPassDCache(&current->pa_tokens, pa_tokens);
     ac::WriteGmByPassDCache(&current->pa_quantum, pa_quantum);
     ac::WriteGmByPassDCache(&current->generation, generation);
-    if (count == begin) controls |= 1U << lane;
+    if (count == begin) controls |= uint64_t{1} << lane;
     return true;
 }
 
-template <int Ranks>
+template <int Ranks, class Spec, class Input>
 __aicore__ inline void poll_windows(GM_ADDR pa_control, GM_ADDR pa_workspace,
     GM_ADDR da_control, GM_ADDR da_workspace, __gm__ Observation* latest,
-    __gm__ PollOutput* output, const PollArgs& cfg)
+    __gm__ Input* output, const PollArgs& cfg)
 {
     constexpr uint32_t kSources = Ranks / 2;
-    constexpr uint32_t kExperts = 512 / Ranks;
+    constexpr uint32_t kExperts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
+    static_assert(kSources * kExperts * (1 + kDaSlots) <= Input::capacity);
     constexpr uint32_t kLanes = (1 + kDaSlots) * kSources;
     auto* pa = reinterpret_cast<__gm__ AfdDispatchControl*>(pa_control);
     auto* da = reinterpret_cast<__gm__ AfdDispatchControl*>(da_control);
@@ -113,25 +116,26 @@ __aicore__ inline void poll_windows(GM_ADDR pa_control, GM_ADDR pa_workspace,
         reinterpret_cast<__gm__ uint8_t*>(pa) + sizeof(AfdDispatchControl) + kAfdPaDeviceRoundLedgerOffset);
     const auto next_sources = cfg.pa_mask ? ac::ReadGmByPassDCache(&pa_ledger->f_next_sources) : 0;
     const uint32_t pa_required = next_sources ? static_cast<uint32_t>(next_sources) : cfg.pa_mask;
-    uint32_t count = 0, controls = 0;
-    bool valid = cfg.layers && cfg.layers <= 64 && da_slots <= kDaSlots &&
+    uint32_t count = 0;
+    uint64_t controls = 0;
+    bool valid = cfg.layers && cfg.layers <= AfdNativeCapacity::kMaxLayers && da_slots <= kDaSlots &&
         (!cfg.da_mask || (da_slots && da_stride && !(cfg.da_mask >> (da_slots * kSources))));
     for (uint32_t lane = 0; valid && lane < kLanes; ++lane) {
         const bool is_pa = lane < kSources;
         const auto member = is_pa ? lane : lane - kSources;
         const auto eligible = is_pa ? (!resume_pa && (cfg.pa_mask & (1U << member))) :
-                                      (cfg.da_mask & (1U << member));
+                                      (cfg.da_mask & (uint64_t{1} << member));
         if (!eligible) continue;
         if (is_pa) {
             const auto retired = independent ?
                 ac::ReadGmByPassDCache(&pa_history->last_pick[member].generation) :
                 ac::ReadGmByPassDCache(&pa_dir->retired_generation[0]);
-            valid = scan<kSources, kExperts>(pa->source[member], retired, true, lane, cfg, latest + lane, current + lane,
+            valid = scan<kSources, kExperts, Input::capacity>(pa->source[member], retired, true, lane, cfg, latest + lane, current + lane,
                          rows, count_gm, count, controls);
         } else {
             const auto retired = ac::ReadGmByPassDCache(
                 &da_history->retired_generation[member / kSources][member % kSources]);
-            valid = scan<kSources, kExperts>(da_dual_source<Ranks>(da, member, da_stride), retired, false, lane, cfg, latest + lane,
+            valid = scan<kSources, kExperts, Input::capacity>(da_dual_source<Ranks>(da, member, da_stride), retired, false, lane, cfg, latest + lane,
                          current + lane, rows, count_gm, count, controls);
         }
     }
@@ -141,12 +145,13 @@ __aicore__ inline void poll_windows(GM_ADDR pa_control, GM_ADDR pa_workspace,
     // Ready is released below, after the DDR fence. Only the reserved
     // words need clearing. Do not overwrite any live field twice before it.
     ac::WriteGmByPassDCache(snapshot + 7, 0U);
-    for (uint32_t i = 10; i < 16; ++i) ac::WriteGmByPassDCache(snapshot + i, 0U);
+    for (uint32_t i = kHighControls + 1; i < kPollHeaderWords; ++i) ac::WriteGmByPassDCache(snapshot + i, 0U);
     ac::WriteGmByPassDCache(snapshot + 3, valid ? 0U : 1U);
     ac::WriteGmByPassDCache(snapshot + 4, pa_required);
     ac::WriteGmByPassDCache(snapshot + 5, static_cast<uint32_t>(independent));
     ac::WriteGmByPassDCache(snapshot + 6, static_cast<uint32_t>(resume_pa));
-    ac::WriteGmByPassDCache(snapshot + 8, valid ? controls : 0U);
+    ac::WriteGmByPassDCache(snapshot + kLowControls, valid ? static_cast<uint32_t>(controls) : 0U);
+    ac::WriteGmByPassDCache(snapshot + kHighControls, valid ? static_cast<uint32_t>(controls >> 32) : 0U);
     ac::WriteGmByPassDCache(snapshot + 9, static_cast<uint32_t>(da_slots));
     ac::WriteGmByPassDCache(count_gm, valid ? count : 0U);
     fence();

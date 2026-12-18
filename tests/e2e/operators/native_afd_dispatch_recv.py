@@ -14,13 +14,17 @@ import numpy as np
 
 HIDDEN = 4096
 TOPK = 6
-STORAGE_EXPERTS = 512
 ACTIVE_EXPERTS = 256
 CAPACITY = 2048
 COMPILED_CAPACITIES = (CAPACITY, 32 * 1024)
 ALIGNMENT = 32
 SCALE_GROUP = 128
 WORKSPACE_BYTES = 10 * 1024 * 1024
+
+
+def experts_on_ffn(world):
+    ffn_ranks = world // 2
+    return ACTIVE_EXPERTS // ffn_ranks
 
 
 @dataclass(frozen=True)
@@ -67,9 +71,9 @@ def token_layout(fp8):
 
 def source_records(world, rank, geometry):
     sources = world // 2
-    experts_per_f = STORAGE_EXPERTS // world
-    local = rank * experts_per_f
-    remote = (sources + (rank - sources + 1) % sources) * experts_per_f
+    experts_per_f = experts_on_ffn(world)
+    local = (rank - sources) * experts_per_f
+    remote = (rank - sources + 1) % sources * experts_per_f
     if geometry == "tiny":
         return [
             (
@@ -93,7 +97,7 @@ def source_records(world, rank, geometry):
     k = np.arange(TOPK)
     target = (tokens[:, None] + (k >= TOPK // 2)) % sources
     expert = (tokens[:, None] // ALIGNMENT + 17 * k) % experts_per_f
-    routes = ACTIVE_EXPERTS + target * experts_per_f + expert
+    routes = target * experts_per_f + expert
     keep = (target == rank - sources).any(axis=1)
     return [(source, tokens[keep], routes[keep]) for source in range(sources)]
 
@@ -121,9 +125,10 @@ def prepare(world, rank, fp8, geometry, source_capacity=CAPACITY):
     records = np.zeros((world, source_capacity), dtype=layout)
     blocks = source_records(world, rank, geometry)
     receive_counts = np.zeros(world, dtype=np.int32)
-    experts_per_f = STORAGE_EXPERTS // world
+    experts_per_f = experts_on_ffn(world)
     local_experts = (
-        np.concatenate([routes for _, _, routes in blocks]) - rank * experts_per_f
+        np.concatenate([routes for _, _, routes in blocks])
+        - (rank - world // 2) * experts_per_f
     )
     record_id, k = np.nonzero((local_experts >= 0) & (local_experts < experts_per_f))
     experts = local_experts[record_id, k]
@@ -226,7 +231,7 @@ def verify_fixture(expected, world, fp8, geometry, source_capacity=CAPACITY):
             expected.counts.sum(),
             expected.x.shape[0],
         ) == (4096, 12288, 12288)
-        assert np.count_nonzero(expected.counts) == STORAGE_EXPERTS // world
+        assert np.count_nonzero(expected.counts) == experts_on_ffn(world)
     slots = expected.metadata[:, :TOPK]
     valid = slots[slots >= 0]
     assert np.unique(valid).size == valid.size == expected.counts.sum()
@@ -266,7 +271,7 @@ def verify_device(args, expected, rank, fp8):
     rank_prefix = torch.from_numpy(expected.rank_prefix).to(device)
     expert_prefix = torch.from_numpy(expected.expert_prefix).to(device)
     sources = args.physical_ranks // 2
-    expert_capacity = STORAGE_EXPERTS // args.physical_ranks
+    expert_capacity = experts_on_ffn(args.physical_ranks)
     row_capacity = sources * args.source_capacity * TOPK + expert_capacity * (
         ALIGNMENT - 1
     )

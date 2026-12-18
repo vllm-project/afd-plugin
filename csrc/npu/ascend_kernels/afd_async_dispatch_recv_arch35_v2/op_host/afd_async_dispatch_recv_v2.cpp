@@ -16,7 +16,6 @@ enum Output { kRecvX, kRecvSf, kRecvTopKWeights, kRecvSrcMetadata };
 
 // Pinned Native f5ea304 layout::EPSignals, including the aligned LB region.
 constexpr int64_t kNativeWorkspaceBytes = 10 * 1024 * 1024;
-constexpr int64_t kMetadataFields = kTopK + 2;
 
 struct ShapeConfig {
     int64_t ranks;
@@ -26,15 +25,16 @@ struct ShapeConfig {
     int32_t expectedSources;
     uint64_t generation;
 
-    int64_t MaxRecvTokens() const { return ranks / 2 * kMaxTokensPerRank; }
-    int64_t LocalExperts() const { return kExperts / ranks; }
+    int64_t MaxRecvTokens() const { return AfdNativeCapacity::SourceSlots(ranks) * kMaxTokensPerRank; }
+    int64_t LocalExperts() const { return model.LocalExperts(ranks); }
     ge::DataType OutputType() const { return fp8 ? ge::DT_FLOAT8_E4M3FN : ge::DT_BF16; }
     bool Bounded() const { return expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
         expectedSources == deep_ep::afd::kAfdUseFrozenDa || expectedSources == deep_ep::afd::kAfdPlanFrozenPa; }
     bool Live() const { return generation != 0 || expectedSources == deep_ep::afd::kAfdUseFrozenSources || Bounded(); }
+    AfdNativeCapacity::Geometry model;
 };
 
-bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
+bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config, const gert::Shape* operand)
 {
     if (attrs == nullptr) {
         return false;
@@ -47,10 +47,10 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
     const auto* generation = attrs->GetInt(kGenerationAttr);
     if (ranks == nullptr || rank == nullptr || rows == nullptr || fp8 == nullptr ||
         expectedSources == nullptr || generation == nullptr ||
-        (*ranks != 4 && *ranks != 8) || *rank < *ranks / 2 || *rank >= *ranks || (*fp8 != 0 && *fp8 != 1)) {
+        !AfdNativeCapacity::ValidWorld(*ranks) || *rank < AfdNativeCapacity::SourceSlots(*ranks) || *rank >= AfdNativeCapacity::RankSpan(*ranks) || (*fp8 != 0 && *fp8 != 1)) {
         return false;
     }
-    const int64_t sourceMask = (int64_t{1} << (*ranks / 2)) - 1;
+    const int64_t sourceMask = (int64_t{1} << (AfdNativeCapacity::SourceSlots(*ranks))) - 1;
     const bool scheduled = *expectedSources == deep_ep::afd::kAfdUseFrozenSources ||
         *expectedSources == deep_ep::afd::kAfdUseFrozenPiece || *expectedSources == deep_ep::afd::kAfdUseFrozenDa ||
         *expectedSources == deep_ep::afd::kAfdPlanFrozenPa;
@@ -60,8 +60,14 @@ bool ReadConfig(const gert::RuntimeAttrs* attrs, ShapeConfig& config)
     }
     // GE attributes are signed. Preserve the full wire generation bit pattern.
     config = {*ranks, *rank, *rows, *fp8 == 1, static_cast<int32_t>(*expectedSources),
-        static_cast<uint64_t>(*generation)};
-    const int64_t maxExpanded = config.MaxRecvTokens() * kTopK + config.LocalExperts() * (kExpertAlignment - 1);
+        static_cast<uint64_t>(*generation), AfdNativeCapacity::kFlash};
+    // Type inference has no tensor shapes. Tiling and shape inference
+    // require the exact local expert extent and validate the matching inbox.
+    if (operand == nullptr) return true;
+    if (operand->GetDimNum() != 1) return false;
+    config.model = AfdNativeCapacity::PrefixGeometry(operand->GetDim(0), config.ranks);
+    if (operand->GetDim(0) != config.LocalExperts()) return false;
+    const int64_t maxExpanded = config.MaxRecvTokens() * config.model.topK + config.LocalExperts() * (kExpertAlignment - 1);
     if (config.Bounded()) {
         const auto maxAligned = (maxExpanded + kExpertAlignment - 1) / kExpertAlignment * kExpertAlignment;
         return config.rows > 0 && config.rows <= maxAligned && config.rows % kExpertAlignment == 0;
@@ -82,16 +88,16 @@ bool IsReceiveBuffer(const gert::StorageShape* shape, const ShapeConfig& config)
     }
     const auto bytes = shape->GetStorageShape().GetDim(0);
     if (config.expectedSources == deep_ep::afd::kAfdPlanFrozenPa) {
-        return bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8) ||
-            deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, true, config.fp8);
+        return bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8, config.model) ||
+            deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, true, config.fp8, config.model);
     }
-    return bytes == AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, config.fp8) ||
+    return bytes == AfdNativeCapacity::RegisteredPayloadBytes(config.ranks, config.fp8, config.model) ||
         (config.expectedSources == deep_ep::afd::kAfdUseFrozenDa &&
-         deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, false, config.fp8)) ||
+         deep_ep::afd::IsRolePayloadBytes(bytes, config.ranks, false, false, config.fp8, config.model)) ||
         ((config.expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
           config.expectedSources == deep_ep::afd::kAfdUseFrozenSources) &&
-         bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8)) ||
-        (!config.Live() && bytes == AfdNativeCapacity::DispatchBufferBytes(config.ranks, config.fp8));
+         bytes == AfdNativeCapacity::PaDevicePayloadBytes(config.ranks, config.rank, config.fp8, config.model)) ||
+        (!config.Live() && bytes == AfdNativeCapacity::DispatchBufferBytes(config.ranks, config.fp8, config.model));
 }
 
 bool IsMatrixWithCapacity(const gert::StorageShape* shape, int64_t rows, int64_t cols)
@@ -112,20 +118,21 @@ namespace optiling {
 static ge::graphStatus TilingForAfdNativeDispatchRecv(gert::TilingContext* context)
 {
     ShapeConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config) ||
+    const auto* modelInput = context->GetInputShape(kExpertPrefix);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, &modelInput->GetStorageShape()) ||
         !IsReceiveBuffer(context->GetInputShape(kRecvBuffer), config) ||
         !IsVectorWithCapacity(context->GetInputShape(kNativeWorkspace), kNativeWorkspaceBytes) ||
-        !IsVectorWithCapacity(context->GetInputShape(kRankPrefix), config.ranks) ||
+        !IsVectorWithCapacity(context->GetInputShape(kRankPrefix), AfdNativeCapacity::PrefixSlots(config.ranks)) ||
         !IsVectorWithCapacity(context->GetInputShape(kExpertPrefix), config.LocalExperts()) ||
         !IsVectorWithCapacity(context->GetInputShape(kDeviceContext),
             config.Live() ? kNativeContextBytes : 1) ||
         !IsVectorWithCapacity(context->GetInputShape(kControl),
             config.Live() ? kDispatchControlBytes : 1) ||
-        !IsMatrixWithCapacity(context->GetOutputShape(kRecvX), config.rows, kHidden) ||
+        !IsMatrixWithCapacity(context->GetOutputShape(kRecvX), config.rows, config.model.hidden) ||
         !IsMatrixWithCapacity(context->GetOutputShape(kRecvSf),
-            config.fp8 ? config.rows : 1, config.fp8 ? kFp8ScalePacks : 1) ||
+            config.fp8 ? config.rows : 1, config.fp8 ? config.model.scalePairs : 1) ||
         !IsVectorWithCapacity(context->GetOutputShape(kRecvTopKWeights), config.rows) ||
-        !IsMatrixWithCapacity(context->GetOutputShape(kRecvSrcMetadata), config.MaxRecvTokens(), kMetadataFields)) {
+        !IsMatrixWithCapacity(context->GetOutputShape(kRecvSrcMetadata), config.MaxRecvTokens(), (config.model.topK + 2))) {
         return ge::GRAPH_FAILED;
     }
     const auto* output = context->GetOutputDesc(kRecvX);
@@ -166,8 +173,9 @@ static ge::graphStatus TilingForAfdNativeDispatchRecv(gert::TilingContext* conte
     tiling->withGroupList = groupList != nullptr;
     workspace[0] = 0;
     context->SetBlockDim(kVecCores);
-    context->SetTilingKey(config.ranks == 4 ? (config.fp8 ? kFourRankFp8 : kFourRankBf16)
-                                         : (config.fp8 ? kEightRankFp8 : kEightRankBf16));
+    const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
+    if (!wire) return ge::GRAPH_FAILED;
+    context->SetTilingKey(2 * wire - 1 + static_cast<uint32_t>(config.fp8));
     return ge::GRAPH_SUCCESS;
 }
 
@@ -186,22 +194,23 @@ namespace ge {
 static graphStatus InferAfdNativeDispatchRecvShape(gert::InferShapeContext* context)
 {
     ShapeConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config)) {
+    const auto* modelInput = context->GetInputShape(kExpertPrefix);
+    if (!modelInput || !ReadConfig(context->GetAttrs(), config, modelInput)) {
         return GRAPH_FAILED;
     }
-    SetMatrix(context->GetOutputShape(kRecvX), config.rows, kHidden);
-    SetMatrix(context->GetOutputShape(kRecvSf), config.fp8 ? config.rows : 1, config.fp8 ? kFp8ScalePacks : 1);
+    SetMatrix(context->GetOutputShape(kRecvX), config.rows, config.model.hidden);
+    SetMatrix(context->GetOutputShape(kRecvSf), config.fp8 ? config.rows : 1, config.fp8 ? config.model.scalePairs : 1);
     auto* weightShape = context->GetOutputShape(kRecvTopKWeights);
     weightShape->SetDimNum(1);
     weightShape->SetDim(0, config.rows);
-    SetMatrix(context->GetOutputShape(kRecvSrcMetadata), config.MaxRecvTokens(), kMetadataFields);
+    SetMatrix(context->GetOutputShape(kRecvSrcMetadata), config.MaxRecvTokens(), (config.model.topK + 2));
     return GRAPH_SUCCESS;
 }
 
 static graphStatus InferAfdNativeDispatchRecvType(gert::InferDataTypeContext* context)
 {
     ShapeConfig config{};
-    if (!ReadConfig(context->GetAttrs(), config)) {
+    if (!ReadConfig(context->GetAttrs(), config, nullptr)) {
         return GRAPH_FAILED;
     }
     context->SetOutputDataType(kRecvX, config.OutputType());

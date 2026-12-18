@@ -33,7 +33,7 @@ AOT_ARG_END = (
 AFD_READ_RECORD = b"""    // AFD prefixes index the compact piece. Only input addresses include the source begin.
     int source_begins[kAfdSliced ? kNumRanks / 2 : 1] = {};
     if constexpr (kAfdSliced) {
-        EP_STATIC_ASSERT((kNumRanks == 4 or kNumRanks == 8) and not kDoBarrier and not kCachedMode);
+        EP_STATIC_ASSERT((kNumRanks >= 4 and kNumRanks <= AfdNativeCapacity::kMaxMembers) and not kDoBarrier and not kCachedMode);
         EP_DEVICE_ASSERT(afd_source_begins != nullptr);
         #pragma unroll
         for (int source = 0; source < kNumRanks / 2; ++source) {
@@ -80,8 +80,39 @@ def transform_dr(original: bytes) -> bytes:
     edits = (
         (NATIVE_ENTRY, AOT_ENTRY),
         (
-            b'#include <deep_ep/common/math.hpp>\n',
-            b'#include <deep_ep/common/math.hpp>\n#include "cam_v2_role_layout_device.hpp"\n',
+            (
+                b"template <int kNumRanks, int kNumExperts, int kNumTopk, int "
+                b"kExpertAlignment,"
+            ),
+            (
+                b"template <int kNumRanks, int kFfnRanks, int kNumExperts, int "
+                b"kNumTopk, int kExpertAlignment,"
+            ),
+        ),
+        # rank_idx remains the physical owner. Both the vector histogram and
+        # per-token gather must subtract the same logical FFN expert base.
+        (
+            b"EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0);",
+            b"EP_STATIC_ASSERT(kNumExperts % kFfnRanks == 0);",
+        ),
+        (
+            b"static constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;",
+            b"static constexpr int kNumExpertsPerRank = kNumExperts / kFfnRanks;",
+        ),
+        (
+            b"static_cast<int16_t>(rank_idx * kNumExpertsPerRank)",
+            (b"static_cast<int16_t>((rank_idx - kNumRanks / 2) * kNumExpertsPerRank)"),
+        ),
+        (
+            b"dst_expert_idx - rank_idx * kNumExpertsPerRank;",
+            (b"dst_expert_idx - (rank_idx - kNumRanks / 2) * kNumExpertsPerRank;"),
+        ),
+        (
+            b"#include <deep_ep/common/math.hpp>\n",
+            (
+                b"#include <deep_ep/common/math.hpp>\n"
+                b'#include "cam_v2_role_layout_device.hpp"\n'
+            ),
         ),
         (NATIVE_INIT + rank_block, AFD_READ_RECORD + rank_block),
         (NATIVE_TEMPLATE_END, AOT_TEMPLATE_END),
@@ -97,13 +128,17 @@ def transform_dr(original: bytes) -> bytes:
         ),
         (
             b".get_token_buffer(issue_iter.get_local_idx())",
-            b".get_token_buffer(source_record_idx(issue_iter.rank_idx, "
-            b"issue_iter.get_local_idx()))",
+            (
+                b".get_token_buffer(source_record_idx(issue_iter.rank_idx, "
+                b"issue_iter.get_local_idx()))"
+            ),
         ),
         (
             b".get_token_buffer(topk_iter.get_local_idx())",
-            b".get_token_buffer(source_record_idx(topk_iter.rank_idx, "
-            b"topk_iter.get_local_idx()))",
+            (
+                b".get_token_buffer(source_record_idx(topk_iter.rank_idx, "
+                b"topk_iter.get_local_idx()))"
+            ),
         ),
     )
     staged = original

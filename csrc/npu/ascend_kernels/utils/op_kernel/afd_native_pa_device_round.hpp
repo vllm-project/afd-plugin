@@ -15,10 +15,18 @@ constexpr int kAfdPaDeviceMaxF = 4;
 // Keep the legacy per-F Done (512 B) and local Credit (128 B) ABI intact.
 constexpr std::size_t kAfdPaDeviceRoundLedgerOffset = 640;
 
-struct alignas(128) AfdPaDeviceRoundSignal {
+struct alignas(32) AfdPaDeviceRoundSector {
     uint64_t done;
     uint64_t consumed;
 };
+
+// Same F-to-sector assignment as AfdReturnSource, including the old
+// four-F offsets at sector zero. Every F has distinct Done and Consumed.
+struct alignas(128) AfdPaDeviceRoundSignal {
+    AfdPaDeviceRoundSector sector[4];
+};
+static_assert(sizeof(AfdPaDeviceRoundSector) == 32);
+static_assert(kAfdPaDeviceMaxF * 4 >= AfdNativeCapacity::kMaxFfnRanks);
 
 struct alignas(128) AfdPaDeviceRoundLedger {
     uint64_t mode;
@@ -28,7 +36,7 @@ struct alignas(128) AfdPaDeviceRoundLedger {
     // F-local Scheduler state. Keep the continuation sources from round zero.
     uint64_t f_microbatch;
     uint64_t f_next_sources;
-    uint64_t f_total_tokens[kAfdPaDeviceMaxF];
+    uint64_t f_total_tokens[AfdNativeCapacity::kMaxSourceSlots];
     uint64_t admission;
     uint64_t a_microbatch_tokens;
     uint64_t a_topk_addr;
@@ -41,10 +49,10 @@ constexpr std::size_t kAfdPaDeviceReturnControlBytes =
     kAfdPaDeviceRoundLedgerOffset + sizeof(AfdPaDeviceRoundLedger);
 
 static_assert(sizeof(AfdPaDeviceRoundSignal) == 128, "PA per-F signal ABI");
-static_assert(offsetof(AfdPaDeviceRoundLedger, a_round_tokens) == 104, "A round quantum offset");
-static_assert(offsetof(AfdPaDeviceRoundLedger, f_round_tokens) == 112, "F round quantum offset");
-static_assert(offsetof(AfdPaDeviceRoundLedger, signals) == 128, "PA signal offset");
-static_assert(sizeof(AfdPaDeviceRoundLedger) == 1152, "PA round ledger ABI");
+static_assert(offsetof(AfdPaDeviceRoundLedger, a_round_tokens) == 200, "A round quantum offset");
+static_assert(offsetof(AfdPaDeviceRoundLedger, f_round_tokens) == 208, "F round quantum offset");
+static_assert(offsetof(AfdPaDeviceRoundLedger, signals) == 256, "PA signal offset");
+static_assert(sizeof(AfdPaDeviceRoundLedger) == 1280, "PA round ledger ABI");
 
 }  // namespace afd
 }  // namespace deep_ep

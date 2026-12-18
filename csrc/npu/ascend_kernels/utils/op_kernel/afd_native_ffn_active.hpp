@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "afd_native_capacity.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -17,7 +18,7 @@ constexpr int32_t kAfdUseFrozenSources = -1;
 constexpr int32_t kAfdUseFrozenPiece = -2;
 constexpr int32_t kAfdUseFrozenDa = -3;
 constexpr int32_t kAfdPlanFrozenPa = -4;
-constexpr int32_t kAfdFfnPieceSources = 4;
+constexpr int32_t kAfdFfnPieceSources = AfdNativeCapacity::kMaxSourceSlots;
 
 enum AfdFfnPhase : uint64_t {
     kAfdFfnEmpty = 0,
@@ -88,15 +89,16 @@ struct alignas(kAfdFfnActiveAlignment) AfdFfnDaHistory {
 
 constexpr std::size_t kAfdFfnDaHistoryOffset = kAfdPaWindowDirectoryOffset + sizeof(AfdPaWindowDirectory);
 constexpr std::size_t kAfdFfnDaTrialOffset = kAfdFfnDaHistoryOffset + sizeof(AfdFfnDaHistory);
-constexpr std::size_t kAfdFfnDaMaxExperts = 128;
+constexpr std::size_t kAfdFfnDaMaxExperts =
+    AfdNativeCapacity::kMaxRoutedExperts / AfdNativeCapacity::kMinFfnRanks;
 
 struct alignas(kAfdFfnActiveAlignment) AfdFfnDaTrialPrefixes {
-    int32_t rank_prefix[8];
+    int32_t rank_prefix[AfdNativeCapacity::kMaxMembers];
     int32_t expert_prefix[kAfdFfnDaMaxExperts];
 };
 
-static_assert(sizeof(AfdFfnActive) == kAfdFfnActiveAlignment, "Active ABI size");
-static_assert(sizeof(AfdFfnPiece) == kAfdFfnActiveAlignment, "Piece ABI size");
+static_assert(sizeof(AfdFfnActive) == 2 * kAfdFfnActiveAlignment, "Active ABI size");
+static_assert(sizeof(AfdFfnPiece) == 3 * kAfdFfnActiveAlignment, "Piece ABI size");
 static_assert(offsetof(AfdFfnActive, phase) == 2 * sizeof(uint64_t), "Phase ABI offset");
 static_assert(offsetof(AfdFfnPiece, source_begin) == 80, "Piece source begin ABI offset");
 static_assert(kAfdFfnActiveOffset % alignof(AfdFfnActive) == 0, "Active offset alignment");

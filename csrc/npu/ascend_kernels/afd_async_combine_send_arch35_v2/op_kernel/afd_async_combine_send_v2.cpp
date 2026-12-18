@@ -67,13 +67,13 @@ __aicore__ __forceinline__ PaReturnRound ReadPaReturnRound(__gm__ deep_ep::afd::
     return kInvalidRound;
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ __forceinline__ void SendPaNative(GM_ADDR x, GM_ADDR weights, GM_ADDR recvSrcMetadata, GM_ADDR rankPrefix,
     GM_ADDR buffer, GM_ADDR sendBuffer, GM_ADDR nativeWorkspace, GM_ADDR deviceContext, GM_ADDR returnControl,
     int32_t rank, uint32_t sources, uint64_t generation, int32_t tokenOffset)
 {
     using namespace deep_ep::afd;
-    deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true, true, AfdNativeCapacity::kPaMaxMicrobatchTokens>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -100,7 +100,7 @@ __aicore__ __forceinline__ void PublishPaRoundReceipt(GM_ADDR returnControl, GM_
         if ((sources & (1u << source)) != 0) {
             const auto peer = AscendC::ReadGmByPassDCache(&context->scaleup_peer_ptrs[source]);
             auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(peer + offset);
-            AscendC::WriteGmByPassDCache(&ledger->signals[signalSlot][relativeF].consumed, generation);
+            AscendC::WriteGmByPassDCache(&ledger->signals[signalSlot][relativeF % 4].sector[relativeF / 4].consumed, generation);
         }
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
@@ -109,13 +109,13 @@ __aicore__ __forceinline__ void PublishPaRoundReceipt(GM_ADDR returnControl, GM_
         if ((sources & (1u << source)) != 0) {
             const auto peer = AscendC::ReadGmByPassDCache(&context->scaleup_peer_ptrs[source]);
             auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(peer + offset);
-            AscendC::WriteGmByPassDCache(&ledger->signals[signalSlot][relativeF].done, generation);
+            AscendC::WriteGmByPassDCache(&ledger->signals[signalSlot][relativeF % 4].sector[relativeF / 4].done, generation);
         }
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ __forceinline__ void RunCombinePiece(GM_ADDR x, GM_ADDR weights, GM_ADDR recvSrcMetadata,
     GM_ADDR rankPrefix, GM_ADDR buffer, GM_ADDR nativeWorkspace, GM_ADDR deviceContext,
     GM_ADDR returnControl, GM_ADDR sendBuffer, const AfdNativeCombineSendTilingData& tiling)
@@ -154,7 +154,7 @@ __aicore__ __forceinline__ void RunCombinePiece(GM_ADDR x, GM_ADDR weights, GM_A
             report_invalid_ffn_active(deviceContext);
             return;
         }
-        SendPaNative<Ranks>(x, weights, recvSrcMetadata, rankPrefix, buffer, sendBuffer, nativeWorkspace, deviceContext,
+        SendPaNative<Ranks, Spec>(x, weights, recvSrcMetadata, rankPrefix, buffer, sendBuffer, nativeWorkspace, deviceContext,
             returnControl, tiling.rank, sources, generation, round.tokenOffset);
         if (final) {
             retire_ffn_window(nativeWorkspace, active, generation);
@@ -165,7 +165,7 @@ __aicore__ __forceinline__ void RunCombinePiece(GM_ADDR x, GM_ADDR weights, GM_A
         }
         return;
     }
-    deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -177,14 +177,14 @@ __aicore__ __forceinline__ void RunCombinePiece(GM_ADDR x, GM_ADDR weights, GM_A
     finish_ffn_piece<Ranks>(active, piece, final);
 }
 
-template <int Ranks>
+template <int Ranks, class Spec>
 __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR recvSrcMetadata, GM_ADDR rankPrefix,
     GM_ADDR buffer, GM_ADDR nativeWorkspace, GM_ADDR deviceContext, GM_ADDR returnControl, GM_ADDR sendBuffer,
     const AfdNativeCombineSendTilingData& tiling)
 {
     if (tiling.expectedSources == deep_ep::afd::kAfdUseFrozenPiece ||
         tiling.expectedSources == deep_ep::afd::kAfdPlanFrozenPa) {
-        RunCombinePiece<Ranks>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext,
+        RunCombinePiece<Ranks, Spec>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext,
             returnControl, sendBuffer, tiling);
         return;
     }
@@ -213,7 +213,7 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
         const auto role = read_role_layout(nativeWorkspace);
         const auto send = [&](auto compact) __aicore__ {
             constexpr auto cap = decltype(compact)::value ? kDaWindowTokens : kMaxTokensPerRank;
-            deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, cap, kVecCores,
+            deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, cap, kVecCores,
                 kNativeTimeoutCycles, kNativeUbBytes, false, true, decltype(compact)::value, cap, true>(
                 reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
                 reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -265,14 +265,14 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
             report_invalid_ffn_active(deviceContext);
             return;
         }
-        SendPaNative<Ranks>(x, weights, recvSrcMetadata, rankPrefix, buffer, sendBuffer, nativeWorkspace, deviceContext,
+        SendPaNative<Ranks, Spec>(x, weights, recvSrcMetadata, rankPrefix, buffer, sendBuffer, nativeWorkspace, deviceContext,
             returnControl, tiling.rank, sources, generation, round.tokenOffset);
         retire_ffn_window(nativeWorkspace, active, generation);
         publish_ffn_phase(active, kAfdFfnRetired);
         PublishPaRoundReceipt<Ranks>(returnControl, deviceContext, tiling.rank, sources, generation, round.signalSlot);
         return;
     }
-    deep_ep::afd_combine_send_impl<Ranks, kTopK, kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -306,14 +306,14 @@ extern "C" __global__ __aicore__ void afd_async_combine_send_v2(GM_ADDR x, GM_AD
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     REGISTER_TILING_DEFAULT(AfdNativeCombineSendTilingData);
-    REGISTER_TILING_FOR_TILINGKEY("TILING_KEY_VAR <= 2", AfdNativeCombineSendTilingData);
+    REGISTER_TILING_FOR_TILINGKEY("TILING_KEY_VAR <= 41", AfdNativeCombineSendTilingData);
     GET_TILING_DATA_WITH_STRUCT(AfdNativeCombineSendTilingData, tilingData, tiling);
     (void)workspace;
-    if (TILING_KEY_IS(1)) {
-        RunNativeCombineSend<4>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext,
-            returnControl, sendBuffer, tilingData);
-    } else if (TILING_KEY_IS(2)) {
-        RunNativeCombineSend<8>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext,
-            returnControl, sendBuffer, tilingData);
+#define RUN_CAM_V2(key, world, model, bf, fp) \
+    if (TILING_KEY_IS(key)) { \
+        RunNativeCombineSend<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext, \
+            returnControl, sendBuffer, tilingData); \
     }
+    CAM_V2_WIRE_SPECS(RUN_CAM_V2)
+#undef RUN_CAM_V2
 }

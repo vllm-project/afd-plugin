@@ -20,7 +20,6 @@ from native_afd_dispatch_round import (
     ALIGNMENT,
     HIDDEN,
     PREFIX_SENTINEL,
-    STORAGE_EXPERTS,
     TOPK,
     DispatchRound,
     RoundStore,
@@ -32,6 +31,7 @@ from native_afd_dispatch_round import (
     device_to_host_copy,
     emit,
     expected_recv,
+    experts_on_ffn,
     import_extension,
     route_weights,
     send_inputs,
@@ -350,7 +350,7 @@ def wait_local_ready(ops, arena, phase, rank, ranks, timeout):
 def run_ffn(torch, owner, arenas, control, planned, rank, ranks, device, fp8):
     ops = torch.ops.afd_ascend
     first_f = ranks // 2
-    experts = STORAGE_EXPERTS // ranks
+    experts = experts_on_ffn(ranks)
     row_capacity = first_f * CAPACITY * TOPK + experts * (ALIGNMENT - 1)
     stream = torch.npu.current_stream(device)
     previous = None
