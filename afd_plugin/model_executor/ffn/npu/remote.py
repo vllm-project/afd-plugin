@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -232,6 +233,13 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
             use_sequence_parallel=self.use_sequence_parallel_moe,
         )
         afd_metadata = _current_afd_metadata()
+        layout = dispatch_payload.layout
+        if attention_routing is not None:
+            # Preserve the padded PCP width, including all-empty ranks. DS
+            # masks invalid routes but every member publishes the same rounds.
+            valid = get_forward_context().additional_kwargs.get("afd_valid_rows")
+            if valid is not None:
+                layout = replace(layout, parent_tokens=min(valid, layout.parent_tokens))
         context = AFDTransferContext(
             metadata=AFDTransferMetadata.create_attention_metadata(
                 layer_idx=self.layer_idx,
@@ -245,10 +253,12 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
             context,
             topk_weights=dispatch_payload.topk_weights,
             topk_ids=dispatch_payload.topk_ids,
-            dispatch_layout=dispatch_payload.layout,
+            dispatch_layout=layout,
         )
         shared_output = (
-            shared_experts(hidden_states) if shared_experts is not None else None
+            shared_experts(hidden_states)
+            if shared_experts is not None and hidden_states.shape[0]
+            else None
         )
         maybe_apply_dbo_yield(hidden_states, role="attention")
         output = receive()

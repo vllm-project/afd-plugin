@@ -128,6 +128,7 @@ class CamV2A5PDSession(CamV2A5Session):
         tp: int,
         *,
         pd_role: CamV2PDRole,
+        dp_width: int | None = None,
         da_window_count: int = 1,
         attention_topology: str = "mixed",
         num_pa_dps: int | None = None,
@@ -142,23 +143,26 @@ class CamV2A5PDSession(CamV2A5Session):
             raise ValueError(f"pa_comm_round_tokens must be in [1, {PA_ROUND_LIMIT}]")
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError("dispatch_dtype must be mxfp8 or bf16")
-        self.dp_width = tp
+        self.dp_width = tp if dp_width is None else dp_width
         pa_mask, da_mask = cam_v2_role_source_masks(
-            topology.attn_size, attention_topology, tp, num_pa_dps
+            topology.attn_size, attention_topology, self.dp_width, num_pa_dps
         )
-        self.independent_pa = pa_mask.bit_count() > tp
+        self.independent_pa = pa_mask.bit_count() > self.dp_width
         self._source_masks = {_PA: pa_mask, _DA: da_mask}
         if pd_role != "shared_ffn" and not self._source_masks[pd_role]:
             raise ValueError(f"CAM V2 PD role {pd_role} is disabled")
-        # The device ABI expresses round length per TP rank. Round up partial
-        # TP groups like the Attention token layout, without counting TP twice.
-        self.pa_round_tokens = (pa_comm_round_tokens + tp - 1) // tp
+        # Equal physical rows across the DP keep all sources on the same
+        # generation, even when one PCP rank has no valid decoder rows.
+        self.pa_round_tokens = (
+            pa_comm_round_tokens + self.dp_width - 1
+        ) // self.dp_width
         self.pa_comm_round_tokens = pa_comm_round_tokens
         self.pa_rows = _pa_capacity(pa_comm_round_tokens, topk, topology.ffn_size)
         # A PA piece cannot span DPs. Other DPs and DA sources never
         # increase its maximum, even when the role domains reuse rank IDs.
-        maximum = tp * CAM_V2_SOURCE_ROWS * topk + topology.expert_per_rank * (
-            EXPERT_ALIGNMENT - 1
+        maximum = (
+            self.dp_width * CAM_V2_SOURCE_ROWS * topk
+            + topology.expert_per_rank * (EXPERT_ALIGNMENT - 1)
         )
         maximum = (
             (maximum + EXPERT_ALIGNMENT - 1) // EXPERT_ALIGNMENT * EXPERT_ALIGNMENT
@@ -239,6 +243,8 @@ class CamV2A5PDSession(CamV2A5Session):
         self.ops = torch.ops.afd_ascend
         self.comm_ops = torch.ops.afd_async_op_lib
         self.stream = torch.npu.current_stream(device)
+        if self.pd_role in (_PA, _DA):
+            self.prepare_force_eplb()
         self.store = self.startup._store
         if self.store is None or not self.startup.layer_ids:
             raise RuntimeError("CAM V2 PD requires a negotiated store and layer table")
@@ -368,13 +374,7 @@ class CamV2A5PDSession(CamV2A5Session):
             # round, but its padding must not create any expert routes.
             if rows:
                 x_input = x.contiguous()
-                # DS and CR consume the same logical IDs. Never mask a
-                # caller-owned tensor in place, even when it is contiguous.
-                if valid_rows < rows:
-                    topk = indices.clone(memory_format=torch.contiguous_format)
-                    topk[valid_rows:] = -1
-                else:
-                    topk = indices.contiguous()
+                topk = self.dispatch_ids(indices, valid_rows)
                 weights = weights.contiguous()
             else:
                 x_input = x.new_zeros((1, self.hidden))
@@ -409,6 +409,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 valid_rows,
                 rows,
                 wire=wire if self.dispatch_fp8 else None,
+                consumer_stream=current,
             )
             self.sequence += 1
 
@@ -442,7 +443,9 @@ class CamV2A5PDSession(CamV2A5Session):
             else:
                 output = values.new_zeros((pending.output_rows, self.hidden))
                 output[: pending.logical_rows].copy_(values[: pending.logical_rows])
-        self._submit_attention_return(output)
+        # A DBO peer can submit CR to free the shared PA window. Fence the
+        # stream that consumes the result, not the thread executing the hook.
+        self._submit_attention_return(output, pending.consumer_stream)
         self._cam_v2_pending = None
         return output
 

@@ -85,6 +85,63 @@ def cam_v2_attention(monkeypatch):
     return session, context, x, routes, weights
 
 
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("valid", [0, 2, 3])
+def test_source_keeps_send_and_return_ids_paired(
+    cam_v2_attention, monkeypatch, force, valid
+):
+    torch = pytest.importorskip("torch")
+    session, context, x, _, _ = cam_v2_attention
+    session.topology.world_rank = 1
+    session.transport_rank = 1
+    config = SimpleNamespace(enable_force_eplb=force)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_config",
+        SimpleNamespace(get_ascend_config=lambda: config),
+    )
+
+    def table(**kwargs):
+        cursor = torch.arange(kwargs["num_tokens"] * kwargs["top_k"])
+        return cursor % 2 * 128 + cursor // 2 % 128
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.fused_moe.force_eplb",
+        SimpleNamespace(_build_round_robin_topk=table),
+    )
+    session.prepare_force_eplb()
+    sent = []
+    returned = []
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=lambda x, sf, ids, weights, *args: (
+            sent.append((ids.clone(), weights.clone()))
+        ),
+        afd_async_combine_recv_arch35_v2=lambda ids, *args: (
+            x.expand(3, -1),
+            returned.append(ids.clone()),
+        ),
+    )
+    original = torch.full((3, 6), 33, dtype=torch.int64)
+    weights = torch.arange(18, dtype=torch.float32).view(3, 6)
+    with session.attention_step():
+        session.dispatch(context, x.expand(3, -1), original, weights, valid)
+        session.combine(0, context)
+    expected = original.clone()
+    if force:
+        start = valid * 3
+        expected = torch.tensor(
+            [
+                [128 + i, i + 1, 129 + i, i + 2, 130 + i, i + 3]
+                for i in range(start, start + 9, 3)
+            ]
+        )
+    expected[valid:] = -1
+    assert torch.equal(sent[0][0], expected) and torch.equal(returned[0], expected)
+    assert torch.equal(sent[0][1], weights)
+    assert torch.all(original == 33)
+
+
 @pytest.mark.parametrize("in_forward", [True, False])
 def test_cam_v2_return_defers_device_error_until_drain(cam_v2_attention, in_forward):
     session, context, x, routes, weights = cam_v2_attention

@@ -343,8 +343,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
         Communication resources are created collectively by
         ``init_afd_connector``. ``role_rank`` is resolved before connector
-        construction; ``attn_ranks_per_dp`` is used as the CAM Attention TP
-        width.
+        construction. A CAM V2 DP includes all PCP and TP ranks, but only
+        TP partitions an already PCP-local tensor at the dispatch boundary.
         """
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
         self._initialized = False
@@ -360,7 +360,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
         )
-        self.tp_size = extra_info.attn_ranks_per_dp
+        self.tp_size = (
+            vllm_config.parallel_config.tensor_parallel_size
+            if extra_info.cam_v2_pd_role == "pa"
+            else extra_info.attn_ranks_per_dp
+        )
         self.cam_pg: ProcessGroup | None = None
         self.topology = build_async_topology(
             afd_config,
@@ -423,6 +427,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.topk,
                 self.max_num_batched_tokens // self.tp_size,
                 self.tp_size,
+                dp_width=extra_info.attn_ranks_per_dp,
                 pd_role=extra_info.cam_v2_pd_role,
                 dispatch_dtype=extra_info.dispatch_dtype,
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
@@ -558,7 +563,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self.num_routed_experts,
             str(self.activation_dtype),
             self.dynamic_quant,
-            self.tp_size,
+            self.extra_info.attn_ranks_per_dp,
         )
         if self._session.shares_scheduler_batch_limit:
             geometry += (self.max_num_batched_tokens,)
@@ -569,7 +574,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             _, da_sources = cam_v2_role_source_masks(
                 self.attn_size,
                 self.extra_info.attention_topology,
-                self.tp_size,
+                self.extra_info.attn_ranks_per_dp,
                 self.extra_info.num_pa_dps,
             )
             if da_sources:

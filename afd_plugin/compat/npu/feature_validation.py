@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
+from afd_plugin.compat.patches.npu.v41_dbo import allows_pa_dbo, allows_v41_dbo
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -235,14 +235,18 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "AFD_ASYNC requires linear expert placement on each FFN rank"
             )
-        if (
-            max_num_batched_tokens
-            > AFD_ASYNC_MAX_SOURCE_ROWS * extra_info.attn_ranks_per_dp
-        ):
+        # Match the connector's source window. PCP members share a DP
+        # transaction, but only TP divides the configured PA row capacity.
+        source_shards = (
+            parallel_config.tensor_parallel_size
+            if extra_info.cam_v2_pd_role == "pa"
+            else extra_info.attn_ranks_per_dp
+        )
+        if max_num_batched_tokens > AFD_ASYNC_MAX_SOURCE_ROWS * source_shards:
             raise RuntimeError(
                 f"Ascend 950 AFD_ASYNC supports at most {AFD_ASYNC_MAX_SOURCE_ROWS} "
                 f"source rows per Attention rank (max_num_batched_tokens="
-                f"{max_num_batched_tokens}, TP={extra_info.attn_ranks_per_dp})"
+                f"{max_num_batched_tokens}, source_shards={source_shards})"
             )
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise RuntimeError(
@@ -266,6 +270,7 @@ def _fail_if_unsupported_npu_afd_async_features(
             extra_info.dynamic_quant == 0
             and (parallel_config.enable_dbo or parallel_config.use_ubatching)
             and not cam_v2_da_dbo
+            and not allows_pa_dbo(vllm_config)
             and not allows_v41_dbo(vllm_config)
         ):
             raise RuntimeError(
@@ -369,7 +374,14 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 Async CAM does not support finegrained TP",
             )
-    if (
+    if afd_config.is_attention_server and extra_info.cam_v2_pd_role is not None:
+        if (
+            parallel_config.tensor_parallel_size
+            * parallel_config.prefill_context_parallel_size
+            != extra_info.attn_ranks_per_dp
+        ):
+            raise RuntimeError("CAM V2 attn_ranks_per_dp must equal TP * PCP")
+    elif (
         afd_config.is_attention_server
         and parallel_config.tensor_parallel_size != extra_info.attn_ranks_per_dp
     ):
