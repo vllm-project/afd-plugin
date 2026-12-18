@@ -21,6 +21,7 @@ from tests.e2e.case import (
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.deepseek_v4_flash.config import DSV4_CONCURRENT_REQUESTS
 from tests.e2e.models.deepseek_v41_flash import config, gpu_config
+from tests.e2e.models.deepseek_v41_flash.dspark import DSparkAcceptanceTask
 from tests.e2e.models.deepseek_v41_flash.watch import WatchTask
 
 GPU_IDS = gpu_config.DSV41_GPU_SCENARIOS
@@ -71,6 +72,10 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
 def _gpu_case(case_id: str) -> Case:
     """Native control or AFD over DeepEP M2N with the FFN on the service."""
     native, graph, ranks, ffn_ranks = gpu_config.DSV41_GPU_SCENARIO_SETTINGS[case_id]
+    dspark = case_id == gpu_config.DSV41_GPU_DSPARK_SCENARIO
+    # The AFD eager and graph cases compare their token logprobs with the
+    # native control's run of the same phase.
+    compared = case_id in gpu_config.DSV41_GPU_AFD_SCENARIOS
     execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
     checks = () if native else (Mrv2Check(("attention", "ffn"), graph=graph),)
     phases = [
@@ -79,6 +84,15 @@ def _gpu_case(case_id: str) -> Case:
             CompletionTask(
                 first_request_index=index * DSV4_CONCURRENT_REQUESTS,
                 answer_repetitions=gpu_config.DSV41_GPU_ANSWER_REPETITIONS,
+                top_logprobs=gpu_config.DSV41_GPU_TOP_LOGPROBS
+                if case_id in gpu_config.DSV41_GPU_LOGPROB_SCENARIOS
+                else 0,
+                logprob_tolerance=gpu_config.DSV41_GPU_LOGPROB_TOLERANCE
+                if compared
+                else None,
+                candidate_overlap=gpu_config.DSV41_GPU_CANDIDATE_OVERLAP
+                if compared
+                else 0.0,
             ),
             checks,
         )
@@ -93,7 +107,20 @@ def _gpu_case(case_id: str) -> Case:
             checks,
         )
     )
+    if dspark:
+        # No requests of its own, so no execution checks.
+        phases.append(
+            Phase(
+                "dspark",
+                DSparkAcceptanceTask(ranks, gpu_config.DSV41_GPU_DSPARK_MIN_ACCEPTANCE),
+            )
+        )
     moe_args = gpu_config.DSV41_GPU_MOE_ARGS
+    capture_size = (
+        gpu_config.DSV41_GPU_DSPARK_CAPTURE_SIZE
+        if dspark
+        else gpu_config.DSV41_GPU_CAPTURE_SIZE
+    )
     return Case(
         id=case_id,
         model=config.DSV41_MODEL_NAME,
@@ -101,7 +128,13 @@ def _gpu_case(case_id: str) -> Case:
         deployment=Deployment(
             backend="gpu",
             attention=Role(
-                ranks, execution=execution, vllm_args=moe_args if native else ()
+                ranks,
+                execution=execution,
+                vllm_args=moe_args
+                if native
+                else gpu_config.DSV41_GPU_DSPARK_ARGS
+                if dspark
+                else (),
             ),
             ffn=None
             if native
@@ -114,7 +147,7 @@ def _gpu_case(case_id: str) -> Case:
                 gpu_config.DSV41_GPU_FFN_SERVICE_BACKEND,
                 afd_timeout_s=gpu_config.DSV41_GPU_AFD_TIMEOUT_S,
             ),
-            cudagraph_capture_size=gpu_config.DSV41_GPU_CAPTURE_SIZE if graph else None,
+            cudagraph_capture_size=capture_size if graph else None,
             max_num_seqs=gpu_config.DSV41_GPU_MAX_NUM_SEQS,
             max_num_batched_tokens=gpu_config.DSV41_GPU_MAX_BATCHED_TOKENS,
             termination_timeout_s=gpu_config.DSV41_GPU_TERMINATION_TIMEOUT_S,

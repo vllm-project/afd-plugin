@@ -62,8 +62,11 @@ With vLLM 0.34.0 and the change on `95c3d1f9`, H100 runs of this recipe at 1A4F
 and 2A4F scored 94% on 100 GSM8K questions and accepted 46-47% of drafted
 tokens, as plain vLLM with DSpark does. They did not use the defaults above:
 each Attention rank ran 128 sequences (`--max-num-seqs 128` and one more graph
-size, 768), with prefix caching and a 256K context. No E2E case covers DSpark
-yet.
+size, 768), with prefix caching and a 256K context. The E2E case
+`afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f` runs the same deployment
+with the E2E budget (8 sequences, one 48-token graph) and checks that every
+Attention rank keeps a share of its drafts
+([`tests/e2e`](../../../../tests/e2e/README.md#dsv41-flash-cuda-qualification)).
 
 ## Limitations
 

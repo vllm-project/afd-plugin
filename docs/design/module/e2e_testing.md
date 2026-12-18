@@ -84,7 +84,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-87 existing definitions: 66 CUDA and 21 NPU. Stable node IDs and the 16
+88 existing definitions: 67 CUDA and 21 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -401,11 +401,16 @@ model-local. A cell run without a control
 
 CUDA DeepSeek-V4.1-Flash has its own suite in
 `tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
-DP6/EP6 eager control and AFD 2A4F eager/graph over DeepEP M2N with the FFN on
-the standalone service. Both paths run the MXFP4 experts on Marlin, text only
-and without SWA bounded replay. Each case runs the CUDA V4 concurrent rounds
-and GSM8K; the AFD cases also check graph execution on both roles. V4.1 has
-no Hash layers, so there is no Hash-input pairing. See the
+DP6/EP6 eager control, AFD 2A4F eager/graph over DeepEP M2N with the FFN on
+the standalone service, and the graph case with DSpark on Attention. Both
+paths run the MXFP4 experts on Marlin, text only and without SWA bounded
+replay. Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
+also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
+pytest entry runs the native control once, and the AFD eager and graph cases
+compare their token logprobs with it, with V4.1's own limits. The DSpark case
+ends with a phase that reads vLLM's speculative-decoding counters: every
+Attention engine must have drafted tokens and kept a minimum share of them.
+V4.1 has no Hash layers, so there is no Hash-input pairing. See the
 [commands](../../../tests/e2e/README.md#dsv41-flash-cuda-qualification).
 
 The 2A1F cases use three of the four devices (two Attention ranks and one
