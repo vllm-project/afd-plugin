@@ -10,10 +10,9 @@ them to the FFN role. The FFN role builds only the experts
 (``AFDGemma4RoutedExperts``).
 """
 
-import threading
 from functools import partial
 from operator import attrgetter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 from transformers import Gemma4TextConfig
@@ -29,15 +28,20 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
     reject_unsupported_features,
 )
 
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
 EXPERTS_STAGE = "experts"
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
 
 # The checkpoint's fused 3-D expert tensors, which only the FFN role loads.
 _is_expert_weight = partial(
@@ -134,41 +138,27 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     )
 
     # Patch reason: native Gemma 4 builds every layer's routed experts locally.
-    # Patch functionality: while vLLM's constructor runs, gemma4.FusedMoEFactory
-    # builds remote experts with build_expert() for this thread only. The
-    # decoder layer passes its router logits to the experts, so the remote
-    # runner takes no gate. The rest is vLLM's own model.
+    # Patch functionality: while vLLM's constructor runs,
+    # use_remote_experts_factory() sends this thread's gemma4.FusedMoEFactory
+    # calls to build_expert(). The decoder layer passes its router logits to
+    # the experts, so the remote runner takes no gate. The rest is vLLM's own
+    # model.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/model_executor/models/gemma4.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
-        # This constructor owns the swap from reading vLLM's factory until
-        # restoring it; other constructors wait.
-        with _FACTORY_SWAP_LOCK:
-            native_factory = native.FusedMoEFactory
-            if native_factory is not fused_moe.FusedMoEFactory:
-                raise RuntimeError("gemma4.FusedMoEFactory is already replaced")
-            owner = threading.get_ident()
 
-            def remote_experts(**kwargs: Any) -> nn.Module:
-                # Models built on other threads keep vLLM's experts.
-                if threading.get_ident() != owner:
-                    return native_factory(**kwargs)
-                del kwargs["quant_config"]
-                return build_expert(
-                    vllm_config,
-                    gate=None,
-                    model_computes_router_logits=True,
-                    **kwargs,
-                )
+        def remote_experts(**kwargs: Any) -> "MoERunner":
+            for name in BUILD_EXPERT_FIXED_ARGS:
+                kwargs.pop(name, None)
+            return build_expert(
+                vllm_config, gate=None, model_computes_router_logits=True, **kwargs
+            )
 
-            native.FusedMoEFactory = remote_experts
-            try:
-                super().__init__(vllm_config=vllm_config, prefix=prefix)
-            finally:
-                native.FusedMoEFactory = native_factory
+        with use_remote_experts_factory(native, remote_experts):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     # The inner model is vLLM's Gemma4Model, without AFD hooks; the Attention
     # runner reads only this layer list.

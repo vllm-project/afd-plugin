@@ -495,8 +495,9 @@ config names the multimodal class: every role and the native control run with
 decoder layer runs the dense MLP and the MoE branch side by side, and its
 router reads the residual, not the experts' input. Attention therefore keeps
 vLLM's whole model, constructor and forward. While vLLM's `Gemma4ForCausalLM`
-constructor runs, `gemma4.FusedMoEFactory` builds the experts through
-`build_expert()` without a gate (`model_computes_router_logits`): they pick
+constructor runs under `use_remote_experts_factory()`, as for Qwen3 MoE,
+`gemma4.FusedMoEFactory` builds the experts through `build_expert()`
+without a gate (`model_computes_router_logits`): they pick
 the top-k from the router's logits and send the routes. The FFN role builds
 only the experts (`AFDGemma4RoutedExperts`, `gelu_tanh`) and loads the fused
 3-D expert tensors. On Attention, `hf_to_vllm_mapper` maps those tensors to

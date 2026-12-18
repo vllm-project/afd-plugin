@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -282,63 +281,13 @@ def test_attention_refuses_a_replaced_experts_factory(
         _build(adapter.AFDGemma4ForCausalLM, _m2n_config("attention"))
 
 
-def test_models_built_on_other_threads_keep_vllm_experts(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """While one thread builds the Attention model, another thread calling
-    the experts factory gets vLLM's experts.
-
-    Why: the swap rebinds a vLLM module attribute that every thread sees.
-    """
-
-    def vllm_factory(**kwargs):
-        return "vllm experts"
-
-    monkeypatch.setattr(fused_moe, "FusedMoEFactory", vllm_factory)
-    monkeypatch.setattr(adapter.native, "FusedMoEFactory", vllm_factory)
-    in_swap, release = threading.Event(), threading.Event()
-
-    def paused_build_expert(vllm_config, **kwargs):
-        if not in_swap.is_set():
-            in_swap.set()
-            assert release.wait(timeout=30)
-        return nn.Identity()
-
-    monkeypatch.setattr(adapter, "build_expert", paused_build_expert)
-    config = _m2n_config("attention")
-    built: list[nn.Module | BaseException] = []
-
-    def build() -> None:
-        try:
-            built.append(_build(adapter.AFDGemma4ForCausalLM, config))
-        except BaseException as error:
-            built.append(error)
-
-    # Daemon: a thread stuck on a broken lock must not hang the test session.
-    builder = threading.Thread(target=build, daemon=True)
-    builder.start()
-    try:
-        assert in_swap.wait(timeout=30)
-        assert adapter.native.FusedMoEFactory(num_experts=1) == "vllm experts"
-    finally:
-        release.set()
-        builder.join(timeout=30)
-
-    [model] = built
-    assert isinstance(model, nn.Module), model
-    assert adapter.native.FusedMoEFactory is vllm_factory
-
-
-def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
+def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     """The FFN role builds only vLLM's gelu_tanh experts, at their native
     paths, and loads the checkpoint's fused expert tensors into them.
 
     Why: Attention owns everything else; the FFN runs the routes it receives
     with vLLM's experts kernel and the model's activation.
     """
-    # The shell builds its experts through the adapter's own fused_moe name;
-    # cpu_m2n redirects only remote's past an Ascend patch.
-    monkeypatch.setattr(adapter, "fused_moe", remote.fused_moe)
     shell = _build(adapter.AFDGemma4RoutedExperts, _m2n_config("ffn"))
     gate_up = torch.randn(NUM_EXPERTS, 2 * MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE)
     down = torch.randn(NUM_EXPERTS, HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE)
