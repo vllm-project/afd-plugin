@@ -46,7 +46,9 @@ Supported models:
   the MXFP4 experts. Attention keeps the Engram tables (about 190 GiB) in
   host memory. DSpark speculative decoding (`{"method":"dspark"}`) runs on
   Attention alone, with the drafter's experts whole on each Attention rank;
-  set `--moe-backend marlin` on Attention too, for those experts. See the
+  set `--moe-backend marlin` on Attention too, for those experts. The drafter
+  must be the target checkpoint's own: a speculative config with another
+  `model` or `revision` is rejected. See the
   [recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md)
   and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through

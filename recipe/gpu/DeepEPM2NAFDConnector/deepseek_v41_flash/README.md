@@ -56,10 +56,13 @@ on Attention: vLLM's drafter is the checkpoint's `mtp.*` stages (3 stages of
 whole drafter, about 8 GiB, and drafts on its own; its MXFP4 experts run on
 Marlin (`--moe-backend marlin` on Attention). A verify step sends 6 tokens per
 request through the FFN, so the CUDA graph sizes cover 8 to 64 requests. The
-FFN gets no speculative config.
+FFN gets no speculative config. Attention accepts only the drafter stored in
+the target checkpoint: leave `model` out of the speculative config, and give
+it the target's `--revision` if the target has one.
 
-With vLLM 0.34.0 and the change on `95c3d1f9`, H100 runs of this recipe at 1A4F
-and 2A4F scored 94% on 100 GSM8K questions and accepted 46-47% of drafted
+With vLLM 0.34.0, on `95c3d1f9` plus the DSpark change committed as `a6197d45`
+(the same `afd_plugin/` tree and recipe script), H100 runs of this recipe at
+1A4F and 2A4F scored 94% on 100 GSM8K questions and accepted 46-47% of drafted
 tokens, as plain vLLM with DSpark does. They did not use the defaults above:
 each Attention rank ran 128 sequences (`--max-num-seqs 128` and one more graph
 size, 768), with prefix caching and a 256K context. The E2E case

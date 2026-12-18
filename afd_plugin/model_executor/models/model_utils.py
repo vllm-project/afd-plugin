@@ -56,11 +56,18 @@ def reject_unsupported_features(
 
 
 def has_v41_dspark_drafter(speculative_config: SpeculativeConfig | None) -> bool:
-    """Whether DSpark runs with DeepSeek-V4.1's own drafter."""
+    """Whether DSpark runs with the drafter of the DeepSeek-V4.1 target checkpoint."""
     if speculative_config is None or not speculative_config.use_dspark():
         return False
-    architectures = speculative_config.draft_model_config.hf_config.architectures
-    return V41_DSPARK_DRAFT_ARCHITECTURE in (architectures or ())
+    draft = speculative_config.draft_model_config
+    target = speculative_config.target_model_config
+    # vLLM names this architecture after the target's model type, also for a
+    # draft that the speculative config loads from another model or revision.
+    return (
+        V41_DSPARK_DRAFT_ARCHITECTURE in (draft.hf_config.architectures or ())
+        and draft.model == target.model
+        and draft.revision == target.revision
+    )
 
 
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:

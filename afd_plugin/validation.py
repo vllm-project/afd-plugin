@@ -72,6 +72,12 @@ ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
     "Gemma4ForCausalLM": "Gemma 4",
 }
+# CUDA models that run only over a routed-experts connector (DeepEP M2N): their
+# FFN role holds just the routed experts. Values name the model in errors.
+ROUTED_TRANSPORT_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
+    "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
+}
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -219,6 +225,16 @@ def validate_gpu_model_runner_v2_config(
                 raise RuntimeError(
                     f"AFD {model} with {afd_config.connector} requires "
                     "tensor_parallel_size=1"
+                )
+    else:
+        # DeepSeek-V4.1 checks this too, but only after distributed init.
+        for architecture in vllm_config.model_config.hf_config.architectures:
+            model = ROUTED_TRANSPORT_ONLY_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
+            )
+            if model is not None:
+                raise RuntimeError(
+                    f"AFD {model} on CUDA requires {' or '.join(DEEPEP_M2N_CONNECTORS)}"
                 )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)

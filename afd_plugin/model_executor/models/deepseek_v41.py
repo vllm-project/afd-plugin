@@ -116,7 +116,7 @@ def _validate_speculative_decoding(
     vllm_config: VllmConfig,
     afd_config: AFDConfig,
 ) -> None:
-    """Accept only V4.1's own DSpark drafter, which Attention runs alone."""
+    """Accept only the target checkpoint's DSpark drafter, run by Attention alone."""
     speculative_config = vllm_config.speculative_config
     if speculative_config is None:
         return
@@ -128,8 +128,8 @@ def _validate_speculative_decoding(
     if not has_v41_dspark_drafter(speculative_config):
         raise RuntimeError(
             "AFD DeepSeek-V4.1 supports only DSpark speculative decoding with "
-            "the checkpoint's own drafter "
-            f"(method dspark, {V41_DSPARK_DRAFT_ARCHITECTURE})"
+            "the target checkpoint's own drafter (method dspark, "
+            f"{V41_DSPARK_DRAFT_ARCHITECTURE}, the target's model and revision)"
         )
     # vLLM profiles adaptive verification with a dummy target forward during
     # graph capture, where AFD sends no control data to the FFN.

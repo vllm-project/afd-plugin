@@ -26,11 +26,11 @@ from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v41 as adapter  # noqa: E402
-from afd_plugin.model_executor.models.model_utils import (  # noqa: E402
-    V41_DSPARK_DRAFT_ARCHITECTURE,
-)
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
-from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
+from tests.unit.fakes.vllm_config import (  # noqa: E402
+    attention_moe_vllm_config,
+    v41_speculative_config,
+)
 
 # deepseek-ai/DeepSeek-V4.1-Flash's layer schedule and experts, at a toy width.
 NUM_LAYERS = 40
@@ -410,21 +410,6 @@ def test_ffn_shell_keeps_the_mxfp4_scale_bytes(cpu_m2n):
     assert torch.equal(scales[5, :rows], exponents)
 
 
-def _speculative(
-    method: str = "dspark",
-    architecture: str = V41_DSPARK_DRAFT_ARCHITECTURE,
-    adaptive: bool = False,
-) -> SimpleNamespace:
-    """A vLLM speculative config as V4.1's checkpoint resolves it."""
-    return SimpleNamespace(
-        use_dspark=lambda: method == "dspark",
-        draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=[architecture])
-        ),
-        enable_adaptive_verification=adaptive,
-    )
-
-
 def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     """A platform, AFD config and vLLM config that the V4.1 check accepts."""
     return SimpleNamespace(
@@ -454,15 +439,34 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         ("vllm.kernel_config.moe_backend", "deep_gemm_mega_moe", "MegaMoE"),
         ("vllm.parallel_config.enable_dbo", True, "DBO"),
         ("vllm.parallel_config.use_ubatching", True, "microbatching"),
-        ("vllm.speculative_config", _speculative(method="mtp"), "only DSpark"),
         (
             "vllm.speculative_config",
-            _speculative(architecture="DSparkDraftModel"),
+            v41_speculative_config(method="mtp"),
+            "only DSpark",
+        ),
+        (
+            "vllm.speculative_config",
+            v41_speculative_config(architecture="DSparkDraftModel"),
             "own drafter",
         ),
         (
             "vllm.speculative_config",
-            _speculative(adaptive=True),
+            v41_speculative_config(model="another-org/DeepSeek-V4.1-Flash"),
+            "own drafter",
+        ),
+        (
+            "vllm.speculative_config",
+            v41_speculative_config(revision="refs/pr/1"),
+            "own drafter",
+        ),
+        (
+            "vllm.speculative_config",
+            v41_speculative_config(target_revision="refs/pr/1"),
+            "own drafter",
+        ),
+        (
+            "vllm.speculative_config",
+            v41_speculative_config(adaptive=True),
             "adaptive verification",
         ),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
@@ -486,6 +490,9 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         "ubatching",
         "other-speculator",
         "other-drafter",
+        "other-checkpoint",
+        "drafter-revision-only",
+        "target-revision-only",
         "adaptive-verification",
         "lora",
         "bounded-replay",
@@ -499,8 +506,11 @@ def test_unsupported_modes_fail_closed(
     """Why: these modes are outside the validated CUDA DeepEP M2N scope.
     MegaMoE and the specialized decode run vLLM's experts past the remote
     ones, and bounded replay sends fewer tokens to the later layers. Of the
-    speculators, only V4.1's own DSpark drafter runs on Attention alone, and
-    adaptive verification profiles the target without the FFN's control data."""
+    speculators, only the target checkpoint's own DSpark drafter runs on
+    Attention alone; vLLM gives a draft from another model or revision the same
+    architecture name, and with a revision on the target only it loads the
+    draft from the default one. Adaptive verification profiles the target
+    without the FFN's control data."""
     scope = _supported_scope()
     *parents, field = setting.split(".")
     target = scope
@@ -535,7 +545,7 @@ def test_only_attention_runs_the_dspark_drafter(
     holds only the target's experts.
     """
     scope = _supported_scope(is_attention=is_attention)
-    scope.vllm.speculative_config = _speculative()
+    scope.vllm.speculative_config = v41_speculative_config()
     monkeypatch.setattr(adapter, "current_platform", scope.platform)
 
     if is_attention:

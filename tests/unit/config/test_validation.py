@@ -375,6 +375,36 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         )
 
 
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "DeepseekV41ForCausalLM",
+        "AFDDeepseekV41ForCausalLM",
+        "DeepseekV41RoutedExperts",
+        "AFDDeepseekV41RoutedExperts",
+    ],
+)
+def test_p2p_rejects_model_that_needs_routed_transport(
+    monkeypatch, mrv2_config, role, architecture
+):
+    mrv2_config.additional_config["afd"]["role"] = role
+    # The fixture's P2P deployment passes with a model that P2P serves.
+    validate_gpu_model_runner_v2_config(
+        mrv2_config, expected_role=role, device_type="cuda"
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    # The model rejects the connector too, but only once it is built, after
+    # distributed init: the preflight must not need the model runtime.
+    monkeypatch.setitem(sys.modules, MODEL_UTILS_MODULE, None)
+    with pytest.raises(
+        RuntimeError, match="AFD DeepSeek-V4.1 on CUDA requires DeepEPM2NAFDConnector"
+    ):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda"
+        )
+
+
 def _symmetric_ranks(dp_size, tp_size):
     return {
         "parallel_config.data_parallel_size": dp_size,

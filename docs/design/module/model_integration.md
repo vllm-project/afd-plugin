@@ -462,14 +462,18 @@ The FFN role builds only each layer's routed experts
 and with the model's SwiGLU clamp; it never builds the Engram tables.
 
 This path is CUDA-only, DeepEP M2N only, text-only (`--language-model-only`)
-and Attention TP1. Attention also requires `--no-swa-bounded-replay`: in eager
+and Attention TP1; the GPU preflight rejects another connector or Attention TP
+before the Workers initialize their devices. Attention also requires
+`--no-swa-bounded-replay`: in eager
 prefill steps vLLM runs the layers after the last KV source on a smaller
 replay batch, which the per-layer exchange cannot follow. DBO and
 microbatching (unsupported with Engram), LoRA, MegaMoE and the specialized
 decode (`decode_backend`) are rejected during construction, and so is any
-speculative decoding but the checkpoint's own DSpark drafter
+speculative decoding but the target checkpoint's own DSpark drafter
 (`DSparkV41DraftModel`, without adaptive verification), which Attention runs
-alone.
+alone. vLLM gives a draft loaded from another model or revision the same
+architecture name, so the check also compares the draft's model and revision
+with the target's.
 
 DSpark's drafter stages are DeepSeek V4 decoder layers with their own routed
 experts (3 stages of 128), built through the same factory name. vLLM would
