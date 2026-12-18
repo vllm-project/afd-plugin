@@ -144,6 +144,15 @@ on exit. Regressions live in
 [`test_gpu_deepseek_v4_dbo.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v4_dbo.py)
 and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
 
+## Temporary CUDA Gemma 4 MTP fix
+
+[`gpu_gemma4_mtp.py`](../../../afd_plugin/compat/patches/gpu_gemma4_mtp.py)
+records the pinned source and the removal condition. vLLM rejects expert
+parallelism for the MTP assistant, which has no experts, and an AFD role always
+runs with it. While the CUDA Attention runner loads its model, its speculator
+builds the assistant's config with expert parallelism off; the instance binding
+is removed on exit. The regression lives in the same runner tests.
+
 ## Non-patch compatibility adapters
 
 These modules adapt upstream behavior without replacing a global symbol:

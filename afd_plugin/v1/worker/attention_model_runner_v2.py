@@ -478,7 +478,8 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # Patch functionality: initialize the AFD connector after native weight
     # loading so Attention and FFN model loading overlap across roles.
     # Routed-experts connectors receive the loaded MoE layer order for their
-    # cross-rank handshake.
+    # cross-rank handshake. A Gemma 4 MTP assistant, which has no experts,
+    # loads with a config that leaves out AFD's expert parallelism.
     # Signature: matches vLLM v0.34.0 GPUModelRunnerV2.load_model exactly.
     # Upstream: vllm/v1/worker/gpu/model_runner.py, load_model;
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
@@ -492,7 +493,19 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
         model: nn.Module | None = None,
         **kwargs,
     ) -> None:
-        super().load_model(load_dummy_weights, *args, model=model, **kwargs)
+        # ### PATCH START: load a Gemma 4 MTP assistant under expert parallelism.
+        speculative_config = self.speculative_config
+        assistant_config: AbstractContextManager[None] = nullcontext()
+        if speculative_config is not None and speculative_config.use_gemma4_mtp():
+            # GPU-only speculator import must not extend the shared NPU boundary.
+            from afd_plugin.compat.patches.gpu_gemma4_mtp import (
+                use_gemma4_assistant_config,
+            )
+
+            assistant_config = use_gemma4_assistant_config(self.speculator)
+        with assistant_config:
+            super().load_model(load_dummy_weights, *args, model=model, **kwargs)
+        # ### PATCH END: load a Gemma 4 MTP assistant under expert parallelism.
         # ### PATCH START: connect after native loading.
         if self.connector.is_initialized:
             return
