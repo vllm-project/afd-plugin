@@ -21,6 +21,42 @@ steps:
           - github_check:
               name: "ready / Simple · Unit Test"
 
+  - group: ":card_index_dividers: NVSHMEM · 1A1F"
+    depends_on: upload-ready-pipeline
+    steps:
+      - label: "NVSHMEM · 1A1F · UCX · eager"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh ucx eager"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · UCX · eager"
+      - label: "NVSHMEM · 1A1F · UCX · CUDA Graph"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh ucx graph"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · UCX · CUDA Graph"
+      - label: "NVSHMEM · 1A1F · SYSMEM · eager"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh sysmem eager"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · SYSMEM · eager"
+      - label: "NVSHMEM · 1A1F · SYSMEM · CUDA Graph"
+        timeout_in_minutes: 10
+        mirror_hardwares: l4_2
+        commands:
+          - "bash .buildkite/cuda/scripts/test-nvshmem-l4.sh sysmem graph"
+        notify:
+          - github_check:
+              name: "ready / NVSHMEM · 1A1F · SYSMEM · CUDA Graph"
+
   - group: ":card_index_dividers: E2E Test"
     depends_on: upload-ready-pipeline
     steps:

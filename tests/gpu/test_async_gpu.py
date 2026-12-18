@@ -347,7 +347,13 @@ def _rank(
         else:
             connector.init_afd_connector()
         assert connector.window is not None
-        assert connector.window.outbox_bytes == 0
+        if (
+            os.environ["NVSHMEM_REMOTE_TRANSPORT"] == "ucx"
+            and os.environ.get("NVSHMEM_DISABLE_P2P") == "1"
+        ):
+            assert connector.window.outbox_bytes > 0
+        else:
+            assert connector.window.outbox_bytes == 0
         if attention:
             if mode == "independent" and role_rank == 1:
                 assert first_done.wait(PROCESS_TIMEOUT_S), (
