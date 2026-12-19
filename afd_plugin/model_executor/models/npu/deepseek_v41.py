@@ -351,6 +351,7 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
         with use_chunked_registration(vllm_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.uses_engram_dbo = allows_v41_dbo(vllm_config)
+        use_graphs = enable_decode_graphs(vllm_config)
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,
@@ -360,7 +361,6 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             self._engram_overlap_enabled = False
             states = V41AttentionStates(self.shared_attention_state)
             self.shared_attention_state: V41AttentionStates = states
-            use_graphs = enable_decode_graphs(vllm_config)
             for layer in self.layers:
                 if isinstance(layer, AFDDeepseekV41DecoderLayer):
                     layer.self_attn._stage_states = states

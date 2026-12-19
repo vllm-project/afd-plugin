@@ -207,7 +207,7 @@ def v41_decode_child():
         table = torch.zeros_like(slots)
         buffer = torch.empty_like(table)
         cache = SimpleNamespace(kv_cache=torch.zeros_like(slots))
-        ctx = SimpleNamespace(ubatch_idx=index)
+        ctx = SimpleNamespace(ubatch_idx=index, no_compile_layers={"source": cache})
 
         def build():
             return {
@@ -217,6 +217,8 @@ def v41_decode_child():
                     seq_lens=batch.seq_lens.clone(),
                     slot_mapping=slots.clone(),
                     positions=batch.positions.clone(),
+                    cos={"rope": batch.positions.clone()},
+                    sin={"rope": batch.positions.clone()},
                     compress_ratio=2,
                     storage_block_size=128,
                     is_compressor_state=False,
@@ -239,20 +241,37 @@ def v41_decode_child():
                 + m.seq_lens
                 + m.positions
                 + m.slot_mapping
-                + m.block_table,
+                + m.block_table
+                + attn.shared_state.topk_lengths
+                + ctx.no_compile_layers["source"].kv_cache,
             )
 
         impl = SimpleNamespace(
             multistream_dsv4_dsa_overlap=False,
+            role=SimpleNamespace(
+                has_long_context=True,
+                is_kv_source=False,
+                is_index_source=False,
+                compress_ratio=2,
+            ),
+            long_kv_source_prefix="source",
             _get_layer_metadata=lambda md: SimpleNamespace(
                 swa=md["layer"], indexer=None
             ),
         )
         attn = SimpleNamespace(
             v41_impl=impl,
-            shared_state=object(),
+            rotary_emb=SimpleNamespace(layername="rope"),
+            shared_state=SimpleNamespace(
+                topk_indices=torch.zeros_like(slots),
+                topk_lengths=torch.zeros_like(slots),
+                candidates=torch.zeros_like(slots),
+                candidate_lengths=torch.zeros_like(slots),
+            ),
             kv_transfer_cache_names=(),
-            dsa_attn=SimpleNamespace(swa_cache_layer=cache),
+            dsa_attn=SimpleNamespace(
+                swa_cache_layer=SimpleNamespace(kv_cache=torch.zeros_like(slots))
+            ),
         )
         layer = SimpleNamespace(
             layer_idx=0, self_attn=attn, mlp=object(), decode_prefix=prefix
@@ -264,6 +283,8 @@ def v41_decode_child():
             batch.positions.fill_(n - 1)
             slots.fill_(n + index)
             table.fill_(n // 128 + index)
+            cache.kv_cache.fill_(n)
+            attn.shared_state.topk_lengths.fill_(n // 2)
             ctx.attn_metadata = stage.prepare(
                 batch, (table,), slots, (buffer,), (builder,), build
             )
@@ -277,6 +298,10 @@ def v41_decode_child():
             assert m.max_cache_seq_len == n // 2
             assert m.seq_lens_cpu.tolist() == [n]
             if n == 129:
+                lengths = attn.shared_state.topk_lengths
+                attn.shared_state.topk_lengths = lengths.clone()
+                assert stage.prefix(*args) is None
+                attn.shared_state.topk_lengths = lengths
                 cache.kv_cache = cache.kv_cache.clone()
                 assert stage.prefix(*args) is None
                 ctx.attn_metadata = stage.prepare(
@@ -301,7 +326,8 @@ def test_v41_decode_graphs_keep_live_child_inputs(v41_decode_child):
         if n == 126:
             continue
         for i, value in enumerate(outputs):
-            assert value.item() == 3 * (n + i) + 2 * (n // 128 + i) + 2 * n + 5
+            expected = 3 * (n + i) + 2 * (n // 128 + i) + 2 * n + 5
+            assert value.item() == expected + n + n // 2
         current = [v.data_ptr() for v in outputs]
         assert current[0] != current[1]
         if addresses:
