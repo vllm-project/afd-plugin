@@ -59,6 +59,9 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 
 ## DeepEP M2N requirements
 
+These apply to `test_deepep_m2n_gpu.py` (the `afdep` transport); the `nccl`
+transport has its own [requirements](#nccl-transport-requirements).
+
 - Hopper (SM90) or newer GPUs on one node. Every case needs at most 4 GPUs;
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.

@@ -187,11 +187,16 @@ services; upgrading one role at a time is not supported.
 
 ## Installation
 
-The connector needs three components in addition to the plugin and vLLM:
+What the connector needs in addition to the plugin and vLLM depends on the
+selected [transport](#transports). `transport: nccl` uses the NCCL that vLLM
+already loads, so skip step 1 for it: it needs no afdEP-comm, NCCL device
+headers or `AFDEP_NCCL_ROOT`. See
+[GPU installation](../installation.md#gpu-installation) for the extras each
+transport needs.
 
-1. **afdEP-comm**, installed by the plugin's `afdep` extra (the `afdep-comm`
-   package, pinned in `pyproject.toml`). Uninstall an older `afdep` package
-   first; both provide the `afdep` module.
+1. **afdEP-comm**, for `transport: afdep` only, installed by the plugin's
+   `afdep` extra (the `afdep-comm` package, pinned in `pyproject.toml`).
+   Uninstall an older `afdep` package first; both provide the `afdep` module.
 
    ```bash
    python -m pip uninstall -y afdep
@@ -228,7 +233,8 @@ The connector needs three components in addition to the plugin and vLLM:
    `vllm/vllm-openai` image. It compiles its kernels on first use, so the
    first start on a host is slower.
 
-3. A GPU with compute capability 9.0 or newer on every rank.
+3. A GPU with the transport's minimum compute capability on every rank:
+   9.0 or newer for `afdep`, 8.0 or newer for `nccl`.
 
 ## Configuration
 
