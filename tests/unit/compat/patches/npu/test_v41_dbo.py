@@ -172,7 +172,7 @@ def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
 
 
 def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
-    calls = []
+    calls: list[object] = []
     dspark.engram_config.verify_model_config = calls.append
     dspark.engram_config.resolve_dp_shared_memory = calls.append
     dspark.engram_config.verify_parallel_config = calls.append
@@ -195,7 +195,7 @@ def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
 @pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "hbm"])
 def test_revalidation_keeps_native_checks(config, monkeypatch, cpu_offload):
     config.engram_config.cpu_offload = cpu_offload
-    calls = []
+    calls: list[object] = []
 
     class Config:
         def _resolve_and_verify_engram_config(self):
@@ -233,7 +233,7 @@ def async_llm(monkeypatch):
     class AsyncLLM:
         def __init__(self, config, pending=False):
             self.vllm_config = config
-            self.events = []
+            self.events: list[int | str | None] = []
             self.output_handler = self.events
             self.output_processor = SimpleNamespace(
                 has_unfinished_requests=lambda: pending
@@ -290,3 +290,98 @@ def test_mixed_clients_keep_native_shutdown_for_opt_out(
     monkeypatch.setenv("P2_V41_DBO", "1")
     enabled.shutdown(timeout=30)
     assert enabled.events == ["cancel", 30]
+
+
+@pytest.fixture
+def graph_config(monkeypatch):
+    pytest.importorskip("torch")
+    ascend = pytest.importorskip("vllm_ascend.ascend_config")
+    utils = pytest.importorskip("vllm_ascend.utils")
+    runtime = ascend.AscendConfig(
+        sparse_kv_offload_config=ascend.SparseKVOffloadConfig(),
+        multistream_dsv4_dsa_overlap=False,
+    )
+    monkeypatch.setattr(ascend, "get_ascend_config", lambda: runtime)
+    monkeypatch.setattr(
+        utils, "get_ascend_device_type", lambda: utils.AscendDeviceType.A5
+    )
+    monkeypatch.setenv("AFD_V41_DBO_GRAPH", "1")
+    return runtime
+
+
+@pytest.mark.parametrize(
+    "change", ["off", "no_dbo", "kv", "lora", "multi_ffn", "spec", "mrv1", "not_a5"]
+)
+def test_decode_graphs_require_standalone_dbo(
+    monkeypatch, graph_config, config, change
+):
+    from afd_plugin.model_executor.models.npu.v41_decode_graph import (
+        enable_decode_graphs,
+    )
+
+    config.lora_config = None
+    assert enable_decode_graphs(config)
+    if change == "off":
+        monkeypatch.delenv("AFD_V41_DBO_GRAPH")
+    elif change == "no_dbo":
+        monkeypatch.delenv("P2_V41_DBO")
+    elif change == "kv":
+        config.kv_transfer_config = object()
+    elif change == "lora":
+        config.lora_config = object()
+    elif change == "multi_ffn":
+        config.additional_config["afd"]["num_ffn_ranks"] = 2
+    elif change == "spec":
+        config.speculative_config = SimpleNamespace(
+            method="dspark", enforce_eager=True, draft_model_config=object()
+        )
+    elif change == "mrv1":
+        config.use_v2_model_runner = False
+    else:
+        from vllm_ascend import utils
+
+        monkeypatch.setattr(utils, "get_ascend_device_type", lambda: None)
+    assert not enable_decode_graphs(config)
+
+
+@pytest.mark.parametrize(
+    "raw,resolved,eligible",
+    [
+        (None, None, False),
+        (True, True, False),
+        (False, False, True),
+        (True, False, True),
+        (False, True, False),
+    ],
+)
+def test_graphs_follow_resolved_overlap(graph_config, config, raw, resolved, eligible):
+    from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig
+
+    from afd_plugin.model_executor.models.npu.v41_decode_graph import (
+        enable_decode_graphs,
+    )
+
+    config.lora_config = None
+    if raw is not None:
+        config.additional_config["multistream_dsv4_dsa_overlap"] = raw
+    graph_config.multistream_dsv4_dsa_overlap = (
+        AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig()
+        ).multistream_dsv4_dsa_overlap
+        if resolved is None
+        else resolved
+    )
+    before = deepcopy(config.additional_config)
+    assert enable_decode_graphs(config) is eligible
+    assert config.additional_config == before
+    assert graph_config.multistream_dsv4_dsa_overlap is not eligible
+
+
+def test_disabled_graphs_do_not_require_a_runtime(monkeypatch):
+    pytest.importorskip("torch")
+    from afd_plugin.model_executor.models.npu.v41_decode_graph import (
+        enable_decode_graphs,
+    )
+
+    monkeypatch.delenv("AFD_V41_DBO_GRAPH", raising=False)
+    assert not enable_decode_graphs(None)

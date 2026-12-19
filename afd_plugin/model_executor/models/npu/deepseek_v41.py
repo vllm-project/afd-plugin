@@ -12,7 +12,9 @@ from copy import copy
 import torch
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm_ascend.models.deepseek_v41 import model as native
 from vllm_ascend.models.deepseek_v41.vl_model import (
     AscendDeepseekV41ForCausalLM,
@@ -36,6 +38,7 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
+from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
 
 
 def _checkpoint_weight_roles(name: str) -> frozenset[str]:
@@ -127,6 +130,9 @@ class AFDDeepseekV41MoE(nn.Module):
         self.experts.layer_idx = layer_idx
 
     def forward(self, hidden_states, input_ids=None, already_sequence_parallel=False):
+        return self.run_experts(hidden_states, *self.route(hidden_states, input_ids))
+
+    def route(self, hidden_states, input_ids):
         # 原生 Model 已将 token/IDs 一起分片；此处不再次切分或执行 native MoE 通信。
         if self.config.scoring_func != "sqrtsoftplus":
             raise ValueError("V4.1 CAM routing requires sqrtsoftplus")
@@ -150,13 +156,16 @@ class AFDDeepseekV41MoE(nn.Module):
             routed_scaling_factor=self.config.routed_scaling_factor,
             image_sentinel_lo=getattr(self.config, "image_sentinel_base_id", 129257),
         )
+        return logits, weights.to(torch.float32), expert_ids
+
+    def run_experts(self, hidden_states, logits, weights, expert_ids):
         torch.ops.vllm.afd_balance_routing_ids_(
             expert_ids, self.config.n_routed_experts, False
         )
         return self.experts(
             hidden_states,
             router_logits=logits,
-            attention_routing=(weights.to(torch.float32), expert_ids),
+            attention_routing=(weights, expert_ids),
             shared_experts=self.shared_experts,
         )
 
@@ -180,10 +189,11 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
     attention_cls = native.DeepseekV41Attention
+    _use_decode_graphs = False
 
     # Upstream: vllm_ascend/models/deepseek_v41/model.py.
     # Native has no MoE factory hook. Copy its constructor only, replacing the
-    # routed MoE allocation; inherit forward/write_kv/HC without changes.
+    # routed MoE allocation. Keep the native write_kv and HC methods.
     # Signature matches upstream; draft construction is not registered here.
     def __init__(
         self,
@@ -277,6 +287,59 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         else:
             self.engram = None
 
+    # Upstream: vllm_ascend/models/deepseek_v41/model.py, 7dcdb690.
+    # Only split admitted single-token children at the AFD routing boundary.
+    # Delegate the full native path for all other shapes and execution modes.
+    # Signature matches DeepseekV41DecoderLayer.forward.
+    def forward(
+        self,
+        positions,
+        hidden_states,
+        pre_mix,
+        llama_4_scaling=None,
+        input_ids=None,
+    ):
+        # ### PATCH START: keep CAM and the residual join outside capture.
+        if (
+            self._use_decode_graphs
+            and pre_mix is not None
+            and input_ids is not None
+            and llama_4_scaling is None
+            and not self.use_sequence_parallel
+        ):
+            context = get_forward_context()
+            stage = context.additional_kwargs.get("afd_v41_decode_stage")
+            if stage is not None and dbo_current_ubatch_id() == stage.index:
+                output = stage.prefix(self, context, hidden_states, pre_mix, input_ids)
+                if output is not None:
+                    residual, post, comb, mix, hidden, logits, weights, ids = output
+                    x = self.mlp.run_experts(hidden, logits, weights, ids)
+                    return self.hc_post(x, residual, post, comb), mix
+        # ### PATCH END
+        return super().forward(
+            positions, hidden_states, pre_mix, llama_4_scaling, input_ids
+        )
+
+    # Upstream: DeepseekV41DecoderLayer.forward, single-token TP1 prefix.
+    # The custom-op entry deliberately breaks capture. Call the pinned DSA
+    # implementation directly, only with inline producers and no KV connector.
+    def decode_prefix(self, hidden, mix, ids):
+        # ### PATCH START: return the live routing outputs and residuals.
+        x, post, comb, attn_pre = self.hc_pre(
+            hidden, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, mix
+        )
+        q = self.input_layernorm(x)
+        y = self.self_attn.v41_impl.forward(
+            self.self_attn, None, q, torch.empty_like(q)
+        )
+        residual = self.hc_post(y, hidden, post, comb)
+        x, post, comb, ffn_pre = self.hc_pre(
+            residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre
+        )
+        x = self.post_attention_layernorm(x)
+        return residual, post, comb, ffn_pre, x, *self.mlp.route(x, ids)
+        # ### PATCH END
+
 
 class AFDDeepseekV41Model(native.DeepseekV41Model):
     # A 侧完全沿用 V4.1 Model.forward：Engram、共享 Attention 状态和延迟 HC。
@@ -288,6 +351,7 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
         with use_chunked_registration(vllm_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.uses_engram_dbo = allows_v41_dbo(vllm_config)
+        use_graphs = enable_decode_graphs(vllm_config)
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,
@@ -296,10 +360,11 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             # Parent lookup and both child reads share the ordered compute stream.
             self._engram_overlap_enabled = False
             states = V41AttentionStates(self.shared_attention_state)
-            self.shared_attention_state = states
+            self.shared_attention_state: V41AttentionStates = states
             for layer in self.layers:
                 if isinstance(layer, AFDDeepseekV41DecoderLayer):
                     layer.self_attn._stage_states = states
+                    layer._use_decode_graphs = use_graphs
 
 
 class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
