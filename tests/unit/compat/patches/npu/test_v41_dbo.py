@@ -172,7 +172,7 @@ def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
 
 
 def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
-    calls = []
+    calls: list[object] = []
     dspark.engram_config.verify_model_config = calls.append
     dspark.engram_config.resolve_dp_shared_memory = calls.append
     dspark.engram_config.verify_parallel_config = calls.append
@@ -195,7 +195,7 @@ def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
 @pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "hbm"])
 def test_revalidation_keeps_native_checks(config, monkeypatch, cpu_offload):
     config.engram_config.cpu_offload = cpu_offload
-    calls = []
+    calls: list[object] = []
 
     class Config:
         def _resolve_and_verify_engram_config(self):
@@ -233,7 +233,7 @@ def async_llm(monkeypatch):
     class AsyncLLM:
         def __init__(self, config, pending=False):
             self.vllm_config = config
-            self.events = []
+            self.events: list[int | str | None] = []
             self.output_handler = self.events
             self.output_processor = SimpleNamespace(
                 has_unfinished_requests=lambda: pending
@@ -290,3 +290,34 @@ def test_mixed_clients_keep_native_shutdown_for_opt_out(
     monkeypatch.setenv("P2_V41_DBO", "1")
     enabled.shutdown(timeout=30)
     assert enabled.events == ["cancel", 30]
+
+
+@pytest.mark.parametrize(
+    "change", ["off", "no_dbo", "kv", "lora", "multi_ffn", "spec", "overlap"]
+)
+def test_decode_graphs_require_standalone_dbo(monkeypatch, config, change):
+    pytest.importorskip("torch")
+    from afd_plugin.model_executor.models.npu.v41_decode_graph import (
+        enable_decode_graphs,
+    )
+
+    config.lora_config = None
+    monkeypatch.setenv("AFD_V41_DBO_GRAPH", "1")
+    assert enable_decode_graphs(config)
+    if change == "off":
+        monkeypatch.delenv("AFD_V41_DBO_GRAPH")
+    elif change == "no_dbo":
+        monkeypatch.delenv("P2_V41_DBO")
+    elif change == "kv":
+        config.kv_transfer_config = object()
+    elif change == "lora":
+        config.lora_config = object()
+    elif change == "multi_ffn":
+        config.additional_config["afd"]["num_ffn_ranks"] = 2
+    elif change == "spec":
+        config.speculative_config = SimpleNamespace(
+            method="dspark", enforce_eager=True, draft_model_config=object()
+        )
+    else:
+        config.additional_config["multistream_dsv4_dsa_overlap"] = True
+    assert not enable_decode_graphs(config)

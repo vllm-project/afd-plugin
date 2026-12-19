@@ -170,3 +170,140 @@ def test_full_graph_reads_updated_block_ids_and_stage_rope(monkeypatch, backend)
             (expected_table[:, :1].float() + positions[stage].view(2, 1) * 8).cpu(),
         )
     graph.reset()
+
+
+@pytest.fixture
+def v41_decode_child():
+    if not torch.npu.is_available():
+        pytest.skip("requires an allocated NPU")
+    from vllm_ascend.attention.dsa_v41 import (
+        AscendDSAV41Metadata,
+        AscendDSAV41MetadataBuilder,
+    )
+
+    from afd_plugin.model_executor.models.npu.v41_decode_graph import V41DecodeStage
+
+    torch.npu.set_device(0)
+    device = torch.device("npu:0")
+
+    def child(index):
+        stage = V41DecodeStage(index)
+        builder = object.__new__(AscendDSAV41MetadataBuilder)
+        builder._uses_a5_packed_cache = True
+        builder._device_metadata_enabled = False
+        batch = SimpleNamespace(
+            num_reqs=1,
+            num_tokens=1,
+            is_dummy=False,
+            is_prefilling_np=np.array([False]),
+            num_scheduled_tokens=np.array([1]),
+            seq_lens_np=np.array([126], dtype=np.int32),
+            query_start_loc_np=np.array([0, 1], dtype=np.int32),
+            positions=torch.zeros(1, device=device, dtype=torch.int32),
+            seq_lens=torch.zeros(1, device=device, dtype=torch.int32),
+            query_start_loc=torch.arange(2, device=device, dtype=torch.int32),
+        )
+        slots = torch.zeros_like(batch.positions)
+        table = torch.zeros_like(slots)
+        buffer = torch.empty_like(table)
+        cache = SimpleNamespace(kv_cache=torch.zeros_like(slots))
+        ctx = SimpleNamespace(ubatch_idx=index)
+
+        def build():
+            return {
+                "layer": AscendDSAV41Metadata(
+                    block_table=buffer.copy_(table),
+                    query_start_loc=batch.query_start_loc,
+                    seq_lens=batch.seq_lens.clone(),
+                    slot_mapping=slots.clone(),
+                    positions=batch.positions.clone(),
+                    compress_ratio=2,
+                    storage_block_size=128,
+                    is_compressor_state=False,
+                    cache_kind="index_k",
+                    num_actual_tokens=1,
+                    num_input_tokens=1,
+                    num_reqs=1,
+                    num_actual_reqs=1,
+                    num_decodes=1,
+                    max_query_len=1,
+                )
+            }
+
+        def prefix(h, mix, ids):
+            m = ctx.attn_metadata["layer"]
+            return (
+                h
+                + mix
+                + ids
+                + m.seq_lens
+                + m.positions
+                + m.slot_mapping
+                + m.block_table,
+            )
+
+        impl = SimpleNamespace(
+            multistream_dsv4_dsa_overlap=False,
+            _get_layer_metadata=lambda md: SimpleNamespace(
+                swa=md["layer"], indexer=None
+            ),
+        )
+        attn = SimpleNamespace(
+            v41_impl=impl,
+            shared_state=object(),
+            kv_transfer_cache_names=(),
+            dsa_attn=SimpleNamespace(swa_cache_layer=cache),
+        )
+        layer = SimpleNamespace(
+            layer_idx=0, self_attn=attn, mlp=object(), decode_prefix=prefix
+        )
+
+        def run(n):
+            batch.seq_lens_np[0] = n
+            batch.seq_lens.fill_(n)
+            batch.positions.fill_(n - 1)
+            slots.fill_(n + index)
+            table.fill_(n // 128 + index)
+            ctx.attn_metadata = stage.prepare(
+                batch, (table,), slots, (buffer,), (builder,), build
+            )
+            args = (layer, ctx, slots + 1, table + 2, slots + 3)
+            output = stage.prefix(*args)
+            if n == 126:
+                assert output is None  # eager warmup
+                return None
+            assert output is not None
+            m = ctx.attn_metadata["layer"]
+            assert m.max_cache_seq_len == n // 2
+            assert m.seq_lens_cpu.tolist() == [n]
+            if n == 129:
+                cache.kv_cache = cache.kv_cache.clone()
+                assert stage.prefix(*args) is None
+                ctx.attn_metadata = stage.prepare(
+                    batch, (table,), slots.clone(), (buffer,), (builder,), build
+                )
+                assert (
+                    ctx.attn_metadata["layer"].slot_mapping.data_ptr()
+                    != m.slot_mapping.data_ptr()
+                )
+            return output[0]
+
+        return run
+
+    return child
+
+
+def test_v41_decode_graphs_keep_live_child_inputs(v41_decode_child):
+    children = [v41_decode_child(0), v41_decode_child(1)]
+    addresses: list[int] = []
+    for n in (126, 127, 128, 129):
+        outputs = [run(n) for run in children]
+        if n == 126:
+            continue
+        for i, value in enumerate(outputs):
+            assert value.item() == 3 * (n + i) + 2 * (n // 128 + i) + 2 * n + 5
+        current = [v.data_ptr() for v in outputs]
+        assert current[0] != current[1]
+        if addresses:
+            assert current == addresses
+        addresses = current

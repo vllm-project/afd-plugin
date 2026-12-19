@@ -161,6 +161,35 @@ The parent prepares one lookup and mask. Each child uses its own token
 views, RoPE and sparse indices. The FFN side stays on its normal path.
 Existing guards still reject unsupported combinations.
 
+#### Optional V4.1 DBO decode graphs
+
+On the Attention worker only, set `AFD_V41_DBO_GRAPH=1` in addition to
+`P2_V41_DBO=1`. Keep `--enforce-eager` and set
+`--dbo-decode-token-threshold 2` to allow two decode requests to split.
+Unset `AFD_V41_DBO_GRAPH` and restart to restore the default eager path.
+This experiment targets standalone 1A1F on A5 with TP1, inline packed-cache
+builders and SWA/C2 attention. Leave DSpark, LoRA, KV transfer and DSA
+multistream overlap disabled.
+
+Only unpadded pairs of one-token decodes with at least two tokens of context
+each are eligible. Each child warms up eagerly, then captures its own
+[metadata and decoder graphs](../../../afd_plugin/model_executor/models/npu/v41_decode_graph.py).
+The metadata graph reads the live slice, including positions, lengths,
+block tables and slots. Python length fields are refreshed separately.
+Each layer copies current hidden states, mix coefficients and token IDs
+into stable inputs and replays through routing. Engram lookup, expert
+dispatch, combine and the residual join remain outside these graphs.
+For three layers this gives two metadata and six decoder graphs per runner.
+Their buffers remain live for the runner lifetime.
+
+Prefill and mixed batches use the existing path. A changed storage binding
+or stream selects eager execution before the affected graph runs. Capture
+and replay errors propagate to avoid retrying a KV write. The
+[NPU storage test](../../../tests/npu/test_mrv2_graph_inputs.py) checks both
+children across the 128-token boundary. For model validation, compare both
+requests' token IDs with the switch off and on, and verify both child
+streams in a device trace after warmup.
+
 The optional `P2_ENGRAM_REGISTER_MIB=4096` setting works independently of
 DBO. Private host buffers round down to a whole number of gather chunks.
 Shared host buffers register one gather chunk per mapping on each rank.
