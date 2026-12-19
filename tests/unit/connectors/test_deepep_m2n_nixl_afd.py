@@ -69,6 +69,11 @@ class FakeElasticBuffer:
         max_attention_ranks: int | None = None,
         max_ffn_ranks: int | None = None,
     ) -> None:
+        # NIXL's constructor checks, in its order (`elastic.py:373`, `:238`).
+        if role is not None and (hidden <= 0 or hidden % 256):
+            raise ValueError("AFD requires hidden divisible by 256")
+        if type(num_topk) is not int or not 1 <= num_topk <= 32:
+            raise ValueError("num_topk must be an integer between 1 and 32")
         self.calls = calls
         self.role = role
         self.explicitly_destroy = explicitly_destroy
@@ -194,7 +199,7 @@ def _context(layout: TransportLayout, rank: int) -> LaneBuildContext:
         ffn_ranks=2,
         attention_ranks=4,
         num_experts=8,
-        hidden_size=16,
+        hidden_size=256,
         top_k=2,
         capacity_tokens_per_rank=64,
         expert_alignment=128,
@@ -252,6 +257,26 @@ def test_each_lane_gets_a_buffer_on_the_group_store(
         ("activate", first, world),
         ("activate", second, world),
     ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("hidden_size", 16, "hidden divisible by 256"),
+        ("hidden_size", 0, "hidden divisible by 256"),
+        ("top_k", 0, "num_topk"),
+        ("top_k", 33, "num_topk"),
+    ],
+)
+def test_nixl_rejects_a_hidden_size_or_top_k_out_of_range(
+    transport, calls, field, value, message
+):
+    """The transport hands the model's hidden size and top-k to NIXL as they
+    are; NIXL rejects values outside its limits before any buffer exists."""
+    context = replace(_context(_layout("aaaaaa"), 0), **{field: value})
+    with pytest.raises(ValueError, match=message):
+        transport.build_lanes(context)
+    assert calls == []
 
 
 def test_a_failed_build_destroys_the_buffers_it_made(transport, calls, monkeypatch):
