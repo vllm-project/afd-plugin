@@ -18,9 +18,10 @@ Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash and Gemma 4 26B-A4B (its text
-model) provide `2a2f_{eager,graph}_dp2tp1.sh`. GLM-5.3 provides MXFP4 `4a4f`
-eager and graph recipes on one 8-GPU node and an FP8 two-pod graph recipe.
-Each model README lists its exact filenames and defaults.
+model) provide `2a2f_{eager,graph}_dp2tp1.sh`. GLM-5.3 provides MXFP4xFP8
+`4a4f` eager, graph, MTP and DBO recipes on one 8-GPU node, and block-128 FP8
+multi-pod prefill/decode recipes with an AFD decode. Each model README lists
+its exact filenames and defaults.
 
 ```text
 .
