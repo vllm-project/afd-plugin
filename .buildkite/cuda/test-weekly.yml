@@ -6,7 +6,9 @@
 # limit (see e2e_testing.md). DeepEPM2NAFDConnector adds its device tests, the
 # standalone FFN service device test, and the Qwen3 MoE 2A2F graph+DBO scenario
 # with the FFN role on `vllm serve` and on the FFN service; they keep their
-# kernel JIT caches on the node (m2n-test-env.sh).
+# kernel JIT caches on the node (m2n-test-env.sh). Its NCCL transport
+# (transport: nccl) runs its device tests and the DeepSeek-V2-Lite 2A2F graph
+# scenario on L4; the graph+DBO scenario runs in ready.
 steps:
   - label: "E2E · Qwen3 MoE · GPU V2"
     timeout_in_minutes: 60
@@ -66,3 +68,18 @@ steps:
         pytest -sv
         "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service[afd-deepep-m2n-faas-graph-dbo-2a2f]"
     mirror_hardwares: h100_4
+
+  - label: "GPU · DeepEP M2N NCCL transport device tests · L4"
+    timeout_in_minutes: 40
+    commands:
+      - "pytest -sv -m gpu tests/gpu/test_deepep_m2n_nccl_gpu.py"
+    mirror_hardwares: l4_4
+
+  - label: "E2E · DeepSeekV2-Lite · DeepEP M2N NCCL 2A2F Graph · GPU V2 · L4"
+    timeout_in_minutes: 40
+    commands:
+      - "export AFD_E2E_BACKEND=gpu"
+      - >-
+        pytest -sv
+        "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]"
+    mirror_hardwares: l4_4

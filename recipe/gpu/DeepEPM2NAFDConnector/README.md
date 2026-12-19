@@ -40,11 +40,12 @@ see the
 
 ## Prerequisites
 
-- SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
-  the model README for memory needs.
-- vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. Block-FP8 checkpoints use the DeepGEMM in the vLLM
-  wheel. See
+- SM90 or newer GPUs; recipes ending in `_nccl` use the NCCL transport
+  (`transport: nccl`) and run on SM80 or newer. The default `2A2F` layout
+  uses 4 GPUs on one host; see the model README for memory needs.
+- vLLM `v0.34.0` and the plugin installed in one environment, plus
+  afdEP-comm (the `afdep` extra) for every recipe except the `_nccl` ones.
+  Block-FP8 checkpoints use the DeepGEMM in the vLLM wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:

@@ -20,12 +20,14 @@ To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
 `resources/k8-multi-pod.md`.
 
-DeepSeek-V2-Lite on GPU has seven gate scenarios:
+DeepSeek-V2-Lite on GPU has eight gate scenarios:
 
 - `baseline-graph`
 - `afd-v2-eager-dp2` and `afd-v2-graph-dp2`
 - `afd-v2-eager-tp2` and `afd-v2-graph-tp2`
 - `afd-v2-eager-dbo-dp2` and `afd-v2-graph-dbo-dp2`
+- `afd-deepep-m2n-nccl-graph-dbo-2a2f` (`test_deepseek_v2_lite_deepep_m2n_nccl`,
+  DeepEP M2N on the NCCL transport)
 
 The V2 DP2 cases replace the duplicate GPU 2A2F cases. NPU retains its four
 DeepSeek gate cases: `baseline-graph`, `afd-eager-2a2f`, `afd-graph-2a2f`,
@@ -138,7 +140,8 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]"
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
 ~~~
 
 For the existing NPU DeepSeek gate (`AFD_E2E_BACKEND=npu`):
