@@ -285,7 +285,10 @@ controls and two GPU-only standalone FFN service cases, with no `vllm serve`
 M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
-([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
+GLM-5.3 entry (`tests/e2e/models/glm_5_3`, 8 GPUs, outside CI) runs its AFD
+cases on the FFN service only (`afd-deepep-m2n-faas-{eager,graph}-4a4f`),
+with no `vllm serve` twin, next to a native DP8 baseline.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
