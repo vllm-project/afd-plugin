@@ -3,6 +3,7 @@
 """Host-side admission tests for the two one-token decode graphs."""
 
 from contextlib import nullcontext
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
@@ -219,9 +220,9 @@ def child(monkeypatch, decoder):
             )
         }
 
-    def prepare(owner=stage):
+    def prepare(owner=stage, build=build, builders=(builder,)):
         ctx.attn_metadata = owner.prepare(
-            batch, (table,), slots, (table,), (builder,), build
+            batch, (table,), slots, (table,), builders, build
         )
         return ctx.attn_metadata["layer"]
 
@@ -248,6 +249,8 @@ def child(monkeypatch, decoder):
         layer=layer,
         batch=batch,
         plane=plane,
+        build=build,
+        builder=builder,
         prepare=prepare,
         prefix=lambda owner=stage: owner.prefix(layer, ctx, *inputs),
         runtime=runtime,
@@ -382,6 +385,157 @@ def test_metadata_replay_error_is_terminal(child):
     child.runtime.NPUGraph.replay = failed_submission
     with pytest.raises(RuntimeError, match="metadata submission failed"):
         child.prepare()
+
+
+@pytest.fixture
+def swa_builder(child, monkeypatch):
+    from vllm_ascend.ops import rope_dsv4
+
+    monkeypatch.setitem(rope_dsv4._ROPE_STATE.layer_info, "rope", ("cfg", ["swa"]))
+
+    def build():
+        m = child.build()["layer"]
+        m.cache_kind = "swa"
+        pos = child.batch.positions.float()
+        data = {"cfg": {"swa": (pos.cos(), pos.sin())}}
+        m.cos = rope_dsv4.RopeDataProxy(data)
+        m.sin = rope_dsv4.RopeDataProxy(data, is_cos=False)
+        return {"layer": m, "alias": m}
+
+    return build
+
+
+@pytest.mark.parametrize("fields", [("cos",), ("sin",), ("cos", "sin")])
+def test_rebound_proxy_rebuilds_rope_before_eager_attention(
+    child, swa_builder, monkeypatch, fields
+):
+    stage, peer = V41DecodeStage(0), V41DecodeStage(1)
+    child.ctx.additional_kwargs["afd_v41_decode_stage"] = stage
+    child.batch.positions.fill_(127)
+    child.batch.seq_lens_np[0] = 128
+    child.batch.seq_lens.fill_(128)
+    for owner in (peer, stage):
+        child.ctx.ubatch_idx = owner.index
+        child.prepare(owner, swa_builder)
+        captured = child.prepare(owner, swa_builder)
+        assert child.prefix(owner) is not None
+
+    # Both proxies survive while one or both captured destinations change.
+    pair = captured.cos._data["cfg"]["swa"]
+    captured.cos._data["cfg"]["swa"] = tuple(
+        t.clone() if name in fields else t
+        for name, t in zip(("cos", "sin"), pair, strict=True)
+    )
+    reads = []
+
+    def eager(attn, positions, x, scale):
+        m = child.ctx.attn_metadata["layer"]
+        reads.append((m.cos["rope"], m.sin["rope"]))
+        return 2 * x
+
+    monkeypatch.setattr(type(child.layer.self_attn), "__call__", eager)
+    for pos in (128, 129):
+        child.batch.positions.fill_(pos)
+        child.batch.seq_lens_np[0] = pos + 1
+        child.batch.seq_lens.fill_(pos + 1)
+        child.events.clear()
+        child.ctx.ubatch_idx = 0
+        child.prepare(stage, swa_builder)
+        child.forward()
+        ref = swa_builder()["layer"]
+        assert len(reads) == 1
+        torch.testing.assert_close(reads.pop(), (ref.cos["rope"], ref.sin["rope"]))
+        assert not child.events
+        child.ctx.ubatch_idx = 1
+        child.prepare(peer, swa_builder)
+        assert child.prefix(peer) is not None
+        assert child.events == ["submit", "submit"]
+
+
+def test_in_place_proxy_updates_keep_both_replays(child, swa_builder):
+    stage = V41DecodeStage(0)
+    child.prepare(stage, swa_builder)
+    m = child.prepare(stage, swa_builder)
+    assert child.prefix(stage) is not None
+    for pos in (127, 128, 129):
+        child.batch.positions.fill_(pos)
+        ref = swa_builder()["layer"]
+        m.cos["rope"].copy_(ref.cos["rope"])
+        m.sin["rope"].copy_(ref.sin["rope"])
+        child.events.clear()
+        assert child.prepare(stage, swa_builder) is m
+        assert child.prefix(stage) is not None
+        assert child.events == ["submit", "submit"]
+
+
+@pytest.mark.parametrize(
+    "sequence,submissions",
+    [
+        ("AAA", [0, 1, 1]),
+        ("ABBB", [0, 0, 1, 1]),
+        ("ABCC", [0, 0, 0, 1]),
+        ("AAB", [0, 1, 0]),
+        ("AABA", [0, 1, 0, 1]),
+    ],
+)
+@pytest.mark.parametrize("binding", ["positions", "stream", "builder"])
+def test_only_stable_warmup_bindings_capture(child, binding, sequence, submissions):
+    stage = V41DecodeStage(0)
+    positions = {k: child.batch.positions.clone() for k in set(sequence)}
+    builders = {k: copy(child.builder) for k in set(sequence)}
+    captured = None
+    for key, count in zip(sequence, submissions, strict=True):
+        if binding == "positions":
+            child.batch.positions = positions[key]
+        elif binding == "stream":
+            child.runtime.current_stream = lambda k=key: k
+        builder = builders[key] if binding == "builder" else child.builder
+        child.events.clear()
+        result = child.prepare(stage, builders=(builder,))
+        assert child.events == ["submit"] * count
+        if count:
+            if captured is None:
+                captured = result
+            assert result is captured
+        else:
+            assert result is not captured
+
+
+@pytest.mark.parametrize(
+    "change", ["stable", "tensor", "split", "replace", "swap", "add", "remove"]
+)
+def test_replay_requires_original_layer_to_plane_mapping(child, change):
+    def build():
+        m = child.build()["layer"]
+        return {"layer": m, "alias": m, "other": copy(m)}
+
+    stage = V41DecodeStage(0)
+    child.prepare(stage, build)
+    original = child.prepare(stage, build)
+    md = child.ctx.attn_metadata
+    if change == "tensor":
+        md["alias"].slot_mapping = original.slot_mapping.clone()
+    elif change == "split":
+        md["alias"] = copy(original)
+    elif change == "replace":
+        md["other"] = copy(md["other"])
+    elif change == "swap":
+        md["layer"], md["other"] = md["other"], md["layer"]
+    elif change == "add":
+        md["new"] = original
+    elif change == "remove":
+        del md["alias"]
+    child.batch.seq_lens_np[0] = 130
+    child.events.clear()
+    result = child.prepare(stage, build)
+    if change == "stable":
+        assert result is original
+        assert md["alias"] is original and md["other"] is not original
+        assert all(m.max_cache_seq_len == 65 for m in md.values())
+        assert child.events == ["submit"]
+    else:
+        assert result is not original
+        assert not child.events
 
 
 @pytest.mark.parametrize("failure", ["capture", "replay", "cam"])

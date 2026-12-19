@@ -215,8 +215,17 @@ and unsupported layouts stay on the original path.
 
 **Fallback and first capture**
 
-The runner checks input and metadata device addresses, shapes, strides,
-dtypes and devices before metadata replay. The prefix checks stage,
+Before capture, a change of input storage, stream or builder starts another
+eager warmup for that child. Capture requires a second eligible step with
+the same bindings. Once captured, a change selects eager execution until
+the original bindings return.
+
+Before metadata replay the runner verifies each layer still refers to its
+captured metadata object. It checks device addresses, shapes, strides,
+dtypes and devices and refreshes CPU fields once per distinct object.
+This includes the SWA cosine and sine tensors behind each RoPE proxy.
+A replacement requires a fresh eager build for the current positions
+before attention can read the replacement. The prefix still checks stage,
 stream, layer RoPE, local and source caches (including index scales and
 folded keys), C2 state, TopK, candidates and lengths. Changing tensor
 contents in place is expected. A binding mismatch selects eager execution
@@ -233,8 +242,9 @@ capture contexts intact. Record first capture separately from warm replay.
 
 **Validation still required on the revised code**
 
-CPU tests cover eligibility, storage guards, router handoff and failure
-propagation. Run `python3 -m pytest tests/npu/test_mrv2_graph_inputs.py -k v41`
+CPU tests cover eligibility, warmup rebinding, shared metadata remapping,
+RoPE fallback, router handoff and failure propagation. Run
+`python3 -m pytest tests/npu/test_mrv2_graph_inputs.py -k v41`
 on an allocated device for the [storage test](../../../tests/npu/test_mrv2_graph_inputs.py).
 Then compare both token streams and CAM transactions on real three-layer
 1A1F with graphs off/on, alternating mixed and pure decode across lengths

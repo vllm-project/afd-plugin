@@ -173,7 +173,7 @@ def test_full_graph_reads_updated_block_ids_and_stage_rope(monkeypatch, backend)
 
 
 @pytest.fixture
-def v41_decode_child():
+def v41_decode_child(monkeypatch):
     if not torch.npu.is_available():
         pytest.skip("requires an allocated NPU")
     from vllm_ascend.attention.dsa_v41 import (
@@ -183,6 +183,7 @@ def v41_decode_child():
 
     from afd_plugin.model_executor.models.npu.v41_decode_graph import V41DecodeStage
 
+    monkeypatch.setitem(rope_dsv4._ROPE_STATE.layer_info, "rope", ("cfg", ["swa"]))
     torch.npu.set_device(0)
     device = torch.device("npu:0")
 
@@ -209,16 +210,17 @@ def v41_decode_child():
         cache = SimpleNamespace(kv_cache=torch.zeros_like(slots))
         ctx = SimpleNamespace(ubatch_idx=index, no_compile_layers={"source": cache})
 
-        def build():
+        def build(step_slots):
+            rope = {"cfg": {"swa": (batch.positions.clone(), batch.positions + 1)}}
             return {
                 "layer": AscendDSAV41Metadata(
                     block_table=buffer.copy_(table),
                     query_start_loc=batch.query_start_loc,
                     seq_lens=batch.seq_lens.clone(),
-                    slot_mapping=slots.clone(),
+                    slot_mapping=step_slots.clone(),
                     positions=batch.positions.clone(),
-                    cos={"rope": batch.positions.clone()},
-                    sin={"rope": batch.positions.clone()},
+                    cos=RopeDataProxy(rope),
+                    sin=RopeDataProxy(rope, is_cos=False),
                     compress_ratio=2,
                     storage_block_size=128,
                     is_compressor_state=False,
@@ -242,6 +244,8 @@ def v41_decode_child():
                 + m.positions
                 + m.slot_mapping
                 + m.block_table
+                + m.cos["rope"]
+                + m.sin["rope"]
                 + attn.shared_state.topk_lengths
                 + ctx.no_compile_layers["source"].kv_cache,
             )
@@ -277,6 +281,16 @@ def v41_decode_child():
             layer_idx=0, self_attn=attn, mlp=object(), decode_prefix=prefix
         )
 
+        def prepare(step_slots):
+            return stage.prepare(
+                batch,
+                (table,),
+                step_slots,
+                (buffer,),
+                (builder,),
+                lambda: build(step_slots),
+            )
+
         def run(n):
             batch.seq_lens_np[0] = n
             batch.seq_lens.fill_(n)
@@ -285,12 +299,10 @@ def v41_decode_child():
             table.fill_(n // 128 + index)
             cache.kv_cache.fill_(n)
             attn.shared_state.topk_lengths.fill_(n // 2)
-            ctx.attn_metadata = stage.prepare(
-                batch, (table,), slots, (buffer,), (builder,), build
-            )
+            ctx.attn_metadata = prepare(slots.clone() if n == 125 else slots)
             args = (layer, ctx, slots + 1, table + 2, slots + 3)
             output = stage.prefix(*args)
-            if n == 126:
+            if n in (125, 126):
                 assert output is None  # eager warmup
                 return None
             assert output is not None
@@ -302,11 +314,21 @@ def v41_decode_child():
                 attn.shared_state.topk_lengths = lengths.clone()
                 assert stage.prefix(*args) is None
                 attn.shared_state.topk_lengths = lengths
-                cache.kv_cache = cache.kv_cache.clone()
+                source = cache.kv_cache
+                cache.kv_cache = source.clone()
                 assert stage.prefix(*args) is None
-                ctx.attn_metadata = stage.prepare(
-                    batch, (table,), slots.clone(), (buffer,), (builder,), build
-                )
+                cache.kv_cache = source
+                if index == 0:
+                    old_cos, old_sin = m.cos._data["cfg"]["swa"]
+                    m.cos._data["cfg"]["swa"] = (old_cos.clone(), old_sin)
+                    batch.positions.fill_(129)
+                    ctx.attn_metadata = prepare(slots)
+                    fresh = ctx.attn_metadata["layer"]
+                    assert stage.prefix(*args) is None
+                    assert (old_cos.item(), old_sin.item()) == (128, 129)
+                    assert fresh.cos["rope"].item() == 129
+                    assert fresh.sin["rope"].item() == 130
+                ctx.attn_metadata = prepare(slots.clone())
                 assert (
                     ctx.attn_metadata["layer"].slot_mapping.data_ptr()
                     != m.slot_mapping.data_ptr()
@@ -321,13 +343,13 @@ def v41_decode_child():
 def test_v41_decode_graphs_keep_live_child_inputs(v41_decode_child):
     children = [v41_decode_child(0), v41_decode_child(1)]
     addresses: list[int] = []
-    for n in (126, 127, 128, 129):
+    for n in (125, 126, 127, 128, 129):
         outputs = [run(n) for run in children]
-        if n == 126:
+        if n in (125, 126):
             continue
         for i, value in enumerate(outputs):
             expected = 3 * (n + i) + 2 * (n // 128 + i) + 2 * n + 5
-            assert value.item() == expected + n + n // 2
+            assert value.item() == expected + n + n // 2 + (n - 1) + n
         current = [v.data_ptr() for v in outputs]
         assert current[0] != current[1]
         if addresses:

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.forward_context import ForwardContext
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
+    from vllm_ascend.ops.rope_dsv4 import RopeDataProxy
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
     from afd_plugin.model_executor.models.npu.deepseek_v41 import (
@@ -101,6 +102,20 @@ def _supports_plane(plane: AscendDSAV41Metadata) -> bool:
     return plane.cache_kind in ("swa", "index_k_folded", "compressor_state")
 
 
+def _rope_binding(rope: RopeDataProxy | dict[str, torch.Tensor] | None) -> tuple:
+    if rope is None:
+        return ()
+    if isinstance(rope, dict):
+        return tuple((name, _binding(t)) for name, t in rope.items())
+    # Ascend 7dcdb690 proxies select one side of each (cos, sin) pair.
+    # The proxy can survive a change to the graph's write destinations.
+    return tuple(
+        (config, group, _binding(pair[rope.idx]))
+        for config, groups in rope._data.items()
+        for group, pair in groups.items()
+    )
+
+
 def _metadata_binding(plane: AscendDSAV41Metadata) -> tuple:
     # A5 inline builders in Ascend 7dcdb690. CPU lengths are rebound below.
     # Check device storage once per plane, not once per decoder layer.
@@ -128,6 +143,8 @@ def _metadata_binding(plane: AscendDSAV41Metadata) -> tuple:
         plane.cache_kind,
         plane.compress_ratio,
         plane.storage_block_size,
+        _rope_binding(plane.cos),
+        _rope_binding(plane.sin),
         tuple(map(_cache_binding, buffers)),
         tuple((ratio, _binding(plan)) for ratio, plan in plans.items())
         if plans
@@ -203,9 +220,10 @@ class V41DecodeStage:
         self.metadata: dict[str, AscendDSAV41Metadata] | None = None
         self._graph: torch.npu.NPUGraph | None = None
         self._capture_stream: torch.npu.Stream | None = None
-        self._input_key: tuple = ()
+        self._input_key: tuple | None = None
         self._sources: tuple[torch.Tensor, ...] = ()
-        self._planes: dict[str, tuple] = {}
+        self._layers: tuple[tuple[str, AscendDSAV41Metadata], ...] = ()
+        self._planes: tuple[tuple[AscendDSAV41Metadata, tuple], ...] = ()
         self._replay_stream: torch.npu.Stream | None = None
         self._prefixes: dict[int, _Prefix] = {}
 
@@ -252,18 +270,19 @@ class V41DecodeStage:
         )
         stream = torch.npu.current_stream()
         key = (tuple(map(_binding, sources)), tuple(map(id, builders)), stream)
-        if self._capture_stream is None:
-            # Warm up the ordinary child path before capturing its builders.
+        if self._input_key != key:
+            if self._graph is not None:
+                return build()
+            # Warm up each new binding until it stabilizes. Only capture
+            # freezes the inputs and allocates the child's capture stream.
             result = build()
             if not result or not all(_supports_plane(m) for m in result.values()):
                 _warn_eager("requires inline SWA/C2 metadata")
                 return result
-            self._capture_stream = torch.npu.Stream()
             self._input_key = key
             return result
-        if self._input_key != key:
-            return build()
         if self._graph is None:
+            self._capture_stream = torch.npu.Stream()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=self._capture_stream):
                 metadata = build()
@@ -275,7 +294,11 @@ class V41DecodeStage:
                 )
             self._sources = sources
             self.metadata = metadata
-            self._planes = {name: _metadata_binding(m) for name, m in metadata.items()}
+            # Several layer names can share one builder result. Snapshot the
+            # aliases separately so a split or remap cannot reuse the graph.
+            self._layers = tuple(metadata.items())
+            unique = {id(m): m for m in metadata.values()}
+            self._planes = tuple((m, _metadata_binding(m)) for m in unique.values())
             self._replay_stream = stream
             self._graph = graph
         elif not self._metadata_matches():
@@ -287,7 +310,7 @@ class V41DecodeStage:
         lengths = torch.from_numpy(batch.seq_lens_np)[:1]
         starts = torch.from_numpy(batch.query_start_loc_np)
         prefill = torch.from_numpy(batch.is_prefilling_np)
-        for plane in self.metadata.values():
+        for plane, _ in self._planes:
             plane.is_prefilling = prefill
             plane.query_start_loc_cpu = starts
             plane.seq_lens_cpu = lengths
@@ -301,11 +324,17 @@ class V41DecodeStage:
         return self.metadata
 
     def _metadata_matches(self) -> bool:
-        assert self.metadata is not None
-        return self.metadata.keys() == self._planes.keys() and all(
-            _supports_plane(plane) and _metadata_binding(plane) == self._planes[name]
-            for name, plane in self.metadata.items()
-        )
+        metadata = self.metadata
+        assert metadata is not None
+        if len(metadata) != len(self._layers):
+            return False
+        for name, plane in self._layers:
+            if metadata.get(name) is not plane:
+                return False
+        for plane, binding in self._planes:
+            if not _supports_plane(plane) or _metadata_binding(plane) != binding:
+                return False
+        return True
 
     def prefix(
         self,
