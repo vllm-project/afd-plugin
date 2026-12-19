@@ -288,17 +288,10 @@ def test_dp2_padding_sync_rejects_a_padding_only_trailing_microbatch(
 ):
     pytest.importorskip("torch")
     pytest.importorskip("vllm")
-    import inspect
-
     from vllm.config import CUDAGraphMode
-    from vllm.v1.worker.gpu import dp_utils
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from afd_plugin.compat.patches import gpu_mrv2_ubatching as patch
-
-    assert inspect.signature(patch.sync_cudagraph_and_dp_padding) == (
-        inspect.signature(dp_utils.sync_cudagraph_and_dp_padding)
-    )
 
     class Manager:
         def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):

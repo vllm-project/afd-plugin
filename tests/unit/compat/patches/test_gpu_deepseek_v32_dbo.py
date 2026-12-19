@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -22,6 +23,9 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (  # noqa:
 )
 from vllm.v1.attention.backends.mla.index_group import (  # noqa: E402
     SparseMLAIndexGroupBuilder,
+)
+from vllm.v1.attention.backends.mla.indexer import (  # noqa: E402
+    DeepseekV32IndexerMetadataBuilder,
 )
 
 from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as patch  # noqa: E402
@@ -140,3 +144,53 @@ def test_an_unknown_holder_of_the_shared_state_fails_at_install():
 
     with pytest.raises(RuntimeError, match="still shares DSA top-k state"):
         patch.install_per_ubatch_topk_indices(model, NUM_UBATCHES)
+
+
+PHYSICAL_SMS = 132
+COMPUTE_SMS = 100
+
+
+class _UBatchRunner:
+    """The UBatchRunner state the SM-budget lease reads."""
+
+    def __init__(self, error: Exception | None = None):
+        # Both stages share one builder, as groups may.
+        self.builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+        self.builder.num_sms = PHYSICAL_SMS
+        group = SimpleNamespace(get_metadata_builder=lambda stage: self.builder)
+        self.attn_groups = [[group]]
+        self.num_ubatches = NUM_UBATCHES
+        self.sm_control = SimpleNamespace(compute_sms=COMPUTE_SMS)
+        self.error = error
+        self.planned_sms: list[int] = []
+
+    def prepare(
+        self,
+        input_batch,
+        block_tables,
+        slot_mappings,
+        batch_desc,
+        dp_sync_state=None,
+        for_capture=False,
+    ):
+        self.planned_sms.append(self.builder.num_sms)
+        if self.error is not None:
+            raise self.error
+        return "state"
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("prepare failed")])
+def test_sm_budget_is_leased_for_preparation_and_restored(error):
+    runner = _UBatchRunner(error)
+
+    with patch.use_dsa_indexer_sm_budget(runner):
+        if error is None:
+            assert runner.prepare(None, (), None, None) == "state"
+        else:
+            with pytest.raises(RuntimeError, match="prepare failed"):
+                runner.prepare(None, (), None, None)
+        # Restored even when native preparation raises.
+        assert runner.builder.num_sms == PHYSICAL_SMS
+
+    assert runner.planned_sms == [COMPUTE_SMS]
+    assert "prepare" not in vars(runner)

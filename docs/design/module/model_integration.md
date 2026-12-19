@@ -314,14 +314,17 @@ architecture map selects `AFDGlmMoeDsaRoutedExperts`, the experts-only shell
 without shared experts (no routed scale), loads it through vLLM's own expert
 loader, and skips every checkpoint tensor except the routed experts and
 routers of decoder MoE layers. No embedding, norm, LM head or attention is
-allocated on the FFN. The FFN runs on the standalone FFN service only: the
-model rejects any executor other than the service's `external_launcher`, so
-the `vllm serve` FFN Worker (`FFN_LAUNCH=worker`) fails at construction.
+allocated on the FFN. The FFN runs on the standalone FFN service only: any
+executor other than the service's `external_launcher`, so the `vllm serve`
+FFN Worker (`FFN_LAUNCH=worker`), is rejected.
 
 The wrapper requires `DeepEPM2NAFDConnector` with
 `compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
 layer would all-reduce the connector's complete rows TP times), PP and
-sequence-parallel MoE. MTP runs natively on the Attention ranks with the
+sequence-parallel MoE. The GPU worker preflight
+(`validate_gpu_model_runner_v2_config`) rejects P2P, Attention TP > 1 and the
+FFN Worker before distributed init, so both roles fail together; the models
+repeat these checks at construction. MTP runs natively on the Attention ranks with the
 native draft model and its local experts. Under DBO,
 [`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py)
 gives each micro-batch its own DSA top-k buffer and index groups (the
