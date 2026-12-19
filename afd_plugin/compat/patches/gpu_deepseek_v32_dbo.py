@@ -194,7 +194,7 @@ def use_dsa_indexer_sm_budget(ubatch_runner: UBatchRunner) -> Iterator[None]:
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca. Delegation keeps native slicing
     # and metadata construction. Remove when the pin contains #60732.
     def prepare(
-        self: UBatchRunner,
+        self,
         input_batch: InputBatch,
         block_tables: tuple[torch.Tensor, ...],
         slot_mappings: torch.Tensor,
