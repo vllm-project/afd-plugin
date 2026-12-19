@@ -21,7 +21,12 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
 
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
+from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+from afd_plugin.compat.patches.npu.v41_dbo import (
+    allows_pa_dbo,
+    allows_v41_dbo,
+    is_cam_v2_pa,
+)
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     ExpertWeightBundle,
@@ -127,6 +132,18 @@ class AFDDeepseekV41MoE(nn.Module):
         self.experts.layer_idx = layer_idx
 
     def forward(self, hidden_states, input_ids=None, already_sequence_parallel=False):
+        if not hidden_states.shape[0]:
+            # An empty replay stage must still publish each layer's generation.
+            shape = (0, self.config.num_experts_per_tok)
+            return self.experts(
+                hidden_states,
+                router_logits=hidden_states,
+                attention_routing=(
+                    hidden_states.new_empty(shape, dtype=torch.float32),
+                    hidden_states.new_empty(shape, dtype=torch.int32),
+                ),
+                shared_experts=self.shared_experts,
+            )
         # 原生 Model 已将 token/IDs 一起分片；此处不再次切分或执行 native MoE 通信。
         if self.config.scoring_func != "sqrtsoftplus":
             raise ValueError("V4.1 CAM routing requires sqrtsoftplus")
@@ -287,6 +304,28 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
 
         with use_chunked_registration(vllm_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.uses_pa_replay = is_cam_v2_pa(vllm_config)
+        if (
+            self.uses_pa_replay
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        ):
+            from afd_plugin.compat.patches.npu.v41_pa_compressor import (
+                install_pa_compressor,
+            )
+
+            install_pa_compressor()
+        if allows_pa_dbo(vllm_config) and vllm_config.cache_config.swa_bounded_replay:
+            # Native replay rejects a parent with ubatching. Each child runs
+            # a native single batch with its own rows and forward context.
+            self.decoder_replay_layers = native.make_decoder_replay(
+                self, v41_single_batch_config(vllm_config)
+            )
+            if self.decoder_replay_layers is not None:
+                name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
+                self.decoder_replay_layer_name = name
+                vllm_config.compilation_config.static_forward_context[name] = (
+                    self.decoder_replay_layers
+                )
         self.uses_engram_dbo = allows_v41_dbo(vllm_config)
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
@@ -306,6 +345,12 @@ class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
     model_cls = AFDDeepseekV41Model
 
     def get_model_state_cls(self):
+        if self.afd_role == "attention" and self.model.uses_pa_replay:
+            from afd_plugin.model_executor.models.npu.v41_pa_state import (
+                AFDDeepseekV41ModelState,
+            )
+
+            return AFDDeepseekV41ModelState
         if self.afd_role == "attention" and self.model.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 AFDEngramModelState,

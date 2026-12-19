@@ -5,18 +5,24 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from copy import copy
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
-from afd_plugin.config import AFD_ASYNC_CONNECTOR
-from afd_plugin.config_utils import cam_dynamic_quant
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig, afd_config_from_mapping
+from afd_plugin.config_utils import cam_dynamic_quant, coerce_extra_positive_int
+from afd_plugin.distributed.cam_v2_pd import uses_shared_pa_engram
 
 if TYPE_CHECKING:
+    from asyncio import Task
+
     from vllm.config import VllmConfig
+    from vllm.v1.engine.output_processor import OutputProcessor
 
 _V41_ARCHITECTURES = ("DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM")
 _UBATCHES = 2
+_DRAIN_CHECK_SECONDS = 0.01
 
 
 def is_v41_attention(config: VllmConfig | None) -> bool:
@@ -29,6 +35,75 @@ def is_v41_attention(config: VllmConfig | None) -> bool:
         and afd.get("connector") == AFD_ASYNC_CONNECTOR
         and config.model_config is not None
         and config.model_config.architecture in _V41_ARCHITECTURES
+    )
+
+
+def _cam_v2_pa_config(config: VllmConfig) -> AFDConfig | None:
+    """Only the native V4.1 PA service and its paired FFN share this lifecycle."""
+    if not isinstance(config.additional_config, Mapping):
+        return None
+    raw = config.additional_config.get("afd")
+    if not isinstance(raw, Mapping):
+        return None
+    extra = raw.get("connector_extra_config")
+    if not isinstance(extra, Mapping) or extra.get("attention_topology") != "pa":
+        return None
+    if extra.get("cam_v2_pd_role") not in ("pa", "shared_ffn"):
+        return None
+    afd = afd_config_from_mapping(raw, validate=False)
+    if (
+        afd.connector == AFD_ASYNC_CONNECTOR
+        and (afd.role, extra["cam_v2_pd_role"])
+        in (("attention", "pa"), ("ffn", "shared_ffn"))
+        and afd.ffn_compute_backend == "native"
+        and cam_dynamic_quant(extra) == 0
+        and config.model_config is not None
+        and config.model_config.architecture in _V41_ARCHITECTURES
+        and afd.compute_gate_on_attention
+        and afd.async_dp
+        and config.speculative_config is None
+        and config.parallel_config.tensor_parallel_size == 1
+    ):
+        return afd
+    return None
+
+
+def is_cam_v2_pa(config: VllmConfig) -> bool:
+    """V4.1 PA owns its replay plan even with DBO disabled."""
+    afd = _cam_v2_pa_config(config)
+    return afd is not None and afd.is_attention_server
+
+
+def allows_pa_dbo(config: VllmConfig) -> bool:
+    """Narrow opt-in via --enable-dbo on the text-only CAM V2 PA path."""
+    afd = _cam_v2_pa_config(config)
+    if afd is None or not afd.is_attention_server:
+        return False
+    parallel = config.parallel_config
+    model = config.model_config
+    mm = model.multimodal_config
+    width = parallel.prefill_context_parallel_size
+    return (
+        parallel.enable_dbo
+        and parallel.num_ubatches == _UBATCHES
+        and parallel.pipeline_parallel_size
+        == parallel.decode_context_parallel_size
+        == 1
+        and model.enforce_eager
+        and not model.is_encoder_decoder
+        and not model.enable_prompt_embeds
+        and (
+            mm is None
+            or (mm.get_limit_per_prompt("image") == 0 and not mm.enable_mm_embeds)
+        )
+        and not config.cache_config.enable_prefix_caching
+        and uses_shared_pa_engram(config)
+        and afd.num_attention_ranks == parallel.data_parallel_size * width
+        and coerce_extra_positive_int(
+            afd.connector_extra_config.get("attn_ranks_per_dp", 1),
+            field_name="attn_ranks_per_dp",
+        )
+        == width
     )
 
 
@@ -100,6 +175,14 @@ def _resolve_and_verify_engram_config(self) -> None:
     # A derived draft inherits the target's Engram settings. Validate those
     # against the target without enabling microbatching on the draft itself.
     target = self
+    if allows_pa_dbo(target):
+        from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+
+        # Each child uses native Engram validation and its own replay state.
+        child = v41_single_batch_config(target)
+        VllmConfig._afd_original_engram(child)
+        target.engram_config = child.engram_config
+        return
     spec = self.speculative_config
     if (
         getattr(spec, "method", None) == "dspark"
@@ -124,6 +207,16 @@ def _get_dbo_unsupported_features(self) -> list[str]:
 
     unsupported = VllmConfig._afd_original_dbo_features(self)
     # ### PATCH START: the registered multimodal wrapper accepts text only here.
+    if allows_pa_dbo(self):
+        return [
+            reason
+            for reason in unsupported
+            if reason
+            not in (
+                "dual batch overlap with multimodal models",
+                "dual batch overlap with prefill context parallelism",
+            )
+        ]
     if allows_v41_dbo(self):
         unsupported = [
             reason
@@ -132,6 +225,24 @@ def _get_dbo_unsupported_features(self) -> list[str]:
         ]
     # ### PATCH END
     return unsupported
+
+
+def _retire_after_drain(handler: Task, processor: OutputProcessor) -> None:
+    """Retire the CAM PA reader between the last response and IPC teardown."""
+    # vLLM runs shutdown in an executor. The API event loop continues to
+    # process outputs while the engine manager waits for remote workers.
+    loop = handler.get_loop()
+
+    def check_drain() -> None:
+        if handler.done():
+            return
+        if processor.has_unfinished_requests():
+            loop.call_later(_DRAIN_CHECK_SECONDS, check_drain)
+        else:
+            handler.cancel()
+
+    if loop.is_running():
+        loop.call_soon_threadsafe(check_drain)
 
 
 # Upstream: vllm/v1/engine/async_llm.py (62d4bc3c). Preserve active drains.
@@ -146,7 +257,9 @@ def shutdown(self, timeout: float | None = None) -> None:
 
     # ### PATCH START: registration is class-wide, but DBO is per engine.
     config = getattr(self, "vllm_config", None)
-    if config is None or not allows_v41_dbo(config):
+    if config is None or not (
+        allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None
+    ):
         return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
     # ### PATCH END
     shutdown_prometheus()
@@ -155,13 +268,15 @@ def shutdown(self, timeout: float | None = None) -> None:
     # ### PATCH START: idle clients must not interpret socket close as engine death.
     handler = getattr(self, "output_handler", None)
     processor = getattr(self, "output_processor", None)
-    if (
-        handler is not None
-        and processor is not None
-        and not processor.has_unfinished_requests()
-    ):
-        cancel_task_threadsafe(handler)
-        handler = None
+    if handler is not None and processor is not None:
+        if not processor.has_unfinished_requests():
+            cancel_task_threadsafe(handler)
+            handler = None
+        elif timeout and _cam_v2_pa_config(config) is not None:
+            # A pending request still needs the reader. Cancel on the API
+            # loop once its last output is published, with the original
+            # post-shutdown cancellation as a fallback on abort or timeout.
+            _retire_after_drain(handler, processor)
     # ### PATCH END
     if engine_core := getattr(self, "engine_core", None):
         engine_core.shutdown(timeout=timeout)
@@ -180,7 +295,7 @@ def _compatible_runtime() -> bool:
 
 
 def install_config_checks() -> None:
-    if os.getenv("P2_V41_DBO") != "1" or not _compatible_runtime():
+    if not _compatible_runtime():
         return
     from vllm.config import VllmConfig
 
@@ -194,7 +309,10 @@ def install_config_checks() -> None:
 
 
 def install_shutdown(config: VllmConfig) -> None:
-    if not allows_v41_dbo(config) or not _compatible_runtime():
+    if (
+        not (allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None)
+        or not _compatible_runtime()
+    ):
         return
     from vllm.v1.engine.async_llm import AsyncLLM
 

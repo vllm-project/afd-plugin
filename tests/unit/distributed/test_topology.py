@@ -10,6 +10,8 @@ historical grouping; the same contract also covers uneven A >= F layouts.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -91,6 +93,83 @@ def test_native_pd_attention_roles_have_distinct_world_ranks(
     )
 
     assert resolve_role_rank(_vllm_config(tp_size=2), config) == world_rank
+
+
+def _pa_placement(model_type, dp_size, pcp_size, dp_rank=0):
+    vllm = _vllm_config(dp_size=dp_size, dp_rank=dp_rank, pcp_size=pcp_size)
+    vllm.engram_config = SimpleNamespace(
+        cpu_offload=True, dp_shared_memory=True, embedding_across_dp=False
+    )
+    vllm.speculative_config = None
+    vllm.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type=model_type),
+        enforce_eager=True,
+    )
+    afd = AFDConfig(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+        num_attention_ranks=dp_size * pcp_size,
+        num_ffn_ranks=4,
+        connector_extra_config=dict(
+            cam_v2_pd_role="pa",
+            attention_topology="pa",
+            attn_ranks_per_dp=pcp_size,
+            dynamicQuant=0,
+        ),
+    )
+    return vllm, afd
+
+
+@pytest.mark.parametrize(
+    ("dp", "pcp", "expected"), [(0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3)]
+)
+def test_v41_pa_pcp_members_share_a_contiguous_dp(monkeypatch, dp, pcp, expected):
+    _install_parallel_state(monkeypatch, pcp_rank=pcp)
+    vllm, afd = _pa_placement("deepseek_v41_text", 2, 2, dp)
+    assert resolve_role_rank(vllm, afd) == expected
+
+
+@pytest.mark.parametrize("quant", [None, "0"])
+def test_pa_pcp_uses_connector_quantization_defaults(monkeypatch, quant):
+    _install_parallel_state(monkeypatch, pcp_rank=1)
+    vllm, afd = _pa_placement("deepseek_v41_text", 2, 2, 1)
+    if quant is None:
+        afd.connector_extra_config.pop("dynamicQuant")
+    else:
+        afd.connector_extra_config["dynamicQuant"] = quant
+    assert resolve_role_rank(vllm, afd) == 3
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
+@pytest.mark.parametrize("dbo", [False, True])
+def test_v41_pa_rejects_early_eos_layout(model_type, dbo):
+    vllm, afd = _pa_placement(model_type, 4, 1)
+    vllm.parallel_config.enable_dbo = dbo
+    with pytest.raises(ValueError, match="DP4/PCP1"):
+        resolve_role_rank(vllm, afd)
+
+
+@pytest.mark.parametrize(
+    "model_type,dp_size", [("deepseek_v4", 4), ("deepseek_v41", 2)]
+)
+def test_pa_keeps_other_pcp1_layouts(model_type, dp_size):
+    vllm, afd = _pa_placement(model_type, dp_size, 1, dp_size - 1)
+    assert resolve_role_rank(vllm, afd) == dp_size - 1
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41"])
+def test_native_ffn_requirement_is_specific_to_v41_pa(model_type):
+    vllm, afd = _pa_placement(model_type, 2, 1)
+    afd = replace(afd, ffn_compute_backend="mega_ffn")
+    vllm.engram_config = None
+    expectation = (
+        nullcontext()
+        if model_type == "deepseek_v4"
+        else pytest.raises(ValueError, match="requires native FFN")
+    )
+    with expectation:
+        assert resolve_role_rank(vllm, afd) == 0
 
 
 @pytest.mark.parametrize(

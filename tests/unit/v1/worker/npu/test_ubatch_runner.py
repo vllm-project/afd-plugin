@@ -13,11 +13,12 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from contextvars import ContextVar
 from enum import Enum
-from threading import Barrier, Event
+from threading import Barrier, Event, current_thread
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
 from tests.unit.fakes.async_ffn import load_host_module
 
 np = pytest.importorskip("numpy")
@@ -27,6 +28,83 @@ torch = pytest.importorskip("torch")
 class _GraphMode(Enum):
     NONE = 0
     FULL = 1
+
+
+@pytest.fixture
+def pa_pair():
+    workers = PAStageThreads(timeout_s=5)
+    ready = Barrier(3, timeout=5)
+
+    def park(forward):
+        # Match vLLM's parent/children barrier and cyclic CPU handoff.
+        events = (Event(), Event())
+        contexts = [
+            SimpleNamespace(
+                id=i,
+                ready_barrier=ready,
+                cpu_wait_event=events[i],
+                cpu_signal_event=events[1 - i],
+            )
+            for i in range(2)
+        ]
+        return workers.park(contexts, forward, (0, 1))
+
+    try:
+        yield workers, park
+    finally:
+        workers.close()
+
+
+def test_pa_reuses_stage_threads_with_fresh_contexts(pa_pair):
+    workers, park = pa_pair
+    marker = ContextVar("stage", default=None)
+
+    def stage(ctx, value):
+        ctx.ready_barrier.wait()
+        assert ctx.cpu_wait_event.wait(timeout=5)
+        assert marker.get() is None
+        marker.set(value)
+        ctx.cpu_signal_event.set()
+        return current_thread(), value
+
+    first = park(stage)()
+    second = park(stage)()
+    assert [value for _, value in second] == [0, 1]
+    assert first[0][0] is not first[1][0]
+    assert second == first
+    workers.close()
+    assert all(not thread.is_alive() for thread, _ in first)
+
+
+def test_pa_stop_cancels_a_parked_pair_from_another_thread(pa_pair):
+    workers, park = pa_pair
+    ran = Event()
+
+    def stage(ctx, _):
+        ctx.ready_barrier.wait()
+        assert ctx.cpu_wait_event.wait(timeout=5)
+        if not workers.cancelled:
+            ran.set()
+        ctx.cpu_signal_event.set()
+
+    pending = park(stage)
+    with ThreadPoolExecutor(max_workers=1) as manager:
+        manager.submit(workers.stop, pending).result(timeout=5)
+    assert not ran.is_set()
+    with pytest.raises(RuntimeError, match="cannot be reused"):
+        park(stage)
+
+
+def test_pa_device_setup_failure_reaches_parent_instead_of_broken_barrier(pa_pair):
+    _, park = pa_pair
+
+    def stage(ctx, index):
+        if index == 1:
+            raise ValueError("stage 1 failed to select its device")
+        ctx.ready_barrier.wait()
+
+    with pytest.raises(ValueError, match="stage 1 failed to select its device"):
+        park(stage)
 
 
 class _DSAMetadata(SimpleNamespace):
