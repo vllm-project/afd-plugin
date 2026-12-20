@@ -91,7 +91,7 @@ pytest -sv -m gpu tests/gpu -k fp8
 pytest -sv -m gpu tests/gpu -k "lanes or dbo"
 pytest -sv -m gpu tests/gpu -k "graph"
 
-# Connector tests on another transport (default afdep)
+# Connector tests on another transport (default afdep; nccl has its own suite)
 AFD_DEEPEP_M2N_TRANSPORT=nixl_afd pytest -sv -m gpu tests/gpu/test_deepep_m2n_gpu.py
 # (the combine_sm_handoff cases skip: the handoff stays off with nixl_afd)
 

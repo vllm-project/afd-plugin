@@ -430,7 +430,8 @@ Separate local-only DeepEP M2N entries run `compute_gate_on_attention=true` on
 standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
 multi-node execution are outside this case; quantization is unverified.
 `AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
-transport of the Qwen3 MoE DeepEP M2N entries; with `nixl_afd`, the FP8-experts
+transport of the Qwen3 MoE DeepEP M2N entries other than the `nccl` ones,
+which always run `nccl`; with `nixl_afd`, the FP8-experts
 entries (Humming, Marlin) skip until they have run on it.
 
 ## Accuracy gate

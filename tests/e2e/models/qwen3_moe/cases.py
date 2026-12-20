@@ -185,7 +185,13 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             deployment,
             ffn=replace(deployment.ffn, vllm_args=("--moe-backend=marlin",)),
         )
-    if deepep and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT")):
+    # The switch picks the transport of the other DeepEP M2N cases; the NCCL
+    # cases always run `transport: nccl`.
+    if (
+        deepep
+        and not nccl
+        and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT"))
+    ):
         deployment = replace(
             deployment,
             connector_extra_config=(
