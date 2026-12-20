@@ -17,6 +17,7 @@ plan it sets, as the runtime does.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
@@ -289,6 +290,11 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
     on the other lane's combine kernel with a launch-started edge; an edge
     that broke ordering or the graph would show up in these replays.
     """
+    if handoff and os.environ.get("AFD_DEEPEP_M2N_TRANSPORT") == "nixl_afd":
+        pytest.skip(
+            "combine_sm_handoff stays off with nixl_afd: "
+            "https://github.com/vllm-project/afd-plugin/issues/735"
+        )
     _run(
         M2NTopology(2, 2),
         {"num_lanes": 2, "combine_sm_handoff": handoff},
