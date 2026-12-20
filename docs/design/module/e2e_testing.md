@@ -47,6 +47,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_dspark_metrics.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
