@@ -366,18 +366,18 @@ follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm), `"nccl"` (NCCL point-to-point only) or `"nixl_afd"` (NIXL AFD, experimental; `num_sms`, `num_qps` and `network` are not supported yet and must stay at their defaults); see [Transports](#transports). Must match on both roles; the handshake rejects ranks that disagree. |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm), `"nccl"` (NCCL point-to-point only) or `"nixl_afd"` (NIXL AFD, experimental); see [Transports](#transports) and each transport's [limitations](#requirements-and-limitations). Must match on both roles; the handshake rejects ranks that disagree. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
 | `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport lane each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
 | `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
-| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. `afdep` only for now. |
-| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only for now. |
+| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
+| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
 | `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
-| `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains, or the `nixl_afd` transport) it stays off with a warning. |
+| `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains, or the `nccl` or `nixl_afd` transport) it stays off with a warning. |
 | `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
-| `network` | `object` | see below | Fabric settings. `afdep` only for now. |
+| `network` | `object` | see below | Fabric settings. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning, and plan with the defaults. |
 
 `network` keys:
 
@@ -604,6 +604,18 @@ All transports:
   fails at startup, naming the ranks that set it. An FFN rank with it hung
   on its first receive with no error, and Attention receives the combine
   into the same kind of buffers.
+
+`nixl_afd` (experimental):
+
+- SM90 or newer on every rank; the handshake rejects older GPUs.
+- NIXL with AFD mode installed (see [Installation](#installation)); across
+  NVLink domains, UCX built with GDA.
+- Rank placement as in [Supported layouts](#supported-layouts); across NVLink
+  domains NIXL runs hybrid AFD (RDMA between domains).
+- Hidden size divisible by 256.
+- `num_sms`, `num_qps` and `network` are ignored, with a warning: NIXL picks
+  its kernel SMs and sets up its network itself.
+- `combine_sm_handoff` stays off, with a warning.
 
 ### Recovering from a startup failure
 

@@ -123,7 +123,6 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
-    NIXL_AFD_TRANSPORT,
     TRANSPORTS,
     CombineGridHandle,
     CombineStreamLane,
@@ -212,7 +211,9 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             (``resolve_num_lanes``).
         network: Fabric settings (GIN, hybrid mode, traffic class); see
             ``network.NetworkConfig``. NICs are NCCL's own per-GPU choice.
-            ``afdep`` only for now, as are ``num_sms`` and ``num_qps``.
+            Read by ``afdep`` only, as are ``num_sms`` and ``num_qps``:
+            ``nccl`` and ``nixl_afd`` warn that they ignore them
+            (``TransportTraits.ignored_options``).
         bucket_granularity: Dispatch bucket is rounded up to this multiple,
             then up to the next rung of the bucket ladder (``bucket_ladder``)
             or, above the ladder, to the capacity, so every step uses one of a
@@ -299,14 +300,6 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("cpu_timeout_s and gpu_timeout_s must be positive")
         if not isinstance(self.combine_sm_handoff, bool):
             raise ValueError("combine_sm_handoff must be a boolean")
-        if self.transport == NIXL_AFD_TRANSPORT and (
-            self.num_sms or self.num_qps or self.network != NetworkConfig()
-        ):
-            raise ValueError(
-                "num_sms, num_qps and network are not supported yet with "
-                "transport 'nixl_afd' (NIXL uses its default kernel SMs and its own "
-                "network setup); leave them at their defaults"
-            )
 
     def to_mapping(self) -> dict[str, Any]:
         return {**asdict(self), "network": self.network.to_mapping()}
@@ -748,6 +741,17 @@ def ignored_options(config: DeepEPM2NConfig, traits: TransportTraits) -> list[st
     )
 
 
+def handshake_network(
+    config: DeepEPM2NConfig, traits: TransportTraits
+) -> NetworkConfig:
+    """The network settings the handshake plans with.
+
+    The defaults when the transport ignores ``network``, so a setting it does
+    not read neither fails the plan nor sets the GIN environment.
+    """
+    return NetworkConfig() if "network" in traits.ignored_options else config.network
+
+
 def local_model_info(
     moe_layer_indices: Sequence[int] | None,
     experts_spec: ExpertsSpec | None,
@@ -1148,7 +1152,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         result = validate_handshake(
             [info for info in infos if info is not None],
             self.layout,
-            self.config.network,
+            handshake_network(self.config, traits),
             traits,
         )
         self.network_plan = result.network_plan

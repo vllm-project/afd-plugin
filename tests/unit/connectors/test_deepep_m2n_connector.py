@@ -33,6 +33,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     DeepEPM2NConfig,
     StagePlan,
     bucket_ladder,
+    handshake_network,
     ignored_options,
     local_handshake_info,
     local_model_info,
@@ -73,6 +74,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
     AFDEP_TRANSPORT_TRAITS,
+    NIXL_AFD_TRANSPORT_TRAITS,
     M2NTransport,
     load_transport,
 )
@@ -209,10 +211,6 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
         ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
-        # NIXL sizes its kernels and network itself: rejected, not ignored.
-        ({"transport": "nixl_afd", "num_sms": 24}, "not supported yet"),
-        ({"transport": "nixl_afd", "num_qps": 8}, "not supported yet"),
-        ({"transport": "nixl_afd", "network": {"hybrid": "off"}}, "not supported yet"),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
@@ -791,11 +789,36 @@ def test_nccl_transport_reports_the_deepep_options_it_ignores():
     assert ignored_options(config, load_transport("afdep").traits) == []
 
 
+def test_nixl_afd_transport_reports_the_options_it_ignores():
+    """Purpose: with ``transport: nixl_afd``, ``num_sms``, ``num_qps`` and
+    ``network`` set away from their defaults should be accepted and reported
+    as ignored, and the handshake should plan with the default network, so
+    ``network.gin=off`` cannot fail a plan across NVLink domains."""
+    config = DeepEPM2NConfig.from_mapping(
+        {
+            "transport": "nixl_afd",
+            "num_sms": 24,
+            "num_qps": 8,
+            "network": {"gin": "off"},
+            "num_lanes": 2,
+        }
+    )
+
+    assert ignored_options(config, NIXL_AFD_TRANSPORT_TRAITS) == [
+        "network",
+        "num_qps",
+        "num_sms",
+    ]
+    assert handshake_network(config, NIXL_AFD_TRANSPORT_TRAITS) == NetworkConfig()
+    assert handshake_network(config, AFDEP_TRANSPORT_TRAITS) == config.network
+
+
 def test_every_transport_declares_its_own_traits():
     """Purpose: each registered transport should carry its own traits
-    (afdEP-comm SM90 with NVLink placement, NCCL SM80 in any placement), and
-    defining a transport without traits should fail instead of inheriting
-    another transport's requirements."""
+    (afdEP-comm and NIXL AFD SM90 with NVLink placement, NCCL SM80 in any
+    placement), and defining a transport without traits should fail instead
+    of inheriting another transport's requirements. NIXL AFD's registry entry
+    is checked in ``test_deepep_m2n_nixl_afd.py``, against a NIXL stand-in."""
     assert load_transport("afdep").traits is AFDEP_TRANSPORT_TRAITS
     assert load_transport("nccl").traits is NcclTransport.traits
     assert (
@@ -806,6 +829,12 @@ def test_every_transport_declares_its_own_traits():
         NcclTransport.traits.min_compute_capability,
         NcclTransport.traits.nvlink_placement,
     ) == ((8, 0), False)
+    assert NIXL_AFD_TRANSPORT_TRAITS is not AFDEP_TRANSPORT_TRAITS
+    assert (
+        NIXL_AFD_TRANSPORT_TRAITS.min_compute_capability,
+        NIXL_AFD_TRANSPORT_TRAITS.nvlink_placement,
+        NIXL_AFD_TRANSPORT_TRAITS.expert_major_receive,
+    ) == ((9, 0), True, True)
 
     with pytest.raises(TypeError, match="must set traits"):
 

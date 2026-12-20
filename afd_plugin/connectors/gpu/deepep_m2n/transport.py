@@ -320,6 +320,14 @@ AFDEP_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
     nvlink_placement=True,
     expert_major_receive=True,
 )
+# NIXL AFD's traits, here for the same reason. NIXL picks its kernel SMs and
+# its network setup itself, so it reads none of the options listed.
+NIXL_AFD_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
+    min_compute_capability=(9, 0),
+    nvlink_placement=True,
+    expert_major_receive=True,
+    ignored_options=frozenset({"num_sms", "num_qps", "network"}),
+)
 
 
 class M2NTransport(ABC):
