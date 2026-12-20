@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
 NCCL_TRANSPORT: Final[str] = "nccl"
+NIXL_AFD_TRANSPORT: Final[str] = "nixl_afd"
 DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
 # Transport name -> (module, class). Imported lazily by ``load_transport``.
 TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
@@ -54,6 +55,10 @@ TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         NCCL_TRANSPORT: (
             "afd_plugin.connectors.gpu.deepep_m2n.nccl",
             "NcclTransport",
+        ),
+        NIXL_AFD_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.nixl_afd",
+            "NixlAFDTransport",
         ),
     }
 )
