@@ -162,7 +162,13 @@ services; upgrading one role at a time is not supported.
 
 The connector needs three components in addition to the plugin and vLLM:
 
-1. **afdEP-comm**, installed by the plugin's `afdep` extra (the `afdep-comm`
+1. **A transport**, the one `connector_extra_config.transport` names:
+   **afdEP-comm** for the default `afdep` (below), or NIXL with AFD mode for
+   the experimental `nixl_afd` (see
+   [NIXL AFD transport](#nixl-afd-transport-experimental); afdEP-comm is then
+   not needed).
+
+   afdEP-comm is installed by the plugin's `afdep` extra (the `afdep-comm`
    package, pinned in `pyproject.toml`). Uninstall an older `afdep` package
    first; both provide the `afdep` module.
 
@@ -196,88 +202,133 @@ The connector needs three components in addition to the plugin and vLLM:
      python -m afdep doctor --build
    ```
 
-   With `transport: nixl_afd` (experimental), NIXL AFD takes afdEP-comm's
-   place: a NIXL build whose `nixl.runtime.ep` has AFD mode
-   (NIXL's `dev/nixl_afd` branch, under review in
-   [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917), not
-   merged into NIXL `main` yet). NIXL's AFD mode needs a hidden size divisible
-   by 256.
-
-   The steps as tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0),
-   from NIXL's `dev/nixl_afd` branch at `2df93f25`:
-
-   1. Remove the image's NIXL 1.5.2 wheels. vLLM's MoE code imports them, and
-      with them installed the built NIXL's bindings failed to load (undefined
-      symbol):
-
-      ```bash
-      python -m pip uninstall -y nixl nixl-cu12 nixl-cu13
-      ```
-
-   2. Install Abseil as shared libraries, as NIXL's `contrib/Dockerfile` does.
-      With Meson's static Abseil, `libnixl_common.so` and `libserdes.so` each
-      carried a copy and `ElasticBuffer()` aborted:
-
-      ```bash
-      git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
-      cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
-        -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
-      cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
-      ```
-
-   3. Build UCX with CUDA, the GPU device API and its development headers, as
-      NIXL's EP
-      [requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)
-      list. Across NVLink domains, build it with GDA (`--with-gda`, which needs
-      UCX's `gpunetio` submodule; the GitHub tarball leaves it out); in one
-      domain `--without-gda` works. `<ucx>` is the install prefix, `<cuda>`
-      the CUDA toolkit:
-
-      ```bash
-      ./autogen.sh
-      ./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
-        --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
-        --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
-        --with-cuda=<cuda> --with-gda
-      make -j 12 && make install-strip
-      ```
-
-   4. Build and install NIXL with the EP runtime, as NIXL's
-      [EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)
-      describes. Drop the `git checkout` to build the branch's latest commit
-      instead of the tested one; `nixl_cuda_arch_list` is `90` for H100 and
-      `100` for GB200:
-
-      ```bash
-      git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
-      git checkout 2df93f25
-      pip install meson ninja
-      export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
-      export CPATH=$(python -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
-      meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
-        -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
-        -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
-      meson compile -C build && meson install -C build
-      ```
-
-   5. Set the runtime paths of the Meson install (`<nixl>` is the NIXL clone)
-      and check that NIXL's AFD mode imports:
-
-      ```bash
-      lib=/usr/local/lib/$(uname -m)-linux-gnu
-      export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
-      export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-      export NIXL_PLUGIN_DIR=$lib/plugins
-      python -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
-      ```
-
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
    checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
    `vllm/vllm-openai` image. It compiles its kernels on first use, so the
    first start on a host is slower.
 
 3. A GPU with compute capability 9.0 or newer on every rank.
+
+### NIXL AFD transport (experimental)
+
+`transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
+mode, from NIXL's `dev/nixl_afd` branch (not in NIXL `main` yet; under review
+in [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
+The tested commit is `2df93f25`; later commits on the branch have not run
+with `nixl_afd`.
+
+Before you start:
+
+- Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0) with NIXL
+  `2df93f25`: Qwen3-30B-A3B (BF16 checkpoint) on 4x H100 (one NVLink domain)
+  and on two GB200 nodes (two NVLink domains), both on an earlier UCX build
+  (with GDA on GB200). With UCX `v1.24.x` built as below, the `nixl_afd` unit and GPU tests
+  passed on 4x H100; two NVLink domains have not run on it. Other models have
+  not run with `nixl_afd`.
+- Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
+  stay at their defaults; `combine_sm_handoff` stays off.
+- Run the steps in the image as root (they install into `/usr/local`).
+  `<ucx>` is the UCX install prefix, `<cuda>` the CUDA toolkit
+  (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL clone. Keep the
+  clone: the Python bindings load from it.
+
+**Step 1. Install the build tools.** UCX's `--with-cuda` also needs the
+CUDA NVML and runtime/driver development packages.
+
+```bash
+apt-get update && apt-get install -y --no-install-recommends git pybind11-dev pkg-config cmake \
+  autoconf automake libtool make libibverbs-dev librdmacm-dev libnuma-dev \
+  cuda-nvml-dev-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0
+```
+
+**Step 2. Remove the image's NIXL 1.5.2 wheels.** vLLM's MoE code imports
+them, and with them installed the built NIXL's bindings failed to load
+(undefined symbol).
+
+```bash
+python3 -m pip uninstall -y nixl nixl-cu12 nixl-cu13
+```
+
+**Step 3. Install Abseil as shared libraries** (from your work directory), as NIXL's
+`contrib/Dockerfile` does. With a static Abseil, `libnixl_common.so` and
+`libserdes.so` each carried a copy and `ElasticBuffer()` aborted.
+
+```bash
+git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
+cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
+  -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
+cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
+```
+
+**Step 4. Build UCX** (from your work directory) with CUDA and the GPU device
+API, at the UCX version NIXL builds by default (`v1.24.x`, see NIXL's
+[UCX prerequisites](https://github.com/ai-dynamo/nixl/tree/dev/nixl_afd#ucx)
+and EP
+[requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)).
+
+- Several NVLink domains (for example two GB200 racks): keep `--with-gda`,
+  and check that `config.h` then has `#define HAVE_GDA 1` (configure drops
+  GDA silently when its prerequisites are missing).
+- One NVLink domain: `--without-gda` also works.
+
+```bash
+git clone --recurse-submodules --branch v1.24.x https://github.com/openucx/ucx.git && cd ucx
+./autogen.sh
+./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
+  --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
+  --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
+  --with-cuda=<cuda> --with-gda
+make -j 12 && make install-strip
+cd ..
+```
+
+**Step 5. Build and install NIXL with the EP runtime** (from your work
+directory;
+[NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
+
+- Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
+- The `git fetch` line checks out the tested commit by its full hash, so a
+  rewrite of the branch does not break this step.
+- The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
+
+```bash
+git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
+git fetch origin 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
+python3 -m pip install meson ninja
+export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
+export CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
+meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+  -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+  -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
+meson compile -C build && meson install -C build
+```
+
+**Step 6. Set the runtime paths and check the install.** Every Attention and
+FFN process needs these variables, so set them in each role's launch
+environment too. If your cluster sets `UCX_TLS` or `UCX_NET_DEVICES` in jobs,
+unset them or keep CUDA IPC and the `rc_gda` devices (named
+`cuda<N>-mlx5_<M>:<port>`): with `UCX_TLS=tcp` NIXL's UCX backend refused to
+start, and a device list without `rc_gda` broke runs across NVLink domains.
+
+```bash
+lib=/usr/local/lib/$(uname -m)-linux-gnu
+export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
+export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export NIXL_PLUGIN_DIR=$lib/plugins
+python3 -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
+```
+
+**Step 7. Select the transport** on both roles, in `connector_extra_config`:
+
+```json
+"connector_extra_config": {"transport": "nixl_afd"}
+```
+
+To test it, set `AFD_DEEPEP_M2N_TRANSPORT=nixl_afd` for the
+[GPU connector tests](../../tests/gpu/README.md) and the Qwen3-30B-A3B
+[E2E cases](../../tests/e2e/README.md#deepep-m2n-scenarios). With it, the
+`combine_sm_handoff` GPU cases and the Humming and Marlin E2E cases skip.
 
 ## Configuration
 
@@ -522,6 +573,9 @@ the DeepSeek-V2-Lite
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
+- `transport: nixl_afd` is experimental; see
+  [NIXL AFD transport](#nixl-afd-transport-experimental) for what it has run
+  and its limits.
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
   text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only Gemma 4 MoE at
   Attention TP1 without DBO.
