@@ -203,13 +203,74 @@ The connector needs three components in addition to the plugin and vLLM:
    merged into NIXL `main` yet). NIXL's AFD mode needs a hidden size divisible
    by 256.
 
-   Build NIXL at the commit [Installation](../installation.md) pins, as NIXL's
-   [EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)
-   describes (`build_nixl_ep_runtime` enabled). In the `vllm/vllm-openai:v0.34.0`
-   image, first remove its NIXL 1.5.2 wheels
-   (`python -m pip uninstall -y nixl nixl-cu12 nixl-cu13`): vLLM's MoE code
-   imports them, and with them installed the built NIXL's bindings failed to
-   load (undefined symbol).
+   The steps as tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0),
+   from NIXL's `dev/nixl_afd` branch at `2df93f25`:
+
+   1. Remove the image's NIXL 1.5.2 wheels. vLLM's MoE code imports them, and
+      with them installed the built NIXL's bindings failed to load (undefined
+      symbol):
+
+      ```bash
+      python -m pip uninstall -y nixl nixl-cu12 nixl-cu13
+      ```
+
+   2. Install Abseil as shared libraries, as NIXL's `contrib/Dockerfile` does.
+      With Meson's static Abseil, `libnixl_common.so` and `libserdes.so` each
+      carried a copy and `ElasticBuffer()` aborted:
+
+      ```bash
+      git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
+      cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
+        -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
+      cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
+      ```
+
+   3. Build UCX with CUDA, the GPU device API and its development headers, as
+      NIXL's EP
+      [requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)
+      list. Across NVLink domains, build it with GDA (`--with-gda`, which needs
+      UCX's `gpunetio` submodule; the GitHub tarball leaves it out); in one
+      domain `--without-gda` works. `<ucx>` is the install prefix, `<cuda>`
+      the CUDA toolkit:
+
+      ```bash
+      ./autogen.sh
+      ./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
+        --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
+        --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
+        --with-cuda=<cuda> --with-gda
+      make -j 12 && make install-strip
+      ```
+
+   4. Build and install NIXL with the EP runtime, as NIXL's
+      [EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)
+      describes. Drop the `git checkout` to build the branch's latest commit
+      instead of the tested one; `nixl_cuda_arch_list` is `90` for H100 and
+      `100` for GB200:
+
+      ```bash
+      git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
+      git checkout 2df93f25
+      pip install meson ninja
+      export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
+      export CPATH=$(python -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
+      meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+        -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+        -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
+      meson compile -C build && meson install -C build
+      ```
+
+   5. Set the runtime paths of the Meson install (`<nixl>` is the NIXL clone)
+      and check that NIXL's AFD mode imports:
+
+      ```bash
+      lib=/usr/local/lib/$(uname -m)-linux-gnu
+      export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
+      export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      export NIXL_PLUGIN_DIR=$lib/plugins
+      python -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
+      ```
 
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
    checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
