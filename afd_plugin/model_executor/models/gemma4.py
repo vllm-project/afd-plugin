@@ -87,14 +87,14 @@ def _validate_supported_config(
     reject_unsupported_features(vllm_config, "Gemma 4", "LoRA")
     attention_config = vllm_config.attention_config
     backends = {attention_config.backend, *attention_config.backend_per_kind.values()}
-    # Without a backend choice, vLLM 0.34 runs Gemma 4 with FA4 on Hopper, which
-    # corrupts its output, also without AFD. The FFN role runs no attention.
+    # Every AFD Gemma 4 case and recipe ran with TRITON_ATTN; vLLM's default on
+    # Hopper, FA4, is untested with AFD. The FFN role runs no attention.
     triton_only = backends == {AttentionBackendEnum.TRITON_ATTN}
     if afd_config.is_attention_server and not triton_only:
         raise RuntimeError(
             "AFD Gemma 4 requires --attention-backend TRITON_ATTN on Attention, "
-            "with no other backend per kind: vLLM 0.34's default FA4 attention "
-            "corrupts Gemma 4 output"
+            "with no other backend per kind: it is the only backend validated "
+            "with AFD"
         )
     speculative_config = vllm_config.speculative_config
     if speculative_config is not None:

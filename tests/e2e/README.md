@@ -135,8 +135,8 @@ run 2A2F with `compute_gate_on_attention=true`:
   its native `baseline-{eager,graph}` controls, and
   `test_gemma4_deepep_m2n_mtp` runs graph + MTP and requires accepted draft
   tokens on every Attention engine. Every case passes
-  `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
-  corrupts Gemma 4 output even without AFD. The baselines drop the preset's
+  `--attention-backend TRITON_ATTN`, the only backend validated with AFD
+  (vLLM's default on H100 is FA4). The baselines drop the preset's
   8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in

@@ -51,8 +51,8 @@ TEXT_ONLY_ARGS = (
     "--hf-overrides",
     json.dumps({"architectures": ["Gemma4ForCausalLM"]}, separators=(",", ":")),
 )
-# On H100, vLLM 0.34 picks FA4 for Gemma 4, which corrupts its output even
-# without AFD (native GSM8K 1/7); Triton attention is correct.
+# Triton attention is the only backend validated with AFD Gemma 4 (vLLM picks
+# FA4 on H100 by default). The baselines use it too, so both sides match.
 ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
 GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27

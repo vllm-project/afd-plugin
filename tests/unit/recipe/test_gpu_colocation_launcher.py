@@ -109,7 +109,7 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
 def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
     """The checkpoint names Gemma 4's multimodal class, so both roles, the FFN
     service included, take the text-model override. Attention runs Triton
-    attention: vLLM 0.34's default FA4 corrupts Gemma 4's output on H100."""
+    attention, the only backend validated with AFD."""
     pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
 
     for args in pod.values():

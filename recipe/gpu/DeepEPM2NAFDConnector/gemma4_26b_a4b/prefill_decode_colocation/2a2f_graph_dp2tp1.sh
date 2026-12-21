@@ -23,8 +23,8 @@ if [[ -n "$MTP_MODEL_PATH" ]]; then
 fi
 MODE=graph   # ascending
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-$((8 * TOKENS_PER_REQUEST)),$((16 * TOKENS_PER_REQUEST)),$((32 * TOKENS_PER_REQUEST)),$((64 * TOKENS_PER_REQUEST))}
-# Both roles serve the text model. vLLM 0.34's default FA4 attention corrupts
-# Gemma 4's output on H100; Triton attention does not.
+# Both roles serve the text model. Triton attention is the only backend
+# validated with AFD; vLLM's default on H100 is FA4.
 SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}' --attention-backend TRITON_ATTN
             --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 4096)
 # The MTP assistant has no experts, so only Attention loads and runs it. A

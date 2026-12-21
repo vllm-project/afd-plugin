@@ -201,8 +201,8 @@ python -m pytest -q -s \
 The Gemma 4 suite uses `google/gemma-4-26B-A4B-it` and passes
 `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` to every runner
 invocation and to the FFN service, and `--attention-backend TRITON_ATTN` to
-every `vllm serve` invocation (vLLM 0.34's default FA4 attention corrupts
-Gemma 4 output on H100, even without AFD). `baseline-{eager,graph}` are native
+every `vllm serve` invocation (the only attention backend validated with AFD;
+vLLM's default on H100 is FA4). `baseline-{eager,graph}` are native
 DP4/TP1/EP4 without the preset's 8-token batch budget; the AFD cases are 2A2F
 with the FFN role on the standalone FFN service (eager, graph and graph + DBO,
 plus graph + MTP in `test_gemma4_deepep_m2n_mtp`, with the MTP assistant

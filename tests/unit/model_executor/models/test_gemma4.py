@@ -325,8 +325,8 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
 def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
     """A launch without --attention-backend stops before building the model.
 
-    Why: vLLM 0.34 then runs Gemma 4 with FA4 on Hopper, which corrupts its
-    output; only the recipes and the E2E cases pass TRITON_ATTN.
+    Why: vLLM then runs Gemma 4 with FA4 on Hopper, which is untested with
+    AFD; every validated case and recipe passes TRITON_ATTN.
     """
     config = _m2n_config("attention")
     config.attention_config.backend = None
@@ -373,11 +373,12 @@ def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
 def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
-    """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P,
-    Attention TP > 1 and FA4 attention would also return wrong outputs without
-    an error. Another draft model may hold experts that no role would run, and
-    the FFN role builds only the main model's experts. Microbatching without
-    --enable-dbo and DBO with MTP have no E2E case."""
+    """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
+    and Attention TP > 1 would also return wrong outputs without an error, and
+    attention backends other than TRITON_ATTN are untested. Another draft model
+    may hold experts that no role would run, and the FFN role builds only the
+    main model's experts. Microbatching without --enable-dbo and DBO with MTP
+    have no E2E case."""
     scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope
