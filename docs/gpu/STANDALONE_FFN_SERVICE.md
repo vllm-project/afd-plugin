@@ -33,6 +33,7 @@ Routing, shared experts and dense layers run on Attention.
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
+| `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
 
 Qwen3.5/3.6 and DeepSeek-V4 F hold the gate and shared experts of vLLM's
 native block but never run them (about 0.27 GiB per rank for

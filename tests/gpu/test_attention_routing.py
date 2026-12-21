@@ -323,6 +323,8 @@ def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
     # FFN runs the whole block, or under DeepEP M2N only its routed experts.
     loopback = _LoopbackFFN(vllm_config, native_moe, native_moe)
     attention_context = _attention_context(vllm_config, loopback)
+    # The parity covers the MoE block, not the gated delta-net Attention.
+    qwen3_5_adapter.native.QwenGatedDeltaNetAttention = lambda **_kwargs: nn.Identity()
     for layer_idx, connector, gate_on_attention, payload in (
         (1, "P2pNcclAFDConnector", False, set()),
         (2, DEEPEP_M2N_CONNECTOR, True, {"topk_ids", "topk_weights"}),
@@ -334,17 +336,18 @@ def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
         }
         # Equal shapes get equal values, so the gate and the shared expert
         # match the native ones.
-        attention_moe = _built_moe(
+        attention_layer = _built_moe(
             partial(
-                qwen3_5_adapter.AFDQwen3_5RemoteExpertsMoE,
-                vllm_config=vllm_config,
-                prefix=f"model.layers.{layer_idx}.mlp",
+                qwen3_5_adapter.AFDQwen3_5DecoderLayer,
+                vllm_config,
+                layer_type="linear_attention",
+                prefix=f"model.layers.{layer_idx}",
             ),
             vllm_config,
         )
         loopback.expected_payload = payload
         _assert_matches_native(
-            attention_moe, native_moe, attention_context, vllm_config
+            attention_layer.mlp, native_moe, attention_context, vllm_config
         )
 
 

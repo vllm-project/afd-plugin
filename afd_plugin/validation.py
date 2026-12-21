@@ -56,9 +56,18 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
     "DeepseekV2RoutedExperts",
+    "Gemma4ForCausalLM",
+    "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
 )
+# Routing models whose MoE block has no sequence-parallel split under AFD (AFD
+# pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
+# send all the tokens: Attention must run TP1. Values name the model in errors.
+ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "Gemma4ForCausalLM": "Gemma 4",
+}
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -197,16 +206,16 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
-        # AFD pins DeepSeek-V4's sequence parallelism off, so every Attention
-        # TP rank would send all the tokens.
-        if parallel.tensor_parallel_size != 1 and any(
-            architecture.removeprefix("AFD") == "DeepseekV4ForCausalLM"
-            for architecture in architectures
-        ):
-            raise RuntimeError(
-                f"AFD DeepSeek-V4 with {afd_config.connector} requires "
-                "tensor_parallel_size=1"
+        # The models check this too, but only after distributed init.
+        for architecture in architectures:
+            model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
             )
+            if model is not None and parallel.tensor_parallel_size != 1:
+                raise RuntimeError(
+                    f"AFD {model} with {afd_config.connector} requires "
+                    "tensor_parallel_size=1"
+                )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (
