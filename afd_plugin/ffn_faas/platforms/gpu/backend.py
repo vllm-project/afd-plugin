@@ -78,9 +78,10 @@ class DeepEPM2NFFNBackend:
         """
         environment = self.environment
         config = environment.build_config(self.args)
-        # No Worker runs here, so admit the deployment as AFDFFNWorker does.
+        # No Worker runs here, so admit the deployment as AFDFFNWorker does,
+        # plus the models that run their FFN on this service only.
         cudagraph_policy = validate_gpu_model_runner_v2_config(
-            config, expected_role="ffn", device_type="cuda"
+            config, expected_role="ffn", device_type="cuda", ffn_service=True
         )
         environment.initialize_device(config)
         environment.initialize_compute(config)

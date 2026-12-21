@@ -16,7 +16,6 @@ from afd_plugin.config import (
     AFDConfig,
     parse_afd_config,
 )
-from afd_plugin.ffn_faas.platforms.launch import EXTERNAL_LAUNCHER
 from afd_plugin.v1.worker.cuda_graph import (
     AFDCUDAGraphPolicy,
     cudagraph_mode_name,
@@ -170,8 +169,14 @@ def validate_gpu_model_runner_v2_config(
     *,
     expected_role: str,
     device_type: str,
+    ffn_service: bool = False,
 ) -> AFDCUDAGraphPolicy:
     """Validate the shared GPU ModelRunnerV2 deployment constraints.
+
+    ``ffn_service`` names the caller on the FFN role: the standalone FFN
+    service passes True, ``AFDFFNWorker`` keeps the default. Both may run
+    under ``external_launcher`` (torchrun), so the executor cannot tell them
+    apart.
 
     For the Attention role these checks guard native ModelRunnerV2 execution.
     For the FFN role they validate only the paired deployment and the
@@ -205,10 +210,7 @@ def validate_gpu_model_runner_v2_config(
                 f"AFD {model} on CUDA supports only {DEEPEP_M2N_CONNECTORS}, "
                 f"got {afd_config.connector!r}"
             )
-        if (
-            expected_role == "ffn"
-            and parallel.distributed_executor_backend != EXTERNAL_LAUNCHER
-        ):
+        if expected_role == "ffn" and not ffn_service:
             raise RuntimeError(
                 f"AFD {model} runs the FFN on the standalone FFN service "
                 "(python -m afd_plugin.ffn_faas serve); the vllm serve FFN "

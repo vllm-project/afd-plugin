@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchState  # noqa: E402
 from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
 from afd_plugin import forward_context as afd_forward_context  # noqa: E402
-from afd_plugin.config import AFDConfig  # noqa: E402
+from afd_plugin.config import AFDConfig, parse_afd_config  # noqa: E402
 from afd_plugin.v1.worker import (  # noqa: E402
     attention_model_runner_v2 as v2_runner_module,
 )
@@ -1536,6 +1536,57 @@ def test_worker_factory_failure_preserves_native_construction(
         worker.init_device()
 
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
+
+
+def _glm_ffn_config():
+    config = _v2_config(role="ffn", architecture="GlmMoeDsaForCausalLM")
+    config.additional_config["afd"].update(
+        connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
+    )
+    # torchrun: the executor both FFN hosts share.
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    return config
+
+
+class _ReachedNativeInitError(Exception):
+    pass
+
+
+def _reached_native_init(*args, **kwargs):
+    raise _ReachedNativeInitError
+
+
+def test_glm_ffn_worker_is_rejected_where_the_ffn_service_is_admitted(monkeypatch):
+    """With the same executor, AFDFFNWorker rejects GLM-5.x before native
+    initialization, and the standalone FFN service admits it.
+
+    Why: a torchrun ``vllm serve`` FFN Worker also runs under
+    ``external_launcher``, so only the caller can tell the hosts apart.
+    """
+    from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
+    from afd_plugin.model_executor.models import model_utils
+
+    # The fake config carries no checkpoint to register.
+    monkeypatch.setattr(model_utils, "has_afd_model_registration", lambda config: True)
+    worker = _prepare_worker(AFDFFNWorker, _glm_ffn_config())
+    monkeypatch.setattr(ffn_worker.Worker, "init_device", _reached_native_init)
+    monkeypatch.setattr(
+        ffn_worker,
+        "assert_compatible_afd_stack",
+        lambda config, **kwargs: parse_afd_config(config, expected_role="ffn"),
+    )
+    with pytest.raises(RuntimeError, match="standalone FFN service"):
+        worker.init_device()
+
+    backend = object.__new__(DeepEPM2NFFNBackend)
+    backend.args = None
+    backend.environment = SimpleNamespace(
+        build_config=lambda args: _glm_ffn_config(),
+        # Admitted: the service goes on to select its GPU.
+        initialize_device=_reached_native_init,
+    )
+    with pytest.raises(_ReachedNativeInitError):
+        backend.prepare(service=None)
 
 
 @pytest.fixture

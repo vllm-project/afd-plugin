@@ -162,11 +162,13 @@ def require_supported_ffn_deployment(
 ) -> None:
     """Fail closed outside the GLM-5.x CUDA contract of the FFN-only model.
 
-    The FFN runs on the standalone FFN service, the one FFN host that runs
-    vLLM under ``external_launcher``; the ``vllm serve`` FFN Worker is not
-    supported. The MTP draft runs natively on the Attention ranks with its own
-    experts, so the FFN serves the target model's routed experts only and
-    takes no speculative config.
+    The FFN runs on the standalone FFN service; the ``vllm serve`` FFN Worker
+    is not supported. GPU preflight rejects the Worker before this model is
+    built (only the service passes ``ffn_service=True``): a torchrun Worker
+    also runs under ``external_launcher``, so the executor check below only
+    rejects the other FFN executors. The MTP draft runs natively on the
+    Attention ranks with its own experts, so the FFN serves the target model's
+    routed experts only and takes no speculative config.
     """
     if afd_config.role != _FFN_ROLE:
         raise RuntimeError(

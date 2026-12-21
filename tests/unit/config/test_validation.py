@@ -360,13 +360,12 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         role=role, connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
     )
     mrv2_config.model_config.hf_config.architectures = [architecture]
-    if role == "ffn" and "GlmMoeDsa" in architecture:
-        # GLM-5.x runs its FFN on the standalone FFN service only.
-        mrv2_config.parallel_config.distributed_executor_backend = "external_launcher"
+    # GLM-5.x runs its FFN on the standalone FFN service only.
+    ffn_service = role == "ffn" and "GlmMoeDsa" in architecture
 
     if accepted:
         validate_gpu_model_runner_v2_config(
-            mrv2_config, expected_role=role, device_type="cuda"
+            mrv2_config, expected_role=role, device_type="cuda", ffn_service=ffn_service
         )
         return
     # Workers validate before the connector joins the AFD world; rejecting a
@@ -398,43 +397,54 @@ _GLM_ARCHITECTURES = {
         for architecture in architectures
     ],
 )
+# torchrun runs both FFN hosts under external_launcher, so the executor must
+# not decide which host it is.
+@pytest.mark.parametrize("executor", ["mp", "external_launcher"])
 @pytest.mark.parametrize(
-    "connector, executor, error",
+    "connector, ffn_service, error",
     [
         pytest.param(
             "P2pNcclAFDConnector",
-            "external_launcher",
+            True,
             "AFD GLM-5.x on CUDA supports only",
             id="p2p",
         ),
         pytest.param(
             "DeepEPM2NAFDConnector",
-            "mp",
+            False,
             "AFD GLM-5.x runs the FFN on the standalone FFN service",
             id="m2n-ffn-worker",
         ),
-        pytest.param("DeepEPM2NAFDConnector", "external_launcher", None, id="m2n"),
+        pytest.param("DeepEPM2NAFDConnector", True, None, id="m2n-ffn-service"),
     ],
 )
 def test_glm_preflight_admits_only_m2n_with_the_ffn_service(
-    monkeypatch, mrv2_config, role, architecture, connector, executor, error
+    monkeypatch,
+    mrv2_config,
+    role,
+    architecture,
+    executor,
+    connector,
+    ffn_service,
+    error,
 ):
     mrv2_config.additional_config["afd"].update(
         role=role, connector=connector, compute_gate_on_attention=True
     )
     mrv2_config.model_config.hf_config.architectures = [architecture]
     mrv2_config.parallel_config.distributed_executor_backend = executor
+    # Only the FFN role has two hosts; Attention never passes ffn_service.
+    caller = {"ffn_service": ffn_service} if role == "ffn" else {}
     if error is None or (role == "attention" and connector != "P2pNcclAFDConnector"):
-        # The Attention role takes vLLM's own executor.
         validate_gpu_model_runner_v2_config(
-            mrv2_config, expected_role=role, device_type="cuda"
+            mrv2_config, expected_role=role, device_type="cuda", **caller
         )
         return
     # Rejected before distributed init, without the model runtime.
     monkeypatch.setitem(sys.modules, MODEL_UTILS_MODULE, None)
     with pytest.raises(RuntimeError, match=error):
         validate_gpu_model_runner_v2_config(
-            mrv2_config, expected_role=role, device_type="cuda"
+            mrv2_config, expected_role=role, device_type="cuda", **caller
         )
 
 

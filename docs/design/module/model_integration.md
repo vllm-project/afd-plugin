@@ -314,9 +314,10 @@ architecture map selects `AFDGlmMoeDsaRoutedExperts`, the experts-only shell
 without shared experts (no routed scale), loads it through vLLM's own expert
 loader, and skips every checkpoint tensor except the routed experts and
 routers of decoder MoE layers. No embedding, norm, LM head or attention is
-allocated on the FFN. The FFN runs on the standalone FFN service only: any
-executor other than the service's `external_launcher`, so the `vllm serve`
-FFN Worker (`FFN_LAUNCH=worker`), is rejected.
+allocated on the FFN. The FFN runs on the standalone FFN service only: the
+`vllm serve` FFN Worker (`FFN_LAUNCH=worker`) is rejected whatever its
+executor, since a torchrun Worker also runs under `external_launcher`; only
+the service tells the preflight it is the service (`ffn_service=True`).
 
 The wrapper requires `DeepEPM2NAFDConnector` with
 `compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
