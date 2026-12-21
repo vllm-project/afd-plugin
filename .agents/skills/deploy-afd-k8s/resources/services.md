@@ -39,10 +39,11 @@ AFD_CONNECTOR_PORT="${AFD_CONNECTOR_PORT}" envsubst '${AFD_CONNECTOR_PORT}' \
 Only when **more than one** `LAYOUT` entry has GPUs of that role (both
 roles in `1A1F,1A1F`, Attention in `2A0F,2A0F,0A2F`, neither in
 `2A0F,0A2F`). Carries that role's DP-RPC coordination traffic to its head
-pod. A split FFN service (the launcher's `FFN_LAUNCH=faas`) instead meets as
-one `torchrun` world at `vllm-ffn-dp-service`, on the AFD port plus one;
-the Service is headless, so that port needs no entry. One per split role,
-generic over role via `templates/service-dp-coord.yaml`:
+pod. Under the launcher's `FFN_LAUNCH=faas`, the FFN Service only provides
+the DNS name: the split FFN service meets as one `torchrun` world at
+`vllm-ffn-dp-service`, on the AFD port plus one. A headless Service needs no
+entry for that port, and the `FFN_DP_RPC_PORT` entry below goes unused. One
+per split role, generic over role via `templates/service-dp-coord.yaml`:
 
 ```bash
 TEMPLATE_ROLE=attn TEMPLATE_PORT="${ATTN_DP_RPC_PORT}" \

@@ -480,9 +480,8 @@ CUDA_VISIBLE_DEVICES=2,3 vllm serve /path/to/Qwen3-30B-A3B \
   --additional-config '{"afd":{"role":"ffn","connector":"DeepEPM2NAFDConnector","host":"127.0.0.1","port":6239,"num_attention_ranks":2,"num_ffn_ranks":2,"compute_gate_on_attention":true}}'
 ```
 
-Send API traffic only to the Attention server. For a block-FP8 checkpoint,
-add `--moe-backend deep_gemm` on the FFN. For eager, DBO and Attention TP
-examples, see the
+Send API traffic only to the Attention server. For eager, DBO and Attention
+TP examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
 The FFN side can instead run as the standalone FFN service
