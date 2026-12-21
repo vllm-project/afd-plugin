@@ -122,8 +122,8 @@ def test_gin_environment_follows_the_plan(monkeypatch):
     assert "EP_DISABLE_GIN" not in os.environ
 
 
-_CLUSTER = bytes.fromhex("cd490bd7b71d464ca344f8dd11e69dde")
-_CLIQUE = 3143
+_CLUSTER = bytes.fromhex("00112233445566778899aabbccddeeff")
+_CLIQUE = 7
 
 
 def _fake_fabric(monkeypatch, *, state, status, versioned=True):
