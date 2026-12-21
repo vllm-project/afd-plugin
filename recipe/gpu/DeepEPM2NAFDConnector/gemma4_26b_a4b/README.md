@@ -18,7 +18,6 @@ prefill_decode_colocation/
 | `LAYOUT` | `2A2F`: FFN DP2 on GPUs 0,1, Attention DP2 on GPUs 2,3 |
 | FFN | The standalone FFN service (`FFN_LAUNCH=faas`, the connector's default) |
 | `--hf-overrides` | `{"architectures": ["Gemma4ForCausalLM"]}` on both roles, because the checkpoint names the multimodal class |
-| `--attention-backend` | `TRITON_ATTN`, the only backend validated with AFD (vLLM's default on H100 is FA4) |
 | `--max-num-seqs` | 64 per Attention DP rank |
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
@@ -39,8 +38,11 @@ the harness's batch and capture sizes.
 - Validated with the FFN on the standalone service only; `FFN_LAUNCH=worker`
   is untested.
 - With `MTP_MODEL_PATH` set, the graph recipe passes `--speculative-config`
-  to Attention only: the assistant has no experts. Attention refuses DBO
-  with MTP: in our check it was slower than MTP alone.
+  to Attention only: the assistant has no experts. It also passes
+  `--attention-backend TRITON_ATTN`: with the assistant, vLLM's default H100
+  backend allows only piecewise CUDA graphs, and AFD's Attention needs full
+  decode graphs. Attention refuses DBO with MTP: in our check it was slower
+  than MTP alone.
 
 ## Limitations
 

@@ -19,7 +19,6 @@ from vllm.model_executor.layers import fused_moe  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
-from vllm.v1.attention.backends.registry import AttentionBackendEnum  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
@@ -129,9 +128,6 @@ def _m2n_config(role: str):
         head_dtype=torch.float32,
     )
     config.additional_config["afd"]["role"] = role
-    if role == "attention":
-        # As the recipes pass it; the FFN role runs no attention and needs none.
-        config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
     return config
 
 
@@ -322,19 +318,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     assert shell.get_experts_layer_indices() == tuple(range(NUM_LAYERS))
 
 
-def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
-    """A launch without --attention-backend stops before building the model.
-
-    Why: vLLM then runs Gemma 4 with FA4 on Hopper, which is untested with
-    AFD; every validated case and recipe passes TRITON_ATTN.
-    """
-    config = _m2n_config("attention")
-    config.attention_config.backend = None
-
-    with pytest.raises(RuntimeError, match="--attention-backend TRITON_ATTN"):
-        _build(adapter.AFDGemma4ForCausalLM, config)
-
-
 @pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
@@ -346,12 +329,6 @@ def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
         ("vllm.parallel_config.enable_dbo", True, "DBO with the MTP assistant"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
-        ("vllm.attention_config.backend", AttentionBackendEnum.FLASH_ATTN, "TRITON"),
-        (
-            "vllm.attention_config.backend_per_kind",
-            {"full_attention": AttentionBackendEnum.FLASH_ATTN},
-            "TRITON",
-        ),
         ("vllm.speculative_config.use_gemma4_mtp", lambda: False, "assistant only"),
         ("afd.is_attention_server", False, "Attention role only"),
     ],
@@ -364,8 +341,6 @@ def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
         "dbo-with-mtp",
         "quantized",
         "lora",
-        "flash-attention",
-        "flash-attention-full-layers",
         "other-speculator",
         "ffn-mtp",
     ],
@@ -374,11 +349,10 @@ def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
     """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
-    and Attention TP > 1 would also return wrong outputs without an error, and
-    attention backends other than TRITON_ATTN are untested. Another draft model
-    may hold experts that no role would run, and the FFN role builds only the
-    main model's experts. Microbatching without --enable-dbo and DBO with MTP
-    have no E2E case."""
+    and Attention TP > 1 would also return wrong outputs without an error.
+    Another draft model may hold experts that no role would run, and the FFN
+    role builds only the main model's experts. Microbatching without
+    --enable-dbo and DBO with MTP have no E2E case."""
     scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope
@@ -422,8 +396,5 @@ def _attention_with_mtp_scope() -> SimpleNamespace:
             quant_config=None,
             speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: True),
             lora_config=None,
-            attention_config=SimpleNamespace(
-                backend=AttentionBackendEnum.TRITON_ATTN, backend_per_kind={}
-            ),
         ),
     )

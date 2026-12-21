@@ -108,16 +108,13 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
 @pytest.mark.parametrize("recipe", GEMMA4_RECIPES, ids=recipe_id)
 def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
     """The checkpoint names Gemma 4's multimodal class, so both roles, the FFN
-    service included, take the text-model override. Attention runs Triton
-    attention, the only backend validated with AFD."""
+    service included, take the text-model override."""
     pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
 
     for args in pod.values():
         assert args[args.index("--hf-overrides") + 1] == (
             '{"architectures": ["Gemma4ForCausalLM"]}'
         )
-    attention = pod["attn.log"]
-    assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
 
 
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
@@ -133,7 +130,8 @@ def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -
 def test_gemma4_graph_recipe_adds_mtp_on_attention_only() -> None:
     """MTP_MODEL_PATH turns MTP on. The assistant has no experts, so the FFN
     service's command does not change. A decode step verifies 1 + K tokens per
-    request, which sizes the graphs: 64 requests of 3 tokens here."""
+    request, which sizes the graphs: 64 requests of 3 tokens here. Attention
+    then runs Triton attention, which keeps full decode graphs with MTP."""
     without = commands(GEMMA4_GRAPH, NUM_SPECULATIVE_TOKENS="2")
     with_mtp = commands(
         GEMMA4_GRAPH, MTP_MODEL_PATH="/models/mtp", NUM_SPECULATIVE_TOKENS="2"
@@ -146,8 +144,10 @@ def test_gemma4_graph_recipe_adds_mtp_on_attention_only() -> None:
         "num_speculative_tokens": 2,
     }
     assert attention[attention.index("--max-cudagraph-capture-size") + 1] == "192"
+    assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
     assert with_mtp["ffn.log"] == without["ffn.log"]
     assert "--speculative-config" not in without["attn.log"]
+    assert "--attention-backend" not in without["attn.log"]
     assert "--max-cudagraph-capture-size 64 " in without["attn.log"]
 
 

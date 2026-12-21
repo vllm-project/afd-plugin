@@ -40,7 +40,7 @@ verified_platform_refs:
   - "DeepSeek V2 Lite GPU and NPU model E2E paths"
   - "DeepSeek V2 Lite DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, Attention TP2)"
   - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
-  - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service, with TRITON_ATTN"
+  - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service"
   - "CAM async NPU model E2E path"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
@@ -505,12 +505,13 @@ only the experts (`AFDGemma4RoutedExperts`, `gelu_tanh`) and loads the fused
 
 This path is CUDA-only and DeepEP M2N only, with Attention TP1: the native MoE
 branch has no sequence-parallel split. It rejects P2P, quantized checkpoints,
-the dense Gemma 4 sizes and LoRA during construction. Attention also needs
-`--attention-backend TRITON_ATTN`, the only backend validated with AFD (vLLM
-picks FA4 on Hopper by default). Speculative decoding is accepted only as
-the Gemma 4 MTP assistant on the Attention role: the assistant has no experts,
-so vLLM's speculator loads and runs it there. DBO runs only with
-`--enable-dbo` and without MTP.
+the dense Gemma 4 sizes and LoRA during construction. Speculative decoding is
+accepted only as the Gemma 4 MTP assistant on the Attention role: the
+assistant has no experts, so vLLM's speculator loads and runs it there. With
+the assistant, vLLM's default H100 attention backend allows only piecewise
+CUDA graphs and AFD's Attention needs full decode graphs, so MTP runs with
+`--attention-backend TRITON_ATTN`. DBO runs only with `--enable-dbo` and
+without MTP.
 
 ## Forward-context contract
 

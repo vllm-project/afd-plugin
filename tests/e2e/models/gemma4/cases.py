@@ -43,6 +43,9 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
 DEEPEP_M2N_MTP_SCENARIOS = ("afd-deepep-m2n-faas-graph-mtp-2a2f",)
 MTP_MODEL_ENV = "AFD_GPU_E2E_MTP_MODEL"
 MTP_SPECULATIVE_TOKENS = 3
+# With the assistant, vLLM's default H100 attention backend allows only
+# piecewise CUDA graphs, and AFD's Attention needs full decode graphs.
+MTP_ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
 MTP_ACCEPTED_TOKENS_METRIC = "vllm:spec_decode_num_accepted_tokens_total"
 METRICS_TIMEOUT_S = 30
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
@@ -51,9 +54,6 @@ TEXT_ONLY_ARGS = (
     "--hf-overrides",
     json.dumps({"architectures": ["Gemma4ForCausalLM"]}, separators=(",", ":")),
 )
-# Triton attention is the only backend validated with AFD Gemma 4 (vLLM picks
-# FA4 on H100 by default). The baselines use it too, so both sides match.
-ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
 GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
 # DBO and MTP cases keep both Attention engines busy.
@@ -169,6 +169,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                 vllm_args=(
                     "--speculative-config",
                     json.dumps(speculative_config, separators=(",", ":")),
+                    *MTP_ATTENTION_BACKEND_ARGS,
                 ),
             ),
             cudagraph_capture_size=CAPTURE_SIZE * (1 + MTP_SPECULATIVE_TOKENS),
@@ -189,7 +190,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         common_vllm_args=(
             f"--max-model-len={MAX_MODEL_LEN}",
             *TEXT_ONLY_ARGS,
-            *ATTENTION_BACKEND_ARGS,
         ),
         phases=(
             Phase(

@@ -12,9 +12,8 @@ LAYOUT=${LAYOUT:-2A2F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/gemma-4-26B-A4B-it}
 ATTN_TP=${ATTN_TP:-1} FFN_TP=${FFN_TP:-1}
 MODE=eager
-# Both roles serve the text model. Triton attention is the only backend
-# validated with AFD; vLLM's default on H100 is FA4.
-SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}' --attention-backend TRITON_ATTN
+# Both roles serve the text model.
+SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'
             --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 4096)
 
 source "${AFD_RECIPE_LIB:-$(dirname "${BASH_SOURCE[0]}")/../../../common/afd_colocation.sh}"

@@ -23,14 +23,15 @@ if [[ -n "$MTP_MODEL_PATH" ]]; then
 fi
 MODE=graph   # ascending
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-$((8 * TOKENS_PER_REQUEST)),$((16 * TOKENS_PER_REQUEST)),$((32 * TOKENS_PER_REQUEST)),$((64 * TOKENS_PER_REQUEST))}
-# Both roles serve the text model. Triton attention is the only backend
-# validated with AFD; vLLM's default on H100 is FA4.
-SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}' --attention-backend TRITON_ATTN
+# Both roles serve the text model.
+SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'
             --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 4096)
-# The MTP assistant has no experts, so only Attention loads and runs it. A
-# --speculative-config in ATTN_ARGS overrides this one.
+# The MTP assistant has no experts, so only Attention loads and runs it. With
+# the assistant, vLLM's default H100 attention backend allows only piecewise
+# CUDA graphs, and AFD's Attention needs full decode graphs, so MTP runs on
+# Triton attention. Arguments in ATTN_ARGS override these.
 if [[ -n "$MTP_MODEL_PATH" ]]; then
-  ATTN_ARGS="--speculative-config {\"method\":\"mtp\",\"model\":\"${MTP_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}} ${ATTN_ARGS:-}"
+  ATTN_ARGS="--speculative-config {\"method\":\"mtp\",\"model\":\"${MTP_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}} --attention-backend TRITON_ATTN ${ATTN_ARGS:-}"
 fi
 
 source "${AFD_RECIPE_LIB:-$(dirname "${BASH_SOURCE[0]}")/../../../common/afd_colocation.sh}"
