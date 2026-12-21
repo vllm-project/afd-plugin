@@ -233,6 +233,38 @@ For a DP+SP deployment such as DP3TP2 Attention + DP2TP1/EP2 FFN, set
 DP+TP Attention, leave FlashComm1 disabled on both roles. In either case, FFN
 consumes expert-routed CAM work items and may independently use TP1.
 
+## CAM version and split PA/DA Persistent service
+
+Set `connector_extra_config.cam_version` to `v1` or `v2` on every role.
+Omitting both version and PD role preserves V1. Older V2 configurations with
+only `cam_v2_pd_role` still select V2. Explicit V1 rejects a PD role. Explicit
+V2 requires `pa` or `da` on Attention and `shared_ffn` on FFN. A mismatch
+in the negotiated transport or service plan aborts startup.
+
+For the A5 V4.1 target-only Persistent recipe use `ffn_compute_backend=mega_ffn`,
+`mega_ffn_execution_mode=persistent`, `compute_gate_on_attention=true`,
+`async_dp=true`, eight Attention ranks and eight FFN ranks. Configure all roles
+with `attention_topology=mixed`, `num_pa_dps=4`, `attn_ranks_per_dp=1`,
+`dispatch_dtype=bf16` and `dynamicQuant=0` in the connector extras.
+The network build must match the model and rank geometry. V1 does not load
+the CAM V2 provider.
+
+| PD role | Global ranks | Process group DP | Windows per source |
+| --- | --- | --- | --- |
+| pa | 0–3 | 4 | 1 |
+| da | 4–7 | 4 | 2 with two-way DBO |
+| shared_ffn | 8–15 | 8 | One registered owner per source group |
+
+Keep the global Attention count at eight. The V4.1 DBO check uses only the
+DA placement for the local DP size. Enable native DBO on DA with eager TP1,
+two microbatches and CPU Engram offload without DP sharing or cross-DP
+embeddings. Admission does not guarantee the scheduler will split a batch.
+
+All FFN services must report ready before Attention can submit. Shutdown
+drains both source groups before stopping Persistent and releasing the two
+owners. A failed fence retains resources. KV transfer and request routing
+between PA and DA are separate deployment responsibilities.
+
 ## Native DBO and Async CAM ubatching
 
 ### vLLM native DBO

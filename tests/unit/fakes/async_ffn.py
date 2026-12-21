@@ -94,12 +94,17 @@ def load_async_modules(monkeypatch):
         monkeypatch,
         "afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session",
     )
+    # The real weight contracts load under the stubbed torch so bundle
+    # validation runs for real; a stub would silently accept anything. This
+    # must precede afd_async_experts: it imports expert_weights at import
+    # time, and an unmanaged import would register a stub-torch copy that
+    # monkeypatch later restores as the "previous" sys.modules entry, so the
+    # stale copy survives the fixture and breaks dtype classification in
+    # later tests sharing this process.
+    load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.expert_weights")
     load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.afd_async_experts")
     load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.afd_async_mxfp")
     load_host_module(monkeypatch, "tests.unit.fakes.connector")
-    # The real weight contracts load under the stubbed torch so bundle
-    # validation runs for real; a stub would silently accept anything.
-    load_host_module(monkeypatch, "afd_plugin.model_executor.ffn.npu.expert_weights")
     group = load_host_module(monkeypatch, "afd_plugin.distributed.afd_process_group")
     stub("afd_plugin.distributed", init_afd_process_group=group.init_afd_process_group)
     connector = load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam")

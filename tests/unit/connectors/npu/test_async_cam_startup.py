@@ -7,12 +7,10 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 
 import pytest
 
-from afd_plugin.connectors.npu.async_cam_runtime import (
-    async_cam_startup as startup_module,
-)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     AsyncCAMGraphStartup,
     FFNGraphPlan,
@@ -203,7 +201,7 @@ def test_transport_check_preserves_eager_scope(mode):
 def test_nonowner_attention_failure_is_visible_to_late_ffn(monkeypatch, failure):
     owners = startup_world()
     attention, ffn = owners[1], owners[2]
-    monkeypatch.setattr(startup_module, "GRAPH_STARTUP_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(attention, "_wait", partial(attention._wait, timeout_seconds=0))
     if failure == "publication":
         original = attention._store.set
 
@@ -278,13 +276,12 @@ def test_pull_eager_validates_executor_and_layer_tables(bad, message):
 
 
 @pytest.mark.parametrize("stage", ["validated", "warmup", "captured"])
-def test_phase_requires_all_ranks_and_failure_wins_over_ready(monkeypatch, stage):
+def test_phase_requires_all_ranks_and_failure_wins_over_ready(stage):
     owners = startup_world()
-    monkeypatch.setattr(startup_module, "GRAPH_STARTUP_TIMEOUT_SECONDS", 0)
     # Every earlier participant waits until the final participant publishes.
     for owner in owners[:-1]:
         with pytest.raises(TimeoutError):
-            owner.phase(stage)
+            owner.phase(stage, timeout_seconds=0)
     owners[-1].phase(stage)
     owners[0].fail(RuntimeError("peer failed"))
     with pytest.raises(RuntimeError, match="peer failed"):
@@ -293,17 +290,16 @@ def test_phase_requires_all_ranks_and_failure_wins_over_ready(monkeypatch, stage
         owners[-1].service_ready()
 
 
-def test_attention_waits_for_every_ffn_service(monkeypatch):
+def test_attention_waits_for_every_ffn_service():
     attention, _, first_ffn, last_ffn = startup_world()
-    monkeypatch.setattr(startup_module, "GRAPH_STARTUP_TIMEOUT_SECONDS", 0)
     first_ffn.service_ready()
     with pytest.raises(TimeoutError):
-        attention.wait_service_ready()
+        attention.wait_service_ready(timeout_seconds=0)
     last_ffn.service_ready()
     attention.wait_service_ready()
     last_ffn.fail(RuntimeError("receiver failed"))
     with pytest.raises(RuntimeError, match="receiver failed"):
-        attention.wait_service_ready()
+        attention.wait_service_ready(timeout_seconds=0)
 
 
 def test_initialize_owns_nonce_and_plan_negotiation():
@@ -339,3 +335,33 @@ def test_initialize_owns_nonce_and_plan_negotiation():
 def test_startup_rejects_incompatible_execution_plans(mode, plans, message):
     with pytest.raises(ValueError, match=message):
         resolve_ffn_mode([replace(plan, requested=mode) for plan in plans])
+
+
+def test_pd_da_width_and_all_eight_persistent_services_gate_attention():
+    store = MemoryStore()
+    owners = startup_world(attn=8, ffn=8, store=store)
+    for owner in owners[8:]:
+        owner.plan = full_plan(requested="eager", requires_service_start=True)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        futures = [
+            pool.submit(
+                owner.initialize,
+                store,
+                "native_a5_single_batch:pd-persistent",
+                da_offer=(0xF0, 2 if 4 <= rank < 8 else 0),
+            )
+            for rank, owner in enumerate(owners)
+        ]
+        for future in futures:
+            future.result(timeout=3)
+    for owner in owners:
+        assert owner.da_window_count == 2
+        assert owner.requires_service_start
+    for owner in owners[8:-1]:
+        owner.service_ready()
+    for owner in owners[:8]:
+        with pytest.raises(TimeoutError):
+            owner.wait_service_ready(timeout_seconds=0)
+    owners[-1].service_ready()
+    for owner in owners[:8]:
+        owner.wait_service_ready(timeout_seconds=0)

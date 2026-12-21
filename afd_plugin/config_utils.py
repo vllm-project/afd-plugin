@@ -69,8 +69,28 @@ def coerce_optional_extra_positive_int(
 
 __all__ = [
     "cam_dynamic_quant",
+    "cam_version",
     "coerce_extra_bool",
     "coerce_extra_int",
     "coerce_extra_positive_int",
     "coerce_optional_extra_positive_int",
 ]
+
+
+def cam_version(extra: Mapping[str, object], *, role: str | None = None) -> str:
+    """Old PD configurations select V2 by role. All other defaults stay V1."""
+    pd = extra.get("cam_v2_pd_role")
+    version = extra.get("cam_version", "v2" if pd is not None else "v1")
+    if version not in ("v1", "v2"):
+        raise ValueError("cam_version must be v1 or v2")
+    if version == "v1" and pd is not None:
+        raise ValueError("cam_version=v1 conflicts with cam_v2_pd_role")
+    if version == "v2":
+        if pd not in ("pa", "da", "shared_ffn"):
+            raise ValueError(
+                "cam_version=v2 requires cam_v2_pd_role pa, da or shared_ffn"
+            )
+        expected = "ffn" if pd == "shared_ffn" else "attention"
+        if role is not None and role != expected:
+            raise ValueError(f"cam_v2_pd_role={pd} requires role={expected}")
+    return str(version)

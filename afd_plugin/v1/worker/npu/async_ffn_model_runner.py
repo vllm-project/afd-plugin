@@ -39,6 +39,16 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _loader_tensor_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    # Post-load MXFP4 transposes axes 1/2 on both NZ weights and E8M0
+    # scales. Copy the contiguous layout, then restore logical axes on CPU.
+    if tensor.ndim in (3, 4) and not tensor.is_contiguous():
+        packed = tensor.transpose(1, 2)
+        if packed.is_contiguous():
+            return packed.cpu().transpose(1, 2)
+    return tensor.cpu()
+
+
 class AsyncNPUFFNModelRunner:
     """Run Async FFN after Worker or standalone harness deployment admission."""
 
@@ -213,6 +223,32 @@ class AsyncNPUFFNModelRunner:
             signature = self._compute_backend.build(
                 self.model, self.draft_model, self.connector, self.layer_ids
             )
+            if (
+                self._compute_backend.requires_service_start
+                and self.device.type == "npu"
+            ):
+                # The PD service owns a packed copy of every routed weight.
+                # Keep the loader model accessible without holding a second
+                # model on the NPU during dual-window capture.
+                before = torch.npu.memory_allocated(self.device)
+                model = self.get_model()
+                offload = getattr(model, "offload_loader_to_cpu", None)
+                if offload is not None:
+                    # CAM-routed models own their parameters inside the
+                    # native owner; torch recursion cannot see them.
+                    offload(_loader_tensor_to_cpu)
+                elif hasattr(model, "_apply"):
+                    model._apply(_loader_tensor_to_cpu)
+                else:
+                    raise TypeError(
+                        "MegaFFN PD loader model supports neither "
+                        "offload_loader_to_cpu nor nn.Module._apply"
+                    )
+                torch.npu.empty_cache()
+                logger.info(
+                    "MegaFFN PD loader model moved to CPU, freed %d NPU bytes",
+                    before - torch.npu.memory_allocated(self.device),
+                )
         except Exception as exc:
             executor_error = str(exc) or type(exc).__name__
             self._startup_error = exc
@@ -221,6 +257,10 @@ class AsyncNPUFFNModelRunner:
             executor_error=executor_error,
             signature=signature,
             layer_ids=self.layer_ids,
+            requires_service_start=(
+                self._compute_backend is not None
+                and self._compute_backend.requires_service_start
+            ),
         )
         try:
             self.connector.init_afd_connector()
@@ -395,6 +435,13 @@ class AsyncNPUFFNModelRunner:
 
     def drain(self) -> None:
         self.session.drain(self._run_one_transaction)
+        # PD keeps submitting finite epochs until every source has completed
+        # CombineRecv and published quiet. No submit is in flight at this point.
+        if (
+            self._compute_backend is not None
+            and self._compute_backend.requires_service_start
+        ):
+            self._compute_backend.stop()
 
     def _run_one_transaction(self) -> None:
         if self._graph is not None:
@@ -490,8 +537,27 @@ class AsyncNPUFFNModelRunner:
         self.model_config.max_model_len = max_model_len
 
     def request_shutdown(self) -> None:
-        if self._compute_backend is not None:
-            self._compute_backend.request_service_stop()
+        backend = self._compute_backend
+        if backend is None:
+            return
+        if backend.requires_service_start and getattr(
+            self.session, "persistent_pd", False
+        ):
+            # The persistent PD receiver blocks inside the documented
+            # one-epoch Submit until traffic or Stop arrives; it cannot
+            # recheck quiet between transactions. Publish the wakeup from
+            # this thread once sources can no longer admit new work — an
+            # early Stop would reject tail traffic A still dispatches. A
+            # peer failure also ends admissions (attention fails fast on
+            # the shared startup error), while a timeout means this rank
+            # cannot prove the quiet: leave Stop unpublished and let the
+            # verified-stop path below retain the resources instead of
+            # fabricating a drained exit.
+            quiet = self.session.wait_for_source_quiet()
+            if quiet != "timeout":
+                backend.request_service_stop()
+            return
+        backend.request_service_stop()
 
     def shutdown(self) -> None:
         if self._is_shutdown:

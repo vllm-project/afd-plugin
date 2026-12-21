@@ -16,7 +16,10 @@ from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
+# Real torch, imported at collection time before the fake runtime registers
+# its stub torch; tests that need the stub import torch inside the test body.
 import pytest
+import torch
 
 from afd_plugin.compat.npu.feature_validation import (
     fail_if_unsupported_npu_afd_features,
@@ -772,6 +775,7 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
         _compute_backend=SimpleNamespace(
             build=lambda *args: "weights",
             start=lambda connector: None,
+            requires_service_start=False,
             signature="weights",
         ),
         connector=SimpleNamespace(
@@ -1502,6 +1506,7 @@ def service_worker(ffn_owners, monkeypatch, request):
             request_service_stop=lambda: events.append("request"),
             needs_eager_fence=False,
             requires_ordered_shutdown=True,
+            requires_service_start=True,
             failure=None,
         )
         if persistent
@@ -1551,7 +1556,7 @@ def service_config(layer_ids, local_experts=2):
 
 
 @pytest.fixture
-def service_runner(monkeypatch):
+def unbuilt_service_runner(monkeypatch):
     _, connector_module, module = load_async_modules(monkeypatch)
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
         AsyncCAMGraphStartup,
@@ -1600,11 +1605,19 @@ def service_runner(monkeypatch):
     cfg.model_config.enforce_eager = True
     cfg.model_config.hf_config.num_hidden_layers = 43
     connector.vllm_config = cfg
-    runner = module.AsyncNPUFFNModelRunner(cfg, SimpleNamespace(index=2), connector)
+    runner = module.AsyncNPUFFNModelRunner(
+        cfg, SimpleNamespace(type="cpu", index=2), connector
+    )
     runner.attach_model(service_model(runner.device), parameter_bytes=0)
     service = fake_megaffn_service(monkeypatch, events)
-    runner._initialize_compute_backend()
     return runner, connector, service, events
+
+
+@pytest.fixture
+def service_runner(unbuilt_service_runner):
+    runner, _, _, _ = unbuilt_service_runner
+    runner._initialize_compute_backend()
+    return unbuilt_service_runner
 
 
 def test_service_submits_one_epoch_per_step_without_external_dr_cs(service_runner):
@@ -2651,3 +2664,375 @@ def test_cam_v2_pa_dp_count_round_trips(modules):
     config = {"cam_v2_pd_role": "shared_ffn", "num_pa_dps": 5}
     options = connector.AFDAsyncExtraInfo.from_mapping(config)
     assert options.to_mapping()["num_pa_dps"] == 5
+
+
+@pytest.mark.parametrize(
+    "extra,role",
+    [
+        ({}, None),
+        ({"cam_version": "v1"}, None),
+        ({"cam_v2_pd_role": "pa"}, "pa"),
+        ({"cam_version": "v2", "cam_v2_pd_role": "shared_ffn"}, "shared_ffn"),
+    ],
+)
+def test_cam_version_preserves_legacy_selection(modules, extra, role):
+    _, connector, _ = modules
+    parsed = connector.AFDAsyncExtraInfo.from_mapping(extra)
+    assert parsed.cam_v2_pd_role == role
+    assert parsed.cam_version == extra.get("cam_version")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"cam_version": "v3"},
+        {"cam_version": "v2"},
+        {"cam_version": "v1", "cam_v2_pd_role": "pa"},
+        {"cam_version": "v2", "cam_v2_pd_role": "unknown"},
+    ],
+)
+def test_cam_version_rejects_conflicts(modules, extra):
+    _, connector, _ = modules
+    with pytest.raises(ValueError, match="cam_version"):
+        connector.AFDAsyncExtraInfo.from_mapping(extra)
+
+
+def test_pd_persistent_needs_two_registered_owners(cam_v2_session):
+    session = cam_v2_session(
+        n=8,
+        tp=1,
+        windows=2,
+        shape=(5120, 384, 6),
+        persistent=True,
+        dispatch_dtype="bf16",
+        attention_topology="mixed",
+        num_pa_dps=4,
+    )
+    assert session.requires_drain
+    with pytest.raises(ValueError, match="registered PA and DA"):
+        session.prepare_megaffn_service((0,), 48, None)
+
+
+@pytest.fixture
+def pd_runner(unbuilt_service_runner, monkeypatch):
+    runner, connector, service, events = unbuilt_service_runner
+    session = runner.session
+    session.requires_drain = session.persistent_pd = True
+    session.source_slots, session.hidden = 4, 5120
+    session.topology = SimpleNamespace(ffn_size=8, expert_per_rank=48)
+    connector.ffn_session = lambda: session
+    connector.extra_info = SimpleNamespace(registration_timeout_s=1)
+    connector.graph_startup = startup_world(2, 1)[2]
+    provider = ModuleType("blockrt.models.mega_ffn.cam_v2")
+    provider.load_network_provider = lambda *args: None
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    service.release_pd_graph = lambda: events.append("unbound")
+    connector.release_megaffn_service = lambda: events.append("release")
+    return unbuilt_service_runner
+
+
+def test_pd_lifetime_includes_drain_and_verified_stop(pd_runner):
+    runner, connector, _, events = pd_runner
+    runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.requires_service_start
+    connector.graph_startup.wait_service_ready(timeout_seconds=0)
+    runner.request_shutdown()
+    # Sources are quiet in the fake, so the shutdown path must publish Stop
+    # immediately instead of suppressing it behind a blocked receiver.
+    assert events == ["start", "request"]
+    assert runner.execute_connector_driven_step()
+    runner.drain()
+    runner.session.finish_receiver()
+    runner.mark_receiver_exited()
+    runner.shutdown()
+    assert events == [
+        "start",
+        "request",
+        "epoch",
+        "stop",
+        "unbound",
+        "release",
+        "close",
+    ]
+
+
+@pytest.mark.parametrize("stage", ["build_graph", "start_persistent", "peer"])
+def test_pd_service_partial_start_failure(pd_runner, stage):
+    runner, connector, service, events = pd_runner
+    if stage == "peer":
+        connector.graph_startup = startup_world(2, 2)[2]
+        connector.extra_info.registration_timeout_s = 0
+        error = TimeoutError
+    else:
+        setattr(service, stage, Mock(side_effect=RuntimeError(stage)))
+        error = RuntimeError
+    with pytest.raises(error):
+        runner.initialize_afd_connector()
+    # The bounded-cleanup gate is a local fact: it holds only for a rank
+    # that failed before its own service key existed. A rank that already
+    # opened its receiver (peer stage) keeps its owners and retires them
+    # through the full verified-stop shutdown below.
+    assert connector.graph_startup.failed_before_service_ready() is (stage != "peer")
+    if stage != "build_graph":
+        assert "release" not in events
+    runner.shutdown()
+    expected = [] if stage == "build_graph" else ["stop", "unbound"]
+    assert events[-(len(expected) + 2) :] == expected + ["release", "close"]
+
+
+def test_pd_partial_ffn_failure_leaves_unlaunched_rank_cleanable():
+    """A dead FFN rank without its own service key must admit bounded cleanup.
+
+    Interleaving matters: a peer that DID open its receiver must not unlock
+    the crashed rank's owner retirement, and the crashed rank must not be
+    forced to retain owners for a receiver it never launched.
+    """
+    store = MemoryStore()
+    owners = startup_world(2, 2, store=store)
+    ready, dead = owners[2], owners[3]
+    ready.service_ready()
+    dead.fail(RuntimeError("F3 crashed before opening service"))
+    with pytest.raises(RuntimeError, match="F3 crashed before opening service"):
+        ready.check_failure()
+    assert ready.failed_before_service_ready() is False
+    assert dead.failed_before_service_ready() is True
+
+
+def _pd_graph_peers(modules, owners, *, budget, tp=1):
+    """``tp`` DA attention ranks and one shared FFN rank sharing one Store."""
+    _, cam, _ = modules
+    peers = []
+    for rank, role in enumerate(("da",) * tp + ("shared_ffn",)):
+        peers.append(
+            SimpleNamespace(
+                world_rank=rank,
+                attn_size=tp,
+                ffn_size=1,
+                hidden_size=64,
+                topk=2,
+                num_routed_experts=8,
+                activation_dtype="bfloat16",
+                dynamic_quant=0,
+                hccl_buffer_size_mb=1024,
+                max_num_batched_tokens=budget,
+                tp_size=tp,
+                local_rank=0,
+                extra_info=SimpleNamespace(
+                    cam_v2_pd_role=role,
+                    attention_topology="da",
+                    attn_ranks_per_dp=tp,
+                    num_pa_dps=None,
+                ),
+                vllm_config=SimpleNamespace(
+                    parallel_config=SimpleNamespace(num_ubatches=2, use_ubatching=True)
+                ),
+                _session=SimpleNamespace(
+                    shares_scheduler_batch_limit=False,
+                    signature_prefix="t:",
+                    allocation_signature=lambda hccl_mib: ("alloc",),
+                    core_config=None,
+                ),
+                graph_startup=owners[rank],
+            )
+        )
+    return cam.CAMAsyncAFDConnector._initialize_graph_startup, peers
+
+
+@pytest.mark.parametrize(
+    "budget, tp, admitted",
+    [
+        (512, 1, True),
+        (513, 1, False),
+        # A non-divisible budget rounds a rank's share up: 1025 over 2 and
+        # 2049 over 4 can each place 513 source rows on one rank — over one
+        # window — even though floor division reports 512.
+        (1024, 2, True),
+        (1025, 2, False),
+        (2048, 4, True),
+        (2049, 4, False),
+    ],
+)
+def test_da_window_budget_is_validated_before_hccl(modules, budget, tp, admitted):
+    """The profile run dispatches the full admitted budget as one DA window.
+
+    A DA source whose per-rank budget exceeds one window must fail the
+    startup rendezvous — never reach HCCL construction or crash later
+    inside the profile run. The boundary is judged on the worst-case rank
+    share (budget / tp rounded up), so a non-divisible budget just over
+    the product boundary is rejected too. The exact boundary stays
+    admitted.
+    """
+    from afd_plugin.distributed.cam_v2_pd import DA_WINDOW_TOKENS
+
+    owners = startup_world(tp, 1)
+    owners[tp].plan = FFNGraphPlan(
+        signature="mega_ffn", layer_ids=(0,), requires_service_start=True
+    )
+    startup, peers = _pd_graph_peers(modules, owners, budget=budget, tp=tp)
+    store = MemoryStore()
+    with ThreadPoolExecutor(max_workers=tp + 1) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        outcomes = [future.exception(timeout=10) for future in futures]
+    if not admitted:
+        assert all(exc is not None for exc in outcomes)
+        assert any("DA window" in str(exc) for exc in outcomes)
+        # The error must stay actionable at the non-divisible boundary too.
+        assert any(str(DA_WINDOW_TOKENS * tp) in str(exc) for exc in outcomes), [
+            str(exc) for exc in outcomes
+        ]
+        return
+    assert all(exc is None for exc in outcomes)
+    assert all(owner.da_window_count == 2 for owner in owners)
+    assert store.check(owners[0]._keys("da-window", range(tp + 1)))
+
+
+def test_pd_shutdown_wakes_inflight_submit_after_source_quiet(pd_runner):
+    """The blocked PD Submit must observe Stop published from the main thread.
+
+    The real persistent receiver blocks inside a one-epoch Submit until
+    traffic or Stop arrives. This fake models that contract: submit blocks
+    until request_service_stop wakes it, then returns the empty-stop
+    terminal result.
+    """
+    runner, connector, service, events = pd_runner
+    runner.initialize_afd_connector()
+    entered, released = threading.Event(), threading.Event()
+    stop = service.stop_result_type("stopped_empty", 1, 0)
+
+    def submit():
+        entered.set()
+        assert released.wait(5), "PD Stop never woke the in-flight Submit"
+        return stop
+
+    service.submit_service = submit
+
+    def request():
+        events.append("request")
+        released.set()
+
+    service.request_service_stop = request
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        step = pool.submit(runner.execute_connector_driven_step)
+        assert entered.wait(5)
+        runner.request_shutdown()
+        assert step.result(timeout=5) is False
+    runner.mark_receiver_exited()
+    runner.shutdown()
+    assert events == ["start", "request", "stop", "unbound", "release", "close"]
+
+
+def test_pd_shutdown_withholds_stop_when_quiet_unproven(pd_runner):
+    runner, connector, _, events = pd_runner
+    runner.session.quiet_result = "timeout"
+    runner.initialize_afd_connector()
+    runner.request_shutdown()
+    # Without proven quiet (or a peer failure) the Stop must stay
+    # unpublished so tail traffic is never rejected by mistake.
+    assert events == ["start"]
+
+
+def test_wait_for_source_quiet_reports_quiet_failed_and_timeout(modules):
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
+        CamV2A5Session,
+    )
+
+    store = MemoryStore()
+    owners = startup_world(2, 1, store=store)
+    session = CamV2A5Session.__new__(CamV2A5Session)
+    session.startup = owners[2]
+    session.store = store
+    session.topology = SimpleNamespace(attn_size=2)
+    assert session.wait_for_source_quiet(timeout_seconds=0.05) == "timeout"
+    owners[0]._publish("native_a5_source_quiet")
+    owners[1]._publish("native_a5_source_quiet")
+    assert session.wait_for_source_quiet(timeout_seconds=1) == "quiet"
+    owners[0].fail(RuntimeError("A0 died before draining"))
+    assert session.wait_for_source_quiet(timeout_seconds=1) == "failed"
+
+
+def test_pd_loader_offload_accepts_cam_routed_model(pd_runner):
+    """The PD offload dispatches through the CAM-routed model hook."""
+    import torch
+
+    runner, connector, _, _ = pd_runner
+    torch.npu.memory_allocated.return_value = 0
+    runner.device.type = "npu"  # Same device object the bundles carry.
+    offloads = []
+    real = runner.model
+
+    class HookedRoutedModel:
+        """CAMRoutedModel surface: full contract, no torch recursion."""
+
+        def __getattr__(self, name):
+            if name == "_apply":
+                raise AttributeError(name)
+            return getattr(real, name)
+
+        def offload_loader_to_cpu(self, fn):
+            offloads.append(fn)
+
+    runner.model = HookedRoutedModel()
+    runner.initialize_afd_connector()
+    assert [fn.__name__ for fn in offloads] == ["_loader_tensor_to_cpu"]
+    assert connector.graph_startup.plan.executor_error == ""
+
+
+def test_pd_loader_offload_rejects_plain_object(pd_runner):
+    import torch
+
+    runner, connector, _, _ = pd_runner
+    torch.npu.memory_allocated.return_value = 0
+    runner.device.type = "npu"  # Same device object the bundles carry.
+    real = runner.model
+
+    class BareRoutedModel:
+        """Neither hook nor torch recursion: the startup error must name it."""
+
+        def __getattr__(self, name):
+            if name in ("offload_loader_to_cpu", "_apply"):
+                raise AttributeError(name)
+            return getattr(real, name)
+
+    runner.model = BareRoutedModel()
+    # The dispatch error is both the negotiated executor error and a
+    # fail-fast startup failure, never a silently skipped offload.
+    with pytest.raises(ValueError, match="offload_loader_to_cpu"):
+        runner.initialize_afd_connector()
+    assert "offload_loader_to_cpu" in connector.graph_startup.plan.executor_error
+
+
+def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(pd_runner):
+    """The offload copies NZ-packed memory once and re-axes the CPU copy."""
+    import sys
+
+    helper = sys.modules[
+        "afd_plugin.v1.worker.npu.async_ffn_model_runner"
+    ]._loader_tensor_to_cpu
+    # Post-load MXFP4 exposes a logical view transposed over NZ-packed rows.
+    packed = torch.zeros(2, 8, 4)
+    logical = packed.transpose(1, 2)
+    out = helper(logical)
+    assert out.shape == (2, 4, 8)
+    assert out.permute(0, 2, 1).is_contiguous()
+    assert (out.permute(0, 2, 1) == packed).all()
+    # Layouts without a contiguous packed twin pass through unchanged.
+    flat = torch.zeros(2, 8)
+    assert helper(flat) is flat
+    plain = torch.zeros(2, 8, 4, 6)
+    assert helper(plain) is plain
+
+
+@pytest.mark.parametrize(
+    "role,pd", [("attention", "shared_ffn"), ("ffn", "pa"), ("ffn", "da")]
+)
+def test_pd_rejects_wrong_process_role(role, pd):
+    with pytest.raises(ValueError, match="requires role"):
+        parse_afd_config(
+            {
+                "afd": dict(
+                    connector="CAMAsyncAFDConnector",
+                    role=role,
+                    connector_extra_config={"cam_version": "v2", "cam_v2_pd_role": pd},
+                )
+            }
+        )

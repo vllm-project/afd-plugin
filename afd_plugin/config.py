@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from afd_plugin.config_utils import cam_version
 from afd_plugin.config_utils import coerce_extra_bool as _coerce_bool
 from afd_plugin.config_utils import coerce_extra_int as _coerce_int
 from afd_plugin.config_utils import coerce_extra_positive_int as _coerce_positive_int
@@ -344,6 +345,10 @@ def validate_afd_config(
 ) -> None:
     """Validate AFD config values without importing vLLM or CUDA modules."""
 
+    if config.connector == AFD_ASYNC_CONNECTOR:
+        cam_version(config.connector_extra_config, role=config.role)
+    elif "cam_version" in config.connector_extra_config:
+        raise ValueError("cam_version requires CAMAsyncAFDConnector")
     if config.ffn_compute_backend not in ("native", "mega_ffn"):
         raise ValueError("ffn_compute_backend must be native or mega_ffn")
     if config.mega_ffn_execution_mode != "persistent":

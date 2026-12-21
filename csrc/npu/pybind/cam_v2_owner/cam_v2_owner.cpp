@@ -579,6 +579,22 @@ public:
     int32_t physical_device = -1;
 
 private:
+    // read_local_topology selected the local Layer 1 CLOS EID. The global
+    // descriptor query would also resolve Layer 2 IPs, unused by this owner.
+    EndpointDesc scaleup_endpoint(std::string_view eid) const
+    {
+        EndpointDesc desc{};
+        TORCH_CHECK(physical_device >= 0 && eid.size() == sizeof(desc.commAddr.eid),
+            "Invalid physical device or Layer 1 EID for CAM V2");
+        HCOMM_CHECK(EndpointDescInit(&desc, 1));
+        desc.protocol = COMM_PROTOCOL_UBC_CTP;
+        desc.commAddr.type = COMM_ADDR_TYPE_EID;
+        std::memcpy(desc.commAddr.eid, eid.data(), eid.size());
+        desc.loc.locType = ENDPOINT_LOC_TYPE_DEVICE;
+        desc.loc.device.devPhyId = static_cast<uint32_t>(physical_device);
+        return desc;
+    }
+
     #include "native_owner_hcomm_members.inc"
 
     int queue_peer(int index) const

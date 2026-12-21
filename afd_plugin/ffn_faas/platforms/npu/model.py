@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.npu.settings import validate_native_expert_map
@@ -98,6 +98,17 @@ class CAMRoutedModel:
             raise RuntimeError("native routed parameters have not finished loading")
         return self._owner
 
+    def offload_loader_to_cpu(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        """Offload every loader parameter through the native owner's views.
+
+        This model is not an ``nn.Module``: the packed native owner owns the
+        parameters and torch recursion would skip or mis-touch them. The
+        MegaFFN PD startup calls this to drop the loader copies from the NPU
+        once the packed service weights exist.
+        """
+        for parameter in self.native_owner.parameters():
+            parameter.data = fn(parameter.data)
+
     def load(
         self,
         device: torch.device,
@@ -171,12 +182,14 @@ class CAMRoutedModel:
                 if progress is not None:
                     progress(completed, total)
             views = owner.weight_views()
-            if views:
-                # Dynamic-quant formats (ModelSlim W4A8) expose native executor
-                # views; they must cover every routed layer. MXFP4-E8M0 exports
-                # no such views and serves through the bundle producer instead.
-                if tuple(view.layer_idx for view in views) != adapter.layer_indices:
-                    raise ValueError("native views do not match the routed model layers")
+            # Dynamic-quant formats (ModelSlim W4A8) expose native executor
+            # views; they must cover every routed layer. MXFP4-E8M0 exports
+            # no such views and serves through the bundle producer instead.
+            if (
+                views
+                and tuple(view.layer_idx for view in views) != adapter.layer_indices
+            ):
+                raise ValueError("native views do not match the routed model layers")
             self._views = views
             self._parameter_bytes = parameter_storage_bytes(owner)
         self._loaded = True
@@ -184,7 +197,7 @@ class CAMRoutedModel:
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return self.adapter.layer_indices
 
-    def get_mxfp_expert_layers(self) -> "dict[int, Any]":
+    def get_mxfp_expert_layers(self) -> dict[int, Any]:
         raise NotImplementedError(
             "the standalone FaaS model exposes no native MXFP4 layer "
             "directory; MXFP4-E8M0 checkpoints serve through expert weight "
@@ -204,7 +217,7 @@ class CAMRoutedModel:
             "loaded checkpoint exports no native dynamic-quant expert views",
         )
 
-    def get_expert_weight_bundles(self) -> dict[int, "ExpertWeightBundle"]:
+    def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]:
         """Export loaded routed experts as backend-agnostic bundles.
 
         The FaaS adapter shares the model-side bundle producer so vllm serve

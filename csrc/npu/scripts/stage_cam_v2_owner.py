@@ -60,6 +60,27 @@ def adapt_allocator(data: bytes) -> bytes:
     )
 
 
+def adapt_scaleup_endpoints(data: bytes) -> bytes:
+    # This owner has no scale-out channels. Reuse Native EP registration and
+    # lifetime management without enumerating unrelated IP endpoints.
+    create = span(
+        data,
+        b"    void create_scaleup_endpoints(",
+        b"    // Cover every scale-out peer",
+    )
+    selection = span(
+        create,
+        b"        std::optional<EndpointDesc> desc;",
+        b"        EP_HOST_ASSERT(math::max(num_scaleup_jetties,",
+    )
+    return substitute(
+        create,
+        selection,
+        b"        const auto ctp = scaleup_endpoint(eid);\n"
+        b"        const auto* desc = &ctp;\n",
+    )
+
+
 def adapt_remote_registration(data: bytes) -> bytes:
     registration = span(
         data, b"    uint64_t find_remote_registration(", b"    // One UBMEM channel"
@@ -101,14 +122,10 @@ def stage_owner(source: Path, output: Path) -> None:
             (
                 span(
                     hcomm,
-                    b"    static std::vector<EndpointDesc> enumerate_local_endpoints()",
+                    b"    CommMem registration() const",
                     b"    EndpointEntry create_scaleout_endpoints()",
                 ),
-                span(
-                    hcomm,
-                    b"    void create_scaleup_endpoints(",
-                    b"    // Cover every scale-out peer",
-                ),
+                adapt_scaleup_endpoints(hcomm),
                 adapt_remote_registration(hcomm),
                 span(
                     hcomm,

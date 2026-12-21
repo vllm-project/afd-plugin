@@ -149,6 +149,7 @@ def factory_namespace() -> Iterator[
     ns: dict[str, Any] = {
         "ascend_config": native,
         "AscendConfig": NativeConfig,
+        "uses_private_da_engram": lambda config: False,
         "SchedulerConfig": SimpleNamespace(
             from_additional_config=lambda config: config
         ),
@@ -176,6 +177,24 @@ def factory_namespace() -> Iterator[
 
 
 class AscendConfigLifecycleTests(unittest.TestCase):
+    def test_engine_core_derivation_preserves_admitted_da_engram(self):
+        for admitted in (True, False):
+            with self.subTest(admitted=admitted), factory_namespace() as (ns, _, _):
+                config = SimpleNamespace(
+                    additional_config={},
+                    engram_config=SimpleNamespace(dp_shared_memory=False),
+                )
+                ns["uses_private_da_engram"] = lambda cfg, admitted=admitted: admitted
+                derive = ns["AscendConfig"].derive_and_validate
+
+                def normalize(instance, cfg, derive=derive):
+                    cfg.engram_config.dp_shared_memory = True
+                    derive(instance, cfg)
+
+                ns["AscendConfig"].derive_and_validate = normalize
+                ns["init_ascend_config"](config)
+                self.assertEqual(config.engram_config.dp_shared_memory, not admitted)
+
     def test_namespace_identity_cache_refresh_and_unknown_validation(self):
         additional = {
             "afd": {"role": "attention"},

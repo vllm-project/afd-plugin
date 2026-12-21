@@ -129,6 +129,7 @@ class CamV2A5PDSession(CamV2A5Session):
         *,
         pd_role: CamV2PDRole,
         dp_width: int | None = None,
+        persistent: bool = False,
         da_window_count: int = 1,
         attention_topology: str = "mixed",
         num_pa_dps: int | None = None,
@@ -186,6 +187,14 @@ class CamV2A5PDSession(CamV2A5Session):
             if pd_role == _DA:
                 self.transport_rank -= pa_mask.bit_count()
         self.pd_role = pd_role
+        self.persistent_pd = persistent
+        if persistent and (not pa_mask or not da_mask or dispatch_dtype != "bf16"):
+            raise ValueError(
+                "CAM V2 Persistent requires mixed PA/DA and dispatch_dtype=bf16"
+            )
+        if (pd_role == "shared_ffn") != (topology.world_rank >= topology.attn_size):
+            raise ValueError("CAM V2 PD role and FFN rank disagree")
+        self._closing = False
         self.da_window_count = da_window_count
         self.dispatch_fp8 = dispatch_dtype == "mxfp8"
         if pd_role == _DA:
@@ -230,6 +239,7 @@ class CamV2A5PDSession(CamV2A5Session):
             self.transport_ranks,
             self.topology.attn_size,
             "logical_experts_role_table_v3",
+            *(("persistent_pd",) if self.persistent_pd else ()),
             "mxfp8" if self.dispatch_fp8 else "bf16",
         )
 
@@ -240,6 +250,7 @@ class CamV2A5PDSession(CamV2A5Session):
 
         _configure_provider()
         self.device = torch.device(device)
+        self.group = group_name
         self.ops = torch.ops.afd_ascend
         self.comm_ops = torch.ops.afd_async_op_lib
         self.stream = torch.npu.current_stream(device)
@@ -324,10 +335,71 @@ class CamV2A5PDSession(CamV2A5Session):
         )
         self.owner, self.arena = self._owners[active], self._arenas[active]
         self.sf = torch.empty((1, 1), dtype=torch.int16, device=self.device)
-        if self.pd_role == "shared_ffn":
+        if self.pd_role == "shared_ffn" and not self.persistent_pd:
             self._poll_timestamps = torch.zeros(
                 _POLL_TIMESTAMP_WORDS, dtype=torch.int64, device=self.device
             )
+
+    def prepare_megaffn_service(
+        self, layer_ids: tuple[int, ...], local_experts: int, device: torch.device
+    ):
+        from afd_plugin.connectors.npu.async_cam import MegaFFNServiceBinding
+
+        if self.service_leased:
+            raise RuntimeError("CAM V2 registered resources are already leased")
+        if (
+            not self.persistent_pd
+            or self.pd_role != "shared_ffn"
+            or self._closing
+            or self.receiver_finished
+            or set(self._owners) != {_PA, _DA}
+            or self._owners[_PA] is self._owners[_DA]
+            or set(self._arenas) != {_PA, _DA}
+            or len(self._da_arenas) != self.da_window_count
+            or device != self.device
+            or tuple(layer_ids) != self.layers
+            or local_experts != self.topology.expert_per_rank
+        ):
+            raise ValueError(
+                "CAM V2 Persistent requires matching registered PA and DA owners"
+            )
+        # Lazy import keeps V1 and native CAM independent of BlockRT.
+        from blockrt.models.mega_ffn.cam_service import RegisteredPD, RegisteredRole
+
+        self._check_owner()
+        roles = []
+        for path, rows in ((_PA, self.pa_rows), (_DA, self.da_rows)):
+            owner = self._owners[path]
+            mask = self._source_masks[path]
+            audit = owner.audit()
+            if audit["role_source_mask"] != mask or audit["dispatch_fp8"]:
+                raise ValueError(
+                    f"CAM V2 {path} owner differs from negotiated transport"
+                )
+            roles.append(
+                RegisteredRole(
+                    owner,
+                    self._arenas[path],
+                    rows,
+                    self._da_mask(mask) if path == _DA else mask,
+                    audit["window_count"],
+                    audit["window_stride_bytes"],
+                    audit["control_offset"],
+                    audit["return_control_offset"],
+                    audit["buffer_offset"],
+                )
+            )
+        binding = RegisteredPD(
+            roles[0],
+            roles[1],
+            self.transport_rank,
+            self.source_slots,
+            self.topology.ffn_size,
+        )
+        self.service_leased = True
+        return MegaFFNServiceBinding(
+            binding, self.group, self.topk, self.topology.role_rank, self.device
+        )
 
     @property
     def source_uses_da_windows(self) -> bool:
@@ -348,6 +420,8 @@ class CamV2A5PDSession(CamV2A5Session):
         weights: torch.Tensor,
         valid_rows: int,
     ) -> None:
+        if self._closing:
+            raise RuntimeError("CAM V2 PD source is closing")
         self._require_usable_attention()
         if self.pd_role == "da":
             super().dispatch(context, x, indices, weights, valid_rows)
@@ -487,6 +561,8 @@ class CamV2A5PDSession(CamV2A5Session):
         return (_PA, *self._pa_selection)
 
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
+        if self.persistent_pd:
+            raise RuntimeError("CAM V2 Persistent owns Poll and receive")
         if self.pd_role != "shared_ffn" or self.current_slice is not None:
             raise RuntimeError("CAM V2 PD receive requires an idle shared FFN slice")
         t = self.topology
@@ -643,7 +719,13 @@ class CamV2A5PDSession(CamV2A5Session):
             shutdown_requested
         )
 
+    def after_step(self) -> None:
+        if self.persistent_pd:
+            self._check_owner()
+
     def finish_receiver(self) -> None:
+        if self.service_leased:
+            raise RuntimeError("Stop Persistent before publishing receiver shutdown")
         if self._pa_selection is not None:
             raise RuntimeError(
                 "Outstanding PA pieces during CAM V2 PD receiver shutdown"
@@ -651,10 +733,14 @@ class CamV2A5PDSession(CamV2A5Session):
         super().finish_receiver()
 
     def prepare_close(self, initialized: bool) -> None:
+        if self.service_leased:
+            raise RuntimeError("Stop Persistent before closing CAM V2 owners")
         if not self._owners:
             return
+        self._closing = True
         if (
             self.has_pending_attention
+            or self._attention_step_active
             or self.current_slice is not None
             or self._pa_selection is not None
         ):
@@ -670,7 +756,11 @@ class CamV2A5PDSession(CamV2A5Session):
                 )
             )
         elif initialized and not self.receiver_finished:
-            raise RuntimeError("CAM V2 PD receiver must exit before owner shutdown")
+            # No receiver exists if one of the F starts failed. Never skip the
+            # normal quiet handshake once all F ranks could have admitted work.
+            if not (self.persistent_pd and self.startup.failed_before_service_ready()):
+                raise RuntimeError("CAM V2 PD receiver must exit before owner shutdown")
+            self.stream.synchronize()
         for arena in self._da_arenas:
             arena.clear()
         self._da_arenas = ()

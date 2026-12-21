@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
@@ -12,6 +13,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from afd_plugin.connectors.metadata import AFDTransferContext
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+    GRAPH_STARTUP_TIMEOUT_SECONDS,
+    POLL_SECONDS,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
 from afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session import (
     RegisteredBufferSession,
@@ -36,6 +41,8 @@ MXFP8_BLOCK_SIZE = 32
 CAM_V2_SOURCE_ROWS = 32768
 EXPERT_ALIGNMENT = 32
 CAM_V2_TIMEOUT_SECONDS = 120
+# Module knob so tests bound the shutdown wait without patching time.
+SOURCE_QUIET_TIMEOUT_SECONDS = GRAPH_STARTUP_TIMEOUT_SECONDS
 
 
 class CamV2SourceMode(IntEnum):
@@ -348,6 +355,34 @@ class CamV2A5Session(RegisteredBufferSession):
             dtype=torch.bfloat16,
             device=self.device,
         )
+
+    def wait_for_source_quiet(self, timeout_seconds: float | None = None) -> str:
+        """Block until every A rank can no longer dispatch new source work.
+
+        Returns "quiet", "failed" (a peer published a startup error), or
+        "timeout". A ranks publish their quiet key in prepare_close only
+        after their compute stream has synchronized, so "quiet" means no
+        new dispatch can enter the transport — the safe point to publish a
+        MegaFFN Stop without rejecting tail traffic.
+        """
+        deadline = time.monotonic() + (
+            SOURCE_QUIET_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        )
+        keys = self.startup._keys(
+            "native_a5_source_quiet", range(self.topology.attn_size)
+        )
+        while True:
+            try:
+                self.startup.check_failure()
+            except Exception:
+                return "failed"
+            store = self.store
+            assert store is not None
+            if store.check(keys):
+                return "quiet"
+            if time.monotonic() >= deadline:
+                return "timeout"
+            time.sleep(POLL_SECONDS)
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         if not shutdown_requested or self.current_slice is not None:

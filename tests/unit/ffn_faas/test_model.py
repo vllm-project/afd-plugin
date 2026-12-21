@@ -36,6 +36,22 @@ def test_resource_rejects_incompatible_f_topology_before_native_loading(
         CAMRoutedModel(MetadataModelAdapter(tmp_path), ffn_ranks=world, ffn_rank=rank)
 
 
+def test_offload_loader_moves_owner_parameters(tmp_path):
+    """The PD startup offloads through the native owner, not torch recursion."""
+    model = CAMRoutedModel(MetadataModelAdapter(tmp_path), ffn_ranks=2, ffn_rank=1)
+    with pytest.raises(RuntimeError, match="native routed parameters"):
+        model.offload_loader_to_cpu(lambda tensor: tensor)
+    parameters = [
+        SimpleNamespace(data=torch.tensor([0.0, 0.0])),
+        SimpleNamespace(data=torch.tensor([1.0, 1.0])),
+    ]
+    model._loaded = True
+    model._owner = SimpleNamespace(parameters=lambda: iter(parameters))
+    model.offload_loader_to_cpu(lambda tensor: tensor + 1)
+    assert parameters[0].data.tolist() == [1.0, 1.0]
+    assert parameters[1].data.tolist() == [2.0, 2.0]
+
+
 @dataclass(frozen=True)
 class _BundleAdapter:
     """Adapter facts for bundle export, without any native loading."""
@@ -72,9 +88,7 @@ def _moe_config() -> SimpleNamespace:
     )
 
 
-def _loaded_bundle_model(
-    routed, owner_adapter: _BundleAdapter
-) -> CAMRoutedModel:
+def _loaded_bundle_model(routed, owner_adapter: _BundleAdapter) -> CAMRoutedModel:
     """A model whose owner already holds ``routed``, as after load()."""
     model = CAMRoutedModel(owner_adapter, ffn_ranks=2, ffn_rank=1)
     model._owner = SimpleNamespace(routed_experts=lambda layer_index: routed)

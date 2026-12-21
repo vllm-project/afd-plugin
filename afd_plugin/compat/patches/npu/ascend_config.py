@@ -18,6 +18,8 @@ from vllm_ascend.ascend_config import (
     validate_additional_config_bool,
 )
 
+from afd_plugin.compat.patches.npu.v41_dbo import uses_private_da_engram
+
 # Module-level aliases in the pinned target; later lazy imports use the factory.
 _ASCEND_CONFIG_ALIAS_MODULES = (
     "vllm_ascend.platform",
@@ -193,7 +195,16 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
-    new_config.derive_and_validate(vllm_config)
+    # ### PATCH START: keep DA rank-local tables across EngineCore revalidation
+    # EngineCore also calls this factory outside NPUPlatform normalization.
+    # Remove when Ascend respects explicit dp_shared_memory=False for async DP.
+    private_da = not is_draft and uses_private_da_engram(vllm_config)
+    try:
+        new_config.derive_and_validate(vllm_config)
+    finally:
+        if private_da:
+            vllm_config.engram_config.dp_shared_memory = False
+    # ### PATCH END: keep DA rank-local tables across EngineCore revalidation
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
