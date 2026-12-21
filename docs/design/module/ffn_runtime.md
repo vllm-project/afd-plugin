@@ -277,7 +277,7 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
-| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f`, `2a2f_graph_mtp_dp2tp1.sh` |
+| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f`, `2a2f_graph_dp2tp1.sh` with `MTP_MODEL_PATH` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
 Attention TP2 row because its adapter rejects Attention TP2.

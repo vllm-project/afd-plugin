@@ -7,9 +7,8 @@ lists what is specific to the model.
 ```text
 prefill_decode_colocation/
 ├── 2a2f_eager_dp2tp1.sh       # eager, FFN DP2/TP1, Attention DP2/TP1
-├── 2a2f_graph_dp2tp1.sh       # graph, FFN DP2/TP1, Attention DP2/TP1
-├── 2a2f_graph_dbo_dp2tp1.sh   # graph + DBO, FFN DP2/TP1, Attention DP2/TP1
-└── 2a2f_graph_mtp_dp2tp1.sh   # graph + MTP, FFN DP2/TP1, Attention DP2/TP1
+├── 2a2f_graph_dp2tp1.sh       # graph (+ MTP with MTP_MODEL_PATH), FFN DP2/TP1, Attention DP2/TP1
+└── 2a2f_graph_dbo_dp2tp1.sh   # graph + DBO, FFN DP2/TP1, Attention DP2/TP1
 ```
 
 ## Defaults
@@ -24,8 +23,8 @@ prefill_decode_colocation/
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64 |
-| `MTP_MODEL_PATH` (MTP recipe) | The MTP assistant, `google/gemma-4-26B-A4B-it-assistant` |
-| `NUM_SPECULATIVE_TOKENS` (MTP recipe) | 3 draft tokens per step; its graphs then hold 8 to 64 requests of 4 tokens (`CUDAGRAPH_CAPTURE_SIZES` 32,64,128,256) |
+| `MTP_MODEL_PATH` (graph recipe) | Unset. Set it to the MTP assistant, `google/gemma-4-26B-A4B-it-assistant`, to add MTP speculative decoding |
+| `NUM_SPECULATIVE_TOKENS` (graph recipe with MTP) | 3 draft tokens per step; the graphs then hold 8 to 64 requests of 4 tokens (`CUDAGRAPH_CAPTURE_SIZES` 32,64,128,256) |
 | Payload | BF16 (no `connector_extra_config`); the FFN runs vLLM's Triton experts |
 
 The Gemma 4 E2E cases (`afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp}-2a2f` in
@@ -39,9 +38,9 @@ the harness's batch and capture sizes.
   (4.5 GiB).
 - Validated with the FFN on the standalone service only; `FFN_LAUNCH=worker`
   is untested.
-- The MTP recipe passes `--speculative-config` to Attention only: the
-  assistant has no experts. There is no DBO + MTP recipe: in our check it was
-  slower than MTP alone.
+- With `MTP_MODEL_PATH` set, the graph recipe passes `--speculative-config`
+  to Attention only: the assistant has no experts. There is no DBO + MTP
+  option: in our check it was slower than MTP alone.
 
 ## Limitations
 

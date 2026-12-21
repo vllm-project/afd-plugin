@@ -19,7 +19,8 @@ DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash provides
 `2a2f_{eager,graph}_dp2tp1.sh`, and Gemma 4 26B-A4B provides
-`2a2f_{eager,graph,graph_dbo,graph_mtp}_dp2tp1.sh` for its text model. Each
+`2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` for its text model (the graph recipe
+adds MTP when `MTP_MODEL_PATH` is set). Each
 model README lists its exact filenames and defaults.
 
 ```text

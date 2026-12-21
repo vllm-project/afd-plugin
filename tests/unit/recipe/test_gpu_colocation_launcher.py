@@ -45,7 +45,7 @@ DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
 SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
-GEMMA4_MTP = M2N / "gemma4_26b_a4b" / STAGE / "2a2f_graph_mtp_dp2tp1.sh"
+GEMMA4_GRAPH = M2N / "gemma4_26b_a4b" / STAGE / "2a2f_graph_dp2tp1.sh"
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
@@ -67,7 +67,7 @@ def recipe_id(recipe: Path) -> str:
 def test_recipe_sets_are_found() -> None:
     assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 10
     assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
-    assert GEMMA4_MTP in GEMMA4_RECIPES and len(GEMMA4_RECIPES) == 4
+    assert GEMMA4_GRAPH in GEMMA4_RECIPES and len(GEMMA4_RECIPES) == 3
     assert len(DSV4_FLASH_RECIPES) == 2
 
 
@@ -130,25 +130,25 @@ def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -
     assert "--moe-backend" not in pod["attn.log"]
 
 
-def test_gemma4_mtp_recipe_runs_the_assistant_on_attention_only() -> None:
-    """The MTP assistant has no experts, so the FFN service gets no speculator.
-    A decode step verifies 1 + K tokens per request, which sizes the graphs:
-    64 requests of 3 tokens here."""
-    pod = {
-        log: shlex.split(command)
-        for log, command in commands(
-            GEMMA4_MTP, MTP_MODEL_PATH="/models/mtp", NUM_SPECULATIVE_TOKENS="2"
-        ).items()
-    }
-    attention = pod["attn.log"]
+def test_gemma4_graph_recipe_adds_mtp_on_attention_only() -> None:
+    """MTP_MODEL_PATH turns MTP on. The assistant has no experts, so the FFN
+    service's command does not change. A decode step verifies 1 + K tokens per
+    request, which sizes the graphs: 64 requests of 3 tokens here."""
+    without = commands(GEMMA4_GRAPH, NUM_SPECULATIVE_TOKENS="2")
+    with_mtp = commands(
+        GEMMA4_GRAPH, MTP_MODEL_PATH="/models/mtp", NUM_SPECULATIVE_TOKENS="2"
+    )
+    attention = shlex.split(with_mtp["attn.log"])
 
     assert json.loads(attention[attention.index("--speculative-config") + 1]) == {
         "method": "mtp",
         "model": "/models/mtp",
         "num_speculative_tokens": 2,
     }
-    assert "--speculative-config" not in pod["ffn.log"]
     assert attention[attention.index("--max-cudagraph-capture-size") + 1] == "192"
+    assert with_mtp["ffn.log"] == without["ffn.log"]
+    assert "--speculative-config" not in without["attn.log"]
+    assert "--max-cudagraph-capture-size 64 " in without["attn.log"]
 
 
 def test_ffn_args_reach_the_service_as_given() -> None:
