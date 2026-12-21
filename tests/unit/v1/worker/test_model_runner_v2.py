@@ -1453,26 +1453,18 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
 @pytest.mark.parametrize(
     ("speculative", "scoped"),
     [
-        ({}, True),
         ({"revision": "refs/pr/1", "target_revision": "refs/pr/1"}, True),
-        ({"architecture": "DSparkDraftModel"}, False),
-        ({"method": "mtp"}, False),
         ({"model": "another-org/DeepSeek-V4.1-Flash"}, False),
     ],
-    ids=[
-        "v41-dspark",
-        "same-pinned-revision",
-        "v4-dspark",
-        "other-method",
-        "other-checkpoint",
-    ],
+    ids=["same-pinned-revision", "other-checkpoint"],
 )
 def test_v2_load_model_loads_only_a_v41_dspark_drafter_in_its_scope(
     monkeypatch, speculative, scoped
 ):
     """Why: on Attention, the target checkpoint's own DSpark drafter must load
     with all its experts on the rank (the scope binds that load), and no other
-    speculator or checkpoint's drafter may."""
+    speculator or checkpoint's drafter may. The startup check's tests cover
+    which drafters count as the target's own."""
     gpu_dspark = pytest.importorskip(
         "afd_plugin.compat.patches.gpu_deepseek_v41_dspark"
     )

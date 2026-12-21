@@ -354,26 +354,16 @@ via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 
 ## DSV4.1 Flash CUDA qualification
 
-`tests/e2e/models/deepseek_v41_flash/test_gpu.py` runs DeepSeek-V4.1-Flash on
-six CUDA GPUs, text only (`--language-model-only`, no SWA bounded replay,
-prefix caching off, 4096 context, 8 sequences, 1024 batch budget). The native
-control runs vLLM DP6/EP6; the AFD cases run 2A4F over `DeepEPM2NAFDConnector`
-with the gate on Attention and the FFN on the standalone FFN service. Both
-paths run the MXFP4 experts on Marlin. Each case runs two rounds of 10
-concurrent arithmetic requests, then GSM8K. As for the DSV4 DeepEP M2N suite,
-the entry first runs the native control, and the AFD eager and graph cases
-compare each concurrent round with the control's over the top 20 candidates of
-every generated token: on average a case must list at least 0.84 of the
-control's candidates, with a logprob gap of at most 0.6 over the candidates
-both list. On H100, native runs share 0.87 to 0.90 of the candidates at 0.39
-to 0.45 apart, and correct AFD runs 0.86 to 0.90 at 0.37 to 0.47. With the
-FFN's routed experts of one MoE layer returning zero, every answer is still
-right, but the run shares 0.78 to 0.80 at 0.73 to 0.77 apart. To run one AFD
-case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
-output path of a finished control run; without it the case is a debug run.
-The DSpark case runs no logprob comparison; after GSM8K it reads vLLM's
-speculative-decoding counters, and every Attention engine must have kept at
-least 20% of its draft tokens:
+`tests/e2e/models/deepseek_v41_flash/test_gpu.py` runs DeepSeek-V4.1-Flash
+text-only on six CUDA GPUs (settings in `gpu_config.py`): a native DP6/EP6
+control, then 2A4F over `DeepEPM2NAFDConnector` with the gate on Attention and
+the FFN on the standalone FFN service, all with the MXFP4 experts on Marlin.
+Each case runs two rounds of 10 concurrent arithmetic requests, then GSM8K. As
+in the DSV4 DeepEP M2N suite, the AFD eager and graph cases compare every
+generated token's top-20 logprobs with the control's; the DSpark case instead
+requires every Attention engine to keep at least 20% of its draft tokens. To
+run one AFD case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`
+to a finished control run's output path; without it, the case is a debug run.
 
 | Scenario | Shape | Devices |
 | --- | --- | ---: |
@@ -390,11 +380,10 @@ export AFD_GPU_E2E_MODEL=/path/to/DeepSeek-V4.1-Flash
 python -m pytest -q -s tests/e2e/models/deepseek_v41_flash/test_gpu.py
 ```
 
-Attention keeps the Engram tables (about 190 GiB) in host memory, shared
-through `/dev/shm`: give the host or pod a memory-backed `/dev/shm` of at
-least 200 GiB. Defaults: API/AFD ports `19580`/`6467`, startup timeout `3600s`
-(override via `AFD_GPU_DSV41_E2E_API_PORT`, `AFD_GPU_DSV41_E2E_AFD_PORT`,
-`AFD_GPU_E2E_STARTUP_TIMEOUT`).
+Attention keeps the Engram tables (about 190 GiB) in host memory: give the
+host or pod a memory-backed `/dev/shm` of at least 200 GiB. Defaults: API/AFD
+ports `19580`/`6467`, startup timeout `3600s` (`AFD_GPU_DSV41_E2E_API_PORT`,
+`AFD_GPU_DSV41_E2E_AFD_PORT`, `AFD_GPU_E2E_STARTUP_TIMEOUT`).
 
 ## DSV4 Flash DSpark core cases (local A3)
 

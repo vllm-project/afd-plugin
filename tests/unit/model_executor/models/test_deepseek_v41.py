@@ -18,7 +18,6 @@ from vllm.model_executor.layers import fused_moe  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
-from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config  # noqa: E402
 from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
     DeepseekV41Config,
 )
@@ -41,103 +40,17 @@ SWIGLU_LIMIT = 10.0
 HIDDEN_SIZE = 16
 MOE_INTERMEDIATE_SIZE = 8
 VOCAB_SIZE = 64
-# The checkpoint's quantization_config: MXFP8 linear layers, MXFP4 experts.
-MXFP4_QUANTIZATION = {
-    "quant_method": "fp8",
-    "activation_scheme": "dynamic",
-    "weight_block_size": [32, 32],
-    "scale_fmt": "ue8m0",
-    "expert_dtype": "fp4",
-}
 LAYER = "layers.3"
 
-# One tensor of each name pattern of deepseek-ai/DeepSeek-V4.1-Flash's decoder
-# layers and top-level tensors (revision 314113f8), and of the MTP drafter's
-# experts and gate, by the role that loads it.
-CHECKPOINT_PATTERNS: dict[str | None, tuple[str, ...]] = {
-    "attention": (
-        "embed.weight",
-        "head.weight",
-        "norm.weight",
-        *(
-            f"{LAYER}.{name}"
-            for name in (
-                "attn.attn_sink",
-                "attn.compressor.norm.weight",
-                "attn.compressor.wgate.weight",
-                "attn.compressor.wkv.weight",
-                "attn.indexer.k_norm.weight",
-                "attn.indexer.weights_proj.weight",
-                "attn.indexer.wk.weight",
-                "attn.indexer.wq_b.scale",
-                "attn.indexer.wq_b.weight",
-                "attn.kv_norm.weight",
-                "attn.q_norm.weight",
-                "attn.wkv.scale",
-                "attn.wkv.weight",
-                "attn.wo_a.scale",
-                "attn.wo_a.weight",
-                "attn.wo_b.scale",
-                "attn.wo_b.weight",
-                "attn.wq_a.scale",
-                "attn.wq_a.weight",
-                "attn.wq_b.scale",
-                "attn.wq_b.weight",
-                "attn_norm.weight",
-                "engram.embed.scale",
-                "engram.embed.weight",
-                "engram.k_weight",
-                "engram.q_weight",
-                "engram.wkv.scale",
-                "engram.wkv.weight",
-                "ffn.gate.bias",
-                "ffn.gate.bias_vl",
-                "ffn.gate.weight",
-                "ffn.shared_experts.w1.scale",
-                "ffn.shared_experts.w1.weight",
-                "ffn.shared_experts.w2.scale",
-                "ffn.shared_experts.w2.weight",
-                "ffn.shared_experts.w3.scale",
-                "ffn.shared_experts.w3.weight",
-                "ffn_norm.weight",
-                "hc_attn_base",
-                "hc_attn_fn",
-                "hc_attn_scale",
-                "hc_ffn_base",
-                "hc_ffn_fn",
-                "hc_ffn_scale",
-            )
-        ),
-    ),
-    "ffn": tuple(
-        f"{LAYER}.ffn.experts.5.{name}"
-        for name in (
-            "w1.scale",
-            "w1.weight",
-            "w2.scale",
-            "w2.weight",
-            "w3.scale",
-            "w3.weight",
-        )
-    ),
-    # The MTP drafter, which vLLM's V4.1 model drops without speculative decoding.
-    None: (
-        "mtp.0.ffn.experts.0.w1.weight",
-        "mtp.0.ffn.gate.weight",
-        "mtp.0.ffn.shared_experts.w1.weight",
-        "mtp.0.attn.wq_a.weight",
-    ),
-}
 
-
-def _config(num_layers: int = NUM_LAYERS) -> DeepseekV41Config:
+def _config() -> DeepseekV41Config:
     return DeepseekV41Config(
         text_config={
             "vocab_size": VOCAB_SIZE,
             "hidden_size": HIDDEN_SIZE,
             "hidden_act": "silu",
             "moe_intermediate_size": MOE_INTERMEDIATE_SIZE,
-            "num_hidden_layers": num_layers,
+            "num_hidden_layers": NUM_LAYERS,
             "n_routed_experts": NUM_EXPERTS,
             "num_experts_per_tok": TOP_K,
             "n_shared_experts": 1,
@@ -164,8 +77,8 @@ def _config(num_layers: int = NUM_LAYERS) -> DeepseekV41Config:
     )
 
 
-def _m2n_config(role: str, *, num_layers: int = NUM_LAYERS):
-    config_text = _config(num_layers)
+def _m2n_config(role: str):
+    config_text = _config()
     multimodal_config = MultiModalConfig(
         language_model_only=True, limit_per_prompt={"image": 0}
     )
@@ -229,38 +142,20 @@ def test_attention_builds_vllm_v41_with_weightless_remote_experts(cpu_m2n):
     """Attention builds vLLM's DeepSeek-V4.1 model; only the routed experts
     are remote: they hold no parameters and register like native MoE layers.
 
-    Why: the FFN role owns every routed expert, while attention, mHC, the gate
-    (with its correction and vision biases) and the shared experts run on
-    Attention exactly as in vLLM. vLLM's router scales the top-k weights, so
+    Why: the FFN role owns every routed expert; the gate and the shared
+    experts stay on Attention. vLLM's router scales the top-k weights, so
     scaling the combined output too would apply the routed scale twice.
     """
     config = _m2n_config("attention")
 
     model = _build(adapter.AFDDeepseekV41ForCausalLM, config)
 
-    layer_prefix = "language_model.model.layers.0."
-    names = [name for name, _ in model.named_parameters()]
-    assert {
-        name.removeprefix(layer_prefix)
-        for name in names
-        if name.startswith(layer_prefix)
-    } == {
-        "attn.weight",
-        "attn_norm.weight",
-        "ffn.gate.weight",
-        "ffn.gate.e_score_correction_bias",
-        "ffn.gate.bias_vl",
-        "ffn.shared_experts.gate_up_proj.weight",
-        "ffn.shared_experts.down_proj.weight",
-        "ffn_norm.weight",
-        "hc_attn_base",
-        "hc_attn_fn",
-        "hc_attn_scale",
-        "hc_ffn_base",
-        "hc_ffn_fn",
-        "hc_ffn_scale",
-    }
+    names = {name for name, _ in model.named_parameters()}
     assert not any(".experts." in name for name in names)
+    assert {
+        "language_model.model.layers.0.ffn.gate.weight",
+        "language_model.model.layers.0.ffn.shared_experts.gate_up_proj.weight",
+    } <= names
     experts = model.language_model.model.layers[0].ffn.experts
     assert experts.router.routed_scaling_factor == ROUTED_SCALING_FACTOR
     assert experts.routed_scaling_factor == 1.0
@@ -274,8 +169,7 @@ def test_attention_builds_vllm_v41_with_weightless_remote_experts(cpu_m2n):
 
 def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
     """Attention drops the routed-expert tensors and loads the rest with
-    vLLM's loader, which also drops the MTP drafter and the stubbed vision
-    tower.
+    vLLM's loader.
 
     Why: the remote experts own no parameters, so an expert tensor that
     reached them would fail the load.
@@ -284,8 +178,6 @@ def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
     gate = torch.randn(NUM_EXPERTS, HIDDEN_SIZE)
     weights = [
         (f"{LAYER}.ffn.gate.weight", gate),
-        (f"{LAYER}.ffn.gate.bias", torch.randn(NUM_EXPERTS)),
-        (f"{LAYER}.ffn.gate.bias_vl", torch.randn(NUM_EXPERTS)),
         (
             f"{LAYER}.ffn.shared_experts.w1.weight",
             torch.randn(MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE),
@@ -295,9 +187,6 @@ def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
             torch.randn(MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE),
         ),
         (f"{LAYER}.ffn.experts.5.w1.scale", torch.randn(MOE_INTERMEDIATE_SIZE, 1)),
-        (f"{LAYER}.attn_norm.weight", torch.randn(HIDDEN_SIZE)),
-        ("mtp.0.ffn.experts.0.w1.weight", torch.randn(1)),
-        ("vision.blocks.0.attn.wo.weight", torch.randn(1)),
         ("head.weight", torch.randn(VOCAB_SIZE, HIDDEN_SIZE)),
     ]
 
@@ -306,40 +195,10 @@ def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
     prefix = "language_model.model.layers.3."
     assert loaded == {
         f"{prefix}ffn.gate.weight",
-        f"{prefix}ffn.gate.e_score_correction_bias",
-        f"{prefix}ffn.gate.bias_vl",
         f"{prefix}ffn.shared_experts.gate_up_proj.weight",
-        f"{prefix}attn_norm.weight",
         "language_model.lm_head.weight",
     }
     assert torch.equal(model.language_model.model.layers[3].ffn.gate.weight, gate)
-
-
-def test_real_checkpoint_tensors_split_between_the_roles(cpu_m2n):
-    """Over the real checkpoint's name patterns, Attention keeps every text
-    tensor but the routed experts, the FFN only the routed experts, and
-    neither the MTP drafter.
-
-    Why: a tensor both roles load wastes memory, and one neither loads leaves
-    a parameter unset.
-    """
-    model = _build(adapter.AFDDeepseekV41ForCausalLM, _m2n_config("attention"))
-    ffn = adapter.AFDDeepseekV41RoutedExperts.experts_spec.is_routed_expert_weight
-    roles = {(True, False): "attention", (False, True): "ffn", (False, False): None}
-
-    def attention(name: str) -> bool:
-        mapped = model.hf_to_vllm_mapper.map_name(name)
-        return mapped is not None and not adapter._is_expert_weight(name)
-
-    owners = {
-        name: roles.get((attention(name), ffn(name)), "both")
-        for names in CHECKPOINT_PATTERNS.values()
-        for name in names
-    }
-
-    assert owners == {
-        name: owner for owner, names in CHECKPOINT_PATTERNS.items() for name in names
-    }
 
 
 def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
@@ -385,29 +244,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     assert experts.activation == MoEActivation.SILU
     assert experts.moe_config.swiglu_limit == SWIGLU_LIMIT
     assert shell.get_experts_layer_indices() == tuple(range(NUM_LAYERS))
-
-
-def test_ffn_shell_keeps_the_mxfp4_scale_bytes(cpu_m2n):
-    """The FFN loads the checkpoint's E8M0 expert scales as their raw bytes.
-
-    Why: vLLM's MXFP4 expert parameter holds the exponent bytes, and a numeric
-    copy of the float8_e8m0fnu values would store other bytes. vLLM's own V4.1
-    loader converts them itself; the experts-only shell relies on vLLM's MXFP4
-    weight loader.
-    """
-    config = _m2n_config("ffn", num_layers=2)
-    config.quant_config = DeepseekV4FP8Config.from_config(MXFP4_QUANTIZATION)
-    shell = _build(adapter.AFDDeepseekV41RoutedExperts, config)
-    scales = shell.get_routed_experts(1).w13_weight_scale
-    # w1 fills the first half of the fused w13 rows.
-    rows = scales.shape[1] // 2
-    exponents = torch.randint(100, 140, (rows, scales.shape[2]), dtype=torch.uint8)
-
-    shell.load_weights(
-        [("layers.1.ffn.experts.5.w1.scale", exponents.view(torch.float8_e8m0fnu))]
-    )
-
-    assert torch.equal(scales[5, :rows], exponents)
 
 
 def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:

@@ -31,15 +31,11 @@ DSV41_GPU_MAX_NUM_SEQS = 8
 DSV41_GPU_MAX_BATCHED_TOKENS = 1024
 DSV41_GPU_CONCURRENT_ROUNDS = 2
 DSV41_GPU_ANSWER_REPETITIONS = 8
-# The native control records the top candidates of every token it generates,
-# and the AFD eager and graph cases compare theirs with them: the smallest
-# share of the control's candidates that a case must list too, and the largest
-# mean logprob gap over the shared ones. Set on H100 from three native runs and
-# four AFD runs (eager and graph, twice each): native against native shares 0.87
-# to 0.90 at 0.39 to 0.45 apart, AFD against native 0.86 to 0.90 at 0.37 to
-# 0.47. With the FFN's routed experts of one MoE layer returning zero, every
-# answer is still right, but the run shares 0.78 to 0.80 at 0.73 to 0.77 apart;
-# 0.9 of one layer's output stays within the noise.
+# The AFD eager and graph cases compare every generated token's top candidates
+# with the native control's: the smallest share of the control's candidates a
+# case must list too, and the largest mean logprob gap over the shared ones.
+# Set on H100 between correct runs (0.86 to 0.90 shared, 0.37 to 0.47 apart)
+# and a run with one MoE layer's routed experts zeroed (0.78 to 0.80, 0.73 to 0.77).
 DSV41_GPU_TOP_LOGPROBS = 20
 DSV41_GPU_CANDIDATE_OVERLAP = 0.84
 DSV41_GPU_LOGPROB_TOLERANCE = 0.6
@@ -60,27 +56,13 @@ DSV41_GPU_DSPARK_ARGS = (
 DSV41_GPU_DSPARK_MIN_ACCEPTANCE = 0.2
 
 # (native, full-decode graph, Attention or native ranks, FFN ranks).
+_AFD_RANKS = (DSV41_GPU_ATTENTION_RANKS, DSV41_GPU_FFN_RANKS)
 DSV41_GPU_SCENARIO_SETTINGS = MappingProxyType(
     {
         DSV41_GPU_NATIVE_SCENARIO: (True, False, DSV41_GPU_DEVICE_COUNT, 0),
-        DSV41_GPU_EAGER_SCENARIO: (
-            False,
-            False,
-            DSV41_GPU_ATTENTION_RANKS,
-            DSV41_GPU_FFN_RANKS,
-        ),
-        DSV41_GPU_GRAPH_SCENARIO: (
-            False,
-            True,
-            DSV41_GPU_ATTENTION_RANKS,
-            DSV41_GPU_FFN_RANKS,
-        ),
-        DSV41_GPU_DSPARK_SCENARIO: (
-            False,
-            True,
-            DSV41_GPU_ATTENTION_RANKS,
-            DSV41_GPU_FFN_RANKS,
-        ),
+        DSV41_GPU_EAGER_SCENARIO: (False, False, *_AFD_RANKS),
+        DSV41_GPU_GRAPH_SCENARIO: (False, True, *_AFD_RANKS),
+        DSV41_GPU_DSPARK_SCENARIO: (False, True, *_AFD_RANKS),
     }
 )
 DSV41_GPU_SCENARIOS = tuple(DSV41_GPU_SCENARIO_SETTINGS)
