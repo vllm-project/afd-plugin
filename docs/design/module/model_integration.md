@@ -232,7 +232,8 @@ connector, Qwen3 MoE, DeepSeek V2, DeepSeek V4.1 and Gemma 4 select their
 internal FFN-only shell alias (`AFDQwen3MoeRoutedExperts` /
 `AFDDeepseekV2RoutedExperts` / `AFDDeepseekV41RoutedExperts` /
 `AFDGemma4RoutedExperts`, backed by `AFDFFNExpertsModel`) instead of the
-CausalLM wrapper.
+CausalLM wrapper, also when the configuration names the wrapper's alias
+(such as `AFDDeepseekV41ForCausalLM`).
 
 The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
 V2-derived implementation. DeepSeek V4, DeepSeek V4.1, Qwen3 MoE,

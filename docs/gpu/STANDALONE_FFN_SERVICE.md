@@ -12,8 +12,8 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
-| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, or DeepSeek-V4.1 with its MXFP4 experts on `--moe-backend marlin`; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel: FP8 block-128 when every layer takes block-FP8 input, else BF16 (so V4.1's MXFP4 experts receive BF16 rows) | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding (V4.1's DSpark runs on Attention alone) |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |

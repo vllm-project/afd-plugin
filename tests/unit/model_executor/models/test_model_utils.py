@@ -200,14 +200,18 @@ def test_model_config_rewrites_architecture_in_private_copy(
     [False, True],
     ids=["full-model", "routed-experts-shell"],
 )
+@pytest.mark.parametrize("prefix", ["", "AFD"], ids=["native", "afd-alias"])
 def test_routed_connector_selects_the_ffn_only_shell(
     model_utils,
     architecture,
     full_architecture,
     routed_architecture,
     routed_experts_connector,
+    prefix,
 ):
-    hf_config = SimpleNamespace(architectures=[architecture])
+    # The AFD alias names the Attention wrapper; an FFN must not load it.
+    given = f"{prefix}{architecture}"
+    hf_config = SimpleNamespace(architectures=[given])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
     mapped = model_utils.get_afd_model_config(
@@ -218,6 +222,23 @@ def test_routed_connector_selects_the_ffn_only_shell(
 
     expected = routed_architecture if routed_experts_connector else full_architecture
     assert mapped.hf_config.architectures == [expected]
+    assert hf_config.architectures == [given]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"],
+    ids=["native", "afd-alias"],
+)
+def test_npu_keeps_the_role_aware_model_for_routed_experts(model_utils, architecture):
+    hf_config = SimpleNamespace(architectures=[architecture])
+    original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+
+    mapped = model_utils.get_afd_model_config(
+        original, device_type="npu", routed_experts_connector=True
+    )
+
+    assert mapped.hf_config.architectures == ["AFDDeepseekV41ForCausalLM"]
     assert hf_config.architectures == [architecture]
 
 

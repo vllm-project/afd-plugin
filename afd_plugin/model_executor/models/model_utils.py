@@ -93,7 +93,7 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
-        # Check the AFD alias too; it skips the registration lookup below.
+        # Check the AFD alias too; below, only a routed-experts FFN maps it.
         if (
             model_arch.removeprefix("AFD") in _QWEN3_5_MODEL_REGISTRATIONS
             and device_type != "cuda"
@@ -102,7 +102,14 @@ def get_afd_model_config(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
                 f"got device_type={device_type!r}",
             )
-        if model_arch in _MODEL_REGISTRATIONS:
+        # The AFD alias names the Attention wrapper, which holds no experts, so
+        # a CUDA routed-experts FFN takes the FFN-only shell for it too.
+        routed_architecture = (
+            _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(model_arch.removeprefix("AFD"))
+            if routed_experts_connector and device_type == "cuda"
+            else None
+        )
+        if model_arch in _MODEL_REGISTRATIONS or routed_architecture is not None:
             if model_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
             # deepcopy preserves aliasing within the copied object graph, so
@@ -110,11 +117,6 @@ def get_afd_model_config(
             # automatically. vLLM Ascend uses that identity to distinguish
             # text models from multimodal models.
             afd_model_config = deepcopy(model_config)
-            routed_architecture = (
-                _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(model_arch)
-                if routed_experts_connector and device_type == "cuda"
-                else None
-            )
             afd_model_config.hf_config.architectures = [
                 routed_architecture or f"AFD{model_arch}"
             ]
