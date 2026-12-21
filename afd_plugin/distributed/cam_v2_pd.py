@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig
 from afd_plugin.config_utils import (
+    cam_dynamic_quant,
     coerce_extra_positive_int,
     coerce_optional_extra_positive_int,
 )
@@ -25,6 +26,8 @@ CAM_V2_SOURCE_BUCKETS: Final = (4, 8, 16)
 CAM_V2_MAX_ROLE_SOURCES: Final = CAM_V2_SOURCE_BUCKETS[-1]
 CAM_V2_LAYOUT_SHIFT: Final = 8
 CAM_V2_MAX_FFN_RANKS: Final = 16
+_V41_TEXT_MODEL_TYPES: Final = ("deepseek_v41", "deepseek_v41_text")
+_V41_PA_EARLY_EOS_DP_SIZE: Final = 4
 
 
 def cam_v2_source_slots(attention_ranks: int, ffn_ranks: int) -> int:
@@ -70,6 +73,17 @@ def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
     return (
         afd_config.connector == AFD_ASYNC_CONNECTOR
         and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
+    )
+
+
+def uses_shared_pa_engram(config: VllmConfig) -> bool:
+    """Shared host tables avoid an Engram gather across asynchronous DPs."""
+    engram = config.engram_config
+    return (
+        engram is not None
+        and engram.cpu_offload
+        and engram.dp_shared_memory
+        and not engram.embedding_across_dp
     )
 
 
@@ -132,12 +146,34 @@ def cam_v2_pd_placement(
     pa_ranks, da_ranks = pa_mask.bit_count(), da_mask.bit_count()
     cam_v2_source_slots(max(pa_ranks, da_ranks), ffn)
     parallel = vllm_config.parallel_config
+    pcp = parallel.prefill_context_parallel_size
     if (
-        parallel.pipeline_parallel_size,
-        parallel.prefill_context_parallel_size,
-        parallel.decode_context_parallel_size,
-    ) != (1, 1, 1):
-        raise ValueError("CAM V2 PD requires PP, PCP, and DCP size 1")
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise ValueError("CAM V2 PD requires PP and DCP size 1")
+    if pcp != 1 and not (
+        role == "pa"
+        and mode == "pa"
+        and width == pcp
+        and parallel.tensor_parallel_size == 1
+        and vllm_config.model_config.hf_text_config.model_type in _V41_TEXT_MODEL_TYPES
+        and vllm_config.model_config.enforce_eager
+        and vllm_config.speculative_config is None
+        and cam_dynamic_quant(extra) == 0
+    ):
+        raise ValueError(
+            "CAM V2 PCP requires eager V4.1 PA-only, TP1, dynamicQuant=0, "
+            "attn_ranks_per_dp=PCP and no speculative decoding"
+        )
+    # Both peers must support the PA session's drain protocol before joining.
+    if (
+        mode == "pa"
+        and role in ("pa", "shared_ffn")
+        and afd_config.ffn_compute_backend != "native"
+        and vllm_config.model_config.hf_text_config.model_type in _V41_TEXT_MODEL_TYPES
+    ):
+        raise ValueError("CAM V2 V4.1 PA requires native FFN on both services")
     if role == "shared_ffn":
         expected_role, dp, tp, placement = (
             "ffn",
@@ -149,7 +185,7 @@ def cam_v2_pd_placement(
         expected_role, dp, tp, placement = (
             "attention",
             pa_ranks // width,
-            width,
+            width // pcp,
             CamV2PDPlacement(role, 0, pa_ranks),
         )
     else:
@@ -168,5 +204,30 @@ def cam_v2_pd_placement(
     ) != (expected_role, dp, tp):
         raise ValueError(
             f"CAM V2 PD {role} requires role={expected_role}, DP={dp}, TP={tp}"
+        )
+    v41_multi_dp_only = (
+        role == "pa"
+        and mode == "pa"
+        and dp > 1
+        and pcp == width == 1
+        and vllm_config.model_config.hf_text_config.model_type in _V41_TEXT_MODEL_TYPES
+    )
+    # Lift this restriction once staggered requests no longer stop early.
+    if v41_multi_dp_only and dp == _V41_PA_EARLY_EOS_DP_SIZE:
+        raise ValueError(
+            "CAM V2 V4.1 PA DP4/PCP1 can produce premature EOS even with DBO "
+            "disabled. Use DP2/PCP2 with attn_ranks_per_dp=2."
+        )
+    # Even with PCP1 and DBO off, co-located DPs can form an Engram group.
+    # Private tables gather hashes using metadata absent from async forwards.
+    needs_shared_engram = pcp > 1 or (
+        v41_multi_dp_only
+        and vllm_config.speculative_config is None
+        and cam_dynamic_quant(extra) == 0
+    )
+    if needs_shared_engram and not uses_shared_pa_engram(vllm_config):
+        raise ValueError(
+            "CAM V2 V4.1 PA replay requires shared Engram with cpu_offload=true, "
+            "dp_shared_memory=true and embedding_across_dp=false"
         )
     return placement

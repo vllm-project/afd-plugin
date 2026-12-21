@@ -241,6 +241,32 @@ def test_a5_eager_source_rows_per_attention_rank(
         fail_if_unsupported_npu_afd_features(config)
 
 
+@pytest.mark.parametrize(
+    "batch,allowed", [(32_768, True), (32_770, False), (65_536, False)]
+)
+def test_a5_pa_pcp_members_do_not_increase_the_source_limit(a5_bf16, batch, allowed):
+    config = _config_with(
+        role="attention",
+        data_parallel_size=2,
+        prefill_context_parallel_size=2,
+        num_attention_ranks=4,
+        num_ffn_ranks=4,
+        max_num_batched_tokens=batch,
+        model={"dtype": a5_bf16},
+        extra_config=dict(
+            dynamicQuant=0,
+            cam_v2_pd_role="pa",
+            attention_topology="pa",
+            attn_ranks_per_dp=2,
+        ),
+        **ASYNC_CAM,
+    )
+    config.model_config.hf_config.architectures = ["DeepseekV41ForCausalLM"]
+    config.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    with nullcontext() if allowed else pytest.raises(RuntimeError, match="32768"):
+        fail_if_unsupported_npu_afd_features(config)
+
+
 TWO_UBATCH_DBO = dict(
     enable_dbo=True, use_ubatching=True, num_ubatches=2, ubatch_size=4
 )

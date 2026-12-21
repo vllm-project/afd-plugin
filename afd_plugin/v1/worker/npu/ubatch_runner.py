@@ -367,6 +367,14 @@ class NPUUBatchRunner(UBatchRunner):
                     ctx.additional_kwargs["afd_v41_decode_stage"] = graphs
         return contexts
 
+    def _begin_ubatch_execution(
+        self, model, model_inputs, ubatch_state, for_capture
+    ) -> Callable[[], Any]:
+        """Keep ordinary NPU execution and graph capture on the upstream runner."""
+        return super().begin_capturable_run(
+            model, model_inputs, ubatch_state, for_capture
+        )
+
     # Native graph capture calls begin_capturable_run directly, bypassing run.
     # Scope NPU aliases until the native finish/abort joins its own threads.
     # Signature matches vllm/v1/worker/gpu/ubatch_utils.py::
@@ -414,7 +422,7 @@ class NPUUBatchRunner(UBatchRunner):
             ):
                 return model(**inputs)
 
-        # Native prepare, threads, handoff and merge remain upstream. Restore the
+        # Scope both native execution and the V4.1 PA eager stage threads. Restore the
         # parent context even if a child fails before native begin returns finish.
         stack = ExitStack()
         stack.enter_context(
@@ -431,7 +439,7 @@ class NPUUBatchRunner(UBatchRunner):
                 setattr, torch.cuda, "current_blas_handle", original_blas_handle
             )
         try:
-            native_finish = super().begin_capturable_run(
+            native_finish = self._begin_ubatch_execution(
                 forward, model_inputs, ubatch_state, for_capture
             )
         except BaseException:

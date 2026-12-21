@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""V4.1 PA replay and sampling contracts. Only CPU tensors are used."""
+
+from types import SimpleNamespace
+
+import pytest
+
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+pytest.importorskip("vllm_ascend")
+
+from afd_plugin.model_executor.models.npu import v41_pa_state as state  # noqa: E402
+from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa  # noqa: E402
+
+
+@pytest.fixture
+def replay():
+    class HostReplay(state.AFDDeepseekV41ReplayState):
+        # Stop at the boundary where Ascend would launch the gather kernel.
+        def _prepare_compact_replay(self, inputs, plan):
+            self.layers.num_padded_rows = plan.num_tokens
+
+    value = object.__new__(HostReplay)
+    value.layers = SimpleNamespace(window=4)
+    value.slots = ()
+    value.keeps_rows = np.array([False, True, False, False, False])
+    return value
+
+
+def test_suffix_uses_request_slots_and_keeps_short_or_cached_rows(replay):
+    # Slot 4 spans two stages with a 12-token computed prefix.
+    batch = SimpleNamespace(
+        num_reqs=4,
+        idx_mapping_np=np.array([4, 1, 3, 0]),
+        seq_lens_np=np.array([20, 16, 13, 30]),
+        num_scheduled_tokens=np.array([8, 8, 4, 1]),
+        is_prefilling_np=np.array([True, True, True, False]),
+    )
+    assert replay.stage_replay_starts(batch).tolist() == [0, 0, 0, 0, 16]
+
+
+@pytest.mark.parametrize(
+    "group_end, local_end, skipped, valid",
+    [(16, 16, True, 0), (18, 16, False, 0), (20, 20, False, 2)],
+)
+def test_only_a_globally_empty_pcp_tail_can_skip(
+    replay, group_end, local_end, skipped, valid
+):
+    def batch(end, width):
+        return SimpleNamespace(
+            is_dummy=False,
+            num_reqs=1,
+            idx_mapping_np=np.array([4]),
+            seq_lens_np=np.array([end]),
+            query_start_loc_np=np.array([0, width]),
+            num_tokens_after_padding=width,
+        )
+
+    replay.parent_starts = np.array([0, 0, 0, 0, 16])
+    inputs = SimpleNamespace(
+        batch=batch(local_end, 2),
+        pcp_context=SimpleNamespace(global_batch=batch(group_end, 4)),
+    )
+    replay.prepare(inputs, state.CUDAGraphMode.NONE)
+    assert replay.empty_tail is skipped
+    assert replay.num_actual_tokens == valid
+    assert replay.num_tokens == (0 if skipped else 2)
+    assert replay.layers.num_padded_rows == (None if skipped else 2)
+
+
+@pytest.fixture
+def prepared_stages(monkeypatch):
+    # Four rows per stage. Rank 0 owns 0,3 and rank 1 owns 1,2.
+    def split(*_):
+        return SimpleNamespace(
+            num_reqs=1,
+            seq_lens_np=np.array([4]),
+            num_scheduled_tokens=np.array([4]),
+            prefill_len_np=np.array([8]),
+        )
+
+    parts = [pa.UBatchSlice(slice(0, 1), slice(i, i + 4)) for i in (0, 4)]
+    native = SimpleNamespace(
+        create_ubatch_slices=lambda *_: parts,
+        _slice_input_batch=split,
+        UBatchState=pa.ubatch_utils.UBatchState,
+    )
+    monkeypatch.setattr(pa, "ubatch_utils", native)
+    monkeypatch.setattr(pa, "build_attn_state", lambda *_: None)
+    parent = SimpleNamespace(global_batch=None, build_attention_context=lambda *_: None)
+    local = SimpleNamespace(num_tokens=2, num_tokens_after_padding=2, is_padding=False)
+    pcp = SimpleNamespace(
+        partition_batch=lambda *_: local,
+        prepare_attn=lambda *_: ((), ()),
+        _local_gather_idx=torch.tensor([0, 3]),
+        _hidden_restore_idx=torch.tensor([0, 2, 3, 1]),
+    )
+    actions = []
+    layers = SimpleNamespace(write_batch_kv=lambda *_: actions.append("KV"))
+    model = SimpleNamespace(
+        decoder_replay_layer_name="tail",
+        decoder_replay_start=21,
+        end_layer=40,
+        aux_hidden_state_layers=(),
+    )
+
+    class HostRunner(pa.DeepseekV41UBatchRunner):
+        def _make_forward_contexts(self, *args):
+            return [
+                SimpleNamespace(additional_kwargs={}, no_compile_layers={})
+                for _ in parts
+            ]
+
+    runner = object.__new__(HostRunner)
+    runner.model_state = SimpleNamespace(
+        pcp_manager=parent,
+        decoder_replay_state=None,
+        model=SimpleNamespace(language_model=SimpleNamespace(model=model)),
+    )
+    runner.num_ubatches = 2
+    runner.stages = [
+        SimpleNamespace(
+            pcp_manager=pcp,
+            prepare_attn=lambda *_: {},
+            decoder_replay_state=SimpleNamespace(empty_tail=empty, layers=layers),
+        )
+        for empty in (True, False)
+    ]
+    runner.ubatch_query_start_loc = runner.ubatch_seq_lens = (None, None)
+    runner.vllm_config = None
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    runner.stage_attn_groups = ((), ())
+    runner.layer_maps = ({"tail": "normal"}, {"tail": "normal"})
+    batch = runner.prepare(
+        SimpleNamespace(is_dummy=False),
+        (),
+        None,
+        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE),
+    )
+    return batch.forward_contexts, runner.sampling_restore, actions
+
+
+def test_empty_stage_writes_kv_and_hands_off_each_remaining_layer(
+    prepared_stages, monkeypatch
+):
+    (first, second), _, actions = prepared_stages
+    monkeypatch.setattr(
+        pa, "dbo_maybe_run_recv_hook", lambda: actions.append("receive")
+    )
+    monkeypatch.setattr(pa, "dbo_yield", lambda: actions.append("yield"))
+    hidden = torch.ones(2, 4)
+    out, mix = first.no_compile_layers["tail"](hidden, hidden, None, None)
+    assert actions == ["KV"] + ["receive", "yield"] * 19
+    assert not out.any() and not mix.any()
+    assert second.no_compile_layers["tail"] == "normal"
+
+
+def test_pcp_sampling_recovers_global_order_across_both_stages(prepared_stages):
+    _, restore, _ = prepared_stages
+    rank_major = torch.tensor([0, 3, 4, 7, 1, 2, 5, 6])
+    assert rank_major[restore].tolist() == list(range(8))

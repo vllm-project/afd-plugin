@@ -8,18 +8,22 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import torch
 
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
-from afd_plugin.model_executor.ffn.npu.expert_weights import expert_weight_bundle
-from afd_plugin.model_executor.models._weight_utils import (
+torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+
+from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo  # noqa: E402
+from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
+    expert_weight_bundle,
+)
+from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     ATTENTION_ROLE,
     BOTH_ROLES,
     FFN_ROLE,
     filter_role_weights,
     layer_weight_path,
 )
-from tests.unit.fakes.async_ffn import load_host_module
+from tests.unit.fakes.async_ffn import load_host_module  # noqa: E402
 
 
 @pytest.fixture
@@ -344,6 +348,8 @@ def test_native_vision_and_hash_routes_are_forwarded_once(
 
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomputed):
+    from vllm.forward_context import override_forward_context
+
     from afd_plugin.connectors.npu.async_cam_runtime import (
         async_cam_dbo,
         async_cam_layout,
@@ -367,7 +373,10 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
 
     def prepare(h, w, i, unused, **kwargs):
         assert h is x and w is weights and i is ids
-        return SimpleNamespace(hidden_states=h, topk_weights=w, topk_ids=i, layout=None)
+        layout = async_cam_layout.CAMDispatchLayout(
+            3, 3, slice(0, 3), False, False, 0, 1
+        )
+        return async_cam_layout.CAMDispatchPayload(h, w, i, None, layout)
 
     def send(connector, h, context, **kwargs):
         calls.append(("send", kwargs))
@@ -384,11 +393,6 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
 
     monkeypatch.setattr(remote, "_cam_gate_topk", route)
     monkeypatch.setattr(
-        remote,
-        "_current_afd_metadata",
-        lambda: SimpleNamespace(stage_idx=0, connector=object()),
-    )
-    monkeypatch.setattr(
         remote, "maybe_apply_dbo_yield", lambda *a, **kw: calls.append(("yield", None))
     )
     monkeypatch.setattr(async_cam_layout, "prepare_cam_dispatch_payload", prepare)
@@ -396,13 +400,19 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
         async_cam_layout, "restore_cam_dispatch_output", lambda output, layout: output
     )
     monkeypatch.setattr(async_cam_dbo, "send_async_cam_remote_call", send)
-    output = obj.forward(
-        x,
-        x,
-        attention_gate=object(),
-        shared_experts=shared,
-        attention_routing=(weights, ids) if precomputed else None,
-    )
+    metadata = SimpleNamespace(stage_idx=0, connector=object())
+    extra = {"afd_metadata": metadata, "afd_valid_rows": 0}
+    with override_forward_context(SimpleNamespace(additional_kwargs=extra)):
+        output = obj.forward(
+            x,
+            x,
+            attention_gate=object(),
+            shared_experts=shared,
+            attention_routing=(weights, ids) if precomputed else None,
+        )
+    layout = calls[0][1]["dispatch_layout"]
+    assert layout.local_tokens == 3
+    assert layout.valid_local_tokens == (0 if precomputed else 3)
     assert len(gate_calls) == (0 if precomputed else 1)
     assert [name for name, _ in calls] == ["send", "shared", "yield", "receive"]
     assert calls[0][1]["topk_weights"] is weights

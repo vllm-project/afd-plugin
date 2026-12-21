@@ -708,7 +708,15 @@ class CamV2ComputeBackend:
             )
         self._fixed_capacity_ffn = isinstance(session, CamV2A5PDSession)
         if not isinstance(model, AFDDeepseekV4ForCausalLM):
-            raise ValueError("MXFP4 requires the DeepSeek-V4 FFN model adapter")
+            # Keep V4 workers independent of the V4.1 Engram imports.
+            from afd_plugin.model_executor.models.npu.deepseek_v41 import (
+                AFDDeepseekV41ForCausalLM,
+            )
+
+            if not self._fixed_capacity_ffn or not isinstance(
+                model, AFDDeepseekV41ForCausalLM
+            ):
+                raise ValueError("MXFP4 requires a DeepSeek V4 or CAM V2 V4.1 adapter")
         load_afd_async_ffn_extension()
         layers_by_id = model.get_mxfp_expert_layers()
         if tuple(sorted(layers_by_id)) != tuple(layer_ids):
