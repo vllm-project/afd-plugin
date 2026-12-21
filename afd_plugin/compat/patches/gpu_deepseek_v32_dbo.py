@@ -22,6 +22,10 @@ resolves by ``dbo_current_ubatch_id()``; micro-batch 0, and every step that
 does not micro-batch, keeps the native objects. Native forward code is not
 copied.
 
+With HiSparse the index groups own the layers' host-backed KV caches and
+cannot be copied. The native buffer and groups are kept, and each micro-batch
+uses its own rows of them (``gpu_hisparse_dbo``).
+
 Removal tracking: no upstream issue yet. Remove when the pinned vLLM keeps
 per-micro-batch sparse-index state.
 """
@@ -44,6 +48,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner, UBatchState
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from afd_plugin.compat.patches.gpu_hisparse_dbo import (
+    install_hisparse_ubatch_state,
+    ubatch_rows,
+)
+
 TOPK_INDICES_ATTRIBUTE = "topk_indices_buffer"
 # Sparse MLA impls keep the buffer privately behind a native
 # ``topk_indices_buffer`` property (``SharedTopkIndicesBuffer``); a layer
@@ -51,7 +60,7 @@ TOPK_INDICES_ATTRIBUTE = "topk_indices_buffer"
 TOPK_INDICES_ATTRIBUTES = (TOPK_INDICES_ATTRIBUTE, "_topk_indices_buffer")
 INDEX_GROUP_ATTRIBUTE = "index_group"
 _PER_UBATCH_PREFIX = "_afd_per_ubatch_"
-_PER_UBATCH_CLASS_CACHE: dict[tuple[type, frozenset[str]], type] = {}
+_PER_UBATCH_CLASS_CACHE: dict[tuple[type, frozenset[str], bool], type] = {}
 
 
 def _per_ubatch_property(name: str) -> property:
@@ -66,15 +75,29 @@ def _per_ubatch_property(name: str) -> property:
     return property(get, set_)
 
 
-def _per_ubatch_class(cls: type, names: frozenset[str]) -> type:
-    key = (cls, names)
+def _ubatch_rows_property(name: str) -> property:
+    slot_name = f"{_PER_UBATCH_PREFIX}{name}"
+
+    def get(self: object) -> torch.Tensor:
+        return ubatch_rows(vars(self)[slot_name])
+
+    def set_(self: object, value: object) -> None:
+        raise AttributeError(f"{name} is bound per micro-batch by AFD")
+
+    return property(get, set_)
+
+
+def _per_ubatch_class(cls: type, names: frozenset[str], rows: bool = False) -> type:
+    key = (cls, names, rows)
     subclass = _PER_UBATCH_CLASS_CACHE.get(key)
     if subclass is None:
         # Patch reason: native DSA objects keep the top-k state as plain
         # attributes bound at construction, shared by every micro-batch.
         # Patch functionality: read those attributes from the current
-        # micro-batch's copy; all native methods are inherited unchanged.
-        namespace = {name: _per_ubatch_property(name) for name in names}
+        # micro-batch's copy, or from its rows of the shared buffer; all
+        # native methods are inherited unchanged.
+        make_property = _ubatch_rows_property if rows else _per_ubatch_property
+        namespace = {name: make_property(name) for name in names}
         subclass = type(f"AFDPerUBatch{cls.__name__}", (cls,), namespace)
         _PER_UBATCH_CLASS_CACHE[key] = subclass
     return subclass
@@ -97,8 +120,6 @@ def _bind(obj: object, values: dict[str, tuple[object, ...]]) -> None:
 def _copy_group(
     group: SparseMLAIndexGroup, logical: torch.Tensor
 ) -> SparseMLAIndexGroup:
-    if isinstance(group, HiSparseMLAIndexGroup):
-        raise RuntimeError("AFD GLM-5.x DBO does not support HiSparse index groups")
     device = logical.device
     return replace(
         group,
@@ -121,6 +142,32 @@ def _holders(model: nn.Module) -> Iterator[object]:
             yield impl
 
 
+def _install_hisparse_topk_rows(holders: list[object], shared: torch.Tensor) -> None:
+    """Give each DBO micro-batch its own rows of the DSA top-k buffer."""
+    install_hisparse_ubatch_state()
+    for holder in holders:
+        state = vars(holder)
+        names = frozenset(
+            name for name in TOPK_INDICES_ATTRIBUTES if state.get(name) is shared
+        )
+        if not names:
+            continue
+        for name in names:
+            state[f"{_PER_UBATCH_PREFIX}{name}"] = state.pop(name)
+        holder.__class__ = _per_ubatch_class(type(holder), names, rows=True)
+
+    for holder in holders:
+        leftovers = [
+            name
+            for name, value in vars(holder).items()
+            if not name.startswith(_PER_UBATCH_PREFIX) and value is shared
+        ]
+        if leftovers:
+            raise RuntimeError(
+                f"{type(holder).__name__} still shares DSA top-k state: {leftovers}"
+            )
+
+
 def install_per_ubatch_topk_indices(model: nn.Module, num_ubatches: int) -> None:
     """Give each DBO micro-batch its own DSA top-k buffer and index groups.
 
@@ -130,11 +177,17 @@ def install_per_ubatch_topk_indices(model: nn.Module, num_ubatches: int) -> None
     micro-batches' indices.
     """
     shared = vars(model)[TOPK_INDICES_ATTRIBUTE]
+    holders = list(_holders(model))
+    if any(
+        isinstance(vars(holder).get(INDEX_GROUP_ATTRIBUTE), HiSparseMLAIndexGroup)
+        for holder in holders
+    ):
+        _install_hisparse_topk_rows(holders, shared)
+        return
     buffers = (shared,) + tuple(
         torch.empty_like(shared) for _ in range(1, num_ubatches)
     )
     group_copies: dict[int, tuple[SparseMLAIndexGroup, ...]] = {}
-    holders = list(_holders(model))
     for holder in holders:
         state = vars(holder)
         values: dict[str, tuple[object, ...]] = {}

@@ -34,6 +34,7 @@ upstream_refs:
   - "vLLM vllm.forward_context.set_forward_context"
   - "vLLM vllm.engine.arg_utils.EngineArgs and vllm.config.VllmConfig"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+  - "vLLM vllm.v1.hisparse.runtime HiSparseRuntime and HiSparseCacheHandle, and the HiSparse KV connector"
   - "vLLM-Ascend platform and fused-MoE symbols referenced by NPU patches"
 verified_platform_refs:
   - "CPU/runtime compatibility tests in tests/unit/compat"
@@ -83,6 +84,7 @@ pinned vLLM-Ascend commit and container image.
 | NPU routing-ID balancing | [`compat/npu/routing_ids.py`](../../../afd_plugin/compat/npu/routing_ids.py) | [`test_routing_ids.py`](../../../tests/unit/compat/npu/test_routing_ids.py), using the shared [`routing_ids_op.py` fixture](../../../tests/unit/fakes/routing_ids_op.py) |
 | NPU patch paths | [`compat/patches/npu/`](../../../afd_plugin/compat/patches/npu) | [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py) |
 | CUDA native V2 DBO preparation | [`gpu_mrv2_ubatching.py`](../../../afd_plugin/compat/patches/gpu_mrv2_ubatching.py) | [`test_gpu_mrv2_ubatching.py`](../../../tests/unit/compat/patches/test_gpu_mrv2_ubatching.py) |
+| CUDA GLM-5.x DBO sparse-index state | [`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py), [`gpu_hisparse_dbo.py`](../../../afd_plugin/compat/patches/gpu_hisparse_dbo.py) | [`test_gpu_deepseek_v32_dbo.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v32_dbo.py), [`test_gpu_hisparse_dbo.py`](../../../tests/unit/compat/patches/test_gpu_hisparse_dbo.py) |
 
 ## Patch application lifecycle
 

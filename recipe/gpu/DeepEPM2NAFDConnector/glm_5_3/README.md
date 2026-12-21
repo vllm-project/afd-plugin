@@ -51,6 +51,15 @@ Run the native control with the same `--moe-backend`.
 - **Runtime:** `vllm/vllm-openai:v0.34.0`; build afdEP-comm against its
   `nvidia-nccl-cu13` wheel (`AFDEP_NCCL_ROOT`, `LD_LIBRARY_PATH`, see the
   connector README). Keep vLLM's bundled DeepGEMM for the DSA indexer.
+- **HiSparse:** Attention role only in the `4a4f_*` recipes, with or without
+  DBO and MTP; the P/D recipes already give Attention a `--kv-transfer-config`
+  for NixlConnector, and vLLM takes one per engine. Pass it through
+  `ATTN_ARGS`, with an explicit KV cache size: on vLLM 0.34.0 the automatic
+  KV cache sizing warmup fails with HiSparse.
+
+  ```bash
+  ATTN_ARGS='--kv-cache-memory-bytes=34359738368 --kv-transfer-config={"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":32}}'
+  ```
 
 ## Limitations
 

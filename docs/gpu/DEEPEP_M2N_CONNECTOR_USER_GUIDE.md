@@ -39,7 +39,10 @@ Supported models:
   `--moe-backend deep_gemm` (Hopper), which takes the FP8 payload. MTP runs natively on the Attention ranks (its draft experts
   stay local). DBO runs eager or with CUDA graphs, with or without MTP,
   with decode-only micro-batching, each micro-batch keeping its own DSA
-  top-k state. Attention TP > 1 and micro-batched prefill are rejected.
+  top-k state. With HiSparse on the Attention role, that state stays native
+  and each micro-batch reads its own rows of it; HiSparse needs an explicit
+  `--kv-cache-memory-bytes` on vLLM 0.34.0. Attention TP > 1 and
+  micro-batched prefill are rejected.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
 - DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the

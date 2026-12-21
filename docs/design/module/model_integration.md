@@ -330,7 +330,14 @@ native draft model and its local experts. Under DBO,
 gives each micro-batch its own DSA top-k buffer and index groups (the
 layers that reuse an indexer layer's top-k would otherwise read the other
 micro-batch's) and leases the micro-batch compute SM budget to the indexer
-planner. DBO is limited to decode-only micro-batching, so micro-batched
+planner. With HiSparse the index groups own the layers' host-backed KV caches
+and cannot be copied, so
+[`gpu_hisparse_dbo.py`](../../../afd_plugin/compat/patches/gpu_hisparse_dbo.py)
+keeps the native buffer, groups and runtimes and gives each micro-batch its
+own rows of them. On micro-batched steps, the HiSparse connector uses the
+step token and request counts to prepare host mirroring once. It builds
+int32 request IDs on the worker device, including for MTP verification.
+DBO is limited to decode-only micro-batching, so micro-batched
 prefill fails at construction. With CUDA graphs,
 [`gpu_mrv2_ubatching.py`](../../../afd_plugin/compat/patches/gpu_mrv2_ubatching.py)
 falls back to an eager micro-batched step whenever a rank's trailing
