@@ -79,6 +79,9 @@ def _validate_supported_config(
     # rank > 0 as TP padding.
     if parallel_config.tensor_parallel_size > 1:
         raise RuntimeError("AFD Gemma 4 requires tensor_parallel_size=1")
+    # Only --enable-dbo microbatching has E2E evidence.
+    if parallel_config.use_ubatching and not parallel_config.enable_dbo:
+        raise RuntimeError("AFD Gemma 4 runs microbatches only with --enable-dbo")
     if vllm_config.quant_config is not None:
         raise RuntimeError("AFD Gemma 4 supports unquantized checkpoints only")
     reject_unsupported_features(vllm_config, "Gemma 4", "LoRA")
@@ -107,6 +110,9 @@ def _validate_supported_config(
                 "AFD Gemma 4 runs the MTP assistant on Attention: pass "
                 "--speculative-config to the Attention role only"
             )
+        # No E2E case covers both, and in our check DBO made MTP slower.
+        if parallel_config.enable_dbo:
+            raise RuntimeError("AFD Gemma 4 does not run DBO with the MTP assistant")
 
 
 def _build_experts(vllm_config: VllmConfig, _layer_idx: int, prefix: str) -> nn.Module:

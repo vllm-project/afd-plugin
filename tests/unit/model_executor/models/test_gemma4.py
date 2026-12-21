@@ -342,6 +342,8 @@ def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
         ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
+        ("vllm.parallel_config.use_ubatching", True, "only with --enable-dbo"),
+        ("vllm.parallel_config.enable_dbo", True, "DBO with the MTP assistant"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
         ("vllm.attention_config.backend", AttentionBackendEnum.FLASH_ATTN, "TRITON"),
@@ -358,6 +360,8 @@ def test_attention_refuses_a_direct_launch_without_triton_attention(cpu_m2n):
         "p2p",
         "dense-checkpoint",
         "attention-tp2",
+        "ubatching-without-dbo",
+        "dbo-with-mtp",
         "quantized",
         "lora",
         "flash-attention",
@@ -372,7 +376,8 @@ def test_unsupported_modes_fail_closed(
     """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P,
     Attention TP > 1 and FA4 attention would also return wrong outputs without
     an error. Another draft model may hold experts that no role would run, and
-    the FFN role builds only the main model's experts."""
+    the FFN role builds only the main model's experts. Microbatching without
+    --enable-dbo and DBO with MTP have no E2E case."""
     scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope
@@ -393,13 +398,26 @@ def test_attention_accepts_the_mtp_assistant(monkeypatch: pytest.MonkeyPatch):
     adapter._validate_supported_config(scope.vllm, scope.afd)
 
 
+def test_attention_accepts_dbo_without_mtp(monkeypatch: pytest.MonkeyPatch):
+    """Why: graph + DBO has its own E2E case and recipe."""
+    scope = _attention_with_mtp_scope()
+    scope.vllm.speculative_config = None
+    scope.vllm.parallel_config.enable_dbo = True
+    scope.vllm.parallel_config.use_ubatching = True
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
 def _attention_with_mtp_scope() -> SimpleNamespace:
     return SimpleNamespace(
         platform=SimpleNamespace(is_cuda=lambda: True),
         afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR, is_attention_server=True),
         vllm=SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=_text_config()),
-            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
+            ),
             quant_config=None,
             speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: True),
             lora_config=None,

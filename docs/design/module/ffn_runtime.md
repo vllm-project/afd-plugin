@@ -238,7 +238,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 33 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 32 recipes,
 65 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -277,10 +277,12 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
-| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f`, `2a2f_graph_dp2tp1.sh` with `MTP_MODEL_PATH` |
+| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
-Attention TP2 row because its adapter rejects Attention TP2.
+Attention TP2 row because its adapter rejects Attention TP2. Its graph
+recipe, listed in the first Gemma 4 row, runs the MTP row when
+`MTP_MODEL_PATH` is set.
 
 ### P2P
 

@@ -192,6 +192,10 @@ export AFD_GPU_E2E_MODEL=/path/to/gemma-4-26B-A4B-it
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4
 python -m pytest -q -s \
   tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
+# Optional: the assistant path; unset downloads it from the Hub.
+export AFD_GPU_E2E_MTP_MODEL=/path/to/gemma-4-26B-A4B-it-assistant
+python -m pytest -q -s \
+  tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_mtp
 ~~~
 
 The Gemma 4 suite uses `google/gemma-4-26B-A4B-it` and passes
@@ -200,8 +204,10 @@ invocation and to the FFN service, and `--attention-backend TRITON_ATTN` to
 every `vllm serve` invocation (vLLM 0.34's default FA4 attention corrupts
 Gemma 4 output on H100, even without AFD). `baseline-{eager,graph}` are native
 DP4/TP1/EP4 without the preset's 8-token batch budget; the AFD cases are 2A2F
-with the FFN role on the standalone FFN service and have no `vllm serve` twin,
-no DBO and no Attention TP2.
+with the FFN role on the standalone FFN service (eager, graph and graph + DBO,
+plus graph + MTP in `test_gemma4_deepep_m2n_mtp`, with the MTP assistant
+`google/gemma-4-26B-A4B-it-assistant` on Attention) and have no `vllm serve`
+twin and no Attention TP2.
 
 Do not add backend markers or run scenarios in parallel; they share devices.
 
@@ -214,7 +220,8 @@ On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 Success means all selected cases pass with zero skips: seven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate or GPU Qwen3 MoE suite;
-three for the GPU Qwen3.6 MoE suite; two for each Gemma 4 entry.
+three for the GPU Qwen3.6 MoE suite; for Gemma 4, two native, three on the
+FFN service and one with MTP.
 The DeepSeek P2P entry collects 13 cases on GPU or seven on NPU. Its separate
 DeepEP M2N and FFN service entries, `test_deepseek_v2_lite_deepep_m2n` and
 `test_deepseek_v2_lite_deepep_m2n_ffn_service`, add ten GPU-only IDs (five

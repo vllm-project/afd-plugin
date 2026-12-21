@@ -39,8 +39,8 @@ the harness's batch and capture sizes.
 - Validated with the FFN on the standalone service only; `FFN_LAUNCH=worker`
   is untested.
 - With `MTP_MODEL_PATH` set, the graph recipe passes `--speculative-config`
-  to Attention only: the assistant has no experts. There is no DBO + MTP
-  option: in our check it was slower than MTP alone.
+  to Attention only: the assistant has no experts. Attention refuses DBO
+  with MTP: in our check it was slower than MTP alone.
 
 ## Limitations
 

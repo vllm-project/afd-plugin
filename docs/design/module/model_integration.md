@@ -509,7 +509,8 @@ the dense Gemma 4 sizes and LoRA during construction. Attention also needs
 `--attention-backend TRITON_ATTN`: without it, vLLM 0.34 runs Gemma 4 with FA4
 on Hopper, which corrupts its output. Speculative decoding is accepted only as
 the Gemma 4 MTP assistant on the Attention role: the assistant has no experts,
-so vLLM's speculator loads and runs it there.
+so vLLM's speculator loads and runs it there. DBO runs only with
+`--enable-dbo` and without MTP.
 
 ## Forward-context contract
 

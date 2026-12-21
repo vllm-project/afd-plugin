@@ -31,8 +31,9 @@ from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 # Upstream: vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py,
 # Gemma4Speculator._create_draft_vllm_config;
 # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
-# Removal plan: remove when the native method builds the assistant's config
-# without the target's expert parallelism.
+# Removal tracking: fixed upstream in vllm-project/vllm#56936 (merged
+# 2026-12-18, after vLLM 0.35.0), which deletes this method; delete this
+# module and its load_model hook when the pinned vLLM contains it.
 def _create_draft_vllm_config(self) -> VllmConfig:
     """Preserve the target's forced TRITON_ATTN backend for draft layers.
 
