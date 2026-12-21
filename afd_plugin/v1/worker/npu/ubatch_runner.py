@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from copy import copy
+from functools import partial
 from typing import Any
 
 import torch
@@ -38,6 +39,11 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_npu_input_batch_slicing,
     use_npu_ubatch_contexts,
 )
+from afd_plugin.model_executor.models.npu.v41_decode_graph import (
+    V41DecodeStage,
+    enable_decode_graphs,
+    is_decode_pair,
+)
 from afd_plugin.v1.worker.npu.attention_metadata import (
     materialize_attention_metadata_by_layer,
 )
@@ -49,6 +55,9 @@ from afd_plugin.v1.worker.npu.mla_graph import (
 
 
 class NPUUBatchRunner(UBatchRunner):
+    _decode_stages: tuple[V41DecodeStage, ...] = ()
+    _decode_pair = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -103,6 +112,52 @@ class NPUUBatchRunner(UBatchRunner):
 
                     prepare_v41_source_rope(SimpleNamespace(attn_groups=groups))
                 self.stage_attn_groups.append(groups)
+        if hasattr(model_state, "prepare_ubatch_views") and enable_decode_graphs(
+            vllm_config
+        ):
+            self._decode_stages = tuple(
+                V41DecodeStage(i) for i in range(self.num_ubatches)
+            )
+
+    def _prepare_decode_child(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any] | None:
+        build = partial(
+            self._prepare_attn,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+        )
+        tables = self._stage_block_tables[ubatch_idx]
+        if (
+            tables is None
+            or self._shares_mla_block_tables
+            or kv_cache_config is not self.kv_cache_config
+            or for_capture
+            or cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            return build()
+        builders = tuple(
+            group.get_metadata_builder(0)
+            for groups in self.stage_attn_groups[ubatch_idx]
+            for group in groups
+        )
+        return self._decode_stages[ubatch_idx].prepare(
+            input_batch, block_tables, slot_mappings, tables, builders, build
+        )
 
     # Upstream: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # worker/v2/attn_utils.py and worker/v2/model_states/default.py::prepare_attn.
@@ -233,7 +288,16 @@ class NPUUBatchRunner(UBatchRunner):
         if prepare_parent is not None:
             prepare_parent(input_batch, batch_desc.cg_mode, for_capture)
         previous_override = self.model_state.__dict__.get("prepare_attn")
-        self.model_state.prepare_attn = self._prepare_attn
+        self._decode_pair = bool(self._decode_stages) and (
+            not for_capture
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and not get_mrv2_in_profile_run()
+            and isinstance(input_batch, AscendInputBatch)
+            and is_decode_pair(input_batch)
+        )
+        self.model_state.prepare_attn = (
+            self._prepare_decode_child if self._decode_pair else self._prepare_attn
+        )
         try:
             with use_npu_input_batch_slicing():
                 prepared = super().prepare(
@@ -247,6 +311,7 @@ class NPUUBatchRunner(UBatchRunner):
             self._prepared_state = prepared
             return prepared
         finally:
+            self._decode_pair = False
             if previous_override is None:
                 del self.model_state.prepare_attn
             else:
@@ -289,6 +354,17 @@ class NPUUBatchRunner(UBatchRunner):
             mask = context.additional_kwargs.get("mc2_mask")
             if mask is not None:
                 context.additional_kwargs["mc2_mask"] = mask.clone()
+        if (
+            self._decode_pair
+            and len(contexts) == len(self._decode_stages)
+            and all(
+                stage.request_slice == stage.token_slice == slice(i, i + 1)
+                for i, stage in enumerate(ubatch_slices)
+            )
+        ):
+            for ctx, graphs in zip(contexts, self._decode_stages, strict=True):
+                if graphs.metadata is not None and ctx.attn_metadata is graphs.metadata:
+                    ctx.additional_kwargs["afd_v41_decode_stage"] = graphs
         return contexts
 
     # Native graph capture calls begin_capturable_run directly, bypassing run.
