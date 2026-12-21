@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -30,7 +29,7 @@ EAGER_MODE = "eager"
 class GPUFFNConfig:
     """Frozen settings of one F rank in a standalone DeepEP M2N deployment."""
 
-    model: Path
+    model: str  # a resolved local path or a Hugging Face model ID
     ffn_ranks: int
     rank: int = 0
     local_rank: int = 0

@@ -68,9 +68,10 @@ and 0.78 GiB per rank for DeepSeek-V2-Lite).
 The [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md)
 start F this way by default (`FFN_LAUNCH=faas`); the launcher's
 [FFN launch](../../recipe/gpu/common/README.md#ffn-launch) section maps their
-`vllm serve` FFN flags to the service. By hand, keep Attention's `vllm serve`
-unchanged and start F as below. Example: 2A2F, graph and DBO on one node,
-Attention on GPUs 0 and 1, F on GPUs 2 and 3:
+`vllm serve` FFN flags to the service. By hand, start Attention's `vllm serve`
+with `--shutdown-timeout 10` as the recipes do (see [Shutdown](#shutdown)),
+and F as below. Example: 2A2F, graph and DBO on one node, Attention on GPUs 0
+and 1, F on GPUs 2 and 3:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -83,7 +84,7 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL_PATH" \
   --max-cudagraph-capture-size 64 \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[8,16,32,64]}' \
   --enable-dbo --dbo-decode-token-threshold 2 --dbo-prefill-token-threshold 8 \
-  --host 127.0.0.1 --port 18000 &
+  --shutdown-timeout 10 --host 127.0.0.1 --port 18000 &
 
 CUDA_VISIBLE_DEVICES=2,3 torchrun --nproc-per-node=2 \
   --master-addr=127.0.0.1 --master-port=29500 \
@@ -118,6 +119,8 @@ Engine options use vLLM's native engine CLI, as for the
 and connector options go in `--additional-config`, exactly as a `vllm serve`
 FFN would pass them. The executor defaults to `external_launcher`, and the GPU
 backend also defaults `--skip-tokenizer-init` and `--enable-ep-weight-filter`.
+The model is a local checkpoint or a Hugging Face model ID, which vLLM
+downloads as for `vllm serve`; a missing absolute path is a usage error.
 
 | Option | Meaning |
 | --- | --- |
@@ -190,6 +193,11 @@ release only when Attention also shuts down (within the DeepEP GPU timeout,
 2. `POST /stop` to every F rank;
 3. stop Attention right away;
 4. F exits 0 with `resources_released=true` in its status.
+
+Step 3 needs Attention started with a shutdown timeout, such as the recipes'
+`--shutdown-timeout 10`, so its workers can release the lanes with F. With
+vLLM's default of 0, stopping Attention kills its workers at once; F's release
+then loses its peers, and F reports `failed` with `resources_released=false`.
 
 A step that is in flight when the stop arrives completes first; it needs
 Attention to finish the same step. If Attention dies or stops without F,

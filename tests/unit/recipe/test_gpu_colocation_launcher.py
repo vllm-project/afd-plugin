@@ -38,9 +38,6 @@ GEMMA4_RECIPES = [r for r in M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-FP8_M2N_RECIPES = launcher_recipes(
-    f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh"
-)
 P2P_RECIPES = launcher_recipes(f"P2pNcclAFDConnector/*/{STAGE}/*.sh")
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
@@ -57,15 +54,15 @@ def recipe_id(recipe: Path) -> str:
 
 
 def test_recipe_sets_are_found() -> None:
-    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 16
-    assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 10
+    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 12
+    assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 9
     assert len(GEMMA4_RECIPES) == 2
-    assert len(DSV4_FLASH_RECIPES) == 2 and len(FP8_M2N_RECIPES) == 4
+    assert len(DSV4_FLASH_RECIPES) == 2
 
 
 @pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
-    pod = commands(recipe, LAYOUT="2A2F")
+    pod = commands(recipe)
     ffn, attention = pod["ffn.log"], pod["attn.log"]
 
     assert ffn.startswith(
@@ -112,26 +109,13 @@ def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
     assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
 
 
-EXPERTS_KERNELS = [
-    pytest.param(recipe, backend, id=recipe_id(recipe))
-    for recipes, backend in (
-        (DSV4_FLASH_RECIPES, "marlin"),
-        (FP8_M2N_RECIPES, "deep_gemm"),
-    )
-    for recipe in recipes
-]
-
-
-@pytest.mark.parametrize(("recipe", "backend"), EXPERTS_KERNELS)
-def test_recipe_experts_kernel_is_set_on_the_ffn_only(
-    recipe: Path, backend: str
-) -> None:
-    """The FFN runs V4-Flash's MXFP4 routed experts on vLLM's Marlin kernel
-    and block-FP8 experts on DeepGEMM, which takes the FP8 payload. Attention
-    holds no routed experts and keeps vLLM's own choice."""
+@pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
+def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -> None:
+    """The FFN runs V4-Flash's MXFP4 routed experts on vLLM's Marlin kernel.
+    Attention holds no routed experts and keeps vLLM's own choice."""
     pod = commands(recipe)
 
-    assert f"--moe-backend {backend} " in pod["ffn.log"]
+    assert "--moe-backend marlin " in pod["ffn.log"]
     assert "--moe-backend" not in pod["attn.log"]
 
 
