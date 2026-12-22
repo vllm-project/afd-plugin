@@ -35,6 +35,7 @@ from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
 from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.glm_5_3 import cases as glm_cases
 from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
 from tests.e2e.multi_pod import runner as multi_pod_runner
@@ -938,6 +939,26 @@ def test_ffn_service_runs_the_probe_entry_for_graph_evidence(
     )
     assert "--worker-extension-cls" not in ffn
     assert ("--worker-extension-cls" in record["commands"]["attention"]) is probed
+
+
+@pytest.mark.parametrize(
+    "case_id", [case_id for case_id in glm_cases.SCENARIOS if "-dbo-" in case_id]
+)
+def test_glm_dbo_workload_fills_both_microbatches_on_every_rank(tmp_path, case_id):
+    """vLLM replays a split graph only if every rank passes half the capture."""
+    environment = CaseEnvironment(
+        model="/models/glm",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(glm_cases.GPU_COUNT))),
+        output_path=tmp_path,
+    )
+    case = glm_cases.build_case(case_id, environment)
+    settings = case.phases[0].task.settings
+    captured_requests = case.deployment.max_num_seqs
+    requests_per_rank = settings.num_concurrent // case.deployment.attention.rank_count
+    assert captured_requests // 2 < requests_per_rank <= captured_requests
+    assert settings.minimum_samples >= settings.num_concurrent
 
 
 def _twin(service_id: str) -> str:

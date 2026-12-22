@@ -39,6 +39,12 @@ GPU_COUNT = 8
 GSM8K_SAMPLES = 50
 GSM8K_THRESHOLD = 0.85
 CAPTURE_SIZE = 16
+# Graph DBO replays only when every Attention rank fills more than half of the
+# captured requests. The concurrency fills all DBO_CAPTURE_SIZE slots of the
+# four ranks, which leaves room for uneven request routing.
+DBO_CAPTURE_SIZE = 8
+DBO_CONCURRENCY = 32
+DBO_MINIMUM_SAMPLES = 2 * DBO_CONCURRENCY
 MAX_MODEL_LEN = 4096
 COMMON_VLLM_ARGS = (
     f"--max-model-len={MAX_MODEL_LEN}",
@@ -86,13 +92,14 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     baseline, graph, dbo, mtp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     half = GPU_COUNT // 2
+    capture_size = DBO_CAPTURE_SIZE if dbo else CAPTURE_SIZE
     deployment = execution.deployment(
         backend="gpu",
         attention=(GPU_COUNT, 1) if baseline else (half, 1),
         ffn=None if baseline else (half, 1),
         connector=None if baseline else "DeepEPM2NAFDConnector",
         compute_gate_on_attention=not baseline,
-        capture_size=CAPTURE_SIZE,
+        capture_size=capture_size,
         dbo=DBO if dbo else None,
     )
     if dbo:
@@ -102,7 +109,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         # largest step of max_num_seqs requests.
         deployment = replace(
             deployment,
-            cudagraph_capture_size=CAPTURE_SIZE * (1 + NUM_SPECULATIVE_TOKENS),
+            cudagraph_capture_size=capture_size * (1 + NUM_SPECULATIVE_TOKENS),
             attention=replace(deployment.attention, vllm_args=MTP_VLLM_ARGS),
         )
     if baseline:
@@ -131,7 +138,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             Phase(
                 "evaluation",
                 Gsm8kTask(
-                    Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
+                    Gsm8kSettings(
+                        sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
+                        threshold=GSM8K_THRESHOLD,
+                        num_concurrent=DBO_CONCURRENCY if dbo else None,
+                        minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
+                    )
                 ),
                 (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if graph
