@@ -214,23 +214,21 @@ The connector needs three components in addition to the plugin and vLLM:
 `transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
 mode, from NIXL's `dev/nixl_afd` branch (not in NIXL `main` yet; under review
 in [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
-The tested commit is `2df93f25`; later commits on the branch have not run
-with `nixl_afd`.
+The tested commit is `2df93f25`.
 
 Before you start:
 
 - Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0) with NIXL
-  `2df93f25`: Qwen3-30B-A3B (BF16 checkpoint) on 4x H100 (one NVLink domain)
-  and on two GB200 nodes (two NVLink domains), both on an earlier UCX build
-  (with GDA on GB200). With UCX `v1.24.x` built as below, the `nixl_afd` unit and GPU tests
-  passed on 4x H100; two NVLink domains have not run on it. Other models have
-  not run with `nixl_afd`.
+  `2df93f25`, on an earlier UCX build: the `nixl_afd` GPU tests on 4x H100
+  (one NVLink domain), and Qwen3-30B-A3B (BF16 checkpoint) on two GB200
+  nodes (two NVLink domains, with GDA). With UCX `v1.24.x` built as below,
+  the `nixl_afd` unit and GPU tests passed on 4x H100.
 - Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
   stay at their defaults; `combine_sm_handoff` stays off.
 - Run the steps in the image as root (they install into `/usr/local`).
   `<ucx>` is the UCX install prefix, `<cuda>` the CUDA toolkit
-  (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL clone. Keep the
-  clone: the Python bindings load from it.
+  (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL directory of
+  Step 5. Keep it: the Python bindings load from it.
 
 **Step 1. Install the build tools.** UCX's `--with-cuda` also needs the
 CUDA NVML and runtime/driver development packages.
@@ -288,13 +286,16 @@ directory;
 [NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
 
 - Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
-- The `git fetch` line checks out the tested commit by its full hash, so a
-  rewrite of the branch does not break this step.
+- The block fetches only the tested commit, by its full hash, into a new
+  `nixl` directory, so a rewrite of the branch does not change what it
+  builds. If `nixl` already exists or the fetch fails (GitHub may stop
+  serving a commit that a rewrite left unreachable), nothing is checked out
+  and `meson setup` stops.
 - The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
 
 ```bash
-git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
-git fetch origin 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
+mkdir nixl && cd nixl && git init &&
+  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
 python3 -m pip install meson ninja
 export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
 export CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
@@ -311,11 +312,20 @@ unset them or keep CUDA IPC and the `rc_gda` devices (named
 `cuda<N>-mlx5_<M>:<port>`): with `UCX_TLS=tcp` NIXL's UCX backend refused to
 start, and a device list without `rc_gda` broke runs across NVLink domains.
 
+NIXL's EP runtime compiles its kernels at run time and caches them in
+`~/.nixl_ep_v2`; the cache key does not include the NIXL and UCX headers.
+Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a directory used only by this NIXL
+and UCX build (a new one whenever you rebuild either; do not share it with
+other builds, also across container images), as NIXL's
+[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/2df93f250d08cbcf213f8156af5349152ea2ee0b/runtime/ep/README.md#jit-cache)
+ask.
+
 ```bash
 lib=/usr/local/lib/$(uname -m)-linux-gnu
 export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
 export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export NIXL_PLUGIN_DIR=$lib/plugins
+export NIXL_EP_JIT_CACHE_DIR=<cache>
 python3 -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
 ```
 
