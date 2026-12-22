@@ -58,7 +58,7 @@ class Slot:
 
 
 class AsyncMegaBuffer:
-    """All ranks construct in the same order, bind packed weights once and drain together.
+    """Construct collectively, bind packed weights once and drain together.
 
     Ranks 0..3 serve attention. Ranks 4..7 own consecutive groups of 96 experts.
     A slot has a single host producer. FFN submissions use one stream per F.
