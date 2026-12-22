@@ -58,7 +58,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU candidate: vLLM 72a93161235997eabd47417a91e3c50b06b8ca52"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner construction seam"
@@ -348,10 +348,10 @@ vLLM worker construction
   -> start the background FFN loop
 ```
 
-FFN does not own request KV blocks. Both workers return an empty KV-cache spec,
-and both runners no-op KV-cache initialization. `compile_or_warm_up_model()`
-returns `0.0`; warmup and graph capture, when supported, are driven later by
-connector metadata. Because the FFN EngineCore skips that upstream warmup path,
+FFN owns no request KV blocks. CUDA returns empty layer configs and uses
+vLLM's no-op KV connector for transfer polling before RPCs. Ascend returns
+an empty KV-cache spec. The FFN health probe checks receiver liveness
+without generating work. Connector metadata drives warmup and graph capture. Because the FFN EngineCore skips that upstream warmup path,
 the NPU worker performs vLLM-Ascend's CPU-binding step once immediately before
 starting its connector daemon when `enable_cpu_binding` is enabled. The
 EngineCore compatibility patch keeps FFN daemon mode out of upstream

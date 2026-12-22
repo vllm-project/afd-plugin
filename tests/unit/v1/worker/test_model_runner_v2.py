@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -13,16 +14,16 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
-from vllm.config import CUDAGraphMode  # noqa: E402
+from vllm import envs  # noqa: E402
+from vllm.config import CompilationMode, CUDAGraphMode  # noqa: E402
 from vllm.forward_context import (  # noqa: E402
     BatchDescriptor,
     ForwardContext,
     override_forward_context,
 )
-from vllm.v1.worker.gpu import cudagraph_utils, dp_utils  # noqa: E402
+from vllm.v1.worker.gpu import cudagraph_utils, dp_utils, kv_connector  # noqa: E402
 from vllm.v1.worker.gpu import model_runner as native_v2  # noqa: E402
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers  # noqa: E402
-from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
 from vllm.v1.worker.gpu.ubatch_utils import UBatchState  # noqa: E402
 from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
@@ -42,8 +43,6 @@ from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
 from tests.unit.fakes.deepseek_v4 import WorkspaceCase  # noqa: E402
 from tests.unit.fakes.profiler import StepProfiler as _StepProfiler  # noqa: E402
 from tests.unit.fakes.ubatching import (  # noqa: E402
-    TEST_COMPUTE_SMS,
-    TEST_PHYSICAL_SMS,
     AttentionMetadataState,
     NPUAttentionMetadataState,
     PreparedNPUUBatchRunner,
@@ -120,7 +119,7 @@ def _runner_for_metadata(
     runner.ubatch_runner = None
     runner.prof = _StepProfiler()
     runner.cudagraph_manager = SimpleNamespace(run_fullgraph=lambda _desc: None)
-    # vLLM 0.34 wraps _dummy_run with step_eplb_after, which reads self.eplb;
+    # vLLM wraps _dummy_run with step_eplb_after, which reads self.eplb;
     # the native __init__ owns that controller and this factory never runs it.
     runner.eplb = SimpleNamespace(suppress=nullcontext, step=lambda **_: None)
     return runner
@@ -131,7 +130,7 @@ def _scheduler_output(num_tokens: int):
 
 
 def _batch_desc(mode):
-    """vLLM 0.34 hands prepare a descriptor instead of the graph mode."""
+    """Native prepare reads the graph mode from its batch descriptor."""
 
     return SimpleNamespace(cg_mode=mode)
 
@@ -210,11 +209,22 @@ def test_v2_fullgraph_replay_hooks_on_two_managers_do_not_interfere():
 
 
 def _capture_descriptor(num_reqs: int, num_tokens: int, num_ubatches: int = 1):
-    return SimpleNamespace(
+    return cudagraph_utils.BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL,
         num_ubatches=num_ubatches,
         num_reqs=num_reqs,
         num_tokens=num_tokens,
+    )
+
+
+def _capture_manager(descriptors, *, limit=None):
+    return SimpleNamespace(
+        _capture_descs={CUDAGraphMode.FULL: descriptors},
+        _max_full_descs_to_capture=limit,
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, get_compile_ranges=lambda: []
+        ),
+        max_num_reqs=TEST_CUDAGRAPH_CAPTURE_SIZE,
     )
 
 
@@ -434,10 +444,7 @@ def test_v2_capture_publishes_two_descriptor_events_outside_graph_body(
         data_parallel_size=data_parallel_size,
     )
     descriptors = [_capture_descriptor(1, 8), _capture_descriptor(2, 16)]
-    runner.cudagraph_manager = SimpleNamespace(
-        _capture_descs={CUDAGraphMode.FULL: descriptors},
-        _max_full_descs_to_capture=None,
-    )
+    runner.cudagraph_manager = _capture_manager(descriptors)
     in_graph_body = False
     payloads = []
     captured_metadata = []
@@ -564,10 +571,7 @@ def test_v2_capture_restores_symbol_and_sidecars_on_failure(
     events: list[str] = []
     runner = _runner_for_metadata(events)
     descriptor = _capture_descriptor(1, 8)
-    runner.cudagraph_manager = SimpleNamespace(
-        _capture_descs={CUDAGraphMode.FULL: [descriptor]},
-        _max_full_descs_to_capture=None,
-    )
+    runner.cudagraph_manager = _capture_manager([descriptor])
     previous_metadata = object()
     runner._afd_pending_metadata = previous_metadata
     runner._afd_suppress_metadata_send = False
@@ -650,11 +654,8 @@ def test_v2_capture_source_drift_fails_loud_and_restores(
     runner = _runner_for_metadata([])
     descriptors = [_capture_descriptor(1, 8), _capture_descriptor(2, 16)]
     if drift == "descriptor":
-        descriptors[0].cg_mode = CUDAGraphMode.PIECEWISE
-    runner.cudagraph_manager = SimpleNamespace(
-        _capture_descs={CUDAGraphMode.FULL: descriptors},
-        _max_full_descs_to_capture=None,
-    )
+        descriptors[0] = replace(descriptors[0], cg_mode=CUDAGraphMode.PIECEWISE)
+    runner.cudagraph_manager = _capture_manager(descriptors)
     calls = [(1, 8), (1, 8), (2, 16), (2, 16)]
     if drift == "missing":
         calls.pop()
@@ -698,57 +699,44 @@ def test_v2_capture_source_drift_fails_loud_and_restores(
     assert original_calls == calls[:expected_prepare_count]
 
 
-def test_v2_capture_profile_only_truncates_tracker_and_forwards_flag(monkeypatch):
-    """Mirror native memory-profiling capture: the manager truncates the
-    FULL descriptor list to ``_max_full_descs_to_capture`` and the AFD wrapper
-    must forward ``profile_only`` while pairing exactly the captured subset."""
-    events: list[str] = []
-    runner = _runner_for_metadata(events)
+@pytest.mark.parametrize("warm_once", [False, True])
+def test_v2_profile_capture_follows_native_warmup_subset(monkeypatch, warm_once):
+    runner = _runner_for_metadata([])
+    monkeypatch.setattr(envs, "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", warm_once)
     descriptors = [
-        _capture_descriptor(1, 8),
-        _capture_descriptor(2, 16),
-        _capture_descriptor(3, 32),
+        replace(_capture_descriptor(size, size), uniform_token_count=1)
+        for size in (8, 4, 2)
     ]
-    runner.cudagraph_manager = SimpleNamespace(
-        _capture_descs={CUDAGraphMode.FULL: descriptors},
-        _max_full_descs_to_capture=2,
-    )
-    forwarded_profile_only = []
-    prepare_calls = []
-
-    def original_prepare(num_reqs, num_tokens, *args, **kwargs):
-        prepare_calls.append((num_reqs, num_tokens))
-        return "attention-state"
+    runner.cudagraph_manager = _capture_manager(descriptors, limit=2)
+    payloads = []
 
     def native_capture(self, *, profile_only=False):
-        forwarded_profile_only.append(profile_only)
-        # Native capture() truncates FULL descs the same way before pairing.
+        assert profile_only
         for desc in descriptors[: self.cudagraph_manager._max_full_descs_to_capture]:
-            for _ in (True, False):
+            for _ in range(1 if warm_once and desc != descriptors[0] else 2):
                 cudagraph_utils.prepare_inputs_to_capture(
-                    desc.num_reqs,
-                    desc.num_tokens,
-                    None,
-                    None,
-                    None,
-                    [],
-                    None,
-                    True,
+                    desc.num_reqs, desc.num_tokens, None, None, None, [], None, True
+                )
+                payload = self.connector.last_payload
+                payloads.append(
+                    (
+                        payload.dp_metadata_list[0].num_tokens_across_dp_cpu.tolist(),
+                        payload.is_warmup,
+                        payload.is_graph_capturing,
+                    )
                 )
         return 42
 
     monkeypatch.setattr(
-        cudagraph_utils,
-        "prepare_inputs_to_capture",
-        original_prepare,
+        cudagraph_utils, "prepare_inputs_to_capture", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(native_v2.GPUModelRunner, "capture_model", native_capture)
 
-    assert AFDAttentionModelRunnerV2.capture_model(runner, profile_only=True) == 42
-
-    assert forwarded_profile_only == [True]
-    assert prepare_calls == [(1, 8), (1, 8), (2, 16), (2, 16)]
-    assert cudagraph_utils.prepare_inputs_to_capture is original_prepare
+    assert runner.capture_model(profile_only=True) == 42
+    expected = [([8], True, False), ([8], False, True)]
+    if not warm_once:
+        expected.append(([4], True, False))
+    assert payloads == [*expected, ([4], False, True)]
 
 
 @pytest.mark.parametrize(
@@ -1065,6 +1053,8 @@ def test_dummy_profile_preserves_randomization(
     runner = _runner_for_metadata(events)
     runner.max_num_reqs = 2
     runner.max_num_tokens = 7
+    runner.max_model_len = TEST_MODEL_MAX_LEN
+    runner.num_speculative_steps = 0
     runner.speculator = None
     runner.lora_config = None
     runner.is_first_pp_rank = True
@@ -1191,16 +1181,18 @@ def test_v2_provider_orders_control_before_data_and_always_restores(
     assert runner.prof.steps == 1
 
 
-def _active_native_kv_connector(runner, loaded_contexts):
+def _active_native_kv_connector(monkeypatch, runner, loaded_contexts, *, polling=False):
     # Exercise native KV-only context creation with a device-free transport.
     # These are the only compilation fields read by create_forward_context.
     runner.vllm_config.compilation_config.fast_moe_cold_start = False
     runner.vllm_config.compilation_config.static_forward_context = {}
-    connector = object.__new__(ActiveKVConnector)
-    connector.vllm_config = runner.vllm_config
-    connector._disabled = False
-    connector._pending_load_kwargs = None
-    connector.kv_connector = SimpleNamespace(
+    runner.vllm_config.kv_transfer_config = None
+    group = SimpleNamespace(
+        register_kv_caches=lambda _caches: None,
+        set_host_xfer_buffer_ops=lambda _ops: None,
+        requires_kv_delivery=False,
+        has_unordered_loads=False,
+        supports_transfer_polling=polling,
         handle_preemptions=lambda _metadata: None,
         bind_connector_metadata=lambda _metadata: None,
         start_load_kv=lambda context, **_kwargs: loaded_contexts.append(context),
@@ -1210,6 +1202,7 @@ def _active_native_kv_connector(runner, loaded_contexts):
             finished_sending=set(),
             finished_recving={"kv-only"},
             failed_recving=set(),
+            failed_sync_recving=set(),
         ),
         get_block_ids_with_load_errors=set,
         get_kv_connector_stats=lambda: None,
@@ -1217,20 +1210,27 @@ def _active_native_kv_connector(runner, loaded_contexts):
         build_connector_worker_meta=lambda: None,
         clear_connector_metadata=lambda: None,
     )
-    return connector
+    monkeypatch.setattr(kv_connector, "get_kv_transfer_group", lambda: group)
+    return kv_connector.ActiveKVConnector(runner.vllm_config, None, {}, None)
 
 
+@pytest.mark.parametrize("polling", [False, True])
 @pytest.mark.parametrize("has_sync_kv_loads", [False, True])
 def test_v2_idle_native_kv_helper_context_does_not_publish_afd_control(
+    monkeypatch,
+    polling,
     has_sync_kv_loads,
 ):
     events: list[str] = []
     runner = _runner_for_metadata(events)
     loaded_contexts: list[ForwardContext] = []
-    connector = _active_native_kv_connector(runner, loaded_contexts)
+    connector = _active_native_kv_connector(
+        monkeypatch, runner, loaded_contexts, polling=polling
+    )
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=0,
         kv_connector_metadata=object(),
+        has_pending_kv_transfers=False,
         has_sync_kv_loads=has_sync_kv_loads,
         finished_req_ids=set(),
     )
@@ -1253,7 +1253,9 @@ def test_v2_idle_native_kv_helper_context_does_not_publish_afd_control(
     assert events == []
 
 
-def test_v2_eager_native_kv_helper_context_preserves_pending_afd_transaction():
+def test_v2_eager_native_kv_helper_context_preserves_pending_afd_transaction(
+    monkeypatch,
+):
     events: list[str] = []
     runner = _runner_for_metadata(events)
     model_context = ForwardContext(
@@ -1268,10 +1270,11 @@ def test_v2_eager_native_kv_helper_context_preserves_pending_afd_transaction():
     )
     runner.install_afd_metadata_on_forward_context(model_context)
     loaded_contexts: list[ForwardContext] = []
-    connector = _active_native_kv_connector(runner, loaded_contexts)
+    connector = _active_native_kv_connector(monkeypatch, runner, loaded_contexts)
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=7,
         kv_connector_metadata=object(),
+        has_pending_kv_transfers=False,
         has_sync_kv_loads=False,
         finished_req_ids=set(),
     )
@@ -1431,18 +1434,46 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
             events.append("connector_init")
             self.is_initialized = True
 
-    def native_load(self, load_dummy_weights=False, *args, model=None, **kwargs):
-        events.append(f"native_load:{load_dummy_weights}")
-        self.model = native_model if model is None else model
+    @contextmanager
+    def pool(label):
+        events.append(f"enter_{label}")
+        yield
+        events.append(f"exit_{label}")
+
+    def native_load(
+        self,
+        load_dummy_weights=False,
+        *args,
+        model=None,
+        weights_allocation_context=None,
+        runtime_allocation_context=None,
+    ):
+        with weights_allocation_context:
+            events.append(f"native_load:{load_dummy_weights}")
+            self.model = native_model if model is None else model
+        with runtime_allocation_context:
+            pass
 
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.connector = Connector()
     monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
 
-    runner.load_model(load_dummy_weights=True, model=injected_model)
+    runner.load_model(
+        load_dummy_weights=True,
+        model=injected_model,
+        weights_allocation_context=pool("weights"),
+        runtime_allocation_context=pool("runtime"),
+    )
 
     assert runner.model is (injected_model if inject_model else native_model)
-    assert events == ["native_load:True", "connector_init"]
+    assert events == [
+        "enter_weights",
+        "native_load:True",
+        "exit_weights",
+        "enter_runtime",
+        "exit_runtime",
+        "connector_init",
+    ]
     assert runner.connector.is_initialized
 
 
@@ -1623,9 +1654,6 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
                     assert metadata.positions.data_ptr() == positions.data_ptr()
                     assert torch.equal(metadata.slot_mapping, slots[group, token_slice])
                     assert metadata.slot_mapping.data_ptr() % 64 == 0
-                    assert metadata.decode.schedule_metadata.shape == (
-                        TEST_COMPUTE_SMS + 1,
-                    )
                     if mode == CUDAGraphMode.NONE or offset == 0:
                         assert (
                             context.slot_mapping[f"kv{group}"].data_ptr()
@@ -1641,9 +1669,7 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
 
 
 @pytest.mark.parametrize("failure", ["prepare", "model"])
-def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
-    stage_input_runner, failure
-):
+def test_v4_ubatch_failure_restores_native_inputs(stage_input_runner, failure):
     runner = stage_input_runner()
     batch, slots = _stage_test_inputs(runner, 0)
     if failure == "prepare":
@@ -1668,7 +1694,6 @@ def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
     )
     for stage, context in enumerate(prepared.forward_contexts):
         metadata = context.attn_metadata["kv0"]
-        assert metadata.decode.schedule_metadata.shape == (TEST_PHYSICAL_SMS + 1,)
         assert (
             metadata.positions.data_ptr()
             == batch.positions[prepared.slices[stage].token_slice].data_ptr()

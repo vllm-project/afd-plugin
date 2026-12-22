@@ -39,7 +39,7 @@ validation_paths:
   - "tests/e2e/accuracy/**"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU candidate: vLLM 72a93161235997eabd47417a91e3c50b06b8ca52"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner"
@@ -310,8 +310,8 @@ Feature limits are recorded in the
 
 CUDA V2 accepts exactly two native microbatches with Attention DP1 or DP > 1.
 The CUDA-only [V4 compatibility patch](../../../afd_plugin/compat/patches/gpu_deepseek_v4_dbo.py)
-owns aligned, persistent stage inputs, Indexer SM planning and pre-profile
-FlashMLA workspace reservation. The runner retains input buffers until native
+owns aligned, persistent stage inputs and pre-profile FlashMLA workspace
+reservation. Native UBatchRunner plans the indexer under its SM budget. The runner retains input buffers until native
 shutdown; Ascend and other models keep native preparation and profiling.
 
 Ascend V2 supports exactly two native microbatches: synchronous CAMP2P
@@ -322,7 +322,10 @@ DSV4 decode graph profile excludes DBO. Plain MLA graph DBO requires
 
 For full-graph capture, the V2 runner wraps native input preparation and
 stages descriptor-matched AFD metadata. Connectors with a control plane also
-publish one warmup and one capture payload per descriptor; Async CAM does not.
+publish one payload per native preparation. CUDA uses `descs_to_warm` on
+the descriptors selected for capture. Only those selected for warmup receive
+a separate warmup payload. Ascend retains one warmup per descriptor.
+Async CAM has no control plane.
 CUDA two-stage preparation installs separate AFD
 metadata on both native stage contexts and sends their complete layout before
 eager execution or FULL replay. Single-stage FULL replay publishes its padded

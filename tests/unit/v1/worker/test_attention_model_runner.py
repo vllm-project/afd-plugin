@@ -243,8 +243,8 @@ def test_attention_runner_sends_per_ubatch_dp_metadata():
     ] == [[3], [5]]
 
 
-@pytest.fixture
-def mrv2_child_context():
+@pytest.fixture(params=[False, True], ids=["ascend-0.34", "gpu-main"])
+def mrv2_child_context(request):
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.afd_config = AFDConfig(role="attention")
     runner.vllm_config = SimpleNamespace(
@@ -264,7 +264,7 @@ def mrv2_child_context():
             slot_mapping={},
             additional_kwargs={},
             dp_metadata=_dp_metadata([stage.num_tokens]),
-            ubatch_slices=None,
+            ubatch_slices=slices if request.param else None,
             batch_descriptor=BatchDescriptor(num_tokens=stage.num_tokens),
             cudagraph_runtime_mode=CUDAGraphMode.NONE,
         )

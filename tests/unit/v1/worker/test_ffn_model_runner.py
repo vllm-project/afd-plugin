@@ -40,6 +40,7 @@ from tests.unit.fakes.dp_metadata import (  # noqa: E402
 from tests.unit.fakes.dp_metadata import dp_tokens as _tokens  # noqa: E402
 from tests.unit.fakes.graph import Graph as _FakeGraph  # noqa: E402
 from tests.unit.fakes.profiler import StepProfiler as _StepProfiler  # noqa: E402
+from tests.unit.fakes.vllm_config import mrv2_vllm_config  # noqa: E402
 
 
 @pytest.fixture
@@ -88,7 +89,9 @@ def test_ffn_worker_stops_receiver_before_native_resource_release(
     monkeypatch.setattr(gpu_worker_module.Worker, "shutdown", native_shutdown)
     try:
         assert receiving.wait(timeout=5)
+        assert worker.probe_forward() is None
         worker.shutdown()
+        assert worker.probe_forward() == "AFD FFN worker loop is not running"
         assert worker.model_runner.model is None
     finally:
         release.set()
@@ -150,6 +153,7 @@ def test_ffn_worker_releases_native_resources_while_reporting_loop_failure(
     worker = loop_worker(SimpleNamespace(close=lambda: None))
     original = RuntimeError("recorded FFN failure")
     worker._ffn_loop_error = original
+    assert worker.probe_forward() == repr(original)
 
     def native_shutdown(self):
         self.model_runner.model = None
@@ -163,14 +167,16 @@ def test_ffn_worker_releases_native_resources_while_reporting_loop_failure(
         assert worker.model_runner.model is None
 
 
-def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
+def test_native_weight_update_invalidates_ffn_graphs(monkeypatch):
     events = []
     worker = object.__new__(AFDFFNWorker)
     worker.model_runner = object.__new__(GPUFFNModelRunner)
+    graph = _FakeGraph()
+    worker.model_runner._cuda_graphs = {("graph",): {"graph": graph}}
     worker.vllm_config = SimpleNamespace()
     worker._weight_update_active = True
     worker._weight_update_is_draft = False
-    # vLLM 0.34 lends KV cache space to a weight update through an ExitStack
+    # vLLM lends KV cache space to a weight update through an ExitStack
     # created in the native __init__; finish_weight_update closes it.
     worker._weight_update_kv_cache_loan = ExitStack()
     # The native session bookkeeping the same __init__ owns.
@@ -187,7 +193,7 @@ def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
     worker.finish_weight_update()
 
     assert events == ["finish", "reset_target"]
-    assert worker.model_runner.lora_config is None
+    assert graph.reset_count == 1
 
 
 class _FakeConnector:
@@ -308,6 +314,29 @@ def _runner_with_connector_and_model(model, *, num_layers=1):
     runner._cuda_graphs = {}
     runner.prof = None
     return runner
+
+
+def test_native_worker_poll_and_kv_planning_leave_ffn_idle(monkeypatch):
+    config = mrv2_vllm_config(role="ffn", dtype=torch.bfloat16)
+    config.load_config = SimpleNamespace()
+    config.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=1)
+    monkeypatch.setattr(ffn_model_runner_module, "_resolve_world_ranks", lambda: (0, 0))
+    monkeypatch.setattr(
+        ffn_model_runner_module.AFDConnectorFactory,
+        "create_connector",
+        lambda *args: _FakeConnector(),
+    )
+    worker = object.__new__(AFDFFNWorker)
+    worker.model_runner = GPUFFNModelRunner(
+        config,
+        torch.device("cpu"),
+        afd_cudagraph_policy=SimpleNamespace(enable_ffn_graph_cache=False),
+    )
+
+    assert worker.next_kv_transfer_poll_time() is None
+    worker.poll_kv_transfers()
+    assert worker.get_kv_cache_layer_configs() == {}
+    assert worker.model_runner.connector.dp_metadata_updates == []
 
 
 def test_ffn_runner_executes_model_compute_ffn_output():
@@ -750,34 +779,25 @@ def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
     model = _FakeModel()
     runner = _runner_with_connector_and_model(model)
     runner.use_cuda_graph = True
-    runner.load_config = SimpleNamespace()
-    runner.model_config = SimpleNamespace()
     graph = _FakeGraph()
     dp_metadata = {0: _FakeDPMetadata([1])}
     runner._cuda_graphs = {make_ffn_graph_key(dp_metadata): {"graph": graph}}
-    reloaded = []
-    monkeypatch.setattr(
-        ffn_model_runner_module,
-        "get_model_loader",
-        lambda load_config: SimpleNamespace(
-            load_weights=lambda model, model_config: reloaded.append(model)
-        ),
-    )
-    monkeypatch.setattr(
-        ffn_model_runner_module,
-        "DeviceMemoryProfiler",
-        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
-    )
+
+    def reload(config, model, weights_iterator, weights_path, is_checkpoint_format):
+        model.compute_ffn_output = lambda hidden_states, layer_idx: (
+            f"new({hidden_states})"
+        )
+
+    monkeypatch.setattr(ffn_model_runner_module, "reload_weights", reload)
     metadata = _metadata()
     runner.connector.attn_outputs.append(_payload("hidden", metadata))
 
     runner.reload_weights()
     runner.execute_model(dp_metadata_list=dp_metadata, is_graph_replaying=True)
 
-    assert reloaded == [model]
     assert graph.replay_count == 0
     assert graph.reset_count == 1
-    assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
+    assert runner.connector.ffn_outputs == [("new(hidden)", metadata)]
 
 
 def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
@@ -862,6 +882,8 @@ def test_ffn_worker_loop_rejects_connector_without_control_plane():
     worker._ffn_shutdown_event = event
     worker.device = SimpleNamespace(type="cpu")
     worker.model_runner = object.__new__(GPUFFNModelRunner)
+    graph = _FakeGraph()
+    worker.model_runner._cuda_graphs = {("graph",): {"graph": graph}}
     worker.model_runner.connector = _ConnectorDrivenFakeConnector()
 
     with pytest.raises(NotImplementedError, match="control-plane-driven"):

@@ -1,33 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU doubles for stage-input and indexer-plan ownership, not device execution."""
+"""CPU doubles for stage-input ownership, not device execution."""
 
 from dataclasses import replace
 from types import SimpleNamespace
 
-import torch
 from vllm.forward_context import ForwardContext
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     create_ubatch_slices,
     slice_model_inputs,
 )
-
-TEST_PHYSICAL_SMS = 8
-TEST_COMPUTE_SMS = 6
-
-
-class IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    """CPU planner stand-in exposing the concrete native builder's budget seam."""
-
-    def __init__(self):
-        self.num_sms = TEST_PHYSICAL_SMS
-
-    def build_schedule(self, positions):
-        # Expose the leased budget at the metadata boundary; no kernel simulation.
-        return torch.full((self.num_sms + 1,), positions[0], dtype=torch.int32)
 
 
 class AttentionMetadataState:
@@ -50,13 +34,9 @@ class AttentionMetadataState:
             raise self.prepare_error
         metadata = {}
         for group_index, group in enumerate(kv_cache_config.kv_cache_groups):
-            builder = attn_groups[group_index][0].get_metadata_builder(ubatch_idx)
             group_metadata = SimpleNamespace(
                 positions=input_batch.positions,
                 slot_mapping=slot_mappings[group_index],
-                decode=SimpleNamespace(
-                    schedule_metadata=builder.build_schedule(input_batch.positions)
-                ),
             )
             metadata.update({layer: group_metadata for layer in group.layer_names})
         return metadata
@@ -71,13 +51,6 @@ class PreparedUBatchRunner:
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.stage = 1
-        self.sm_control = SimpleNamespace(compute_sms=TEST_COMPUTE_SMS)
-        self.attn_groups = []
-        for _ in kv_cache_config.kv_cache_groups:
-            builders = [IndexerMetadataBuilder() for _ in range(self.num_ubatches)]
-            self.attn_groups.append(
-                [SimpleNamespace(get_metadata_builder=builders.__getitem__)]
-            )
 
     def prepare(
         self,
@@ -101,7 +74,7 @@ class PreparedUBatchRunner:
                 cg_mode,
                 block_tables,
                 slots,
-                self.attn_groups,
+                [],
                 self.kv_cache_config,
                 for_capture=for_capture,
                 ubatch_idx=stage,
@@ -113,6 +86,7 @@ class PreparedUBatchRunner:
                     slot_mapping=build_slot_mappings_by_layer(
                         slots, self.kv_cache_config
                     ),
+                    ubatch_slices=slices,
                     additional_kwargs={"platform_stage": stage},
                 )
             )

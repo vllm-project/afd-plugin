@@ -40,6 +40,7 @@ class _DPSyncState:
     uniform_token_count: int | None
     eager: bool
     num_reqs: int
+    max_query_len: int | None = None
 
 
 class _GraphManager:
@@ -79,6 +80,7 @@ def _parallel(*, dp_size=1, use_ubatching=True):
         tensor_parallel_size=2,
         use_ubatching=use_ubatching,
         num_ubatches=2,
+        dbo_schedule="dispatch-combine-overlap",
         dbo_decode_token_threshold=2,
         dbo_prefill_token_threshold=12,
     )
@@ -191,6 +193,7 @@ def test_dp1_native_child_metadata_keeps_stage_counts_and_context_fields(patches
         assert context.attn_metadata is attention[index]
         assert context.slot_mapping is slot_mappings[index]
         assert context.is_padding is padding[index]
+        assert context.ubatch_slices == slices
         assert context.vllm_config is config
         assert context.cudagraph_runtime_mode is _CUDAGraphMode.NONE
 
@@ -285,15 +288,16 @@ def test_profile_dispatch_does_not_select_a_graph(patches):
 def test_dp2_reused_sync_preserves_eager_agreement_and_graph_padding(
     patches, eager, capture_tokens, expected_mode, expected_tokens
 ):
-    prior_sync = _DPSyncState([8, 8], 1, eager, 8)
+    prior_sync = _DPSyncState([8, 8], 1, eager, 8, max_query_len=1)
     manager = None if eager else _GraphManager(capture_tokens)
 
     descriptor, sync = patches.dispatch_cg_and_sync_dp(
-        manager, 8, 8, 1, 2, 1, dp_sync_state=prior_sync
+        manager, 8, 8, 1, 2, 1, max_query_len=7, dp_sync_state=prior_sync
     )
 
     assert descriptor.cg_mode is expected_mode
     assert descriptor.num_tokens == expected_tokens
+    assert descriptor.max_query_len == (None if eager else 1)
     assert sync.num_tokens_across_dp == [expected_tokens, expected_tokens]
     assert sync.uniform_token_count == 1
     assert sync.eager is eager

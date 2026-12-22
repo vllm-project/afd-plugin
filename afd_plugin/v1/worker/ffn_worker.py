@@ -24,7 +24,7 @@ from afd_plugin.validation import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -70,9 +70,9 @@ class AFDFFNWorker(Worker):
     # or select its model architecture before allocating GPU resources.
     # Patch functionality: validate and select the AFD model before delegating
     # native device, distributed, workspace and runner initialization.
-    # Signature: matches vLLM v0.34.0 Worker.init_device exactly: (self).
+    # Signature: matches vLLM 72a9316123 Worker.init_device exactly: (self).
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker.init_device;
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 72a93161235997eabd47417a91e3c50b06b8ca52.
     # Delegation exception: the large native device/distributed setup remains
     # in super().init_device(); this override contains only AFD preflight.
     # Removal plan: remove when native worker startup supports AFD preflight.
@@ -103,7 +103,7 @@ class AFDFFNWorker(Worker):
         torch.accelerator.empty_cache()
 
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker._make_model_runner;
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 72a93161235997eabd47417a91e3c50b06b8ca52.
     # Select the connector-driven runner before native model loading. The
     # native factory returns the native V2 runner, while AFD returns a
     # connector-driven runner.
@@ -126,18 +126,17 @@ class AFDFFNWorker(Worker):
             afd_cudagraph_policy=self.afd_cudagraph_policy,
         )  # type: ignore[return-value]
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """FFN workers do not allocate KV cache."""
-
-        return {}
-
+    # Upstream: vllm/v1/worker/gpu_worker.py, Worker.initialize_from_config
+    # at 72a93161235997eabd47417a91e3c50b06b8ca52. The FFN has no KV cache.
+    # Use the same guarded connector handshake as the daemon startup RPC.
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Skip KV cache allocation and start the FFN connector loop."""
 
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        # ### PATCH START: initialize only the connector-driven FFN loop.
         self.model_runner.initialize_kv_cache(kv_cache_config)
-        self.model_runner.initialize_afd_connector()
         self.start_ffn_server_loop()
+        # ### PATCH END: initialize only the connector-driven FFN loop.
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """FFN workers perform no warmup/capture; model execution is driven
@@ -156,6 +155,25 @@ class AFDFFNWorker(Worker):
             "AFD FFN workers are connector-driven; scheduler-driven "
             "execute_model() is not supported.",
         )
+
+    # Upstream: vllm/v1/worker/gpu_worker.py, Worker.probe_forward;
+    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # Patch reason: an independent dummy forward would consume the next
+    # Attention payload out of order. FFN owns no native KV transfer.
+    # Patch functionality: report receiver liveness and its original failure
+    # through the native health probe's error-string contract.
+    # Signature: matches Worker.probe_forward exactly.
+    # Removal plan: retire when native probes can coordinate both AFD roles.
+    def probe_forward(self) -> str | None:
+        # ### PATCH START: probe the FFN receiver without injecting work.
+        if self._ffn_loop_error is not None:
+            return repr(self._ffn_loop_error)
+        thread = self._ffn_thread
+        stop = self._ffn_shutdown_event
+        if thread is None or not thread.is_alive() or stop is None or stop.is_set():
+            return "AFD FFN worker loop is not running"
+        return None
+        # ### PATCH END: probe the FFN receiver without injecting work.
 
     def start_ffn_server_loop(self) -> None:
         if self._ffn_thread is not None and self._ffn_thread.is_alive():
@@ -215,9 +233,10 @@ class AFDFFNWorker(Worker):
         event = self._ffn_shutdown_event
         if event is not None:
             event.set()
-        control_plane = self.model_runner.connector.control_plane
-        if control_plane is not None:
-            control_plane.close()
+            # EngineCore can stop the receiver before Worker.shutdown.
+            control_plane = self.model_runner.connector.control_plane
+            if control_plane is not None:
+                control_plane.close()
         thread = self._ffn_thread
         if thread is not None:
             thread.join(timeout=FFN_LOOP_JOIN_TIMEOUT_S)
@@ -227,8 +246,8 @@ class AFDFFNWorker(Worker):
         self._ffn_shutdown_event = None
         self.raise_ffn_loop_error_if_any()
 
-    # Upstream source: vLLM v0.34.0, vllm/v1/worker/gpu_worker.py,
-    # Worker.shutdown; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # Upstream source: vLLM 72a9316123, vllm/v1/worker/gpu_worker.py,
+    # Worker.shutdown; 72a93161235997eabd47417a91e3c50b06b8ca52.
     # Patch reason: the native worker does not own AFD's metadata receiver.
     # Patch functionality: stop that receiver before releasing native resources,
     # including when the joined loop reports an earlier failure.
