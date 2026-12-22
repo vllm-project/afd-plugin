@@ -1,0 +1,29 @@
+#!/bin/bash
+cd "$(dirname "$0")" || exit 1
+source ./env.sh || exit 1
+set -euo pipefail
+export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
+export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=1600
+unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
+test -n "${BS_BUILD:-}" || { echo 'Set BS_BUILD from build_sweep.sh'; exit 1; }
+test -d "$BS_BUILD"
+root=$(realpath "$BS_BUILD")
+cache=$(sed -n 's/^OFFLINE_CACHE=//p' "$root/offline.log")
+test -d "$cache"
+run=$(mktemp -d "$PWD/build/sweep.XXXXXXXX")
+echo "RUN_DIR=$run"
+echo "BS_BUILD=$root"
+for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
+    procs=8
+    if [[ "$mode" == ep4 ]]; then procs=4; fi
+    if [[ "$mode" == ep* ]]; then
+        export DG_JIT_CACHE_DIR="$run/image:/opt/deep-build-cache/dg_jit"
+    else
+        export DG_JIT_CACHE_DIR="$cache"
+    fi
+    echo "START $mode"
+    python3 -m torch.distributed.run --standalone --nproc-per-node="$procs" sweep_bs.py "$mode" "$run" "$root" "$@" 2>&1 | tee "$run/$mode.log"
+    python3 -m zipfile -c "$run/raw.zip" "$run"/??[1248]-*.json
+    echo "DONE $mode"
+done
+echo "SWEEP_DONE $run"
