@@ -17,6 +17,7 @@ from afd_plugin.ffn_faas.platforms import get_platform_adapter
 REPO_ROOT = Path(__file__).resolve().parents[3]
 NATIVE_MODULES = ("torch", "vllm", "afdep", "deep_gemm")
 GRAPH = ("--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}')
+HUB_MODEL_ID = "Qwen/Qwen3-30B-A3B"
 
 
 def _afd_config(**overrides) -> str:
@@ -45,15 +46,15 @@ def configure(tmp_path):
     pytest.importorskip("vllm")
     from afd_plugin.ffn_faas.__main__ import create_parser
 
-    model = tmp_path / "model"
-    model.mkdir()
+    local_model = tmp_path / "model"
+    local_model.mkdir()
 
-    def run(*options, afd=None, data_parallel_size="2"):
+    def run(*options, afd=None, data_parallel_size="2", model=str(local_model)):
         adapter = get_platform_adapter("gpu-deepep-m2n")
         args = create_parser(adapter).parse_args(
             [
                 "serve",
-                str(model),
+                model,
                 "--backend",
                 "gpu-deepep-m2n",
                 "--data-parallel-size",
@@ -106,6 +107,22 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert args.data_parallel_rank == 1
     assert args.distributed_executor_backend == "external_launcher"
     assert args.skip_tokenizer_init and args.enable_ep_weight_filter
+
+
+def test_a_hugging_face_model_id_not_present_locally_is_left_to_vllm(
+    launch_env, configure, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)  # no folder of that name here
+
+    launch, args = configure("--enforce-eager", model=HUB_MODEL_ID)
+
+    assert launch.model_path == HUB_MODEL_ID
+    assert args.model == HUB_MODEL_ID
+
+
+def test_a_missing_absolute_model_path_is_rejected(launch_env, configure, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        configure("--enforce-eager", model=str(tmp_path / "missing"))
 
 
 def test_eager_launch_runs_one_lane(launch_env, configure):
