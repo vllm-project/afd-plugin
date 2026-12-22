@@ -215,7 +215,11 @@ def aggregate(group, mode, n, pairs):
         p95=sorted(p["card_ns_route"] for p in valid)[math.ceil(0.95 * len(valid)) - 1],
         ns_2ms=byticks[0],
         ns_6ms=byticks[1],
-        continuous_ns=statistics.mean(controls) if controls else None,
+        continuous_ns=statistics.mean(t for d in group for c in d["control"] for t in c)
+        * NS_PER_MS
+        / (n * TOPK)
+        if controls
+        else None,
         continuous_spread_pct=spread(controls) if controls else None,
     )
     record["stable"] = max(spread(byround), spread(byticks)) <= MAX_SPREAD_PCT and len(
@@ -245,29 +249,53 @@ def save(path, rows):
 
 
 def report(paths, out):
-    runs = {}
-    for path in paths:
-        data = load(path)
-        for k, v in data.items():
-            check(k not in runs, f"duplicate mode {k} in input files")
-            runs[k] = v
-    check("ep4" in runs, "need native ep4")
-    result = []
-    rounds = []
-    pairs = []
+    check(len(set(f.resolve() for f in paths)) == len(paths), "duplicate archive")
+    sources = [load(path) for path in paths]
+    references = [src["ep4"] for src in sources if "ep4" in src]
+    check(len(references) == 1, "supply a single complete native ep4 reference")
+    result, rounds, pairs, separate = [], [], [], []
     for mode in MODE_ORDER:
-        if mode not in runs:
+        sizes = sorted(
+            {int(n) for src in sources if mode in src for n in src[mode][0]["series"]}
+        )
+        if not sizes:
             print("MISSING", mode)
-            continue
-        ranks = runs[mode]
-        for n in sorted(map(int, ranks[0]["series"])):
-            group = verify([ranks[i] for i in range(len(ranks))], mode, n, runs["ep4"])
-            p = collect(group, mode, n)
-            val, r = aggregate(group, mode, n, p)
+        for n in sizes:
+            records = []
+            frames = []
+            labels = []
+            combined = []
+            for run, src in enumerate(sources, start=1):
+                if mode not in src or str(n) not in src[mode][0]["series"]:
+                    continue
+                ranks = src[mode]
+                group = verify(
+                    [ranks[i] for i in range(len(ranks))], mode, n, references[0]
+                )
+                local = collect(group, mode, n)
+                item, _ = aggregate(group, mode, n, local)
+                records.append(item)
+                separate.append(dict(run=run, **item))
+                for point in local:
+                    point["run"] = run
+                    point["round"] += len(labels)
+                frames.extend(local)
+                labels.extend([run] * len(group[0]["rounds"]))
+                if not combined:
+                    combined = [dict(control=[]) for _ in group]
+                for a, b in zip(combined, group, strict=True):
+                    a["control"].extend(b.get("control", []))
+            val, r = aggregate(combined, mode, n, frames)
+            val["run_count"] = len(records)
+            val["between_runs_pct"] = spread([v["card_ns_route"] for v in records])
+            val["last_run_stable"] = records[-1]["stable"]
+            for row, run in zip(r, labels, strict=True):
+                row["run"] = run
             result.append(val)
             rounds.extend(r)
-            pairs.extend(p)
+            pairs.extend(frames)
     out.mkdir(parents=True, exist_ok=True)
+    save(out / "per_run.csv", separate)
     table = {(r["rows"], r["mode"]): r for r in result}
     matched = []
     for rec in result:
@@ -298,6 +326,29 @@ def report(paths, out):
                     print("CHECK_MAGNITUDE", rec["mode"], n, baseline, size)
     if matched:
         save(out / "comparisons.csv", matched)
+    # Hold the work of a single FFN claim fixed as fan-in changes.
+    claims = []
+    for rec in result:
+        if rec["mode"].startswith("cp"):
+            cp = int(rec["mode"][2:])
+            calls = rec["ffns_per_F"]
+            claims.append(
+                dict(
+                    input_rows_per_claim=cp * rec["rows"],
+                    mode=rec["mode"],
+                    rows_per_A=rec["rows"],
+                    routes_per_F_per_claim=rec["routes"] // ATTN // calls,
+                    rows_per_expert=cp * rec["rows"] * TOPK // EXPERTS,
+                    mean_F_ms_per_claim=rec["ffn_ms"] / calls,
+                    F_card_ns_route=rec["ffn_ns"],
+                    total_card_ns_route=rec["card_ns_route"],
+                    stable=rec["stable"],
+                )
+            )
+    if claims:
+        save(
+            out / "claims.csv", sorted(claims, key=lambda r: r["input_rows_per_claim"])
+        )
     save(out / "summary.csv", result)
     save(out / "rounds.csv", rounds)
     save(out / "pairs.csv", pairs)
