@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.fakes.kv_cache import KVCacheExecutor
+from afd_plugin.compat.vllm import ASCEND_VLLM_VERSION, TARGET_VLLM_VERSION
 
 
 class _EngineShutdownState(IntEnum):
@@ -38,7 +38,9 @@ def _install_fake_vllm_core(
     monkeypatch.setattr(patch_package, "engine_core", None, raising=False)
 
     vllm_module = types.ModuleType("vllm")
-    vllm_module.__version__ = "0.34.0"
+    vllm_module.__version__ = (
+        ASCEND_VLLM_VERSION if device_type == "npu" else TARGET_VLLM_VERSION
+    )
     platforms_module = types.ModuleType("vllm.platforms")
     platforms_module.current_platform = SimpleNamespace(device_type=device_type)
     vllm_v1_module = types.ModuleType("vllm.v1")
@@ -73,16 +75,19 @@ def _install_fake_vllm_core(
             self,
             vllm_config,
             executor_class,
-            log_stats,
+            collect_stats,
             executor_fail_callback=None,
             include_finished_set=False,
         ):
             self.vllm_config = vllm_config
-            self.original_init_called = True
             self.model_executor = executor_class(vllm_config)
             self.structured_output_manager = object()
             core_module.measure_encoder_output_widths(vllm_config, self.collective_rpc)
-            self._initialize_kv_caches(vllm_config)
+            plan = self._initialize_kv_caches(vllm_config)
+            self.scheduler = vllm_config.scheduler_config.get_scheduler_cls()(
+                kv_cache_config=plan,
+                collect_stats=collect_stats,
+            )
             self.prefix_hash_config = (
                 SimpleNamespace(
                     hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -96,14 +101,8 @@ def _install_fake_vllm_core(
             self.original_shutdown_called = True
 
         def _initialize_kv_caches(self, vllm_config):
-            del vllm_config
-            self.original_initialize_kv_caches_called = True
-
-        def step(self):
-            return None
-
-        def step_with_batch_queue(self):
-            return None
+            # The planner and connector startup are native on both backends.
+            return vllm_config.cache_config.native_plan
 
         def get_supported_tasks(self):
             supported_tasks = self.model_executor.supported_tasks
@@ -123,6 +122,12 @@ def _install_fake_vllm_core(
                 or pooler_config is None
             ):
                 return
+
+        def checkpoint_state(self):
+            return self._checkpoint_state, self._checkpoint_error
+
+        def get_weight_version(self):
+            return self._weight_version
 
         def reset_mm_cache(self):
             if self.scheduler.has_unfinished_requests():
@@ -149,9 +154,6 @@ def _install_fake_vllm_core(
         def collective_rpc(self, _method, *args, **kwargs):
             return []
 
-        def _initialize_effective_attention_block_size(self):
-            self.vllm_config.cache_config.effective_attention_block_size = None
-
     class EngineCoreProc(EngineCore):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -166,12 +168,6 @@ def _install_fake_vllm_core(
 
     class DPEngineCoreProc(EngineCoreProc):
         pass
-
-    def instrument(*args, **kwargs):
-        def decorator(fn):
-            return fn
-
-        return decorator
 
     def fault_tolerant_wrapper(busy_loop_func):
         # Mirrors the upstream wrapper contract that matters here: SystemExit
@@ -192,30 +188,7 @@ def _install_fake_vllm_core(
 
         return run_with_fault_tolerance
 
-    def get_kv_cache_configs(
-        vllm_config, kv_cache_specs, available_gpu_memory, global_kv_cache_groups
-    ):
-        del vllm_config, available_gpu_memory, global_kv_cache_groups
-        return kv_cache_specs
-
-    def generate_scheduler_kv_cache_config(kv_cache_configs):
-        del kv_cache_configs
-        return SimpleNamespace(num_blocks=0, kv_cache_groups=[])
-
-    def update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config):
-        vllm_config.cache_config.kv_cache_capacity_updated = True
-        del scheduler_kv_cache_config
-
-    def resolve_kv_cache_layout(vllm_config, supported_layouts, specs):
-        del vllm_config, specs
-        return SimpleNamespace(name=supported_layouts[0])
-
-    def register_all_kvcache_specs(_vllm_config):
-        return None
-
-    def resolve_kv_cache_block_sizes(_kv_cache_config, _vllm_config):
-        return 16, 16
-
+    core_module.CheckpointState = SimpleNamespace(RUNNING="running")
     core_module.EngineCore = EngineCore
     core_module.EngineCoreProc = EngineCoreProc
     core_module.DPEngineCoreProc = DPEngineCoreProc
@@ -223,21 +196,11 @@ def _install_fake_vllm_core(
     core_module.EngineShutdownState = _EngineShutdownState
     core_module.VLLM_VERSION = vllm_module.__version__
     core_module.logger = logging.getLogger("fake-vllm-core")
-    core_module.logger.info_once = lambda *args, **kwargs: None
-    core_module.envs = SimpleNamespace(VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=False)
+    core_module.KVCacheConfig = SimpleNamespace
+    core_module.PauseState = SimpleNamespace(UNPAUSED=object())
     core_module.measure_encoder_output_widths = lambda _config, _rpc: None
-    core_module.instrument = instrument
     core_module.fault_tolerant_wrapper = fault_tolerant_wrapper
     core_module.get_watch_dog = lambda: SimpleNamespace(feed=lambda: None)
-    core_module.get_global_kv_cache_groups = lambda *_args: []
-    core_module.get_kv_cache_configs = get_kv_cache_configs
-    core_module.generate_scheduler_kv_cache_config = generate_scheduler_kv_cache_config
-    core_module.update_kv_cache_capacity = update_kv_cache_capacity
-    core_module.resolve_kv_cache_layout = resolve_kv_cache_layout
-    core_module.register_all_kvcache_specs = register_all_kvcache_specs
-    core_module.resolve_kv_cache_block_sizes = resolve_kv_cache_block_sizes
-    core_module.resolve_cache_hit_alignment_tokens = lambda *_args: 32
-
     monkeypatch.setitem(sys.modules, "vllm", vllm_module)
     monkeypatch.setitem(sys.modules, "vllm.platforms", platforms_module)
     monkeypatch.setitem(sys.modules, "vllm.v1", vllm_v1_module)
@@ -254,83 +217,29 @@ def _load_patch_module() -> types.ModuleType:
     return importlib.import_module(module_name)
 
 
-def _config(role: str | None, *, async_dp: bool = False, device_type: str = "cuda"):
-    class Scheduler:
-        connector = None
-        ec_connector = None
+def _native_executor(vllm_config):
+    return SimpleNamespace(vllm_config=vllm_config, supported_tasks=())
 
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            self.request_counts = (0, 0)
 
-        def get_kv_connector(self):
-            return None
+def _config(role: str | None, *, device_type: str = "cuda"):
+    class SchedulerConfig:
+        enable_chunked_prefill = False
+        scheduler_cls = SimpleNamespace
 
-        def get_request_counts(self):
-            return self.request_counts
-
-        def get_kv_cache_usage(self):
-            return 0.0
-
-        def shutdown(self):
-            self.shutdown_called = True
-
-    scheduler_config = SimpleNamespace(
-        async_scheduling=False,
-        enable_chunked_prefill=False,
-        get_scheduler_cls=lambda: Scheduler,
-    )
-    cache_config = SimpleNamespace(
-        block_size=16,
-        enable_prefix_caching=False,
-        enable_extensible_kv_cache=False,
-        prefix_caching_hash_algo="builtin",
-        num_gpu_blocks=None,
-        kv_cache_layout="layered",
-    )
-    parallel_config = SimpleNamespace(
-        data_parallel_rank_local=0,
-        cp_kv_cache_interleave_size=1,
-        decode_context_parallel_size=1,
-        prefill_context_parallel_size=1,
-    )
-    model_config = SimpleNamespace(
-        max_model_len=8,
-        runner_type="generate",
-        is_diffusion=False,
-        pooler_config=None,
-    )
-
-    def validate_block_size():
-        cache_config.validated = True
-
-    afd_config: dict[str, object] = {"role": role}
-    if async_dp:
-        afd_config.update(
-            {
-                "async": True,
-                "connector": "CAMAsyncAFDConnector",
-            }
-        )
+        def get_scheduler_cls(self):
+            return self.scheduler_cls
 
     return SimpleNamespace(
-        additional_config={} if role is None else {"afd": afd_config},
-        parallel_config=parallel_config,
+        additional_config={} if role is None else {"afd": {"role": role}},
+        parallel_config=SimpleNamespace(data_parallel_rank_local=0),
         device_config=SimpleNamespace(device_type=device_type),
-        scheduler_config=scheduler_config,
-        cache_config=cache_config,
-        model_config=model_config,
-        speculative_config=None,
-        ec_transfer_config=None,
-        kv_transfer_config=None,
-        adjust_dcp_kv_cache_interleave_size=lambda _groups: None,
-        is_mm_encoder_only=False,
-        max_concurrent_batches=1,
-        compilation_config=SimpleNamespace(
-            compilation_time=0.0,
-            encoder_compilation_time=0.0,
+        scheduler_config=SchedulerConfig(),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False,
+            prefix_caching_hash_algo="builtin",
+            native_plan=object(),
         ),
-        validate_block_size=validate_block_size,
+        model_config=SimpleNamespace(runner_type="generate", pooler_config=None),
     )
 
 
@@ -340,29 +249,22 @@ def test_engine_core_patch_skips_kv_scheduler_init_for_ffn(monkeypatch, device_t
     patch_module = _load_patch_module()
     importlib.reload(patch_module)
 
-    class Executor:
-        def __init__(self, vllm_config):
-            self.vllm_config = vllm_config
-            self.calls = []
-
-        def register_failure_callback(self, callback):
-            self.callback = callback
-
-        def collective_rpc(self, method):
-            self.calls.append(method)
-
-        def shutdown(self):
-            self.calls.append("shutdown")
-
-    from afd_plugin.compat.patches.engine_core import _AFDFFNNoopScheduler
-
     config = _config("ffn", device_type=device_type)
-    engine = core_module.EngineCore(config, Executor, log_stats=True)
+    if device_type == "npu":
+        engine = core_module.EngineCore(config, _native_executor, log_stats=True)
+        assert engine.log_stats
+    else:
+        engine = core_module.EngineCore(config, _native_executor, collect_stats=True)
+        assert engine.collect_stats
+        assert engine.get_weight_version() == "default"
+        assert engine.checkpoint_state() == (core_module.CheckpointState.RUNNING, None)
+        assert engine.scheduler.make_stats() is None
+        assert engine.scheduler.pause_state is core_module.PauseState.UNPAUSED
 
     assert engine.afd_config.role == "ffn"
-    assert isinstance(engine.scheduler, _AFDFFNNoopScheduler)
+    assert engine.get_supported_tasks() == ()
+    assert engine.scheduler.get_kv_event_publisher_config() is None
     assert engine.structured_output_manager is None
-    assert isinstance(engine.model_executor, Executor)
     assert config.cache_config.num_gpu_blocks == 0
     assert config.cache_config.num_cpu_blocks == 0
 
@@ -377,80 +279,57 @@ def test_late_loaded_ffn_returns_empty_kv_without_executor(monkeypatch, device_t
 
     result = core.EngineCore._initialize_kv_caches(SimpleNamespace(), config)
 
+    assert result.num_blocks == 0
+    assert result.kv_cache_tensors == []
     assert result.kv_cache_groups == []
     assert config.cache_config.num_gpu_blocks == 0
     assert config.cache_config.num_cpu_blocks == 0
     assert config.cache_config.enable_prefix_caching is False
     assert config.scheduler_config.enable_chunked_prefill is False
     scheduler = config.scheduler_config.get_scheduler_cls()()
+    assert scheduler.connector is None
+    assert scheduler.ec_connector is None
     assert scheduler.get_kv_connector() is None
     assert scheduler.get_ec_connector() is None
-
-
-def test_ffn_noop_scheduler_exposes_native_ready_protocol(monkeypatch):
-    """Both plugin-loading orders must survive the native ready handshake.
-
-    When the patches are installed before FFN EngineCore construction (fork
-    inheritance, in-process engines), the FFN divert at the top of
-    ``EngineCore.__init__`` runs and ``_make_ready_response`` later calls
-    ``scheduler.get_kv_event_publisher_config()`` unconditionally. The
-    early-loaded path therefore needs the same noop scheduler the
-    late-loaded path already gets.
-    """
-    _install_fake_vllm_core(monkeypatch)
-    _load_patch_module()
-    from afd_plugin.compat.patches.engine_core import _AFDFFNNoopScheduler
-
-    noop = _AFDFFNNoopScheduler()
-    assert noop.connector is None
-    assert noop.ec_connector is None
-    assert noop.get_kv_connector() is None
-    assert noop.get_ec_connector() is None
-    assert noop.get_kv_event_publisher_config() is None
-    assert noop.has_requests() is False
-    assert noop.has_unfinished_requests() is False
+    assert scheduler.get_kv_event_publisher_config() is None
+    assert scheduler.make_stats() is None
+    assert scheduler.has_requests() is False
+    assert scheduler.has_unfinished_requests() is False
 
 
 @pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_attention_uses_native_constructor_with_kv_layout_and_warmup(
-    monkeypatch, device_type
+@pytest.mark.parametrize("role", [None, "attention"])
+def test_non_ffn_scheduler_receives_native_kv_plan_and_stats(
+    monkeypatch, device_type, role
 ):
     core = _install_fake_vllm_core(monkeypatch, device_type=device_type)
     _load_patch_module()
-    config = _config("attention", device_type=device_type)
-    config.parallel_config.cp_kv_cache_interleave_size = 64
+    config = _config(role, device_type=device_type)
+    if device_type == "npu":
+        engine = core.EngineCore(config, _native_executor, log_stats=True)
+    else:
+        engine = core.EngineCore(config, _native_executor, collect_stats=True)
 
-    engine = core.EngineCore(config, KVCacheExecutor, log_stats=False)
-
-    assert engine.original_init_called
-    assert engine.model_executor.warmup_called
-    assert engine.model_executor.kv_cache_layout == "layered"
-    assert engine.model_executor.cp_kv_cache_interleave_size == 64
+    assert engine.scheduler.kv_cache_config is config.cache_config.native_plan
+    assert engine.scheduler.collect_stats is True
 
 
 @pytest.mark.parametrize("role", [None, "attention"])
-def test_v034_non_ffn_ready_response_keeps_native_prefix_hash_config(monkeypatch, role):
+def test_non_ffn_ready_response_keeps_native_prefix_hash_config(monkeypatch, role):
     core = _install_fake_vllm_core(monkeypatch)
     _load_patch_module()
-    # This test exercises native initialization and the ready payload. KV
-    # allocation is covered separately and does not participate in the check.
-    monkeypatch.setattr(
-        core.EngineCore,
-        "_initialize_kv_caches",
-        lambda self, config: SimpleNamespace(kv_cache_groups=[]),
-    )
     config = _config(role)
     config.cache_config.enable_prefix_caching = True
     config.num_hash_lookahead_tokens = 3
 
-    engine = core.EngineCoreProc(config, KVCacheExecutor, log_stats=False)
+    engine = core.EngineCoreProc(config, _native_executor, collect_stats=False)
     assert engine._make_ready_response().prefix_hash_config == SimpleNamespace(
         hash_algo="builtin", num_lookahead_tokens=3
     )
 
 
 @pytest.mark.parametrize("engine_type", ["EngineCoreProc", "DPEngineCoreProc"])
-def test_v034_non_ffn_keeps_native_busy_loop_exit(monkeypatch, engine_type):
+def test_non_ffn_keeps_native_busy_loop_exit(monkeypatch, engine_type):
     core = _install_fake_vllm_core(monkeypatch)
 
     def exit_native_loop(self):
@@ -458,7 +337,7 @@ def test_v034_non_ffn_keeps_native_busy_loop_exit(monkeypatch, engine_type):
 
     engine_class = getattr(core, engine_type)
     monkeypatch.setattr(engine_class, "run_busy_loop", exit_native_loop)
-    engine = engine_class(_config(None), KVCacheExecutor, log_stats=False)
+    engine = engine_class(_config(None), _native_executor, collect_stats=False)
     _load_patch_module()
     engine._handle_shutdown = lambda: False
 
@@ -466,34 +345,9 @@ def test_v034_non_ffn_keeps_native_busy_loop_exit(monkeypatch, engine_type):
         engine.run_busy_loop()
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-@pytest.mark.parametrize("role", [None, "attention"])
-def test_native_kv_config_preserves_worker_and_scheduler_alignment(
-    monkeypatch, device_type, role
-):
-    core = _install_fake_vllm_core(monkeypatch, device_type=device_type)
-    _load_patch_module()
-    config = _config(role, device_type=device_type)
-    worker_config = SimpleNamespace(kv_cache_groups=[], num_blocks=0)
-    monkeypatch.setattr(core, "get_kv_cache_configs", lambda *_args: [worker_config])
-    executor = KVCacheExecutor(config)
-    executor.kv_cache_specs = [{}]
-
-    result = core.EngineCore._initialize_kv_caches(
-        SimpleNamespace(model_executor=executor), config
-    )
-
-    assert result.hash_block_size == 16
-    assert result.cache_hit_alignment_tokens == 32
-    assert executor.kv_cache_configs[0].hash_block_size == 16
-    assert executor.kv_cache_configs[0].cache_hit_alignment_tokens == 32
-    assert executor.kv_cache_configs[0].kv_cache_layout == "layered"
-
-
 @pytest.mark.parametrize("role", [None, "attention"])
 def test_npu_measures_encoder_widths_before_kv_allocation(monkeypatch, role):
     core = _install_fake_vllm_core(monkeypatch, device_type="npu")
-    _load_patch_module()
     config = _config(role, device_type="npu")
     config.ec_transfer_config = SimpleNamespace(
         is_ec_producer=True, mm_encoder_output_widths={}
@@ -503,20 +357,19 @@ def test_npu_measures_encoder_widths_before_kv_allocation(monkeypatch, role):
     def measure_encoder_output_widths(config, _rpc):
         config.ec_transfer_config.mm_encoder_output_widths = widths
 
-    def allocate_kv_cache(*_args):
+    def allocate_kv_cache(self, vllm_config):
         # The native EC producer must dummy-encode before KV memory allocation.
-        assert config.ec_transfer_config.mm_encoder_output_widths == widths
-        return []
+        return dict(vllm_config.ec_transfer_config.mm_encoder_output_widths)
 
     monkeypatch.setattr(
         core, "measure_encoder_output_widths", measure_encoder_output_widths
     )
-    monkeypatch.setattr(core, "get_kv_cache_configs", allocate_kv_cache)
+    monkeypatch.setattr(core.EngineCore, "_initialize_kv_caches", allocate_kv_cache)
+    _load_patch_module()
 
-    engine = core.EngineCore(config, KVCacheExecutor, log_stats=False)
+    engine = core.EngineCore(config, _native_executor, log_stats=False)
 
-    assert config.ec_transfer_config.mm_encoder_output_widths == widths
-    assert engine.model_executor.warmup_called
+    assert engine.scheduler.kv_cache_config == widths
 
 
 @pytest.mark.parametrize("engine_type", ["EngineCoreProc", "DPEngineCoreProc"])
@@ -562,6 +415,22 @@ def test_engine_core_patch_runs_and_stops_ffn_loop(monkeypatch, engine_type):
     ]
 
 
+def test_ffn_shutdown_during_construction_skips_connector_start(monkeypatch):
+    core = _install_fake_vllm_core(monkeypatch)
+    _load_patch_module()
+    commands: list[str] = []
+    executor = SimpleNamespace(collective_rpc=commands.append)
+    engine = core.EngineCoreProc(
+        _config("ffn"), lambda config: executor, collect_stats=False
+    )
+    engine.shutdown_state = _EngineShutdownState.REQUESTED
+
+    with pytest.raises(SystemExit):
+        engine.run_busy_loop()
+
+    assert commands == []
+
+
 def test_ffn_connector_loop_replies_to_startup_utility_requests(monkeypatch):
     core_module = _install_fake_vllm_core(monkeypatch)
     _load_patch_module()
@@ -581,7 +450,7 @@ def test_ffn_connector_loop_replies_to_startup_utility_requests(monkeypatch):
         def shutdown(self):
             return None
 
-    engine = core_module.EngineCoreProc(_config("ffn"), Executor, log_stats=True)
+    engine = core_module.EngineCoreProc(_config("ffn"), Executor, collect_stats=True)
     engine.shutdown_state = _EngineShutdownState.RUNNING
     engine.input_queue.put_nowait(
         (
@@ -634,7 +503,7 @@ def test_engine_core_ffn_readiness_log_follows_start_rpc(monkeypatch):
         def shutdown(self):
             self.calls.append("shutdown")
 
-    engine = core_module.EngineCoreProc(_config("ffn"), Executor, log_stats=True)
+    engine = core_module.EngineCoreProc(_config("ffn"), Executor, collect_stats=True)
     engine.shutdown_state = _EngineShutdownState.RUNNING
 
     from afd_plugin.compat.patches import engine_core as engine_core_patch
@@ -679,7 +548,7 @@ def test_engine_core_ffn_start_rpc_failure_emits_no_readiness_log(monkeypatch, c
         def shutdown(self):
             self.calls.append("shutdown")
 
-    engine = core_module.EngineCoreProc(_config("ffn"), Executor, log_stats=True)
+    engine = core_module.EngineCoreProc(_config("ffn"), Executor, collect_stats=True)
     engine.shutdown_state = _EngineShutdownState.RUNNING
 
     with (

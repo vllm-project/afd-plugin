@@ -70,6 +70,13 @@ Each guide owns its extra fields, topology rules and launch examples:
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
+For CUDA AFD, `--all2all-backend auto` resolves to
+`allgather_reducescatter`. DBO uses `--dbo-schedule dispatch-combine-overlap`
+so each microbatch hands off its expert work to the FFN. The two-stage
+configuration `--ubatch-size 2` also enables DBO so that the native worker
+allocates independent workspaces for both stages. AFD rejects
+`all-reduce-overlap` with ubatching.
+
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
 
