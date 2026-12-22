@@ -5,18 +5,18 @@
 
 namespace deep_gemm {
 
-static std::string async_attn_send_source() {
-    return R"(
+static std::string async_attn_send_source(uint32_t width) {
+    return fmt::format(R"(
 #include <deep_gemm/async_attn_send.hpp>
 
-static void __instantiate() {
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_send::async_attn_send_impl<>);
-}
-)";
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_send::async_attn_send_impl<{}>);
+}}
+)", width);
 }
 
-static void launch_async_attn_send(mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
-    const auto code = async_attn_send_source();
+static void launch_async_attn_send(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
+    const auto code = async_attn_send_source(width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_send", code);
         return;

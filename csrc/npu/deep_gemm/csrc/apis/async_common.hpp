@@ -9,15 +9,16 @@ using Pair = std::tuple<torch::Tensor, torch::Tensor>;
 using Layer = std::tuple<Pair, Pair>;
 
 struct Endpoint {
-    const uint32_t rank;
+    const uint32_t rank, width;
     SymmBuffer handle;
     // Own the tensors behind every pointer until the endpoint has drained.
     std::vector<Layer> layers;
     torch::Tensor pointers;
     const float clamp;
 
-    Endpoint(uint32_t rank, const std::string& name, float clamp):
-        rank(rank), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
+    Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
+        rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
+        DJ_HOST_ASSERT(valid_width(width));
         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
     }
 
@@ -72,7 +73,7 @@ struct Endpoint {
 
     void check_ticket(uint32_t slot, uint64_t tag) const {
         DJ_HOST_ASSERT(rank < kAttention && slot < kSlots && generation(tag) > 0);
-        DJ_HOST_ASSERT(layer(tag) < layers.size() && rows(tag) && rows(tag) <= kCapacity);
+        DJ_HOST_ASSERT(layer(tag) < layers.size() && rows(tag) <= kCapacity);
     }
 };
 

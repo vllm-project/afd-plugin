@@ -7,7 +7,7 @@ from .async_mega import AsyncMegaBuffer, Ticket
 
 def async_attn_send(buffer: AsyncMegaBuffer, slot: int, layer: int) -> Ticket:
     state = buffer.attention_slot(slot)
-    if state.pending is not None or not state.rows:
+    if state.pending is not None or state.rows is None:
         raise RuntimeError("Acquire the slot exactly once before sending")
     if not 0 <= layer < buffer.layers:
         raise ValueError("Layer outside the bound table")

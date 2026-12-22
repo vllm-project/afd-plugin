@@ -10,7 +10,7 @@ static void send(split::Endpoint& ep, uint32_t slot, uint64_t tag) {
         ep.check_ticket(slot, tag);
     else
         DJ_HOST_ASSERT(ep.rank < split::kAttention && slot == 0);
-    launch_async_attn_send(ep.address(), slot, tag);
+    launch_async_attn_send(ep.width, ep.address(), slot, tag);
 }
 
 } // namespace deep_gemm::mega_moe::async_attn_send

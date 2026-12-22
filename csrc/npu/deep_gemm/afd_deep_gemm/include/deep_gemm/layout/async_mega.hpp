@@ -4,8 +4,8 @@
 
 namespace deep_gemm::mega_moe::split {
 
-// The HCCL address space has eight endpoints. The GEMM cursor only sees one
-// active source and the local experts of a single F. Never use EP8 for either.
+// The HCCL address space has eight endpoints. The GEMM cursor sees the CP
+// sources of one logical DP, while expert ownership remains fixed at EP4.
 constexpr uint32_t kAttention = 4, kOwners = 4, kWorld = kAttention + kOwners;
 constexpr uint32_t kSlots = 2, kLanes = kAttention * kSlots;
 constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
@@ -13,8 +13,12 @@ constexpr uint32_t kCapacity = 4096, kTopK = 6, kHidden = 5120, kIntermediate = 
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
 constexpr layout::Workspace kA{{1, 1, 1, kCapacity, kTopK, kHidden, kIntermediate}};
-constexpr layout::Workspace kF{{1, kLocal, 0, kCapacity, kTopK, kHidden, kIntermediate}};
-static_assert(kF.config.get_num_max_m_blocks() >= kLocal + kRoutes / layout::BLOCK_M);
+// num_ranks controls prefix width. The scheduler derives local experts via
+// num_experts / num_ranks. Preserve the per-source capacity for reverse indices.
+template <uint32_t CP>
+inline constexpr layout::Workspace kF{{CP, CP * kLocal, 0, kCapacity, kTopK, kHidden, kIntermediate}};
+constexpr bool valid_width(uint32_t width) { return width == 1 || width == 2 || width == 4; }
+static_assert(kCapacity * kAttention <= UINT16_MAX);
 static_assert(kRoutes < (1u << 24) && kCapacity <= UINT16_MAX && kLayers <= UINT16_MAX);
 static_assert(kExperts % kNumAIVs == 0 && kNumAIVs % kOwners == 0);
 
@@ -27,16 +31,22 @@ constexpr __aicore__ uint32_t generation(uint64_t value) { return value >> 32; }
 constexpr __aicore__ uint32_t layer(uint64_t value) { return (value >> 16) & 0xffffu; }
 constexpr __aicore__ uint32_t rows(uint64_t value) { return value & 0xffffu; }
 
+// Logical queue order: (DP, slot). Physical order: (A rank, slot).
+template <uint32_t CP>
+constexpr __aicore__ uint32_t physical_lane(uint32_t logical, uint32_t member) {
+    return ((logical / kSlots) * CP + member) * kSlots + logical % kSlots;
+}
+
 struct alignas(kL2SectorBytes) Flag { uint64_t value; };
 
 struct Control {
     Flag done[kSlots][kOwners];  // A: all writes and input reads retired
     Flag posted[kLanes];        // F: producer owns one cell until its matching done
     Flag closed[kAttention];
-    Flag consumed[kLanes];      // F: private single-stream consumer cursor
+    Flag consumed[kLanes];      // F: physical tags retained for per-member acknowledgements
     Flag claim_step;
-    uint64_t selected;
-    uint32_t lane;
+    uint64_t selected;          // common generation and layer, sum of members' rows
+    uint32_t lane;              // logical queue, not a physical source
     uint32_t next;
 };
 
@@ -48,10 +58,13 @@ struct Inbox {
 };
 
 constexpr uint64_t kStart = aligned(sizeof(Control), 512ull);
-constexpr uint64_t kInboxOffset = kStart + kF.num_aligned_bytes;
-constexpr uint64_t kFBytes = kInboxOffset + kLanes * sizeof(Inbox);
+template <uint32_t CP>
+inline constexpr uint64_t kInboxOffset = kStart + kF<CP>.num_aligned_bytes;
+template <uint32_t CP>
+inline constexpr uint64_t kFBytes = kInboxOffset<CP> + kLanes * sizeof(Inbox);
 constexpr uint64_t kABytes = kStart + kSlots * kA.num_aligned_bytes;
-constexpr uint64_t kBytes = aligned(kABytes > kFBytes ? kABytes : kFBytes, 2ull << 20);
+constexpr uint64_t kBytes = aligned(kABytes > kFBytes<4> ? kABytes : kFBytes<4>, 2ull << 20);
+static_assert(kFBytes<1> <= kBytes && kFBytes<2> <= kBytes && kFBytes<4> <= kBytes);
 constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
     return kStart + slot * kA.num_aligned_bytes;
 }
@@ -68,8 +81,9 @@ __aicore__ inline GM peer(layout::SymBuffer sym, uint32_t rank) {
 __aicore__ inline __gm__ Control* control(GM base) {
     return reinterpret_cast<__gm__ Control*>(base);
 }
+template <uint32_t CP>
 __aicore__ inline __gm__ Inbox* inbox(GM base, uint32_t lane) {
-    return reinterpret_cast<__gm__ Inbox*>(base + kInboxOffset) + lane;
+    return reinterpret_cast<__gm__ Inbox*>(base + kInboxOffset<CP>) + lane;
 }
 #endif
 

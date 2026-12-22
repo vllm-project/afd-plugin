@@ -8,7 +8,7 @@ from .async_mega import ATTENTION, AsyncMegaBuffer
 def async_mega_ffn(
     buffer: AsyncMegaBuffer, receipt: torch.Tensor | None = None
 ) -> None:
-    """Optional int32[5] receipt holds generation, lane, layer, rows and routes."""
+    """Optional int32[5] holds generation, DP slot, layer, total rows and F routes."""
     buffer.check_active()
     if buffer.rank < ATTENTION:
         raise ValueError("Only F ranks may post FFN work")

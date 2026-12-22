@@ -5,18 +5,18 @@
 
 namespace deep_gemm {
 
-static std::string async_attn_recv_source() {
-    return R"(
+static std::string async_attn_recv_source(uint32_t width) {
+    return fmt::format(R"(
 #include <deep_gemm/async_attn_recv.hpp>
 
-static void __instantiate() {
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_recv::async_attn_recv_impl<>);
-}
-)";
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_recv::async_attn_recv_impl<{}>);
+}}
+)", width);
 }
 
-static void launch_async_attn_recv(mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output) {
-    const auto code = async_attn_recv_source();
+static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output) {
+    const auto code = async_attn_recv_source(width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_recv", code);
         return;

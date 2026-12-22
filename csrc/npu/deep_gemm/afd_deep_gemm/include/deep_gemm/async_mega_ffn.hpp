@@ -415,7 +415,17 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
-                                         float activation_clamp, uint32_t core_idx, GM remote_base, __gm__ Inbox* input) {
+                                         float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
+                                         uint32_t lane, uint32_t slot) {
+    constexpr uint32_t CP = kWorkspace.config.num_ranks;
+    GM sources[CP];
+    __gm__ Inbox* inputs[CP];
+    #pragma unroll
+    for (uint32_t m = 0; m < CP; ++m) {
+        const uint32_t src = physical_lane<CP>(lane, m);
+        sources[m] = peer(sym, src / kSlots) + slot_offset(slot);
+        inputs[m] = inbox<CP>(local_base(sym), src);
+    }
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t kNumOutputSFPairs = 2;
@@ -471,6 +481,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
 
         uint32_t expert_m_begin;
+        uint32_t prefix[CP];
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
@@ -484,6 +495,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 return;
 
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin);
+            if constexpr (CP > 1) {
+                const auto ends = kWorkspace.expert_src_m_end.get_ptr(
+                    buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+                #pragma unroll
+                for (uint32_t m = 0; m < CP - 1; ++m)
+                    pull.prefix[m] = asc_load_dev(ends + m);
+            }
         }
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
@@ -493,8 +511,21 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
+            const uint32_t merged_row = pull.expert_m_begin + m_idx_in_block;
+            uint32_t member = 0, begin = 0;
+            if constexpr (CP > 1) {
+                // Equal prefixes skip zero-count members, including a leading empty shard.
+                #pragma unroll
+                for (uint32_t m = 0; m < CP - 1; ++m) {
+                    if (merged_row >= pull.prefix[m]) {
+                        member = m + 1;
+                        begin = pull.prefix[m];
+                    }
+                }
+            }
+            const auto remote_base = sources[member];
             const auto token_metadata = asc_load_dev(
-                &input->record[pull.expert.local_expert_idx][pull.expert_m_begin + m_idx_in_block]);
+                &inputs[member]->record[pull.expert.local_expert_idx][merged_row - begin]);
             wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
             const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
@@ -522,7 +553,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 
             // Copy route weights as FP32 bits while DMA runs
             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
-            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx));
+            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (member << 24));
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -685,7 +716,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const auto dst = kA.combine_input.get_ptr(remote_base, static_cast<uint64_t>(combine_m_idx) * kHidden);
+            const auto dst = kA.combine_input.get_ptr(CP == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
@@ -718,11 +749,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent, num_routed_m_blocks - 1, kNumAICores);
 }
 
-template <uint32_t kWidth = kWorld>
+template <uint32_t CP>
 __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ uint64_t* table,
                                                  uint32_t layers, uint64_t step, float clamp,
                                                  __gm__ uint32_t* receipt) {
-    static_assert(kWidth == kWorld);
+    static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
     const auto base = local_base(sym);
@@ -730,7 +761,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const uint32_t owner = sym.rank_idx - kAttention;
     if ASCEND_IS_AIC {
         if (core == 0)
-            claim(ctl, base, step, receipt, owner, layers);
+            claim<CP>(ctl, base, step, receipt, owner, layers);
     }
     comm::wait_until([&]() __aicore__ {
         return asc_load_dev(&ctl->claim_step.value) == step;
@@ -746,21 +777,25 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const auto p = table + layer(tag) * 4;
     const layout::Weights weights{load_pair(p), load_pair(p + 2), {}, {}};
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kF, false>(buffer, count, sym.rank_idx, weights, core);
+        aic_gemm_pipeline<kF<CP>, false>(buffer, count, sym.rank_idx, weights, core);
         return;
     }
     if (asc_get_sub_block_id() == 0) {
-        const auto blocks = asc_load_dev(kF.routed_m_block_count.get_ptr(buffer));
-        aiv0_weight_pipeline<kF, false>(buffer, count, blocks, weights, core);
+        const auto blocks = asc_load_dev(kF<CP>.routed_m_block_count.get_ptr(buffer));
+        aiv0_weight_pipeline<kF<CP>, false>(buffer, count, blocks, weights, core);
     } else {
-        const auto source = peer(sym, lane / kSlots);
-        aiv1_epilogue_comm<kF, false>(buffer, count, sym.rank_idx, clamp, core,
-                                      source + slot_offset(slot), inbox(base, lane));
+        aiv1_epilogue_comm<kF<CP>, false>(buffer, count, sym.rank_idx, clamp, core, sym, lane, slot);
         if (core == 0) {
-            // Zero routes take the same release path. Done protects both input
-            // lifetime and output visibility for this exact generation.
+            // Input reads and writes to all CP peers have retired. Return each
+            // member's original tag, never its group's total or a newer posted tag.
             asc_sync_data_barrier(DSB_DDR);
-            asc_store_dev(&control(source)->done[slot][owner].value, tag);
+            #pragma unroll
+            for (uint32_t m = 0; m < CP; ++m) {
+                const uint32_t src = physical_lane<CP>(lane, m);
+                const auto source = peer(sym, src / kSlots);
+                const uint64_t member_tag = CP == 1 ? tag : asc_load_dev(&ctl->consumed[src].value);
+                asc_store_dev(&control(source)->done[slot][owner].value, member_tag);
+            }
             asc_sync_data_barrier(DSB_DDR);
         }
     }

@@ -6,26 +6,40 @@
 namespace deep_gemm::mega_moe::async_mega_ffn {
 using namespace split;
 
-// One F stream, one claimant per invocation. A lane remains immutable until
-// this owner acknowledges it. The cursor skips absent DPs and empty DBO slots.
+// Each F has one claimant. Probe complete DP/slot groups without consuming
+// any partial group or forcing a ready DBO slot to wait for its sibling.
+template <uint32_t CP>
 __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
                              __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers) {
+    constexpr uint32_t queues = kLanes / CP;
+    static_assert(kF<CP>.config.get_num_max_m_blocks() >= kLocal + CP * kRoutes / layout::BLOCK_M);
     uint32_t lane = asc_load_dev(&ctl->next);
     uint64_t tag = 0;
+    uint64_t members[CP]{};
     comm::wait_until([&]() __aicore__ {
-        for (uint32_t attempt = 0; attempt < kLanes; ++attempt) {
-            const uint64_t posted = asc_load_dev(&ctl->posted[lane].value);
-            const uint64_t previous = asc_load_dev(&ctl->consumed[lane].value);
-            if (generation(posted) > generation(previous)) {
+        for (uint32_t attempt = 0; attempt < queues; ++attempt) {
+            uint32_t total = 0, ready = 0;
+            for (uint32_t m = 0; m < CP; ++m) {
+                const uint32_t src = physical_lane<CP>(lane, m);
+                const uint64_t posted = asc_load_dev(&ctl->posted[src].value);
+                const uint64_t previous = asc_load_dev(&ctl->consumed[src].value);
+                if (posted == previous)
+                    break;
                 if (generation(posted) != generation(previous) + 1 || layer(posted) >= layers ||
-                    !rows(posted) || rows(posted) > kCapacity) {
-                    __asc_aicore::printf("FFN bad ticket F=%u lane=%u tag=%llu prior=%llu\n", owner, lane, posted, previous);
+                    rows(posted) > kCapacity || (m && (posted >> 16) != (members[0] >> 16))) {
+                    __asc_aicore::printf("FFN mismatched CP ticket F=%u lane=%u src=%u tag=%llu prior=%llu first=%llu\n",
+                                         owner, lane, src, posted, previous, members[0]);
                     trap();
                 }
-                tag = posted;
+                members[m] = posted;
+                total += rows(posted);
+                ++ready;
+            }
+            if (ready == CP) {
+                tag = ticket(generation(members[0]), layer(members[0]), total);
                 return true;
             }
-            lane = (lane + 1) % kLanes;
+            lane = (lane + 1) % queues;
         }
         // An A may only close after both receives have drained on the device.
         for (uint32_t a = 0; a < kAttention; ++a) {
@@ -40,22 +54,39 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
     asc_sync_data_barrier(DSB_DDR);
     uint32_t routes = 0, blocks = 0;
     if (tag) {
-        const auto input = inbox(base, lane);
         const auto scratch = base + kStart;
-        for (uint32_t e = 0; e < kLocal; ++e) {
-            const uint32_t count = asc_load_dev(&input->count[e]);
-            if (count > rows(tag) * kTopK - routes) {
-                __asc_aicore::printf("FFN overflow F=%u lane=%u tag=%llu expert=%u\n", owner, lane, tag, e);
-                trap();
-            }
-            routes += count;
-            blocks += kF.config.get_routed_m_blocks<false>(count);
-            // Exactly one live source per claim, no padding between live rows.
-            asc_store_dev(kF.expert_src_m_end.get_ptr(scratch, e * kF.config.src_m_end_gm_stride), count);
+        __gm__ Inbox* inputs[CP];
+        uint32_t remaining[CP];
+        #pragma unroll
+        for (uint32_t m = 0; m < CP; ++m) {
+            inputs[m] = inbox<CP>(base, physical_lane<CP>(lane, m));
+            remaining[m] = rows(members[m]) * kTopK;
         }
-        asc_store_dev(kF.routed_m_block_count.get_ptr(scratch), blocks);
-        asc_store_dev(&ctl->consumed[lane].value, tag);
-        asc_store_dev(&ctl->next, (lane + 1) % kLanes);
+        // Concatenate only the live rows of one expert. Compute the M-block
+        // count once per merged expert, not once per CP source.
+        for (uint32_t e = 0; e < kLocal; ++e) {
+            const auto ends = kF<CP>.expert_src_m_end.get_ptr(scratch, e * kF<CP>.config.src_m_end_gm_stride);
+            uint32_t prefix = 0;
+            #pragma unroll
+            for (uint32_t m = 0; m < CP; ++m) {
+                const uint32_t count = asc_load_dev(&inputs[m]->count[e]);
+                if (count > remaining[m]) {
+                    __asc_aicore::printf("FFN overflow F=%u lane=%u member=%u tag=%llu expert=%u\n",
+                                         owner, lane, m, members[m], e);
+                    trap();
+                }
+                remaining[m] -= count;
+                prefix += count;
+                asc_store_dev(ends + m, prefix);
+            }
+            routes += prefix;
+            blocks += kF<CP>.config.template get_routed_m_blocks<false>(prefix);
+        }
+        asc_store_dev(kF<CP>.routed_m_block_count.get_ptr(scratch), blocks);
+        #pragma unroll
+        for (uint32_t m = 0; m < CP; ++m)
+            asc_store_dev(&ctl->consumed[physical_lane<CP>(lane, m)].value, members[m]);
+        asc_store_dev(&ctl->next, (lane + 1) % queues);
     }
     asc_store_dev(&ctl->lane, lane);
     asc_store_dev(&ctl->selected, tag);

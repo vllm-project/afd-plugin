@@ -7,9 +7,9 @@ using namespace split;
 
 // Input and scales live in the selected A slot. The F cards pull them directly.
 // A zero ticket is an explicit shutdown after draining, never an empty replay.
-template <uint32_t kCores = kNumAIVs>
+template <uint32_t CP>
 __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t slot, uint64_t tag) {
-    static_assert(kCores == kNumAIVs);
+    static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const uint32_t core = block_idx;
     if (tag == 0) {
@@ -19,9 +19,9 @@ __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t 
         return;
     }
     const uint32_t lane = sym.rank_idx * kSlots + slot;
-    const auto target = peer(sym, kAttention + core / (kCores / kOwners));
+    const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
     asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
-        local_base(sym) + slot_offset(slot), inbox(target, lane), rows(tag), core);
+        local_base(sym) + slot_offset(slot), inbox<CP>(target, lane), rows(tag), core);
     // Fence every VF's remote writes, including explicit counts of zero.
     constexpr uint32_t kPublished = 12;
     asc_sync_inter_arrive(PIPE_V, kPublished);

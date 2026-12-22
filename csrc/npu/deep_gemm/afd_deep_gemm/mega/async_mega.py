@@ -51,7 +51,7 @@ class Ticket:
 class Slot:
     inputs: Inputs
     generation: int = 0
-    rows: int = 0
+    rows: int | None = None
     pending: Ticket | None = None
     last: torch.npu.Event | None = None
     producer: int | None = None
@@ -64,14 +64,36 @@ class AsyncMegaBuffer:
     A slot has a single host producer. FFN submissions use one stream per F.
     """
 
-    def __init__(self, group: dist.ProcessGroup, *, clamp: float = DEFAULT_CLAMP):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        *,
+        attn_ranks_per_dp: int = 1,
+        clamp: float = DEFAULT_CLAMP,
+    ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
         self.group = group
         self.rank = group.rank()
         self.device = torch.npu.current_device()
+        # Negotiate once before registering memory: mixed CP widths imply
+        # different inbox offsets. No host collective in Send, FFN or Recv.
+        width = attn_ranks_per_dp
+        valid = type(width) is int and width in (1, 2, 4)
+        local = torch.tensor([width if valid else 0], dtype=torch.int32, device="npu")
+        widths = torch.empty(group.size(), dtype=torch.int32, device="npu")
+        dist.all_gather_into_tensor(widths, local, group=group)
+        agreed = widths.cpu().tolist()
+        if not valid or any(w != width for w in agreed):
+            raise ValueError(
+                f"Expected one common attn_ranks_per_dp in 1/2/4: {agreed}"
+            )
+        self.attn_ranks_per_dp = width
+        self.dp_size = ATTENTION // width
+        self.dp_id = self.rank // width if self.rank < ATTENTION else None
+        self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         name = group._get_backend(torch.device("npu")).get_hccl_comm_name(self.rank)
-        self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp)
+        self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION
@@ -83,6 +105,13 @@ class AsyncMegaBuffer:
         self.closed = False
         torch.npu.synchronize()
         dist.barrier(group=group)
+
+    def dp_members(self, dp: int) -> tuple[int, ...]:
+        """Physical A ranks for an FFN logical queue's DP."""
+        if not 0 <= dp < self.dp_size:
+            raise ValueError("Invalid attention DP")
+        start = dp * self.attn_ranks_per_dp
+        return tuple(range(start, start + self.attn_ranks_per_dp))
 
     def bind_weights(self, layers: Sequence[Layer]) -> None:
         """Supply DG-transformed L1/L2 pairs, shared on A and routed on F."""
@@ -107,11 +136,9 @@ class AsyncMegaBuffer:
     def acquire(self, slot: int, rows: int) -> Inputs:
         """Return a writable FP8 snapshot. Fill and publish on the current stream."""
         state = self.attention_slot(slot)
-        if not 1 <= rows <= CAPACITY:
-            raise ValueError(
-                "Skip empty replay and limit rows to the registered capacity"
-            )
-        if state.rows or state.generation >= MAX_GENERATION:
+        if not 0 <= rows <= CAPACITY:
+            raise ValueError("Expected a CP shard within the registered row capacity")
+        if state.rows is not None or state.generation >= MAX_GENERATION:
             raise RuntimeError("Slot busy or generation exhausted")
         stream = torch.npu.current_stream()
         if state.last is not None:
@@ -123,7 +150,7 @@ class AsyncMegaBuffer:
     def finish(self) -> None:
         """A signals close only after its last Recv. F finishes already posted work."""
         self.check_active()
-        if any(s.rows for s in self.slots):
+        if any(s.rows is not None for s in self.slots):
             raise RuntimeError("Drain all outstanding tickets before shutdown")
         if self.rank < ATTENTION:
             stream = torch.npu.current_stream()

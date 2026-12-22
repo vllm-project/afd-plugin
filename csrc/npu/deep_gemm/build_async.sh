@@ -32,24 +32,29 @@ cache = Path(os.environ["DG_JIT_CACHE_DIR"])
 check(Path(dg._C.__file__).resolve().parent == root, "wrong host extension")
 check(not torch.npu.is_initialized(), "unexpected device context")
 print("HOST_OK", dg._C.__file__, dg._C._async_dims)
-kernels = dg.precompile_async(arch=3510)
-check(set(kernels) == {"async_attn_send", "async_mega_ffn", "async_attn_recv"}, "bad manifest")
-stamps = {}
-for name, entry in kernels.items():
-    obj = entry / "kernel.o"
-    check(obj.resolve().is_relative_to(cache) and obj.read_bytes()[:4] == b"\x7fELF", name)
-    meta = json.loads((entry / "meta.json").read_text())
-    check(meta["compiler_options"]["arch"] == 3510 and
-          meta["config"]["include_dirs"] == [str(root / "include")], "unexpected compiler inputs")
-    sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
-    matches = [s for s in sections.splitlines() if ".ascend.meta." in s and name + "_impl" in s]
-    check(matches, f"{name} has no kernel metadata")
-    if name != "async_attn_send":
-        check(all(any(suffix in s for s in matches) for suffix in ("_mix_aic", "_mix_aiv")), name)
-    stamps[name] = obj.stat().st_mtime_ns
-    print("ELF_OK", name, obj.stat().st_size, hashlib.sha256(obj.read_bytes()).hexdigest())
-check(dg.precompile_async(arch=3510) == kernels, "cache changed")
-check(all((d / "kernel.o").stat().st_mtime_ns == stamps[k] for k,d in kernels.items()), "cache miss")
+print("WORKSPACE_BYTES A,F1,F2,F4", dg._C._async_workspace_bytes)
+unique = set()
+for cp in (1, 2, 4):
+    kernels = dg.precompile_async(arch=3510, attn_ranks_per_dp=cp)
+    check(set(kernels) == {"async_attn_send", "async_mega_ffn", "async_attn_recv"}, "bad manifest")
+    stamps = {}
+    for name, entry in kernels.items():
+        obj = entry / "kernel.o"
+        check(obj.resolve().is_relative_to(cache) and obj.read_bytes()[:4] == b"\x7fELF", name)
+        meta = json.loads((entry / "meta.json").read_text())
+        check(meta["compiler_options"]["arch"] == 3510 and
+              meta["config"]["include_dirs"] == [str(root / "include")], "unexpected compiler inputs")
+        sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
+        matches = [s for s in sections.splitlines() if ".ascend.meta." in s and name + "_impl" in s]
+        check(matches, f"{name} has no kernel metadata")
+        if name != "async_attn_send":
+            check(all(any(suffix in s for s in matches) for suffix in ("_mix_aic", "_mix_aiv")), name)
+        check(entry not in unique, "unexpected JIT key reuse across CP widths")
+        unique.add(entry)
+        stamps[name] = obj.stat().st_mtime_ns
+        print("ELF_OK", cp, name, obj.stat().st_size, hashlib.sha256(obj.read_bytes()).hexdigest())
+    check(dg.precompile_async(arch=3510, attn_ranks_per_dp=cp) == kernels, "cache changed")
+    check(all((d / "kernel.o").stat().st_mtime_ns == stamps[k] for k,d in kernels.items()), "cache miss")
 check(not torch.npu.is_initialized() and "deep_gemm._C" not in sys.modules, "unexpected device or import")
-print("ASYNC_BUILD_OK dav-3510 cold=3 reuse=3 npu_initialized=False")
+print("ASYNC_BUILD_OK dav-3510 cp=1,2,4 cold=9 reuse=9 npu_initialized=False")
 PY

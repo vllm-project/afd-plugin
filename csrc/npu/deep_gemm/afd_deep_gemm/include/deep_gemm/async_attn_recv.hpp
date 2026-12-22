@@ -539,15 +539,24 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
 }
 
-template <uint32_t kWidth = kWorld>
+template <uint32_t CP>
 __global__ __mix__(1, 2) void async_attn_recv_impl(layout::SymBuffer sym, uint32_t slot, uint64_t tag,
                                                   layout::Weights weights, float clamp,
                                                   __gm__ bfloat16_t* output) {
-    static_assert(kWidth == kWorld);
+    static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
     const auto buffer = local_base(sym) + slot_offset(slot);
     const uint32_t count = rows(tag);
+    // A partial replay can leave this member empty. It still owns a ticket
+    // until all four F ranks acknowledge the published zero counts.
+    if (!count) {
+        if ASCEND_IS_AIV {
+            if (core == 0 && asc_get_sub_block_id() == 0)
+                wait_for_owner_writes(sym, slot, tag);
+        }
+        return;
+    }
     if ASCEND_IS_AIC {
         aic_gemm_pipeline<kA, false>(buffer, count, sym.rank_idx, weights, core);
         return;

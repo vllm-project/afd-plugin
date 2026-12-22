@@ -42,9 +42,11 @@ __all__ = [
 ]
 
 
-def precompile_async(*, arch: int) -> dict[str, Path]:
+def precompile_async(*, arch: int, attn_ranks_per_dp: int = 1) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
     return {
         name: Path(entry)
-        for name, entry in _C._precompile_async(__version__, _ROOT, arch).items()
+        for name, entry in _C._precompile_async(
+            __version__, _ROOT, arch, attn_ranks_per_dp
+        ).items()
     }

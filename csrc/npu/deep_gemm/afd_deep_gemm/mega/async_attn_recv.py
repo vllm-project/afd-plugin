@@ -14,7 +14,7 @@ def async_attn_recv(buffer: AsyncMegaBuffer, ticket: Ticket) -> torch.Tensor:
     buffer.endpoint.recv(ticket.slot, ticket.tag, y)
     state.last = torch.npu.Event()
     state.last.record()
-    state.rows = 0
+    state.rows = None
     state.pending = None
     state.producer = None
     return y
