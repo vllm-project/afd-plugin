@@ -14,8 +14,7 @@ lists only its defaults and model-specific notes.
 
 Recipe names encode their layout, DP/TP shape, and mode. DeepSeek-V2-Lite and
 Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
-`2a2f_eager_dp1tp2.sh`; Qwen3-235B-A22B-FP8 provides `2a2f` eager, graph and
-DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. DeepSeek-V2-Lite also provides
+`2a2f_eager_dp1tp2.sh`. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash provides
 `2a2f_{eager,graph}_dp2tp1.sh`, and Gemma 4 26B-A4B provides
@@ -28,8 +27,7 @@ model README lists its exact filenames and defaults.
 ├── deepseek_v2_lite/       # BF16 payload
 ├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
 ├── gemma4_26b_a4b/         # BF16 payload, text model
-├── qwen3_30b_a3b/          # BF16 payload
-└── qwen3_235b_a22b_fp8/    # FP8 payload (fp8_block128_fp32)
+└── qwen3_30b_a3b/          # BF16 payload
 ```
 
 Each `prefill_decode_colocation` script sets the model, its tuning and mode
@@ -39,6 +37,11 @@ pod. The `prefill_decode_disaggregation` scripts run on the shared
 [disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
 see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
+
+The recipes run the FFN on the
+[standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md) by
+default; `FFN_LAUNCH=worker` runs it as `vllm serve` instead. See
+[FFN launch](../common/README.md#ffn-launch).
 
 ## Prerequisites
 
@@ -58,12 +61,14 @@ see the
   export AFDEP_NCCL_ROOT=$NCCL LD_LIBRARY_PATH=$NCCL/lib:${LD_LIBRARY_PATH:-}
   ```
 
-- Free ports `6239` (AFD rendezvous), `18000` (Attention API) and `18001`
-  (FFN, serves no requests); across pods also `13345` (Attention DP RPC) and
-  `13355` (FFN DP RPC).
+- Free ports `6239` (AFD rendezvous), `6240` (the FFN service's `torchrun`
+  world), `18000` (Attention API) and `18001` up to `18000` plus the pod's FFN
+  GPUs (the FFN service ranks' management API, or the `vllm serve` FFN's API
+  on `18001`); across pods also `13345` (Attention DP RPC) and `13355`
+  (`vllm serve` FFN DP RPC).
 
-The scripts call `vllm serve` directly rather than through `uv run`, so they
-use the environment that holds afdEP-comm.
+The scripts call `vllm serve` and `torchrun` directly rather than through
+`uv run`, so they use the environment that holds afdEP-comm.
 
 ## Layout
 
@@ -149,13 +154,6 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN's `--moe-backend` selects its vLLM experts kernel; `auto` picks
-  as native DeepEP V2 does (see
-  [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path)).
-  BF16 recipes use `auto` (Triton); block-FP8 recipes set `deep_gemm` in
-  `FFN_ARGS`, and the DeepSeek-V4-Flash recipes set `marlin` there for its
-  MXFP4 experts. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
-  Attention's unquantized experts.
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the

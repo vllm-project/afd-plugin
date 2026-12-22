@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
-Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16 and DeepSeek-V4-Flash
-DeepEP M2N recipes start the FFN on the standalone FFN service under
-``torchrun``, the FP8 and P2P recipes keep ``vllm serve``, and Attention always
-runs ``vllm serve``.
+Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the DeepEP M2N recipes start
+the FFN on the standalone FFN service under ``torchrun``, the P2P recipes keep
+``vllm serve``, and Attention always runs ``vllm serve``.
 """
 
 from __future__ import annotations
@@ -35,21 +34,13 @@ def launcher_recipes(*patterns: str) -> list[Path]:
     )
 
 
-BF16_M2N_RECIPES = launcher_recipes(
-    f"DeepEPM2NAFDConnector/qwen3_30b_a3b/{STAGE}/*.sh",
-    f"DeepEPM2NAFDConnector/deepseek_v2_lite/{STAGE}/*.sh",
-    f"DeepEPM2NAFDConnector/gemma4_26b_a4b/{STAGE}/*.sh",
-)
-GEMMA4_RECIPES = [r for r in BF16_M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b"]
+M2N_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/*/{STAGE}/*.sh")
+GEMMA4_RECIPES = [r for r in M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b"]
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
 GEMMA4_GRAPH = M2N / "gemma4_26b_a4b" / STAGE / "2a2f_graph_dp2tp1.sh"
-WORKER_RECIPES = launcher_recipes(
-    f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
-    f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
-)
+P2P_RECIPES = launcher_recipes(f"P2pNcclAFDConnector/*/{STAGE}/*.sh")
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
@@ -65,13 +56,13 @@ def recipe_id(recipe: Path) -> str:
 
 
 def test_recipe_sets_are_found() -> None:
-    assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 10
-    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
+    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 12
+    assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 9
     assert GEMMA4_GRAPH in GEMMA4_RECIPES and len(GEMMA4_RECIPES) == 3
     assert len(DSV4_FLASH_RECIPES) == 2
 
 
-@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
     pod = commands(recipe)
     ffn, attention = pod["ffn.log"], pod["attn.log"]
@@ -91,7 +82,7 @@ def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
-@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     """As in the E2E harness: Attention's control payloads drive every FFN step
     and graph capture, so the batch, length and capture budgets stay there."""
@@ -169,8 +160,8 @@ def test_capture_size_in_vllm_args_reaches_the_service_as_given() -> None:
     assert attention.count("--max-cudagraph-capture-size") == 2
 
 
-@pytest.mark.parametrize("recipe", WORKER_RECIPES, ids=recipe_id)
-def test_fp8_and_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
+@pytest.mark.parametrize("recipe", P2P_RECIPES, ids=recipe_id)
+def test_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
     pod = commands(recipe, LAYOUT="2A2F")
 
     assert pod["ffn.log"].startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
