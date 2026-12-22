@@ -73,8 +73,8 @@ GRAPH_REPLAYS = 3
 HOST = "127.0.0.1"
 EXTRA_CONFIG = {"capacity_tokens_per_rank": CAPACITY}
 FP8_PAYLOAD = "fp8_block128_fp32"
-# The FP8 case pins DeepGEMM, as the FP8 recipes do; the FFN then reports the
-# FP8 payload, since DeepGEMM takes FP8 input.
+# The FP8 case pins DeepGEMM, as the M2N guide does for block-FP8 checkpoints;
+# the FFN then reports the FP8 payload, since DeepGEMM takes FP8 input.
 FP8_MOE_BACKEND = "deep_gemm"
 # Short DeepEP and rendezvous timeouts for the Attention-first failure case.
 PEER_EXIT_EXTRA_CONFIG = {**EXTRA_CONFIG, "cpu_timeout_s": 10, "gpu_timeout_s": 10}
