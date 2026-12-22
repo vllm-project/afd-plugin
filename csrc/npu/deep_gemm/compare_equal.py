@@ -342,7 +342,7 @@ def worker(args: argparse.Namespace) -> None:
                 )
                 case.time_case(rows, 1)
             else:
-                for width in (1, 2):
+                for width in (2, 1) if args.reverse_slots else (1, 2):
                     case.validate(rows, width)
                     case.time_case(rows, width)
         if native:
@@ -360,7 +360,12 @@ def summary(args: argparse.Namespace) -> None:
         reports[mode] = [
             json.loads((root / f"{mode}{r}.json").read_text()) for r in range(size)
         ]
-    result = {"steps": args.steps, "warmup": args.warmup, "cases": {}}
+    result = {
+        "steps": args.steps,
+        "warmup": args.warmup,
+        "reverse_slots": args.reverse_slots,
+        "cases": {},
+    }
     errors = 0
     for rows in SHAPES:
         for mode, width in (("native", 1), ("split", 1), ("split", 2)):
@@ -422,6 +427,7 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("native", "split", "summary"))
     parser.add_argument("run", type=Path)
     parser.add_argument("ref", type=Path)
+    parser.add_argument("--reverse-slots", action="store_true")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=10)
     options = parser.parse_args()
