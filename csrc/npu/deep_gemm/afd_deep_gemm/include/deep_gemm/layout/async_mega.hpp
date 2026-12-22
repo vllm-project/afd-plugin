@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_gemm/layout/async_capacity.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
 namespace deep_gemm::mega_moe::split {
@@ -9,7 +10,7 @@ namespace deep_gemm::mega_moe::split {
 constexpr uint32_t kAttention = 4, kOwners = 4, kWorld = kAttention + kOwners;
 constexpr uint32_t kSlots = 2, kLanes = kAttention * kSlots;
 constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
-constexpr uint32_t kCapacity = 4096, kTopK = 6, kHidden = 5120, kIntermediate = 2304;
+constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
 constexpr layout::Workspace kA{{1, 1, 1, kCapacity, kTopK, kHidden, kIntermediate}};
@@ -18,18 +19,23 @@ constexpr layout::Workspace kA{{1, 1, 1, kCapacity, kTopK, kHidden, kIntermediat
 template <uint32_t CP>
 inline constexpr layout::Workspace kF{{CP, CP * kLocal, 0, kCapacity, kTopK, kHidden, kIntermediate}};
 constexpr bool valid_width(uint32_t width) { return width == 1 || width == 2 || width == 4; }
-static_assert(kCapacity * kAttention <= UINT16_MAX);
-static_assert(kRoutes < (1u << 24) && kCapacity <= UINT16_MAX && kLayers <= UINT16_MAX);
+// Keep the production 4K ticket layout. Wider builds also encode the merged
+// CP group row count, up to 4 * 65536. Generation always occupies bits 32..63.
+constexpr uint32_t kRowBits = kCapacity * kAttention <= UINT16_MAX ? 16 : 19;
+constexpr uint32_t kRowMask = (1u << kRowBits) - 1;
+static_assert(kCapacity > 0 && kCapacity <= 65536 && kCapacity * kAttention <= kRowMask);
+static_assert(kLayers <= (1u << (32 - kRowBits)));
+static_assert(kRoutes < (1u << 24) && kLayers <= UINT16_MAX);
 static_assert(kExperts % kNumAIVs == 0 && kNumAIVs % kOwners == 0);
 
 // Lane identity is implicit in each doorbell. Exact equality includes the
 // layer and row count, even when the two DBO slots issue the same generation.
 constexpr __aicore__ uint64_t ticket(uint32_t generation, uint32_t layer, uint32_t rows) {
-    return (uint64_t{generation} << 32) | (layer << 16) | rows;
+    return (uint64_t{generation} << 32) | (layer << kRowBits) | rows;
 }
 constexpr __aicore__ uint32_t generation(uint64_t value) { return value >> 32; }
-constexpr __aicore__ uint32_t layer(uint64_t value) { return (value >> 16) & 0xffffu; }
-constexpr __aicore__ uint32_t rows(uint64_t value) { return value & 0xffffu; }
+constexpr __aicore__ uint32_t layer(uint64_t value) { return static_cast<uint32_t>(value) >> kRowBits; }
+constexpr __aicore__ uint32_t rows(uint64_t value) { return value & kRowMask; }
 
 // Logical queue order: (DP, slot). Physical order: (A rank, slot).
 template <uint32_t CP>

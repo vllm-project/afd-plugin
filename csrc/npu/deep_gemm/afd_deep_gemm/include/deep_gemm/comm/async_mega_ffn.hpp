@@ -26,7 +26,7 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
                 if (posted == previous)
                     break;
                 if (generation(posted) != generation(previous) + 1 || layer(posted) >= layers ||
-                    rows(posted) > kCapacity || (m && (posted >> 16) != (members[0] >> 16))) {
+                    rows(posted) > kCapacity || (m && (posted >> kRowBits) != (members[0] >> kRowBits))) {
                     __asc_aicore::printf("FFN mismatched CP ticket F=%u lane=%u src=%u tag=%llu prior=%llu first=%llu\n",
                                          owner, lane, src, posted, previous, members[0]);
                     trap();
