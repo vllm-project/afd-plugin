@@ -40,7 +40,7 @@ resolution-markers = [
 
 [[manifest.dependency-metadata]]
 name = "vllm"
-version = "0.36.0rc1.dev617+g72a931612"
+version = "0.36.0rc1.dev619+gc846675a6"
 requires-dist = ["regex", "cachetools", "psutil", "sentencepiece", "numpy", "requests>=2.33.0", "certifi>=2026.10.19", "tqdm", "blake3", "py-cpuinfo", "transformers>=5.18.0,<5.28.0", "huggingface-hub>=2.6.0", "tokenizers>=0.23.3", "safetensors>=0.6.2", "protobuf>=5.29.6,!=6.30.*,!=6.31.*,!=6.32.*,!=6.33.0.*,!=6.33.1.*,!=6.33.2.*,!=6.33.3.*,!=6.33.4.* ; platform_machine != 's390x'", "protobuf==7.36.1 ; platform_machine == 's390x'", "fastapi[standard]>=0.133.0,<0.137.0", "starlette>=1.0.1", "aiohttp>=3.14.4", "multidict>=6.9.1", "openai>=2.25.0", "pydantic>=2.12.0", "meteorjson>=3.13.0,<4", "prometheus-client>=0.18.0", "pillow>=13.0.0", "prometheus-fastapi-instrumentator>=8.0.0", "tiktoken>=0.6.0", "llguidance>=1.7.0,<1.8.0 ; platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'ppc64le' or platform_machine == 's390x' or platform_machine == 'x86_64'", "outlines-core==0.2.14", "lark==1.2.2", "xgrammar==0.2.9 ; platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'ppc64le' or platform_machine == 's390x' or platform_machine == 'x86_64'", "typing-extensions>=4.10", "filelock>=4.2.4", "partial-json-parser", "jsonschema>=4.23.0", "pyzmq>=25.0.0", "msgspec", "mistral-common[image]>=1.13.0", "opencv-python-headless>=4.13.0", "pyyaml", "six>=1.16.0 ; python_full_version >= '3.12'", "setuptools>=78.1.1,<81.0.0 ; python_full_version >= '3.12'", "einops", "compressed-tensors==0.20.1", "depyf==0.20.0", "cloudpickle", "watchfiles", "python-json-logger", "ninja", "pybase64", "cbor2", "ijson", "setproctitle", "oss-harmony>=0.0.11", "anthropic>=0.71.0", "model-hosting-container-standards>=0.1.14,<1.0.0", "mcp>=2.2.0,<3.0.0", "opentelemetry-sdk>=1.45.1", "opentelemetry-api>=1.45.1", "opentelemetry-exporter-otlp>=1.45.1", "opentelemetry-semantic-conventions-ai>=0.4.1", "numba==0.65.0", "torch==2.14.0", "torchaudio==2.11.1", "torchvision==0.29.2", "torchcodec>=0.16", "pynvvideocodec>=3.0.0", "flashinfer-python==0.7.7", "apache-tvm-ffi==0.1.11", "tilelang==0.1.12", "nvidia-cudnn-frontend>=1.33.0", "nvtx==0.2.15", "fastsafetensors>=0.5", "instanttensor>=0.2.2", "nvidia-cutlass-dsl[cu13]==4.8.0", "quack-kernels==0.6.5", "tokenspeed-mla==2.0.3 ; sys_platform == 'linux'", "humming-kernels[cu13]==0.1.21.post1"]
 requires-python = ">=3.11, <3.15"
 
@@ -6279,8 +6279,8 @@ wheels = [
 
 [[package]]
 name = "vllm"
-version = "0.36.0rc1.dev617+g72a931612"
-source = { git = "https://github.com/vllm-project/vllm.git?rev=72a93161235997eabd47417a91e3c50b06b8ca52#72a93161235997eabd47417a91e3c50b06b8ca52" }
+version = "0.36.0rc1.dev619+gc846675a6"
+source = { git = "https://github.com/vllm-project/vllm.git?rev=c846675a62fa5ea0a946650bfbf9dedd47b24882#c846675a62fa5ea0a946650bfbf9dedd47b24882" }
 dependencies = [
     { name = "aiohttp" },
     { name = "anthropic" },
@@ -6392,7 +6392,7 @@ e2e-tests = [
 [package.metadata]
 requires-dist = [
     { name = "afdep-comm", marker = "extra == 'afdep'", git = "https://github.com/afdEP/afdEP-comm.git?rev=v1.3.1" },
-    { name = "vllm", marker = "extra == 'vllm'", git = "https://github.com/vllm-project/vllm.git?rev=72a93161235997eabd47417a91e3c50b06b8ca52" },
+    { name = "vllm", marker = "extra == 'vllm'", git = "https://github.com/vllm-project/vllm.git?rev=c846675a62fa5ea0a946650bfbf9dedd47b24882" },
 ]
 provides-extras = ["vllm", "afdep"]
 

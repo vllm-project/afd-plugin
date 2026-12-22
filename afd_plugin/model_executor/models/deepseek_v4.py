@@ -114,7 +114,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
     # forward then runs unchanged.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 72a93161235997eabd47417a91e3c50b06b8ca52
+    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
     def __init__(
         self,
         vllm_config,
@@ -313,7 +313,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
     # support).
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 72a93161235997eabd47417a91e3c50b06b8ca52
+    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: validate the deliberately narrow first release.
         nn.Module.__init__(self)

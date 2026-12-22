@@ -42,7 +42,7 @@ _original_create_engine_config: Callable[..., Any] | None = None
 _original_vllm_config_post_init: Callable[..., Any] | None = None
 
 
-# Upstream source: CUDA 72a93161235997eabd47417a91e3c50b06b8ca52 and
+# Upstream source: CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882 and
 # Ascend v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca,
 # vllm/engine/arg_utils.py::EngineArgs.create_engine_config.
 # Patch reason: CUDA auto can select an NVLink all2all incompatible with
@@ -107,7 +107,7 @@ def create_engine_config(
     return config
 
 
-# Upstream source: CUDA 72a93161235997eabd47417a91e3c50b06b8ca52 and
+# Upstream source: CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882 and
 # Ascend v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca,
 # vllm/config/vllm.py::VllmConfig.__post_init__.
 # Patch reason: native dispatch/combine DBO validation runs both during config

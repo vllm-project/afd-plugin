@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 
 # Upstream source: vllm/v1/engine/core.py::EngineCore.shutdown.
-# CUDA 72a93161235997eabd47417a91e3c50b06b8ca52, Ascend v0.34.0
+# CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882, Ascend v0.34.0
 # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca have the same implementation.
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
 # shutdown can touch attributes that were intentionally not initialized.
@@ -85,7 +85,7 @@ def _with_ffn_kv_init(
     native_init: Callable[[core_module.EngineCore, VllmConfig], KVCacheConfig],
 ) -> Callable[[core_module.EngineCore, VllmConfig], KVCacheConfig]:
     # Upstream source: vllm/v1/engine/core.py::EngineCore._initialize_kv_caches.
-    # CUDA 72a93161235997eabd47417a91e3c50b06b8ca52 and Ascend v0.34.0
+    # CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882 and Ascend v0.34.0
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca share this signature.
     # Patch reason: plugins can load inside the native constructor, after the
     # FFN-only branch was missed. FFN has no KV blocks or request scheduler.
@@ -320,7 +320,7 @@ def _get_afd_config(vllm_config: VllmConfig | None) -> AFDConfig | None:
 
 def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., None]:
     # Upstream source: vllm/v1/engine/core.py::EngineCore.__init__,
-    # CUDA 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Patch reason: FFN engines own only the connector worker, not request KV
     # cache and scheduler state.
     # Patch functionality: use the FFN initialization branch for that role.
@@ -396,7 +396,7 @@ def _with_ffn_busy_loop(
         _run_ffn_busy_loop(self, core_module)
 
     # Upstream source: vllm/v1/engine/core.py::EngineCoreProc/DPEngineCoreProc.run_busy_loop.
-    # CUDA 72a93161235997eabd47417a91e3c50b06b8ca52 and Ascend v0.34.0
+    # CUDA c846675a62fa5ea0a946650bfbf9dedd47b24882 and Ascend v0.34.0
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Patch reason: FFN engines use a connector loop in place of the scheduler.
     # Patch functionality: select the fault-tolerant FFN loop for that role.

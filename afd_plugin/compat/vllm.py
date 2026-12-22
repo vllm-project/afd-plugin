@@ -9,7 +9,7 @@ import warnings
 from importlib.metadata import PackageNotFoundError, version
 from typing import Final
 
-TARGET_VLLM_VERSION: Final = "0.36.0rc1.dev617+g72a931612"
+TARGET_VLLM_VERSION: Final = "0.36.0rc1.dev619+gc846675a6"
 ASCEND_VLLM_VERSION: Final = "0.34.0"
 SUPPORTED_VLLM_VERSIONS: Final = (TARGET_VLLM_VERSION, ASCEND_VLLM_VERSION)
 

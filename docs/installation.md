@@ -19,18 +19,18 @@ For Linux / CUDA-capable environments only; Ascend users should skip this
 command:
 
 ```bash
-VLLM_VERSION_OVERRIDE=0.36.0rc1.dev617+g72a931612 uv sync --locked --group dev --extra vllm
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev619+gc846675a6 uv sync --locked --group dev --extra vllm
 ```
 
-The GPU extra targets [vLLM main at `72a93161235997eabd47417a91e3c50b06b8ca52`](https://github.com/vllm-project/vllm/commit/72a93161235997eabd47417a91e3c50b06b8ca52)
-(`0.36.0rc1.dev617+g72a931612`). This development snapshot includes upstream
+The GPU extra targets [vLLM main at `c846675a62fa5ea0a946650bfbf9dedd47b24882`](https://github.com/vllm-project/vllm/commit/c846675a62fa5ea0a946650bfbf9dedd47b24882)
+(`0.36.0rc1.dev619+gc846675a6`). This development snapshot includes upstream
 Mistral 5. The plugin has no Mistral 5 role split. GPU validation is pending.
 See the [runtime matrix](support.md#tested-runtime-matrix) for earlier results.
 
 The Git dependency builds vLLM from source. The version override is scoped
 to the locked Git revision because the uv checkout can lack release tags.
 Use a Linux CUDA build host with
-the [target build prerequisites](https://github.com/vllm-project/vllm/blob/72a93161235997eabd47417a91e3c50b06b8ca52/docs/getting_started/installation/gpu.cuda.inc.md).
+the [target build prerequisites](https://github.com/vllm-project/vllm/blob/c846675a62fa5ea0a946650bfbf9dedd47b24882/docs/getting_started/installation/gpu.cuda.inc.md).
 The lockfile uses the CUDA requirements from that commit even when generated
 on a CPU host. A preinstalled image or wheel must come from the same commit.
 In that case install the plugin with `uv pip install --no-deps -e .` in that
@@ -52,7 +52,7 @@ the connector guide for the steps). Block-FP8 FFNs use the DeepGEMM shipped
 in vLLM CUDA builds.
 
 ```bash
-VLLM_VERSION_OVERRIDE=0.36.0rc1.dev617+g72a931612 uv sync --locked --group dev --extra vllm --extra afdep
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev619+gc846675a6 uv sync --locked --group dev --extra vllm --extra afdep
 ```
 
 ## Ascend NPU installation

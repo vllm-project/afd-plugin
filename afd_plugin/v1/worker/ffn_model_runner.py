@@ -121,7 +121,7 @@ class GPUFFNModelRunner:
     # Worker.load_model supplies two independent allocation pools. Keep the
     # loader under weight accounting and bind FFN runtime views afterwards.
     # Signature: GPUModelRunner.load_model, vllm/v1/worker/gpu/model_runner.py
-    # at 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # at c846675a62fa5ea0a946650bfbf9dedd47b24882.
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -163,11 +163,11 @@ class GPUFFNModelRunner:
     # engine's memory planning is unchanged. The FFN runner captures its graphs
     # lazily from the connector loop after memory profiling, into its own
     # graph pool, so no graph memory belongs in the profiling estimate.
-    # Signature: matches vLLM 72a9316123 GPUModelRunner.profile_cudagraph_memory
+    # Signature: matches vLLM c846675a62 GPUModelRunner.profile_cudagraph_memory
     # exactly: (self) -> int.
-    # Upstream: vLLM 72a9316123, vllm/v1/worker/gpu/model_runner.py,
+    # Upstream: vLLM c846675a62, vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.profile_cudagraph_memory; commit
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
         return 0
@@ -587,8 +587,8 @@ class GPUFFNModelRunner:
     # portable subset; the FFN runner owns no KV caches or attention groups)
     # and then close AFD-owned profiler and connector resources.
     # Signature: matches GPUModelRunner.shutdown; no added parameters.
-    # Upstream: vLLM 72a9316123, vllm/v1/worker/gpu/model_runner.py
-    # Commit: 72a93161235997eabd47417a91e3c50b06b8ca52
+    # Upstream: vLLM c846675a62, vllm/v1/worker/gpu/model_runner.py
+    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
     def shutdown(self) -> None:
         # ### PATCH START: release native-equivalent and AFD-owned GPU state.
         try:

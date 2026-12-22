@@ -27,7 +27,7 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
 upstream_refs:
-  - "GPU candidate: vLLM 72a93161235997eabd47417a91e3c50b06b8ca52"
+  - "GPU candidate: vLLM c846675a62fa5ea0a946650bfbf9dedd47b24882"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.v1.engine.core.EngineCore and EngineCoreProc"
   - "vLLM vllm.v1.engine.core_client.DPAsyncMPClient"

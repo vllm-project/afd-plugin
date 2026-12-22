@@ -170,7 +170,7 @@ def _use_afd_ubatch_preparation(
             # ### PATCH END: bind AFD to native stage state outside graph execution.
 
         # Patch reason: publish AFD stage metadata before native execution.
-        # Upstream: GPU 72a93161, Ascend 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py
+        # Upstream: GPU c846675a, Ascend 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py
         # UBatchRunner.prepare.
         def prepare(
             self,
@@ -226,7 +226,7 @@ def _use_afd_capture_input_preparation(
             )
         runner._afd_suppress_metadata_send = True
 
-    # Upstream: GPU 72a93161, Ascend 62d4bc3c, vllm/v1/worker/gpu/cudagraph_utils.py.
+    # Upstream: GPU c846675a, Ascend 62d4bc3c, vllm/v1/worker/gpu/cudagraph_utils.py.
     # Patch reason: the graph manager calls this module symbol before each
     # warmup or capture forward.
     # Patch functionality: publish AFD metadata after native preparation.
@@ -296,10 +296,10 @@ def _use_afd_fullgraph_replay_hook(
     # execute-scoped AFD provider cannot publish runtime control.
     # Patch functionality: wrap only this manager instance and publish one
     # ordinary padded control payload immediately before each native replay.
-    # Signature: matches vLLM 72a9316123 ModelCudaGraphManager.run_fullgraph exactly.
+    # Signature: matches vLLM c846675a62 ModelCudaGraphManager.run_fullgraph exactly.
     # Upstream source: vllm/v1/worker/gpu/cudagraph_utils.py,
     # ModelCudaGraphManager.run_fullgraph; commit
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: native replay remains wholly in the saved bound
     # method; this scope owns only the AFD pre-replay control seam.
     # Removal/upstream plan: delete this hook when vLLM exposes a per-manager
@@ -393,7 +393,7 @@ def _use_afd_execution_context(
 
 
 class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
-    """Thin AFD seam over native vLLM 72a9316123 GPU ModelRunnerV2.
+    """Thin AFD seam over native vLLM c846675a62 GPU ModelRunnerV2.
 
     Native V2 retains request state, input preparation, Attention/KV handling,
     sampling, and output ownership. The inherited AFD metadata methods are
@@ -444,7 +444,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
             raise
 
     def _afd_num_tokens_for_context(self, forward_context: ForwardContext) -> int:
-        # vLLM 72a9316123's token chain is
+        # vLLM c846675a62's token chain is
         # scheduler_output.total_num_scheduled_tokens ->
         # dispatch_cg_and_sync_dp(..., need_eager=is_profile or skip_compiled)
         # -> ordinary ModelCudaGraphManager.dispatch() or the forced-eager
@@ -484,9 +484,9 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # loading so Attention and FFN model loading overlap across roles.
     # Routed-experts connectors receive the loaded MoE layer order for their
     # cross-rank handshake.
-    # Signature: matches vLLM 72a9316123 GPUModelRunnerV2.load_model exactly.
+    # Signature: matches vLLM c846675a62 GPUModelRunnerV2.load_model exactly.
     # Upstream: vllm/v1/worker/gpu/model_runner.py, load_model;
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: native loading and model injection remain in super;
     # only the AFD connector handshake follows native loading.
     # Removal plan: remove when native loading supports connector lifecycle hooks.
@@ -523,7 +523,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # Patch functionality: reserve each real V4 FlashMLA owner's native bound
     # before the unchanged profile so resident scratch overlaps its normal peak.
     # Signature/decorator: GPUModelRunner.profile_run, vllm/v1/worker/gpu/
-    # model_runner.py, 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # model_runner.py, c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation keeps the full native activation/sampler profile exactly once.
     # Remove when native profiling reserves scratch for all execution owners.
     @torch.inference_mode()
@@ -549,7 +549,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # adapter; native KV allocation, runner and CUDA graph setup stay upstream.
     # Signature: matches GPUModelRunner.initialize_kv_cache at the pinned commit.
     # Upstream: vllm/v1/worker/gpu/model_runner.py, initialize_kv_cache;
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: the large native KV/graph lifecycle remains in super;
     # only its factory seam is missing. Remove when upstream supports DP1 DBO.
     def initialize_kv_cache(
@@ -574,12 +574,12 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # Patch functionality: publish control before each native forward. Mirror
     # the native profile truncation and warmup selection, then let the provider
     # install the pending AFD metadata without a second send inside the graph.
-    # Signature: matches vLLM 72a9316123 GPUModelRunner.capture_model exactly
+    # Signature: matches vLLM c846675a62 GPUModelRunner.capture_model exactly
     # (including the keyword-only profile_only parameter) and is forwarded
     # unchanged to super().
     # Upstream source: vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.capture_model; commit
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: native capture remains wholly in super(); this
     # wrapper owns only the temporary AFD lifecycle seam.
     # Removal/upstream plan: delete this wrapper when vLLM exposes graph
@@ -638,11 +638,11 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # AFD must install its sidecar at that exact context-construction seam.
     # Patch functionality: delegate all request/input/Attention/KV/sampling/
     # output work to native V2 while temporarily installing AFD metadata.
-    # Signature: matches vLLM 72a9316123 GPUModelRunnerV2.execute_model exactly,
+    # Signature: matches vLLM c846675a62 GPUModelRunnerV2.execute_model exactly,
     # including randomize_inputs, forwarded unchanged to native dummy execution.
     # Upstream source: vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.execute_model; commit
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: the upstream method is intentionally not copied;
     # only this narrow provider/profiler wrapper is AFD-specific.
     # Removal/upstream plan: delete this wrapper when vLLM exposes a plugin
@@ -681,10 +681,10 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # connector, or pending metadata sidecar.
     # Patch functionality: preserve delegated native cleanup and guarantee all
     # AFD cleanup layers run when any earlier layer raises.
-    # Signature: matches vLLM 72a9316123 GPUModelRunnerV2.shutdown exactly.
+    # Signature: matches vLLM c846675a62 GPUModelRunnerV2.shutdown exactly.
     # Upstream source: vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.shutdown; commit
-    # 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Delegation exception: native resource release remains in super().shutdown;
     # this override contains only AFD-specific finalizers.
     # Removal/upstream plan: delete this wrapper if AFD-owned lifecycle moves

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Temporary CUDA DeepSeek-V4 DBO fixes for vLLM 72a9316123.
+"""Temporary CUDA DeepSeek-V4 DBO fixes for vLLM c846675a62.
 
-Upstream pin: 72a93161235997eabd47417a91e3c50b06b8ca52.
+Upstream pin: c846675a62fa5ea0a946650bfbf9dedd47b24882.
 
 Removal tracking:
 * Input alignment: no published upstream PR. Remove the aligned stage storage
@@ -123,7 +123,7 @@ def _use_v4_ubatch_preparation(
     # Patch functionality: retain native stage-zero inputs where their fixed
     # layout is aligned; stage other inputs before native metadata builders.
     # Stable addresses are refreshed before FULL replay as well as eager/capture.
-    # Signature: matches DefaultModelState.prepare_attn at vLLM 72a9316123,
+    # Signature: matches DefaultModelState.prepare_attn at vLLM c846675a62,
     # vllm/v1/worker/gpu/model_states/default.py. Delegation retains native
     # metadata construction; remove when native stage buffers meet V4's ABI.
     def prepare_attn(
@@ -165,7 +165,7 @@ def _use_v4_ubatch_preparation(
     # Patch reason: native model-input slicing recreates the unaligned view.
     # Patch functionality: bind the model call to the same persistent positions
     # prepared for this stage; native threads, streams and finish stay intact.
-    # Signature: matches UBatchRunner.begin_capturable_run at vLLM 72a9316123,
+    # Signature: matches UBatchRunner.begin_capturable_run at vLLM c846675a62,
     # vllm/v1/worker/gpu/ubatch_utils.py. The callable accepts the native open
     # model-input dictionary. Remove with the aligned V4 preparation adapter.
     def begin_capturable_run(
@@ -192,7 +192,7 @@ def _use_v4_ubatch_preparation(
     # views. Bind aligned slots for eager and capture until upstream aligns
     # V4 stage inputs. Delegate slicing, SM budgeting (#60732) and planning.
     # Signature: UBatchRunner.prepare, vllm/v1/worker/gpu/ubatch_utils.py
-    # at 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # at c846675a62fa5ea0a946650bfbf9dedd47b24882.
     def prepare(
         self,
         input_batch: InputBatch,
@@ -257,7 +257,7 @@ def _use_flashmla_workspace_slot(
     # Patch functionality: route only this manager's allocation-only reservation
     # to a configured slot, then restore its exact instance/class lookup.
     # Signature: matches WorkspaceManager._get_workspace_id(self) -> int in
-    # vllm/v1/worker/workspace.py, 72a93161235997eabd47417a91e3c50b06b8ca52.
+    # vllm/v1/worker/workspace.py, c846675a62fa5ea0a946650bfbf9dedd47b24882.
     # Remove with #61584 only after V4 uses its all-slot reservation API.
     def _get_workspace_id(self) -> int:
         return slot
@@ -285,7 +285,7 @@ def _reserve_flashmla_ubatch_workspace(model: nn.Module, config: VllmConfig) -> 
         return
     manager = current_workspace_manager()
     # Native forward_mqa's NoMeta branch (nvidia/flashmla.py:96-122, vLLM
-    # 72a93161235997eabd47417a91e3c50b06b8ca52) reserves its configured bound,
+    # c846675a62fa5ea0a946650bfbf9dedd47b24882) reserves its configured bound,
     # zeros only this small output, and returns before KV/kernels/Indexer/FFN.
     # Visit all real layers: the first SWA-only layer does not bound C4 demand.
     # Known manager geometry is the pin-local exception above, not a new policy.
@@ -309,13 +309,13 @@ class _PaddingStageGuard(DeepseekV4Attention):
     """Skip native V4 attention on a padding-only AFD DBO stage."""
 
     # Patch reason: native V4 attention asserts on a padding-only decode stage
-    # because no tile scheduler exists for zero actual tokens (vLLM 72a9316123,
+    # because no tile scheduler exists for zero actual tokens (vLLM c846675a62,
     # vllm/models/deepseek_v4/nvidia/flashmla.py, forward_mqa/_forward_decode).
     # Patch functionality: return zero attention output for that stage, so the
     # native decoder layer still runs its mHC and remote FFN steps. Graph
     # capture keeps full attention because native dummy inputs give every
     # stage a positive real extent.
-    # Signature: matches DeepseekV4Attention.forward at vLLM 72a9316123,
+    # Signature: matches DeepseekV4Attention.forward at vLLM c846675a62,
     # vllm/models/deepseek_v4/attention.py; no added parameters.
     # Delegation: other stages call the native forward through super() instead
     # of a copy. A copy would bring back the duplicated upstream code that #599
@@ -341,7 +341,7 @@ class _PaddingStageGuard(DeepseekV4Attention):
         return super().forward(positions, hidden_states, llama_4_scaling)
 
 
-# One subclass per class that vLLM 72a9316123's _select_dsv4_attn_cls can return
+# One subclass per class that vLLM c846675a62's _select_dsv4_attn_cls can return
 # (vllm/models/deepseek_v4/nvidia/model.py). Subclasses keep the native weight
 # names, backend and isinstance checks.
 class AFDDeepseekV4FlashMLAAttention(_PaddingStageGuard, DeepseekV4FlashMLAAttention):

@@ -37,7 +37,7 @@ dependencies = []
 # Keep vLLM optional so macOS and CPU-only development can run import/config tests.
 # CUDA targets an immutable upstream snapshot. Ascend installs its own pair.
 [project.optional-dependencies]
-vllm = ["vllm @ git+https://github.com/vllm-project/vllm.git@72a93161235997eabd47417a91e3c50b06b8ca52"]
+vllm = ["vllm @ git+https://github.com/vllm-project/vllm.git@c846675a62fa5ea0a946650bfbf9dedd47b24882"]
 afdep = [
     "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@v1.3.1",
 ]
@@ -69,7 +69,7 @@ e2e-tests = [
 # requirements/cuda.txt (including common.txt) for CPU-only lockfile generation.
 [[tool.uv.dependency-metadata]]
 name = "vllm"
-version = "0.36.0rc1.dev617+g72a931612"
+version = "0.36.0rc1.dev619+gc846675a6"
 requires-python = ">=3.11,<3.15"
 requires-dist = [
     "regex",

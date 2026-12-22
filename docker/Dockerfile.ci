@@ -6,7 +6,7 @@
 # plugin, its dev/E2E tools, and afdEP-comm (the `afdep` extra, the
 # DeepEPM2NAFDConnector transport) on top.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai
-ARG VLLM_BASE_TAG=nightly-72a93161235997eabd47417a91e3c50b06b8ca52
+ARG VLLM_BASE_TAG=nightly-c846675a62fa5ea0a946650bfbf9dedd47b24882
 
 # deps stage: everything except the real project sources, so most PRs can
 # cache-hit on the heavy dependency layer.
@@ -54,7 +54,7 @@ RUN uv export --locked --group dev --group e2e-tests --extra afdep \
 
 RUN python -c "import torch; from importlib.metadata import version; \
     print('vLLM:', version('vllm'), 'PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda); \
-    assert version('vllm') == '0.36.0rc1.dev617+g72a931612', 'Unexpected vLLM snapshot'; \
+    assert version('vllm') == '0.36.0rc1.dev619+gc846675a6', 'Unexpected vLLM snapshot'; \
     assert torch.__version__.split('+')[0] == '2.14.0' and torch.version.cuda, 'Unexpected PyTorch build'; \
     import afdep.deepep; print('afdep-comm:', version('afdep-comm')); \
     from importlib.util import find_spec; \
