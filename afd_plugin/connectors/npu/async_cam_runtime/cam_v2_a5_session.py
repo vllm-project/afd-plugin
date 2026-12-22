@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -26,6 +26,8 @@ from afd_plugin.distributed.cam_v2_pd import cam_v2_layout_id, cam_v2_source_slo
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from torch.distributed import Store
 
     from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
@@ -83,6 +85,11 @@ class CamV2A5Session(RegisteredBufferSession):
     # Native allocates fixed-size source windows. PA and DA can have different
     # vLLM scheduling limits while their registered allocation agrees.
     shares_scheduler_batch_limit = False
+    # Bound by CamV2A5PDSession.initialize() before the first submission.
+    stream: torch.npu.Stream
+    comm_ops: Any
+    layer_slot: dict[int, int]
+    store: Store | None
 
     def __init__(
         self,

@@ -141,7 +141,7 @@ extend-ignore-re = ['\[ERRORx\]']
 
 # HCCL reports the Layer 1 network type as the literal CLOS.
 [tool.typos.type.afd-layer1-topology]
-extend-glob = ["native_afd_baseline.py"]
+extend-glob = ["native_afd_baseline.py", "cam_v2_owner.cpp"]
 extend-ignore-words-re = ["(?i)^clos$"]
 
 [tool.typos.default]

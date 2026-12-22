@@ -2724,7 +2724,7 @@ def pd_runner(unbuilt_service_runner, monkeypatch):
     connector.extra_info = SimpleNamespace(registration_timeout_s=1)
     connector.graph_startup = startup_world(2, 1)[2]
     provider = ModuleType("blockrt.models.mega_ffn.cam_v2")
-    provider.load_network_provider = lambda *args: None
+    provider.load_network_provider = lambda *args: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, provider.__name__, provider)
     service.release_pd_graph = lambda: events.append("unbound")
     connector.release_megaffn_service = lambda: events.append("release")
@@ -2762,7 +2762,7 @@ def test_pd_service_partial_start_failure(pd_runner, stage):
     if stage == "peer":
         connector.graph_startup = startup_world(2, 2)[2]
         connector.extra_info.registration_timeout_s = 0
-        error = TimeoutError
+        error: type[Exception] = TimeoutError
     else:
         setattr(service, stage, Mock(side_effect=RuntimeError(stage)))
         error = RuntimeError

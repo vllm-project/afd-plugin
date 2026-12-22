@@ -35,6 +35,10 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        CamV2A5PDSession,
+    )
+
 
 logger = init_logger(__name__)
 
@@ -552,8 +556,10 @@ class AsyncNPUFFNModelRunner:
             # the shared startup error), while a timeout means this rank
             # cannot prove the quiet: leave Stop unpublished and let the
             # verified-stop path below retain the resources instead of
-            # fabricating a drained exit.
-            quiet = self.session.wait_for_source_quiet()
+            # fabricating a drained exit. The probe belongs to the CAM V2 PD
+            # session, the only one that negotiates persistent_pd.
+            pd_session = cast("CamV2A5PDSession", self.session)
+            quiet = pd_session.wait_for_source_quiet()
             if quiet != "timeout":
                 backend.request_service_stop()
             return

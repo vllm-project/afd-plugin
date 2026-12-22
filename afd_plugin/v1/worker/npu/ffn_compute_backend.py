@@ -56,6 +56,9 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.backend import (
         RegisteredFFNWork,
     )
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        CamV2A5PDSession,
+    )
 
 logger = init_logger(__name__)
 
@@ -268,11 +271,14 @@ class MegaFFNServiceBackend:
                 )
             from blockrt.models.mega_ffn.cam_v2 import load_network_provider
 
+            # persistent_pd is negotiated only by the CAM V2 PD session, which
+            # owns the source slots the provider is loaded against.
+            pd_session = cast("CamV2A5PDSession", session)
             load_network_provider(
-                session.source_slots,
-                session.topology.ffn_size,
-                session.hidden,
-                session.topology.expert_per_rank,
+                pd_session.source_slots,
+                pd_session.topology.ffn_size,
+                pd_session.hidden,
+                pd_session.topology.expert_per_rank,
             )
         logger.info(
             "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids

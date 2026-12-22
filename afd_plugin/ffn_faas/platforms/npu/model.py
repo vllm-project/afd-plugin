@@ -102,7 +102,7 @@ class CAMRoutedModel:
         """Offload every loader parameter through the native owner's views.
 
         This model is not an ``nn.Module``: the packed native owner owns the
-        parameters and torch recursion would skip or mis-touch them. The
+        parameters and torch recursion would skip or mishandle them. The
         MegaFFN PD startup calls this to drop the loader copies from the NPU
         once the packed service weights exist.
         """
