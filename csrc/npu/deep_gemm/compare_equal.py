@@ -8,6 +8,7 @@ import os
 import statistics
 import sys
 import time
+import zipfile
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
@@ -65,11 +66,15 @@ def report_error(y: torch.Tensor, ref: torch.Tensor) -> dict:
         y.shape == ref.shape and y.dtype == ref.dtype == torch.bfloat16,
         "Invalid output",
     )
-    a, b = y.float(), ref.float()
+    a, b = y.double(), ref.double()
     check(bool(torch.isfinite(a).all() and a.any()), "Invalid or empty result")
+    check(bool(torch.isfinite(b).all() and b.any()), "Invalid reference")
+    bits = int((y.view(torch.int16) != ref.view(torch.int16)).sum())
+    if bits == 0:
+        return dict(bits_different=0, max_abs=0.0, rel_l2=0.0, cosine=1.0)
     diff = a - b
     return dict(
-        bits_different=int((y.view(torch.int16) != ref.view(torch.int16)).sum()),
+        bits_different=bits,
         max_abs=float(diff.abs().max()),
         rel_l2=float(diff.norm() / b.norm()),
         cosine=float(
@@ -388,11 +393,24 @@ def summary(args: argparse.Namespace) -> None:
                 different=diff,
                 max_abs=max(c["max_abs"] for c in checks),
                 rel_l2=max(c["rel_l2"] for c in checks),
-                cos_min=min(c["cosine"] for c in checks),
+                # Early logs used FP32 reductions. For equal, finite, nonzero
+                # vectors the exact cosine follows from the bit comparison.
+                cos_min=min(
+                    1.0 if c["bits_different"] == 0 else c["cosine"] for c in checks
+                ),
             )
             result["cases"][mode + key] = metrics
             print(mode, key, json.dumps(metrics))
-    (args.run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    summary_file = args.run / "equal_summary.json"
+    summary_file.write_text(json.dumps(result, indent=2) + "\n")
+    with zipfile.ZipFile(
+        args.run / "equal_metrics.zip", "w", zipfile.ZIP_DEFLATED
+    ) as z:
+        z.write(summary_file, summary_file.name)
+        for mode, root in (("native", args.ref), ("split", args.run)):
+            for i in range(len(reports[mode])):
+                path = root / f"{mode}{i}.json"
+                z.write(path, f"raw/{path.name}")
     check(errors == 0, "Non-bitwise output; inspect summary.json")
     print(
         "PASS EQUAL 4DP BF16 outputs, input and weight hashes, EP counts and F receipts"
