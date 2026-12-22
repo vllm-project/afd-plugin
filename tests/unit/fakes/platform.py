@@ -57,5 +57,7 @@ def cuda_like_platform(monkeypatch: pytest.MonkeyPatch) -> type:
 
     # vLLM keeps the assigned ids process-wide; start every case unset.
     monkeypatch.setattr(interface, "_assigned_physical_gpu_ids", None)
+    # vLLM main also caches visible ordinals for MIG assignments.
+    monkeypatch.setattr(interface, "_assigned_visible_device_ids", None, raising=False)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     return CudaLikePlatform

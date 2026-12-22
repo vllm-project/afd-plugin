@@ -273,8 +273,8 @@ The connector needs three components in addition to the plugin and vLLM:
       ```
 
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
-   checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
-   `vllm/vllm-openai` image. It compiles its kernels on first use, so the
+   checkpoints). Verify that the [GPU build](../installation.md#gpu-installation)
+   ships `vllm.third_party.deep_gemm`. It compiles its kernels on first use, so the
    first start on a host is slower.
 
 3. A GPU with compute capability 9.0 or newer on every rank.

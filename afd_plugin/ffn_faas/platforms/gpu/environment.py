@@ -81,7 +81,11 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         if assigned is not None:
             if settings.local_rank >= len(assigned):
                 raise ValueError("LOCAL_RANK is outside the --device-ids list")
-            set_assigned_physical_gpu_ids(assigned)
+            # MIG instances can share a physical ID. Publish both mappings
+            # just as Worker.init_device does before creating the connector.
+            set_assigned_physical_gpu_ids(
+                assigned, config.parallel_config.assigned_visible_device_ids
+            )
         visible_index = current_platform.logical_device_id_to_visible_device_id(
             settings.local_rank
         )

@@ -81,6 +81,7 @@ from torch.distributed.distributed_c10d import (
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import DPMetadata
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from afd_plugin.config import AFDConfig
@@ -176,7 +177,7 @@ class P2pNcclAFDConnector(AFDConnectorBase):
         Args:
             rank: Process rank passed by the owning vLLM worker; not the same
                 as the connector-derived AFD ``world_rank``.
-            local_rank: CUDA device index for this worker.
+            local_rank: Logical local rank in vLLM's world group.
             vllm_config: Upstream vLLM config; used for model hidden size,
                 dtype, layer count, and eager/graph mode.
             afd_config: Parsed AFD configuration carrying the role, topology
@@ -184,6 +185,11 @@ class P2pNcclAFDConnector(AFDConnectorBase):
             role_rank: Runtime rank within the configured AFD role group.
         """
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
+        # PyNccl validates that each stream belongs to its communicator's
+        # device. Use the worker's visible ordinal for control and data too.
+        self.device = torch.device(
+            "cuda", current_platform.logical_device_id_to_visible_device_id(local_rank)
+        )
         self._initialized = False
         self.mapping = build_rank_mapping(afd_config, role_rank)
         self.world_rank = self.mapping.world_rank
@@ -216,6 +222,7 @@ class P2pNcclAFDConnector(AFDConnectorBase):
         ] = {}
         self.a2e_group: StatelessProcessGroup | None = None
         self.e2a_group: StatelessProcessGroup | None = None
+        self.afd_pg: ProcessGroup | None = None
         self.p2p_pg: ProcessGroup | None = None
         self.a2e_pynccl: PyNcclCommunicator | None = None
         self.e2a_pynccl: PyNcclCommunicator | None = None
@@ -240,6 +247,14 @@ class P2pNcclAFDConnector(AFDConnectorBase):
             if communicator is not None:
                 communicator.destroy()
         self.a2e_pynccl = self.e2a_pynccl = None
+        self.a2e_group = self.e2a_group = None
+        # The bootstrap store outlives both PyNccl communicators. Release
+        # only the connector's group, before vLLM destroys its own world.
+        if self.afd_pg is not None:
+            torch.distributed.destroy_process_group(self.afd_pg)
+            self.afd_pg = None
+        self._recv_attn_buffers.clear()
+        self._recv_attn_input_ids_buffers.clear()
         self._initialized = False
 
     def init_afd_connector(self) -> None:
@@ -264,9 +279,17 @@ class P2pNcclAFDConnector(AFDConnectorBase):
         if self._initialized:
             return
 
+        self.control_plane.check_open()
         _register_p2p_custom_ops()
+        try:
+            self._initialize_groups()
+        except Exception:
+            self.close()
+            raise
+        self._initialized = True
 
-        afd_pg = init_afd_process_group(
+    def _initialize_groups(self) -> None:
+        self.afd_pg = init_afd_process_group(
             backend="nccl",
             init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
             world_size=self.ffn_size + self.attn_size,
@@ -275,7 +298,7 @@ class P2pNcclAFDConnector(AFDConnectorBase):
             timeout=timedelta(seconds=self.afd_config.afd_process_group_timeout_s),
         )
 
-        with DefaultProcessGroupSwitcher(_get_default_group(), afd_pg):
+        with DefaultProcessGroupSwitcher(_get_default_group(), self.afd_pg):
             # The subgroup only has to hand rank 0's ncclUniqueId to its
             # members, so it reuses the store the AFD world already
             # rendezvoused on. StatelessProcessGroup.create would stand up a
@@ -283,7 +306,7 @@ class P2pNcclAFDConnector(AFDConnectorBase):
             # every subgroup's rank 0 sits on that host.
             subgroup_store = PrefixStore(
                 f"afd_subgroup_{self.mapping.subgroup_index}",
-                afd_pg.get_group_store(),
+                self.afd_pg.get_group_store(),
             )
             subgroup_store.set_timeout(timedelta(seconds=300))
             self.a2e_group = StatelessProcessGroup(
@@ -294,12 +317,12 @@ class P2pNcclAFDConnector(AFDConnectorBase):
             self.e2a_group = self.a2e_group
             self.a2e_pynccl = PyNcclCommunicator(
                 group=self.a2e_group,
-                device=self.local_rank,
+                device=self.device,
             )
             self.a2e_comm_id = _register_comm(self.a2e_pynccl)
             self.e2a_pynccl = PyNcclCommunicator(
                 group=self.e2a_group,
-                device=self.local_rank,
+                device=self.device,
             )
             self.e2a_comm_id = _register_comm(self.e2a_pynccl)
 
@@ -312,8 +335,6 @@ class P2pNcclAFDConnector(AFDConnectorBase):
                 group_name="p2p",
                 timeout=timedelta(minutes=30),
             )
-
-        self._initialized = True
 
     @property
     def is_initialized(self) -> bool:
@@ -752,7 +773,7 @@ class P2pNcclAFDControlPlane(AFDControlPlane):
             _abort_process_group(group)
             self.connector.p2p_pg = None
 
-    def _check_closed(self) -> None:
+    def check_open(self) -> None:
         if self._closed:
             raise AFDControlPlaneClosedError("P2P metadata control plane is closed")
 
@@ -784,7 +805,7 @@ class P2pNcclAFDControlPlane(AFDControlPlane):
         connector.is_warmup = payload.is_warmup
         connector.tensor_metadata_list = {}
         connector._recv_attn_tensor_metadata_list = {}
-        device = torch.device(f"cuda:{connector.local_rank}")
+        device = connector.device
         dtype = connector.vllm_config.model_config.dtype
         for stage_idx, dp_metadata in payload.dp_metadata_list.items():
             stage_idx = stage_idx
@@ -889,7 +910,7 @@ class P2pNcclAFDControlPlane(AFDControlPlane):
         ):
             return
         # NCCL transport requires the wire tensors to live on the CUDA device.
-        device = torch.device(f"cuda:{connector.local_rank}")
+        device = connector.device
         send_control_payload(
             payload,
             dst=connector.dst_list,
@@ -912,17 +933,17 @@ class P2pNcclAFDControlPlane(AFDControlPlane):
         """
         connector = self.connector
         group = connector.p2p_pg
-        self._check_closed()
+        self.check_open()
         if group is None:
             raise RuntimeError("P2P DP metadata process group is not initialized")
 
         src = connector.p2p_rank % connector.min_size + connector.ffn_size
-        device = torch.device(f"cuda:{connector.local_rank}")
+        device = connector.device
         return recv_control_payload(
             src=src,
             group=group,
             device=device,
-            check_closed=self._check_closed,
+            check_closed=self.check_open,
         )
 
 
@@ -988,6 +1009,9 @@ def _register_comm(communicator: PyNcclCommunicator) -> int:
     """
     global _AFD_COMM_ID_COUNTER
 
+    # PyNccl silently drops sends and receives when NCCL could not be loaded.
+    if communicator.disabled:
+        raise RuntimeError("AFD P2P requires an enabled PyNccl communicator")
     comm_id = _AFD_COMM_ID_COUNTER
     _AFD_COMMUNICATORS[comm_id] = communicator
     _AFD_COMM_ID_COUNTER += 1
