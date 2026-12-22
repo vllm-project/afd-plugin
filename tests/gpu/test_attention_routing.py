@@ -235,7 +235,7 @@ def _check_attention_moe_parity(
                 parallel_config=vllm_config.parallel_config,
                 prefix=f"model.layers.{layer_idx}.mlp",
                 # As the FFN role builds it on CUDA.
-                apply_routed_scale_to_output=True,
+                routed_scale_mode=native.RoutedScaleMode.OUTPUT_FP16_GUARD,
             ),
             vllm_config,
         )

@@ -20,6 +20,7 @@ from vllm.model_executor.model_loader.utils import (  # noqa: E402
 )
 from vllm.v1.worker import ubatching  # noqa: E402
 
+from afd_plugin.compat.vllm import is_ascend_vllm_version  # noqa: E402
 from afd_plugin.config import CAMP2P_CONNECTOR, DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.connectors import AFDConnectorFactory  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
@@ -357,19 +358,26 @@ def test_factory_rejects_nonfinite_routed_scaling_factor(monkeypatch, factor):
 
 
 @pytest.mark.parametrize(
-    ("native_arguments", "runner_scale"),
-    [({}, ROUTED_SCALING_FACTOR), ({"apply_routed_scale_to_output": False}, 1.0)],
+    ("scale_output", "runner_scale"),
+    [(True, ROUTED_SCALING_FACTOR), (False, 1.0)],
     ids=["output-scale", "native-router-scale"],
 )
 def test_factory_keeps_the_native_routed_scale_order(
-    monkeypatch, native_arguments, runner_scale
+    monkeypatch, scale_output, runner_scale
 ):
-    """By default the runner scales the combined routed output; a native
-    block that scales the top-k weights in the router keeps that order.
+    """Preserve explicit output scaling and the default router scaling.
 
-    Why: DeepSeek-V4's router scales the top-k weights that DeepEP M2N sends;
-    scaling the combined output instead rounds differently.
+    Why: DeepSeek-V4 scales top-k weights before sending them to DeepEP M2N.
+    Scaling the combined output instead changes rounding.
     """
+    native_arguments = {}
+    if scale_output:
+        if is_ascend_vllm_version():
+            native_arguments["apply_routed_scale_to_output"] = True
+        else:
+            native_arguments["routed_scale_mode"] = (
+                fused_moe_layer.RoutedScaleMode.OUTPUT
+            )
     runner = _build_runner(
         monkeypatch,
         attention_moe_vllm_config(),

@@ -59,6 +59,8 @@ def _attention_layer(
         compute_gate_on_attention=connector == DEEPEP_M2N_CONNECTOR,
         hf_config=hf_config,
     )
+    # CPU construction exercises the remote MoE boundary without CUDA MHC kernels.
+    config.kernel_config.enable_jit_warmup = False
     native = adapter.native
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
     # The native block builds its gate and shared experts before AFD drops them.

@@ -127,9 +127,10 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     # decoder layer passes its router logits to the experts, so the remote
     # runner takes no gate. The rest is vLLM's own model.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/gemma4.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    # Upstream: vLLM, vllm/model_executor/models/gemma4.py
+    # Commit: 72a93161235997eabd47417a91e3c50b06b8ca52
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        # ### PATCH START: replace routed experts during local model construction.
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
         # This constructor owns the swap from reading vLLM's factory until
@@ -157,6 +158,7 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
             finally:
                 native.FusedMoEFactory = native_factory
+        # ### PATCH END: replace routed experts during local model construction.
 
     # The inner model is vLLM's Gemma4Model, without AFD hooks; the Attention
     # runner reads only this layer list.

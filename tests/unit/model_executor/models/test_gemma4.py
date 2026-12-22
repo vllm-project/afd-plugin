@@ -31,8 +31,9 @@ from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 NUM_LAYERS = 30
 NUM_EXPERTS = 128
 TOP_K = 8
-HIDDEN_SIZE = 16
-MOE_INTERMEDIATE_SIZE = 8
+# Native unquantized CPU experts require output widths aligned to 32.
+HIDDEN_SIZE = 32
+MOE_INTERMEDIATE_SIZE = 32
 CHECKPOINT_LAYER = "model.language_model.layers.3"
 VISION_LAYER = "model.vision_tower.encoder.layers.0"
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Global expert ids for the routed-experts FFN, as vLLM's DeepEP V2 receive.
 
-``globalize_topk_ids`` is vLLM's ``_globalize_recv_topk_idx`` (vLLM v0.34.0,
+``globalize_topk_ids`` is vLLM's ``_globalize_recv_topk_idx`` (vLLM 72a93161,
 ``fused_moe/prepare_finalize/deepep_v2.py``) with an ``inactive_id`` and a
 separate ``out`` buffer. Copied because that module imports ``deep_ep``,
 which the FFN does not install.
