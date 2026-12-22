@@ -212,17 +212,14 @@ The connector needs three components in addition to the plugin and vLLM:
 ### NIXL AFD transport (experimental)
 
 `transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
-mode, from NIXL's `dev/nixl_afd` branch (not in NIXL `main` yet; under review
-in [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
+mode, from NIXL's `dev/nixl_afd` branch (under review in
+[ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
 The tested commit is `2df93f25`.
 
 Before you start:
 
-- Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0) with NIXL
-  `2df93f25`, on an earlier UCX build: the `nixl_afd` GPU tests on 4x H100
-  (one NVLink domain), and Qwen3-30B-A3B (BF16 checkpoint) on two GB200
-  nodes (two NVLink domains, with GDA). With UCX `v1.24.x` built as below,
-  the `nixl_afd` unit and GPU tests passed on 4x H100.
+- Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0); the tested
+  setups are in [Supported configurations](../support.md).
 - Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
   stay at their defaults; `combine_sm_handoff` stays off.
 - Run the steps in the image as root (they install into `/usr/local`).
@@ -286,11 +283,7 @@ directory;
 [NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
 
 - Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
-- The block fetches only the tested commit, by its full hash, into a new
-  `nixl` directory, so a rewrite of the branch does not change what it
-  builds. If `nixl` already exists or the fetch fails (GitHub may stop
-  serving a commit that a rewrite left unreachable), nothing is checked out
-  and `meson setup` stops.
+- The block builds the tested commit, fetched by its full hash.
 - The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
 
 ```bash
@@ -307,16 +300,9 @@ meson compile -C build && meson install -C build
 
 **Step 6. Set the runtime paths and check the install.** Every Attention and
 FFN process needs these variables, so set them in each role's launch
-environment too. If your cluster sets `UCX_TLS` or `UCX_NET_DEVICES` in jobs,
-unset them or keep CUDA IPC and the `rc_gda` devices (named
-`cuda<N>-mlx5_<M>:<port>`): with `UCX_TLS=tcp` NIXL's UCX backend refused to
-start, and a device list without `rc_gda` broke runs across NVLink domains.
-
-NIXL's EP runtime compiles its kernels at run time and caches them in
-`~/.nixl_ep_v2`; the cache key does not include the NIXL and UCX headers.
-Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a directory used only by this NIXL
-and UCX build (a new one whenever you rebuild either; do not share it with
-other builds, also across container images), as NIXL's
+environment too. If your jobs set `UCX_TLS` or `UCX_NET_DEVICES`, unset
+them in each role's environment. Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a
+directory only this NIXL and UCX build uses, as NIXL's
 [JIT cache notes](https://github.com/ai-dynamo/nixl/blob/2df93f250d08cbcf213f8156af5349152ea2ee0b/runtime/ep/README.md#jit-cache)
 ask.
 
@@ -335,10 +321,8 @@ python3 -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
 "connector_extra_config": {"transport": "nixl_afd"}
 ```
 
-To test it, set `AFD_DEEPEP_M2N_TRANSPORT=nixl_afd` for the
-[GPU connector tests](../../tests/gpu/README.md) and the Qwen3-30B-A3B
-[E2E cases](../../tests/e2e/README.md#deepep-m2n-scenarios). With it, the
-`combine_sm_handoff` GPU cases and the Humming and Marlin E2E cases skip.
+To test it, see the [GPU connector tests](../../tests/gpu/README.md) and the
+[E2E cases](../../tests/e2e/README.md#deepep-m2n-scenarios).
 
 ## Configuration
 
@@ -584,8 +568,7 @@ the DeepSeek-V2-Lite
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
 - `transport: nixl_afd` is experimental; see
-  [NIXL AFD transport](#nixl-afd-transport-experimental) for what it has run
-  and its limits.
+  [NIXL AFD transport](#nixl-afd-transport-experimental) for its limits.
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
   text-only Qwen3.5/Qwen3.6 MoE without DBO, or text-only Gemma 4 MoE at
   Attention TP1 without DBO.
