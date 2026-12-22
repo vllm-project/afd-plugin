@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 from bench_inputs import CAPACITY, HIDDEN, INTERMEDIATE, TOPK, check, digest, make_pair
 
+# DP is the fixed number of independent input shards on the native reference.
 DP, LOCAL, SLOTS, LAYER = 4, 96, 2, 0
 EXPERTS = DP * LOCAL
 CLAMP, ROUTE_SCALE = 10.0, 1.5
@@ -87,11 +88,17 @@ class Case:
     def __init__(self, args: argparse.Namespace, rank: int, dg: ModuleType):
         self.args, self.rank, self.dg = args, rank, dg
         self.native = args.mode == "native"
+        self.cp = 1 if self.native else args.cp
+        self.groups = DP // self.cp
+        self.prefix = ""
         self.owner = rank % DP
         self.attn = rank < DP
         self.out = args.run / f"{args.mode}{rank}.json"
         self.record = {
             "extension": dg._C.__file__,
+            "cp": self.cp,
+            "dp": self.groups,
+            "edges": [],
             "weights": {},
             "samples": {},
             "timings": {},
@@ -107,7 +114,10 @@ class Case:
                 num_shared_experts=1,
             )
         else:
-            self.buf = dg.AsyncMegaBuffer(dist.group.WORLD, clamp=CLAMP)
+            self.buf = dg.AsyncMegaBuffer(
+                dist.group.WORLD, attn_ranks_per_dp=self.cp, clamp=CLAMP
+            )
+            check(self.buf.dp_size == self.groups, "wrong logical DP count")
         for kind in (
             ("shared", "routed")
             if self.native
@@ -149,11 +159,13 @@ class Case:
         return self.y
 
     def validate(self, rows: int, width: int) -> None:
-        key = f"{rows}x{width}"
+        key = f"{self.prefix}{rows}x{width}"
         pairs = {}
         receipts = []
         if not self.attn:
-            receipts = torch.empty((DP * width, 5), device="npu", dtype=torch.int32)
+            receipts = torch.empty(
+                (self.groups * width, 5), device="npu", dtype=torch.int32
+            )
         if self.native:
             self.y = torch.empty((rows, HIDDEN), device="npu", dtype=torch.bfloat16)
         if self.rank in (0, DP):
@@ -212,9 +224,15 @@ class Case:
                 self.dg.async_mega_ffn(self.buf, r)
             actual = receipts.cpu().tolist()
             expected = Counter(
-                (self.gens[s] + 1, dp * SLOTS + s, LAYER, rows, rows * TOPK // DP)
+                (
+                    self.gens[s] + 1,
+                    dp * SLOTS + s,
+                    LAYER,
+                    rows * self.cp,
+                    rows * self.cp * TOPK // DP,
+                )
                 for s in range(width)
-                for dp in range(DP)
+                for dp in range(self.groups)
             )
             check(
                 Counter(map(tuple, actual)) == expected,
@@ -237,6 +255,101 @@ class Case:
             self.gens[slot] += 1
         sync()
 
+    def edge_checks(self) -> None:
+        """Check unequal and empty shards, whole-group skips and reuse after skips."""
+        slot = 0
+        generations = [self.gens[slot]] * self.groups
+        # Prefixes of the original 128-row input keep the exact reference scales.
+        for sizes in ((0, 128, 64, 0), (0, 0, 0, 1), (0, 0, 0, 0), (33, 65, 87, 127)):
+            active = [
+                d
+                for d in range(self.groups)
+                if any(sizes[d * self.cp : (d + 1) * self.cp])
+            ]
+            for d in active:
+                generations[d] += 1
+            record = {"sizes": sizes, "active": active}
+            sync()
+            if self.attn and self.buf.dp_id in active:
+                n = sizes[self.rank]
+                views = self.buf.acquire(slot, n)
+                if n:
+                    full = tuple(
+                        torch.empty((128, *v.shape[1:]), device=v.device, dtype=v.dtype)
+                        for v in views
+                    )
+                    sha = fill(full, self.rank, 128, slot)
+                    check(
+                        sha == self.record["samples"]["128x1"]["0"]["input"],
+                        "edge input changed",
+                    )
+                    for target, src in zip(views, full, strict=True):
+                        target.copy_(src[:n])
+                t = self.dg.async_attn_send(self.buf, slot, LAYER)
+                check(
+                    t.generation == generations[self.buf.dp_id],
+                    "incorrect ticket after DP skip",
+                )
+                out = self.dg.async_attn_recv(self.buf, t).cpu()
+                check(out.shape == (n, HIDDEN), "bad partial output shape")
+                if n:
+                    ref = torch.load(
+                        self.args.ref / f"ref-{self.rank}-128-0.pt",
+                        map_location="cpu",
+                        weights_only=True,
+                    )
+                    record.update(report_error(out, ref[:n]))
+                    check(
+                        record["bits_different"] == 0,
+                        f"edge mismatch A{self.rank} {record}",
+                    )
+            elif not self.attn and active:
+                rec = torch.empty((len(active), 5), device="npu", dtype=torch.int32)
+                for r in rec:
+                    self.dg.async_mega_ffn(self.buf, r)
+                expected = []
+                for dp in active:
+                    routes = 0
+                    members = self.buf.dp_members(dp)
+                    for src in members:
+                        gen = torch.Generator().manual_seed(
+                            ROUTE_SEED + src * SLOTS + slot
+                        )
+                        ids = torch.randperm(EXPERTS, generator=gen)[
+                            torch.arange(sizes[src] * TOPK) % EXPERTS
+                        ]
+                        routes += int((ids // LOCAL == self.owner).sum())
+                    expected.append(
+                        (
+                            generations[dp],
+                            dp * SLOTS + slot,
+                            LAYER,
+                            sum(sizes[src] for src in members),
+                            routes,
+                        )
+                    )
+                record["receipts"] = rec.cpu().tolist()
+                check(
+                    Counter(map(tuple, record["receipts"])) == Counter(expected),
+                    f"bad edge receipt {record}, {expected}",
+                )
+            self.record["edges"].append(record)
+            self.save()
+            sync()
+            if self.rank == 0:
+                print("EDGE_OK", self.cp, sizes, flush=True)
+
+    def drain(self) -> None:
+        """One surplus FFN launch per F must see close, not a prior ticket."""
+        if not self.attn:
+            rec = torch.full((5,), -1, device="npu", dtype=torch.int32)
+            self.dg.async_mega_ffn(self.buf, rec)
+        self.buf.finish()
+        if not self.attn:
+            self.record["drain"] = rec.cpu().tolist()
+            check(self.record["drain"][0] == 0, "extra FFN did not retire")
+        self.save()
+
     def issue(self, rows: int, width: int) -> list:
         if self.native:
             return [self.baseline()]
@@ -247,12 +360,12 @@ class Case:
                 self.buf.acquire(s, rows)
                 tickets.append(self.dg.async_attn_send(self.buf, s, LAYER))
             return [self.dg.async_attn_recv(self.buf, t) for t in tickets]
-        for _ in range(DP * width):
+        for _ in range(self.groups * width):
             self.dg.async_mega_ffn(self.buf)
         return []
 
     def time_case(self, rows: int, width: int) -> None:
-        key = f"{rows}x{width}"
+        key = f"{self.prefix}{rows}x{width}"
         steps = self.args.steps // width
         warm = self.args.warmup // width
         events = [torch.npu.Event(enable_timing=True) for _ in range(steps + 1)]
@@ -348,7 +461,16 @@ def worker(args: argparse.Namespace) -> None:
         if native:
             case.buf.destroy()
         else:
-            case.buf.finish()
+            if args.paired:
+                case.prefix = "reverse_"
+                for rows in SHAPES:
+                    for width in (1, 2) if args.reverse_slots else (2, 1):
+                        case.validate(rows, width)
+                        case.time_case(rows, width)
+                case.edge_checks()
+                case.drain()
+            else:
+                case.buf.finish()
         print("DONE", args.mode, rank, flush=True)
     finally:
         dist.destroy_process_group()
@@ -360,7 +482,10 @@ def summary(args: argparse.Namespace) -> None:
         reports[mode] = [
             json.loads((root / f"{mode}{r}.json").read_text()) for r in range(size)
         ]
+    check(all(r["cp"] == args.cp for r in reports["split"]), "wrong CP width")
     result = {
+        "cp": args.cp,
+        "dp": DP // args.cp,
         "steps": args.steps,
         "warmup": args.warmup,
         "reverse_slots": args.reverse_slots,
@@ -368,13 +493,16 @@ def summary(args: argparse.Namespace) -> None:
     }
     errors = 0
     for rows in SHAPES:
-        for mode, width in (("native", 1), ("split", 1), ("split", 2)):
-            key = f"{rows}x{width}"
+        variants = [("native", 1, ""), ("split", 1, ""), ("split", 2, "")]
+        if args.paired:
+            variants.extend([("split", 1, "reverse_"), ("split", 2, "reverse_")])
+        for mode, width, prefix in variants:
+            key = f"{prefix}{rows}x{width}"
             ranks = reports[mode]
             timings = [r["timings"][key] for r in ranks]
             steps = args.steps // width
             check(all(len(x["ms_per_step"]) == steps for x in timings), "step mismatch")
-            # Four DP clocks are independent. Take the bottleneck over the full stream,
+            # Four A clocks are independent. Take the bottleneck over the full stream,
             # since round N from different asynchronous DPs need not be aligned.
             duration = max(sum(t["ms_per_step"]) for t in timings[:DP]) * width
             wall = (
@@ -417,9 +545,7 @@ def summary(args: argparse.Namespace) -> None:
                 path = root / f"{mode}{i}.json"
                 z.write(path, f"raw/{path.name}")
     check(errors == 0, "Non-bitwise output; inspect summary.json")
-    print(
-        "PASS EQUAL 4DP BF16 outputs, input and weight hashes, EP counts and F receipts"
-    )
+    print("PASS EQUAL BF16 outputs, input and weight hashes, EP counts and F receipts")
 
 
 if __name__ == "__main__":
@@ -427,6 +553,8 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("native", "split", "summary"))
     parser.add_argument("run", type=Path)
     parser.add_argument("ref", type=Path)
+    parser.add_argument("--cp", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--paired", action="store_true")
     parser.add_argument("--reverse-slots", action="store_true")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=10)
