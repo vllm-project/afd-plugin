@@ -1,0 +1,41 @@
+#pragma once
+
+#include "async_attn_send.hpp"
+#include "async_mega_ffn.hpp"
+#include "async_attn_recv.hpp"
+
+namespace deep_gemm::mega_moe::split {
+
+static void register_apis(py::module_& m) {
+    py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
+        .def(py::init<uint32_t, const std::string&, float>())
+        .def("inputs", &Endpoint::inputs)
+        .def("bind", &Endpoint::bind)
+        .def("send", &async_attn_send::send)
+        .def("ffn", &async_mega_ffn::step)
+        .def("recv", &async_attn_recv::recv);
+    m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kLayers,
+                                           kHidden, kTopK, kLocal, kBytes, kTicketWords);
+    m.def("_async_ticket", &ticket);
+    m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch) {
+        DJ_HOST_ASSERT(arch > 0);
+        auto compiler = make_jit(version, root, arch);
+        py::dict entries;
+        for (const auto& [name, code] : {
+                std::pair{"async_attn_send", async_attn_send_source()},
+                std::pair{"async_mega_ffn", async_mega_ffn_source()},
+                std::pair{"async_attn_recv", async_attn_recv_source()}}) {
+            try {
+                entries[name] = compiler->compile_without_load(name, code).string();
+            } catch (const std::exception& e) {
+                entries[name] = py::none();
+                std::fprintf(stderr, "COMPILE_FAILED %s %s\n", name, e.what());
+            }
+        }
+        for (const auto& entry : entries)
+            DJ_HOST_ASSERT(!entry.second.is_none(), "One or more split kernels failed, see COMPILE_FAILED");
+        return entries;
+    });
+}
+
+} // namespace deep_gemm::mega_moe::split

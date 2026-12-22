@@ -1,0 +1,50 @@
+"""Asynchronous 4A4F MegaMoE operators on Ascend."""
+
+from pathlib import Path
+
+import torch  # noqa: F401
+import torch_npu  # noqa: F401
+
+from . import _C
+from ._C import (
+    get_dry_run,
+    get_jit,
+    get_npu_arch,
+    get_num_sms,
+    set_dry_run,
+    set_npu_arch,
+    set_num_sms,
+)
+from .mega import transform_weights_for_mega_moe
+from .mega.async_attn_recv import async_attn_recv
+from .mega.async_attn_send import async_attn_send
+from .mega.async_mega import AsyncMegaBuffer, Ticket
+from .mega.async_mega_ffn import async_mega_ffn
+
+__version__ = "0.1.6+afd.fd5d22d"
+_ROOT = str(Path(__file__).resolve().parent)
+_C.init(__version__, _ROOT)
+__all__ = [
+    "transform_weights_for_mega_moe",
+    "get_dry_run",
+    "get_jit",
+    "get_npu_arch",
+    "get_num_sms",
+    "set_dry_run",
+    "set_npu_arch",
+    "set_num_sms",
+    "precompile_async",
+    "AsyncMegaBuffer",
+    "Ticket",
+    "async_attn_send",
+    "async_mega_ffn",
+    "async_attn_recv",
+]
+
+
+def precompile_async(*, arch: int) -> dict[str, Path]:
+    """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    return {
+        name: Path(entry)
+        for name, entry in _C._precompile_async(__version__, _ROOT, arch).items()
+    }

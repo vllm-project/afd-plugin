@@ -1,0 +1,76 @@
+#pragma once
+
+#include <deep_gemm/layout/mega_moe.hpp>
+
+namespace deep_gemm::mega_moe::split {
+
+// The HCCL address space has eight endpoints. The GEMM cursor only sees one
+// active source and the local experts of a single F. Never use EP8 for either.
+constexpr uint32_t kAttention = 4, kOwners = 4, kWorld = kAttention + kOwners;
+constexpr uint32_t kSlots = 2, kLanes = kAttention * kSlots;
+constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
+constexpr uint32_t kCapacity = 4096, kTopK = 6, kHidden = 5120, kIntermediate = 2304;
+constexpr uint32_t kRoutes = kCapacity * kTopK;
+constexpr uint32_t kTicketWords = 5;
+constexpr layout::Workspace kA{{1, 1, 1, kCapacity, kTopK, kHidden, kIntermediate}};
+constexpr layout::Workspace kF{{1, kLocal, 0, kCapacity, kTopK, kHidden, kIntermediate}};
+static_assert(kF.config.get_num_max_m_blocks() >= kLocal + kRoutes / layout::BLOCK_M);
+static_assert(kRoutes < (1u << 24) && kCapacity <= UINT16_MAX && kLayers <= UINT16_MAX);
+static_assert(kExperts % kNumAIVs == 0 && kNumAIVs % kOwners == 0);
+
+// Lane identity is implicit in each doorbell. Exact equality includes the
+// layer and row count, even when the two DBO slots issue the same generation.
+constexpr __aicore__ uint64_t ticket(uint32_t generation, uint32_t layer, uint32_t rows) {
+    return (uint64_t{generation} << 32) | (layer << 16) | rows;
+}
+constexpr __aicore__ uint32_t generation(uint64_t value) { return value >> 32; }
+constexpr __aicore__ uint32_t layer(uint64_t value) { return (value >> 16) & 0xffffu; }
+constexpr __aicore__ uint32_t rows(uint64_t value) { return value & 0xffffu; }
+
+struct alignas(kL2SectorBytes) Flag { uint64_t value; };
+
+struct Control {
+    Flag done[kSlots][kOwners];  // A: all writes and input reads retired
+    Flag posted[kLanes];        // F: producer owns one cell until its matching done
+    Flag closed[kAttention];
+    Flag consumed[kLanes];      // F: private single-stream consumer cursor
+    Flag claim_step;
+    uint64_t selected;
+    uint32_t lane;
+    uint32_t next;
+};
+
+// Separate per-lane metadata from F's reusable computation scratch. Even a
+// duplicate expert in every slot of every row fits (masked -1 is not routed).
+struct Inbox {
+    alignas(kL2SectorBytes) uint32_t count[kLocal];
+    alignas(kL2SectorBytes) uint64_t record[kLocal][kRoutes];
+};
+
+constexpr uint64_t kStart = aligned(sizeof(Control), 512ull);
+constexpr uint64_t kInboxOffset = kStart + kF.num_aligned_bytes;
+constexpr uint64_t kFBytes = kInboxOffset + kLanes * sizeof(Inbox);
+constexpr uint64_t kABytes = kStart + kSlots * kA.num_aligned_bytes;
+constexpr uint64_t kBytes = aligned(kABytes > kFBytes ? kABytes : kFBytes, 2ull << 20);
+constexpr __aicore__ uint64_t slot_offset(uint32_t slot) {
+    return kStart + slot * kA.num_aligned_bytes;
+}
+
+#ifdef __CCE__
+using GM = __gm__ uint8_t*;
+__aicore__ inline GM local_base(layout::SymBuffer sym) {
+    return __builtin_bit_cast(GM, static_cast<uint64_t>(sym.base));
+}
+__aicore__ inline GM peer(layout::SymBuffer sym, uint32_t rank) {
+    const auto offset = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(sym.offsets) + rank);
+    return __builtin_bit_cast(GM, static_cast<uint64_t>(sym.base) + offset);
+}
+__aicore__ inline __gm__ Control* control(GM base) {
+    return reinterpret_cast<__gm__ Control*>(base);
+}
+__aicore__ inline __gm__ Inbox* inbox(GM base, uint32_t lane) {
+    return reinterpret_cast<__gm__ Inbox*>(base + kInboxOffset) + lane;
+}
+#endif
+
+} // namespace deep_gemm::mega_moe::split

@@ -1,0 +1,136 @@
+"""Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+import torch.distributed as dist
+
+from .. import _C
+
+(
+    ATTENTION,
+    OWNERS,
+    SLOTS,
+    CAPACITY,
+    LAYERS,
+    HIDDEN,
+    TOPK,
+    LOCAL,
+    NBYTES,
+    RECEIPT_WORDS,
+) = _C._async_dims
+MAX_GENERATION = (1 << 32) - 1
+DEFAULT_CLAMP = 10.0
+Pair = tuple[torch.Tensor, torch.Tensor]
+Layer = tuple[Pair, Pair]
+
+
+class Inputs(NamedTuple):
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    topk_idx: torch.Tensor
+    topk_weights: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Ticket:
+    source: int
+    slot: int
+    generation: int
+    layer: int
+    rows: int
+
+    @property
+    def tag(self) -> int:
+        return _C._async_ticket(self.generation, self.layer, self.rows)
+
+
+@dataclass
+class Slot:
+    inputs: Inputs
+    generation: int = 0
+    rows: int = 0
+    pending: Ticket | None = None
+    last: torch.npu.Event | None = None
+    producer: int | None = None
+
+
+class AsyncMegaBuffer:
+    """All ranks construct in the same order, bind packed weights once and drain together.
+
+    Ranks 0..3 serve attention. Ranks 4..7 own consecutive groups of 96 experts.
+    A slot has a single host producer. FFN submissions use one stream per F.
+    """
+
+    def __init__(self, group: dist.ProcessGroup, *, clamp: float = DEFAULT_CLAMP):
+        if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
+            raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
+        self.group = group
+        self.rank = group.rank()
+        self.device = torch.npu.current_device()
+        name = group._get_backend(torch.device("npu")).get_hccl_comm_name(self.rank)
+        self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp)
+        self.slots = (
+            [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
+            if self.rank < ATTENTION
+            else []
+        )
+        self.layers = 0
+        self.serial = 0
+        self.consumer: int | None = None
+        self.closed = False
+        torch.npu.synchronize()
+        dist.barrier(group=group)
+
+    def bind_weights(self, layers: Sequence[Layer]) -> None:
+        """Supply DG-transformed L1/L2 pairs, shared on A and routed on F."""
+        if self.closed or self.layers or not 1 <= len(layers) <= LAYERS:
+            raise ValueError("Bind once with one to forty ordered layers")
+        self.endpoint.bind(list(layers))
+        torch.npu.synchronize()
+        self.layers = len(layers)
+
+    def check_active(self) -> None:
+        if self.closed or not self.layers or self.device != torch.npu.current_device():
+            raise RuntimeError("Closed, unbound or incorrect current NPU")
+        if _C.get_dry_run():
+            raise RuntimeError("Use precompile_async for compile-only operation")
+
+    def attention_slot(self, index: int) -> Slot:
+        self.check_active()
+        if not 0 <= index < len(self.slots):
+            raise ValueError("Expected attention rank and slot 0 or 1")
+        return self.slots[index]
+
+    def acquire(self, slot: int, rows: int) -> Inputs:
+        """Return a writable FP8 snapshot. Fill and publish on the current stream."""
+        state = self.attention_slot(slot)
+        if not 1 <= rows <= CAPACITY:
+            raise ValueError(
+                "Skip empty replay and limit rows to the registered capacity"
+            )
+        if state.rows or state.generation >= MAX_GENERATION:
+            raise RuntimeError("Slot busy or generation exhausted")
+        stream = torch.npu.current_stream()
+        if state.last is not None:
+            stream.wait_event(state.last)
+        state.rows = rows
+        state.producer = stream.npu_stream
+        return Inputs(*(tensor[:rows] for tensor in state.inputs))
+
+    def finish(self) -> None:
+        """A signals close only after its last Recv. F finishes already posted work."""
+        self.check_active()
+        if any(s.rows for s in self.slots):
+            raise RuntimeError("Drain all outstanding tickets before shutdown")
+        if self.rank < ATTENTION:
+            stream = torch.npu.current_stream()
+            for s in self.slots:
+                if s.last is not None:
+                    stream.wait_event(s.last)
+            self.endpoint.send(0, 0)
+        torch.npu.synchronize()
+        dist.barrier(group=self.group)
+        self.closed = True
