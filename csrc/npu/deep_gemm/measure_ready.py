@@ -48,10 +48,27 @@ def stats(data: list[float]) -> dict:
     )
 
 
+class HostFence:
+    """Use torchrun's host store, independent of the HCCL stream."""
+
+    def __init__(self) -> None:
+        store = dist.distributed_c10d._get_default_store()
+        self.store = dist.PrefixStore("cp4-ready", store)
+        self.sequence = 0
+
+    def wait(self) -> None:
+        self.sequence += 1
+        key = str(self.sequence)
+        if self.store.add(key, 1) == WORLD:
+            self.store.set(key + "_done", "1")
+        else:
+            self.store.wait([key + "_done"], timedelta(seconds=180))
+
+
 class Ready:
     """Own the raw endpoint's complete ticket lifecycle on a single ordered stream."""
 
-    def __init__(self, case: Case, host: dist.ProcessGroup):
+    def __init__(self, case: Case, host: HostFence):
         self.case = case
         self.ep = case.buf.endpoint
         self.host = host
@@ -137,7 +154,7 @@ class Ready:
         self.advance(width)
         record = {}
         for stage in STAGES:
-            # No other role runs an NPU kernel during this phase. Gloo only uses
+            # No other role runs an NPU kernel during this phase. The store only uses
             # the host. Each participant joins *after* its device has finished.
             if self.a == (stage != "ffn"):
                 before = time.monotonic_ns()
@@ -160,7 +177,7 @@ class Ready:
                         for i in range(width)
                     ],
                 )
-            dist.barrier(group=self.host)
+            self.host.wait()
         return record
 
     def control(self, width: int) -> dict:
@@ -237,7 +254,7 @@ def worker(args: argparse.Namespace) -> None:
             dist.get_world_size() == WORLD and rank == dist.get_rank(),
             "need one eight-card host",
         )
-        host = dist.new_group(backend="gloo", timeout=timedelta(seconds=180))
+        host = HostFence()
         dist.all_reduce(torch.ones(1, device="npu"))
         torch.npu.synchronize()
         args.cp = DP
@@ -263,7 +280,6 @@ def worker(args: argparse.Namespace) -> None:
                     print("VERIFIED", key, flush=True)
         # The last stage on each slot has already completed before the host barrier.
         case.buf.finish()
-        dist.destroy_process_group(host)
     finally:
         dist.destroy_process_group()
 
