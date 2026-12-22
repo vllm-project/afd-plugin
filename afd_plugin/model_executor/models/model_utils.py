@@ -75,25 +75,20 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
-        # Check the AFD alias too; it skips the registration lookup below.
-        if (
-            model_arch.removeprefix("AFD") in _QWEN3_5_MODEL_REGISTRATIONS
-            and device_type != "cuda"
-        ):
+        # Preflight accepts the AFD alias too, so resolve both spellings alike.
+        native_arch = model_arch.removeprefix("AFD")
+        if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":
             raise ValueError(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
                 f"got device_type={device_type!r}",
             )
-        if (
-            model_arch.removeprefix("AFD") in _DEEPSEEK_V41_MODEL_REGISTRATIONS
-            and device_type != "npu"
-        ):
+        if native_arch in _DEEPSEEK_V41_MODEL_REGISTRATIONS and device_type != "npu":
             raise ValueError(
                 "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
                 f"got device_type={device_type!r}",
             )
-        if model_arch in _MODEL_REGISTRATIONS:
-            if model_arch == "DSparkDraftModel" and device_type != "npu":
+        if native_arch in _MODEL_REGISTRATIONS:
+            if native_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
             # deepcopy preserves aliasing within the copied object graph, so
             # the pure-text identity hf_text_config is hf_config is retained
@@ -101,12 +96,12 @@ def get_afd_model_config(
             # text models from multimodal models.
             afd_model_config = deepcopy(model_config)
             routed_architecture = (
-                _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(model_arch)
+                _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(native_arch)
                 if routed_experts_connector and device_type == "cuda"
                 else None
             )
             afd_model_config.hf_config.architectures = [
-                routed_architecture or f"AFD{model_arch}"
+                routed_architecture or f"AFD{native_arch}"
             ]
             return afd_model_config
     return model_config
