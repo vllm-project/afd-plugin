@@ -14,6 +14,8 @@ Experimental: needs NIXL with AFD mode: NIXL's ``dev/nixl_afd`` branch
 (under review in https://github.com/ai-dynamo/nixl/pull/2917), not merged
 into NIXL ``main`` yet.
 Buffer setup as in NIXL's ``runtime/ep/tests/elastic/test_afd.py``.
+
+NIXL AFD options not used yet: #735.
 """
 
 from __future__ import annotations
