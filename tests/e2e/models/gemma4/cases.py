@@ -54,11 +54,12 @@ TEXT_ONLY_ARGS = (
     "--hf-overrides",
     json.dumps({"architectures": ["Gemma4ForCausalLM"]}, separators=(",", ":")),
 )
-GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
-# DBO and MTP cases keep both Attention engines busy.
-LOADED_CONCURRENCY = 12
-LOADED_MINIMUM_SAMPLES = 2 * LOADED_CONCURRENCY
+# Every case runs 24 questions, 12 at a time: on the first 7 the model gets 1
+# to 4 right on either attention backend, too close to the gate, and 12
+# requests keep both Attention engines busy in the DBO and MTP cases.
+GSM8K_CONCURRENCY = 12
+GSM8K_SAMPLES = 2 * GSM8K_CONCURRENCY
 DBO_DECODE_THRESHOLD = 2
 DBO_PREFILL_THRESHOLD = 8
 CAPTURE_SIZE = 8
@@ -127,7 +128,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-mtp-2a2f": (False, True, False, True, 2, 2),
     }
     baseline, graph, dbo, mtp, attention_dp, ffn_ranks = profiles[case_id]
-    loaded = dbo or mtp
     execution = DECODE_GRAPH if graph else EAGER
     deployment = execution.deployment(
         backend="gpu",
@@ -176,10 +176,10 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         )
     gsm8k = Gsm8kTask(
         Gsm8kSettings(
-            sample_limit=LOADED_MINIMUM_SAMPLES if loaded else GSM8K_SAMPLES,
+            sample_limit=GSM8K_SAMPLES,
             threshold=GSM8K_THRESHOLD,
-            num_concurrent=LOADED_CONCURRENCY if loaded else None,
-            minimum_samples=LOADED_MINIMUM_SAMPLES if loaded else 1,
+            num_concurrent=GSM8K_CONCURRENCY,
+            minimum_samples=GSM8K_SAMPLES,
         )
     )
     return Case(

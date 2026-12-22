@@ -34,7 +34,7 @@ AFD eager, graph, and graph+DBO on 2A1F. Qwen3.6 MoE retains three: baseline
 plus AFD eager and graph on 2A1F. Qwen3.5/3.6 GDN DBO is unsupported.
 
 Ordinary cases evaluate the first 7 GSM8K samples, with the existing
-24-sample minimum for DBO. GPU `afd-v2-eager-dp2`, `afd-v2-eager-dbo-dp2`
+24-sample minimum for DBO and for every Gemma 4 case. GPU `afd-v2-eager-dp2`, `afd-v2-eager-dbo-dp2`
 and `afd-v2-graph-dbo-dp2` retain 128 samples, concurrency 12,
 `max_num_seqs=8` and the 0.27 accuracy threshold. GPU cases check accuracy,
 service liveness and cleanup. AFD GPU graph/DBO cases also use a test-only

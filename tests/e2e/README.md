@@ -40,8 +40,8 @@ Key environment variables:
 | `AFD_E2E_API_PORT_BASE` / `AFD_E2E_AFD_PORT` | Offset API (default `8000`) and AFD rendezvous ports on shared hosts. |
 
 Default GSM8K settings: 8-shot, `max_model_len=4096`, first 7 samples (DBO
-floors at 24 samples with 12 concurrent requests; V2 DP2 eager/DBO comparison
-uses 128 samples). Minimum exact-match threshold: `0.27` (`0.25` for V2-Lite
+floors at 24 samples with 12 concurrent requests, as does every Gemma 4 case;
+V2 DP2 eager/DBO comparison uses 128 samples). Minimum exact-match threshold: `0.27` (`0.25` for V2-Lite
 smoke runs up to 24 samples).
 
 ### Inspecting Cases and host integration tests
