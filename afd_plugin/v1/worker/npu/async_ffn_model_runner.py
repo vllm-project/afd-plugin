@@ -275,7 +275,10 @@ class AsyncNPUFFNModelRunner:
                 and self._compute_backend.signature is not None
             ):
                 self._compute_backend.start(self.connector)
-            self.effective_mode = self.connector.graph_startup.mode
+            # resolve_ffn_mode() already rejected anything outside the literal.
+            self.effective_mode = cast(
+                Literal["eager", "full"], self.connector.graph_startup.mode
+            )
             if self.effective_mode == "full":
                 chunks = self.connector.graph_startup_chunks() * (
                     self.connector.attn_size // self.connector.tp_size

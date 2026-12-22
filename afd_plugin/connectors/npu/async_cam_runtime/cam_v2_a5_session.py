@@ -401,6 +401,10 @@ class CamV2A5Session(RegisteredBufferSession):
             self.startup._keys("native_a5_source_quiet", range(self.topology.attn_size))
         )
 
+    def _check_owner(self) -> None:
+        # Only the PD session owns devices, and it overrides this.
+        raise NotImplementedError("CAM V2 owner check needs the PD session")
+
     def finish_receiver(self) -> None:
         if self.receiver_finished:
             return

@@ -3,6 +3,7 @@
 """CPU regression checks for the two independent vLLM admission paths."""
 
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
@@ -437,7 +438,7 @@ def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
 ):
     v41_dbo.install_shutdown(pa_config)
     client = async_llm(pa_config, pending=True)
-    scheduled = []
+    scheduled: list[Callable[[], object]] = []
     client.loop = SimpleNamespace(
         is_running=lambda: True,
         call_soon_threadsafe=scheduled.append,

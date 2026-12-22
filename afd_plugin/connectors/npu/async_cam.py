@@ -88,6 +88,9 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
         CAMDispatchLayout,
     )
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        CamV2A5PDSession,
+    )
 
 
 @dataclass(frozen=True)
@@ -504,9 +507,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             CamV2A5Session,
         )
 
+        # source_uses_da_windows is negotiated by the PD session, the only
+        # CAM V2 session built at runtime.
         return (
             isinstance(self._session, CamV2A5Session)
-            and self._session.source_uses_da_windows
+            and cast("CamV2A5PDSession", self._session).source_uses_da_windows
         )
 
     @property

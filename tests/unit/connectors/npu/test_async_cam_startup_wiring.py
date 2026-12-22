@@ -14,6 +14,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, call
 
 # Real torch, imported at collection time before the fake runtime registers
@@ -93,7 +94,7 @@ def core_world(modules, monkeypatch):
         )
         peers = []
         for rank in range(attn + ffn):
-            extra = {"dynamicQuant": 0}
+            extra: dict[str, Any] = {"dynamicQuant": 0}
             if rank == attn and fault == "width":
                 extra["megaffn_core_config"] = {"communication_aiv_num": 16}
             elif manual is not None:
@@ -937,6 +938,8 @@ def engram_worker(ffn_owners, monkeypatch):
     observed = []
 
     class NativeWorker:
+        vllm_config: Any
+
         def _init_worker_distributed_environment(self):
             observed.append(self.vllm_config.engram_config)
 
@@ -944,7 +947,7 @@ def engram_worker(ffn_owners, monkeypatch):
         sys.modules["vllm_ascend.worker.worker"], "NPUWorker", NativeWorker
     )
     runner = ModuleType("afd_plugin.v1.worker.npu.attention_model_runner_v2")
-    runner.AFDNPUAttentionModelRunnerV2 = object
+    runner.AFDNPUAttentionModelRunnerV2 = object  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, runner.__name__, runner)
     module = load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.attention_worker")
     worker = module.AFDNPUAttentionWorker.__new__(module.AFDNPUAttentionWorker)
@@ -980,7 +983,7 @@ def test_standalone_dbo_uses_local_engram_only_when_enabled(
     worker, observed = engram_worker
     monkeypatch.setenv("P2_V41_DBO", "1" if enabled else "0")
     monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
-    sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")
+    sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")  # type: ignore[attr-defined]
     config = worker.vllm_config = npu_v41_dbo_config(
         attention=2, ffn=4, cpu_offload=offload
     )
@@ -1773,7 +1776,7 @@ def test_real_cam_peers_fail_before_hccl_without_megaffn_binding(
 ):
     _, cam, runtime = modules
     backend_module = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
-    events = []
+    events: list[str] = []
     fake_megaffn_service(monkeypatch, events)
     ops = sys.modules["afd_plugin.compat.npu.ops"]
     monkeypatch.setattr(
