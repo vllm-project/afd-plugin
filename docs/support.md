@@ -22,6 +22,9 @@ For deployment commands, use the [recipe index](../recipe/README.md).
 
 ## Tested runtime matrix
 
+The [CUDA development snapshot](installation.md#gpu-installation) awaits
+hardware validation. Mistral 5 is present in upstream vLLM only.
+
 This table separates accepted runtime configurations from validation evidence.
 Both backends require ModelRunnerV2. A test case or a historical result does not
 qualify every model/topology combination on the current target.
@@ -42,7 +45,7 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
-Current `vLLM 0.34.0` validation records (see [installation](installation.md)
+Historical CUDA and pinned Ascend `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):
 
 - **CUDA**: single-node H20-3e 300-sample GSM8K runs covering V4 Flash AFD

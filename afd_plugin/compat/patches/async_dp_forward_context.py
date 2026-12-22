@@ -18,9 +18,7 @@ from typing import TYPE_CHECKING, Any
 import vllm.forward_context as forward_context_module
 from vllm.config import CUDAGraphMode
 
-from afd_plugin.compat.vllm import (
-    is_target_vllm_compatible as _is_target_vllm_compatible,
-)
+from afd_plugin.compat.vllm import is_ascend_vllm_version
 from afd_plugin.config import is_afd_async_dp
 
 if TYPE_CHECKING:
@@ -189,7 +187,7 @@ def set_forward_context(
                     )
 
 
-if _is_target_vllm_compatible(allow_missing=False):
+if is_ascend_vllm_version():
     forward_context_module.set_forward_context = set_forward_context
     for module_name in _FORWARD_CONTEXT_IMPORT_MODULES:
         module = sys.modules.get(module_name)

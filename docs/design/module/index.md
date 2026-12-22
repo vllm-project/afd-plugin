@@ -17,7 +17,7 @@ validation_paths:
   - "tests/unit/**"
   - "tests/e2e/**"
 upstream_refs:
-  - "GPU target vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU candidate vLLM 72a93161235997eabd47417a91e3c50b06b8ca52"
   - "NPU target vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
 verified_platform_refs:

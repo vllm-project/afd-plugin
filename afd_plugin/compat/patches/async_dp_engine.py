@@ -43,9 +43,7 @@ import vllm.v1.engine.utils as engine_utils_module
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc
 
-from afd_plugin.compat.vllm import (
-    is_target_vllm_compatible as _is_target_vllm_compatible,
-)
+from afd_plugin.compat.vllm import is_ascend_vllm_version
 from afd_plugin.config import is_afd_async_dp, parse_optional_afd_config
 
 if TYPE_CHECKING:
@@ -463,7 +461,7 @@ def apply_async_dp_engine_patch() -> bool:
     AFD async Attention, so non-AFD and FFN Ascend scheduling remain untouched.
     """
 
-    if not _is_target_vllm_compatible(allow_missing=False):
+    if not is_ascend_vllm_version():
         return False
 
     EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
