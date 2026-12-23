@@ -345,6 +345,8 @@ def test_routed_transport_requires_attention_tp1_for_v4_and_gemma4(
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"
         ),
+        pytest.param("Qwen3_5MoeRoutedExperts", True, id="qwen3-5-moe-routed"),
+        pytest.param("AFDQwen3_5MoeRoutedExperts", True, id="afd-qwen3-5-moe-routed"),
         pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
         pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
     ],

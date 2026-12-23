@@ -186,8 +186,13 @@ def test_model_config_rewrites_architecture_in_private_copy(
             "AFDGemma4ForCausalLM",
             "AFDGemma4RoutedExperts",
         ),
+        (
+            "Qwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeRoutedExperts",
+        ),
     ],
-    ids=["qwen3-moe", "deepseek-v2", "gemma4"],
+    ids=["qwen3-moe", "deepseek-v2", "gemma4", "qwen3-5-moe"],
 )
 @pytest.mark.parametrize(
     "routed_experts_connector",

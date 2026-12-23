@@ -59,6 +59,7 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Gemma4ForCausalLM",
     "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5MoeRoutedExperts",
     "DeepseekV4ForCausalLM",
 )
 # Routing models whose MoE block has no sequence-parallel split under AFD (AFD

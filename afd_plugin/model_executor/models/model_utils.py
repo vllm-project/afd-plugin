@@ -32,6 +32,7 @@ _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration": "AFDQwen3_5MoeRoutedExperts",
 }
 
 # No PP, EPLB or SP MoE here: the GPU validator rejects them for every model.

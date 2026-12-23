@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Qwen3.5/3.6 MoE AFD wrapper for the native vLLM lifecycle."""
+"""Qwen3.5/3.6 MoE AFD wrapper for the native vLLM lifecycle.
+
+Over DeepEP M2N the FFN role builds only the routed experts
+(``AFDQwen3_5MoeRoutedExperts``); the role-aware model's FFN branch runs P2P.
+"""
 
 import copy
 from collections.abc import Iterable
@@ -9,13 +13,22 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from transformers import Qwen3_5MoeTextConfig
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
+from vllm.platforms import current_platform
 
 from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
+    AFDConfig,
     parse_optional_afd_config,
+)
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
+    is_routed_block_weight,
 )
 from afd_plugin.model_executor.ffn.remote import (
     BUILD_EXPERT_FIXED_ARGS,
@@ -61,7 +74,9 @@ def _checkpoint_weight_roles(
     """Classify one native Qwen3.5/3.6 checkpoint path by AFD owner.
 
     With ``routes_on_attention`` the gate and gated shared expert go to both
-    roles: Attention runs them; FFN's native block needs them but never runs them.
+    roles: Attention runs them; the role-aware FFN block holds them but never
+    runs them. The DeepEP M2N FFN role builds ``AFDQwen3_5MoeRoutedExperts``
+    instead, which loads only the routed experts.
     """
     parts = name.split(".")
     if "visual" in parts or "mtp" in parts:
@@ -550,4 +565,86 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         return loaded
 
 
-__all__ = ["AFDQwen3_5MoeForConditionalGeneration"]
+ROUTED_STAGE = "mlp"
+
+# The checkpoint's routed experts, which only the FFN role loads: a fused
+# ``gate_up_proj`` and ``down_proj`` per layer (Qwen/Qwen3.6-35B-A3B), or one
+# tensor per expert. The gate, the shared expert, ``mtp.*`` and the vision
+# tower have other names or prefixes.
+_is_routed_expert_weight = partial(
+    is_routed_block_weight,
+    ffn_submodule=ROUTED_STAGE,
+    allowed_children=("experts",),
+    layer_prefixes=("model.language_model.layers.",),
+)
+
+
+def _is_moe_layer(_config: Qwen3_5MoeTextConfig, _layer_idx: int) -> bool:
+    """Native Qwen3.5/3.6 MoE builds a sparse block in every decoder layer."""
+    return True
+
+
+def _validate_routed_experts_config(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> None:
+    """Reject FFN modes outside the CUDA DeepEP M2N contract."""
+    if not current_platform.is_cuda():
+        raise RuntimeError("AFD Qwen3.5/3.6 supports CUDA execution only")
+    # Attention routes and runs the gated shared expert, which a routed-experts
+    # connector serves; the FFN role then runs only the routed experts.
+    if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
+        raise RuntimeError(
+            "AFD Qwen3.5/3.6's experts-only FFN requires "
+            f"{' or '.join(DEEPEP_M2N_CONNECTORS)}",
+        )
+    text_config = vllm_config.model_config.hf_text_config
+    if text_config.model_type != "qwen3_5_moe_text":
+        raise RuntimeError(
+            f"AFD Qwen3.5/3.6 requires qwen3_5_moe_text, got {text_config.model_type}",
+        )
+    reject_unsupported_features(
+        vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
+    )
+
+
+def _build_routed_experts(
+    vllm_config: VllmConfig,
+    _layer_idx: int,
+    prefix: str,
+) -> nn.Module:
+    """vLLM's routed experts as ``Qwen3NextSparseMoeBlock`` builds them, without
+    the gate and the gated shared expert: the FFN role runs the routes that
+    Attention sends."""
+    config = vllm_config.model_config.hf_text_config
+    block = nn.Module()
+    block.experts = fused_moe.FusedMoEFactory(
+        num_experts=config.num_experts,
+        top_k=config.num_experts_per_tok,
+        hidden_size=config.hidden_size,
+        intermediate_size=config.moe_intermediate_size,
+        renormalize=getattr(config, "norm_topk_prob", True),
+        quant_config=vllm_config.quant_config,
+        prefix=f"{prefix}.experts",
+    )
+    return block
+
+
+class AFDQwen3_5MoeRoutedExperts(AFDFFNExpertsModel):  # noqa: N801
+    """FFN-only Qwen3.5/3.6 MoE model for the DeepEP M2N connector."""
+
+    experts_spec = FFNExpertsSpec[Qwen3_5MoeTextConfig](
+        ffn_submodule=ROUTED_STAGE,
+        is_moe_layer=_is_moe_layer,
+        build_sparse_block=_build_routed_experts,
+        is_routed_expert_weight=_is_routed_expert_weight,
+        # vLLM's text-model mapper: drops the checkpoint's multimodal prefix.
+        hf_to_vllm_mapper=native.Qwen3_5MoeForCausalLM.hf_to_vllm_mapper,
+        validate=_validate_routed_experts_config,
+    )
+
+
+__all__ = [
+    "AFDQwen3_5MoeForConditionalGeneration",
+    "AFDQwen3_5MoeRoutedExperts",
+]

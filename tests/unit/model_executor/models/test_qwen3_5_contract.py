@@ -377,8 +377,10 @@ def test_ffn_model_hands_each_layer_routed_experts_to_the_runner():
     """The FFN model returns each MoE layer's local experts, through the
     conditional-generation and causal-LM shells.
 
-    Why: under DeepEP M2N the FFN runs only these experts, from the native
-    block vLLM loaded.
+    Why: a routed-experts runner reads each layer's experts through this
+    contract. Under DeepEP M2N the FFN builds ``AFDQwen3_5MoeRoutedExperts``,
+    whose experts ``test_qwen3_5_routed_experts.py`` compares with this
+    block's.
     """
     routed = [object(), object()]
     layers = []
