@@ -3,9 +3,9 @@
 """GLM-5.3 MXFP4xFP8 CUDA cases on one 8-GPU node; IDs only at import.
 
 The native baseline runs DP8 with expert parallelism; the AFD cases run
-DeepEP M2N 4A4F with the FFN role on the standalone FFN service, running the
-MXFP4 experts on vLLM's Humming experts kernel. Both use the Humming MoE
-kernel, so the baseline is the control. The AFD cases cover eager, graph,
+DeepEP M2N 4A4F with the FFN role on the standalone FFN service. Both run the
+MXFP4 experts on the kernel vLLM's ``auto`` picks for the GPU; the FFN accepts
+modular kernels only, so the two can differ. The AFD cases cover eager, graph,
 graph + DBO (decode-only micro-batching), graph + MTP and graph + MTP + DBO,
 the modes the 4A4F recipes run; none runs in CI.
 """
@@ -52,10 +52,6 @@ COMMON_VLLM_ARGS = (
     "--enable-ep-weight-filter",
     "--api-server-count=1",
 )
-# The role that runs the routed experts (the baseline, or the AFD FFN) runs the
-# MXFP4 experts on vLLM's Humming kernel: W4A8 with the checkpoint's block-128
-# FP8 activations, so the M2N payload is FP8. Attention takes no MoE backend.
-EXPERTS_VLLM_ARGS = ("--moe-backend=humming",)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The two roles load different shards of the 415 GB checkpoint and can reach
 # the M2N rendezvous far apart on a cold load; the service default is 600 s.
@@ -114,16 +110,10 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         )
     if baseline:
         # The native baseline keeps vLLM's default prefill chunk.
-        deployment = replace(
-            deployment,
-            max_num_batched_tokens=None,
-            attention=replace(deployment.attention, vllm_args=EXPERTS_VLLM_ARGS),
-        )
+        deployment = replace(deployment, max_num_batched_tokens=None)
     else:
-        assert deployment.ffn is not None
         deployment = replace(
             deployment,
-            ffn=replace(deployment.ffn, vllm_args=EXPERTS_VLLM_ARGS),
             ffn_service=FfnService(
                 FFN_SERVICE_BACKEND, afd_timeout_s=FFN_SERVICE_AFD_TIMEOUT_S
             ),
