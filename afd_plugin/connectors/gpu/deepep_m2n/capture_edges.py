@@ -106,11 +106,17 @@ def kernel_grid_x(node: Any) -> int | None:
     return int(params.gridDimX)
 
 
-def launched_kernel(stream: Any, grid_x: int) -> Any | None:
+def launched_kernel(stream: Any, grid_x: int | None = None) -> Any | None:
     """The kernel node at ``stream``'s capture tail if it is the only node
-    there and launched ``grid_x`` blocks along x; otherwise ``None``."""
+    there and (when ``grid_x`` is given) launched ``grid_x`` blocks along x;
+    otherwise ``None``."""
     tail = capture_tail(stream)
-    if len(tail) != 1 or kernel_grid_x(tail[0]) != grid_x:
+    if len(tail) != 1:
+        return None
+    actual_grid_x = kernel_grid_x(tail[0])
+    if actual_grid_x is None or actual_grid_x <= 0:
+        return None
+    if grid_x is not None and actual_grid_x != grid_x:
         return None
     return tail[0]
 
