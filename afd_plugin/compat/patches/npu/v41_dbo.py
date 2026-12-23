@@ -10,9 +10,22 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig, afd_config_from_mapping
-from afd_plugin.config_utils import cam_dynamic_quant, coerce_extra_positive_int
-from afd_plugin.distributed.cam_v2_pd import uses_shared_pa_engram
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    AFDConfig,
+    afd_config_from_mapping,
+    parse_afd_config,
+)
+from afd_plugin.config_utils import (
+    cam_dynamic_quant,
+    cam_version,
+    coerce_extra_positive_int,
+)
+from afd_plugin.distributed.cam_v2_pd import (
+    CAM_V2_PD_ROLE_KEY,
+    cam_v2_pd_placement,
+    uses_shared_pa_engram,
+)
 
 if TYPE_CHECKING:
     from asyncio import Task
@@ -107,6 +120,18 @@ def allows_pa_dbo(config: VllmConfig) -> bool:
     )
 
 
+def uses_private_da_engram(config: VllmConfig) -> bool:
+    """Keep rank-local Engram only for an admitted CAM V2 DA."""
+    if not is_v41_attention(config):
+        return False
+    extra = config.additional_config["afd"].get("connector_extra_config") or {}
+    return (
+        isinstance(extra, dict)
+        and extra.get(CAM_V2_PD_ROLE_KEY) == "da"
+        and allows_v41_dbo(config)
+    )
+
+
 def allows_v41_dbo(config: VllmConfig) -> bool:
     """Same opt-in for both vLLM guards, worker validation and model selection."""
     if os.getenv("P2_V41_DBO") != "1" or not is_v41_attention(config):
@@ -124,6 +149,15 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
     engram = config.engram_config
     spec = config.speculative_config
     extra = afd.get("connector_extra_config") or {}
+    local_ranks = afd.get("num_attention_ranks")
+    try:
+        if cam_version(extra, role="attention") == "v2":
+            placement = cam_v2_pd_placement(config, parse_afd_config(config))
+            if placement is None or placement.role != "da" or spec is not None:
+                return False
+            local_ranks = placement.local_ranks
+    except (TypeError, ValueError):
+        return False
     if spec is None:
         if extra.get("dynamicQuant") != 0:
             return False
@@ -156,7 +190,7 @@ def allows_v41_dbo(config: VllmConfig) -> bool:
         and parallel.prefill_context_parallel_size
         == parallel.decode_context_parallel_size
         == 1
-        and afd.get("num_attention_ranks") == parallel.data_parallel_size
+        and local_ranks == parallel.data_parallel_size * parallel.tensor_parallel_size
         and afd.get("async_dp") is True
         and afd.get("compute_gate_on_attention") is True
         and afd.get("ffn_compute_backend") == "mega_ffn"

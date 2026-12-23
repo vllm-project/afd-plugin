@@ -3,13 +3,14 @@
 """CPU regression checks for the two independent vLLM admission paths."""
 
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
-from afd_plugin.compat.patches.npu import v41_dbo
+from afd_plugin.compat.patches.npu import ascend_platform, v41_dbo
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config, npu_vllm_config
 
@@ -437,7 +438,7 @@ def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
 ):
     v41_dbo.install_shutdown(pa_config)
     client = async_llm(pa_config, pending=True)
-    scheduled = []
+    scheduled: list[Callable[[], object]] = []
     client.loop = SimpleNamespace(
         is_running=lambda: True,
         call_soon_threadsafe=scheduled.append,
@@ -577,3 +578,59 @@ def test_disabled_graphs_do_not_require_a_runtime(monkeypatch):
 
     monkeypatch.delenv("AFD_V41_DBO_GRAPH", raising=False)
     assert not enable_decode_graphs(None)
+
+
+@pytest.mark.parametrize(
+    "role,dp,expected",
+    [("da", 4, True), ("pa", 4, False), ("da", 8, False), ("da", 3, False)],
+)
+def test_v2_dbo_uses_da_local_placement(config, role, dp, expected):
+    config.parallel_config.data_parallel_size = dp
+    afd = config.additional_config["afd"]
+    afd.update(num_attention_ranks=8, num_ffn_ranks=8)
+    afd["connector_extra_config"].update(
+        cam_version="v2",
+        cam_v2_pd_role=role,
+        attention_topology="mixed",
+        num_pa_dps=4,
+        attn_ranks_per_dp=1,
+        dispatch_dtype="bf16",
+    )
+    assert v41_dbo.allows_v41_dbo(config) is expected
+    assert afd["num_attention_ranks"] == 8
+
+
+@pytest.mark.parametrize(
+    "role,shared,expected",
+    [("da", False, False), ("da", True, True), ("pa", False, True)],
+)
+def test_platform_preserves_only_admitted_da_private_engram(
+    config, monkeypatch, role, shared, expected
+):
+    class Platform:
+        @classmethod
+        def check_and_update_config(cls, config):
+            config.parallel_config.enable_dbo = False
+            config.engram_config.dp_shared_memory = True
+
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.platform", SimpleNamespace(NPUPlatform=Platform)
+    )
+    config.parallel_config.data_parallel_size = 4
+    config.parallel_config.ubatch_size = 1
+    config.parallel_config.all2all_backend = "allgather_reducescatter"
+    config.engram_config.dp_shared_memory = shared
+    afd = config.additional_config["afd"]
+    afd.update(num_attention_ranks=8, num_ffn_ranks=8)
+    afd["connector_extra_config"].update(
+        cam_version="v2",
+        cam_v2_pd_role=role,
+        attention_topology="mixed",
+        num_pa_dps=4,
+        attn_ranks_per_dp=1,
+        dispatch_dtype="bf16",
+    )
+    assert ascend_platform.apply_afd_ascend_dbo_config_patch()
+    Platform.check_and_update_config(config)
+    assert config.engram_config.dp_shared_memory is expected
+    assert config.parallel_config.enable_dbo

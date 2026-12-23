@@ -4,14 +4,19 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from afd_plugin.connectors.metadata import AFDTransferContext
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
+    GRAPH_STARTUP_TIMEOUT_SECONDS,
+    POLL_SECONDS,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
 from afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session import (
     RegisteredBufferSession,
@@ -21,6 +26,8 @@ from afd_plugin.distributed.cam_v2_pd import cam_v2_layout_id, cam_v2_source_slo
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from torch.distributed import Store
 
     from afd_plugin.connectors.npu.async_cam import AFDAsyncTopology
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
@@ -36,6 +43,8 @@ MXFP8_BLOCK_SIZE = 32
 CAM_V2_SOURCE_ROWS = 32768
 EXPERT_ALIGNMENT = 32
 CAM_V2_TIMEOUT_SECONDS = 120
+# Module knob so tests bound the shutdown wait without patching time.
+SOURCE_QUIET_TIMEOUT_SECONDS = GRAPH_STARTUP_TIMEOUT_SECONDS
 
 
 class CamV2SourceMode(IntEnum):
@@ -76,6 +85,11 @@ class CamV2A5Session(RegisteredBufferSession):
     # Native allocates fixed-size source windows. PA and DA can have different
     # vLLM scheduling limits while their registered allocation agrees.
     shares_scheduler_batch_limit = False
+    # Bound by CamV2A5PDSession.initialize() before the first submission.
+    stream: torch.npu.Stream
+    comm_ops: Any
+    layer_slot: dict[int, int]
+    store: Store | None
 
     def __init__(
         self,
@@ -349,6 +363,34 @@ class CamV2A5Session(RegisteredBufferSession):
             device=self.device,
         )
 
+    def wait_for_source_quiet(self, timeout_seconds: float | None = None) -> str:
+        """Block until every A rank can no longer dispatch new source work.
+
+        Returns "quiet", "failed" (a peer published a startup error), or
+        "timeout". A ranks publish their quiet key in prepare_close only
+        after their compute stream has synchronized, so "quiet" means no
+        new dispatch can enter the transport — the safe point to publish a
+        MegaFFN Stop without rejecting tail traffic.
+        """
+        deadline = time.monotonic() + (
+            SOURCE_QUIET_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        )
+        keys = self.startup._keys(
+            "native_a5_source_quiet", range(self.topology.attn_size)
+        )
+        while True:
+            try:
+                self.startup.check_failure()
+            except Exception:
+                return "failed"
+            store = self.store
+            assert store is not None
+            if store.check(keys):
+                return "quiet"
+            if time.monotonic() >= deadline:
+                return "timeout"
+            time.sleep(POLL_SECONDS)
+
     def keep_serving(self, shutdown_requested: bool) -> bool:
         if not shutdown_requested or self.current_slice is not None:
             return True
@@ -358,6 +400,10 @@ class CamV2A5Session(RegisteredBufferSession):
         return not store.check(
             self.startup._keys("native_a5_source_quiet", range(self.topology.attn_size))
         )
+
+    def _check_owner(self) -> None:
+        # Only the PD session owns devices, and it overrides this.
+        raise NotImplementedError("CAM V2 owner check needs the PD session")
 
     def finish_receiver(self) -> None:
         if self.receiver_finished:

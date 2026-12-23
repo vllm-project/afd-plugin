@@ -56,6 +56,9 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.backend import (
         RegisteredFFNWork,
     )
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        CamV2A5PDSession,
+    )
 
 logger = init_logger(__name__)
 
@@ -152,6 +155,11 @@ class FFNComputeBackend(Protocol):
     def signature(self) -> str | None: ...
 
     @property
+    def requires_service_start(self) -> bool:
+        """Wait for every Persistent service before Attention may submit."""
+        ...
+
+    @property
     def needs_eager_fence(self) -> bool:
         """Whether eager steps require a device fence after each step."""
         ...
@@ -213,6 +221,7 @@ class MegaFFNServiceBackend:
         self.device = device
         self.requested_mode = requested_mode
         self._service: MegaFfnRunner | None = None
+        self._persistent_pd = False
         self._failure: Exception | None = None
         self._signature: str | None = None
         self._layer_ids: tuple[int, ...] = ()
@@ -247,9 +256,29 @@ class MegaFFNServiceBackend:
             )
         if self.requested_mode != "eager":
             raise ValueError("MegaFFN service requires eager AFD")
-        if connector.ffn_session().requires_drain:
+        session = connector.ffn_session()
+        self._persistent_pd = getattr(session, "persistent_pd", False)
+        if session.requires_drain and not self._persistent_pd:
             raise ValueError(
                 "MegaFFN service needs a CAM Pull retirement binding before use"
+            )
+        if self._persistent_pd:
+            if draft_model is not None or tuple(layer_ids) != tuple(
+                range(len(layer_ids))
+            ):
+                raise ValueError(
+                    "CAM V2 Persistent requires dense target layers without a draft"
+                )
+            from blockrt.models.mega_ffn.cam_v2 import load_network_provider
+
+            # persistent_pd is negotiated only by the CAM V2 PD session, which
+            # owns the source slots the provider is loaded against.
+            pd_session = cast("CamV2A5PDSession", session)
+            load_network_provider(
+                pd_session.source_slots,
+                pd_session.topology.ffn_size,
+                pd_session.hidden,
+                pd_session.topology.expert_per_rank,
             )
         logger.info(
             "MegaFFN bundle export begin device=%s layers=%s", self.device, layer_ids
@@ -404,6 +433,10 @@ class MegaFFNServiceBackend:
         logger.info("MegaFFN WeightBank ready signature=%s", self._signature)
         return self._signature
 
+    @property
+    def requires_service_start(self) -> bool:
+        return self._persistent_pd
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._failure is not None:
             raise RuntimeError(
@@ -454,7 +487,13 @@ class MegaFFNServiceBackend:
         try:
             service.start_persistent()
             self._service_stopped = False
-            connector.graph_startup.phase("megaffn-ready", timeout_seconds=900)
+            if self._persistent_pd:
+                connector.graph_startup.service_ready()
+                connector.graph_startup.wait_service_ready(
+                    timeout_seconds=connector.extra_info.registration_timeout_s
+                )
+            else:
+                connector.graph_startup.phase("megaffn-ready", timeout_seconds=900)
         except Exception as exc:
             # A failed launch may have reached Device. Keep the allocation leased.
             self._failure = exc
@@ -493,6 +532,11 @@ class MegaFFNServiceBackend:
             raise
 
     def request_service_stop(self) -> None:
+        # The documented Stop request is safe to publish during an in-flight
+        # Submit: the runtime rejects only traffic that arrives afterwards.
+        # PD callers therefore wait for source quiet on their side (see the
+        # model runner shutdown path) before publishing, so tail traffic A
+        # still dispatches is never rejected.
         if (
             self._started
             and not self._require_service().service_lifecycle()["stop_verified"]
@@ -514,6 +558,9 @@ class MegaFFNServiceBackend:
             if not service.service_lifecycle()["stop_verified"]:
                 raise RuntimeError("MegaFFN stop is unverified; retain resources")
             assert self._connector is not None
+            if self._persistent_pd:
+                # Native close requires zero outstanding tensor views.
+                service.release_pd_graph()
             self._connector.release_megaffn_service()
             self._connector = None
             self._started = False
@@ -827,6 +874,10 @@ class CamV2ComputeBackend:
             on_output(output)
         self._connector.send_ffn_output(output, payload.context)
         return FFNTransaction(output, payload)
+
+    @property
+    def requires_service_start(self) -> bool:
+        return False
 
     def request_service_stop(self) -> None:
         pass

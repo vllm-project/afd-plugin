@@ -28,6 +28,7 @@ from torch import Tensor
 from afd_plugin.config import AFDConfig
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
+    cam_version,
     coerce_extra_bool,
     coerce_extra_positive_int,
     coerce_optional_extra_positive_int,
@@ -59,6 +60,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
     AFDAsyncTransferState,
     _validate_topk_payload,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.io_log import cam_logger
 from afd_plugin.connectors.npu.async_cam_runtime.megaffn_cores import MegaFFNCoreConfig
 from afd_plugin.connectors.npu.async_cam_runtime.registered_buffer_session import (
     RegisteredBufferSession,
@@ -69,6 +71,7 @@ from afd_plugin.distributed import (
 )
 from afd_plugin.distributed.cam_v2_pd import (
     CAM_V2_PD_ROLE_KEY,
+    DA_WINDOW_TOKENS,
     PA_ROUND_LIMIT,
     CamV2PDRole,
     cam_v2_role_source_masks,
@@ -84,6 +87,9 @@ if TYPE_CHECKING:
 
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
         CAMDispatchLayout,
+    )
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        CamV2A5PDSession,
     )
 
 
@@ -116,6 +122,7 @@ _CAM_V2_OPTIONS: Final = (
 )
 _AFD_ASYNC_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
+        "cam_version",
         "dynamicQuant",
         "megaffn_core_config",
         "ffn_mega_moe",
@@ -192,6 +199,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     dynamic_quant: int = 0
     attn_ranks_per_dp: int = 1
     hccl_buffer_size: int | None = None
+    cam_version: str | None = None
     cam_v2_pd_role: CamV2PDRole | None = None
     dispatch_dtype: str = "mxfp8"
     pa_comm_round_tokens: int = PA_ROUND_LIMIT
@@ -218,7 +226,9 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
                 + ", ".join(unknown),
             )
 
+        version = cam_version(raw)
         result = cls(
+            cam_version=version if "cam_version" in raw else None,
             ffn_mega_moe=coerce_extra_bool(
                 raw.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
             ),
@@ -275,6 +285,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             "dynamicQuant": self.dynamic_quant,
             ATTN_RANKS_PER_DP_CONFIG_KEY: self.attn_ranks_per_dp,
         }
+        if self.cam_version is not None:
+            result["cam_version"] = self.cam_version
         if self.megaffn_core_config is not None:
             result["megaffn_core_config"] = self.megaffn_core_config.to_mapping()
         if self.ffn_mega_moe:
@@ -380,6 +392,20 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         )
         backend = select_cam_backend(pull=extra_info.ffn_mega_moe)
         self._session = self._create_session(backend, extra_info)
+        pd = extra_info.cam_v2_pd_role
+        cam_logger.info(
+            "CAM version=%s role=%s rank=%s backend=%s mode=%s "
+            "dispatch=%s transport=%s",
+            "v2" if pd else "v1",
+            pd or afd_config.role,
+            self.world_rank,
+            afd_config.ffn_compute_backend,
+            afd_config.mega_ffn_execution_mode
+            if afd_config.ffn_compute_backend == "mega_ffn"
+            else "native",
+            extra_info.dispatch_dtype if pd else f"dynamicQuant={self.dynamic_quant}",
+            backend.name,
+        )
 
     def linear_draft_layout(self) -> tuple[int, int, int] | None:
         """First draft layer, local expert count and logical K for linear EP."""
@@ -429,6 +455,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.tp_size,
                 dp_width=extra_info.attn_ranks_per_dp,
                 pd_role=extra_info.cam_v2_pd_role,
+                persistent=self.afd_config.ffn_compute_backend == "mega_ffn",
                 dispatch_dtype=extra_info.dispatch_dtype,
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
                 attention_topology=extra_info.attention_topology,
@@ -480,9 +507,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             CamV2A5Session,
         )
 
+        # source_uses_da_windows is negotiated by the PD session, the only
+        # CAM V2 session built at runtime.
         return (
             isinstance(self._session, CamV2A5Session)
-            and self._session.source_uses_da_windows
+            and cast("CamV2A5PDSession", self._session).source_uses_da_windows
         )
 
     @property
@@ -589,6 +618,32 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.graph_startup.initialize(store, signature)
         else:
             self.graph_startup.initialize(store, signature)
+        if self.extra_info.cam_v2_pd_role is not None:
+            # The profile run dispatches the full admitted budget as one
+            # unsplit DA window, and the A5 transport rejects a window over
+            # DA_WINDOW_TOKENS source rows. Fail here, before peers enter
+            # HCCL construction, instead of crashing inside the profile run.
+            # A non-divisible budget rounds one rank's share up (1025 over
+            # 2 places 513 rows), so the boundary is judged on
+            # budget / attn_ranks_per_dp rounded up, not floor division.
+            try:
+                per_rank_rows = -(-self.max_num_batched_tokens // self.tp_size)
+                if self.extra_info.cam_v2_pd_role == "da" and (
+                    per_rank_rows > DA_WINDOW_TOKENS
+                ):
+                    raise ValueError(
+                        f"CAM V2 DA budget "
+                        f"{self.max_num_batched_tokens} over "
+                        f"attn_ranks_per_dp={self.tp_size} can place "
+                        f"{per_rank_rows} source rows on one rank but one "
+                        f"DA window carries at most "
+                        f"{DA_WINDOW_TOKENS}; lower max_num_batched_tokens to "
+                        f"{DA_WINDOW_TOKENS * self.tp_size} or raise attn_ranks_per_dp"
+                    )
+            except Exception as exc:
+                self.graph_startup.fail(exc)
+                raise
+            self.graph_startup.phase("da-window")
         # This store callback runs before ProcessGroupHCCL construction.
         # Do not let the peer enter HCCL if local resource admission fails.
         if (

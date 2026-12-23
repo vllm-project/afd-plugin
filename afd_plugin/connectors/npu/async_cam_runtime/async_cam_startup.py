@@ -218,6 +218,23 @@ class AsyncCAMGraphStartup:
             self.fail(exc)
             raise
 
+    def failed_before_service_ready(self) -> bool:
+        """A failed barrier on a rank that never opened service admits no work.
+
+        Attention gates every dispatch on every FFN "service" key (both the
+        graph warmup rendezvous and the eager path), so a rank whose own
+        service key is missing has launched no receiver: no A request could
+        have reached it, and its owner is safe to retire with bounded local
+        cleanup. Checking only the other ranks' keys would force this rank
+        to retain owners for a receiver that never started.
+        """
+        store = self._store
+        if store is None or not store.check([f"{self._prefix}error"]):
+            return False
+        return not store.check(
+            self._keys("service", range(self.world_rank, self.world_rank + 1))
+        )
+
     def service_ready(self) -> None:
         self.check_failure()
         self._publish("service")

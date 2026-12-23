@@ -42,6 +42,10 @@ class FakeFFNSession(FFNExecutionSession):
         self.finish_error = finish_error
         self.transactions = transactions
         self.receiver_finished = False
+        self.quiet_result = "quiet"
+
+    def wait_for_source_quiet(self, timeout_seconds: float | None = None) -> str:
+        return self.quiet_result
 
     def keep_serving(self, shutdown_requested: bool) -> bool:
         return next(self.serving, not shutdown_requested)
