@@ -16,6 +16,12 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
     uint32_t lane = asc_load_dev(&ctl->next);
     uint64_t tag = 0;
     uint64_t members[CP]{};
+    // One second at 1 GHz on 950DT. Leave the longer watchdog in place
+    // for stalled cores and for the compute and return paths.
+    constexpr uint64_t kIdleCycles = 1'000'000'000ull;
+    constexpr uint32_t kIdleLane = 0xffffffffu;  // int32 -1 in a zero-generation receipt
+    const auto start = kReturnOnIdle ? static_cast<uint64_t>(asc_get_system_cycle()) : 0ull;
+    bool idle = false;
     comm::wait_until([&]() __aicore__ {
         for (uint32_t attempt = 0; attempt < queues; ++attempt) {
             uint32_t total = 0, ready = 0;
@@ -44,6 +50,14 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
         // An A may only close after both receives have drained on the device.
         for (uint32_t a = 0; a < kAttention; ++a) {
             if (asc_load_dev(&ctl->closed[a].value) == 0) {
+                if constexpr (kReturnOnIdle) {
+                    if (static_cast<uint64_t>(asc_get_system_cycle()) - start >= kIdleCycles) {
+                        // Publish a zero tag and the normal claim_step below so
+                        // every AIC/AIV retires without advancing any queue.
+                        idle = true;
+                        return true;
+                    }
+                }
                 comm::backoff();
                 return false;
             }
@@ -92,7 +106,7 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
     asc_store_dev(&ctl->selected, tag);
     if (receipt != nullptr) {
         asc_store_dev(receipt, generation(tag));
-        asc_store_dev(receipt + 1, lane);
+        asc_store_dev(receipt + 1, idle ? kIdleLane : lane);
         asc_store_dev(receipt + 2, layer(tag));
         asc_store_dev(receipt + 3, rows(tag));
         asc_store_dev(receipt + 4, routes);
