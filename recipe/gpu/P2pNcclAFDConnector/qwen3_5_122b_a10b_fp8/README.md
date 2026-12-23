@@ -2,7 +2,8 @@
 
 `prefill_decode_colocation/multipod_2a_2a_2f_graph.sh` runs text-only
 Qwen3.5-122B-A10B-FP8 (`--language-model-only`) with `FULL_DECODE_ONLY` CUDA
-graphs on `P2pNcclAFDConnector`.
+graphs on `P2pNcclAFDConnector`. The recipe enables prefix caching with
+`--enable-prefix-caching`. vLLM manages the recurrent-state checkpoints.
 
 ## Topology and launch
 

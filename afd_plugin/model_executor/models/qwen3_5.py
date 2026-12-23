@@ -377,7 +377,7 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
 
     # Patch reason: the native shell hard-codes Qwen3_5Model construction.
     # Patch functionality: construct AFDQwen3_5Model while preserving inherited
-    # forward, logits, state, and loader methods; retain AFD's aligned-cache scope.
+    # forward, logits, state, and loader methods.
     # Signature: matches upstream.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
     # Commit: fc6955592016cc3ab267446c9613936ef35e7823
@@ -393,13 +393,6 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
         self.model_config = vllm_config.model_config
 
         scheduler_config = vllm_config.scheduler_config
-        # ### PATCH START: retain AFD's qualified aligned-cache scope.
-        cache_config = vllm_config.cache_config
-        if cache_config.mamba_cache_mode == "all":
-            raise NotImplementedError(
-                "AFD Qwen3.5/3.6 requires --mamba-cache-mode=align",
-            )
-        # ### PATCH END: retain AFD's qualified aligned-cache scope.
         self.quant_config = vllm_config.quant_config
 
         # ### PATCH START: initialize the role-aware shell without native allocation.
