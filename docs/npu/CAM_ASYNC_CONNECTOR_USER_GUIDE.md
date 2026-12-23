@@ -226,6 +226,13 @@ Enable native DBO through Attention CLI flags, not connector extra config.
 | `attn_ranks_per_dp` | `int` | `1` | Positive Attention TP rank count per DP replica. It is the CAM Attention grouping width and is independent of the FFN process's local TP size. |
 | `hccl_buffer_size` | `int` | unset | CAM HCCL domain window in MiB. On 950, the Store compares the configured value across ranks, using HCCL_BUFFSIZE when the override is unset. Other paths use HCCL's environment and built-in defaults when the override is unset. |
 | `registration_timeout_s` | `int` | 1800 | Seconds to wait for all Ascend 950 DeepEP buffer owners to publish registration after local initialization. |
+| `cam_version` | `str` | `v1` (`v2` with a PD role) | Explicit CAM version selection. See [CAM version and split PA/DA Persistent service](#cam-version-and-split-pada-persistent-service). |
+| `cam_v2_pd_role` | `str` | unset | V2 prefill/decode role: `pa` or `da` on Attention ranks, `shared_ffn` on FFN ranks. Setting it selects V2 even without `cam_version`. |
+| `dispatch_dtype` | `str` | `mxfp8` | V2 dispatch precision, `mxfp8` or `bf16`. The Persistent recipe requires `bf16`. |
+| `pa_comm_round_tokens` | `int` | 32768 | Positive V2 PA token budget per communication round, at most 32768. |
+| `attention_topology` | `str` | `mixed` | V2 Attention split: `mixed`, `pa`, or `da`. |
+| `num_pa_dps` | `int` | unset | Optional number of PA data-parallel replicas in `mixed` topology; requires `attention_topology=mixed`. |
+| `megaffn_core_config` | `object` | unset | MegaFFN service core binding. Only valid with the registered MegaFFN service and not with V2. |
 
 For a DP+SP deployment such as DP3TP2 Attention + DP2TP1/EP2 FFN, set
 `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` only on Attention and explicitly set it to
@@ -235,19 +242,132 @@ consumes expert-routed CAM work items and may independently use TP1.
 
 ## CAM version and split PA/DA Persistent service
 
-Set `connector_extra_config.cam_version` to `v1` or `v2` on every role.
-Omitting both version and PD role preserves V1. Older V2 configurations with
-only `cam_v2_pd_role` still select V2. Explicit V1 rejects a PD role. Explicit
-V2 requires `pa` or `da` on Attention and `shared_ffn` on FFN. A mismatch
-in the negotiated transport or service plan aborts startup.
+### Selecting CAM V1 or V2
 
-For the A5 V4.1 target-only Persistent recipe use `ffn_compute_backend=mega_ffn`,
-`mega_ffn_execution_mode=persistent`, `compute_gate_on_attention=true`,
-`async_dp=true`, eight Attention ranks and eight FFN ranks. Configure all roles
-with `attention_topology=mixed`, `num_pa_dps=4`, `attn_ranks_per_dp=1`,
-`dispatch_dtype=bf16` and `dynamicQuant=0` in the connector extras.
-The network build must match the model and rank geometry. V1 does not load
-the CAM V2 provider.
+Set `connector_extra_config.cam_version` to `v1` or `v2` on every role. The
+key is only accepted by `CAMAsyncAFDConnector`. The selection rules and their
+defaults are:
+
+- with neither `cam_version` nor `cam_v2_pd_role` set, the connector runs V1;
+  every pre-V2 deployment keeps its behavior unchanged;
+- with `cam_version` omitted but `cam_v2_pd_role` set, the connector runs V2;
+  older V2 configurations that only named a PD role keep working;
+- explicit `cam_version=v1` rejects any PD role;
+- explicit `cam_version=v2` requires `pa` or `da` on Attention ranks and
+  `shared_ffn` on FFN ranks.
+
+Set the same selection on every A/F rank. A mismatch in the negotiated
+transport or service plan aborts startup.
+
+V1 runs the layered Push/Pull sessions on 910C/A3 and the registered-buffer
+session on 950. V2 is the A5 (Ascend 950) split prefill/decode path: PA and
+DA ranks own separate registered owners, and `ffn_compute_backend=mega_ffn`
+keeps the FFN service Persistent. V1 does not load the CAM V2 provider; a V2
+deployment needs the CAM V2 build below.
+
+### V1 Attention/FFN launch configuration
+
+The 910C layered-GMM deployment (DP3TP2 Attention + DP2TP1/EP2 FFN) passes
+one `--additional-config` JSON per role. Attention ranks:
+
+```json
+{
+  "afd": {
+    "role": "attention",
+    "connector": "CAMAsyncAFDConnector",
+    "async_dp": true,
+    "compute_gate_on_attention": true,
+    "host": "10.0.0.1",
+    "port": 6239,
+    "num_attention_ranks": 6,
+    "num_ffn_ranks": 2,
+    "connector_extra_config": {
+      "cam_version": "v1",
+      "dynamicQuant": 1,
+      "attn_ranks_per_dp": 2,
+      "hccl_buffer_size": 4096
+    }
+  }
+}
+```
+
+FFN ranks use the same JSON with `"role": "ffn"`. Both roles must carry an
+identical `connector_extra_config`; `host` is read on Attention rank 0.
+Export `HCCL_BUFFSIZE=4096` on every rank to match `hccl_buffer_size`.
+`cam_version` may be omitted (V1 is the default without a PD role). For the
+950 BF16 eager case, set `dynamicQuant=0` and keep the remaining fields.
+
+### V2 split PA/DA/Shared-FFN launch configuration (4 PA + 4 DA + 8 F)
+
+The A5 V4.1 target-only Persistent recipe uses eight Attention ranks and
+eight FFN ranks with `ffn_compute_backend=mega_ffn`,
+`mega_ffn_execution_mode=persistent`, `compute_gate_on_attention=true` and
+`async_dp=true`. All 16 ranks share `attention_topology=mixed`,
+`num_pa_dps=4`, `attn_ranks_per_dp=1`, `dispatch_dtype=bf16` and
+`dynamicQuant=0` in the connector extras; only `role` and `cam_v2_pd_role`
+differ by rank group. `cam_version` may be omitted (the PD role selects V2)
+but writing it out is recommended. The network build must match the model
+and rank geometry.
+
+Attention ranks 0–3 (PA):
+
+```json
+{
+  "afd": {
+    "role": "attention",
+    "connector": "CAMAsyncAFDConnector",
+    "async_dp": true,
+    "compute_gate_on_attention": true,
+    "host": "10.0.0.1",
+    "port": 6239,
+    "num_attention_ranks": 8,
+    "num_ffn_ranks": 8,
+    "ffn_compute_backend": "mega_ffn",
+    "mega_ffn_execution_mode": "persistent",
+    "connector_extra_config": {
+      "cam_version": "v2",
+      "cam_v2_pd_role": "pa",
+      "attention_topology": "mixed",
+      "num_pa_dps": 4,
+      "attn_ranks_per_dp": 1,
+      "dispatch_dtype": "bf16",
+      "dynamicQuant": 0
+    }
+  }
+}
+```
+
+Attention ranks 4–7 (DA) use the same JSON with
+`"cam_v2_pd_role": "da"`. FFN ranks 8–15 (Shared FFN) use:
+
+```json
+{
+  "afd": {
+    "role": "ffn",
+    "connector": "CAMAsyncAFDConnector",
+    "async_dp": true,
+    "compute_gate_on_attention": true,
+    "host": "10.0.0.1",
+    "port": 6239,
+    "num_attention_ranks": 8,
+    "num_ffn_ranks": 8,
+    "ffn_compute_backend": "mega_ffn",
+    "mega_ffn_execution_mode": "persistent",
+    "connector_extra_config": {
+      "cam_version": "v2",
+      "cam_v2_pd_role": "shared_ffn",
+      "attention_topology": "mixed",
+      "num_pa_dps": 4,
+      "attn_ranks_per_dp": 1,
+      "dispatch_dtype": "bf16",
+      "dynamicQuant": 0
+    }
+  }
+}
+```
+
+Each rank's vLLM DP/TP placement must match its PD role; a mismatch fails
+startup with `CAM V2 PD {role} requires role=..., DP=..., TP=...`.
 
 | PD role | Global ranks | Process group DP | Windows per source |
 | --- | --- | --- | --- |
@@ -258,12 +378,108 @@ the CAM V2 provider.
 Keep the global Attention count at eight. The V4.1 DBO check uses only the
 DA placement for the local DP size. Enable native DBO on DA with eager TP1,
 two microbatches and CPU Engram offload without DP sharing or cross-DP
-embeddings. Admission does not guarantee the scheduler will split a batch.
+embeddings, through Attention CLI flags, not connector extra config.
+Admission does not guarantee the scheduler will split a batch.
+
+Communication windows. PA sources dispatch in rounds bounded by
+`pa_comm_round_tokens` (default and maximum 32768 tokens per round; the
+session divides the budget across the DP width). PA receive rows are sized
+from that budget through the `BATCH_SIZE_FACTOR` environment override
+(default 1.2, allowed from 1 up to the routing top-k). DA uses fixed
+512-token windows; the number of windows per DA source is the DA microbatch
+count negotiated at startup, at most three, and vLLM's explicit DBO mode
+fixes it at two. A DA rank caps its receive capacity at one window. The
+shared-FFN ranks hold one registered owner per source group. The HCCL domain
+window follows `hccl_buffer_size` and `HCCL_BUFFSIZE` as on V1; when set it
+must be identical on all 16 ranks.
+
+MegaFFN backend. `mega_ffn_execution_mode` accepts only `persistent`, and
+`ffn_compute_backend=mega_ffn` requires `CAMAsyncAFDConnector` with
+`async_dp=true` and `compute_gate_on_attention=true`. With V2, Persistent
+additionally requires the mixed PA/DA topology and `dispatch_dtype=bf16`,
+runs eager only, and needs the A5 registered BF16 connector. The V1 Pull
+Mega path (`ffn_mega_moe=true`) requires `dynamicQuant=1` and is therefore
+not combinable with V2; `megaffn_core_config` likewise applies to the
+registered MegaFFN service only, never to V2.
+
+Build dependencies. Build the plugin from source with the CAM V2 owner
+enabled (the pinned DeepEP checkout must be a git repository at revision
+`f5ea3045ba7f5c181b10f804f1eabd572db7b431`; the build stages sha-pinned host
+headers from it):
+
+```bash
+SOC_VERSION=950 AFD_BUILD_ASCEND_OPS=1 AFD_CAM_V2_ENABLE=1 \
+AFD_CAM_V2_DEEPEP_SOURCE=/path/to/deep_ep \
+python -m pip install -v --no-build-isolation --no-deps -e .
+```
+
+`AFD_CAM_V2_ENABLE` compiles the CAM V2 owner and its bindings into
+`afd_plugin._C_ascend`; a build without it has no V2 provider. At runtime the
+provider library `libafd_async_opapi_v2.so` is resolved from
+`AFD_CAM_V2_OPAPI_LIB_PATH` or from the vendor roots under
+`ASCEND_CUSTOM_OPP_PATH` and the plugin's
+`_cann_ops_custom_v2/vendors/afd-plugin-v2/op_api/lib/`; exactly one
+candidate must match. V1 builds stay as in [Requirements](#requirements)
+and load no CAM V2 artifacts.
 
 All FFN services must report ready before Attention can submit. Shutdown
 drains both source groups before stopping Persistent and releasing the two
 owners. A failed fence retains resources. KV transfer and request routing
 between PA and DA are separate deployment responsibilities.
+
+### Illegal combinations and configuration constraints
+
+Configuration is rejected at parse or validation time with these errors:
+
+| Rejected configuration | Startup failure |
+| --- | --- |
+| `cam_version` set to anything but `v1`/`v2` | `cam_version must be v1 or v2` |
+| `cam_version` under another connector | `cam_version requires CAMAsyncAFDConnector` |
+| `cam_version=v1` together with `cam_v2_pd_role` | `cam_version=v1 conflicts with cam_v2_pd_role` |
+| `cam_version=v2` without `cam_v2_pd_role`, or any other role value | `cam_version=v2 requires cam_v2_pd_role pa, da or shared_ffn` |
+| `pa`/`da` on an FFN process, or `shared_ffn` on Attention | `cam_v2_pd_role=da requires role=attention` (likewise `shared_ffn` requires `ffn`) |
+| a V2 option without `cam_v2_pd_role` | `CAM V2 settings require cam_v2_pd_role` |
+| V2 with `dynamicQuant=1` | `CAM V2 requires dynamicQuant=0` |
+| `dispatch_dtype` other than `mxfp8`/`bf16` | `dispatch_dtype must be mxfp8 or bf16` |
+| `attention_topology` other than `mixed`/`pa`/`da` | `attention_topology must be mixed, pa or da` |
+| `num_pa_dps` without `attention_topology=mixed` | `num_pa_dps requires mixed attention_topology` |
+| `pa_comm_round_tokens` above 32768 | `pa_comm_round_tokens must be <= 32768` |
+| `ffn_mega_moe=true` with `dynamicQuant=0` (hence with V2) | `ffn_mega_moe requires dynamicQuant=1` |
+| unknown `connector_extra_config` key | `unknown AFD async connector_extra_config field(s): ...` |
+
+Beyond the table: CAM async always requires `async_dp=true` and
+`compute_gate_on_attention=true`, DBO/ubatching requires the Attention role,
+`ffn_compute_backend` must be `native` or `mega_ffn`, and V2 requires
+PP=DCP=1 with each role's configured rank count equal to its DP x TP size.
+
+### Confirming the CAM version from startup logs
+
+Every Attention and FFN rank logs one banner when the connector initializes:
+
+```text
+CAM version=v1 role=attention rank=0 backend=native mode=native dispatch=dynamicQuant=1 transport=push
+CAM version=v2 role=pa rank=0 backend=mega_ffn mode=persistent dispatch=bf16 transport=registered_buffer
+```
+
+Search each role's log for `CAM version=`. The first field is the CAM
+version; `role` prints the AFD role on V1 and the PD role on V2; `dispatch`
+prints `dynamicQuant=N` on V1 and the V2 `dispatch_dtype` on V2; `transport`
+is the negotiated session (`push`, `pull` or `registered_buffer`).
+
+V2 ranks then log per-owner registrations that only the V2 path emits, for
+example on a PA rank and a DA rank (`physical_device` is the resolved
+physical device ID, so it may differ from the world rank):
+
+```text
+CAM V2 PD transport registered path=pa role=pa rank=0 physical_device=0 network_layer=1
+CAM V2 PD transport registered path=da role=da rank=4 physical_device=4 network_layer=1
+```
+
+`network_layer` must be 1. With `dispatch_dtype=mxfp8`, each owner also logs
+`CAM V2 MXFP8 owner rank=... path=... registered_bytes=...`, and shutdown
+logs `CAM V2 PD role owners released rank=...`. A V1 Mega deployment instead
+prints the `Async CAM layered GMM quant=... layers=...` banner described in
+[W4A8 and W8A8 layered GMM](#w4a8-and-w8a8-layered-gmm).
 
 ## Native DBO and Async CAM ubatching
 
