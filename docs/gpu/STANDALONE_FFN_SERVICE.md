@@ -196,9 +196,11 @@ release only when Attention also shuts down (within the DeepEP GPU timeout,
 
 Step 3 needs Attention started with a shutdown timeout, such as the recipes'
 `--shutdown-timeout 10`, so its workers can release the lanes with F. With
-vLLM's default of 0, stopping Attention kills its workers at once. F, already
-releasing after its stop (step 2), then loses its peers in the lane release
-and reports `failed` with `resources_released=false`.
+vLLM's default of 0, stopping Attention kills its workers at once. With the
+`afdep` transport, F, already releasing after its stop (step 2), then loses its
+peers in the lane release and reports `failed` with `resources_released=false`.
+`nccl` has no transport timeout; see its
+[limitations](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#requirements-and-limitations).
 
 A step that is in flight when the stop arrives completes first; it needs
 Attention to finish the same step. If Attention dies or stops before F gets a
