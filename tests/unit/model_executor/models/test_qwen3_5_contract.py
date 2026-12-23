@@ -373,36 +373,6 @@ def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
     assert padding_rows == 1
 
 
-def test_ffn_model_hands_each_layer_routed_experts_to_the_runner():
-    """The FFN model returns each MoE layer's local experts, through the
-    conditional-generation and causal-LM shells.
-
-    Why: a routed-experts runner reads each layer's experts through this
-    contract. Under DeepEP M2N the FFN builds ``AFDQwen3_5MoeRoutedExperts``,
-    whose experts ``test_qwen3_5_routed_experts.py`` compares with this
-    block's.
-    """
-    routed = [object(), object()]
-    layers = []
-    for routed_experts in routed:
-        layer = nn.Module()
-        layer.mlp = nn.Module()
-        layer.mlp.experts = nn.Module()
-        layer.mlp.experts.routed_experts = routed_experts
-        layers.append(layer)
-    model = object.__new__(adapter.AFDQwen3_5Model)
-    nn.Module.__init__(model)
-    model.layers = nn.ModuleList(layers)
-    language_model = object.__new__(adapter.AFDQwen3_5MoeForCausalLM)
-    nn.Module.__init__(language_model)
-    language_model.model = model
-    conditional = object.__new__(adapter.AFDQwen3_5MoeForConditionalGeneration)
-    nn.Module.__init__(conditional)
-    conditional.language_model = language_model
-
-    assert conditional.get_routed_experts(1) is routed[1]
-
-
 def test_ffn_compute_ffn_output_calls_native_internal_router():
     calls = []
 

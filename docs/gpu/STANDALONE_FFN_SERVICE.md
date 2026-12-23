@@ -60,9 +60,8 @@ lanes, graphs and DBO order are identical to a `vllm serve` FFN. See the
 Both the standalone FFN service and the DeepEP M2N `vllm serve` FFN load the
 experts-only shell when the model has one, so F does not allocate the
 embedding, final norm and LM head (about 1.16 GiB per rank for Qwen3-30B-A3B
-and 0.78 GiB per rank for DeepSeek-V2-Lite). The Qwen3.5/3.6 shell also leaves out each layer's gate and
-gated shared expert, which Attention runs (about 0.27 GiB per rank for
-Qwen3.6-35B-A3B).
+and 0.78 GiB per rank for DeepSeek-V2-Lite). The Qwen3.5/3.6 shell also leaves
+out the gate and shared expert (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
 
 ## Launch
 
