@@ -18,6 +18,7 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 
 from afd_plugin.config import (
@@ -64,6 +65,29 @@ def _validate_qwen_text_only(model_config: ModelConfig) -> None:
             "AFD Qwen3.5/3.6 currently supports text-only execution only; "
             "pass --language-model-only",
         )
+
+
+def _validate_qwen_admission(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
+    """Startup checks both roles run: if only Attention rejected a
+    configuration, the FFN would load and wait for a peer that never joins."""
+    routes_on_attention = connector_requires_attention_topk_routing(afd_config)
+    if afd_config.compute_gate_on_attention != routes_on_attention:
+        raise RuntimeError(
+            "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
+            f"with {' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
+        )
+    # Under M2N, Attention also loads the shared-expert weights.
+    if routes_on_attention:
+        text_config = vllm_config.model_config.hf_text_config
+        if text_config.shared_expert_intermediate_size <= 0:
+            raise RuntimeError(
+                f"AFD Qwen3.5/3.6 with {afd_config.connector} requires a "
+                "shared expert (shared_expert_intermediate_size > 0)",
+            )
+    reject_unsupported_features(
+        vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
+    )
+    _validate_qwen_text_only(vllm_config.model_config)
 
 
 def _checkpoint_weight_roles(
@@ -473,24 +497,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
         if afd_config is None:
             raise RuntimeError("AFD Qwen conditional model requires AFD activation")
-        routes_on_attention = connector_requires_attention_topk_routing(afd_config)
-        if afd_config.compute_gate_on_attention != routes_on_attention:
-            raise RuntimeError(
-                "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
-                f"with {' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
-            )
-        # Under M2N, Attention also loads the shared-expert weights.
-        if routes_on_attention:
-            text_config = vllm_config.model_config.hf_text_config
-            if text_config.shared_expert_intermediate_size <= 0:
-                raise RuntimeError(
-                    f"AFD Qwen3.5/3.6 with {afd_config.connector} requires a "
-                    "shared expert (shared_expert_intermediate_size > 0)",
-                )
-        reject_unsupported_features(
-            vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
-        )
-        _validate_qwen_text_only(vllm_config.model_config)
+        _validate_qwen_admission(vllm_config, afd_config)
         # ### PATCH END
 
         nn.Module.__init__(self)
@@ -569,13 +576,15 @@ ROUTED_STAGE = "mlp"
 
 # The checkpoint's routed experts, which only the FFN role loads: a fused
 # ``gate_up_proj`` and ``down_proj`` per layer (Qwen/Qwen3.6-35B-A3B), or one
-# tensor per expert. The gate, the shared expert, ``mtp.*`` and the vision
-# tower have other names or prefixes.
+# tensor per expert. Like vLLM's Qwen3.5/3.6 loader, the shell takes the
+# checkpoint's ``model.language_model.`` names and vLLM's own
+# ``language_model.model.`` ones. The gate, the shared expert, ``mtp.*`` and
+# the vision tower have other names or prefixes.
 _is_routed_expert_weight = partial(
     is_routed_block_weight,
     ffn_submodule=ROUTED_STAGE,
     allowed_children=("experts",),
-    layer_prefixes=("model.language_model.layers.",),
+    layer_prefixes=("model.language_model.layers.", "language_model.model.layers."),
 )
 
 
@@ -588,7 +597,8 @@ def _validate_routed_experts_config(
     vllm_config: VllmConfig,
     afd_config: AFDConfig,
 ) -> None:
-    """Reject FFN modes outside the CUDA DeepEP M2N contract."""
+    """Reject FFN modes outside the CUDA DeepEP M2N contract, then run the
+    role-aware model's startup checks."""
     if not current_platform.is_cuda():
         raise RuntimeError("AFD Qwen3.5/3.6 supports CUDA execution only")
     # Attention routes and runs the gated shared expert, which a routed-experts
@@ -603,9 +613,7 @@ def _validate_routed_experts_config(
         raise RuntimeError(
             f"AFD Qwen3.5/3.6 requires qwen3_5_moe_text, got {text_config.model_type}",
         )
-    reject_unsupported_features(
-        vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
-    )
+    _validate_qwen_admission(vllm_config, afd_config)
 
 
 def _build_routed_experts(
@@ -638,8 +646,10 @@ class AFDQwen3_5MoeRoutedExperts(AFDFFNExpertsModel):  # noqa: N801
         is_moe_layer=_is_moe_layer,
         build_sparse_block=_build_routed_experts,
         is_routed_expert_weight=_is_routed_expert_weight,
-        # vLLM's text-model mapper: drops the checkpoint's multimodal prefix.
-        hf_to_vllm_mapper=native.Qwen3_5MoeForCausalLM.hf_to_vllm_mapper,
+        # vLLM's text-model mapper drops the checkpoint's multimodal prefix;
+        # vLLM's own multimodal names map to the same text-model names.
+        hf_to_vllm_mapper=native.Qwen3_5MoeForCausalLM.hf_to_vllm_mapper
+        | WeightsMapper(orig_to_new_prefix={"language_model.model.": "model."}),
         validate=_validate_routed_experts_config,
     )
 

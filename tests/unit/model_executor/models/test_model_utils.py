@@ -243,7 +243,12 @@ def test_model_config_preserves_unregistered_architecture(model_utils):
 
 @pytest.mark.parametrize(
     "architecture",
-    ["Qwen3_5MoeForConditionalGeneration", "AFDQwen3_5MoeForConditionalGeneration"],
+    [
+        "Qwen3_5MoeForConditionalGeneration",
+        "AFDQwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeRoutedExperts",
+        "AFDQwen3_5MoeRoutedExperts",
+    ],
 )
 def test_model_config_rejects_qwen_on_npu_without_mutation(model_utils, architecture):
     hf_config = SimpleNamespace(architectures=[architecture])

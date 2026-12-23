@@ -167,7 +167,7 @@ def _m2n_config(role: str):
         connector=DEEPEP_M2N_CONNECTOR,
         compute_gate_on_attention=True,
         hf_text_config=text_config,
-        multimodal_config=None,
+        multimodal_config=SimpleNamespace(language_model_only=True),
     )
     config.additional_config["afd"]["role"] = role
     return config
@@ -228,13 +228,21 @@ def test_real_checkpoint_tensors_split_between_the_roles():
     }
 
 
-def test_ffn_shell_builds_and_loads_only_the_routed_experts(cpu_m2n):
+@pytest.mark.parametrize(
+    "language_model",
+    ["model.language_model.", "language_model.model."],
+    ids=["checkpoint-names", "vllm-names"],
+)
+def test_ffn_shell_builds_and_loads_only_the_routed_experts(cpu_m2n, language_model):
     """The FFN role builds only vLLM's routed experts, at their native paths,
-    and loads the checkpoint's fused expert tensors into them unchanged.
+    and loads the checkpoint's fused expert tensors into them unchanged, under
+    the checkpoint's names or vLLM's own.
 
     Why: Attention runs the gate and the gated shared expert; the FFN runs the
     routes it receives with vLLM's experts kernel, and the checkpoint's
-    [gate; up] layout is already vLLM's.
+    [gate; up] layout is already vLLM's. vLLM's missing-weight check skips
+    unquantized experts, so dropping a name layout would leave them unset with
+    no error.
     """
     shell = _build(adapter.AFDQwen3_5MoeRoutedExperts, _m2n_config("ffn"))
     gate_up = torch.randn(NUM_EXPERTS, 2 * MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE)
@@ -247,7 +255,10 @@ def test_ffn_shell_builds_and_loads_only_the_routed_experts(cpu_m2n):
     # Every other checkpoint tensor is dropped before loading, whatever its
     # shape.
     loaded = shell.load_weights(
-        (name, experts.get(name, torch.randn(1)))
+        (
+            name.replace("model.language_model.", language_model, 1),
+            experts.get(name, torch.randn(1)),
+        )
         for names in CHECKPOINT_PATTERNS.values()
         for name in names
     )
@@ -326,10 +337,14 @@ def test_unsupported_modes_fail_closed(
     experts."""
     scope = SimpleNamespace(
         platform=SimpleNamespace(is_cuda=lambda: True),
-        afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),
+        afd=SimpleNamespace(
+            connector=DEEPEP_M2N_CONNECTOR, compute_gate_on_attention=True
+        ),
         vllm=SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")
+                hf_text_config=SimpleNamespace(
+                    model_type="qwen3_5_moe_text", shared_expert_intermediate_size=16
+                )
             ),
             speculative_config=None,
             lora_config=None,
@@ -344,3 +359,42 @@ def test_unsupported_modes_fail_closed(
 
     with pytest.raises(RuntimeError, match=message):
         adapter._validate_routed_experts_config(scope.vllm, scope.afd)
+
+
+@pytest.mark.parametrize(
+    ("config_field", "setting", "value", "message"),
+    [
+        (
+            "multimodal_config",
+            "language_model_only",
+            False,
+            "pass --language-model-only",
+        ),
+        (
+            "hf_text_config",
+            "shared_expert_intermediate_size",
+            0,
+            "requires a shared expert",
+        ),
+    ],
+    ids=["not-text-only", "no-shared-expert"],
+)
+def test_ffn_shell_rejects_what_attention_rejects_before_building_experts(
+    cpu_m2n, monkeypatch, config_field, setting, value, message
+):
+    """The FFN shell refuses the configurations Attention's model refuses, before
+    it builds any experts.
+
+    Why: an FFN that started alone would load its experts and wait for an
+    Attention peer that never joins.
+    """
+    config = _m2n_config("ffn")
+    setattr(getattr(config.model_config, config_field), setting, value)
+    monkeypatch.setattr(
+        adapter.fused_moe,
+        "FusedMoEFactory",
+        lambda **_kwargs: pytest.fail("experts were built"),
+    )
+
+    with pytest.raises(RuntimeError, match=message):
+        _build(adapter.AFDQwen3_5MoeRoutedExperts, config)
