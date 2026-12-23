@@ -16,6 +16,7 @@ static void register_apis(py::module_& m) {
         .def("recv", &async_attn_recv::recv);
     m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kLayers,
                                            kHidden, kTopK, kLocal, kBytes, kTicketWords);
+    m.attr("_async_merge_limit") = kMergeLimit;
     m.attr("_async_return_on_idle") = kReturnOnIdle;
     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
     m.def("_async_ticket", &ticket);

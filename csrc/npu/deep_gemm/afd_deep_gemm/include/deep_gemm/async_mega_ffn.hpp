@@ -413,18 +413,19 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template <const auto& kWorkspace, bool kLowLatency>
+template <uint32_t Group, bool kLowLatency>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
-                                         uint32_t lane, uint32_t slot) {
-    constexpr uint32_t CP = kWorkspace.config.num_ranks;
-    GM sources[CP];
-    __gm__ Inbox* inputs[CP];
+                                         uint32_t selection) {
+    constexpr auto& kWorkspace = kF<Group>;
+    constexpr uint32_t width = kWorkspace.config.num_ranks;
+    GM sources[width];
+    __gm__ Inbox* inputs[width];
     #pragma unroll
-    for (uint32_t m = 0; m < CP; ++m) {
-        const uint32_t src = physical_lane<CP>(lane, m);
-        sources[m] = peer(sym, src / kSlots) + slot_offset(slot);
-        inputs[m] = inbox<CP>(local_base(sym), src);
+    for (uint32_t m = 0; m < width; ++m) {
+        const uint32_t src = member_lane<Group>(selection, m);
+        sources[m] = peer(sym, src / kSlots) + slot_offset(src % kSlots);
+        inputs[m] = inbox<Group>(local_base(sym), src);
     }
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
@@ -481,7 +482,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
 
         uint32_t expert_m_begin;
-        uint32_t prefix[CP];
+        uint32_t prefix[width];
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
@@ -495,11 +496,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 return;
 
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin);
-            if constexpr (CP > 1) {
+            if constexpr (width > 1) {
                 const auto ends = kWorkspace.expert_src_m_end.get_ptr(
                     buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 #pragma unroll
-                for (uint32_t m = 0; m < CP - 1; ++m)
+                for (uint32_t m = 0; m < width - 1; ++m)
                     pull.prefix[m] = asc_load_dev(ends + m);
             }
         }
@@ -513,10 +514,10 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
             const uint32_t merged_row = pull.expert_m_begin + m_idx_in_block;
             uint32_t member = 0, begin = 0;
-            if constexpr (CP > 1) {
+            if constexpr (width > 1) {
                 // Equal prefixes skip zero-count members, including a leading empty shard.
                 #pragma unroll
-                for (uint32_t m = 0; m < CP - 1; ++m) {
+                for (uint32_t m = 0; m < width - 1; ++m) {
                     if (merged_row >= pull.prefix[m]) {
                         member = m + 1;
                         begin = pull.prefix[m];
@@ -716,7 +717,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const auto dst = kA.combine_input.get_ptr(CP == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
+            const auto dst = kA.combine_input.get_ptr(width == 1 ? sources[0] : sources[combine_metadata >> 24], static_cast<uint64_t>(combine_m_idx) * kHidden);
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
@@ -770,8 +771,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const uint64_t tag = asc_load_dev(&ctl->selected);
     if (!tag)
         return;
-    const uint32_t lane = asc_load_dev(&ctl->lane);
-    const uint32_t slot = lane % kSlots;
+    const uint32_t selection = asc_load_dev(&ctl->lane);
     const auto buffer = base + kStart;
     const uint32_t count = rows(tag);
     const auto p = table + layer(tag) * 4;
@@ -784,17 +784,16 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
         const auto blocks = asc_load_dev(kF<CP>.routed_m_block_count.get_ptr(buffer));
         aiv0_weight_pipeline<kF<CP>, false>(buffer, count, blocks, weights, core);
     } else {
-        aiv1_epilogue_comm<kF<CP>, false>(buffer, count, sym.rank_idx, clamp, core, sym, lane, slot);
+        aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection);
         if (core == 0) {
-            // Input reads and writes to all CP peers have retired. Return each
+            // Input reads and writes to all selected peers have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.
             asc_sync_data_barrier(DSB_DDR);
-            #pragma unroll
-            for (uint32_t m = 0; m < CP; ++m) {
-                const uint32_t src = physical_lane<CP>(lane, m);
+            for (uint32_t m = 0; m < member_count<CP>(selection); ++m) {
+                const uint32_t src = member_lane<CP>(selection, m);
                 const auto source = peer(sym, src / kSlots);
-                const uint64_t member_tag = CP == 1 ? tag : asc_load_dev(&ctl->consumed[src].value);
-                asc_store_dev(&control(source)->done[slot][owner].value, member_tag);
+                const uint64_t member_tag = kSources<CP> == 1 ? tag : asc_load_dev(&ctl->consumed[src].value);
+                asc_store_dev(&control(source)->done[src % kSlots][owner].value, member_tag);
             }
             asc_sync_data_barrier(DSB_DDR);
         }

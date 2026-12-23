@@ -9,7 +9,8 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
     DJ_HOST_ASSERT(ep.rank >= split::kAttention && serial > 0 && !ep.layers.empty());
     if (receipt) {
         DJ_HOST_ASSERT(receipt->device() == ep.handle.buffer.device() && receipt->scalar_type() == torch::kInt32);
-        DJ_HOST_ASSERT(receipt->is_contiguous() && receipt->numel() == split::kTicketWords);
+        const auto records = ep.width == 1 ? split::kMergeLimit : 1u;
+        DJ_HOST_ASSERT(receipt->is_contiguous() && receipt->numel() == records * split::kTicketWords);
     }
     launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
                           serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr);
