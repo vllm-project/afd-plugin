@@ -149,6 +149,8 @@ def test_router_logits_hooks_are_opt_in(model_utils):
         ("DeepseekV2ForCausalLM", "npu"),
         ("DeepseekV4ForCausalLM", "cuda"),
         ("DeepseekV41ForCausalLM", "npu"),
+        ("Mistral5ForCausalLM", "cuda"),
+        ("Mistral5ForConditionalGeneration", "cuda"),
         ("Qwen3MoeForCausalLM", "cuda"),
         ("Qwen3MoeForCausalLM", "npu"),
         ("Qwen3_5MoeForConditionalGeneration", "cuda"),
@@ -186,8 +188,18 @@ def test_model_config_rewrites_architecture_in_private_copy(
             "AFDGemma4ForCausalLM",
             "AFDGemma4RoutedExperts",
         ),
+        (
+            "Mistral5ForCausalLM",
+            "AFDMistral5ForCausalLM",
+            "AFDMistral5RoutedExperts",
+        ),
+        (
+            "Mistral5ForConditionalGeneration",
+            "AFDMistral5ForConditionalGeneration",
+            "AFDMistral5RoutedExperts",
+        ),
     ],
-    ids=["qwen3-moe", "deepseek-v2", "gemma4"],
+    ids=["qwen3-moe", "deepseek-v2", "gemma4", "mistral5-causal", "mistral5-mm"],
 )
 @pytest.mark.parametrize(
     "routed_experts_connector",
@@ -234,6 +246,28 @@ def test_model_config_preserves_unregistered_architecture(model_utils):
         hf_config=SimpleNamespace(architectures=["UnknownForCausalLM"])
     )
     assert model_utils.get_afd_model_config(original, device_type="cuda") is original
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Mistral5ForCausalLM",
+        "AFDMistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "AFDMistral5ForConditionalGeneration",
+        "Mistral5RoutedExperts",
+        "AFDMistral5RoutedExperts",
+    ],
+)
+def test_model_config_rejects_mistral5_on_npu_without_mutation(
+    model_utils, architecture
+):
+    hf_config = SimpleNamespace(architectures=[architecture])
+    with pytest.raises(ValueError, match="Mistral 5 supports CUDA execution only"):
+        model_utils.get_afd_model_config(
+            SimpleNamespace(hf_config=hf_config), device_type="npu"
+        )
+    assert hf_config.architectures == [architecture]
 
 
 @pytest.mark.parametrize(

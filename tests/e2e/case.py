@@ -145,6 +145,9 @@ class Gsm8kSettings:
     smoke_max_samples: int | None = None
     smoke_threshold: float | None = None
     larger_sample_threshold: float | None = None
+    # Override lm-eval's tokenizer_backend (e.g. "none" for Mistral tekken.json
+    # checkpoints so lm-eval sends raw strings without calling AutoTokenizer).
+    tokenizer_backend: str | None = None
 
 
 @dataclass(frozen=True)

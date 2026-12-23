@@ -341,6 +341,12 @@ def test_routed_transport_requires_attention_tp1_for_v4_and_gemma4(
         pytest.param("AFDGemma4RoutedExperts", True, id="afd-gemma4-routed"),
         # The checkpoint's multimodal class; AFD serves the text-only one.
         pytest.param("Gemma4ForConditionalGeneration", False, id="gemma4-multimodal"),
+        pytest.param("Mistral5ForCausalLM", True, id="mistral5"),
+        pytest.param("AFDMistral5ForCausalLM", True, id="afd-mistral5"),
+        pytest.param("Mistral5ForConditionalGeneration", True, id="mistral5-mm"),
+        pytest.param("AFDMistral5ForConditionalGeneration", True, id="afd-mistral5-mm"),
+        pytest.param("Mistral5RoutedExperts", True, id="mistral5-routed"),
+        pytest.param("AFDMistral5RoutedExperts", True, id="afd-mistral5-routed"),
         pytest.param("Qwen3_5MoeForConditionalGeneration", True, id="qwen3-5-moe"),
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"

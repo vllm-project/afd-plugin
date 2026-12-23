@@ -54,6 +54,7 @@ validation_paths:
   - "tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py"
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
   - "tests/e2e/models/gemma4/test_gemma4.py"
+  - "tests/e2e/models/mistral5/test_mistral5.py"
 upstream_refs:
   - "vLLM fc6955592016cc3ab267446c9613936ef35e7823 CUDA serving, MRV2 execution and shutdown interfaces"
   - "vLLM 0.34.0 Ascend serving and shutdown interfaces"
@@ -64,6 +65,7 @@ verified_platform_refs:
   - "Ascend NPU DeepSeek-V2-Lite"
   - "CUDA Qwen3 MoE"
   - "CUDA Qwen3.6 MoE"
+  - "CUDA Mistral 5 Nano"
 related_issues: []
 last_reviewed: 2026-11-17
 ---
@@ -82,7 +84,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-84 existing definitions: 63 CUDA and 21 NPU. Stable node IDs and the 16
+96 existing definitions: 75 CUDA and 21 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.

@@ -313,6 +313,19 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
 # it in the handshake (the FFN does not know the Attention TP size). The lane
 # count is derived on both roles and must match, so Attention and FFN must
 # share the DBO setting.
+def resolve_expert_hidden_size(text_config: Any) -> int:
+    """Return the activation width exchanged with routed experts.
+
+    Latent-MoE models (such as Mistral 5) project tokens into a narrower latent
+    space before routed experts, so the transport sizes its buffers to
+    ``moe_latent_size`` when set and falls back to ``hidden_size``.
+    """
+    latent_size = getattr(text_config, "moe_latent_size", None)
+    if latent_size is not None:
+        return int(latent_size)
+    return int(text_config.hidden_size)
+
+
 def resolve_capacity_tokens_per_rank(
     config: DeepEPM2NConfig, vllm_config: VllmConfig
 ) -> int:
@@ -922,9 +935,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     the connector issues that
     lane's dispatch and combine. Lane work joins the caller's stream only
     where results are consumed (``recv_ffn_output``, ``run_experts``,
-    ``synchronize_lanes``), so two lanes can overlap communication with
-    compute (DBO order ``D0 D1 C0 C1``). With one lane everything runs on the
-    caller's stream, which avoids the fork/join cost in eager mode.
+    ``synchronize_lanes``), so communication can overlap with local compute
+    (DBO order ``D0 D1 C0 C1``, shared experts, or Mistral 5's Shortcut
+    Attention/MoE overlap without DBO). Attention always creates a dedicated
+    lane stream; single-lane FFN runs on the caller's stream to avoid fork/join
+    cost.
 
     CUDA graphs: capture with ``is_graph_capturing``/``is_graph_replaying``
     payloads (no host sync, fixed worst-case shapes) after one warm-up step at
@@ -961,7 +976,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             raise TypeError("DeepEPM2NAFDConnector expects DeepEPM2NConfig extra info")
         self.config = self.extra_info
         text_config = vllm_config.model_config.hf_text_config
-        self.hidden_size: int = text_config.hidden_size
+        self.hidden_size: int = resolve_expert_hidden_size(text_config)
         # vLLM resolves the HF field's spellings (Gemma 4: top_k_experts).
         self.top_k: int = vllm_config.model_config.get_num_experts_per_tok()
         self.dtype: torch.dtype = vllm_config.model_config.dtype
@@ -1189,8 +1204,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         try:
             self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
-            # One lane runs on the caller's stream: no fork/join cost.
-            if self.num_lanes > 1:
+            # Attention always uses a dedicated lane stream so single-lane
+            # models that overlap remote routed experts with local Attention or
+            # shared compute (e.g. Mistral 5 Shortcut MoE) do not serialize
+            # dispatch/combine on the compute stream. Single-lane FFN keeps
+            # running on the caller's stream to avoid fork/join cost.
+            if self.num_lanes > 1 or not self.is_ffn:
                 self.lane_streams = [
                     torch.cuda.Stream(self.device) for _ in range(self.num_lanes)
                 ]

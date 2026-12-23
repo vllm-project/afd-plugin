@@ -58,6 +58,9 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV2RoutedExperts",
     "Gemma4ForCausalLM",
     "Gemma4RoutedExperts",
+    "Mistral5ForCausalLM",
+    "Mistral5ForConditionalGeneration",
+    "Mistral5RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
 )

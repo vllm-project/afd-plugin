@@ -142,6 +142,16 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDGemma4RoutedExperts": (
             "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
         ),
+        "AFDMistral5ForCausalLM": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5ForCausalLM"
+        ),
+        "AFDMistral5ForConditionalGeneration": (
+            "afd_plugin.model_executor.models.mistral5:"
+            "AFDMistral5ForConditionalGeneration"
+        ),
+        "AFDMistral5RoutedExperts": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5RoutedExperts"
+        ),
         "AFDQwen3MoeForCausalLM": (
             "afd_plugin.model_executor.models.qwen3_moe:AFDQwen3MoeForCausalLM"
         ),

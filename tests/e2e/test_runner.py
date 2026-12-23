@@ -35,6 +35,7 @@ from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
 from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.mistral5 import cases as mistral5_cases
 from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
 from tests.e2e.multi_pod import runner as multi_pod_runner
@@ -900,6 +901,7 @@ FFN_SERVICE_FAMILIES = (
     (qwen3_cases, "/models/qwen3"),
     (v2_cases, "/models/deepseek-v2-lite"),
     (qwen36_cases, "/models/qwen3_6"),
+    (mistral5_cases, "/models/mistral5"),
 )
 
 
