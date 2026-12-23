@@ -219,9 +219,10 @@ def test_p2p_connector_uses_nested_text_config_for_multimodal_model():
 
 
 def test_p2p_connector_uses_factory_resolved_role_rank():
+    # A single-device worker can own a nonzero global DP rank.
     connector = AFDConnectorFactory.create_connector(
-        3,
-        3,
+        0,
+        0,
         _fake_vllm_config(
             data_parallel_size=4,
             data_parallel_rank=3,
@@ -482,7 +483,7 @@ def test_p2p_tensor_metadata_clamps_idle_attention_rank_to_dummy_token(
         ),
     )
     payload = AFDControlPayload(
-        dp_metadata_list={0: AFDDPMetadata([0, 4])},
+        dp_metadata_list={0: AFDDPMetadata([4, 0])},
         is_graph_capturing=False,
         is_warmup=False,
     )
@@ -490,13 +491,13 @@ def test_p2p_tensor_metadata_clamps_idle_attention_rank_to_dummy_token(
     ffn_connector.control_plane.update_state_from_dp_metadata(payload)
 
     received = receive_peer_payload(ffn_connector)
-    assert received.context.metadata.seq_lens == [1, 4]
+    assert received.context.metadata.seq_lens == [4, 1]
     assert received.hidden_states.shape == (5, 16)
 
     attention_connector = AFDConnectorFactory.create_connector(
-        1,
-        1,
-        _fake_vllm_config(data_parallel_size=2, data_parallel_rank=0),
+        0,
+        0,
+        _fake_vllm_config(data_parallel_size=2, data_parallel_rank=1),
         AFDConfig(
             role="attention",
             connector="P2pNcclAFDConnector",
