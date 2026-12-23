@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
     _DEEPSEEK_V41_MODEL_REGISTRATIONS,
+    _MISTRAL5_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
+    "Mistral5ForCausalLM": "AFDMistral5RoutedExperts",
+    "Mistral5ForConditionalGeneration": "AFDMistral5RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
 }
 
@@ -75,6 +78,14 @@ def get_afd_model_config(
 
     for model_arch in model_config.hf_config.architectures:
         # Check the AFD alias too; it skips the registration lookup below.
+        if (
+            model_arch.removeprefix("AFD") in _MISTRAL5_MODEL_REGISTRATIONS
+            and device_type != "cuda"
+        ):
+            raise ValueError(
+                "AFD Mistral 5 supports CUDA execution only; "
+                f"got device_type={device_type!r}",
+            )
         if (
             model_arch.removeprefix("AFD") in _QWEN3_5_MODEL_REGISTRATIONS
             and device_type != "cuda"

@@ -36,14 +36,14 @@ from vllm.v1.worker.ubatch_utils import (
 from vllm.v1.worker.utils import AttentionGroup
 
 
-# Patch reason: the native factory excludes DP1, although AFD schedules its two
+# Patch reason: native dispatch/combine DBO excludes DP1, yet AFD runs both
 # stages locally and sends their complete metadata to the FFN control plane.
 # Patch functionality: construct the native UBatchRunner at DP1 and bind only its
 # DP1 child-context metadata factory.
 # Signature: matches maybe_build_ubatch_runner exactly at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/ubatch_utils.py, maybe_build_ubatch_runner;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
-# Removal plan: remove when native GPU DBO supports DP1.
+# fc6955592016cc3ab267446c9613936ef35e7823.
+# Removal plan: remove when dispatch/combine DBO supports DP1.
 def maybe_build_ubatch_runner(
     vllm_config: VllmConfig,
     device: torch.device,
@@ -78,7 +78,7 @@ def maybe_build_ubatch_runner(
 # runner instance. Native context fields, token counts and SP methods are kept.
 # Signature: matches UBatchRunner._make_forward_contexts at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/ubatch_utils.py, UBatchRunner._make_forward_contexts;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
+# fc6955592016cc3ab267446c9613936ef35e7823.
 # Removal plan: remove when native child contexts support DP1 metadata.
 def _make_forward_contexts(
     self,
@@ -108,6 +108,8 @@ def _make_forward_contexts(
                 dp_metadata=DPMetadata(num_tokens_across_dp),
                 # ### PATCH END: native metadata without the DP>1 assertion.
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                # A model picking a path per step sees the whole split.
+                ubatch_slices=ubatch_slices,
                 slot_mapping=slot_mappings_by_layer[i],
                 is_padding=is_padding[i],
             )
@@ -115,16 +117,12 @@ def _make_forward_contexts(
     return forward_contexts
 
 
-# Patch reason: native DP1 dispatch returns before its DBO threshold decision.
+# Patch reason: DP1 only supports native all-reduce overlap.
 # Patch functionality: apply the native threshold/graph-padding policy locally;
 # retain native DP>1 coordination and native descriptor selection.
 # Signature: matches dispatch_cg_and_sync_dp exactly at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/dp_utils.py, dispatch_cg_and_sync_dp;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
-# 0.34 added `allow_skip_drafts`: the native call site passes it
-# unconditionally, so it must be accepted here. AFD's DP1 branch returns before
-# any cross-rank agreement exists (its sync is None), which makes the flag
-# irrelevant there; the DP>1 path forwards it to the native helper.
+# fc6955592016cc3ab267446c9613936ef35e7823.
 # Removal plan: remove when native dispatch selects DP1 microbatch descriptors.
 def dispatch_cg_and_sync_dp(
     cudagraph_manager: CudaGraphManager | None,
@@ -160,17 +158,22 @@ def dispatch_cg_and_sync_dp(
         dp_size: Data-parallel world size. 1 skips all cross-rank work.
         dp_rank: This rank's index in the DP group.
         max_query_len: Upper bound on per-request query length, for selecting
-            varlen decode graphs. None, as for a batch with a prefill, keeps
-            the batch out of graphs that constrain it.
+            varlen decode graphs. None, as for a batch that is not decode-graph
+            eligible, keeps the batch out of graphs that constrain it. Reusing a
+            sync replaces this with `dp_sync_state.max_query_len`, including
+            when it is None.
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
-        parallel_config: Only needed to decide whether to microbatch, so
-            callers that never do (`allow_ubatching=False`) can leave it out.
+        parallel_config: Only needed for FT coordination and to decide whether
+            to microbatch, so callers that do neither can leave it out.
         allow_ubatching: Whether this rank's batch may be split into
             microbatches. Agreed across ranks before it takes effect.
         uniform_decode: Whether this rank's batch is a uniform decode, used
             to pick the microbatching split.
+        allow_skip_drafts: Whether this rank allows skipping drafts, because
+            none of its requests can use this step's drafts. Agreed across ranks
+            (all must allow it) into `DPSyncState.skip_drafts`.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -201,7 +204,9 @@ def dispatch_cg_and_sync_dp(
             num_tokens,
             dp_sync_state.uniform_token_count if dp_sync_state else uniform_token_count,
             num_active_loras=num_active_loras,
-            max_query_len=max_query_len,
+            max_query_len=(
+                dp_sync_state.max_query_len if dp_sync_state else max_query_len
+            ),
         )
 
     if dp_size == 1:
@@ -209,6 +214,7 @@ def dispatch_cg_and_sync_dp(
         if (
             allow_ubatching
             and parallel_config is not None
+            and parallel_config.dbo_schedule == "dispatch-combine-overlap"
             and num_tokens >= get_num_ubatches(parallel_config)
             and check_ubatch_thresholds(parallel_config, num_tokens, uniform_decode)
         ):
@@ -236,6 +242,22 @@ def dispatch_cg_and_sync_dp(
                 )
             return ubatch_desc, None
         # ### PATCH END: native DBO dispatch without a DP handshake.
+        # all-reduce-overlap: the split is a local decision; a split step runs eager.
+        if (
+            allow_ubatching
+            and parallel_config is not None
+            and parallel_config.dbo_schedule == "all-reduce-overlap"
+            and check_ubatch_thresholds(
+                parallel_config, num_tokens, uniform_decode=uniform_decode
+            )
+        ):
+            batch_desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=get_num_ubatches(parallel_config),
+            )
         return batch_desc, None
 
     if dp_sync_state is not None:
@@ -266,8 +288,8 @@ def dispatch_cg_and_sync_dp(
         dp_size,
         dp_rank,
         max_query_len=max_query_len,
-        num_active_loras=num_active_loras,
         parallel_config=parallel_config,
+        num_active_loras=num_active_loras,
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,

@@ -113,8 +113,8 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
     # which skips attention on padding-only DBO stages. vLLM's own decoder-layer
     # forward then runs unchanged.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(
         self,
         vllm_config,
@@ -156,9 +156,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                     for name in BUILD_EXPERT_FIXED_ARGS:
                         kwargs.pop(name, None)
                     # As native: the router scales the top-k weights.
-                    return build_expert(
-                        vllm_config, apply_routed_scale_to_output=False, **kwargs
-                    )
+                    return build_expert(vllm_config, **kwargs)
                 for name in _FFN_OWNED_FACTORY_ARGS:
                     kwargs.pop(name, None)
                 return build_expert(vllm_config, gate=None, **kwargs)
@@ -180,9 +178,6 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 vllm_config,
                 prefix=f"{prefix}.ffn",
                 use_sequence_parallel=self.use_sequence_parallel,
-                # Upstream 0.34 derives this from the layer schedule; the
-                # checkpoint's own num_hash_layers field is no longer read on
-                # this path (nvidia/model.py:614).
                 num_hash_layers=config.mlp_layer_types.count("hash_moe"),
             )
         else:
@@ -235,18 +230,37 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 _MHC_POST_TILELANG_KERNEL,
                 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL,
             )
+            from vllm.model_executor.kernels.mhc.warmup import (
+                HC_PRENORM_GEMM_KERNEL,
+                compute_mhc_num_splits,
+            )
             from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             include_pre_gemm_splits = is_deep_gemm_supported()
+            include_broadcast_splits = (
+                native.get_pp_group().is_first_rank and layer_idx == 0
+            )
+            if include_pre_gemm_splits:
+                max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+                if self.use_sequence_parallel:
+                    # mHC runs on this rank's sp_shard of the step.
+                    tp_size = vllm_config.parallel_config.tensor_parallel_size
+                    max_tokens = native.cdiv(max_tokens, tp_size)
+                hc_dim = self.hc_mult * self.hidden_size
+                for k in (hc_dim, self.hidden_size)[: 1 + include_broadcast_splits]:
+                    HC_PRENORM_GEMM_KERNEL.register_warmup(
+                        max_tokens=max_tokens,
+                        n=self.hc_mult * (2 + self.hc_mult),
+                        k=k,
+                        num_splits=compute_mhc_num_splits,
+                    )
             _MHC_PRE_BIG_FUSE_TILELANG_KERNEL.register_warmup(
                 vllm_config,
                 hidden_size=self.hidden_size,
                 hc_mult=self.hc_mult,
                 use_norm_weight=True,
                 include_pre_gemm_splits=include_pre_gemm_splits,
-                include_broadcast_splits=(
-                    native.get_pp_group().is_first_rank and layer_idx == 0
-                ),
+                include_broadcast_splits=include_broadcast_splits,
                 rms_eps=self.rms_norm_eps,
                 hc_pre_eps=self.hc_eps,
                 hc_sinkhorn_eps=self.hc_eps,
@@ -298,8 +312,8 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
     # for AFD DP>1 layouts, which the synchronous AFD boundary does not
     # support).
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: validate the deliberately narrow first release.
         nn.Module.__init__(self)
@@ -342,6 +356,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
         # ### PATCH START: MegaMoE has unproven role-local finalization semantics.
         if vllm_config.kernel_config.moe_backend in native.MEGA_MOE_BACKENDS:
             raise RuntimeError("AFD DeepSeek-V4 does not support MegaMoE")
+        self.use_mega_gate = False
         # Native derives SP from the EP/TP/DP layout; AFD splits roles across
         # dedicated workers and requires full-token boundary payloads.
         self.use_sequence_parallel = False
@@ -365,9 +380,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
             self.topk_indices_buffer = None
         # ### PATCH END
 
-        if native.get_pp_group().is_first_rank or native.spec_decode_needs_target_embed(
-            vllm_config
-        ):
+        if native.get_pp_group().is_first_rank:
             self.embed_tokens = native.VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -483,12 +496,21 @@ class AFDDeepseekV4ForCausalLM(
     model_cls = AFDDeepseekV4Model
     afd_requires_input_ids = True
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    # Patch reason: the native model has no role-specific weight ownership.
+    # Patch functionality: retain the AFD role before native construction.
+    # Signature: matches upstream.
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        # ### PATCH START: record role for checkpoint loading.
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
+        # ### PATCH END: record role for checkpoint loading.
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+    # Patch reason: native loading assumes all layers are local.
+    # Patch functionality: leave the peer's weights out of the native loader.
+    # Signature: matches upstream.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # ### PATCH START: filter the checkpoint stream by role.
         return super().load_weights(
             filter_role_weights(
                 weights,
@@ -501,6 +523,7 @@ class AFDDeepseekV4ForCausalLM(
                 ),
             ),
         )
+        # ### PATCH END: filter the checkpoint stream by role.
 
 
 __all__ = ["AFDDeepseekV4ForCausalLM"]

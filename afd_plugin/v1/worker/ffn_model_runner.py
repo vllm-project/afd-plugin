@@ -5,18 +5,21 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from torch import nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config import update_config as update_vllm_config
 from vllm.distributed.parallel_state import get_world_group, graph_capture
 from vllm.forward_context import DPMetadata, get_forward_context, set_forward_context
 from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.utils.mem_utils import DeviceMemoryProfiler
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.workspace import reset_workspace_manager
 
 from afd_plugin.compat.profiler import (
@@ -47,7 +50,7 @@ from afd_plugin.v1.worker.ffn_metadata import (
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +93,11 @@ class GPUFFNModelRunner:
             "GPU model runner only supports control-plane-driven connectors"
         )
 
+        # Native workers poll KV transfers even between unrelated RPCs and
+        # construct PP transport after loading. AFD FFN owns neither service.
+        self.kv_connector = NO_OP_KV_CONNECTOR
+        self.intermediate_tensors = None
+        self.pp_handler = None
         self.model: Any | None = None
         self.model_memory_usage = 0
         self.num_layers = int(self.model_config.hf_text_config.num_hidden_layers)
@@ -110,39 +118,57 @@ class GPUFFNModelRunner:
     def initialize_afd_connector(self) -> None:
         self.connector.init_afd_connector()
 
-    def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
-        """Load the vLLM model."""
+    # Worker.load_model supplies two independent allocation pools. Keep the
+    # loader under weight accounting and bind FFN runtime views afterwards.
+    # Signature: GPUModelRunner.load_model, vllm/v1/worker/gpu/model_runner.py
+    # at fc6955592016cc3ab267446c9613936ef35e7823.
+    def load_model(
+        self,
+        load_dummy_weights: bool = False,
+        *args,
+        model: nn.Module | None = None,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
+        **kwargs,
+    ) -> None:
+        # ### PATCH START: load only FFN weights, then bind runtime views.
+        # Imported on the GPU worker only. Ascend's pinned vLLM has no preload.
+        from vllm.preload.model_share import wait_for_async_model_load
 
-        model_loader = get_model_loader(self.load_config)
-        with DeviceMemoryProfiler() as profiler:
-            if self.model is None:
-                self.model = model_loader.load_model(
+        if model is None and load_dummy_weights:
+            self.load_config.load_format = "dummy"
+        weights_ctx = weights_allocation_context or nullcontext()
+        with weights_ctx, DeviceMemoryProfiler() as profiler:
+            if model is None:
+                model = get_model_loader(self.load_config).load_model(
                     vllm_config=self.vllm_config,
                     model_config=self.model_config,
                 )
-            else:
-                model_loader.load_weights(
-                    self.model,
-                    model_config=self.model_config,
-                )
+            self.model = model
         self.model_memory_usage = profiler.consumed_memory
+        # FFN bypasses native compile_or_warm_up_model, which normally
+        # joins peer weight copies before the first serving step.
+        wait_for_async_model_load(self.model)
+        with runtime_allocation_context or nullcontext():
+            self.on_target_weights_replaced()
+        # ### PATCH END: load only FFN weights, then bind runtime views.
 
-    def profile_run(self) -> None:
-        pass
+    @torch.inference_mode()
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        """Only Attention initiates profiling steps on the connector."""
 
-    # Patch reason: vLLM 0.34.0 Worker.determine_available_memory calls
-    # ``self.model_runner.profile_cudagraph_memory()`` on CUDA when the compile
-    # config enables CUDA graphs (gpu_worker.py), and GPUFFNModelRunner does
-    # not inherit that method from any native runner.
+    # Patch reason: Worker.determine_available_memory can query graph memory
+    # independently of the compile mode. The FFN runner has no native manager.
     # Patch functionality: report zero estimated CUDA graph memory so the
     # engine's memory planning is unchanged. The FFN runner captures its graphs
     # lazily from the connector loop after memory profiling, into its own
     # graph pool, so no graph memory belongs in the profiling estimate.
-    # Signature: matches vLLM v0.34.0 GPUModelRunner.profile_cudagraph_memory
-    # exactly: (self) -> int; 0 mirrors the upstream NONE-mode early return.
-    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py,
+    # Signature: matches vLLM fc69555920 GPUModelRunner.profile_cudagraph_memory
+    # exactly: (self) -> int.
+    # Upstream: vLLM fc69555920, vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.profile_cudagraph_memory; commit
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # fc6955592016cc3ab267446c9613936ef35e7823.
+    @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
         return 0
 
@@ -154,10 +180,17 @@ class GPUFFNModelRunner:
         """
         return None
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """All KV cache layers belong to Attention."""
         return {}
 
-    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+    def initialize_kv_cache(
+        self,
+        kv_cache_config: KVCacheConfig,
+        is_profiling: bool = False,
+        kv_cache_allocation_context: AbstractContextManager | None = None,
+        extensible: bool = False,
+    ) -> None:
         return None
 
     def execute_connector_driven_step(
@@ -404,16 +437,27 @@ class GPUFFNModelRunner:
             updated_config = update_vllm_config(config, config_overrides)
             setattr(self, config_name, updated_config)
 
-    def reload_weights(self) -> None:
-        """Reload the weights and drop the captured CUDA graphs.
-
-        The graphs hold the old weight and workspace addresses; later steps
-        run eagerly.
-        """
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload the FFN model in place with the native worker's inputs."""
         if self.model is None:
             raise RuntimeError("Cannot reload weights before model is loaded")
+        reload_weights(
+            self.vllm_config,
+            self.model,
+            weights_iterator,
+            weights_path,
+            is_checkpoint_format,
+        )
+        self.on_target_weights_replaced()
+
+    def on_target_weights_replaced(self) -> None:
+        """Both reloads and native weight transfers can invalidate graph addresses."""
         self._reset_cuda_graphs()
-        self.load_model()
 
     def _reset_cuda_graphs(self) -> None:
         if self._cuda_graphs:
@@ -526,9 +570,6 @@ class GPUFFNModelRunner:
     def list_loras(self) -> set[int]:
         return set()
 
-    def reset_lora_state(self) -> None:
-        """Keep the native weight-update hook; FFN owns no LoRA state."""
-
     @property
     def lora_config(self) -> None:
         return None
@@ -546,20 +587,22 @@ class GPUFFNModelRunner:
     # portable subset; the FFN runner owns no KV caches or attention groups)
     # and then close AFD-owned profiler and connector resources.
     # Signature: matches GPUModelRunner.shutdown; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM fc69555920, vllm/v1/worker/gpu/model_runner.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def shutdown(self) -> None:
         # ### PATCH START: release native-equivalent and AFD-owned GPU state.
-        stop_afd_gpu_profiler(self.prof)
         try:
-            self._reset_cuda_graphs()
-            self._graph_memory_pool = None
-            self.vllm_config.compilation_config.static_forward_context.clear()
-            self.model = None
-            _ROPE_DICT.clear()
-            reset_workspace_manager()
+            stop_afd_gpu_profiler(self.prof)
         finally:
-            self.connector.close()
+            try:
+                self._reset_cuda_graphs()
+                self._graph_memory_pool = None
+                self.vllm_config.compilation_config.static_forward_context.clear()
+                self.model = None
+                _ROPE_DICT.clear()
+                reset_workspace_manager()
+            finally:
+                self.connector.close()
         # ### PATCH END: release native-equivalent and AFD-owned GPU state.
 
 

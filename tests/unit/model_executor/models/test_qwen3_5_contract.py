@@ -480,20 +480,37 @@ def test_conditional_generation_routes_ffn_compute_to_text_model_layer():
     )
 
 
-def test_qwen_causal_model_retains_afd_aligned_cache_scope(monkeypatch):
+@pytest.fixture
+def qwen_causal_config(monkeypatch, build_attention_qwen_layer):
+    """Keep the native VllmConfig and isolate the distributed model allocation."""
+    built = build_attention_qwen_layer()
+    built.config.model_config.head_dtype = built.config.model_config.dtype
+    config = built.config.model_config.hf_text_config
+    config.vocab_size = QWEN_HIDDEN_SIZE
+    config.tie_word_embeddings = False
+    model = _bare_module(adapter.AFDQwen3_5Model)
+    model.start_layer, model.end_layer = QWEN_LAYER_IDX, QWEN_LAYER_IDX + 1
+    model.layers = nn.ModuleList([built.layer])
+    model.make_empty_intermediate_tensors = (
+        native.make_empty_intermediate_tensors_factory(
+            ["hidden_states", "residual"], QWEN_HIDDEN_SIZE
+        )
+    )
+    monkeypatch.setattr(adapter, "AFDQwen3_5Model", lambda **_kwargs: model)
     monkeypatch.setattr(
-        adapter,
-        "parse_optional_afd_config",
-        lambda *_args, **_kwargs: SimpleNamespace(role="attention"),
+        native, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
     )
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(mamba_cache_mode="all"),
-        scheduler_config=None,
-    )
+    monkeypatch.setattr(native, "ParallelLMHead", _StandInLayer)
+    return built.config
 
-    with pytest.raises(NotImplementedError, match="AFD Qwen3.5/3.6 requires"):
-        adapter.AFDQwen3_5MoeForCausalLM(vllm_config=vllm_config)
+
+def test_qwen_causal_lm_exposes_expert_layers_with_native_cache_config(
+    qwen_causal_config,
+):
+    with set_current_vllm_config(qwen_causal_config):
+        causal_lm = adapter.AFDQwen3_5MoeForCausalLM(vllm_config=qwen_causal_config)
+
+    assert causal_lm.get_experts_layer_indices() == (QWEN_LAYER_IDX,)
 
 
 @pytest.mark.parametrize(

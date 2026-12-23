@@ -28,7 +28,7 @@ validation_paths:
   - "tests/gpu/**"
   - "tests/npu/test_async_cam_connector.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU candidate: vLLM fc6955592016cc3ab267446c9613936ef35e7823"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.forward_context.DPMetadata"
   - "vLLM vllm.distributed.parallel_state"
@@ -137,6 +137,13 @@ CAM async requires the common field to be `true`.
 | `CAMP2pAFDConnector` | Ascend | FFN ranks, then Attention ranks | `CAMP2pAFDControlPlane`; stage DP metadata over Gloo plus HCCL data groups | `connector.control_plane is not None` |
 | `CAMAsyncAFDConnector` | Ascend | Attention ranks, then FFN ranks | `None`; routing/token metadata travels with CAM dispatch payloads | `connector.control_plane is None` |
 | `CAMAsyncMegaAFDConnector` | Ascend (A5) | Attention ranks, then FFN ranks | `None`; layer index and generation travel in the shared Mega window | `connector.control_plane is None`; FFN worker selects `MegaNPUFFNModelRunner` |
+
+CUDA P2P binds its communicators, receive buffers and control tensors to the
+same visible ordinal as the worker. A disabled PyNccl channel fails startup
+and releases partial resources. Closing a connector is terminal and idempotent.
+It cancels the metadata receive before
+joining the FFN thread. After graph release, it destroys both communicators
+and releases its bootstrap group before native distributed shutdown.
 
 The CUDA P2P mapping requires
 `num_attention_ranks >= num_ffn_ranks`. Each FFN rank owns a subgroup containing

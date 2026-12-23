@@ -143,8 +143,8 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
     # shared expert; use_remote_experts_factory() sends its experts factory
     # call to build_expert().
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     # is_fused_checkpoint_transposed is accepted for upstream signature parity;
     # AFD never builds the fused-checkpoint MoE path.
     def __init__(
@@ -166,11 +166,6 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
-        dual_chunk_attention_config = getattr(
-            config,
-            "dual_chunk_attention_config",
-            None,
-        )
         # ### PATCH START: retain the native layer schedule for AFD role dispatch.
         layer_idx = native.extract_layer_index(prefix)
         self.layer_idx = layer_idx
@@ -191,7 +186,6 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
-                dual_chunk_attention_config=dual_chunk_attention_config,
                 mrope_positions_factor=mrope_positions_factor,
             )
             if self.is_moe_layer:
@@ -314,8 +308,8 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # Patch functionality: construct AFDQwen3MoeModel and keep the native
     # lifecycle and MoE metadata.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: avoid constructing the full native model first.
         nn.Module.__init__(self)
@@ -343,14 +337,17 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
             prefix=native.maybe_prefix(prefix, "model"),
         )
         # ### PATCH END: inject the role-aware model.
-        self.lm_head = native.ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=native.maybe_prefix(prefix, "lm_head"),
-        )
-        if self.config.tie_word_embeddings:
-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        if native.get_pp_group().is_last_rank:
+            self.lm_head = native.ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=native.maybe_prefix(prefix, "lm_head"),
+            )
+            if self.config.tie_word_embeddings:
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        else:
+            self.lm_head = native.PPMissingLayer()
         self.logits_processor = native.LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -386,8 +383,8 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # Patch functionality: retain only role-owned checkpoint paths, then use the
     # native loader unchanged for mapping, packing, and loaded-parameter results.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # ### PATCH START: filter the checkpoint stream by AFD execution role.
         role_weights = filter_role_weights(

@@ -23,8 +23,9 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import vllm.v1.engine.core as core_module
+from vllm.platforms import current_platform
 
-from afd_plugin.compat.vllm import TARGET_VLLM_VERSION
+from afd_plugin.compat.vllm import ASCEND_VLLM_VERSION, TARGET_VLLM_VERSION
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
@@ -36,8 +37,9 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
-# vllm/v1/engine/core.py::EngineCore.shutdown.
+# Upstream source: vllm/v1/engine/core.py::EngineCore.shutdown.
+# CUDA fc6955592016cc3ab267446c9613936ef35e7823, Ascend v0.34.0
+# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca have the same implementation.
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
 # shutdown can touch attributes that were intentionally not initialized.
 # Patch functionality: stops the connector worker loop and shuts down the model
@@ -79,219 +81,30 @@ def shutdown(self):
     )
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
-# vllm/v1/engine/core.py::EngineCore._initialize_kv_caches.
-# Patch reason: late-loaded AFD FFN engines must bypass KV initialization.
-# Patch functionality: keeps the 0.34 flow intact -- the capability probe and
-# possible disable, the global KV groups and DCP interleave adjustment, the
-# two-argument layout publish, capacity bookkeeping skipped while extensible,
-# the warmup return value, and the finalize/second-max_model_len/extend steps --
-# and short-circuits AFD FFN engines before any of it.
-# Signature: matches upstream; no added parameters.
-# Removal/upstream plan: delete once vLLM exposes a pre-KV-init hook per engine.
-@core_module.instrument(span_name="Prepare model")
-def _initialize_kv_caches_v034(self, vllm_config: VllmConfig) -> KVCacheConfig:
-    # ### PATCH START: AFD FFN late-loaded KV cache bypass
-    # FFN daemon engines do not schedule requests or own KV cache blocks, but
-    # late-loaded paths still need a minimal KV cache config-shaped result.
-    if _is_afd_ffn_config(vllm_config):
-        _prepare_late_loaded_ffn_engine_core(self, vllm_config)
-        return _AFDFFNKVCacheConfig()
-    # ### PATCH END: AFD FFN late-loaded KV cache bypass
-
-    start = time.time()
-
-    # register all kvcache specs in enginecore process.
-    core_module.register_all_kvcache_specs(vllm_config)
-
-    # Get all kv cache needed by the model
-    kv_cache_specs = self.model_executor.get_kv_cache_specs()
-
-    # Some layers (e.g. Prefix LM attention) run non-causally and tag their
-    # KV cache spec with ``non_causal=True``. The specs are collected here in
-    # the engine-core process (the same process that builds the scheduler),
-    # so this is the multiproc-safe place to translate that layer-level
-    # signal into a scheduling policy: chunked prefill and prefix caching
-    # both assume causal attention and would corrupt non-causal prefill.
-    if any(
-        getattr(spec, "non_causal", False)
-        for worker_specs in kv_cache_specs
-        for spec in worker_specs.values()
-    ):
-        if vllm_config.scheduler_config.enable_chunked_prefill:
-            core_module.logger.info(
-                "Disabling chunked prefill: model has non-causal attention layers."
+def _with_ffn_kv_init(
+    native_init: Callable[[core_module.EngineCore, VllmConfig], KVCacheConfig],
+) -> Callable[[core_module.EngineCore, VllmConfig], KVCacheConfig]:
+    # Upstream source: vllm/v1/engine/core.py::EngineCore._initialize_kv_caches.
+    # CUDA fc6955592016cc3ab267446c9613936ef35e7823 and Ascend v0.34.0
+    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca share this signature.
+    # Patch reason: plugins can load inside the native constructor, after the
+    # FFN-only branch was missed. FFN has no KV blocks or request scheduler.
+    # Patch functionality: bypass KV setup only for late-loaded FFN engines.
+    # Expansion exception: the two long native planners diverge. Delegate to the
+    # instrumented method once so vLLM owns planning, warmup, cache extension
+    # and (on CUDA) notify_kv_cache_ready after the final capacity is known.
+    # Removal plan: use a native per-engine pre-KV-init hook when available.
+    def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
+        # ### PATCH START: AFD FFN late-loaded KV cache bypass
+        if _is_afd_ffn_config(vllm_config):
+            _prepare_late_loaded_ffn_engine_core(self, vllm_config)
+            return core_module.KVCacheConfig(
+                num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
             )
-            vllm_config.scheduler_config.enable_chunked_prefill = False
-        if vllm_config.cache_config.enable_prefix_caching:
-            core_module.logger.info(
-                "Disabling prefix caching: model has non-causal attention layers."
-            )
-            vllm_config.cache_config.enable_prefix_caching = False
+        # ### PATCH END: AFD FFN late-loaded KV cache bypass
+        return native_init(self, vllm_config)
 
-    # Resolve the KV cache layout before memory profiling: workers that
-    # capture full cudagraphs initialize a minimal KV cache during it.
-    # Attention-free models resolve the default so layout reads never precede
-    # resolution.
-    if vllm_config.cache_config.enable_extensible_kv_cache:
-        # Disable it, everywhere, where it cannot be used.
-        executor = self.model_executor
-        reason = executor.extensible_kv_cache_unsupported_reason(kv_cache_specs)
-        if reason is not None:
-            executor.disable_extensible_kv_cache(reason)
-    layout = core_module.resolve_kv_cache_layout(
-        vllm_config,
-        self.model_executor.get_supported_kv_cache_layouts(),
-        [s for specs in kv_cache_specs for s in specs.values()],
-    )
-
-    global_kv_cache_groups = core_module.get_global_kv_cache_groups(
-        vllm_config, kv_cache_specs
-    )
-    vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
-    self.model_executor.set_kv_cache_layout(
-        layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
-    )
-
-    has_kv_cache = any(kv_cache_spec for kv_cache_spec in kv_cache_specs)
-    if has_kv_cache:
-        if core_module.envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-            # NOTE(yongji): should already be set
-            # during _eep_scale_up_before_kv_init
-            assert self.available_gpu_memory_for_kv_cache > 0
-            available_gpu_memory = [self.available_gpu_memory_for_kv_cache] * len(
-                kv_cache_specs
-            )
-        else:
-            # Profiles the peak memory usage of the model to determine how
-            # much memory can be allocated for kv cache.
-            available_gpu_memory = self.model_executor.determine_available_memory()
-            self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
-    else:
-        # Attention free models don't need memory for kv cache
-        available_gpu_memory = [0] * len(kv_cache_specs)
-
-    assert len(kv_cache_specs) == len(available_gpu_memory)
-
-    # Track max_model_len before KV cache config to detect auto-fit changes
-    max_model_len_before = vllm_config.model_config.max_model_len
-
-    kv_cache_configs = core_module.get_kv_cache_configs(
-        vllm_config, kv_cache_specs, available_gpu_memory, global_kv_cache_groups
-    )
-    for kv_cache_config in kv_cache_configs:
-        kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
-
-    # If auto-fit reduced max_model_len, sync the new value to workers.
-    # This is needed because workers were spawned before memory profiling
-    # and have the original (larger) max_model_len cached.
-    max_model_len_after = vllm_config.model_config.max_model_len
-    if max_model_len_after != max_model_len_before:
-        self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
-
-    scheduler_kv_cache_config = core_module.generate_scheduler_kv_cache_config(
-        kv_cache_configs
-    )
-    vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
-    kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
-    if kv_cache_groups:
-        # Exclude groups that opt out of prefix caching (e.g. a circular
-        # buffer, a 1-block/req scratch buffer with a small ring block):
-        # their small block_size would otherwise drag the global block_size
-        # below the real allocator block size and desync it from mamba.
-        participating = [
-            g.kv_cache_spec.block_size
-            for g in kv_cache_groups
-            if g.kv_cache_spec.prefix_cacheable
-        ]
-        vllm_config.cache_config.block_size = min(
-            participating
-            if participating
-            else [g.kv_cache_spec.block_size for g in kv_cache_groups]
-        )
-    # With an extensible KV cache, `num_blocks` is the reserved capacity
-    # until the post-warmup measurement below.
-    extensible = vllm_config.cache_config.enable_extensible_kv_cache
-    if kv_cache_groups and not extensible:
-        core_module.update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
-
-    vllm_config.validate_block_size()
-
-    scheduler_block_size, hash_block_size = core_module.resolve_kv_cache_block_sizes(
-        scheduler_kv_cache_config, vllm_config
-    )
-    cache_hit_alignment_tokens = core_module.resolve_cache_hit_alignment_tokens(
-        scheduler_kv_cache_config,
-        vllm_config,
-        scheduler_block_size,
-        hash_block_size,
-    )
-    # The scheduler's config is a deep copy taken before these are resolved,
-    # so set them there too: the KV connector's scheduler side reads the same
-    # fields as its workers.
-    for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
-        kv_cache_config.hash_block_size = hash_block_size
-        kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-
-    self.model_executor.initialize_from_config(kv_cache_configs)
-    compilation_times = []
-    if not core_module.envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-        compilation_times = self.model_executor.compile_or_warm_up_model()
-    if extensible:
-        num_blocks = core_module.finalize_extensible_kv_cache(
-            vllm_config,
-            kv_cache_configs,
-            scheduler_kv_cache_config,
-            compilation_times,
-        )
-        max_model_len = vllm_config.model_config.max_model_len
-        if max_model_len != max_model_len_after:
-            self.collective_rpc("update_max_model_len", args=(max_model_len,))
-        self.model_executor.extend_kv_cache(num_blocks)
-    # Under the extensible KV cache, workers create the connector in
-    # `extend_kv_cache`, so ask for its block count only afterwards.
-    kv_transfer_config = vllm_config.kv_transfer_config
-    if (
-        kv_transfer_config is not None
-        and kv_transfer_config.has_connector("SimpleCPUOffloadConnector")
-        and vllm_config.cache_config.enable_prefix_caching
-    ):
-        aligned_num_cpu_blocks = self.model_executor.get_simple_cpu_offload_num_blocks()
-        assert aligned_num_cpu_blocks is not None, (
-            "SimpleCPUOffloadConnector workers must report their block count"
-        )
-        vllm_config.cache_config.simple_cpu_offload_num_blocks = aligned_num_cpu_blocks
-
-    elapsed = time.time() - start
-    compile_time = vllm_config.compilation_config.compilation_time
-    encoder_compile_time = vllm_config.compilation_config.encoder_compilation_time
-    if encoder_compile_time > 0:
-        core_module.logger.info_once(
-            "init engine (profile, create kv cache, warmup model) took "
-            "%.2f s (compilation: %.2f s — language_model: %.2f s, "
-            "encoder: %.2f s)",
-            elapsed,
-            compile_time + encoder_compile_time,
-            compile_time,
-            encoder_compile_time,
-        )
-    elif compile_time > 0:
-        core_module.logger.info_once(
-            "init engine (profile, create kv cache, warmup model) took "
-            "%.2f s (compilation: %.2f s)",
-            elapsed,
-            compile_time,
-        )
-    else:
-        core_module.logger.info_once(
-            "init engine (profile, create kv cache, warmup model) took %.2f s",
-            elapsed,
-        )
-    return scheduler_kv_cache_config
-
-
-class _AFDFFNKVCacheConfig:
-    kv_cache_groups: list[Any] = []
+    return _initialize_kv_caches
 
 
 class _AFDFFNNoopScheduler:
@@ -302,7 +115,13 @@ class _AFDFFNNoopScheduler:
     ec_connector = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        pass
+        # check_health_generate queries is_sleeping before probing the worker.
+        self.pause_state = core_module.PauseState.UNPAUSED
+
+    def make_stats(self) -> None:
+        # The CUDA engine publishes initial scheduler gauges before READY.
+        # A connector daemon schedules no requests.
+        return None
 
     def get_kv_connector(self) -> None:
         return None
@@ -331,10 +150,9 @@ class _AFDFFNNoopScheduler:
 
 def _initialize_ffn_engine_core(
     self,
-    core_module: Any,
     vllm_config: VllmConfig,
     executor_class: type[Executor],
-    log_stats: bool,
+    collect_stats: bool,
     executor_fail_callback: Callable | None,
 ) -> None:
     try:
@@ -350,18 +168,25 @@ def _initialize_ffn_engine_core(
     afd_config = _get_afd_config(vllm_config)
     self.vllm_config = vllm_config
     self.afd_config = afd_config
-    self.log_stats = log_stats
+    if current_platform.device_type == "npu":
+        self.log_stats = collect_stats
+    else:
+        # ### PATCH START: CUDA FFN utility RPC defaults before READY
+        self.collect_stats = collect_stats
+        self._checkpoint_state = core_module.CheckpointState.RUNNING
+        self._checkpoint_error = None
+        self._checkpoint_release_weights = False
+        self._kv_cache_reclaimable = False
+        self._weight_version = "default"
+        # ### PATCH END: CUDA FFN utility RPC defaults before READY
 
     with suppress(Exception):
         vllm_config.afd_config = afd_config
 
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    local_dp_rank = getattr(parallel_config, "data_parallel_rank_local", 0)
-    if not local_dp_rank:
-        version = getattr(core_module, "VLLM_VERSION", "unknown")
+    if not vllm_config.parallel_config.data_parallel_rank_local:
         core_module.logger.info(
             "Initializing an AFD FFN V1 engine (v%s) with config: %s",
-            version,
+            core_module.VLLM_VERSION,
             vllm_config,
         )
 
@@ -369,10 +194,9 @@ def _initialize_ffn_engine_core(
     if executor_fail_callback is not None:
         self.model_executor.register_failure_callback(executor_fail_callback)
 
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if cache_config is not None:
-        cache_config.num_gpu_blocks = 0
-        cache_config.num_cpu_blocks = 0
+    cache_config = vllm_config.cache_config
+    cache_config.num_gpu_blocks = 0
+    cache_config.num_cpu_blocks = 0
 
     # These attributes let common shutdown/debug utility paths tolerate the
     # intentionally skipped KV/scheduler initialization. The noop scheduler
@@ -389,14 +213,10 @@ def _initialize_ffn_engine_core(
     self._idle_state_callbacks = []
     self.use_spec_decode = False
     self.is_pooling_model = False
-    # The 0.34 ready handshake reads this when it builds
-    # EngineCoreReadyResponse (core.py:2155). The native __init__ sets it to
-    # None first (core.py:235); an FFN daemon never publishes prefix hashes,
-    # so None is also the correct value here.
+    # Neither ready handshake can advertise prefix hashes for an FFN daemon.
     self.prefix_hash_config = None
-    # The native startup utility RPC reads this even when the worker reports no
-    # supported tasks. Early-loaded FFN engines bypass the standard EngineCore
-    # constructor, so initialize it explicitly for the frontend handshake.
+    # CUDA queries tasks before READY. Ascend uses a startup utility RPC.
+    # Both read this flag even when the FFN worker reports no supported tasks.
     self._pooler_config_logged = False
 
 
@@ -409,24 +229,21 @@ def _prepare_late_loaded_ffn_engine_core(
     with suppress(Exception):
         vllm_config.afd_config = afd_config
 
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if cache_config is not None:
-        cache_config.num_gpu_blocks = 0
-        cache_config.num_cpu_blocks = 0
-        with suppress(Exception):
-            cache_config.enable_prefix_caching = False
+    cache_config = vllm_config.cache_config
+    cache_config.num_gpu_blocks = 0
+    cache_config.num_cpu_blocks = 0
+    cache_config.enable_prefix_caching = False
 
-    scheduler_config = getattr(vllm_config, "scheduler_config", None)
-    if scheduler_config is not None:
-        with suppress(Exception):
-            scheduler_config.enable_chunked_prefill = False
-        with suppress(Exception):
-            scheduler_config.get_scheduler_cls = lambda: _AFDFFNNoopScheduler
+    scheduler_config = vllm_config.scheduler_config
+    # CUDA revalidates the prompt budget after the EngineCore handshake.
+    # Preserve the caller's chunking policy even with a no-op FFN scheduler.
+    if current_platform.device_type == "npu":
+        scheduler_config.enable_chunked_prefill = False
+    scheduler_config.scheduler_cls = _AFDFFNNoopScheduler
 
 
-# FFN replaces the normal busy loop, so service the frontend startup RPCs from
-# the connector loop. Otherwise the frontend waits for get_supported_tasks and
-# never starts its HTTP health endpoint.
+# Serve frontend utilities from the connector loop. The pinned Ascend frontend
+# waits for get_supported_tasks before it starts the HTTP health endpoint.
 def _drain_frontend_requests(engine_core: Any) -> None:
     while True:
         try:
@@ -437,6 +254,9 @@ def _drain_frontend_requests(engine_core: Any) -> None:
 
 
 def _run_ffn_busy_loop(self, core_module: Any) -> None:
+    # A signal during construction may already have stopped the peer.
+    if self.shutdown_state != core_module.EngineShutdownState.RUNNING:
+        raise SystemExit
     started = False
     try:
         self.model_executor.collective_rpc("start_ffn_server_loop")
@@ -446,7 +266,7 @@ def _run_ffn_busy_loop(self, core_module: Any) -> None:
         core_module.logger.info(
             "AFD FFN EngineCore started; workers run connector loop."
         )
-        while _is_running(self, core_module):
+        while self.shutdown_state == core_module.EngineShutdownState.RUNNING:
             core_module.get_watch_dog().feed()
             _drain_frontend_requests(self)
             self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
@@ -478,15 +298,6 @@ def _stop_ffn_worker_loop(self) -> None:
         )
 
 
-def _is_running(self, core_module: Any) -> bool:
-    shutdown_state = getattr(self, "shutdown_state", None)
-    engine_shutdown_state = getattr(core_module, "EngineShutdownState", None)
-    running_state = getattr(engine_shutdown_state, "RUNNING", None)
-    if shutdown_state is None or running_state is None:
-        return True
-    return shutdown_state == running_state
-
-
 def _is_afd_ffn_engine(self) -> bool:
     return _is_afd_ffn_config(getattr(self, "vllm_config", None))
 
@@ -511,8 +322,8 @@ def _get_afd_config(vllm_config: VllmConfig | None) -> AFDConfig | None:
 
 
 def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., None]:
-    # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
-    # vllm/v1/engine/core.py::EngineCore.__init__.
+    # Upstream source: vllm/v1/engine/core.py::EngineCore.__init__,
+    # CUDA fc6955592016cc3ab267446c9613936ef35e7823.
     # Patch reason: FFN engines own only the connector worker, not request KV
     # cache and scheduler state.
     # Patch functionality: use the FFN initialization branch for that role.
@@ -525,7 +336,7 @@ def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., Non
         self,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         executor_fail_callback: Callable | None = None,
         include_finished_set: bool = False,
     ):
@@ -533,10 +344,9 @@ def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., Non
         if _is_afd_ffn_config(vllm_config):
             _initialize_ffn_engine_core(
                 self,
-                core_module,
                 vllm_config,
                 executor_class,
-                log_stats,
+                collect_stats,
                 executor_fail_callback,
             )
             return
@@ -545,12 +355,40 @@ def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., Non
             self,
             vllm_config,
             executor_class,
-            log_stats,
+            collect_stats,
             executor_fail_callback,
             include_finished_set,
         )
 
-    return __init__
+    if current_platform.device_type != "npu":
+        return __init__
+
+    # Upstream source: vllm/v1/engine/core.py::EngineCore.__init__, Ascend
+    # v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # Patch reason: the pinned Ascend constructor still takes log_stats.
+    # Patch functionality: keep the exact Ascend keyword and pass its value
+    # positionally through the same FFN branch and native constructor above.
+    # Remove this adapter when both backends use collect_stats.
+    def init_ascend(
+        self,
+        vllm_config: VllmConfig,
+        executor_class: type[Executor],
+        log_stats: bool,
+        executor_fail_callback: Callable | None = None,
+        include_finished_set: bool = False,
+    ):
+        # ### PATCH START: Ascend FFN constructor
+        __init__(
+            self,
+            vllm_config,
+            executor_class,
+            log_stats,
+            executor_fail_callback,
+            include_finished_set,
+        )
+        # ### PATCH END: Ascend FFN constructor
+
+    return init_ascend
 
 
 def _with_ffn_busy_loop(
@@ -560,8 +398,9 @@ def _with_ffn_busy_loop(
     def ffn_busy_loop(self):
         _run_ffn_busy_loop(self, core_module)
 
-    # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
-    # vllm/v1/engine/core.py::EngineCoreProc/DPEngineCoreProc.run_busy_loop.
+    # Upstream source: vllm/v1/engine/core.py::EngineCoreProc/DPEngineCoreProc.run_busy_loop.
+    # CUDA fc6955592016cc3ab267446c9613936ef35e7823 and Ascend v0.34.0
+    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Patch reason: FFN engines use a connector loop in place of the scheduler.
     # Patch functionality: select the fault-tolerant FFN loop for that role.
     # Expansion exception: delegate the long native DP loop and the base loop
@@ -586,20 +425,24 @@ if _is_target_vllm_compatible():
         core_module.EngineCore.__init__ = _with_ffn_engine_init(
             core_module.EngineCore.__init__
         )
+        core_module.EngineCore._initialize_kv_caches = _with_ffn_kv_init(
+            core_module.EngineCore._initialize_kv_caches
+        )
         core_module.DPEngineCoreProc.run_busy_loop = _with_ffn_busy_loop(
             core_module.DPEngineCoreProc.run_busy_loop
         )
         core_module.EngineCoreProc.run_busy_loop = _with_ffn_busy_loop(
             core_module.EngineCoreProc.run_busy_loop
         )
-    core_module.EngineCore._initialize_kv_caches = _initialize_kv_caches_v034
     core_module.EngineCore.shutdown = shutdown
     core_module.logger.debug("AFD EngineCore patch applied")
 else:
     core_module.logger.warning(
         "Skipping AFD EngineCore patch: vLLM %s does not match target %s",
-        getattr(core_module, "VLLM_VERSION", "unknown"),
-        TARGET_VLLM_VERSION,
+        core_module.VLLM_VERSION,
+        ASCEND_VLLM_VERSION
+        if current_platform.device_type == "npu"
+        else TARGET_VLLM_VERSION,
     )
 
 

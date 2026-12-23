@@ -1,9 +1,9 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 84
-single-deployment definitions (63 CUDA: 23 V2-Lite, 16 Qwen3 MoE, 9 Qwen3.6
-MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
+MoE, Gemma 4 MoE, and Mistral 5 (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 96
+single-deployment definitions (75 CUDA: 23 V2-Lite, 16 Qwen3 MoE, 9 Qwen3.6
+MoE, 4 Gemma 4, 12 Mistral 5, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
 entries use model-local Case builders; CI selects 16 existing node IDs across
 ready/merge (7) and weekly (9) gates, while the DSV4.1 watch is a
@@ -134,6 +134,14 @@ run 2A2F with `compute_gate_on_attention=true`:
   `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
   corrupts Gemma 4 output even without AFD. The baselines drop the preset's
   8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
+- **Mistral 5 Nano** (`test_mistral5`, `test_mistral5_deepep_m2n`, and
+  `test_mistral5_deepep_m2n_ffn_service`) runs native 1-GPU controls
+  (`baseline-{eager,graph}`), DeepEP M2N `1A2F` and `2A2F` (DP2 and Attention
+  TP2) eager and `FULL_DECODE_ONLY` graph text-only (`--tokenizer-mode mistral
+  --config-format mistral --language-model-only`), without DBO (Shortcut Latent
+  MoE overlaps Attention and routed experts natively). GSM8K sets
+  `tokenizer_backend="none"` so `lm-eval` sends raw text to vLLM's Tekken
+  tokenizer without calling `AutoTokenizer`.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
@@ -155,6 +163,7 @@ python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.p
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/mistral5/test_mistral5.py::test_mistral5_deepep_m2n_ffn_service
 ```
 
 ### DeepSeek-V2-Lite 2A1F and full GPU MRV2 matrix

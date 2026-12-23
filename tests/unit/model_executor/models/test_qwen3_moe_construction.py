@@ -77,6 +77,11 @@ def construction_env(monkeypatch: pytest.MonkeyPatch):
         bind(_stage_type("gate")),
     )
     monkeypatch.setattr(adapter.native, "PPMissingLayer", _FakeMissingLayer)
+    monkeypatch.setattr(
+        adapter.native,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
     return calls
 
 
@@ -110,7 +115,10 @@ def _model_config(
     return SimpleNamespace(
         cache_config=None,
         lora_config=None,
-        model_config=SimpleNamespace(hf_text_config=config),
+        model_config=SimpleNamespace(
+            hf_text_config=config,
+            hf_config=SimpleNamespace(get_text_config=lambda: config),
+        ),
         parallel_config=SimpleNamespace(
             enable_eplb=False,
             eplb_config=SimpleNamespace(num_redundant_experts=0),

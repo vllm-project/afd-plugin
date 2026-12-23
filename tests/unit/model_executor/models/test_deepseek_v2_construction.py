@@ -20,6 +20,7 @@ pytest.importorskip("vllm")
 from transformers import DeepseekV2Config  # noqa: E402
 from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
 
+from afd_plugin.compat.vllm import is_ascend_vllm_version  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v2 as adapter  # noqa: E402
@@ -27,7 +28,10 @@ from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
 from tests.unit.fakes.model_layers import GateLinear
 from tests.unit.fakes.model_layers import Stage as _FakeStage  # noqa: E402
 from tests.unit.fakes.model_layers import stage_type as _stage_type
-from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
+from tests.unit.fakes.platform import (  # noqa: E402
+    run_moe_runner_on_host,
+    use_cpu_moe_factory,
+)
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 
@@ -497,45 +501,60 @@ def test_npu_ffn_refreshes_native_fused_moe_factory(
     assert factories_seen_by_native_moe == [ascend_factory]
 
 
-@pytest.mark.parametrize(
-    ("aiter_enabled", "apply_routed_scale_to_output"),
-    [(False, True)],
-)
-def test_ffn_moe_preserves_native_routed_scale_placement(
-    monkeypatch,
-    construction_env,
-    aiter_enabled,
-    apply_routed_scale_to_output,
+@pytest.mark.parametrize("use_mha", [True, False], ids=["mha", "mla"])
+def test_attention_moe_scales_fp16_outputs_like_native_decoder(
+    monkeypatch, cuda_construction_env, use_mha
 ):
-    moe_calls = []
-
-    class _FakeMoE(nn.Module):
-        def __init__(self, **kwargs):
-            super().__init__()
-            moe_calls.append(kwargs)
-            self.experts = SimpleNamespace(gate=object())
-
-    monkeypatch.setattr(
-        adapter.native,
-        "current_platform",
-        SimpleNamespace(device_type="cuda"),
-    )
-    monkeypatch.setattr(adapter.native, "DeepseekV2MoE", _FakeMoE)
-    monkeypatch.setattr(
-        adapter.native.rocm_aiter_ops,
-        "is_fused_moe_enabled",
-        lambda: aiter_enabled,
-    )
-
+    """The non-MHA decoder compensates for dividing shared output by the scale.
+    The GPU MHA decoder does not, so that runner scales routed output instead.
+    """
+    config = cuda_construction_env.model_config.hf_config
+    config.model_type = "deepseek_v2"
+    config.qk_nope_head_dim = 0 if use_mha else 4
+    config.routed_scaling_factor = 2.0
+    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
     moe = _make_layer(
         monkeypatch,
-        role="ffn",
+        role="attention",
         layer_idx=1,
         attention_gate=True,
+        vllm_config=cuda_construction_env,
+        connector=DEEPEP_M2N_CONNECTOR,
+    ).mlp
+    connector = install_proxy_context(monkeypatch, []).connector
+    monkeypatch.setattr(
+        connector,
+        "recv_ffn_output",
+        lambda *, ref_tensor, **_: torch.ones_like(ref_tensor),
     )
+    monkeypatch.setattr(moe.shared_experts, "forward", torch.ones_like)
+    monkeypatch.setattr(moe.gate, "forward", lambda states: (states, None))
+    run_moe_runner_on_host(
+        monkeypatch,
+        moe.experts,
+        lambda **_: (
+            torch.full((1, 2), 0.5),
+            torch.tensor([[0, 1]], dtype=torch.int32),
+        ),
+    )
+    hidden_states = torch.ones((1, config.hidden_size), dtype=torch.float16)
 
-    assert moe_calls[0]["apply_routed_scale_to_output"] is apply_routed_scale_to_output
-    assert moe.mlp.experts.gate is None
+    output = moe(hidden_states)
+
+    scale = config.routed_scaling_factor
+    expected = 1 + scale if use_mha and not is_ascend_vllm_version() else 1 + 1 / scale
+    torch.testing.assert_close(output, torch.full_like(hidden_states, expected))
+
+
+def test_ffn_moe_consumes_external_logits_when_attention_owns_gate(
+    monkeypatch, cuda_construction_env
+):
+    monkeypatch.setattr(
+        adapter.native, "DeepseekV2MoE", _make_fake_deepseek_moe_cls([], [])
+    )
+    layer = _make_layer(monkeypatch, role="ffn", layer_idx=1, attention_gate=True)
+
+    assert layer.mlp.experts.gate is None
 
 
 def test_ffn_side_gate_keeps_native_internal_router(
@@ -820,6 +839,7 @@ def _make_fake_deepseek_moe_cls(
             quant_config,
             prefix="",
             apply_routed_scale_to_output=False,
+            routed_scale_mode=None,
         ) -> None:
             super().__init__()
             records.append(
@@ -828,7 +848,6 @@ def _make_fake_deepseek_moe_cls(
                     "parallel_config": parallel_config,
                     "quant_config": quant_config,
                     "prefix": prefix,
-                    "apply_routed_scale_to_output": apply_routed_scale_to_output,
                 }
             )
             self.gate = GateLinear(config.hidden_size, config.n_routed_experts)
@@ -909,7 +928,6 @@ def test_routed_experts_shell_builds_only_moe_blocks_without_shared_experts(
     ]
     assert all(record["config"] is not original for record in records)
     assert all(record["config"].n_shared_experts is None for record in records)
-    assert all(record["apply_routed_scale_to_output"] is True for record in records)
     assert original.n_shared_experts == 1
     assert list(model.model.layers[0].parameters()) == []
     assert list(model.model.layers[0].children()) == []
@@ -1032,14 +1050,8 @@ def test_routed_experts_shell_matches_role_aware_ffn_moe_construction(
         "model.layers.1.mlp",
         "model.layers.2.mlp",
     ]
-    shell_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
-        for r in shell_records
-    ]
-    full_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
-        for r in full_records
-    ]
+    shell_calls = [(r["prefix"], r["config"].n_shared_experts) for r in shell_records]
+    full_calls = [(r["prefix"], r["config"].n_shared_experts) for r in full_records]
     assert shell_calls == full_calls
     assert all(r["config"] is not original for r in (*shell_records, *full_records))
     assert all(r["config"].n_shared_experts is None for r in shell_records)

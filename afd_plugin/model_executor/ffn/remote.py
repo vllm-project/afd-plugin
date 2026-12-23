@@ -27,9 +27,6 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
-    FusedMoERouter,
-)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
@@ -272,7 +269,7 @@ class AFDRoutedExpertsMoERunner(MoERunner):
     microbatch before the runner reads it, so each microbatch needs its own
     output slot. vLLM picks the slot per microbatch only when its runner gets
     ``enable_dbo``, but AFD also runs two microbatches with ``--ubatch-size 2``
-    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.34 reads the
+    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM reads the
     runner's ``enable_dbo`` only to pick that slot.
     """
 
@@ -295,37 +292,13 @@ class AFDRemoteMoERunner(MoERunner):
     native block passes them.
     """
 
-    def __init__(
-        self,
-        layer_name: str,
-        moe_config: FusedMoEConfig,
-        router: FusedMoERouter,
-        routed_experts: RoutedExperts,
-        enable_dbo: bool = False,
-        gate: nn.Module | None = None,
-        shared_experts: nn.Module | None = None,
-        shared_expert_gate: nn.Module | None = None,
-        routed_input_transform: nn.Module | None = None,
-        routed_output_transform: nn.Module | None = None,
-        routed_scaling_factor: float = 1.0,
-    ) -> None:
-        super().__init__(
-            layer_name=layer_name,
-            moe_config=moe_config,
-            router=router,
-            routed_experts=routed_experts,
-            enable_dbo=enable_dbo,
-            gate=gate,
-            shared_experts=shared_experts,
-            shared_expert_gate=shared_expert_gate,
-            routed_input_transform=routed_input_transform,
-            routed_output_transform=routed_output_transform,
-            routed_scaling_factor=routed_scaling_factor,
-        )
-        # The native layer name carries the decoder layer index. Parse it
-        # once: forward may be traced by torch.compile.
-        self.layer_idx: int = self.layer_id
+    # Bound once by build_expert so torch.compile never traces layer_id's parser.
+    # Inherit the native constructor, including the GPU routed_scale_mode.
+    layer_idx: int
 
+    # Patch reason: routed experts and any non-local gate run on the FFN role.
+    # Patch functionality: exchange activations and optional routing inputs.
+    # Signature: matches MoERunner.forward on GPU and Ascend.
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -333,6 +306,7 @@ class AFDRemoteMoERunner(MoERunner):
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # ### PATCH START: send the inputs required by this FFN role.
         if shared_experts_input is not None:
             raise NotImplementedError(
                 "Attention remote MoE has no local shared experts",
@@ -356,6 +330,7 @@ class AFDRemoteMoERunner(MoERunner):
             ref_tensor=hidden_states,
             ubatch_idx=stage_idx,
         )
+        # ### PATCH END: send the inputs required by this FFN role.
 
 
 # Native FusedMoEFactory arguments that build_expert() sets itself; callers
@@ -412,7 +387,6 @@ def build_expert(
     *,
     gate: nn.Module | None,
     shared_experts: nn.Module | None = None,
-    apply_routed_scale_to_output: bool = True,
     model_computes_router_logits: bool = False,
     **moe_kwargs: Any,
 ) -> MoERunner:
@@ -426,9 +400,8 @@ def build_expert(
     sets ``model_computes_router_logits`` and passes no gate: the runner
     routes from those logits. That needs ``compute_gate_on_attention`` and a
     connector whose runner routes on Attention. Pass the shared experts when
-    Attention runs them (DeepEP M2N). By default vLLM's runner scales the
-    combined routed output, as native DeepSeek-V2 does; a model whose router
-    scales the top-k weights passes ``apply_routed_scale_to_output=False``.
+    Attention runs them (DeepEP M2N). Pass the model's native scale mode
+    through unchanged so the router and runner apply the factor exactly once.
     The configured connector's registration names the runner class, imported
     here. This function fixes the arguments that describe local experts: the
     runner registers like a native MoE layer but allocates no expert weights
@@ -495,7 +468,6 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": apply_routed_scale_to_output,
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,
@@ -517,7 +489,10 @@ def build_expert(
         from afd_plugin.model_executor.ffn.npu.remote import cam_factory_kwargs
 
         factory_kwargs.update(cam_factory_kwargs())
-    return fused_moe.FusedMoEFactory(**moe_kwargs, **factory_kwargs)
+    runner = fused_moe.FusedMoEFactory(**moe_kwargs, **factory_kwargs)
+    if isinstance(runner, AFDRemoteMoERunner):
+        runner.layer_idx = runner.layer_id
+    return runner
 
 
 __all__ = [

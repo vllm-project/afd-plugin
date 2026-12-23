@@ -26,6 +26,7 @@ from afd_plugin.connectors import (  # noqa: E402
     AFDTransferMetadata,
 )
 from afd_plugin.connectors.base import AFDControlPlaneClosedError  # noqa: E402
+from tests.unit.fakes.platform import cuda_like_platform  # noqa: E402
 
 
 @pytest.fixture
@@ -51,6 +52,8 @@ def test_p2p_close_cancels_receive_and_releases_owned_resources_idempotently(
     module, connector = lifecycle_connector
     owned = SimpleNamespace(active=True)
     connector.p2p_pg = owned
+    bootstrap = SimpleNamespace(active=True)
+    connector.afd_pg = bootstrap
     communicators = [SimpleNamespace(active=True) for _ in range(2)]
     for communicator in communicators:
         communicator.destroy = lambda owner=communicator: setattr(
@@ -64,16 +67,50 @@ def test_p2p_close_cancels_receive_and_releases_owned_resources_idempotently(
         group.active = False
 
     monkeypatch.setattr(module, "_abort_process_group", abort)
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", abort)
 
     connector.control_plane.close()
+    assert bootstrap.active
     connector.close()
     connector.close()
 
     assert not owned.active
+    assert not bootstrap.active
     assert all(not communicator.active for communicator in communicators)
     assert not connector.is_initialized
     with pytest.raises(AFDControlPlaneClosedError):
         connector.control_plane.recv_dp_metadata_list()
+
+
+def test_p2p_disabled_return_channel_releases_bootstrap_and_rejects_retry(
+    monkeypatch, lifecycle_connector
+):
+    module, connector = lifecycle_connector
+    store = torch.distributed.HashStore()
+    bootstrap = SimpleNamespace(get_group_store=lambda: store)
+    released = []
+    channels = iter(
+        SimpleNamespace(
+            disabled=disabled, destroy=lambda label=name: released.append(label)
+        )
+        for disabled, name in [(False, "send"), (True, "recv")]
+    )
+    monkeypatch.setattr(module, "init_afd_process_group", lambda **kwargs: bootstrap)
+    monkeypatch.setattr(module, "_get_default_group", lambda: None)
+    monkeypatch.setattr(
+        module, "DefaultProcessGroupSwitcher", lambda *args: nullcontext()
+    )
+    monkeypatch.setattr(module, "PyNcclCommunicator", lambda **kwargs: next(channels))
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", released.append)
+
+    with pytest.raises(RuntimeError, match="enabled PyNccl"):
+        connector.init_afd_connector()
+
+    assert not connector.is_initialized
+    assert bootstrap in released
+    assert "send" in released
+    with pytest.raises(AFDControlPlaneClosedError):
+        connector.init_afd_connector()
 
 
 def test_p2p_control_plane_receive_requires_initialized_group(lifecycle_connector):
@@ -126,6 +163,29 @@ def test_p2p_connector_can_be_constructed_without_runtime_initialization():
     assert connector.dst_list == [0]
 
 
+def test_p2p_control_metadata_uses_visible_device_after_rank_remapping(monkeypatch):
+    from vllm.platforms.interface import set_assigned_physical_gpu_ids
+
+    module = importlib.import_module("afd_plugin.connectors.gpu.p2p")
+    monkeypatch.setattr(module, "current_platform", cuda_like_platform(monkeypatch))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    set_assigned_physical_gpu_ids([5, 4])
+    connector = AFDConnectorFactory.create_connector(
+        0,
+        0,
+        _fake_vllm_config(),
+        AFDConfig(role="attention", connector="P2pNcclAFDConnector"),
+    )
+    payload = AFDControlPayload(
+        dp_metadata_list={0: AFDDPMetadata([4])},
+        is_graph_capturing=False,
+        is_warmup=False,
+    )
+    connector.control_plane.update_state_from_dp_metadata(payload)
+
+    assert connector.tensor_metadata_list[0].device == torch.device("cuda:1")
+
+
 def test_p2p_connector_uses_nested_text_config_for_multimodal_model():
     text_config = SimpleNamespace(hidden_size=24, num_hidden_layers=40)
     connector = AFDConnectorFactory.create_connector(
@@ -159,9 +219,10 @@ def test_p2p_connector_uses_nested_text_config_for_multimodal_model():
 
 
 def test_p2p_connector_uses_factory_resolved_role_rank():
+    # A single-device worker can own a nonzero global DP rank.
     connector = AFDConnectorFactory.create_connector(
-        3,
-        3,
+        0,
+        0,
         _fake_vllm_config(
             data_parallel_size=4,
             data_parallel_rank=3,
@@ -422,7 +483,7 @@ def test_p2p_tensor_metadata_clamps_idle_attention_rank_to_dummy_token(
         ),
     )
     payload = AFDControlPayload(
-        dp_metadata_list={0: AFDDPMetadata([0, 4])},
+        dp_metadata_list={0: AFDDPMetadata([4, 0])},
         is_graph_capturing=False,
         is_warmup=False,
     )
@@ -430,13 +491,13 @@ def test_p2p_tensor_metadata_clamps_idle_attention_rank_to_dummy_token(
     ffn_connector.control_plane.update_state_from_dp_metadata(payload)
 
     received = receive_peer_payload(ffn_connector)
-    assert received.context.metadata.seq_lens == [1, 4]
+    assert received.context.metadata.seq_lens == [4, 1]
     assert received.hidden_states.shape == (5, 16)
 
     attention_connector = AFDConnectorFactory.create_connector(
-        1,
-        1,
-        _fake_vllm_config(data_parallel_size=2, data_parallel_rank=0),
+        0,
+        0,
+        _fake_vllm_config(data_parallel_size=2, data_parallel_rank=1),
         AFDConfig(
             role="attention",
             connector="P2pNcclAFDConnector",
@@ -863,7 +924,9 @@ def test_p2p_subgroup_rendezvous_reuses_the_afd_world_store(
     monkeypatch.setattr(
         module, "DefaultProcessGroupSwitcher", lambda *a, **k: nullcontext()
     )
-    monkeypatch.setattr(module, "PyNcclCommunicator", lambda **kwargs: object())
+    monkeypatch.setattr(
+        module, "PyNcclCommunicator", lambda **kwargs: SimpleNamespace(disabled=False)
+    )
     monkeypatch.setattr(module, "_register_comm", lambda communicator: 0)
     monkeypatch.setattr(module, "_register_p2p_custom_ops", lambda: None)
 

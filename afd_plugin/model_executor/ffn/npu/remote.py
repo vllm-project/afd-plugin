@@ -41,10 +41,9 @@ class AFDAscendRemoteRoutedExperts(AFDRemoteRoutedExperts):
 
 
 def cam_factory_kwargs() -> dict[str, Any]:
-    # The model owns the checkpoint gate. CAM routes already include its scaling.
+    # CAM owns the gate and uses the default router scaling on both vLLM pins.
     return {
         "gate": None,
-        "apply_routed_scale_to_output": False,
         "routed_experts_cls": AFDAscendRemoteRoutedExperts,
     }
 

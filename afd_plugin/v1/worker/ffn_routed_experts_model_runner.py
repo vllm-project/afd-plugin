@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from contextlib import AbstractContextManager
+from typing import Protocol, runtime_checkable
 
 import torch
+from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import DPMetadata, set_forward_context
 
@@ -92,12 +94,29 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         """Whether ``mark_receiver_exited`` proved the receive loop finished."""
         return self._receiver_exited
 
-    def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
-        """Load with the native loader inside ``decomposed_routed_experts``
-        (every MoE layer gets a modular experts kernel), then bind each
-        layer's kernel. Runs again on ``reload_weights``."""
+    def load_model(
+        self,
+        load_dummy_weights: bool = False,
+        *args,
+        model: nn.Module | None = None,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
+        **kwargs,
+    ) -> None:
+        """Construct modular MoE kernels under the worker's allocation scopes."""
         with decomposed_routed_experts():
-            super().load_model(load_dummy_weights=load_dummy_weights, **kwargs)
+            super().load_model(
+                load_dummy_weights,
+                *args,
+                model=model,
+                weights_allocation_context=weights_allocation_context,
+                runtime_allocation_context=runtime_allocation_context,
+                **kwargs,
+            )
+
+    def on_target_weights_replaced(self) -> None:
+        """Refresh the kernel bindings and scratch buffers after each load."""
+        super().on_target_weights_replaced()
         self._bind_experts(self.get_model())
 
     def _bind_experts(self, model: RoutedExpertsModel) -> None:
@@ -135,6 +154,13 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
         )
         self._experts_rows = connector.max_received_rows
         experts.reserve(*self._experts_rows)
+
+    def shutdown(self) -> None:
+        """Release kernel views of the weights once the graphs are retired."""
+        try:
+            super().shutdown()
+        finally:
+            self.experts = None
 
     def _ffn_forward(
         self,

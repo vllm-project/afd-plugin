@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,10 @@ pytest.importorskip("vllm")
 
 from vllm.forward_context import get_forward_context  # noqa: E402
 
+from afd_plugin.v1.worker import (  # noqa: E402
+    ffn_model_runner,
+    ffn_routed_experts_model_runner,
+)
 from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner  # noqa: E402
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (  # noqa: E402
     GPUFFNRoutedExpertsModelRunner,
@@ -28,7 +33,7 @@ class _LayerNamedExperts:
     """Experts whose per-layer callable is the layer's name, ``w<layer>``."""
 
     moe_layer_indices = MOE_LAYERS
-    spec = "spec"
+    spec: str | tuple[tuple[str, ...] | str, ...] = "spec"
 
     def __init__(self) -> None:
         self.reserved: tuple[int, int] | None = None
@@ -246,6 +251,60 @@ def test_constructor_rejects_connectors_without_routed_rows(monkeypatch):
         GPUFFNRoutedExpertsModelRunner(
             SimpleNamespace(), torch.device("cpu"), afd_cudagraph_policy=None
         )
+
+
+def test_ffn_load_binds_experts_in_runtime_pool_before_handshake(
+    monkeypatch,
+):  # long-test: transport handshake covers both allocation pools
+    runner = _runner()
+    runner.load_config = SimpleNamespace()
+    runner.model_config = SimpleNamespace()
+    pools = []
+
+    @contextmanager
+    def allocation(label):
+        pools.append(label)
+        try:
+            yield
+        finally:
+            pools.pop()
+
+    def load_model(config):
+        model = torch.nn.Identity()
+        model.spec = (config.load_format, *pools)
+        return model
+
+    def make_experts(model):
+        experts = _LayerNamedExperts()
+        experts.spec = (model.spec, *pools)
+        return experts
+
+    monkeypatch.setattr(
+        ffn_model_runner,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+    monkeypatch.setattr(
+        ffn_model_runner,
+        "get_model_loader",
+        lambda config: SimpleNamespace(load_model=lambda **kwargs: load_model(config)),
+    )
+    monkeypatch.setattr(
+        ffn_routed_experts_model_runner, "FFNRoutedExperts", make_experts
+    )
+
+    runner.load_model(
+        load_dummy_weights=True,
+        weights_allocation_context=allocation("weights"),
+        runtime_allocation_context=allocation("runtime"),
+    )
+
+    assert not runner.connector.is_initialized
+    runner.initialize_afd_connector()
+    assert runner.connector.init_kwargs == {
+        "moe_layer_indices": MOE_LAYERS,
+        "experts_spec": (("dummy", "weights"), "runtime"),
+    }
 
 
 def test_connector_checks_the_experts_spec_then_bounds_the_workspaces():

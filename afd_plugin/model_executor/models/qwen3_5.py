@@ -127,8 +127,8 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
     # Attention builds vLLM's MoE block with remote experts, from config views
     # without the shared expert (P2P) or with the token split (M2N, TP > 1).
     # Signature: matches upstream.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -155,13 +155,9 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
 
         self.layer_type = layer_type
         self.layer_idx = native.extract_layer_index(prefix)
-        # Native v0.34.0 derives the MoE reduce-scatter mode from the SP
-        # configuration; the GPU validator rejects SP MoE, so this is False.
         is_moe_layer = config.model_type == "qwen3_5_moe_text"
         self.use_attn_reduce_scatter_for_moe = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-            and is_moe_layer
+            parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
 
         # ### PATCH START: record the role that owns this decoder's modules.
@@ -276,7 +272,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
             raise RuntimeError("native Qwen MoE is owned by the FFN role")
         if not isinstance(self.mlp, native.Qwen3NextSparseMoeBlock):
             raise RuntimeError("FFN role does not own native Qwen MoE")
-        # v0.34 runner contract: a held gate routes internally, consuming no
+        # Native runner contract: a held gate routes internally, consuming no
         # transported router logits.
         if self.mlp.experts.gate is None:
             raise RuntimeError("FFN native runner must use its local router")
@@ -300,8 +296,8 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
     # Patch functionality: use role-aware layers without replacing its forward
     # or load_weights implementation.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -321,7 +317,10 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
         self.vocab_size = config.vocab_size
 
         # ### PATCH START: construct embeddings only on the Attention role.
-        if afd_config.role == "attention":
+        if afd_config.role == "attention" and (
+            native.get_pp_group().is_first_rank
+            or (config.tie_word_embeddings and native.get_pp_group().is_last_rank)
+        ):
             self.embed_tokens = native.VocabParallelEmbedding(
                 self.vocab_size,
                 config.hidden_size,
@@ -345,16 +344,14 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
             get_layer,
             prefix=f"{prefix}.layers",
         )
-        # Needed by the inherited native loader's fused shared-expert routing;
-        # role-local shells never enable the fused path.
-        # vLLM 0.34 replaced the model-level boolean with the per-layer set the
-        # native loader consumes (qwen3_5.py:264, :287). AFD never builds the
-        # native fused path, so the empty set is the former `False`.
+        # ### PATCH START: role-local shells never fuse shared experts.
         self.fused_shared_expert_layers: frozenset[int] = frozenset()
+        # ### PATCH END: role-local shells never fuse shared experts.
         self.make_empty_intermediate_tensors = (
             native.make_empty_intermediate_tensors_factory(
                 ["hidden_states", "residual"],
                 config.hidden_size,
+                sequence_parallel=self.use_sequence_parallel,
             )
         )
         # ### PATCH START: construct the final norm only on the Attention role.
@@ -380,10 +377,10 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
 
     # Patch reason: the native shell hard-codes Qwen3_5Model construction.
     # Patch functionality: construct AFDQwen3_5Model while preserving inherited
-    # forward, logits, state, and loader methods; retain AFD's aligned-cache scope.
+    # forward, logits, state, and loader methods.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation for the replacement shell.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -396,13 +393,6 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
         self.model_config = vllm_config.model_config
 
         scheduler_config = vllm_config.scheduler_config
-        # ### PATCH START: retain AFD's qualified aligned-cache scope.
-        cache_config = vllm_config.cache_config
-        if cache_config.mamba_cache_mode == "all":
-            raise NotImplementedError(
-                "AFD Qwen3.5/3.6 requires --mamba-cache-mode=align",
-            )
-        # ### PATCH END: retain AFD's qualified aligned-cache scope.
         self.quant_config = vllm_config.quant_config
 
         # ### PATCH START: initialize the role-aware shell without native allocation.
@@ -451,8 +441,8 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
     # Patch functionality: retain native tower staging but construct the AFD
     # language model. Forward and multimodal interfaces stay native.
     # Signature: matches upstream.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_5.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         # ### PATCH START: enforce AFD's supported Qwen GPU configuration.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -486,10 +476,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.video_pruning_rate = self.multimodal_config.video_pruning_rate
+        self._init_video_pruning(multimodal_config)
         self._tokenizer = native.cached_tokenizer_from_config(vllm_config.model_config)
 
         # Attributes needed by EVS-related functions inherited from Qwen3-VL.
@@ -521,6 +508,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
                 prefix=native.maybe_prefix(prefix, "language_model"),
             )
         # ### PATCH END
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )

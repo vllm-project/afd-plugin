@@ -11,7 +11,7 @@ hidden states between the Attention and FFN roles through the AFD connector.
 from collections.abc import Iterable
 from copy import copy
 from functools import partial
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 
 import torch
 import torch.nn as nn
@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import deepseek_v2 as native
 
+from afd_plugin.compat.vllm import is_ascend_vllm_version
 from afd_plugin.config import (
     CAMP2P_CONNECTOR,
     DEEPEP_M2N_CONNECTORS,
@@ -56,6 +57,28 @@ _DeepseekAdapterConfig: TypeAlias = (
 )
 
 ROUTED_STAGE = "mlp"
+
+
+class _RoutedScaleKwargs(TypedDict, total=False):
+    apply_routed_scale_to_output: bool
+    routed_scale_mode: "fused_moe.RoutedScaleMode"
+
+
+def _routed_scale_kwargs(config: _DeepseekAdapterConfig) -> _RoutedScaleKwargs:
+    """Keep DeepseekV2DecoderLayer's scale placement on the role doing routing."""
+    aiter = native.rocm_aiter_ops.is_fused_moe_enabled()
+    if is_ascend_vllm_version():
+        return {"apply_routed_scale_to_output": not aiter}
+    if aiter:
+        mode = fused_moe.RoutedScaleMode.ROUTER
+    elif config.model_type == "deepseek" or not (
+        getattr(config, "qk_nope_head_dim", 0) or getattr(config, "qk_rope_head_dim", 0)
+    ):
+        mode = fused_moe.RoutedScaleMode.OUTPUT
+    else:
+        # Only the non-MHA decoder compensates for routed scaling in FP16.
+        mode = fused_moe.RoutedScaleMode.OUTPUT_FP16_GUARD
+    return {"routed_scale_mode": mode}
 
 
 def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
@@ -110,8 +133,9 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
     # Signature: AFD-owned; takes vllm_config for the factory, adds
     # compute_gate_on_attention and sends_routes, and omits quant_config
     # because no local expert kernel is constructed.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(
         self,
         *,
@@ -196,12 +220,13 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
             ),
             shared_expert_prefix=f"{prefix}.shared_experts",
             router_logits_dtype=self.router_dtype,
+            **(_routed_scale_kwargs(config) if sends_routes else {}),
         )
         # ### PATCH END: construct a remote-experts native MoE shell.
 
     # Patch reason: an Ascend graph dropped CAMP2P sends through the native view (#643).
     # Patch functionality: pass the original 2-D activation to CAMP2P.
-    # Signature: matches vLLM v0.34.0 DeepseekV2MoE.forward (62d4bc3c).
+    # Signature: matches DeepseekV2MoE.forward on GPU and Ascend.
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -222,8 +247,9 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     # Patch reason: native DeepSeek constructs both Attention and FFN modules.
     # Patch functionality: construct only the modules owned by the active AFD role.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -269,12 +295,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             and layer_idx >= config.first_k_dense_replace
             and layer_idx % moe_layer_freq == 0
         )
-        # TODO(wentao): enable SP MoE with PP after the PP boundary logic can safely
-        # send/receive sequence-parallel hidden_states across stages.
         self.use_sequence_parallel_moe = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-            and is_moe_layer
+            parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
 
         # ### PATCH START: construct only the stage owned by this AFD role.
@@ -370,16 +392,13 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                     parallel_config=parallel_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.mlp",
-                    # aiter applies routed_scaling_factor internally
-                    apply_routed_scale_to_output=(
-                        not native.rocm_aiter_ops.is_fused_moe_enabled()
-                    ),
+                    **_routed_scale_kwargs(moe_config),
                 )
                 if self.compute_gate_on_attention:
                     # Keep the gate weights loadable, but with the runner's
                     # gate cleared it consumes the Attention-side router
                     # logits instead of computing its own (gate is None means
-                    # external routing in the v0.32 runner contract).
+                    # external routing in the native runner contract).
                     self.mlp.experts.gate = None
             else:
                 self.mlp = native.DeepseekV2MLP(
@@ -455,8 +474,9 @@ class AFDDeepseekV2Model(
     # Patch reason: native DeepSeek always creates native Decoder layers.
     # Patch functionality: create role-aware AFD layers without full allocation.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation and avoid native allocation.
         afd_config = parse_afd_config(vllm_config, validate=False)
@@ -536,12 +556,18 @@ class AFDDeepseekV2Model(
             self.norm = native.RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = native.PPMissingLayer()
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
+        # ### PATCH START: unsharded PP tensors on both pins.
+        # AFD rejects SP MoE above. Ascend's factory lacks sequence_parallel.
         self.make_empty_intermediate_tensors = (
             native.make_empty_intermediate_tensors_factory(
                 ["hidden_states", "residual"],
                 self.hidden_size,
             )
         )
+        # ### PATCH END: unsharded PP tensors on both pins.
         self.aux_hidden_state_layers = tuple[int, ...]()
 
         # Needed by load_weights
@@ -586,12 +612,21 @@ class AFDDeepseekV2ForCausalLM(
 
     model_cls = AFDDeepseekV2Model
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    # Patch reason: the native model has no role-specific weight ownership.
+    # Patch functionality: retain the AFD role before native construction.
+    # Signature: matches upstream.
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        # ### PATCH START: record role for checkpoint loading.
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
+        # ### PATCH END: record role for checkpoint loading.
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+    # Patch reason: native loading assumes all layers are local.
+    # Patch functionality: leave the peer's weights out of the native loader.
+    # Signature: matches upstream.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # ### PATCH START: filter the checkpoint stream by role.
         return super().load_weights(
             filter_role_weights(
                 weights,
@@ -605,6 +640,7 @@ class AFDDeepseekV2ForCausalLM(
                 ),
             )
         )
+        # ### PATCH END: filter the checkpoint stream by role.
 
 
 def _validate_routed_experts_config(
@@ -635,7 +671,7 @@ def _build_deepseek_v2_sparse_block(
         parallel_config=vllm_config.parallel_config,
         quant_config=vllm_config.quant_config,
         prefix=prefix,
-        apply_routed_scale_to_output=(not native.rocm_aiter_ops.is_fused_moe_enabled()),
+        **_routed_scale_kwargs(moe_config),
     )
 
 

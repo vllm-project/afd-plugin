@@ -40,7 +40,7 @@ def _vllm_config(*, layer_count: int = 2):
         hc_sinkhorn_iters=3,
         hidden_size=8,
         index_topk=4,
-        # vLLM 0.34 reads the hash-MoE layer count off the layer schedule;
+        # vLLM reads the hash-MoE layer count off the layer schedule;
         # transformers' DeepseekV4Config has no num_hash_layers field.
         mlp_layer_types=["hash_moe"],
         num_hidden_layers=layer_count,
@@ -322,8 +322,10 @@ def test_v4_attention_model_mtp_buffer_matches_draft_method(
     monkeypatch, construction_env, method, expected_shape
 ):
     vllm_config = _vllm_config()
-    # vLLM reports both methods through use_eagle().
     vllm_config.speculative_config = SimpleNamespace(
+        uses_target_hidden_states=True,
+        uses_aux_hidden_states=method == "dspark",
+        # Ascend still imports the older vLLM spec_decode helper.
         use_eagle=lambda: True,
         uses_draft_model=lambda: False,
         use_dspark=lambda: method == "dspark",

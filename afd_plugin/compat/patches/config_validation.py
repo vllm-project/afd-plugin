@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Config normalization shim for AFD-owned runtime behavior.
 
-vLLM 0.34.0 validates native microbatching by requiring a supported all2all
+vLLM validates dispatch/combine microbatching against a supported all2all
 backend. AFD ubatching uses plugin connectors instead, so this patch only
 relaxes that assertion for configs with active ``additional_config["afd"]``.
 It also replaces the platform's default worker with the role-specific AFD
@@ -17,12 +17,14 @@ from typing import TYPE_CHECKING, Any
 
 import vllm.config.vllm as config_module
 import vllm.engine.arg_utils as arg_utils_module
+from vllm.platforms import current_platform
 
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.validation import (
+    MRV2_NUM_UBATCHES,
     afd_worker_qualname_for_platform_default,
     is_v41_mega_attention,
 )
@@ -35,18 +37,18 @@ if TYPE_CHECKING:
 _ORIGINAL_CREATE_ENGINE_CONFIG_ATTR = "_afd_plugin_original_create_engine_config"
 _ORIGINAL_VLLM_CONFIG_POST_INIT_ATTR = "_afd_plugin_original_vllm_config_post_init"
 _AFD_TEMP_BACKEND = "deepep_low_latency"
+_AFD_CUDA_DEFAULT_BACKEND = "allgather_reducescatter"
 _original_create_engine_config: Callable[..., Any] | None = None
 _original_vllm_config_post_init: Callable[..., Any] | None = None
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: CUDA fc6955592016cc3ab267446c9613936ef35e7823 and
+# Ascend v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca,
 # vllm/engine/arg_utils.py::EngineArgs.create_engine_config.
-# Patch reason: vLLM validates native ubatching against DeepEP backends and
-# selects a generic worker before AFD can bind its NPU child lifecycle.
-# Patch functionality: install the Ascend config shim before validation, use a
-# temporary backend only for AFD GPU validation, select the role worker when
-# worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
-# EngineCore hooks after the full config exists.
+# Patch reason: CUDA auto can select an NVLink all2all incompatible with
+# connector-owned expert dispatch. The platform also selects a generic worker.
+# Patch functionality: preserve the AFD CUDA default before ParallelConfig
+# resolves auto, select the role worker, and install Ascend lifecycle hooks.
 # Removal plan: remove when vLLM supports connector-owned ubatching and
 # role-aware worker and child-process setup.
 # Expansion exception: upstream create_engine_config is a large config builder;
@@ -63,34 +65,24 @@ def create_engine_config(
     # ### PATCH START: AFD config preflight
     worker_cls_was_auto = _uses_auto_worker_value(self.worker_cls)
     is_afd_npu = _apply_afd_npu_config_patches(self)
-    needs_engine_args_bypass = not is_afd_npu and _should_relax_engine_args_backend(
-        self
+    resolve_afd_backend = (
+        current_platform.device_type == "cuda"
+        and self.all2all_backend == "auto"
+        and parse_optional_afd_config(self.additional_config) is not None
     )
     # ### PATCH END: AFD config preflight
-    if not needs_engine_args_bypass:
-        config = _original_create_engine_config(
-            self,
-            usage_context,
-            headless,
-        )
-    else:
-        # ### PATCH START: AFD ubatching all2all backend validation
-        # vLLM validates native ubatching against DeepEP backends. AFD ubatching
-        # uses plugin connectors, so temporarily present a supported backend while
-        # upstream builds and validates VllmConfig on GPU. Ascend scopes this
-        # bypass inside __post_init__ to retain its native SP derivation.
-        original_backend = self.all2all_backend
-        self.all2all_backend = _AFD_TEMP_BACKEND
+    if resolve_afd_backend:
+        # ### PATCH START: AFD CUDA default all2all backend
+        # Resolve the default even without DBO. The M2N FFN handshake checks
+        # the concrete backend. VllmConfig validates it for DBO.
+        self.all2all_backend = _AFD_CUDA_DEFAULT_BACKEND
         try:
-            config = _original_create_engine_config(
-                self,
-                usage_context,
-                headless,
-            )
+            config = _original_create_engine_config(self, usage_context, headless)
         finally:
-            self.all2all_backend = original_backend
-        config.parallel_config.all2all_backend = original_backend
-        # ### PATCH END: AFD ubatching all2all backend validation
+            self.all2all_backend = "auto"
+        # ### PATCH END: AFD CUDA default all2all backend
+    else:
+        config = _original_create_engine_config(self, usage_context, headless)
 
     # ### PATCH START: AFD post-config setup
     if worker_cls_was_auto:
@@ -103,8 +95,6 @@ def create_engine_config(
     # Ascend platform initialization wraps EngineCoreProc.run_engine_core after
     # general plugins load. Finalize AFD Attention scheduling and the early
     # child config binding before vLLM captures the subprocess target.
-    from vllm.platforms import current_platform
-
     if current_platform.device_type == "npu":
         from afd_plugin.compat.npu import (
             apply_afd_ascend_engine_core_config_patch_if_needed,
@@ -117,12 +107,14 @@ def create_engine_config(
     return config
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: CUDA fc6955592016cc3ab267446c9613936ef35e7823 and
+# Ascend v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca,
 # vllm/config/vllm.py::VllmConfig.__post_init__.
-# Patch reason: EngineCore handshakes explicitly rerun VllmConfig.__post_init__
-# after the config's actual AFD all2all backend has been restored.
-# Patch functionality: temporarily presents a validation-safe backend during
-# explicit AFD ubatching revalidation, then restores the actual backend.
+# Patch reason: native dispatch/combine DBO validation runs both during config
+# construction and during the EngineCore handshake. AFD owns expert dispatch.
+# Patch functionality: select two CUDA workspaces for AFD microbatches,
+# reject all-reduce overlap, and expose a supported backend during validation.
+# Remove the workspace normalization when Worker also uses use_ubatching.
 # NPU platform normalization sees the real backend, including cached Ascend
 # config revalidation, so SP graph filtering cannot observe temporary DeepEP.
 # Install Ascend patches before fresh child-process validation, even in eager mode.
@@ -138,6 +130,17 @@ def __post_init__(self):
     """Verify configs are valid & consistent with each other."""
 
     assert _original_vllm_config_post_init is not None
+    # ### PATCH START: native CUDA workspace ownership for both AFD stages
+    # Worker allocates per-stage scratch only for enable_dbo. The graph
+    # manager also splits batches when only --ubatch-size 2 was requested.
+    if (
+        current_platform.device_type == "cuda"
+        and self.parallel_config.ubatch_size == MRV2_NUM_UBATCHES
+        and parse_optional_afd_config(self) is not None
+    ):
+        self.parallel_config.enable_dbo = True
+    # ### PATCH END: native CUDA workspace ownership for both AFD stages
+
     # ### PATCH START: AFD child-process Ascend config ordering
     is_afd_npu = _apply_afd_npu_config_patches(self)
     # ### PATCH END: AFD child-process Ascend config ordering
@@ -197,7 +200,7 @@ def _validate_backend(self, is_afd_npu):
     if not _should_relax_vllm_config_backend(self):
         return _original_vllm_config_post_init(self)
 
-    # ### PATCH START: AFD repeated ubatching backend validation
+    # ### PATCH START: AFD ubatching backend validation
     parallel_config = self.parallel_config
     original_backend = parallel_config.all2all_backend
     if is_afd_npu:
@@ -215,15 +218,17 @@ def _validate_backend(self, is_afd_npu):
         parallel_config.all2all_backend = original_backend
         if is_afd_npu:
             del self._afd_all2all_validation
-    # ### PATCH END: AFD repeated ubatching backend validation
+        elif current_platform.device_type == "cuda":
+            # The native validation copies the temporary backend to the EP
+            # draft. Both configs share one communicator, including on retry.
+            self._sync_draft_all2all_backend()
+    # ### PATCH END: AFD ubatching backend validation
     return result
 
 
 def _apply_afd_npu_config_patches(config: EngineArgs | VllmConfig) -> bool:
     if parse_optional_afd_config(config.additional_config) is None:
         return False
-
-    from vllm.platforms import current_platform
 
     if current_platform.device_type != "npu":
         return False
@@ -243,8 +248,6 @@ def _select_afd_worker_for_auto(vllm_config: VllmConfig) -> None:
     if afd_config is None:
         return
 
-    from vllm.platforms import current_platform
-
     platform_worker_qualname = vllm_config.parallel_config.worker_cls
     if not isinstance(platform_worker_qualname, str):
         raise ValueError(
@@ -259,23 +262,6 @@ def _select_afd_worker_for_auto(vllm_config: VllmConfig) -> None:
     )
 
 
-def _should_relax_engine_args_backend(engine_args: EngineArgs) -> bool:
-    if not _is_target_vllm_compatible():
-        return False
-    afd_config = parse_optional_afd_config(engine_args.additional_config)
-    if afd_config is None:
-        return False
-    if not engine_args.enable_dbo and engine_args.ubatch_size <= 1:
-        return False
-
-    backend = engine_args.all2all_backend
-    return backend not in {
-        "deepep_low_latency",
-        "deepep_high_throughput",
-        "nixl_ep",
-    }
-
-
 def _should_relax_vllm_config_backend(vllm_config: VllmConfig) -> bool:
     if not _is_target_vllm_compatible():
         return False
@@ -287,6 +273,15 @@ def _should_relax_vllm_config_backend(vllm_config: VllmConfig) -> bool:
         return False
 
     backend = parallel_config.all2all_backend
+    if current_platform.device_type == "cuda":
+        # AFD hands off at expert dispatch and combine. All-reduce overlap
+        # instead shares one workspace and runs split batches eagerly.
+        if parallel_config.dbo_schedule == "all-reduce-overlap":
+            raise ValueError(
+                "AFD CUDA DBO requires --dbo-schedule dispatch-combine-overlap"
+            )
+        if backend == "mooncake_ep":
+            return False
     return backend not in {
         "deepep_low_latency",
         "deepep_high_throughput",

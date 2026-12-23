@@ -190,6 +190,9 @@ DEFAULT_TIMEOUT_S = 120
 CONTROL_SENDER_ATTN_RANK = 0
 # Lanes = in-flight micro-batches (DBO uses two).
 MAX_LANES = 2
+# Highest CUDA stream priority so Attention-side dispatch preparation does not
+# queue behind full-GPU Mixer/Shared kernels on the compute stream.
+ATTENTION_LANE_STREAM_PRIORITY = -1
 
 
 @dataclass(frozen=True)
@@ -313,6 +316,19 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
 # it in the handshake (the FFN does not know the Attention TP size). The lane
 # count is derived on both roles and must match, so Attention and FFN must
 # share the DBO setting.
+def resolve_expert_hidden_size(text_config: Any) -> int:
+    """Return the activation width exchanged with routed experts.
+
+    Latent-MoE models (such as Mistral 5) project tokens into a narrower latent
+    space before routed experts, so the transport sizes its buffers to
+    ``moe_latent_size`` when set and falls back to ``hidden_size``.
+    """
+    latent_size = getattr(text_config, "moe_latent_size", None)
+    if latent_size is not None:
+        return int(latent_size)
+    return int(text_config.hidden_size)
+
+
 def resolve_capacity_tokens_per_rank(
     config: DeepEPM2NConfig, vllm_config: VllmConfig
 ) -> int:
@@ -922,9 +938,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     the connector issues that
     lane's dispatch and combine. Lane work joins the caller's stream only
     where results are consumed (``recv_ffn_output``, ``run_experts``,
-    ``synchronize_lanes``), so two lanes can overlap communication with
-    compute (DBO order ``D0 D1 C0 C1``). With one lane everything runs on the
-    caller's stream, which avoids the fork/join cost in eager mode.
+    ``synchronize_lanes``), so communication can overlap with local compute
+    (DBO order ``D0 D1 C0 C1``, shared experts, or Mistral 5's Shortcut
+    Attention/MoE overlap without DBO). Attention always creates a dedicated
+    lane stream; single-lane FFN runs on the caller's stream to avoid fork/join
+    cost.
 
     CUDA graphs: capture with ``is_graph_capturing``/``is_graph_replaying``
     payloads (no host sync, fixed worst-case shapes) after one warm-up step at
@@ -961,7 +979,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             raise TypeError("DeepEPM2NAFDConnector expects DeepEPM2NConfig extra info")
         self.config = self.extra_info
         text_config = vllm_config.model_config.hf_text_config
-        self.hidden_size: int = text_config.hidden_size
+        self.hidden_size: int = resolve_expert_hidden_size(text_config)
         # vLLM resolves the HF field's spellings (Gemma 4: top_k_experts).
         self.top_k: int = vllm_config.model_config.get_num_experts_per_tok()
         self.dtype: torch.dtype = vllm_config.model_config.dtype
@@ -1045,6 +1063,13 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Expert passes gated and combines skipped in the current capture.
         self._handoff_edges = 0
         self._handoff_skipped = 0
+        # Attention-side dispatch SM handoff: while capturing in one NVLink
+        # domain, gate caller compute on dispatch_impl launch-started so large
+        # Mixer/Shared GEMMs do not starve the cooperative dispatch kernel.
+        self._dispatch_sm_handoff = False
+        self._dispatch_handoff_gate: torch.Tensor | None = None
+        self._dispatch_handoff_edges = 0
+        self._dispatch_handoff_skipped = 0
         self._op_id = next(_CONNECTOR_IDS)
         self._initialized = False
         self.control_plane: DeepEPM2NAFDControlPlane = DeepEPM2NAFDControlPlane(self)
@@ -1189,13 +1214,25 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         try:
             self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
-            # One lane runs on the caller's stream: no fork/join cost.
-            if self.num_lanes > 1:
+            # Attention always uses a dedicated lane stream so single-lane
+            # models that overlap remote routed experts with local Attention or
+            # shared compute (e.g. Mistral 5 Shortcut MoE) do not serialize
+            # dispatch/combine on the compute stream. Single-lane FFN keeps
+            # running on the caller's stream to avoid fork/join cost.
+            if self.num_lanes > 1 or not self.is_ffn:
+                stream_kwargs = (
+                    {"priority": ATTENTION_LANE_STREAM_PRIORITY}
+                    if not self.is_ffn
+                    else {}
+                )
                 self.lane_streams = [
-                    torch.cuda.Stream(self.device) for _ in range(self.num_lanes)
+                    torch.cuda.Stream(self.device, **stream_kwargs)
+                    for _ in range(self.num_lanes)
                 ]
             if self.is_ffn:
                 self._init_combine_sm_handoff()
+            else:
+                self._init_dispatch_sm_handoff()
             self._precompile_dispatch_kernels()
         except Exception:
             self.close()
@@ -1283,6 +1320,10 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._combine_sm_handoff = False
         self._handoff_gate = None
         self._pending_combine = None
+        self._dispatch_sm_handoff = False
+        self._dispatch_handoff_gate = None
+        self._dispatch_handoff_edges = 0
+        self._dispatch_handoff_skipped = 0
         self._initialized = False
 
     @property
@@ -1385,6 +1426,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 read_host_counts=plan.do_cpu_sync,
             )
         _keep_alive_on(lane_stream, hidden_states, topk_ids, topk_weights)
+        if self._dispatch_handoff_capturing():
+            self._gate_caller_on_dispatch(lane)
 
     def combine_attention(self, out: torch.Tensor, stage_idx: int) -> None:
         """Eager body of the combine custom op: lane combine, then copy to out."""
@@ -1547,6 +1590,64 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._lane_done.clear()
         self._reset_step_fork()
         self._end_handoff_step()
+
+    # ==============================
+    # Attention dispatch SM handoff
+    # ==============================
+
+    @property
+    def dispatch_sm_handoff(self) -> bool:
+        """Whether captured Attention steps hand SMs to dispatch before local
+        compute starts (single NVLink domain)."""
+        return self._dispatch_sm_handoff
+
+    def _init_dispatch_sm_handoff(self) -> None:
+        """Attention init: enable dispatch launch-started handoff where it
+        applies (one NVLink domain, transport exposes ``comm_stream``)."""
+        if not isinstance(self._lanes(0), CombineStreamLane):
+            return
+        scaleout_ranks, _ = self._lanes(0).logical_domain
+        if scaleout_ranks != 1:
+            return
+        # Allocated outside any capture (see capture_edges).
+        self._dispatch_handoff_gate = torch.zeros(
+            (1,), dtype=torch.int32, device=self.device
+        )
+        self._dispatch_sm_handoff = True
+        logger.info("DeepEP M2N Attention dispatch SM handoff is on for captured steps")
+
+    def _dispatch_handoff_capturing(self) -> bool:
+        return self._dispatch_sm_handoff and torch.cuda.is_current_stream_capturing()
+
+    def _gate_caller_on_dispatch(self, lane: M2NLane[Any]) -> None:
+        """Start subsequent compute on the caller stream only once every block
+        of the cooperative ``dispatch_impl`` kernel has begun running.
+
+        Without this edge, a full-GPU Mixer/Shared GEMM on the caller stream
+        can occupy almost every SM before ``dispatch_impl`` launches on
+        ``comm_stream``, starving the cooperative dispatch until that GEMM
+        drains.
+        """
+        node = None
+        if isinstance(lane, CombineStreamLane):
+            expected_grid = self.config.num_sms or None
+            node = capture_edges.launched_kernel(lane.comm_stream, grid_x=expected_grid)
+        if node is None:
+            self._dispatch_handoff_skipped += 1
+            logger.warning_once(
+                "DeepEP M2N Attention dispatch SM handoff: dispatch did not "
+                "capture as a single kernel on the lane's communication "
+                "stream; local compute starts without waiting for it"
+            )
+            return
+        assert self._dispatch_handoff_gate is not None
+        current = torch.cuda.current_stream(self.device)
+        capture_edges.gate_on_launch_started(current, node, self._dispatch_handoff_gate)
+        self._dispatch_handoff_edges += 1
+        logger.info_once(
+            "DeepEP M2N Attention dispatch SM handoff: gating captured local "
+            "compute on dispatch launch-started"
+        )
 
     # ==============================
     # FFN combine SM handoff (combine_sm_handoff)

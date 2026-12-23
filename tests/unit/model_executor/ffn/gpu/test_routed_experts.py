@@ -789,6 +789,8 @@ def _moe_config(*, deepep_v2=False, batched=False, moe_backend="auto"):
     config.moe_parallel_config = SimpleNamespace(
         use_deepep_ll_kernels=batched,
         use_nixl_ep_kernels=False,
+        use_mooncake_ep_kernels=False,
+        use_alltoall_batched_kernels=False,
         use_deepep_v2_kernels=deepep_v2,
     )
     return config

@@ -1,4 +1,4 @@
-# Keep VLLM_BASE_TAG aligned with the shared pin in
+# Keep VLLM_BASE_TAG aligned with the CUDA pin in
 # afd_plugin/compat/vllm.py::TARGET_VLLM_VERSION. This image builds the CUDA backend.
 #
 # The base image already ships vLLM and its CUDA runtime stack (torch,
@@ -6,7 +6,7 @@
 # plugin, its dev/E2E tools, and afdEP-comm (the `afdep` extra, the
 # DeepEPM2NAFDConnector transport) on top.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai
-ARG VLLM_BASE_TAG=v0.34.0
+ARG VLLM_BASE_TAG=nightly-fc6955592016cc3ab267446c9613936ef35e7823
 
 # deps stage: everything except the real project sources, so most PRs can
 # cache-hit on the heavy dependency layer.
@@ -45,13 +45,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # the heavy base image for every source-only change.
 # afdEP-comm is pinned by git commit in uv.lock (git is installed above); it
 # JIT-compiles its kernels at runtime, so nothing is built here.
-RUN uv export --locked --group dev --group e2e-tests --extra afdep --no-emit-project -o /tmp/requirements-ci.txt \
-    && uv pip install --system -r /tmp/requirements-ci.txt \
+# lm-eval also depends on torch. Keep the image's CUDA-specific torch and
+# NCCL pins instead of replacing them with the default PyPI build.
+RUN uv export --locked --group dev --group e2e-tests --extra afdep \
+        --prune torch --no-emit-project -o /tmp/requirements-ci.txt \
+    && uv pip install --system --no-deps -r /tmp/requirements-ci.txt \
     && uv pip install --system -e .
 
 RUN python -c "import torch; from importlib.metadata import version; \
     print('vLLM:', version('vllm'), 'PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda); \
-    assert version('vllm') == '0.34.0', 'CI requires vLLM 0.34.0'; \
+    assert version('vllm') == '0.36.0rc1.dev564+gfc6955592', 'Unexpected vLLM snapshot'; \
+    assert torch.__version__.split('+')[0] == '2.14.0' and torch.version.cuda, 'Unexpected PyTorch build'; \
     import afdep.deepep; print('afdep-comm:', version('afdep-comm')); \
     from importlib.util import find_spec; \
     assert find_spec('vllm.third_party.deep_gemm'), 'DeepEP M2N needs the DeepGEMM bundled in vLLM'"

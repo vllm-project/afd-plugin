@@ -84,7 +84,11 @@ def registration(monkeypatch, request):
         module = ModuleType(name)
         vars(module).update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
-    installed_version = "0.34.0"
+    installed_version = (
+        compat.ASCEND_VLLM_VERSION
+        if request.param == "npu"
+        else compat.TARGET_VLLM_VERSION
+    )
     monkeypatch.setattr(compat, "get_installed_vllm_version", lambda: installed_version)
     find_spec = importlib.util.find_spec
     monkeypatch.setattr(
@@ -138,6 +142,16 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDGemma4RoutedExperts": (
             "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
         ),
+        "AFDMistral5ForCausalLM": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5ForCausalLM"
+        ),
+        "AFDMistral5ForConditionalGeneration": (
+            "afd_plugin.model_executor.models.mistral5:"
+            "AFDMistral5ForConditionalGeneration"
+        ),
+        "AFDMistral5RoutedExperts": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5RoutedExperts"
+        ),
         "AFDQwen3MoeForCausalLM": (
             "afd_plugin.model_executor.models.qwen3_moe:AFDQwen3MoeForCausalLM"
         ),
@@ -176,7 +190,7 @@ def test_register_publishes_a5_vendor_before_runtime_setup(
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/native/vendor")
     observed = []
 
-    def check_version(*, strict):
+    def check_version(*, strict, device_type):
         observed.append(
             (
                 os.environ.get("AFD_CUST_OPAPI_LIB_PATH"),

@@ -14,7 +14,7 @@ AFD_CONNECTOR=${AFD_CONNECTOR:-P2pNcclAFDConnector}
 LAYOUT=${LAYOUT:-2A0F,2A0F,0A2F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/Qwen3.5-122B-A10B-FP8}
 MODE=graph CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-32}   # ascending
-SERVE_ARGS=(--dtype bfloat16 --language-model-only --max-model-len 114688 --mamba-cache-mode align
+SERVE_ARGS=(--dtype bfloat16 --language-model-only --max-model-len 114688 --enable-prefix-caching
             --all2all-backend allgather_reducescatter --seed 0 --max-num-seqs 32 --max-num-batched-tokens 8192)
 
 source "${AFD_RECIPE_LIB:-$(dirname "${BASH_SOURCE[0]}")/../../../common/afd_colocation.sh}"

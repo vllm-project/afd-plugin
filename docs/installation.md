@@ -1,6 +1,6 @@
 # Installation
 
-Requires Python **3.11-3.13** and [uv](https://docs.astral.sh/uv/).
+Requires Python **3.11-3.14** and [uv](https://docs.astral.sh/uv/).
 
 ## Source setup
 
@@ -19,10 +19,32 @@ For Linux / CUDA-capable environments only; Ascend users should skip this
 command:
 
 ```bash
-uv sync --group dev --extra vllm
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev564+gfc6955592 uv sync --locked --group dev --extra vllm
 ```
 
-The optional GPU extra pins `vllm==0.34.0`.
+The GPU extra targets [vLLM main at `fc6955592016cc3ab267446c9613936ef35e7823`](https://github.com/vllm-project/vllm/commit/fc6955592016cc3ab267446c9613936ef35e7823)
+(`0.36.0rc1.dev564+gfc6955592`). This development snapshot includes upstream
+Mistral 5. The plugin has no Mistral 5 role split. GPU validation is pending.
+See the [runtime matrix](support.md#tested-runtime-matrix) for earlier results.
+
+The Git dependency builds vLLM from source. The version override is scoped
+to the locked Git revision because the uv checkout can lack release tags.
+Use a Linux CUDA build host with
+the [target build prerequisites](https://github.com/vllm-project/vllm/blob/fc6955592016cc3ab267446c9613936ef35e7823/docs/getting_started/installation/gpu.cuda.inc.md).
+The lockfile uses the CUDA requirements from that commit even when generated
+on a CPU host. A preinstalled image or wheel must come from the same commit.
+In that case install the plugin with `uv pip install --no-deps -e .` in that
+environment to preserve its native runtime.
+
+CI uses `vllm/vllm-openai:nightly-fc6955592016cc3ab267446c9613936ef35e7823`.
+The rolling `nightly` tag can move independently of the plugin. Check the
+image's `ai.vllm.build.commit` label and installed vLLM version before reuse.
+If the pinned tag expires, build the upstream `vllm-openai` target from a
+full clone at the same commit. Pass the local image name and tag as
+`VLLM_BASE_IMAGE` and `VLLM_BASE_TAG` to `docker/Dockerfile.ci`.
+The CI dependency export excludes PyTorch's dependency tree so the image
+retains its own CUDA and NCCL builds. Verify the loaded libraries separately
+for each build before qualifying GPU results.
 
 `DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm), or NIXL
 with AFD mode for its `nixl_afd` transport (NIXL's `dev/nixl_afd` branch,
@@ -32,7 +54,7 @@ the connector guide for the steps). Block-FP8 FFNs use the DeepGEMM shipped
 in vLLM CUDA builds.
 
 ```bash
-uv sync --group dev --extra vllm --extra afdep
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev564+gfc6955592 uv sync --locked --group dev --extra vllm --extra afdep
 ```
 
 ## Ascend NPU installation
@@ -42,7 +64,7 @@ and firmware, then confirm device visibility with `npu-smi info`.
 
 | Component | Version |
 | --- | --- |
-| Python | Package range `3.11–3.13`; tested `3.12.13` |
+| Python | Tested `3.12.13` |
 | vLLM | `0.34.0`, commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` |
 | vLLM-Ascend | commit [`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20) |
 | Tested CANN / torch / torch-npu | `9.3.0` / `2.10.0+cpu` / `2.10.0.post7` |

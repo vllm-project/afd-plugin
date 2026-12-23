@@ -37,6 +37,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     plan_stage,
     precompile_buckets,
     resolve_capacity_tokens_per_rank,
+    resolve_expert_hidden_size,
     resolve_num_lanes,
     tokens_per_attention_rank,
     validate_handshake,
@@ -1986,3 +1987,182 @@ def test_stage_plan_preserves_tp_slices_buckets_and_sync_policy(
         assert plan.tokens_per_attn_rank == (9, 9)
     else:
         assert plan.tokens_per_attn_rank == tokens
+
+
+def test_resolve_expert_hidden_size_prefers_moe_latent_size():
+    """Latent-MoE models exchange moe_latent_size on the DeepEP M2N wire while
+    standard MoE models keep hidden_size.
+
+    Why: Mistral 5 projects 3072/5632 hidden states to 768/1536 latent vectors
+    before routed experts, so sizing wire buffers to hidden_size would reject
+    every latent dispatch tensor.
+    """
+    assert resolve_expert_hidden_size(SimpleNamespace(hidden_size=3072)) == 3072
+    assert (
+        resolve_expert_hidden_size(
+            SimpleNamespace(hidden_size=3072, moe_latent_size=None)
+        )
+        == 3072
+    )
+    assert (
+        resolve_expert_hidden_size(
+            SimpleNamespace(hidden_size=3072, moe_latent_size=768)
+        )
+        == 768
+    )
+
+
+def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
+    """Single-lane Attention dispatches on its dedicated lane stream and joins
+    before copying the combined output onto the caller stream.
+
+    Why: models that overlap remote routed experts with local Attention or
+    shared compute without DBO (such as Mistral 5 Shortcut MoE) need dispatch
+    and combine off the compute stream while still rejoining before each layer
+    finishes for CUDA graph capture.
+    """
+    log: list = []
+    main = _LoggedStream("main", log)
+    lane_stream = _LoggedStream("lane0", log)
+    active: list[str] = []
+
+    @contextlib.contextmanager
+    def stream_context(stream):
+        active.append(stream.name)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    class _AttnLane:
+        topk_idx_dtype = torch.int64
+
+        def source_dispatch(self, x, ids, weights, scale, *, bucket, read_host_counts):
+            del ids, weights, scale, bucket, read_host_counts
+            log.append(("dispatch", active[-1] if active else "main", tuple(x.shape)))
+
+        def source_collect(self):
+            log.append(("collect", active[-1] if active else "main"))
+            return torch.ones((2, 4), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: main)
+    monkeypatch.setattr(torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(
+        connector_module,
+        "_keep_alive_on",
+        lambda stream, *tensors: log.append(("keep_alive", stream.name)),
+    )
+
+    connector = _connector("attention", 0, M2NTopology(ffn_size=2, attn_size=2))
+    connector.device = torch.device("cpu")
+    connector._initialized = True
+    connector.num_lanes = 1
+    connector.lanes = [_AttnLane()]
+    connector.lane_streams = [lane_stream]
+    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
+
+    x = torch.zeros((2, 4), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    weights = torch.ones((2, 2), dtype=torch.float32)
+    out = torch.zeros((2, 4), dtype=torch.bfloat16)
+
+    connector.dispatch_attention(x, ids, weights, stage_idx=0)
+    connector.combine_attention(out, stage_idx=0)
+
+    assert log == [
+        ("wait_stream", "lane0", "main"),
+        ("dispatch", "lane0", (2, 4)),
+        ("keep_alive", "lane0"),
+        ("collect", "lane0"),
+        ("wait_stream", "main", "lane0"),
+        ("keep_alive", "main"),
+    ]
+    assert torch.equal(out, torch.ones((2, 4), dtype=torch.bfloat16))
+
+
+def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
+    """During capture in one NVLink domain, Attention gates subsequent caller
+    compute on the cooperative dispatch kernel's launch-started port, and skips
+    gating outside capture or across multiple NVLink domains.
+    """
+    from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
+
+    log: list = []
+    main = _LoggedStream("main", log)
+    lane_stream = _LoggedStream("lane0", log)
+    active: list[str] = []
+
+    @contextlib.contextmanager
+    def stream_context(stream):
+        active.append(stream.name)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    class _AttnCommLane:
+        topk_idx_dtype = torch.int64
+        comm_stream = "comm0"
+
+        def __init__(self, logical_domain=(1, 3)) -> None:
+            self.logical_domain = logical_domain
+
+        def source_dispatch(self, x, ids, weights, scale, *, bucket, read_host_counts):
+            del ids, weights, scale, bucket, read_host_counts
+            log.append(("dispatch", active[-1] if active else "main", tuple(x.shape)))
+
+        def source_collect(self):
+            log.append(("collect", active[-1] if active else "main"))
+            return torch.ones((2, 4), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: main)
+    monkeypatch.setattr(torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        m2n,
+        "_keep_alive_on",
+        lambda stream, *tensors: log.append(("keep_alive", stream.name)),
+    )
+    monkeypatch.setattr(
+        m2n.capture_edges,
+        "launched_kernel",
+        lambda stream, grid_x=None: f"node-{stream}-{grid_x}",
+    )
+    monkeypatch.setattr(
+        m2n.capture_edges,
+        "gate_on_launch_started",
+        lambda stream, node, gate: log.append(("dispatch_edge", stream.name, node)),
+    )
+
+    connector = _connector("attention", 0, M2NTopology(ffn_size=2, attn_size=1))
+    connector.device = torch.device("cpu")
+    connector._initialized = True
+    connector.num_lanes = 1
+    connector.lanes = [_AttnCommLane(logical_domain=(2, 3))]
+    connector.lane_streams = [lane_stream]
+    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
+    connector._init_dispatch_sm_handoff()
+    assert connector.dispatch_sm_handoff is False
+
+    connector.lanes = [_AttnCommLane(logical_domain=(1, 3))]
+    connector._init_dispatch_sm_handoff()
+    assert connector.dispatch_sm_handoff is True
+
+    x = torch.zeros((2, 4), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    weights = torch.ones((2, 2), dtype=torch.float32)
+    out = torch.zeros((2, 4), dtype=torch.bfloat16)
+
+    connector.dispatch_attention(x, ids, weights, stage_idx=0)
+    connector.combine_attention(out, stage_idx=0)
+
+    assert log == [
+        ("wait_stream", "lane0", "main"),
+        ("dispatch", "lane0", (2, 4)),
+        ("keep_alive", "lane0"),
+        ("dispatch_edge", "main", "node-comm0-None"),
+        ("collect", "lane0"),
+        ("wait_stream", "main", "lane0"),
+        ("keep_alive", "main"),
+    ]
+    assert torch.equal(out, torch.ones((2, 4), dtype=torch.bfloat16))

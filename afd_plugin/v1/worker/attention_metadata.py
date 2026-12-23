@@ -234,9 +234,12 @@ class AFDMetadataProviderMixin:
         existing_metadata: AFDForwardContextMetadata | None = (
             forward_context.additional_kwargs.get("afd_metadata")
         )
-        if existing_metadata is not None and _is_ubatch_child_afd_context(
-            forward_context,
-            existing_metadata,
+        # GPU children carry all native slices. A stage-local sidecar still
+        # covers just one stage, even when its context describes the full split.
+        if (
+            existing_metadata is not None
+            and existing_metadata.num_stages > 1
+            and len(existing_metadata.tokens_lens) == 1
         ):
             return
 
@@ -269,17 +272,6 @@ class AFDMetadataProviderMixin:
 def _resolve_world_ranks() -> tuple[int, int]:
     group = get_world_group()
     return int(group.rank), int(group.local_rank)
-
-
-def _is_ubatch_child_afd_context(
-    forward_context: ForwardContext,
-    afd_metadata: AFDForwardContextMetadata,
-) -> bool:
-    if forward_context.ubatch_slices is not None:
-        return False
-    if int(afd_metadata.num_stages or 1) <= 1:
-        return False
-    return len(afd_metadata.tokens_lens or []) == 1
 
 
 def _forward_context_num_tokens(

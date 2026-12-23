@@ -10,7 +10,8 @@ probe there and polls ``flush_ffn_service_evidence``. CUDA V4 also records a
 bounded set of successful live transactions, pairing native A input IDs with
 the actual first local Hash-layer F input IDs. Capture retains references
 without D2H.
-Shared vLLM target: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (0.34.0).
+CUDA vLLM target: fc6955592016cc3ab267446c9613936ef35e7823.
+Ascend vLLM target: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (0.34.0).
 Ascend target: 7dcdb690caf879a17ab07382880d5773f5202e20.
 Remove these wrappers when upstream exposes equivalent live Attention/FFN
 replay and microbatch counters.
@@ -56,7 +57,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import DPMetadata
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -322,7 +323,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
             log_execution_evidence(self.vllm_config)
 
     # Patch reason: observe native DBO and CUDA V4 hash slices in live execution.
-    # Signature/source: UBatchRunner.prepare, vLLM 62d4bc3c,
+    # Signature/source: UBatchRunner.prepare, vLLM fc695559 / 62d4bc3c,
     # vllm/v1/worker/gpu/ubatch_utils.py. The delegated preparation owns slicing
     # and DP alignment. Remove when upstream exposes equivalent live counters.
     def prepare(
@@ -367,7 +368,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_prepare_inputs)
     # Patch reason: transported IDs must match native request inputs, including
     # FULL replay. Observe the actual InputBatch before it enters the model.
-    # Signature/source: GPUModelRunner.prepare_inputs at vLLM 62d4bc3c.
+    # Signature/source: GPUModelRunner.prepare_inputs at vLLM fc695559 / 62d4bc3c.
     # Observation-only delegation; remove with the Hash input acceptance probe.
     def prepare_inputs(
         self,
@@ -388,7 +389,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_replay)
     # Patch reason: configured graph mode does not prove replay occurred.
     # Patch functionality: observe completed native FULL replay unchanged.
-    # Signature/source: ModelCudaGraphManager.run_fullgraph at vLLM 62d4bc3c,
+    # Signature/source: ModelCudaGraphManager.run_fullgraph at vLLM fc695559 / 62d4bc3c,
     # vllm/v1/worker/gpu/cudagraph_utils.py. Delegation is observation-only.
     def replay(
         self, desc: BatchExecutionDescriptor
@@ -403,7 +404,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_execute)
     # Patch reason: graph/DBO configuration alone can pass accuracy via eager.
     # Patch functionality: count completed live replay and nonempty microbatches.
-    # Signature/source: GPUModelRunner.execute_model at vLLM 62d4bc3c,
+    # Signature/source: GPUModelRunner.execute_model at vLLM fc695559 / 62d4bc3c,
     # vllm/v1/worker/gpu/model_runner.py. Delegation is observation-only.
     def execute(
         self,
@@ -415,7 +416,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
-    ) -> ModelRunnerOutput | IntermediateTensors | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # ### PATCH START: reset replay observation for this step.
         nonlocal attention_replayed, native_layout
         attention_replayed = False
