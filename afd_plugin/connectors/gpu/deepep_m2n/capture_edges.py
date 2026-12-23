@@ -106,19 +106,60 @@ def kernel_grid_x(node: Any) -> int | None:
     return int(params.gridDimX)
 
 
-def launched_kernel(stream: Any, grid_x: int | None = None) -> Any | None:
-    """The kernel node at ``stream``'s capture tail if it is the only node
-    there and (when ``grid_x`` is given) launched ``grid_x`` blocks along x;
-    otherwise ``None``."""
+def node_dependencies(node: Any) -> list[Any]:
+    """Direct predecessor nodes of ``node`` in its captured CUDA graph."""
+    rt = _runtime()
+    _deps, _edge_data, num_deps = _ok(
+        "cudaGraphNodeGetDependencies",
+        rt.cudaGraphNodeGetDependencies(node, 0),
+    )
+    if not num_deps:
+        return []
+    deps, _edge_data, num_deps = _ok(
+        "cudaGraphNodeGetDependencies",
+        rt.cudaGraphNodeGetDependencies(node, int(num_deps)),
+    )
+    return list(deps or [])[: int(num_deps)]
+
+
+def _matches_kernel_grid(node: Any, grid_x: int | None, min_grid_x: int) -> bool:
+    actual_grid_x = kernel_grid_x(node)
+    if actual_grid_x is None or actual_grid_x < min_grid_x:
+        return False
+    return grid_x is None or actual_grid_x == grid_x
+
+
+def launched_kernel(
+    stream: Any,
+    grid_x: int | None = None,
+    *,
+    min_grid_x: int = 1,
+    max_predecessor_hops: int = 0,
+) -> Any | None:
+    """The kernel node at ``stream``'s capture tail (or up to
+    ``max_predecessor_hops`` unique predecessors back) whose ``gridDim.x`` is
+    at least ``min_grid_x`` and, when given, equals ``grid_x``.
+
+    Multi-domain afdEP-comm appends a 1-block completion kernel after its
+    cooperative ``num_sms``-block dispatch kernel on ``comm_stream``; walking
+    one hop back with ``min_grid_x=2`` finds the cooperative dispatch kernel
+    instead of gating downstream compute on its completion.
+    """
     tail = capture_tail(stream)
     if len(tail) != 1:
         return None
-    actual_grid_x = kernel_grid_x(tail[0])
-    if actual_grid_x is None or actual_grid_x <= 0:
-        return None
-    if grid_x is not None and actual_grid_x != grid_x:
-        return None
-    return tail[0]
+    node = tail[0]
+    if _matches_kernel_grid(node, grid_x, min_grid_x):
+        return node
+    for _ in range(max_predecessor_hops):
+        deps = node_dependencies(node)
+        matches = [dep for dep in deps if _matches_kernel_grid(dep, grid_x, min_grid_x)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(deps) != 1:
+            return None
+        node = deps[0]
+    return None
 
 
 def _edge_data(from_port: int) -> Any:
@@ -196,6 +237,7 @@ __all__ = [
     "gate_on_launch_started",
     "kernel_grid_x",
     "launched_kernel",
+    "node_dependencies",
     "stream_handle",
     "tail_edge_ports",
 ]

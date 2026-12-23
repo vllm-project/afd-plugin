@@ -1063,9 +1063,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Expert passes gated and combines skipped in the current capture.
         self._handoff_edges = 0
         self._handoff_skipped = 0
-        # Attention-side dispatch SM handoff: while capturing in one NVLink
-        # domain, gate caller compute on dispatch_impl launch-started so large
-        # Mixer/Shared GEMMs do not starve the cooperative dispatch kernel.
+        # Attention-side dispatch SM handoff: while capturing, gate caller
+        # compute on the cooperative dispatch kernel's launch-started port so
+        # large Mixer/Shared GEMMs do not starve dispatch.
         self._dispatch_sm_handoff = False
         self._dispatch_handoff_gate: torch.Tensor | None = None
         self._dispatch_handoff_edges = 0
@@ -1598,16 +1598,18 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     @property
     def dispatch_sm_handoff(self) -> bool:
         """Whether captured Attention steps hand SMs to dispatch before local
-        compute starts (single NVLink domain)."""
+        compute starts."""
         return self._dispatch_sm_handoff
 
     def _init_dispatch_sm_handoff(self) -> None:
-        """Attention init: enable dispatch launch-started handoff where it
-        applies (one NVLink domain, transport exposes ``comm_stream``)."""
+        """Attention init: enable dispatch launch-started handoff when the
+        transport exposes ``comm_stream``.
+
+        Works in both single-domain (one cooperative dispatch kernel at the
+        capture tail) and multi-domain deployments (where afdEP-comm appends
+        a 1-block completion kernel after the cooperative dispatch kernel).
+        """
         if not isinstance(self._lanes(0), CombineStreamLane):
-            return
-        scaleout_ranks, _ = self._lanes(0).logical_domain
-        if scaleout_ranks != 1:
             return
         # Allocated outside any capture (see capture_edges).
         self._dispatch_handoff_gate = torch.zeros(
@@ -1631,7 +1633,15 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         node = None
         if isinstance(lane, CombineStreamLane):
             expected_grid = self.config.num_sms or None
-            node = capture_edges.launched_kernel(lane.comm_stream, grid_x=expected_grid)
+            single_domain = (
+                self.network_plan is not None and self.network_plan.num_domains == 1
+            )
+            node = capture_edges.launched_kernel(
+                lane.comm_stream,
+                grid_x=expected_grid,
+                min_grid_x=2,
+                max_predecessor_hops=0 if single_domain else 1,
+            )
         if node is None:
             self._dispatch_handoff_skipped += 1
             logger.warning_once(

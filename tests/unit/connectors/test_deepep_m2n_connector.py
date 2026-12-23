@@ -2081,9 +2081,10 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
 
 
 def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
-    """During capture in one NVLink domain, Attention gates subsequent caller
-    compute on the cooperative dispatch kernel's launch-started port, and skips
-    gating outside capture or across multiple NVLink domains.
+    """During capture, Attention gates subsequent caller compute on the
+    cooperative dispatch kernel's launch-started port in both single-domain
+    (0 hops) and multi-domain (1 hop back across the 1-block completion
+    epilogue) deployments, while never gating on a 1-block epilogue.
     """
     from afd_plugin.connectors.gpu.deepep_m2n import connector as m2n
 
@@ -2126,7 +2127,9 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
     monkeypatch.setattr(
         m2n.capture_edges,
         "launched_kernel",
-        lambda stream, grid_x=None: f"node-{stream}-{grid_x}",
+        lambda stream, grid_x=None, *, min_grid_x=1, max_predecessor_hops=0: (
+            f"node-{stream}-{grid_x}-min{min_grid_x}-hops{max_predecessor_hops}"
+        ),
     )
     monkeypatch.setattr(
         m2n.capture_edges,
@@ -2138,13 +2141,10 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
     connector.device = torch.device("cpu")
     connector._initialized = True
     connector.num_lanes = 1
-    connector.lanes = [_AttnCommLane(logical_domain=(2, 3))]
+    connector.lanes = [_AttnCommLane(logical_domain=(1, 3))]
     connector.lane_streams = [lane_stream]
     connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
-    connector._init_dispatch_sm_handoff()
-    assert connector.dispatch_sm_handoff is False
-
-    connector.lanes = [_AttnCommLane(logical_domain=(1, 3))]
+    connector.network_plan = SimpleNamespace(num_domains=1)
     connector._init_dispatch_sm_handoff()
     assert connector.dispatch_sm_handoff is True
 
@@ -2156,13 +2156,62 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
     connector.dispatch_attention(x, ids, weights, stage_idx=0)
     connector.combine_attention(out, stage_idx=0)
 
+    # Multi-domain (including hybrid=off where logical_domain is (1, world_size)):
+    # walks 1 predecessor hop to skip afdEP-comm's 1-block completion kernel.
+    connector.network_plan = SimpleNamespace(num_domains=2)
+    connector.dispatch_attention(x, ids, weights, stage_idx=0)
+
     assert log == [
         ("wait_stream", "lane0", "main"),
         ("dispatch", "lane0", (2, 4)),
         ("keep_alive", "lane0"),
-        ("dispatch_edge", "main", "node-comm0-None"),
+        ("dispatch_edge", "main", "node-comm0-None-min2-hops0"),
         ("collect", "lane0"),
         ("wait_stream", "main", "lane0"),
         ("keep_alive", "main"),
+        ("wait_stream", "lane0", "main"),
+        ("dispatch", "lane0", (2, 4)),
+        ("keep_alive", "lane0"),
+        ("dispatch_edge", "main", "node-comm0-None-min2-hops1"),
     ]
     assert torch.equal(out, torch.ones((2, 4), dtype=torch.bfloat16))
+
+
+def test_capture_edges_launched_kernel_walks_past_single_block_completion(monkeypatch):
+    """Multi-domain dispatch appends a 1-block completion kernel after the
+    cooperative dispatch kernel; ``launched_kernel(..., min_grid_x=2,
+    max_predecessor_hops=1)`` walks back to the cooperative kernel and rejects
+    a lone 1-block tail when ``max_predecessor_hops=0``.
+    """
+    from afd_plugin.connectors.gpu.deepep_m2n import capture_edges
+
+    grid_by_node = {"dispatch": 14, "completion": 1, "prep": 14}
+    deps_by_node = {"completion": ["dispatch"], "dispatch": ["prep"]}
+    monkeypatch.setattr(capture_edges, "capture_tail", lambda stream: ["completion"])
+    monkeypatch.setattr(
+        capture_edges, "kernel_grid_x", lambda node: grid_by_node.get(node)
+    )
+    monkeypatch.setattr(
+        capture_edges, "node_dependencies", lambda node: deps_by_node.get(node, [])
+    )
+
+    assert (
+        capture_edges.launched_kernel("comm0", min_grid_x=2, max_predecessor_hops=0)
+        is None
+    )
+    assert (
+        capture_edges.launched_kernel("comm0", min_grid_x=2, max_predecessor_hops=1)
+        == "dispatch"
+    )
+    assert (
+        capture_edges.launched_kernel(
+            "comm0", grid_x=14, min_grid_x=2, max_predecessor_hops=1
+        )
+        == "dispatch"
+    )
+    assert (
+        capture_edges.launched_kernel(
+            "comm0", grid_x=16, min_grid_x=2, max_predecessor_hops=1
+        )
+        is None
+    )
