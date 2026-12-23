@@ -12,11 +12,13 @@ static void register_apis(py::module_& m) {
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
+        .def("set_merge_limit", &Endpoint::set_merge_limit)
         .def("ffn", &async_mega_ffn::step)
         .def("recv", &async_attn_recv::recv);
     m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kLayers,
                                            kHidden, kTopK, kLocal, kBytes, kTicketWords);
-    m.attr("_async_merge_limit") = kMergeLimit;
+    m.attr("_async_max_mbt") = kMaxMbt;
+    m.attr("_async_merge_capacity") = kMergeCapacity;
     m.attr("_async_return_on_idle") = kReturnOnIdle;
     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
     m.def("_async_ticket", &ticket);

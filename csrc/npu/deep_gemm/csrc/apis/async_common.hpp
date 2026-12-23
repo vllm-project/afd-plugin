@@ -15,6 +15,12 @@ struct Endpoint {
     std::vector<Layer> layers;
     torch::Tensor pointers;
     const float clamp;
+    uint32_t merge_limit = 1;
+
+    void set_merge_limit(uint32_t limit) {
+        DJ_HOST_ASSERT(rank >= kAttention && width == 1 && limit >= 1 && limit <= kMergeCapacity);
+        merge_limit = limit;
+    }
 
     Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
         rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {

@@ -13,14 +13,14 @@ constexpr uint32_t kSizeShift = kLaneBits * kLanes;
 static_assert(kLanes == (1u << kLaneBits) && kSizeShift <= 24);
 template <uint32_t CP>
 constexpr __aicore__ uint32_t member_lane(uint32_t selection, uint32_t m) {
-    if constexpr (CP == 1 && kMergeLimit > 1)
+    if constexpr (CP == 1 && kMergeCapacity > 1)
         return (selection >> (kLaneBits * m)) & (kLanes - 1);
     return physical_lane<CP>(selection, m);
 }
 
 template <uint32_t CP>
 constexpr __aicore__ uint32_t member_count(uint32_t selection) {
-    if constexpr (CP == 1 && kMergeLimit > 1)
+    if constexpr (CP == 1 && kMergeCapacity > 1)
         return selection >> kSizeShift;
     return CP;
 }
@@ -29,10 +29,10 @@ constexpr __aicore__ uint32_t member_count(uint32_t selection) {
 // any partial group or forcing a ready DBO slot to wait for its sibling.
 template <uint32_t CP>
 __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
-                             __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers) {
+                             __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers, uint32_t merge_limit) {
     constexpr uint32_t queues = kLanes / CP;
     constexpr uint32_t width = kSources<CP>;
-    constexpr bool dynamic = CP == 1 && kMergeLimit > 1;
+    constexpr bool dynamic = CP == 1 && kMergeCapacity > 1;
     static_assert(kF<CP>.config.get_num_max_m_blocks() >= kLocal + width * kRoutes / layout::BLOCK_M);
     uint32_t lane = asc_load_dev(&ctl->next);
     uint64_t tag = 0;
@@ -93,7 +93,7 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
         // other DPs or for the other stage. Generation is local to each lane.
         if (tag) {
             uint32_t size = 1, total = rows(tag);
-            for (uint32_t i = 1; i < kLanes && size < width; ++i) {
+            for (uint32_t i = 1; i < kLanes && size < merge_limit && size < width; ++i) {
                 const uint32_t src = (lane + i) % kLanes;
                 const uint64_t posted = asc_load_dev(&ctl->posted[src].value);
                 const uint64_t previous = asc_load_dev(&ctl->consumed[src].value);

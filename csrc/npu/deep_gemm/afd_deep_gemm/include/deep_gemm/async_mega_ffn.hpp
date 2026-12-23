@@ -753,7 +753,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 template <uint32_t CP>
 __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ uint64_t* table,
                                                  uint32_t layers, uint64_t step, float clamp,
-                                                 __gm__ uint32_t* receipt) {
+                                                 __gm__ uint32_t* receipt, uint32_t merge_limit) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
@@ -762,7 +762,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const uint32_t owner = sym.rank_idx - kAttention;
     if ASCEND_IS_AIC {
         if (core == 0)
-            claim<CP>(ctl, base, step, receipt, owner, layers);
+            claim<CP>(ctl, base, step, receipt, owner, layers, merge_limit);
     }
     comm::wait_until([&]() __aicore__ {
         return asc_load_dev(&ctl->claim_step.value) == step;

@@ -15,7 +15,7 @@ static void __instantiate() {{
 )", width);
 }
 
-static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers, uint64_t step, float clamp, int32_t* receipt) {
+static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers, uint64_t step, float clamp, int32_t* receipt, uint32_t merge_limit) {
     const auto code = async_mega_ffn_source(width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_mega_ffn", code);
@@ -23,7 +23,7 @@ static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sy
     }
     const auto kernel = jit->compile("async_mega_ffn", code);
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, table, layers, step, clamp, receipt);
+    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, table, layers, step, clamp, receipt, merge_limit);
 }
 
 } // namespace deep_gemm

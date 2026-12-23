@@ -13,10 +13,11 @@ constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
 constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
-static_assert(kMergeLimit == 1 || kMergeLimit == 2 || kMergeLimit == 4 || kMergeLimit == 8);
+// VA035 CP1 reserves all eight sources even when a launch claims fewer.
+constexpr uint32_t kMergeCapacity = kMaxMbt ? kLanes : 1;
 template <uint32_t CP>
-inline constexpr uint32_t kSources = CP == 1 ? kMergeLimit : CP;
-constexpr uint32_t kMaxSources = kMergeLimit > kAttention ? kMergeLimit : kAttention;
+inline constexpr uint32_t kSources = CP == 1 ? kMergeCapacity : CP;
+constexpr uint32_t kMaxSources = kMergeCapacity > kAttention ? kMergeCapacity : kAttention;
 static_assert(kMaxSources * kLocal <= layout::kNumMaxExperts);
 static_assert(kMaxSources * kRoutes <= layout::kCountValueMask);
 constexpr layout::Workspace kA{{1, 1, 1, kCapacity, kTopK, kHidden, kIntermediate}};

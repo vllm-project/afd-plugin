@@ -4,9 +4,9 @@
 namespace deep_gemm::mega_moe::split {
 // build_sweep.sh supplies a larger limit in a separate host/device source tree.
 constexpr uint32_t kCapacity = 4096;
-// Fixed-count standalone launches must claim a real ticket or observe close.
-// The continuous VA035 worker can replace an idle launch on the same stream.
-constexpr bool kReturnOnIdle = false;
-// Only the VA035 CP1 build opts into opportunistic same-layer grouping.
-constexpr uint32_t kMergeLimit = 1;
+// Zero selects fixed-count standalone launches. VA035 builds set the exact
+// token ceiling separately from the rounded physical row capacity per slot.
+constexpr uint32_t kMaxMbt = 0;
+static_assert(kMaxMbt <= 2 * kCapacity);
+constexpr bool kReturnOnIdle = kMaxMbt != 0;
 } // namespace deep_gemm::mega_moe::split
