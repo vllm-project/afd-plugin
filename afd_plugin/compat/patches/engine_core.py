@@ -235,7 +235,10 @@ def _prepare_late_loaded_ffn_engine_core(
     cache_config.enable_prefix_caching = False
 
     scheduler_config = vllm_config.scheduler_config
-    scheduler_config.enable_chunked_prefill = False
+    # CUDA revalidates the prompt budget after the EngineCore handshake.
+    # Preserve the caller's chunking policy even with a no-op FFN scheduler.
+    if current_platform.device_type == "npu":
+        scheduler_config.enable_chunked_prefill = False
     scheduler_config.scheduler_cls = _AFDFFNNoopScheduler
 
 

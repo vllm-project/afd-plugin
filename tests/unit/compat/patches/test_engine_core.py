@@ -269,13 +269,18 @@ def test_engine_core_patch_skips_kv_scheduler_init_for_ffn(monkeypatch, device_t
     assert config.cache_config.num_cpu_blocks == 0
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_late_loaded_ffn_returns_empty_kv_without_executor(monkeypatch, device_type):
+@pytest.mark.parametrize(
+    ("device_type", "chunked_prefill", "expected_chunked_prefill"),
+    [("cuda", True, True), ("cuda", False, False), ("npu", True, False)],
+)
+def test_late_loaded_ffn_returns_empty_kv_without_executor(
+    monkeypatch, device_type, chunked_prefill, expected_chunked_prefill
+):
     core = _install_fake_vllm_core(monkeypatch, device_type=device_type)
     _load_patch_module()
     config = _config("ffn", device_type=device_type)
     config.cache_config.enable_prefix_caching = True
-    config.scheduler_config.enable_chunked_prefill = True
+    config.scheduler_config.enable_chunked_prefill = chunked_prefill
 
     result = core.EngineCore._initialize_kv_caches(SimpleNamespace(), config)
 
@@ -285,7 +290,7 @@ def test_late_loaded_ffn_returns_empty_kv_without_executor(monkeypatch, device_t
     assert config.cache_config.num_gpu_blocks == 0
     assert config.cache_config.num_cpu_blocks == 0
     assert config.cache_config.enable_prefix_caching is False
-    assert config.scheduler_config.enable_chunked_prefill is False
+    assert config.scheduler_config.enable_chunked_prefill is expected_chunked_prefill
     scheduler = config.scheduler_config.get_scheduler_cls()()
     assert scheduler.connector is None
     assert scheduler.ec_connector is None
