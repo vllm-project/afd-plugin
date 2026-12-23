@@ -54,6 +54,9 @@ from vllm.v1.worker.workspace import (  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.connectors import AFDForwardContextMetadata  # noqa: E402
+from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
+    decomposed_routed_experts,
+)
 from afd_plugin.model_executor.models import deepseek_v2 as adapter  # noqa: E402
 from afd_plugin.model_executor.models import (  # noqa: E402
     deepseek_v4 as deepseek_v4_adapter,
@@ -223,12 +226,25 @@ def _built_moe(
     return module
 
 
+def _built_native_moe(
+    module_factory: Callable[[], nn.Module],
+    vllm_config: VllmConfig,
+) -> nn.Module:
+    """``_built_moe`` with ``FusedMoEConfig.require_decomposed_backend`` set.
+
+    The loopback FFN calls the routed experts alone, which needs a modular
+    kernel; on SM100 vLLM's ``auto`` prefers the monolithic TRT-LLM one.
+    """
+    with decomposed_routed_experts():
+        return _built_moe(module_factory, vllm_config)
+
+
 def _check_attention_moe_parity(
     vllm_config: VllmConfig,
     hf_config: DeepseekV2Config,
 ) -> None:
     def native_moe(layer_idx: int) -> nn.Module:
-        return _built_moe(
+        return _built_native_moe(
             partial(
                 native.DeepseekV2MoE,
                 config=hf_config,
@@ -276,7 +292,7 @@ def _check_attention_moe_parity(
 
 
 def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
-    native_moe = _built_moe(
+    native_moe = _built_native_moe(
         partial(
             qwen3_native.Qwen3MoeSparseMoeBlock,
             vllm_config=vllm_config,
@@ -312,7 +328,7 @@ def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
 
 
 def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
-    native_moe = _built_moe(
+    native_moe = _built_native_moe(
         partial(
             qwen3_next_native.Qwen3NextSparseMoeBlock,
             vllm_config=vllm_config,
@@ -375,7 +391,7 @@ def _check_deepseek_v4_attention_moe_parity(vllm_config: VllmConfig) -> None:
     # A hash layer, then a gated layer, each against a native layer of its kind.
     for native_layer, attention_layer in ((0, 1), (2, 3)):
         native_moe = _with_hash_table(
-            _built_moe(
+            _built_native_moe(
                 partial(
                     deepseek_v4_native.DeepseekV4MoE,
                     vllm_config,

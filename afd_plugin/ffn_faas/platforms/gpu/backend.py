@@ -101,7 +101,8 @@ class DeepEPM2NFFNBackend:
             model: RoutedExpertsModel = self.runner.get_model()
             self.model = model
             assert self.runner.experts is not None
-            expert_ids = self.runner.experts.spec.expert_ids
+            spec = self.runner.experts.spec
+            expert_ids = spec.expert_ids
             # vLLM's loader reports no per-expert progress; this rank's experts
             # are all loaded once it returns.
             total_experts = sum(len(ids) for ids in expert_ids.values())
@@ -118,6 +119,10 @@ class DeepEPM2NFFNBackend:
                 parameter_bytes=parameter_bytes,
                 local_expert_first=local_expert_ids[0],
                 local_expert_last=local_expert_ids[-1],
+                # The vLLM experts kernel class; comma-separated if layers differ.
+                experts_kernel=",".join(
+                    sorted({layer["experts"] for layer in spec.descriptor.values()})
+                ),
             )
             self.runner.initialize_afd_connector()
             assert connector.attn_tp_size is not None
