@@ -70,6 +70,7 @@ class AsyncMegaBuffer:
         *,
         attn_ranks_per_dp: int = 1,
         clamp: float = DEFAULT_CLAMP,
+        union_store: dist.Store | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -80,10 +81,24 @@ class AsyncMegaBuffer:
         # different inbox offsets. No host collective in Send, FFN or Recv.
         width = attn_ranks_per_dp
         valid = type(width) is int and width in (1, 2, 4)
-        local = torch.tensor([width if valid else 0], dtype=torch.int32, device="npu")
-        widths = torch.empty(group.size(), dtype=torch.int32, device="npu")
-        dist.all_gather_into_tensor(widths, local, group=group)
-        agreed = widths.cpu().tolist()
+        self.union_store = union_store
+        backend = group._get_backend(torch.device("npu"))
+        if union_store is None:
+            local = torch.tensor(
+                [width if valid else 0], dtype=torch.int32, device="npu"
+            )
+            widths = torch.empty(group.size(), dtype=torch.int32, device="npu")
+            dist.all_gather_into_tensor(widths, local, group=group)
+            agreed = widths.cpu().tolist()
+            name = backend.get_hccl_comm_name(self.rank)
+        else:
+            # The VA035 workers have separate four-rank default groups. Use
+            # their common TCPStore to bootstrap the eight AIV peer mappings
+            # without issuing an AICPU collective on the union communicator.
+            union_store.set(f"width/{self.rank}", str(width if valid else 0))
+            agreed = [int(union_store.get(f"width/{i}")) for i in range(group.size())]
+            name = backend.get_hccl_comm_name(self.rank, init_comm=True)
+            self._barrier("comm")
         if not valid or any(w != width for w in agreed):
             raise ValueError(
                 f"Expected one common attn_ranks_per_dp in 1/2/4: {agreed}"
@@ -92,7 +107,6 @@ class AsyncMegaBuffer:
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
-        name = group._get_backend(torch.device("npu")).get_hccl_comm_name(self.rank)
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
@@ -104,7 +118,15 @@ class AsyncMegaBuffer:
         self.consumer: int | None = None
         self.closed = False
         torch.npu.synchronize()
-        dist.barrier(group=group)
+        self._barrier("registered")
+
+    def _barrier(self, phase: str) -> None:
+        if self.union_store is None:
+            dist.barrier(group=self.group)
+            return
+        keys = [f"dg/{phase}/{i}" for i in range(self.group.size())]
+        self.union_store.set(keys[self.rank], "1")
+        self.union_store.wait(keys)
 
     def dp_members(self, dp: int) -> tuple[int, ...]:
         """Physical A ranks for an FFN logical queue's DP."""
@@ -159,5 +181,5 @@ class AsyncMegaBuffer:
                     stream.wait_event(s.last)
             self.endpoint.send(0, 0)
         torch.npu.synchronize()
-        dist.barrier(group=self.group)
+        self._barrier("finished")
         self.closed = True
