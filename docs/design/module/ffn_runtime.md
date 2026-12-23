@@ -174,7 +174,9 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   launcher checks of `ffn_faas/platforms/launch.py`; with `GPUFFNConfig` it
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
   the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
-  adapter resolves the model path but does not parse or name a model family.
+  adapter resolves a local model path and leaves a Hugging Face model ID to
+  vLLM's loaders, as `vllm serve` does; it does not parse or name a model
+  family.
   Like the `vllm serve` FFN, it leaves the wire format to the connector,
   which takes it from the experts kernels after the load.
 - `GPUFFNEnvironment` parses the connector options as the connector does
@@ -238,8 +240,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
-63 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 26 recipes,
+70 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -256,7 +258,6 @@ table marks service cases.
 
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
 - **V**: service case only, no FFN Worker case.
-- **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
   on `vllm serve` with `FFN_LAUNCH=worker`.
@@ -266,12 +267,13 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
+| Qwen3-30B-A3B, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
-| Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
-| Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f`, `2a2f_graph_dp2tp1_nccl.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F, Attention TP2 | – | V | – | – | `afd-deepep-m2n-nccl-graph-tp2-2a2f` |
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
@@ -298,15 +300,13 @@ P2P rows run on the FFN Worker only. These layouts have no M2N row: 1A1F,
 | DeepSeek-V2-Lite | 2P1A1F | – | – | ✓ | ✓ | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3-30B-A3B | 2A1F | ✓ | ✓ | – | ✓ | `afd-{eager,graph,graph-dbo}-2a1f` |
 | Qwen3-30B-A3B | 2A2F | – | ✓ | – | – | `2a2f_graph_dp2tp1.sh` |
-| Qwen3-235B-A22B-FP8 | 2A2F | – | ✓ | – | – | `2a2f_graph_dp2tp1.sh` |
 | Qwen3.5-122B-A10B-FP8 | 3 pods: 2A0F,2A0F,0A2F | – | ✓ | – | – | `multipod_2a_2a_2f_graph.sh` |
 | Qwen3.6-35B-A3B | 2A1F | ✓ | ✓ | – | – | `afd-{eager,graph}-2a1f` |
 | DeepSeek-V4-Flash | 2A2F | ✓ | ✓ | ✓ | ✓ | `afd-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}-2a2f` |
 
 ### Native baselines
 
-Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
-`ENABLE_DBO=1`.
+Runs without AFD, kept as references.
 
 | Model | Layout | Modes | Sources |
 | --- | --- | --- | --- |
@@ -316,13 +316,15 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
-| Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
 
 ### Gaps
 
-- **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
-  `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
-  that payload too, but no recipe or E2E case runs FP8 on it yet.
+- **FP8.** No recipe or E2E case runs block-FP8 experts on DeepGEMM; the FFN
+  service's GPU test does, and the Qwen3-30B-A3B-FP8 cases run Humming and
+  Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is
+  `fp8_block128_fp32` on Hopper. Where DeepGEMM takes packed UE8M0 scales
+  (Blackwell) or a kernel takes transposed scales, the payload falls back to
+  BF16; the service's `/status` reports the `payload_format` in use.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
@@ -331,8 +333,6 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the
   service, without DBO. `auto` picks Humming on Hopper, which no case runs.
-  The evidence for this path predates the FFN's `wires/` prepare/finalize, so
-  V4-Flash on the `standard` wire is carried over rather than re-validated.
 
 ## Initialization and empty KV cache
 
