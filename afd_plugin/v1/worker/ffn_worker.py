@@ -70,9 +70,9 @@ class AFDFFNWorker(Worker):
     # or select its model architecture before allocating GPU resources.
     # Patch functionality: validate and select the AFD model before delegating
     # native device, distributed, workspace and runner initialization.
-    # Signature: matches vLLM c846675a62 Worker.init_device exactly: (self).
+    # Signature: matches vLLM fc69555920 Worker.init_device exactly: (self).
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker.init_device;
-    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
+    # fc6955592016cc3ab267446c9613936ef35e7823.
     # Delegation exception: the large native device/distributed setup remains
     # in super().init_device(); this override contains only AFD preflight.
     # Removal plan: remove when native worker startup supports AFD preflight.
@@ -103,7 +103,7 @@ class AFDFFNWorker(Worker):
         torch.accelerator.empty_cache()
 
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker._make_model_runner;
-    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
+    # fc6955592016cc3ab267446c9613936ef35e7823.
     # Select the connector-driven runner before native model loading. The
     # native factory returns the native V2 runner, while AFD returns a
     # connector-driven runner.
@@ -127,7 +127,7 @@ class AFDFFNWorker(Worker):
         )  # type: ignore[return-value]
 
     # Upstream: vllm/v1/worker/gpu_worker.py, Worker.initialize_from_config
-    # at c846675a62fa5ea0a946650bfbf9dedd47b24882. The FFN has no KV cache.
+    # at fc6955592016cc3ab267446c9613936ef35e7823. The FFN has no KV cache.
     # Use the same guarded connector handshake as the daemon startup RPC.
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Skip KV cache allocation and start the FFN connector loop."""
@@ -157,7 +157,7 @@ class AFDFFNWorker(Worker):
         )
 
     # Upstream: vllm/v1/worker/gpu_worker.py, Worker.probe_forward;
-    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
+    # fc6955592016cc3ab267446c9613936ef35e7823.
     # Patch reason: an independent dummy forward would consume the next
     # Attention payload out of order. FFN owns no native KV transfer.
     # Patch functionality: report receiver liveness and its original failure
@@ -246,8 +246,8 @@ class AFDFFNWorker(Worker):
         self._ffn_shutdown_event = None
         self.raise_ffn_loop_error_if_any()
 
-    # Upstream source: vLLM c846675a62, vllm/v1/worker/gpu_worker.py,
-    # Worker.shutdown; c846675a62fa5ea0a946650bfbf9dedd47b24882.
+    # Upstream source: vLLM fc69555920, vllm/v1/worker/gpu_worker.py,
+    # Worker.shutdown; fc6955592016cc3ab267446c9613936ef35e7823.
     # Patch reason: the native worker does not own AFD's metadata receiver.
     # Patch functionality: stop that receiver before releasing native resources,
     # including when the joined loop reports an earlier failure.

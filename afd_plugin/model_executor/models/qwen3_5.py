@@ -128,7 +128,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
     # without the shared expert (P2P) or with the token split (M2N, TP > 1).
     # Signature: matches upstream.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -297,7 +297,7 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
     # or load_weights implementation.
     # Signature: matches upstream.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -380,7 +380,7 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
     # forward, logits, state, and loader methods; retain AFD's aligned-cache scope.
     # Signature: matches upstream.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation for the replacement shell.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
@@ -449,7 +449,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
     # language model. Forward and multimodal interfaces stay native.
     # Signature: matches upstream.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_5.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         # ### PATCH START: enforce AFD's supported Qwen GPU configuration.
         afd_config = parse_optional_afd_config(vllm_config, validate=False)

@@ -144,7 +144,7 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
     # call to build_expert().
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     # is_fused_checkpoint_transposed is accepted for upstream signature parity;
     # AFD never builds the fused-checkpoint MoE path.
     def __init__(
@@ -309,7 +309,7 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # lifecycle and MoE metadata.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: avoid constructing the full native model first.
         nn.Module.__init__(self)
@@ -384,7 +384,7 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # native loader unchanged for mapping, packing, and loaded-parameter results.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/qwen3_moe.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # ### PATCH START: filter the checkpoint stream by AFD execution role.
         role_weights = filter_role_weights(

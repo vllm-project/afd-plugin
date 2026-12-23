@@ -160,7 +160,7 @@ class DecomposedRoutedExperts(RoutedExperts):
     # constructor.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/layers/fused_moe/routed_experts.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(
         self,
         layer_name: str,

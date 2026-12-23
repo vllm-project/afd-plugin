@@ -358,6 +358,7 @@ def _start_ffn_service(
     extra_config: dict[str, Any],
     afd_timeout_s: int,
     moe_backend: str | None = None,
+    device_ids: str | None = None,
 ) -> subprocess.Popen[bytes]:
     """Launch both FFN service ranks with torchrun, as an operator would.
 
@@ -421,6 +422,7 @@ def _start_ffn_service(
             else ["--enforce-eager"]
         ),
         *(["--moe-backend", moe_backend] if moe_backend else []),
+        *(["--device-ids", device_ids] if device_ids else []),
     ]
     with log_path.open("wb") as log:
         return subprocess.Popen(
@@ -534,6 +536,10 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
         extra_config=extra_config,
         afd_timeout_s=STARTUP_TIMEOUT_S,
         moe_backend=FP8_MOE_BACKEND if fp8 else None,
+        # Exercise explicit ordinals within the FFN-only CUDA_VISIBLE_DEVICES.
+        device_ids=(
+            None if graph else ",".join(map(str, reversed(range(TOPOLOGY.ffn_size))))
+        ),
     )
     attention = _start_attention(
         attention_args, extra_config, (group_port, afd_port), tmp_path

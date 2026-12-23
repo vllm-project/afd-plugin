@@ -27,7 +27,7 @@ validation_paths:
   - "tests/e2e/models/**"
   - "tests/e2e/accuracy/**"
 upstream_refs:
-  - "GPU candidate: vLLM c846675a62fa5ea0a946650bfbf9dedd47b24882"
+  - "GPU candidate: vLLM fc6955592016cc3ab267446c9613936ef35e7823"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"

@@ -48,9 +48,9 @@ class AFDAttentionWorker(Worker):
     # or select its model architecture before allocating GPU resources.
     # Patch functionality: validate and select the AFD model before delegating
     # native device, distributed, workspace and runner initialization.
-    # Signature: matches vLLM c846675a62 Worker.init_device exactly: (self).
+    # Signature: matches vLLM fc69555920 Worker.init_device exactly: (self).
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker.init_device;
-    # c846675a62fa5ea0a946650bfbf9dedd47b24882.
+    # fc6955592016cc3ab267446c9613936ef35e7823.
     # Delegation exception: the large native device/distributed setup remains
     # in super().init_device(); this override contains only AFD preflight.
     # Removal plan: remove when native worker startup supports AFD preflight.
@@ -80,7 +80,7 @@ class AFDAttentionWorker(Worker):
         super().init_device()
         torch.accelerator.empty_cache()
 
-    # vllm/v1/worker/gpu_worker.py at c846675a62 exposes this factory so AFD
+    # vllm/v1/worker/gpu_worker.py at fc69555920 exposes this factory so AFD
     # can install its V2 runner without copying device or loading logic.
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the AFD runner through the native worker factory hook."""

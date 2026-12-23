@@ -13,13 +13,13 @@ from afd_plugin.compat import vllm as compat
 @pytest.mark.parametrize(
     ("device_type", "version", "compatible"),
     [
-        ("cuda", "0.36.0rc1.dev619+gc846675a6", True),
-        ("cuda", "0.36.0rc1.dev619+gc846675a6.cu130", True),
-        ("cpu", "0.36.0rc1.dev619+gc846675a6.cpu", True),
-        ("cuda", "0.36.0rc1.dev619+g123456789", False),
+        ("cuda", "0.36.0rc1.dev564+gfc6955592", True),
+        ("cuda", "0.36.0rc1.dev564+gfc6955592.cu130", True),
+        ("cpu", "0.36.0rc1.dev564+gfc6955592.cpu", True),
+        ("cuda", "0.36.0rc1.dev564+g123456789", False),
         ("cuda", "0.36.0", False),
         ("cuda", "0.34.0", False),
-        ("npu", "0.36.0rc1.dev619+gc846675a6", False),
+        ("npu", "0.36.0rc1.dev564+gfc6955592", False),
         ("npu", "0.34.0", True),
         ("npu", "0.34.0.dev42+g62d4bc3c", True),
         ("npu", "0.34.1", False),

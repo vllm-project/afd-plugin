@@ -128,7 +128,7 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     # runner takes no gate. The rest is vLLM's own model.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/gemma4.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: replace routed experts during local model construction.
         afd_config = parse_afd_config(vllm_config, validate=False)

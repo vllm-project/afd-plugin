@@ -134,7 +134,7 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
     # compute_gate_on_attention and sends_routes, and omits quant_config
     # because no local expert kernel is constructed.
     # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(
         self,
@@ -248,7 +248,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     # Patch functionality: construct only the modules owned by the active AFD role.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(
         self,
@@ -475,7 +475,7 @@ class AFDDeepseekV2Model(
     # Patch functionality: create role-aware AFD layers without full allocation.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/model_executor/models/deepseek_v2.py
-    # Commit: c846675a62fa5ea0a946650bfbf9dedd47b24882
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
     # Ascend: vLLM v0.34.0 (62d4bc3c).
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation and avoid native allocation.

@@ -19,26 +19,28 @@ For Linux / CUDA-capable environments only; Ascend users should skip this
 command:
 
 ```bash
-VLLM_VERSION_OVERRIDE=0.36.0rc1.dev619+gc846675a6 uv sync --locked --group dev --extra vllm
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev564+gfc6955592 uv sync --locked --group dev --extra vllm
 ```
 
-The GPU extra targets [vLLM main at `c846675a62fa5ea0a946650bfbf9dedd47b24882`](https://github.com/vllm-project/vllm/commit/c846675a62fa5ea0a946650bfbf9dedd47b24882)
-(`0.36.0rc1.dev619+gc846675a6`). This development snapshot includes upstream
+The GPU extra targets [vLLM main at `fc6955592016cc3ab267446c9613936ef35e7823`](https://github.com/vllm-project/vllm/commit/fc6955592016cc3ab267446c9613936ef35e7823)
+(`0.36.0rc1.dev564+gfc6955592`). This development snapshot includes upstream
 Mistral 5. The plugin has no Mistral 5 role split. GPU validation is pending.
 See the [runtime matrix](support.md#tested-runtime-matrix) for earlier results.
 
 The Git dependency builds vLLM from source. The version override is scoped
 to the locked Git revision because the uv checkout can lack release tags.
 Use a Linux CUDA build host with
-the [target build prerequisites](https://github.com/vllm-project/vllm/blob/c846675a62fa5ea0a946650bfbf9dedd47b24882/docs/getting_started/installation/gpu.cuda.inc.md).
+the [target build prerequisites](https://github.com/vllm-project/vllm/blob/fc6955592016cc3ab267446c9613936ef35e7823/docs/getting_started/installation/gpu.cuda.inc.md).
 The lockfile uses the CUDA requirements from that commit even when generated
 on a CPU host. A preinstalled image or wheel must come from the same commit.
 In that case install the plugin with `uv pip install --no-deps -e .` in that
 environment to preserve its native runtime.
 
-For CI, the pinned nightly image can lag the source commit. If the tag is
-unavailable, build the upstream `vllm-openai` target from a full clone at
-the commit above and pass its local image name and tag as
+CI uses `vllm/vllm-openai:nightly-fc6955592016cc3ab267446c9613936ef35e7823`.
+The rolling `nightly` tag can move independently of the plugin. Check the
+image's `ai.vllm.build.commit` label and installed vLLM version before reuse.
+If the pinned tag expires, build the upstream `vllm-openai` target from a
+full clone at the same commit. Pass the local image name and tag as
 `VLLM_BASE_IMAGE` and `VLLM_BASE_TAG` to `docker/Dockerfile.ci`.
 The CI dependency export excludes PyTorch's dependency tree so the image
 retains its own CUDA and NCCL builds. Verify the loaded libraries separately
@@ -52,7 +54,7 @@ the connector guide for the steps). Block-FP8 FFNs use the DeepGEMM shipped
 in vLLM CUDA builds.
 
 ```bash
-VLLM_VERSION_OVERRIDE=0.36.0rc1.dev619+gc846675a6 uv sync --locked --group dev --extra vllm --extra afdep
+VLLM_VERSION_OVERRIDE=0.36.0rc1.dev564+gfc6955592 uv sync --locked --group dev --extra vllm --extra afdep
 ```
 
 ## Ascend NPU installation
