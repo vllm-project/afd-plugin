@@ -51,6 +51,9 @@ COMMON_VLLM_ARGS = (
     "--kv-cache-dtype=fp8",
     "--enable-ep-weight-filter",
     "--api-server-count=1",
+    # BF16 inputs for the MXFP4 linear layers: on SM100, vLLM 0.34 has no kernel
+    # for the checkpoint's block-128 FP8 ones and fails to load.
+    '--quantization-config={"linear":{"activation":null}}',
 )
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The two roles load different shards of the 415 GB checkpoint and can reach

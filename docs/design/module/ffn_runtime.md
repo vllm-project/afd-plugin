@@ -284,10 +284,11 @@ Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
 Attention TP2 rows because its adapter rejects both.
 The GLM-5.3 row's 8-GPU cases run outside CI. vLLM's `auto` runs its experts
 as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
-SM100 with TRT-LLM (BF16 payload), where graph and graph + DBO pass on two
-GB200 trays. On SM100 vLLM 0.34 loads the checkpoint only with
-`--quantization-config '{"linear":{"activation":null}}'` on both roles, since
-Humming has no block-FP8 linear kernel there; the cases do not set it.
+SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
+both) pass on two GB200 trays. The cases pass Attention
+`--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
+linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
+ones.
 Its `graph-mtp` cases add MTP (3 draft tokens) on Attention,
 which this matrix has no column for. GLM-5.x runs its FFN on the service
 only; the `vllm serve` FFN Worker is rejected.
