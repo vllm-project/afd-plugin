@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -1006,3 +1007,62 @@ def test_hybrid_receiver_drains_before_unregister(monkeypatch, failure):
         runner.shutdown()
         runner.shutdown()
         assert calls == ["cam", "join", "executor", "unregister", "native"]
+
+
+@pytest.mark.parametrize(
+    "stall,name,daemon,child,backend,fatal",
+    [
+        ("queue", "VllmWorker-0", True, True, "mp", True),
+        ("executor", "EngineCore_DP2", False, True, "uni", True),
+        ("queue", "APIServer-0", True, True, "uni", False),
+        ("executor", "MainProcess", False, False, "uni", False),
+        ("queue", "VllmWorker-2", True, False, "mp", False),
+        ("executor", "EngineCore_DP0", False, True, "mp", False),
+    ],
+)
+def test_hybrid_receiver_stall_preserves_live_buffers(
+    monkeypatch, capfd, stall, name, daemon, child, backend, fatal
+):
+    calls: list[str] = []
+    engine = object()
+    blocked, release, finished = Event(), Event(), Event()
+
+    def wait_for_work(stage):
+        if stage == stall:
+            blocked.set()
+            assert release.wait(timeout=5)
+        if stage == "executor":
+            finished.set()
+
+    def fail_worker(code):
+        assert blocked.wait(timeout=5)
+        raise SystemExit(code)
+
+    receiver = SimpleNamespace(
+        request_queue=SimpleNamespace(join=lambda: wait_for_work("queue")),
+        executor=SimpleNamespace(shutdown=lambda wait: wait_for_work("executor")),
+        engine=engine,
+    )
+    runner = _hybrid_runner(monkeypatch, receiver, calls)
+    runner.vllm_config.parallel_config.distributed_executor_backend = backend
+    processes = SimpleNamespace(
+        current_process=lambda: SimpleNamespace(name=name, daemon=daemon),
+        parent_process=lambda: object() if child else None,
+    )
+    monkeypatch.setattr(npu_v2, "mp", processes)
+    monkeypatch.setattr(npu_v2, "_exit", fail_worker)
+    monkeypatch.setattr(npu_v2, "_HYBRID_DRAIN_TIMEOUT_S", 0)
+    try:
+        if fatal:
+            with pytest.raises(SystemExit) as exit_info:
+                runner.shutdown()
+            assert exit_info.value.code == 70
+            assert "Hybrid KV drain timed out" in capfd.readouterr().err
+        else:
+            with pytest.raises(TimeoutError, match="Hybrid KV drain timed out"):
+                runner.shutdown()
+    finally:
+        release.set()
+    assert finished.wait(timeout=5)
+    assert receiver.engine is engine
+    assert calls == ["cam"]

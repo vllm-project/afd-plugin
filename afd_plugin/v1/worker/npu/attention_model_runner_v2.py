@@ -4,9 +4,15 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
+import re
 from collections.abc import Iterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
+from os import _exit
+from threading import Thread
 from types import MethodType
 from typing import TYPE_CHECKING, cast
 
@@ -58,12 +64,64 @@ from afd_plugin.v1.worker.npu.dspark_speculator import AFDDSparkSpeculator
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
+        KVCacheRecvingThread,
         MooncakeConnector,
     )
 
     from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
 _AFD_FULLGRAPH_HOOK_MARKER = "_afd_fullgraph_replay_hook_active"
+_HYBRID_DRAIN_TIMEOUT_S = 60.0
+_STALLED_KV_EXIT_CODE = 70  # EX_SOFTWARE, as for an undrainable DBO stage.
+
+
+def _join_hybrid_receiver(
+    receiver: KVCacheRecvingThread, parallel_config: ParallelConfig
+) -> None:
+    """Drain a quiesced Ascend 7dcdb690 receiver under one deadline."""
+    completion: Future[None] = Future()
+
+    def drain() -> None:
+        try:
+            # A peer handler may resubmit to the pool until its last request.
+            # task_done() precedes the final notification, so join both.
+            receiver.request_queue.join()
+            receiver.executor.shutdown(wait=True)
+        except BaseException as exc:
+            completion.set_exception(exc)
+        else:
+            completion.set_result(None)
+
+    waiter = Thread(target=drain, name="afd-hybrid-drain", daemon=True)
+    waiter.start()
+    waiter.join(timeout=_HYBRID_DRAIN_TIMEOUT_S)
+    if waiter.is_alive():
+        # Unwinding could free storage used by an outstanding transfer.
+        # Python also joins executor threads at exit, potentially forever.
+        # Only fail-stop a supervised worker. vLLM 62d4bc3c names these in
+        # WorkerProc.make_worker_process and CoreEngineProcManager. A uni
+        # executor runs its worker in the dedicated DP engine process.
+        proc = mp.current_process()
+        message = (
+            f"AFD Hybrid KV drain timed out after {_HYBRID_DRAIN_TIMEOUT_S}s "
+            f"in {proc.name} (pid={os.getpid()}); KV and model still live"
+        )
+        if mp.parent_process() is not None and (
+            (proc.daemon and re.fullmatch(r"VllmWorker-[0-9]+", proc.name))
+            or (
+                parallel_config.distributed_executor_backend == "uni"
+                and re.fullmatch(r"EngineCore_DP[0-9]+", proc.name)
+            )
+        ):
+            # Avoid the logging lock in a stalled process.
+            try:
+                os.write(
+                    2, f"{message}; exiting worker ({_STALLED_KV_EXIT_CODE})\n".encode()
+                )
+            finally:
+                _exit(_STALLED_KV_EXIT_CODE)
+        raise TimeoutError(message)
+    completion.result(timeout=0)
 
 
 @contextmanager
@@ -564,8 +622,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             ).connector_worker
             if worker is not None and worker.kv_recv_thread is not None:
                 receiver = worker.kv_recv_thread
-                receiver.request_queue.join()
-                receiver.executor.shutdown(wait=True)
+                _join_hybrid_receiver(receiver, self.vllm_config.parallel_config)
                 receiver.engine = None
         global_te.unregister_buffer()
 
