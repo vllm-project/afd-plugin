@@ -19,13 +19,20 @@ Multi-pod P/D: [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/
 
 ## Checkpoints
 
-| Checkpoint | Size | FFN `--moe-backend` (in `FFN_ARGS`) | Payload | Recipes |
+| Checkpoint | Size | FFN experts kernel (vLLM's `auto`) | Payload | Recipes |
 | --- | --- | --- | --- | --- |
-| `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | `humming`: W4A8 MXFP4 experts, `deepep_v2` wire, SM90, `humming-kernels` (in `vllm/vllm-openai`); `marlin` = W4A16, `standard` wire | FP8 (BF16 with `marlin`) | `4a4f_*`, ≈96 GB/FFN rank |
-| `zai-org/GLM-5.3` | 756 GB | `deep_gemm`: block-FP8 experts, needs DeepGEMM | FP8 on Hopper, BF16 on Blackwell | [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md) |
+| `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | W4A8 MXFP4 experts: Humming on SM90 (`humming-kernels`, in `vllm/vllm-openai`), TRT-LLM on SM100 | FP8 on SM90, BF16 on SM100 | `4a4f_*`, ≈96 GB/FFN rank |
+| `zai-org/GLM-5.3` | 756 GB | Block-FP8 experts: DeepGEMM on SM90, TRT-LLM on SM100 | FP8 on SM90, BF16 on SM100 | [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md) |
 
-The payload follows the FFN kernel; the connector's `payload_format` is ignored.
-Run the native control with the same `--moe-backend`.
+No recipe sets `--moe-backend`; pass one in `FFN_ARGS` (`EXTRA_ARGS` for
+`native_dp8.sh`) to override vLLM's choice. The payload follows the FFN kernel;
+the connector's `payload_format` is ignored. The FFN takes modular kernels only,
+so the native control can run another one.
+
+The `4a4f_*` recipes and `native_dp8.sh` pass
+`--quantization-config '{"linear":{"activation":null}}'` (on Attention for AFD),
+as the E2E cases do: on SM100, vLLM 0.34 cannot load the MXFP4 checkpoint
+without it.
 
 ## Defaults (`4a4f_*`)
 
@@ -59,5 +66,6 @@ Run the native control with the same `--moe-backend`.
 - DBO splits decode steps only; micro-batched GLM prefill is not correct yet.
   With MTP, verification steps split on request boundaries (native vLLM 0.34,
   #61464).
-- Not GPU-validated on Humming and the FFN service; the FP8 recipes are not
-  validated on SM100. No P2P connector.
+- The matching E2E cases (eager, graph, DBO, MTP, MTP + DBO) pass on two GB200
+  trays; the recipes themselves, Humming on SM90, eager DBO and the FP8 recipes
+  are not validated on the FFN service. No P2P connector.

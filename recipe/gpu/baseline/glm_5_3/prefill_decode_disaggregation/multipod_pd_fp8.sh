@@ -24,7 +24,7 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 
 # Prefill: identical in multipod_pd_afd_fp8.sh, so both deployments share it.
 ENGINE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
-             --moe-backend "${MOE_BACKEND:-deep_gemm}" --enable-prefix-caching)
+             --enable-prefix-caching)
 PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
               --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
               --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")

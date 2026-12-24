@@ -3,17 +3,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #
 # GLM-5.3 MXFP4xFP8 on DeepEPM2NAFDConnector, 4A4F eager mode on one 8-GPU
-# node: FFN DP4 x TP1 (64 MXFP4 experts per rank, Humming) and Attention DP4 x TP1.
+# node: FFN DP4 x TP1 (64 MXFP4 experts per rank) and Attention DP4 x TP1.
 # Settings and running in a pod: recipe/gpu/common/README.md
 # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
 
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
-# MXFP4 experts on vLLM's Humming experts kernel, W4A8 with the checkpoint's
-# block-128 FP8 activations, so the payload is FP8. A --moe-backend in
-# FFN_ARGS overrides it.
-FFN_ARGS="--moe-backend humming ${FFN_ARGS:-}"
+# vLLM picks the experts kernel for the GPU. BF16 inputs for Attention's MXFP4
+# linear layers: on SM100, vLLM 0.34 has no kernel for the checkpoint's
+# block-128 FP8 ones and fails to load. ATTN_ARGS is split on whitespace: the
+# JSON has no spaces.
+ATTN_ARGS="--quantization-config={\"linear\":{\"activation\":null}} ${ATTN_ARGS:-}"
 MODE=eager
 SERVE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --api-server-count 1
             --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 8192)

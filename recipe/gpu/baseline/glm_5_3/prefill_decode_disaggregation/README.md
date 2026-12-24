@@ -33,9 +33,10 @@ experts, and KV for one `MAX_MODEL_LEN` sequence (≈61 KB/token, FP8 cache).
 | `--max-num-batched-tokens` | `MAX_NUM_BATCHED_TOKENS` (16384) | default |
 | `--gpu-memory-utilization` | `GPU_MEMORY_UTILIZATION_PREFILL` (0.90) | `GPU_MEMORY_UTILIZATION_DECODE` (0.9) |
 
-Both: `--kv-cache-dtype fp8`, `--enable-ep-weight-filter`, `--moe-backend`
-`MOE_BACKEND` (`deep_gemm`), `--enable-prefix-caching`, `--max-model-len`
-`MAX_MODEL_LEN` (262144), served name `SERVED_MODEL_NAME` (`glm-5.3`).
+Both: `--kv-cache-dtype fp8`, `--enable-ep-weight-filter`,
+`--enable-prefix-caching`, `--max-model-len` `MAX_MODEL_LEN` (262144), served
+name `SERVED_MODEL_NAME` (`glm-5.3`). vLLM picks the experts kernel; pass
+`--moe-backend` in `VLLM_ARGS` to override it.
 
 ```bash
 R=recipe/gpu/baseline/glm_5_3/prefill_decode_disaggregation/multipod_pd_fp8.sh
@@ -71,7 +72,7 @@ exactly `PREFILL_INSTANCES` / `DECODE_INSTANCES` leaders (1/1 or 2/2).
 | `--max-num-batched-tokens` | `MAX_NUM_BATCHED_TOKENS` (32768) | default |
 | `--gpu-memory-utilization` | `GPU_MEMORY_UTILIZATION_PREFILL` (0.88) | `GPU_MEMORY_UTILIZATION_DECODE` (0.9) |
 
-Both: `--enable-ep-weight-filter`, `--moe-backend` `MOE_BACKEND` (`deep_gemm`),
+Both: `--enable-ep-weight-filter`,
 `--max-model-len` `MAX_MODEL_LEN` (1048576), prefix caching unless
 `ENABLE_PREFIX_CACHING=0`, default KV dtype. `ENABLE_MTP=1`: MTP 1/3 as
 [above](#mtp); the decode graph becomes 32 tokens.

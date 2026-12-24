@@ -20,8 +20,7 @@ GPUS_PER_POD=${GPUS_PER_POD:-4} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-1}
 PD_PREFILL_INSTANCES=${PREFILL_INSTANCES:-1} PD_DECODE_INSTANCES=${DECODE_INSTANCES:-1}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 
-ENGINE_ARGS=(--enable-ep-weight-filter --max-model-len "$MAX_MODEL_LEN"
-             --moe-backend "${MOE_BACKEND:-deep_gemm}")
+ENGINE_ARGS=(--enable-ep-weight-filter --max-model-len "$MAX_MODEL_LEN")
 if [[ ${ENABLE_PREFIX_CACHING:-1} == 1 ]]; then
     ENGINE_ARGS+=(--enable-prefix-caching)
 else

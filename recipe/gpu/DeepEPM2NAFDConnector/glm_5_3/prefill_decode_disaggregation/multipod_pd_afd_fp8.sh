@@ -8,7 +8,7 @@
 # baseline/glm_5_3/prefill_decode_disaggregation/multipod_pd_fp8.sh. The decode
 # is one Attention + FFN deployment over the pods of LAYOUT (pod POD_INDEX runs
 # entry AFD_<POD_INDEX>); Attention takes the KV over NIXL, the FFN (the
-# standalone FFN service, DeepGEMM FP8 experts) holds none. HW picks the
+# standalone FFN service, FP8 experts) holds none. HW picks the
 # profile: gb200 = prefill DP8 over 2 x 4 GPUs, decode 0A4F,0A4F,4A0F,4A0F;
 # h100 = prefill DP32 over 4 x 8 GPUs, decode 0A8F,0A8F,8A0F,8A0F.
 # Settings and running in pods: recipe/gpu/common/README.md
@@ -28,16 +28,14 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 
 # Prefill: identical in multipod_pd_fp8.sh, so both deployments share it.
 ENGINE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
-             --moe-backend "${MOE_BACKEND:-deep_gemm}" --enable-prefix-caching)
+             --enable-prefix-caching)
 PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
               --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
               --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")
 
-# Decode (afd_colocation.sh): FFN only: its block-FP8 experts run vLLM's
-# DeepGEMM grouped GEMMs, so the dispatch payload is FP8. A --moe-backend in
-# FFN_ARGS overrides it.
+# Decode (afd_colocation.sh). vLLM picks the FFN's experts kernel for the GPU,
+# and the dispatch payload follows it.
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
-FFN_ARGS="--moe-backend deep_gemm ${FFN_ARGS:-}"
 MODE=${MODE:-graph}
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8,16,24,32}   # ascending
 ATTN_BATCHED_TOKENS=4096

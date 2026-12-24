@@ -27,7 +27,7 @@ its exact filenames and defaults.
 ├── deepseek_v2_lite/       # BF16 payload
 ├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
 ├── gemma4_26b_a4b/         # BF16 payload, text model
-├── glm_5_3/                # MXFP4 experts on Humming or FP8 on DeepGEMM
+├── glm_5_3/                # MXFP4 or FP8 experts, kernel picked by vLLM
 └── qwen3_30b_a3b/          # BF16 payload
 ```
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.e2e.models.glm_5_3 import cases as glm_cases
 from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
@@ -128,6 +129,23 @@ def test_glm_recipes_start_the_ffn_service(recipe: Path) -> None:
     assert "--tensor-parallel-size 1 --data-parallel-size 4 " in ffn
     assert attention.startswith("CUDA_VISIBLE_DEVICES=4,5,6,7 vllm serve /models/m ")
     assert ATTENTION_STOP in attention
+
+
+@pytest.mark.parametrize("recipe", GLM_RECIPES, ids=recipe_id)
+def test_glm_recipes_match_the_e2e_kernel_settings(recipe: Path) -> None:
+    """vLLM picks the experts kernel, which differs by GPU. Only Attention runs
+    the MXFP4 linear layers, which vLLM 0.34 cannot load on SM100 as stored."""
+    pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
+    ffn, attention = pod["ffn.log"], pod["attn.log"]
+
+    (linear_inputs,) = (
+        arg
+        for arg in glm_cases.COMMON_VLLM_ARGS
+        if arg.startswith("--quantization-config")
+    )
+    assert linear_inputs in attention
+    assert linear_inputs not in ffn
+    assert "--moe-backend" not in ffn + attention
 
 
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)

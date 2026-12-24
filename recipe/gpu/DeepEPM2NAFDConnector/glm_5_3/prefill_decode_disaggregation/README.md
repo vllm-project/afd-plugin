@@ -5,7 +5,7 @@
 and an AFD decode on `DeepEPM2NAFDConnector`: Attention is the NIXL KV
 consumer, the FFN runs on the
 [standalone FFN service](../../../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
-with DeepGEMM FP8 experts (FP8 payload). One role per pod (`ROLE=prefill|afd|proxy`);
+with the experts kernel vLLM picks for the GPU. One role per pod (`ROLE=prefill|afd|proxy`);
 launcher and run settings:
 [Multi-pod prefill/decode](../../../common/README.md#multi-pod-prefilldecode).
 
@@ -35,7 +35,7 @@ Attention holds no routed experts (`--enable-ep-weight-filter`).
 | Mode | `MODE` (`graph`): `FULL_DECODE_ONLY`, `CUDAGRAPH_CAPTURE_SIZES` (`1,2,4,8,16,24,32`) | follows Attention |
 | `--max-num-seqs` per DP rank | `MAX_NUM_SEQS_ATTN` (32) | none |
 | `--max-num-batched-tokens` | 4096 | none |
-| `--moe-backend` | none | `deep_gemm` (first in `FFN_ARGS`) |
+| `--moe-backend` | none | vLLM's `auto`; override in `FFN_ARGS` |
 
 Both: `--kv-cache-dtype fp8`, `--max-model-len` `MAX_MODEL_LEN` (262144),
 `--gpu-memory-utilization` `GPU_MEMORY_UTILIZATION_DECODE` (0.9). `DBO=1`:
