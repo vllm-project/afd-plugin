@@ -199,13 +199,16 @@ def test_model_config_rewrites_architecture_in_private_copy(
     [False, True],
     ids=["full-model", "routed-experts-shell"],
 )
+@pytest.mark.parametrize("alias", ["", "AFD"], ids=["native-name", "afd-name"])
 def test_routed_connector_selects_the_ffn_only_shell(
     model_utils,
     architecture,
     full_architecture,
     routed_architecture,
     routed_experts_connector,
+    alias,
 ):
+    architecture = f"{alias}{architecture}"
     hf_config = SimpleNamespace(architectures=[architecture])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
