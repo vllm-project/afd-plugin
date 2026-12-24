@@ -483,18 +483,22 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:
         return parse_afd_config(vllm_config, expected_role="attention")
 
-    # Patch reason: native V2 load_model has no AFD connector lifecycle.
+    # Patch reason: native V2 load_model has no AFD connector lifecycle, and
+    # loads a Gemma 4 MTP assistant with the target's expert parallelism.
     # Patch functionality: initialize the AFD connector after native weight
     # loading so Attention and FFN model loading overlap across roles.
     # Routed-experts connectors receive the loaded MoE layer order for their
     # cross-rank handshake. A Gemma 4 MTP assistant, which has no experts,
-    # loads with a config that leaves out AFD's expert parallelism.
+    # loads without expert parallelism (gpu_gemma4_mtp).
     # Signature: matches vLLM v0.34.0 GPUModelRunnerV2.load_model exactly.
     # Upstream: vllm/v1/worker/gpu/model_runner.py, load_model;
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Delegation exception: native loading and model injection remain in super;
     # only the AFD connector handshake follows native loading.
-    # Removal plan: remove when native loading supports connector lifecycle hooks.
+    # Removal plan, connector lifecycle: remove when native loading supports
+    # connector lifecycle hooks. No comparable vLLM PR: vllm#33961 (Elastic AFD,
+    # open) starts its connector only for the V1 runners.
+    # Removal plan, assistant: remove when the pinned vLLM contains vllm#56936.
     def load_model(
         self,
         load_dummy_weights: bool = False,

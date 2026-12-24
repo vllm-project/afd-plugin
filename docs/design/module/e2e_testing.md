@@ -299,7 +299,7 @@ twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
 Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
 which reads `/metrics` before and after the task: every Attention engine must
 draft and accept tokens, and accept no more than it drafted. It sets no
-acceptance-rate or throughput threshold.
+acceptance-rate or throughput threshold. Gemma 4's MTP case uses it too.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank

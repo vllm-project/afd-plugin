@@ -152,6 +152,9 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/model_executor/models/gemma4.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Removal plan: remove when vLLM lets a model take its routed experts from
+    # outside. No comparable vLLM PR: vllm#33961 (Elastic AFD, open) changes
+    # DeepSeek-V2 and Step3, not Gemma 4 or FusedMoEFactory.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)

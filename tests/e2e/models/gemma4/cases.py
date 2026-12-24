@@ -5,13 +5,8 @@
 from __future__ import annotations
 
 import json
-import math
 import os
-import re
-import urllib.request
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import replace
 
 from tests.e2e.case import (
     Case,
@@ -20,10 +15,10 @@ from tests.e2e.case import (
     FfnService,
     Gsm8kSettings,
     Gsm8kTask,
-    JsonValue,
     Mrv2Check,
     Phase,
 )
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 # Native vLLM controls.
@@ -46,8 +41,6 @@ MTP_SPECULATIVE_TOKENS = 3
 # With the assistant, vLLM's default H100 attention backend allows only
 # piecewise CUDA graphs, and AFD's Attention needs full decode graphs.
 MTP_ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
-MTP_ACCEPTED_TOKENS_METRIC = "vllm:spec_decode_num_accepted_tokens_total"
-METRICS_TIMEOUT_S = 30
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The checkpoint names the multimodal class; every role serves the text model.
 TEXT_ONLY_ARGS = (
@@ -64,55 +57,6 @@ DBO_DECODE_THRESHOLD = 2
 DBO_PREFILL_THRESHOLD = 8
 CAPTURE_SIZE = 8
 MAX_MODEL_LEN = 4096
-
-
-def mtp_accepted_tokens(metrics: str, attention_engines: int) -> dict[str, JsonValue]:
-    """Each Attention engine's accepted draft tokens from vLLM's /metrics text.
-
-    Raises unless every engine reports a finite count above zero.
-    """
-    accepted: dict[str, float] = {}
-    for line in metrics.splitlines():
-        engine = re.search(r'engine="([^"]+)"', line)
-        if line.startswith(MTP_ACCEPTED_TOKENS_METRIC + "{") and engine:
-            accepted[engine[1]] = float(line.rsplit(" ", 1)[1])
-    if len(accepted) != attention_engines or not all(
-        math.isfinite(count) and count > 0 for count in accepted.values()
-    ):
-        raise RuntimeError(
-            f"MTP drafts were not accepted on every Attention engine: {accepted}"
-        )
-    return {**accepted}
-
-
-@dataclass(frozen=True)
-class MtpGsm8kTask:
-    """GSM8K, then vLLM's counters: every Attention engine accepted drafts."""
-
-    gsm8k: Gsm8kTask
-    attention_engines: int
-
-    def resolve(
-        self, environment: Mapping[str, str]
-    ) -> tuple[MtpGsm8kTask, tuple[str, ...]]:
-        gsm8k, reasons = self.gsm8k.resolve(environment)
-        return replace(self, gsm8k=gsm8k), reasons
-
-    def execute(
-        self, *, base_url: str, model_name: str, checkpoint: str, output_path: Path
-    ) -> dict[str, JsonValue]:
-        result = self.gsm8k.execute(
-            base_url=base_url,
-            model_name=model_name,
-            checkpoint=checkpoint,
-            output_path=output_path,
-        )
-        with urllib.request.urlopen(
-            f"{base_url}/metrics", timeout=METRICS_TIMEOUT_S
-        ) as response:
-            metrics = response.read().decode()
-        accepted = mtp_accepted_tokens(metrics, self.attention_engines)
-        return {**result, "mtp_accepted_tokens": accepted}
 
 
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
@@ -194,7 +138,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         phases=(
             Phase(
                 "evaluation",
-                MtpGsm8kTask(gsm8k, attention_dp) if mtp else gsm8k,
+                SpeculativeTask(gsm8k, engines=attention_dp) if mtp else gsm8k,
                 (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if not baseline and graph
                 else (),
