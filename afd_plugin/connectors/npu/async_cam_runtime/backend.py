@@ -50,9 +50,31 @@ class RegisteredFFNWork(Protocol):
     def poll_experts(self) -> RegisteredExpertBatch | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class DispatchLimits:
+    """Bound source geometry. A window remains owned until its return is ordered."""
+
+    window_count: int
+    max_inflight: int
+    max_tokens_per_dispatch: int
+    max_tokens_per_round: int
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_inflight <= self.window_count:
+            raise ValueError("In-flight capacity must fit the registered windows")
+        if min(self.max_tokens_per_dispatch, self.max_tokens_per_round) < 1:
+            raise ValueError("Dispatch and round capacities must be positive")
+
+    @property
+    def supports_concurrent_dispatch(self) -> bool:
+        return self.max_inflight > 1
+
+
 class CAMSession(FFNExecutionSession, ABC):
     """Common lifecycle; registered-buffer sessions also supply nonblocking work."""
 
+    # Legacy compact transports and V1 serialize through the receive hook.
+    dispatch_limits: DispatchLimits | None = None
     supports_megaffn_service = False
     persistent_pd = False
     shares_scheduler_batch_limit = True

@@ -97,7 +97,7 @@ def resolve_role_rank(vllm_config: VllmConfig, config: AFDConfig) -> int:
             raise ValueError(
                 f"Invalid local AFDPD rank {role_rank} for {placement.role}"
             )
-        role_rank += placement.rank_offset
+        role_rank = placement.source_rank_mapping[role_rank]
     if config.role == "attention":
         role_size = config.num_attention_ranks
     elif config.role == "ffn":

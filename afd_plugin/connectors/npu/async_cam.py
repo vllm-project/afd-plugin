@@ -54,6 +54,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.backend import (
     CAMBackend,
+    DispatchLimits,
     select_cam_backend,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.compact_payload import (
@@ -500,6 +501,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
     @property
     def has_pending_attention(self) -> bool:
         return self._session.has_pending_attention
+
+    @property
+    def dispatch_limits(self) -> DispatchLimits | None:
+        return self._session.dispatch_limits
 
     @property
     def allows_overlapping_attention_windows(self) -> bool:

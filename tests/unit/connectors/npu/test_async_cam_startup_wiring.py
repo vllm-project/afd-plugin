@@ -2489,8 +2489,21 @@ def test_cam_v2_factor_negotiates_aligned_budget(
 def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, windows, rows):
     session = cam_v2_session(role="da", windows=windows)
     assert session.capacity == 512 and session.da_window_count == windows
+    limits = session.dispatch_limits
+    assert limits.window_count == limits.max_inflight == windows
+    assert limits.max_tokens_per_dispatch == limits.max_tokens_per_round == 512
+    assert limits.supports_concurrent_dispatch is (windows > 1)
     assert session.da_rows == rows
     assert session.pa_rows == 59008
+
+
+def test_round_source_separates_message_capacity_from_round_size(cam_v2_session):
+    session = cam_v2_session(role="pa", tp=1, pa_comm_round_tokens=4096)
+    limits = session.dispatch_limits
+    assert limits.window_count == limits.max_inflight == 1
+    assert limits.max_tokens_per_dispatch == 32768
+    assert limits.max_tokens_per_round == 4096
+    assert not limits.supports_concurrent_dispatch
 
 
 @pytest.mark.parametrize("quantum", [0, 32769])

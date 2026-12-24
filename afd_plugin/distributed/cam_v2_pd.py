@@ -54,6 +54,11 @@ class CamV2PDPlacement:
     rank_offset: int
     local_ranks: int
 
+    @property
+    def source_rank_mapping(self) -> range:
+        """Group-local rank to global AFD role rank, before device compaction."""
+        return range(self.rank_offset, self.rank_offset + self.local_ranks)
+
 
 def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     if role is None:
