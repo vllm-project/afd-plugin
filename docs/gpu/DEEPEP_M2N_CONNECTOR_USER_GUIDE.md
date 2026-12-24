@@ -90,8 +90,9 @@ post-load handshake and every rank uses it:
 
 | FFN experts kernel | Receive layout |
 | --- | --- |
-| DeepGEMM (`--moe-backend deep_gemm`) on block-FP8 experts, Hopper (SM90) | Expert-major: rows grouped per local expert, each group aligned to 128 rows. DeepGEMM reads the receive buffer in place, without vLLM's permute and gather. |
-| Any other kernel, including DeepGEMM on Blackwell | Token-major: one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights; one reply row per token. |
+| DeepGEMM (`--moe-backend deep_gemm`) on block-FP8 experts, Hopper (SM90) | Expert-major (`do_expand=True`): rows grouped per local expert, each group aligned to 128 rows. DeepGEMM reads the receive buffer in place, without vLLM's permute and gather. |
+| Non-batched Humming (`HummingGroupedExperts`, `--moe-backend auto` or `humming` on Hopper weight-only 4-bit experts) | Expert-major (`do_expand=True`, `expert_alignment=1`): packed per-expert rows read directly from the receive buffer with FFN-side local expert reduction on combine. |
+| Any other kernel, including DeepGEMM on Blackwell | Token-major (`do_expand=False`): one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights; one reply row per token. |
 
 These are vLLM's two DeepEP V2 receive layouts (`do_expand=True` and
 `do_expand=False`). The FFN runs each MoE layer as vLLM's `FusedMoEKernel`,
@@ -358,6 +359,16 @@ The connector sets DeepEP's GIN switch (`EP_DISABLE_GIN`) itself from the
 network plan; do not set it in the launch environment. NICs are NCCL's own
 per-GPU choice. On RoCE whose rails are separate, unrouted subnets, pin every
 rank to NICs on one shared rail with `NCCL_IB_HCA`.
+
+For multi-node deployments using `network.hybrid: "on"` with pure-role pods
+(no pod mixing Attention and FFN ranks, e.g., `0A8F,8A0F`) and an expert-major
+receive layout (`do_expand=True`), `afdEP-comm` also accepts optional lossy
+E4M3 combine compression via `AFDEP_HYBRID_FP8_COMBINE=1` and
+`AFDEP_HYBRID_FP8_COMBINE_MIN_BUCKET=<tokens>` (set identically on all
+Attention and FFN ranks). Pure-role pods allow full-duplex unidirectional RoCE
+and satisfy `afdEP-comm`'s hybrid FP8 combine requirement; validate task
+accuracy and measure end-to-end TPOT per model, as models whose combine traffic
+is already hidden behind Attention compute see limited or batch-specific gains.
 
 `num_lanes` and the DBO setting must match on both roles; the Attention-side
 capacity and bucket ladder are adopted by the FFN in the handshake. An FFN rank
