@@ -38,6 +38,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     local_model_info,
     plan_stage,
     precompile_buckets,
+    resolve_bucket_num_sms,
     resolve_capacity_tokens_per_rank,
     resolve_expert_hidden_size,
     resolve_num_lanes,
@@ -1559,7 +1560,8 @@ def _logged_ffn_connector(monkeypatch, num_lanes: int, capturing: bool = False):
         else []
     )
     connector.stage_plans = {
-        lane: SimpleNamespace(bucket=8, do_cpu_sync=False) for lane in range(num_lanes)
+        lane: SimpleNamespace(bucket=8, do_cpu_sync=False, num_sms=0)
+        for lane in range(num_lanes)
     }
 
     def experts(rows, out):
@@ -2136,7 +2138,7 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
     connector.num_lanes = 1
     connector.lanes = [_AttnLane()]
     connector.lane_streams = [lane_stream]
-    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
+    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False, num_sms=0)}
 
     assert connector.topk_idx_dtype is torch.int64
 
@@ -2225,7 +2227,7 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
     connector.num_lanes = 1
     connector.lanes = [_AttnCommLane(logical_domain=(1, 3))]
     connector.lane_streams = [lane_stream]
-    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
+    connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False, num_sms=0)}
     connector.network_plan = SimpleNamespace(num_domains=1)
     connector._init_dispatch_sm_handoff()
     assert connector.dispatch_sm_handoff is True
@@ -2298,3 +2300,148 @@ def test_capture_edges_launched_kernel_walks_past_single_block_completion(monkey
         )
         is None
     )
+
+
+def test_num_sms_by_bucket_parsing_round_trip_and_resolution():
+    """``num_sms_by_bucket`` normalizes string/int threshold keys, round-trips
+    through ``to_mapping``, rejects invalid inputs and ``nixl_afd``, and picks
+    the largest threshold ``<= bucket``.
+    """
+    cfg = DeepEPM2NConfig.from_mapping(
+        {"num_sms": 14, "num_sms_by_bucket": {"48": 6, "12": 8}}
+    )
+    assert cfg.num_sms_by_bucket == ((12, 8), (48, 6))
+    assert cfg.to_mapping()["num_sms_by_bucket"] == {"12": 8, "48": 6}
+    assert DeepEPM2NConfig.from_mapping(cfg.to_mapping()) == cfg
+
+    assert resolve_bucket_num_sms(6, cfg.num_sms, cfg.num_sms_by_bucket) == 14
+    assert resolve_bucket_num_sms(12, cfg.num_sms, cfg.num_sms_by_bucket) == 8
+    assert resolve_bucket_num_sms(32, cfg.num_sms, cfg.num_sms_by_bucket) == 8
+    assert resolve_bucket_num_sms(48, cfg.num_sms, cfg.num_sms_by_bucket) == 6
+    assert resolve_bucket_num_sms(128, cfg.num_sms, cfg.num_sms_by_bucket) == 6
+
+    plan = plan_stage(
+        AFDDPMetadata([48, 48]),
+        attn_size=2,
+        attn_tp_size=1,
+        capacity_tokens_per_rank=128,
+        bucket_granularity=1,
+        graph_mode=True,
+        bucket_ladder=(8, 16, 48, 64),
+        default_num_sms=cfg.num_sms,
+        num_sms_by_bucket=cfg.num_sms_by_bucket,
+    )
+    assert plan.bucket == 48
+    assert plan.num_sms == 6
+
+    for bad in (
+        {"0": 6},
+        {"-4": 6},
+        {"16": -1},
+        {"16": True},
+        {"abc": 6},
+    ):
+        with pytest.raises(ValueError, match="num_sms_by_bucket"):
+            DeepEPM2NConfig.from_mapping({"num_sms_by_bucket": bad})
+
+    with pytest.raises(ValueError, match="nixl_afd"):
+        DeepEPM2NConfig.from_mapping(
+            {"transport": "nixl_afd", "num_sms_by_bucket": {"16": 6}}
+        )
+
+
+def test_afdep_lane_routes_each_bucket_tier_to_its_own_buffer(monkeypatch):
+    """When ``num_sms_by_bucket`` is configured, ``AfdepCommTransport`` builds
+    one dedicated ``afdep.Lanes`` per reachable SM tier sized to that tier's
+    max bucket, sets per-buffer comm streams, and routes dispatch/collect and
+    ``comm_stream`` to the selected tier's buffer.
+    """
+    built_configs: list[dict[str, object]] = []
+    seen_calls: list[tuple[int, int, str]] = []
+    closed_sms: list[int] = []
+
+    class _FakeBuffer:
+        role = "attention"
+        role_rank = 0
+        topk_idx_dtype = torch.int64
+        logical_domain = (2, 4)
+
+        def __init__(self, sms: int) -> None:
+            self.sms = sms
+            self.comm_stream = f"comm-sms{sms}"
+
+        def source_dispatch(self, x, ids, w, x_scale=None, *, bucket, read_host_counts):
+            del x, ids, w, x_scale, read_host_counts
+            seen_calls.append((bucket, self.sms, "dispatch"))
+
+        def source_collect(self):
+            seen_calls.append((0, self.sms, "collect"))
+            return torch.zeros((1, 4), dtype=torch.bfloat16)
+
+    class _TieredFakeLanes:
+        def __init__(self, *, group, config, lanes):
+            self.group = group
+            self.config = config
+            built_configs.append(dict(config.kwargs))
+            self._sms = config.kwargs["num_sms"]
+            self._items = [_FakeBuffer(self._sms) for _ in range(lanes)]
+
+        def __len__(self):
+            return len(self._items)
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def close(self):
+            closed_sms.append(self._sms)
+
+    monkeypatch.setattr(afdep_comm_module, "Config", FakeConfig)
+    monkeypatch.setattr(afdep_comm_module, "Lanes", _TieredFakeLanes)
+    topology = M2NTopology(ffn_size=2, attn_size=2)
+    connector = _connector("attention", 0, topology, {"num_sms_by_bucket": {"16": 6}})
+    connector.transport_group = SimpleNamespace()
+    connector.transport = plan_transport_layout(
+        [RankPlacement(*topology.role(rank), "host:a") for rank in range(4)],
+        ffn_size=topology.ffn_size,
+    )
+    connector.network_plan = SimpleNamespace(hybrid=True, rdma_traffic_class=0)
+    connector.capacity_tokens_per_rank = 64
+
+    lanes = load_transport("afdep").build_lanes(connector._lane_build_context())
+    assert [(c["num_sms"], c["capacity_tokens_per_rank"]) for c in built_configs] == [
+        (0, 15),
+        (6, 64),
+    ]
+    lane = lanes[0]
+    x = torch.zeros((1, 4), dtype=torch.bfloat16)
+    ids = torch.zeros((1, 2), dtype=torch.int64)
+    w = torch.ones((1, 2), dtype=torch.float32)
+
+    connector._select_lane_num_sms(lane, 0)
+    assert lane.comm_stream == "comm-sms0"
+    lane.source_dispatch(x, ids, w, None, bucket=8, read_host_counts=False)
+    lane.source_collect()
+
+    connector._select_lane_num_sms(lane, 6)
+    assert lane.comm_stream == "comm-sms6"
+    lane.source_dispatch(x, ids, w, None, bucket=32, read_host_counts=False)
+    lane.source_collect()
+
+    connector._select_lane_num_sms(lane, 0)
+    assert lane.comm_stream == "comm-sms0"
+    lane.source_dispatch(x, ids, w, None, bucket=8, read_host_counts=False)
+    lane.source_collect()
+
+    lanes.close()
+    assert seen_calls == [
+        (8, 0, "dispatch"),
+        (0, 0, "collect"),
+        (32, 6, "dispatch"),
+        (0, 6, "collect"),
+        (8, 0, "dispatch"),
+        (0, 0, "collect"),
+    ]
+    assert closed_sms == [6, 0]

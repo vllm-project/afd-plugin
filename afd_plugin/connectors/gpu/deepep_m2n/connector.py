@@ -85,7 +85,7 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -129,6 +129,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
     NIXL_AFD_TRANSPORT,
     TRANSPORTS,
+    AdaptiveNumSMsLane,
     CombineGridHandle,
     CombineStreamLane,
     LaneBuildContext,
@@ -174,7 +175,9 @@ logger = init_logger(__name__)
 # ``fp8_scale_pow2``); the ``payload_format`` option is gone.
 # 9: the control plane delivers binary-packed payloads over a dedicated CPU
 # TCP channel instead of an NCCL process group.
-PROTOCOL_VERSION = "deepep_m2n/9"
+# 10: the handshake includes ``num_sms_by_bucket`` so ranks agree on per-bucket
+# transport SM counts.
+PROTOCOL_VERSION = "deepep_m2n/10"
 # Removed option: the wire format follows the FFN's experts kernels.
 DEPRECATED_PAYLOAD_FORMAT_OPTION = "payload_format"
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
@@ -235,6 +238,13 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             few DeepEP kernel sets compiled at startup.
         num_sms: SMs DeepEP kernels use; ``0`` = a fixed fraction of the
             device's SMs (24 on H100).
+        num_sms_by_bucket: Optional bucket-threshold table mapping a minimum
+            dispatch bucket (tokens per Attention rank) to an explicit transport
+            SM count (``0`` = transport default). For any bucket, the largest
+            threshold ``<= bucket`` applies; smaller buckets fall back to
+            ``num_sms``. Lets small buckets keep higher SM counts for low-latency
+            collectives while large buckets trim transport SMs to reduce compute
+            SM contention. ``afdep`` only.
         num_qps: RDMA queue pairs per DeepEP buffer; ``0`` = DeepEP's default.
         expert_num_sms: SMs vLLM's DeepGEMM kernels use on the FFN; ``0`` =
             all. DeepGEMM splits its tiles statically over a persistent grid,
@@ -265,6 +275,7 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
     network: NetworkConfig = field(default_factory=NetworkConfig)
     bucket_granularity: int = 1
     num_sms: int = 0
+    num_sms_by_bucket: tuple[tuple[int, int], ...] = ()
     num_qps: int = 0
     expert_num_sms: int = 0
     cpu_timeout_s: int = DEFAULT_TIMEOUT_S
@@ -287,6 +298,10 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
         if unknown:
             raise ValueError(f"unknown DeepEPM2NAFDConnector options: {unknown}")
         raw["network"] = NetworkConfig.from_mapping(raw.get("network"))
+        if "num_sms_by_bucket" in raw:
+            raw["num_sms_by_bucket"] = _parse_num_sms_by_bucket(
+                raw["num_sms_by_bucket"]
+            )
         config = cls(**raw)
         config.validate()
         return config
@@ -305,6 +320,21 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("bucket_granularity must be positive")
         if self.num_sms < 0:
             raise ValueError("num_sms must be non-negative")
+        seen_buckets: set[int] = set()
+        prev_bucket = 0
+        for min_bucket, sms in self.num_sms_by_bucket:
+            if type(min_bucket) is not int or min_bucket <= 0:
+                raise ValueError("num_sms_by_bucket keys must be positive integers")
+            if type(sms) is not int or sms < 0:
+                raise ValueError(
+                    "num_sms_by_bucket values must be non-negative integers"
+                )
+            if min_bucket in seen_buckets or min_bucket <= prev_bucket:
+                raise ValueError(
+                    "num_sms_by_bucket entries must have unique ascending buckets"
+                )
+            seen_buckets.add(min_bucket)
+            prev_bucket = min_bucket
         if self.expert_num_sms < 0 or self.expert_num_sms % 2:
             raise ValueError("expert_num_sms must be a non-negative even number")
         if self.cpu_sync_min_tokens < 0:
@@ -316,16 +346,87 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
         if not isinstance(self.combine_sm_handoff, bool):
             raise ValueError("combine_sm_handoff must be a boolean")
         if self.transport == NIXL_AFD_TRANSPORT and (
-            self.num_sms or self.num_qps or self.network != NetworkConfig()
+            self.num_sms
+            or self.num_sms_by_bucket
+            or self.num_qps
+            or self.network != NetworkConfig()
         ):
             raise ValueError(
-                "num_sms, num_qps and network are not supported yet with "
-                "transport 'nixl_afd' (NIXL uses its default kernel SMs and its own "
-                "network setup); leave them at their defaults"
+                "num_sms, num_sms_by_bucket, num_qps and network are not "
+                "supported yet with transport 'nixl_afd' (NIXL uses its default "
+                "kernel SMs and its own network setup); leave them at their "
+                "defaults"
             )
 
     def to_mapping(self) -> dict[str, Any]:
-        return {**asdict(self), "network": self.network.to_mapping()}
+        return {
+            **asdict(self),
+            "num_sms_by_bucket": {
+                str(min_bucket): sms for min_bucket, sms in self.num_sms_by_bucket
+            },
+            "network": self.network.to_mapping(),
+        }
+
+
+def _parse_num_sms_by_bucket(
+    raw: Any,
+) -> tuple[tuple[int, int], ...]:
+    if raw is None:
+        return ()
+    entries: list[tuple[int, int]] = []
+    if isinstance(raw, Mapping):
+        items: Iterable[tuple[Any, Any]] = raw.items()
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = []
+        for entry in raw:
+            if (
+                not isinstance(entry, Sequence)
+                or isinstance(entry, (str, bytes))
+                or len(entry) != 2
+            ):
+                raise ValueError(
+                    "num_sms_by_bucket must be a mapping of min_bucket -> num_sms"
+                )
+            items.append((entry[0], entry[1]))
+    else:
+        raise ValueError("num_sms_by_bucket must be a mapping of min_bucket -> num_sms")
+    seen: set[int] = set()
+    for raw_bucket, raw_sms in items:
+        if isinstance(raw_bucket, bool) or isinstance(raw_sms, bool):
+            raise ValueError("num_sms_by_bucket keys and values must be integers")
+        try:
+            min_bucket = int(raw_bucket)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"num_sms_by_bucket key {raw_bucket!r} is not an integer"
+            ) from exc
+        if type(raw_sms) is not int:
+            raise ValueError(f"num_sms_by_bucket value {raw_sms!r} must be an integer")
+        if min_bucket <= 0:
+            raise ValueError("num_sms_by_bucket keys must be positive integers")
+        if raw_sms < 0:
+            raise ValueError("num_sms_by_bucket values must be non-negative integers")
+        if min_bucket in seen:
+            raise ValueError(f"duplicate num_sms_by_bucket key: {min_bucket}")
+        seen.add(min_bucket)
+        entries.append((min_bucket, raw_sms))
+    entries.sort(key=lambda pair: pair[0])
+    return tuple(entries)
+
+
+def resolve_bucket_num_sms(
+    bucket: int,
+    default_num_sms: int,
+    num_sms_by_bucket: Sequence[tuple[int, int]] = (),
+) -> int:
+    """Resolve the transport SM count for ``bucket`` (``0`` = transport default)."""
+    resolved = default_num_sms
+    for min_bucket, sms in num_sms_by_bucket:
+        if bucket >= min_bucket:
+            resolved = sms
+        else:
+            break
+    return resolved
 
 
 # Attention derives the capacity from its own vLLM config and the FFN adopts
@@ -381,6 +482,7 @@ class StagePlan:
     bucket: int
     do_cpu_sync: bool
     graph_mode: bool
+    num_sms: int = 0
 
 
 def tokens_per_attention_rank(
@@ -413,6 +515,8 @@ def plan_stage(
     graph_mode: bool,
     bucket_ladder: Sequence[int],
     cpu_sync_min_tokens: int = 0,
+    default_num_sms: int = 0,
+    num_sms_by_bucket: Sequence[tuple[int, int]] = (),
 ) -> StagePlan:
     tokens = tokens_per_attention_rank(dp_metadata, attn_size, attn_tp_size)
     max_tokens = max(1, max(tokens))
@@ -447,6 +551,7 @@ def plan_stage(
         bucket=bucket,
         do_cpu_sync=do_cpu_sync,
         graph_mode=graph_mode,
+        num_sms=resolve_bucket_num_sms(bucket, default_num_sms, num_sms_by_bucket),
     )
 
 
@@ -583,6 +688,7 @@ def local_handshake_info(
         "bucket_ladder": None if bucket_ladder is None else list(bucket_ladder),
         "bucket_granularity": config.bucket_granularity,
         "cpu_sync_min_tokens": config.cpu_sync_min_tokens,
+        "num_sms_by_bucket": [list(pair) for pair in config.num_sms_by_bucket],
         "attn_tp_size": attn_tp_size,
         "compute_gate_on_attention": compute_gate_on_attention,
         "network": str(config.network.to_mapping()),
@@ -603,6 +709,7 @@ _MUST_MATCH = (
     "network",
     "bucket_granularity",
     "cpu_sync_min_tokens",
+    "num_sms_by_bucket",
 )
 
 
@@ -1211,6 +1318,16 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             raise ValueError("only FFN ranks hold local experts")
         if self.is_ffn and self.config.expert_num_sms:
             self._limit_expert_sms(self.config.expert_num_sms)
+        if self.config.num_sms_by_bucket:
+            device_sms = torch.cuda.get_device_properties(
+                self.device
+            ).multi_processor_count
+            max_bucket_sms = max(sms for _, sms in self.config.num_sms_by_bucket)
+            if max_bucket_sms > device_sms:
+                raise ValueError(
+                    f"num_sms_by_bucket max SM count {max_bucket_sms} exceeds "
+                    f"the device's {device_sms} SMs"
+                )
         torch.cuda.set_device(self.device)
         # Import the transport's library before any collective, so a missing
         # install fails here rather than after the peers built their groups.
@@ -1311,6 +1428,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             num_qps=self.config.num_qps,
             cpu_timeout_s=self.config.cpu_timeout_s,
             gpu_timeout_s=self.config.gpu_timeout_s,
+            num_sms_by_bucket=self.config.num_sms_by_bucket,
         )
 
     def _check_lane_roles(self) -> None:
@@ -1476,6 +1594,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             )
             # The transport takes exact dtypes and contiguous tensors; the lane
             # raises if the stage's previous exchange was not collected.
+            self._select_lane_num_sms(lane, plan.num_sms)
             lane.source_dispatch(
                 x.contiguous(),
                 lane_topk_ids.contiguous(),
@@ -1486,7 +1605,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             )
         _keep_alive_on(lane_stream, hidden_states, topk_ids, topk_weights)
         if self._dispatch_handoff_capturing():
-            self._gate_caller_on_dispatch(lane)
+            self._gate_caller_on_dispatch(lane, expected_num_sms=plan.num_sms)
 
     def combine_attention(
         self, ref_tensor: torch.Tensor, stage_idx: int
@@ -1535,6 +1654,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         lane_stream = self._lane_stream(ubatch_idx)
         self._join_step(ubatch_idx, lane_stream)
         with torch.cuda.stream(lane_stream):
+            self._select_lane_num_sms(lane, plan.num_sms)
             result = lane.worker_receive(
                 bucket=plan.bucket, read_host_counts=plan.do_cpu_sync
             )
@@ -1687,7 +1807,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def _dispatch_handoff_capturing(self) -> bool:
         return self._dispatch_sm_handoff and torch.cuda.is_current_stream_capturing()
 
-    def _gate_caller_on_dispatch(self, lane: M2NLane[Any]) -> None:
+    def _gate_caller_on_dispatch(
+        self, lane: M2NLane[Any], *, expected_num_sms: int = 0
+    ) -> None:
         """Start subsequent compute on the caller stream only once every block
         of the cooperative ``dispatch_impl`` kernel has begun running.
 
@@ -1698,7 +1820,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         """
         node = None
         if isinstance(lane, CombineStreamLane):
-            expected_grid = self.config.num_sms or None
+            expected_grid = expected_num_sms or self.config.num_sms or None
             single_domain = (
                 self.network_plan is not None and self.network_plan.num_domains == 1
             )
@@ -1929,6 +2051,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._step_fork_capturing = False
         self._lanes_joined.clear()
 
+    @staticmethod
+    def _select_lane_num_sms(lane: M2NLane[Any], num_sms: int) -> None:
+        if isinstance(lane, AdaptiveNumSMsLane):
+            lane.select_num_sms(num_sms)
+
     def _precompile_dispatch_kernels(self) -> None:
         """Compile every eager dispatch/combine variant before serving.
 
@@ -1948,12 +2075,18 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         start = time.perf_counter()
         for lane in self.lanes:
             for bucket, do_cpu_sync in buckets:
+                bucket_num_sms = resolve_bucket_num_sms(
+                    bucket, self.config.num_sms, self.config.num_sms_by_bucket
+                )
+                self._select_lane_num_sms(lane, bucket_num_sms)
                 if self.is_ffn:
                     received = lane.worker_receive(
                         bucket=bucket, read_host_counts=do_cpu_sync
                     )
                     rows = torch.zeros(
-                        received.handle.recv_shape, dtype=self.dtype, device=self.device
+                        received.handle.recv_shape,
+                        dtype=self.dtype,
+                        device=self.device,
                     )
                     lane.worker_reply(rows, received.handle)
                 else:
@@ -2244,6 +2377,8 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
                 graph_mode=graph_mode,
                 bucket_ladder=connector.bucket_ladder,
                 cpu_sync_min_tokens=connector.config.cpu_sync_min_tokens,
+                default_num_sms=connector.config.num_sms,
+                num_sms_by_bucket=connector.config.num_sms_by_bucket,
             )
             for stage_idx, dp_metadata in payload.dp_metadata_list.items()
         }
