@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-_MARKERS = ("AfdCamV2LogicalExpertsAbi1", "AfdCamV2RoleTableAbi2")
+_MARKERS = ("AfdCamV2LogicalExpertsAbi1", "AfdCamV2RoleTableAbi2", "AfdCamV2MeshAbi1")
 _SYMBOLS = tuple(
     f"aclnnAfdAsync{op}V2{suffix}"
     for op in ("DispatchSend", "DispatchRecv", "CombineSend", "CombineRecv")
@@ -54,7 +54,9 @@ def main() -> None:
         # Make the real provider a dependency. Even a non-null dlsym result
         # for an omitted export must not be accepted from that dependency.
         stub = Path(tmp) / "incomplete.so"
-        for missing in (_MARKERS[-1], *_SYMBOLS[:2]):
+        # CANN can retain the generic SONAME after packaging the V2 library.
+        (Path(tmp) / "libcust_opapi.so").symlink_to(provider)
+        for missing in (*_MARKERS, *_SYMBOLS[:2]):
             code = "\n".join(
                 f"void {symbol}(void) {{}}"
                 for symbol in (*_MARKERS, *_SYMBOLS)
@@ -71,6 +73,7 @@ def main() -> None:
                     "-x",
                     "none",
                     "-Wl,--no-as-needed",
+                    "-Wl,-rpath,$ORIGIN",
                     str(provider),
                     "-o",
                     str(stub),

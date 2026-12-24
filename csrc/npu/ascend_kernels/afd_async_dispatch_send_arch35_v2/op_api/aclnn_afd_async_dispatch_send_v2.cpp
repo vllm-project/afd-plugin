@@ -8,6 +8,8 @@
 // a wheel cannot silently send logical expert IDs to a physical-ID kernel.
 extern "C" __attribute__((visibility("default"))) void AfdCamV2LogicalExpertsAbi1() {}
 extern "C" __attribute__((visibility("default"))) void AfdCamV2RoleTableAbi2() {}
+// The mesh context has peer mappings but no CTP queue descriptors.
+extern "C" __attribute__((visibility("default"))) void AfdCamV2MeshAbi1() {}
 
 aclnnStatus aclnnAfdAsyncDispatchSendV2GetWorkspaceSize(
     const aclTensor* x, const aclTensor* sf, const aclTensor* topkIdx, const aclTensor* topkWeights,

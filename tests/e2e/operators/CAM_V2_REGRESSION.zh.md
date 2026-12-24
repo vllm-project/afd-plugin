@@ -96,7 +96,7 @@ X01–X03 在两侧共用编号。X02、X03 的主机部分是前置检查，最
 - 设备 SIMT 保留 512 线程，要求 `0 < E < 512`。同时仅接受已编译的完整规格。每 32 个激活共享一个 E8M0，两字节打为一个比例因子对。每条发送记录含 96 B 路由信息，每条 BF16 回程另含 32 B 权重空间。
 - DS 和 CR 直接使用模型的 `int64` 专家编号，合法值为 0 到 E−1，未选中的路线填 −1。直接调用的脚本要移除旧偏移。A 不占用专家编号。令 `L = E / F卡数`，专家 e 的物理目的地为 `A卡数 + e // L`，本地编号为 `e % L`。4A4F、E=384 时，专家 95、96、383 分别落在 rank 4 的 95、rank 5 的 0、rank 7 的 95。
 - PA 规划、DR 的直方图、前缀及给 GMM 的 `group_list` 采用本地编号。返回时 CS 按原有顺序合并同一 F 上的路线，CR 按 F 的相对编号去重。新旧版本要成套更新，旧的物理编号有时也会落入新范围，单靠输入值无法判断其语义。
-- 同时更新各端 wheel 和 V2 OPP。启动协商检查逻辑编号约定和布局，首次加载检查提供库的版本标识。新扩展要求 OPP 提供 `AfdCamV2LogicalExpertsAbi1` 和 `AfdCamV2RoleTableAbi2`。Poll 快照版本为 6，原有平衡布局仍为 1536 条候选、768 条出队。若设备来源槽比 F 多，两个私有工作区的记录数都放大到原容量的 `ceil(来源槽数 / F)` 倍。单条记录的字段顺序保持不变。
+- 同时更新各端 wheel 和 V2 OPP。启动协商检查逻辑编号约定和布局，首次加载检查提供库的版本标识。新扩展要求 OPP 提供 `AfdCamV2LogicalExpertsAbi1`、`AfdCamV2RoleTableAbi2` 和 `AfdCamV2MeshAbi1`。Poll 快照版本为 6，原有平衡布局仍为 1536 条候选、768 条出队。若设备来源槽比 F 多，两个私有工作区的记录数都放大到原容量的 `ceil(来源槽数 / F)` 倍。单条记录的字段顺序保持不变。
 
 ## 配置与容量
 
@@ -238,6 +238,23 @@ check_cam_topology 8 --attention-ranks 6 --dp-width 2 --attention-topology mixed
 ```
 
 `--skew-dp` 通过测试端的 TCPStore 控制发布顺序。先确认 DP0 的第一个来源已经发完，再让 DP1 发。所有 F 必须先完成掩码 `0b1100` 的回程，才允许 DP0 的第二个来源发出。正常算子不等待这个测试栅栏。验收时逐 rank 核对选中掩码、分组行数、每个窗口的回程位值、队列独立性和正常退出码。测试使用合成 FFN，不能据此判断模型出字和吞吐。
+
+### 单机 Layer 0 直连
+
+若 950DT 仅报告 Layer 0，加载同一版本的 V2 扩展和 OPP 后使用上面的
+`check_cam_topology` 函数。这里指定的是测试期望的网络层，运行时仍由驱动拓扑决定。
+
+```bash
+unset EP_HCCL_NET_LAYER
+export HCCL_OP_EXPANSION_MODE=AIV BATCH_SIZE_FACTOR=1.2
+check_cam_topology 8 --transport flash41 --network-layer 0 --dispatch-dtype mxfp8 \
+  --attention-topology mixed --dp-width 1 --num-pa-dps 2 --steps 2
+```
+
+每个 PA 和 DA 应各注册四个 FFN 对端，每个 FFN 分别注册两个 PA 和两个 DA。
+检查物理卡号、EID、监听端口和注册数量，确认没有 CTP 队列。仍需检查每个
+Attention 窗口的 `bits_match` 以及 FFN 实际接收到的路由行数。测试使用指定的
+专家路由，不需要创建模型或初始化 Ascend 的强制均衡配置。
 
 ### 双机测试
 

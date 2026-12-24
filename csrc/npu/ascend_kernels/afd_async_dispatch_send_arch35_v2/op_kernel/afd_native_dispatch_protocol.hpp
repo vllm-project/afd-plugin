@@ -15,6 +15,10 @@ constexpr int kAfdMaxSources = AfdNativeCapacity::kMaxSourceSlots;
 constexpr int kLegacySources = 4;
 constexpr int kAfdMaxExpertsPerRank = 512;
 constexpr int kAfdPeerTableOffset = 64;
+// A slot after both queue and peer tables selects direct UB_MEM on a
+// single-host mesh. The zero-initialized Layer 1 context retains CTP.
+constexpr int kAfdTransportIndex = kAfdPeerTableOffset + kAfdMaxPhysicalRanks;
+constexpr std::uint64_t kAfdMeshTransport = 1;
 constexpr std::size_t kAfdControlAlignment = 128;
 
 struct alignas(kAfdControlAlignment) AfdDispatchTokenCount {

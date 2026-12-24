@@ -369,6 +369,107 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"expected_sources >> (kNumRanks / 2) : 0));\n"
         b"        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
     )
+    # The scalar reducer can store into a peer's registered UB_MEM mapping.
+    # Use the same compact slot for the weight sidecar and the hidden row.
+    edits.replace(
+        "mesh_cs_return_slot",
+        b"struct CombineTask {\n",
+        b"""template <int kNumRanks, int kNumTopk, int kFfnRanks, bool kPaDeviceReturn,
+          int kReturnTokensPerRank, int kNumMaxTokensPerRank>
+constexpr EP_INLINE int64_t mesh_return_slot(int rank, int source, int global_token,
+                                             int master, int round_base) {
+    const int group = kPaDeviceReturn ? (kFfnRanks <= kNumTopk ? rank - kNumRanks / 2 : master)
+                                      : (kNumRanks < kNumTopk ? rank : master);
+    const int token = global_token - (source % (kNumRanks / 2)) * kNumMaxTokensPerRank;
+    return static_cast<int64_t>(group) * kReturnTokensPerRank + token +
+           (kPaDeviceReturn ? round_base : 0);
+}
+
+struct CombineTask {
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_window",
+        b"    handle::HcommJetty jetty(&ub->jetty_info, nullptr,\n"
+        b"                             kNumRanks > 1 ? device_context->scaleup_jetties : nullptr, vec_core_idx,\n"  # noqa: E501
+        b"                             error_status);\n"
+        b"    if constexpr (kNumRanks > 1) {\n",
+        b"""    const bool direct = AscendC::ReadGmByPassDCache(
+        device_context->scaleup_jetties + afd::kAfdTransportIndex) == afd::kAfdMeshTransport;
+    const auto return_window = [&](int source) __aicore__ {
+        if (!direct)
+            return combine_recv_buffer;
+        const int peer = source % (kNumRanks / 2);
+        const auto delta = kDaDual ? (da_base_slot + source / (kNumRanks / 2)) * da_window_stride : 0;
+        return reinterpret_cast<__gm__ uint8_t*>(
+            AscendC::ReadGmByPassDCache(device_context->scaleup_peer_ptrs + peer) +
+            combine_recv_buffer_offset + delta);
+    };
+    handle::HcommJetty jetty(&ub->jetty_info, nullptr,
+                             direct ? nullptr : device_context->scaleup_jetties, vec_core_idx, error_status);
+    if (!direct) {
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_no_sq",
+        b"    const auto sq_base_addr = kNumRanks > 1 ? reinterpret_cast<__gm__ uint8_t*>(ub->jetty_info.sq_base_addr) : nullptr;\n"  # noqa: E501
+        b"    const auto sq_head = kNumRanks > 1 ? static_cast<uint32_t>(ub->jetty_info.packed_head) : 0;\n",  # noqa: E501
+        b"""    const auto sq_base_addr = direct ? nullptr : reinterpret_cast<__gm__ uint8_t*>(ub->jetty_info.sq_base_addr);
+    const auto sq_head = direct ? 0u : static_cast<uint32_t>(ub->jetty_info.packed_head);
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_weight_address",
+        b"""            const auto is_local = not kDaDual and task.rank_idx == rank_idx;
+            const auto slot_group_idx = kNumRanks < kNumTopk ? rank_idx : master_topk_idx;
+            const auto src_token_idx = src_token_global_idx - rank_idx * kNumMaxTokensPerRank;
+            const auto local_slot_idx = static_cast<int64_t>(slot_group_idx) * kNumMaxTokensPerRank + src_token_idx;
+""",  # noqa: E501
+        b"""            const auto is_local = !issue_wqe;
+            const auto local_slot_idx = mesh_return_slot<kNumRanks, kNumTopk, kFfnRanks,
+                kPaDeviceReturn, kReturnTokensPerRank, kNumMaxTokensPerRank>(
+                    rank_idx, task.rank_idx, src_token_global_idx, master_topk_idx, return_round_base);
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_hidden_address",
+        b"""            const auto src_token_idx = meta[kNumTopk] - rank_idx * kNumMaxTokensPerRank;
+            const auto subslot_idx = kNumRanks < kNumTopk ? rank_idx : meta[kNumTopk + 1];
+            const auto combine_slot_idx = subslot_idx * kNumMaxTokensPerRank + src_token_idx;
+""",  # noqa: E501
+        b"""            const auto combine_slot_idx = mesh_return_slot<kNumRanks, kNumTopk, kFfnRanks,
+                kPaDeviceReturn, kReturnTokensPerRank, kNumMaxTokensPerRank>(
+                    rank_idx, current_task.rank_idx, meta[kNumTopk], meta[kNumTopk + 1], return_round_base);
+""",  # noqa: E501
+    )
+    for seam, old, new in (
+        (
+            "mesh_cs_skip_wqe",
+            b"const auto issue_wqe = kDaDual or task.rank_idx != rank_idx;",
+            b"const auto issue_wqe = !direct;",
+        ),
+        (
+            "mesh_cs_weights",
+            b"ub, src_metadata, x, send_buffer, combine_recv_buffer, topk_weight_u32,",
+            b"ub, src_metadata, x, send_buffer, return_window(task.rank_idx), topk_weight_u32,",  # noqa: E501
+        ),
+        (
+            "mesh_cs_reduce",
+            b"const auto is_local = not kDaDual and current_task.rank_idx == rank_idx;",
+            b"const auto is_local = direct;",
+        ),
+        (
+            "mesh_cs_hidden",
+            b"combine_recv_buffer + static_cast<int64_t>(combine_slot_idx) * kNumTokenBytes",  # noqa: E501
+            b"return_window(current_task.rank_idx) + combine_slot_idx * kNumTokenBytes",
+        ),
+        (
+            "mesh_cs_skip_drain",
+            b"    if (num_remote_tasks > 0) {\n",
+            b"    if (!direct and num_remote_tasks > 0) {\n",
+        ),
+    ):
+        edits.replace(seam, old, new)
     return edits.finish()
 
 

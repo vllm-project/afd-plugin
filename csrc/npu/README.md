@@ -72,6 +72,16 @@ The V2 OPP uses a separate install root, vendor name, and operator API library.
 The V1 wheel and its existing operator API resolver remain independent of
 the V2 install.
 
+On a single Ascend 950DT host with only a Layer 0 mesh, compact V2
+role windows use peer-specific UB_MEM registrations. The owner resolves
+each local port from the driver topology. It rejects missing links or
+inconsistent peer descriptors. Layer 1 fabrics retain their CTP queues.
+The four transfer kernels select 64 vector cores when available. For
+layouts with at most eight source slots and FFN ranks combined, devices
+with 32–63 vector cores select the 32-core specialization. All blocks
+participate in the same device barriers. Rebuild the V2 OPP and the
+extension together before using this path.
+
 ### CAM V2 expert IDs and transport shapes
 
 Pass the same `int64` model expert IDs to DispatchSend and CombineRecv.

@@ -293,9 +293,11 @@ class CamV2A5PDSession(CamV2A5Session):
             self._owners[path] = owner
             owner.wait_peer_ready(self.store)
             audit = owner.audit()
+            if audit["network_layer"] == 0 and self.persistent_pd:
+                raise RuntimeError("CAM V2 Layer 0 mesh requires native FFN")
             capacity = DA_WINDOW_TOKENS if path == _DA else CAM_V2_SOURCE_ROWS
             if (
-                audit["network_layer"] != 1
+                audit["network_layer"] not in (0, 1)
                 or audit["capacity"] != capacity
                 or not audit["logical_expert_ids"]
                 or (audit["hidden"], audit["routed_experts"], audit["top_k"])

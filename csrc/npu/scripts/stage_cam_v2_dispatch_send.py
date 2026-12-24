@@ -408,6 +408,57 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"                remote_window_delta,\n",
     )
 
+    # Mesh ports are pair-specific. Use the existing UB_MEM mappings after
+    # slot assignment and metadata production, before publishing Ready.
+    replace(
+        "mesh_dispatch_queue_selection",
+        b"    // Load descriptors while the scalar pipeline copies local payloads.\n",
+        b"""    const bool direct = device_context->scaleup_jetties[afd::kAfdTransportIndex] == afd::kAfdMeshTransport;
+    if (direct) {
+        if (thread_idx == 0) {
+            ub_layout->lsqe_counter = 0;
+            ub_layout->jetty_info.packed_head = 0;
+        }
+    } else {
+""",  # noqa: E501
+    )
+    replace(
+        "mesh_dispatch_queue_join",
+        b"    asc_syncthreads();\n    if (thread_idx == 0 and kNumRanks > 1 and\n",
+        b"    } // CTP descriptors\n"
+        b"    asc_syncthreads();\n    if (thread_idx == 0 and kNumRanks > 1 and\n",
+    )
+    replace(
+        "mesh_dispatch_payload",
+        b"    for (int i = warp_idx; i < num_iters; i += kNumWarps) {\n"
+        b"        const auto dst_slot_idx = ub_layout->local_copy_dst_slot_idx[i];\n",
+        b"""    if (direct) {
+        // Each valid entry is the first route to one F for this token.
+        for (int entry = warp_idx; entry < num_iters * kNumTopk; entry += kNumWarps) {
+            const int peer = ub_layout->dst_rank_idx[entry];
+            if (peer < 0)
+                continue;
+            const int slot = ub_layout->dst_slot_idx[entry];
+            const int token = vec_core_idx * kNumMaxTokensPerVecCore + entry / kNumTopk;
+            auto* dst = reinterpret_cast<__gm__ uint64_t*>(device_context->scaleup_peer_ptrs[peer] +
+                recv_buffer_offset + static_cast<uint64_t>(slot) * num_token_bytes);
+            const auto* hidden = reinterpret_cast<__gm__ const uint64_t*>(x +
+                static_cast<uint64_t>(token) * num_hidden_bytes);
+            const auto* meta = reinterpret_cast<__gm__ const uint64_t*>(metadata_send_buffer +
+                static_cast<uint64_t>(token) * num_metadata_bytes);
+            const int hidden_words = num_hidden_bytes / sizeof(uint64_t);
+            for (int word = lane_idx; word < hidden_words; word += warpSize)
+                asc_stcg(dst + word, hidden[word]);
+            for (int word = lane_idx; word < num_metadata_bytes / sizeof(uint64_t); word += warpSize)
+                asc_stcg(dst + hidden_words + word, meta[word]);
+        }
+        asc_threadfence();
+    }
+    for (int i = warp_idx; i < num_iters; i += kNumWarps) {
+        const auto dst_slot_idx = ub_layout->local_copy_dst_slot_idx[i];
+""",  # noqa: E501
+    )
+
     restored = staged
     for name, old, new in reversed(edits):
         if restored.count(new) != 1:

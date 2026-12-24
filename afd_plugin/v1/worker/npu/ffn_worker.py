@@ -35,6 +35,7 @@ from afd_plugin.compat.npu import (
 )
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR, parse_afd_config
+from afd_plugin.config_utils import cam_version
 from afd_plugin.connectors import AFDConnectorFactory
 from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
 from afd_plugin.model_executor.models.model_utils import (
@@ -119,7 +120,9 @@ class AFDNPUFFNWorker(NPUWorker):
                 AscendDeviceType.A5,
             ):
                 raise ValueError("Async CAM requires Ascend 910C/A3 or 950/A5")
-            ensure_afd_async_ops_available()
+            ensure_afd_async_ops_available(
+                cam_v2=cam_version(afd_config.connector_extra_config) == "v2"
+            )
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.
         register_ascend_fla_customop()

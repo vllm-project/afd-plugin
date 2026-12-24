@@ -53,6 +53,7 @@ constexpr int32_t kMxBlock = 32;
 constexpr int32_t kBytesPerScalePair = 2;
 constexpr int32_t kExpertRowsAlignment = 32;
 constexpr int32_t kVectorCores = 64;
+constexpr int32_t kSmallVectorCores = 32;
 constexpr int32_t kUbBytes = 221184;
 constexpr int64_t kRecordAlignment = 32;
 
@@ -131,13 +132,43 @@ constexpr bool ValidWorld(int64_t world)
         ValidLayout(world, SourceSlots(world), FfnRanks(world));
 }
 
-template <class Model, int World>
+// All AIVs in one transport kernel must be resident at its global barriers.
+// Use a power of two dividing both the 512 and 32768 row dispatch tiles.
+// Wider layouts retain the 64 AIV queue and per-core capacity bounds.
+constexpr bool HasSmallCoreVariant(int world)
+{
+    return RankSpan(world) <= 2 * kSourceSlots;
+}
+
+constexpr int TransportCores(int world, int available)
+{
+    return available >= kVectorCores ? kVectorCores :
+        (available >= kSmallVectorCores && HasSmallCoreVariant(world) ? kSmallVectorCores : 0);
+}
+
+template <class Model, int World, int Cores = kVectorCores>
 struct WireSpec : Model {
+    static constexpr int kCores = Cores;
+    static constexpr bool kHasSmallCoreVariant = HasSmallCoreVariant(World);
     static constexpr int kLayoutId = World;
     static constexpr int kFfn = FfnRanks(World);
     static constexpr int kMembers = PrefixSlots(World);
     static_assert(ValidWorld(World) && Model::kExperts % kFfn == 0);
 };
+
+#if defined(__CCE_IS_AICORE__) || __cplusplus >= 201703L
+template <class Model, int World, class Run>
+AFD_NATIVE_PA_ROUND_FN inline void RunTransport(int cores, Run run)
+{
+    if constexpr (WireSpec<Model, World>::kHasSmallCoreVariant) {
+        if (cores == kSmallVectorCores) {
+            run(WireSpec<Model, World, kSmallVectorCores>{});
+            return;
+        }
+    }
+    run(WireSpec<Model, World>{});
+}
+#endif
 
 // One catalog for both tiling and device specializations. Entries are
 // (CS/CR key, wire extent, model, BF16 DS/DR key, FP8 DS/DR key). Preserve keys 1..4 for old binaries.

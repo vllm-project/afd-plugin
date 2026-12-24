@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig
@@ -53,6 +55,63 @@ class CamV2PDPlacement:
     role: CamV2PDRole
     rank_offset: int
     local_ranks: int
+
+
+@dataclass(frozen=True, slots=True)
+class CamV2MeshLinks:
+    local_id: int
+    instance: str
+    plane: str
+    peer_eids: dict[int, str]
+
+
+def cam_v2_mesh_links(rank: dict, topo_file_path: str) -> CamV2MeshLinks:
+    """Resolve the local UB_MEM port per peer from the driver's Layer 0 graph."""
+    local = int(rank["local_id"])
+    layers = [
+        layer
+        for layer in rank["level_list"]
+        if int(layer["net_layer"]) == 0 and layer["net_type"] == "TOPO_FILE_DESC"
+    ]
+    if len(layers) != 1:
+        raise ValueError("CAM V2 requires a Layer 1 fabric or a local UB_MEM mesh")
+    layer = layers[0]
+    ports: dict[str, str] = {}
+    planes: set[str] = set()
+    for address in layer["rank_addr_list"]:
+        if address["addr_type"] != "EID":
+            continue
+        eid = address["addr"]
+        if len(eid) != 32 or len(bytes.fromhex(eid)) != 16:
+            raise ValueError("Invalid CAM V2 mesh EID")
+        planes.add(address["plane_id"])
+        for port in address["ports"]:
+            if port in ports:
+                raise ValueError(f"Duplicate CAM V2 mesh port {port}")
+            ports[port] = eid
+    if len(planes) != 1 or not layer["net_instance_id"]:
+        raise ValueError("CAM V2 mesh requires a single instance and plane")
+    peers: dict[int, str] = {}
+    topology = json.loads(Path(topo_file_path).read_text())
+    for edge in topology["edge_list"]:
+        if (
+            int(edge["net_layer"]) != 0
+            or edge["link_type"] != "PEER2PEER"
+            or "UB_MEM" not in edge["protocols"]
+        ):
+            continue
+        a, b = int(edge["local_a"]), int(edge["local_b"])
+        if local not in (a, b):
+            continue
+        peer, names = (
+            (b, edge["local_a_ports"]) if local == a else (a, edge["local_b_ports"])
+        )
+        if len(names) != 1 or names[0] not in ports or peer in peers or peer == local:
+            raise ValueError(f"Missing or ambiguous mesh port for {local} to {peer}")
+        peers[peer] = ports[names[0]]
+    if not peers or len(set(peers.values())) != len(peers):
+        raise ValueError("CAM V2 requires a distinct UB_MEM endpoint for each peer")
+    return CamV2MeshLinks(local, layer["net_instance_id"], planes.pop(), peers)
 
 
 def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:

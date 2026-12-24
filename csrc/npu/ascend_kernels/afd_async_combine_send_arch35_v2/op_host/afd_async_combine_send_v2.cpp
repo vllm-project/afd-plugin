@@ -137,8 +137,7 @@ static ge::graphStatus TilingForAfdNativeCombineSend(gert::TilingContext* contex
         !IsVector(context->GetInputShape(kWorkspace), kNativeWorkspaceBytes) ||
         !IsVector(context->GetInputShape(kDeviceContext), kNativeContextBytes) ||
         !IsVector(context->GetInputShape(kReturnControl), kReturnControlBytes) ||
-        !IsMatrix(StorageShape(context->GetOutputShape(kSendBuffer)), config.MaxRecords(), AfdNativeCapacity::ReturnRecordBytes(config.model)) ||
-        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv() < kVecCores) {
+        !IsMatrix(StorageShape(context->GetOutputShape(kSendBuffer)), config.MaxRecords(), AfdNativeCapacity::ReturnRecordBytes(config.model))) {
         return ge::GRAPH_FAILED;
     }
     auto* tiling = context->GetTilingData<AfdNativeCombineSendTilingData>();
@@ -154,7 +153,10 @@ static ge::graphStatus TilingForAfdNativeCombineSend(gert::TilingContext* contex
     tiling->rows = config.Bounded() ? static_cast<uint32_t>(x->GetDim(0)) : 0;
     tiling->paDeviceRound = static_cast<uint32_t>(paDeviceRound);
     workspace[0] = 0;
-    context->SetBlockDim(kVecCores);
+    const int cores = AfdNativeCapacity::TransportCores(config.ranks,
+        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv());
+    if (!cores) return ge::GRAPH_FAILED;
+    context->SetBlockDim(cores);
     const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
     if (!wire) return ge::GRAPH_FAILED;
     context->SetTilingKey(wire);

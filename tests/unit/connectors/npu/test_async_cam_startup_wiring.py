@@ -888,7 +888,7 @@ def npu_worker(request, ffn_owners, monkeypatch):
         events.append("device")
         return SimpleNamespace(type="npu", index=0)
 
-    def load_ops():
+    def load_ops(*, cam_v2: bool):
         events.append("ops")
         if harness.fail_ops:
             raise RuntimeError("transport operators unavailable")

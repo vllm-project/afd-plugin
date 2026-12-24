@@ -210,8 +210,9 @@ inline void *GetOpApiFuncAddr(const char *apiName) {
   static auto custOpApiHandler = [](const char *path) {
     auto handler = GetOpApiLibHandler(path);
     TORCH_CHECK(GetCamV2Export(handler, "AfdCamV2LogicalExpertsAbi1") &&
-                    GetCamV2Export(handler, "AfdCamV2RoleTableAbi2"),
-                "CAM V2 requires a matching logical-expert OPP with full DP admission. Rebuild the V2 ",
+                    GetCamV2Export(handler, "AfdCamV2RoleTableAbi2") &&
+                    GetCamV2Export(handler, "AfdCamV2MeshAbi1"),
+                "CAM V2 requires a matching logical-expert OPP with full DP admission and mesh support. Rebuild the V2 ",
                 "OPP and wheel together and check AFD_CAM_V2_OPAPI_LIB_PATH: ",
                 path ? path : "(unset)");
     return handler;

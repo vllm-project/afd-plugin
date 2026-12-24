@@ -200,13 +200,21 @@ def uses_afd_async_registered_buffers() -> bool:
     return bool(getattr(extension, "uses_afd_async_registered_buffers", False))
 
 
-def _check_afd_async_registered(torch: object) -> None:
-    try:
-        import deep_ep
-    except ImportError as exc:
-        raise RuntimeError("Ascend 950 requires the matching AFD DeepEP owner") from exc
-    if not hasattr(deep_ep, "AFDBuffer"):
-        raise RuntimeError("Ascend 950 requires a DeepEP build exporting AFDBuffer")
+def _check_afd_async_registered(torch: object, *, cam_v2: bool) -> None:
+    if cam_v2:
+        # V2 compiles the pinned DeepEP headers into the wheel's own owner.
+        # Only the V1 transport constructs a Python deep_ep.AFDBuffer.
+        if not hasattr(sys.modules["afd_plugin._C_ascend"], "CamV2Owner"):
+            raise RuntimeError("CAM V2 requires an AFD_CAM_V2_ENABLE=1 build")
+    else:
+        try:
+            import deep_ep
+        except ImportError as exc:
+            raise RuntimeError(
+                "Ascend 950 requires the matching AFD DeepEP owner"
+            ) from exc
+        if not hasattr(deep_ep, "AFDBuffer"):
+            raise RuntimeError("Ascend 950 requires a DeepEP build exporting AFDBuffer")
     namespace = vars(torch)["ops"].afd_async_op_lib
     for name, arity, outputs, marker in _AFD_ASYNC_REGISTERED_SCHEMAS:
         schema = getattr(namespace, name).default._schema
@@ -283,15 +291,15 @@ def has_afd_ascend_ops() -> bool:
     return True
 
 
-@lru_cache(maxsize=1)
-def ensure_afd_async_ops_available() -> None:
+@lru_cache(maxsize=2)
+def ensure_afd_async_ops_available(*, cam_v2: bool = False) -> None:
     """Resolve the matching transport before constructing the HCCL domain."""
     ensure_cam_p2p_ops_available()
     import torch
 
     try:
         if uses_afd_async_registered_buffers():
-            _check_afd_async_registered(torch)
+            _check_afd_async_registered(torch, cam_v2=cam_v2)
         else:
             _assert_afd_async_namespace_registered(torch)
     except AttributeError as exc:

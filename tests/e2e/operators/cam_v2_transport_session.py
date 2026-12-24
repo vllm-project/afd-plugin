@@ -37,6 +37,11 @@ SCALE_GROUP = 32
 LAYERS = (1, 9, 17)
 
 
+class TransportSession(CamV2A5PDSession):
+    def prepare_force_eplb(self) -> None:
+        """Keep the fixture's explicit routes without a model's Ascend config."""
+
+
 def emit(rank, **d):
     os.write(1, (json.dumps(dict(rank=rank, **d)) + "\n").encode())
 
@@ -125,6 +130,7 @@ def main():
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--profile-dir", type=Path)
     parser.add_argument("--transport", choices=tuple(TRANSPORTS), default="flash")
+    parser.add_argument("--network-layer", type=int, choices=(0, 1), default=1)
     parser.add_argument(
         "--balanced",
         action="store_true",
@@ -209,7 +215,7 @@ def main():
         startup.plan = FFNGraphPlan(
             signature="transport-check", layer_ids=LAYERS, requires_service_start=True
         )
-    session = CamV2A5PDSession(
+    session = TransportSession(
         startup,
         topology,
         width,
@@ -231,9 +237,28 @@ def main():
     )
     session.initialize(str(device), "")
     assert session.da_window_count == windows
-    identities = [set() for _ in range(7)]
+    identities: list[set[int]] = [set() for _ in range(7)]
     for path, owner in session._owners.items():
         audit = owner.audit()
+        assert audit["network_layer"] == args.network_layer
+        assert audit["dp_width"] == tp
+        if args.network_layer == 0:
+            remote = audit["opposite_role_peers"]
+            count = ffn if rank < n else attention.count(path)
+            assert len(remote) == audit["ubmem_registered_peer_count"] == count
+            assert len({peer["physical_device"] for peer in remote}) == count
+            assert len({peer["eid"] for peer in remote}) == count
+            assert all(peer["ubmem_listener_port"] for peer in remote)
+            assert audit["local_jetty_count"] == audit["ctp_ready_queue_count"] == 0
+            emit(
+                rank,
+                role=path,
+                network_layer=args.network_layer,
+                registered_bytes=audit["arena_bytes"],
+                peers=sorted(peer["rank"] for peer in remote),
+                ubmem_registered_peer_count=count,
+            )
+            continue
         lanes = audit["ctp_channel_lane_plan"]
         peers = audit["ctp_channel_peer_plan"]
         assert set(lanes) == set(range(64))
@@ -244,7 +269,6 @@ def main():
         )
         assert set(peers) == {p["rank"] for p in audit["opposite_role_peers"]}
         assert audit["local_jetty_count"] == 64
-        assert audit["dp_width"] == tp
         with torch.npu.stream(session.stream):
             channels = owner.audit_role_queues()[:, 1:8]
             active = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(
@@ -470,7 +494,7 @@ def run_ffn(session, device, rank, batches, args, profiler, store):
         sizes = [one_da] * (t.attn_size // session.dp_width * session.da_window_count)
     # Attention ranks may advance at different speeds, so a nominal FFN step
     # counts transactions and does not assert which request each came from.
-    seen = []
+    seen: list[tuple[int, int, int]] = []
     pa_seen = []
     da_seen = []
     remaining = 0

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from copy import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.utils import register_ascend_fla_customop
@@ -26,6 +26,7 @@ from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.compat.npu.runtime_config import configure_async_cam_dbo
 from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo, is_v41_attention
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, is_afd_async_dp
+from afd_plugin.config_utils import cam_version
 from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
@@ -39,11 +40,15 @@ from afd_plugin.validation import (
     validate_npu_model_runner_v2_config,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 
 class AFDNPUAttentionWorker(NPUWorker):
     """Attention worker that creates an AFD-aware vLLM-Ascend runner."""
 
     afd_expected_role = "attention"
+    vllm_config: VllmConfig
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         apply_afd_ascend_patches_if_needed()
@@ -99,7 +104,9 @@ class AFDNPUAttentionWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            ensure_afd_async_ops_available()
+            ensure_afd_async_ops_available(
+                cam_v2=cam_version(afd_config.connector_extra_config) == "v2"
+            )
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.
         register_ascend_fla_customop()

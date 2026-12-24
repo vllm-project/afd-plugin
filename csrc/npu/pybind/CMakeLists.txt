@@ -176,6 +176,9 @@ if((AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
     "${ASCEND_HOME_PATH}/aarch64-linux/asc" "${ASCEND_HOME_PATH}/aarch64-linux/asc/include"
     "${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" "${CAM_V2_OWNER_INCLUDE}"
     "${AFD_NPU_CSRC_DIR}/ascend_kernels" "${AFD_NPU_CSRC_DIR}/ascend_kernels/utils/op_kernel")
-  target_link_directories(afd_plugin_ascend_C PRIVATE "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
-  target_link_libraries(afd_plugin_ascend_C PRIVATE hcomm topoaddrinfo)
+  # The CAM V2 owner returns at::Tensor through pybind11. Its type caster
+  # lives in libtorch_python and may be loaded with local symbol visibility.
+  target_link_directories(afd_plugin_ascend_C PRIVATE
+    "${TORCH_INSTALL_PREFIX}/lib" "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
+  target_link_libraries(afd_plugin_ascend_C PRIVATE torch_python hcomm topoaddrinfo)
 endif()

@@ -64,6 +64,8 @@ constexpr std::string_view kOwnerVersion = "afd5-v6";
 constexpr int kMaxSessionLength = 32;
 constexpr int kMaxTimeoutSeconds = 600;
 constexpr int kNetworkLayer = 1;
+constexpr int kMeshLayer = 0;
+static_assert(afd::kAfdTransportIndex < kNumMaxScaleupRanks);
 constexpr int kMaxWindowCount = 3;
 constexpr int kMaxExecutionGroups = 2;
 constexpr int32_t kPaDeviceRoundsFlag = 1 << 8;
@@ -114,6 +116,12 @@ struct PeerRecord {
     PeerEndpoints endpoints;
 };
 static_assert(std::is_trivially_copyable_v<PeerRecord>);
+
+struct MeshPort {
+    EndpointHandle endpoint = nullptr;
+    HcommMemHandle registration = nullptr;
+    uint16_t port = 0;
+};
 
 constexpr int64_t get_buffer_bytes(int ranks, bool fp8,
     AfdNativeCapacity::Geometry model = AfdNativeCapacity::kFlash)
@@ -283,10 +291,18 @@ public:
     {
         ACL_CHECK(aclrtGetDevice(&device_index));
         ACL_CHECK(aclrtGetPhyDevIdByUserDevId(device_index, &physical_device));
-        const auto topology = read_local_topology();
+        py::object mesh = py::none();
+        const auto topology = read_local_topology(mesh);
+        TORCH_CHECK(!topology.instance.empty() && topology.instance.size() < sizeof(local_.instance) &&
+            !topology.plane.empty() && topology.plane.size() < sizeof(local_.plane),
+            "Invalid CAM V2 instance or plane");
         local_.rank = rank_;
         local_.ranks = wire_layout_;
-        local_.layer = kNetworkLayer;
+        local_.layer = mesh.is_none() ? kNetworkLayer : kMeshLayer;
+        if (local_.layer == kMeshLayer) {
+            TORCH_CHECK(role_mask_ && execution_groups_ == 1, "CAM V2 mesh requires compact role windows");
+            role_channels_.clear();
+        }
         local_.physical_device = physical_device;
         local_.source_mask = role_mask_ ? role_mask_ : static_cast<uint32_t>(pa_member_mask_);
         local_.dp_width = dp_width_;
@@ -304,7 +320,7 @@ public:
         if (pa_independent_sources_) {
             local_.execution_contract |= kPaIndependentSourcesContractFlag;
         }
-        local_.local_jetty_count = num_scaleup_jetties;
+        local_.local_jetty_count = mesh.is_none() ? num_scaleup_jetties : 0;
         local_.arena_bytes = num_bytes;
         local_.window_stride_bytes = window_stride_;
         local_.buffer_bytes = buffer_bytes_;
@@ -345,8 +361,12 @@ public:
             auto* handoff = static_cast<uint8_t*>(buffer) + ::cam_v2::kHandoffOffset;
             ACL_CHECK(aclrtMemset(handoff, sizeof(::cam_v2::Handoff), 0, sizeof(::cam_v2::Handoff)));
         }
-        create_scaleup_endpoints(topology.eid, local_.endpoints);
-        store.put("descriptor", py::bytes(reinterpret_cast<const char*>(&local_), sizeof(local_)));
+        if (mesh.is_none()) {
+            create_scaleup_endpoints(topology.eid, local_.endpoints);
+            store.put("descriptor", py::bytes(reinterpret_cast<const char*>(&local_), sizeof(local_)));
+        } else {
+            create_mesh_endpoints(store, mesh);
+        }
         const auto entries = read_peer_records(store.get_peers("descriptor"));
         if (role_mask_) {
             // This is the descriptor-verified stride of the opposite role.
@@ -367,10 +387,16 @@ public:
         {
             const py::gil_scoped_release release;
             acquire_mem(entries, registrations);
-            acquire_queues(entries);
+            if (local_.layer == kMeshLayer) {
+                registrations.scaleup_jetties[afd::kAfdTransportIndex] = afd::kAfdMeshTransport;
+            } else {
+                acquire_queues(entries);
+            }
             for (int group = 0; group < execution_groups_; ++group) {
                 auto device_data = registrations;
-                populate_device_queues(device_data, group);
+                if (local_.layer != kMeshLayer) {
+                    populate_device_queues(device_data, group);
+                }
                 allocate_device_context(device_data, group);
             }
         }
@@ -389,6 +415,10 @@ public:
             return RetirementFailure{"HcommChannelDestroy(UBC_CTP)", rc};
         if (const int rc = release_channels(mem_channels_); rc != HCCL_SUCCESS)
             return RetirementFailure{"HcommChannelDestroy(UB_MEM)", rc};
+        for (auto& port : mesh_ports_) {
+            if (auto failure = release_endpoint(port.endpoint, port.registration))
+                return failure;
+        }
         for (size_t index = 0; index < scaleup_jetty_endpoints.size(); ++index) {
             if (auto failure = release_endpoint(scaleup_jetty_endpoints[index], scaleup_jetty_mem_handles[index]))
                 return failure;
@@ -475,7 +505,7 @@ public:
         result["peer_table_offset"] = kOwnerPeerTableOffset;
         result["ubmem_registered_peer_count"] = mem_channels_.size();
         result["ctp_ready_queue_count"] = queue_channels_.size();
-        result["local_jetty_count"] = num_scaleup_jetties;
+        result["local_jetty_count"] = local_.local_jetty_count;
         result["execution_groups"] = local_execution_count();
         py::list remote_peers;
         for (const auto& peer : validated_peers_) {
@@ -496,7 +526,7 @@ public:
         }
         result["opposite_role_peers"] = remote_peers;
         py::list queue_peers;
-        for (int index = 0; index < num_scaleup_jetties; ++index) {
+        for (int index = 0; index < local_.local_jetty_count; ++index) {
             if (role_mask_) {
                 auto it = std::find_if(role_channels_.begin(), role_channels_.end(),
                     [index](const auto& c) { return c.lane == index; });
@@ -524,7 +554,7 @@ public:
     // letting the temporary context or its registrations go out of scope.
     at::Tensor inspect_role_queues() const
     {
-        TORCH_CHECK(role_mask_ && !role_channels_.empty(), "Expected a compact CAM role");
+        TORCH_CHECK(role_mask_ && !queue_channels_.empty(), "Expected a compact CAM role with CTP queues");
         std::vector<at::Tensor> reports;
         const auto device = c10::Device(c10::DeviceType::PrivateUse1, device_index);
         for (size_t begin = 0; begin < queue_channels_.size(); begin += kOwnerQueueCount) {
@@ -579,13 +609,12 @@ public:
     int32_t physical_device = -1;
 
 private:
-    // read_local_topology selected the local Layer 1 CLOS EID. The global
-    // descriptor query would also resolve Layer 2 IPs, unused by this owner.
+    // Use only the locally reported EID, never a Layer 2 IP endpoint.
     EndpointDesc scaleup_endpoint(std::string_view eid) const
     {
         EndpointDesc desc{};
         TORCH_CHECK(physical_device >= 0 && eid.size() == sizeof(desc.commAddr.eid),
-            "Invalid physical device or Layer 1 EID for CAM V2");
+            "Invalid physical device or EID for CAM V2");
         HCOMM_CHECK(EndpointDescInit(&desc, 1));
         desc.protocol = COMM_PROTOCOL_UBC_CTP;
         desc.commAddr.type = COMM_ADDR_TYPE_EID;
@@ -596,6 +625,41 @@ private:
     }
 
     #include "native_owner_hcomm_members.inc"
+
+    // Layer 0 has a different local EID for each physical neighbor. Map
+    // logical CAM ranks through the driver-reported local IDs first. The
+    // descriptor at slot p is the listener dedicated to peer p.
+    void create_mesh_endpoints(const PeerStore& store, const py::object& mesh)
+    {
+        const auto local_id = mesh.attr("local_id").cast<int>();
+        const auto eids = mesh.attr("peer_eids").cast<py::dict>();
+        store.put("mesh-id", py::bytes(std::to_string(local_id)));
+        const auto ids = store.get_peers("mesh-id");
+        const auto mem = registration();
+        std::vector<PeerRecord> descriptors(num_scaleup_ranks);
+        mesh_ports_.resize(num_scaleup_ranks);
+        for (int index = 0; index < peer_count(rank_, wire_layout_, role_mask_); ++index) {
+            const int peer = peer_at(rank_, wire_layout_, role_mask_, index);
+            TORCH_CHECK(ids.at(index) != "aborted", "CAM V2 mesh setup aborted at rank ", peer);
+            const int remote_id = std::stoi(ids[index]);
+            TORCH_CHECK(eids.contains(py::int_(remote_id)) &&
+                std::find(ids.begin(), ids.begin() + index, ids[index]) == ids.begin() + index,
+                "CAM V2 mesh requires a distinct direct UB_MEM link to rank ", peer);
+            const auto eid = eids[py::int_(remote_id)].cast<std::string>();
+            auto desc = scaleup_endpoint(from_hex(eid));
+            desc.protocol = COMM_PROTOCOL_UB_MEM;
+            auto& link = mesh_ports_[peer];
+            HCOMM_CHECK(HcommEndpointCreate(&desc, &link.endpoint));
+            HCOMM_CHECK(HcommMemReg(link.endpoint, buffer_uid.c_str(), &mem, &link.registration));
+            link.port = get_listen_port(link.endpoint);
+            auto& record = descriptors[peer];
+            record = local_;
+            std::memcpy(record.eid, eid.c_str(), sizeof(record.eid));
+            record.endpoints.scaleup_mem = {desc, link.port};
+        }
+        store.put("descriptor", py::bytes(reinterpret_cast<const char*>(descriptors.data()),
+            descriptors.size() * sizeof(PeerRecord)));
+    }
 
     int queue_peer(int index) const
     {
@@ -626,21 +690,25 @@ private:
 
     std::vector<PeerEndpoints> read_peer_records(const std::vector<std::string>& bytes)
     {
+        const bool mesh = local_.layer == kMeshLayer;
         std::vector<PeerEndpoints> result(num_scaleup_ranks);
-        std::vector<std::string> raw_eids{from_hex(local_.eid)};
+        std::vector<std::string> raw_eids;
+        if (!mesh) raw_eids.emplace_back(from_hex(local_.eid));
         result[rank_] = local_.endpoints;
         for (int index = 0; index < peer_count(rank_, wire_layout_, role_mask_); ++index) {
             const int peer = peer_at(rank_, wire_layout_, role_mask_, index);
             const auto& packed = bytes.at(index);
-            TORCH_CHECK(packed.size() == sizeof(PeerRecord), "Invalid or failed Native AFD descriptor for rank ", peer);
+            TORCH_CHECK(packed.size() == (mesh ? num_scaleup_ranks : 1) * sizeof(PeerRecord),
+                "Invalid or failed Native AFD descriptor for rank ", peer);
             PeerRecord entry{};
-            std::memcpy(&entry, packed.data(), sizeof(entry));
+            std::memcpy(&entry, packed.data() + (mesh ? rank_ * sizeof(entry) : 0), sizeof(entry));
             // Derive the remote geometry locally rather than accepting any extent announced by the peer.
-            const auto expected_jetties = kOwnerQueueCount * (peer < SourceSlots(wire_layout_) ? 1 : execution_groups_);
+            const auto expected_jetties = mesh ? 0 :
+                kOwnerQueueCount * (peer < SourceSlots(wire_layout_) ? 1 : execution_groups_);
             const auto peer_payload = expected_payload_bytes(peer);
             const auto peer_stride = get_window_stride(peer_payload);
             const auto peer_arena = peer_stride * window_count_;
-            TORCH_CHECK(entry.rank == peer && entry.ranks == wire_layout_ && entry.layer == kNetworkLayer &&
+            TORCH_CHECK(entry.rank == peer && entry.ranks == wire_layout_ && entry.layer == local_.layer &&
                 entry.execution_contract == local_.execution_contract &&
                 entry.source_mask == local_.source_mask && entry.dp_width == local_.dp_width &&
                 entry.local_jetty_count == expected_jetties &&
@@ -648,17 +716,17 @@ private:
                 "Native AFD peer rank, topology, or window geometry mismatch at rank ", peer);
             TORCH_CHECK(std::memcmp(entry.instance, local_.instance, sizeof(entry.instance)) == 0 &&
                 std::memcmp(entry.plane, local_.plane, sizeof(entry.plane)) == 0,
-                "Native AFD peer is outside the local Layer 1 instance/plane at rank ", peer);
+                "Native AFD peer is outside the local instance/plane at rank ", peer);
             TORCH_CHECK(entry.eid[32] == '\0', "Native AFD peer EID has invalid length at rank ", peer);
             const auto eid = from_hex(std::string(entry.eid, 32));
-            TORCH_CHECK(std::memcmp(entry.endpoints.scaleup.desc.commAddr.raws, eid.data(), eid.size()) == 0 &&
-                std::memcmp(entry.endpoints.scaleup_mem.desc.commAddr.raws, eid.data(), eid.size()) == 0 &&
-                entry.endpoints.scaleup.desc.protocol == COMM_PROTOCOL_UBC_CTP &&
+            TORCH_CHECK(std::memcmp(entry.endpoints.scaleup_mem.desc.commAddr.raws, eid.data(), eid.size()) == 0 &&
                 entry.endpoints.scaleup_mem.desc.protocol == COMM_PROTOCOL_UB_MEM &&
-                entry.endpoints.scaleup.port != 0 && entry.endpoints.scaleup_mem.port != 0,
+                entry.endpoints.scaleup_mem.port != 0 &&
+                (mesh || (std::memcmp(entry.endpoints.scaleup.desc.commAddr.raws, eid.data(), eid.size()) == 0 &&
+                    entry.endpoints.scaleup.desc.protocol == COMM_PROTOCOL_UBC_CTP && entry.endpoints.scaleup.port != 0)),
                 "Native AFD peer endpoint identity mismatch at rank ", peer);
             TORCH_CHECK(std::find(raw_eids.begin(), raw_eids.end(), eid) == raw_eids.end(),
-                "Native AFD expects distinct numeric Layer 1 EIDs");
+                "Native AFD expects distinct EIDs");
             raw_eids.emplace_back(eid);
             result[peer] = entry.endpoints;
             validated_peers_.push_back(entry);
@@ -691,12 +759,23 @@ private:
             auto& desc = descs[index];
             HCOMM_CHECK(HcommChannelDescInit(&desc, 1));
             desc.remoteEndpoint = entries[peer].scaleup_mem.desc;
-            desc.memHandles = &scaleup_mem_handle;
             desc.memHandleNum = 1;
-            complete_channel_desc(desc, mem_names_[index], peer, entries[std::min(rank_, peer)].scaleup_mem.port);
+            if (local_.layer == kMeshLayer) {
+                auto& link = mesh_ports_[peer];
+                desc.memHandles = &link.registration;
+                complete_channel_desc(desc, mem_names_[index], peer,
+                    rank_ < peer ? link.port : entries[peer].scaleup_mem.port);
+                HCOMM_CHECK(HcommChannelCreate(link.endpoint, CommEngine::COMM_ENGINE_AIV,
+                    &desc, 1, &mem_channels_[index]));
+            } else {
+                desc.memHandles = &scaleup_mem_handle;
+                complete_channel_desc(desc, mem_names_[index], peer, entries[std::min(rank_, peer)].scaleup_mem.port);
+            }
         }
-        HCOMM_CHECK(HcommChannelCreate(scaleup_mem_endpoint, CommEngine::COMM_ENGINE_AIV,
-            descs.data(), static_cast<uint32_t>(descs.size()), mem_channels_.data()));
+        if (local_.layer != kMeshLayer) {
+            HCOMM_CHECK(HcommChannelCreate(scaleup_mem_endpoint, CommEngine::COMM_ENGINE_AIV,
+                descs.data(), static_cast<uint32_t>(descs.size()), mem_channels_.data()));
+        }
         wait_for_channels(mem_channels_, timeout_seconds_);
         for (int index = 0; index < count; ++index) {
             const auto& peer = validated_peers_.at(index);
@@ -818,6 +897,7 @@ private:
     std::unique_ptr<symmetric::SymmetricMemory> memory_;
     EndpointHandle scaleup_mem_endpoint = nullptr;
     HcommMemHandle scaleup_mem_handle = nullptr;
+    std::vector<MeshPort> mesh_ports_;
     std::vector<EndpointHandle> scaleup_jetty_endpoints;
     std::vector<HcommMemHandle> scaleup_jetty_mem_handles;
     // HCOMM borrows these names until all associated channels are destroyed.
@@ -885,6 +965,7 @@ public:
         } catch (...) {
             if (!owner->advertised_) {
                 try {
+                    mailbox.put("mesh-id", py::bytes("aborted"));
                     mailbox.put("descriptor", py::bytes("aborted"));
                     mailbox.put("ready", py::bytes("aborted"));
                     mailbox.put("quiesced", py::bytes("aborted"));

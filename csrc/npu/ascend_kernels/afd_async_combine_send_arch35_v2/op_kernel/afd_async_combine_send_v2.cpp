@@ -73,7 +73,7 @@ __aicore__ __forceinline__ void SendPaNative(GM_ADDR x, GM_ADDR weights, GM_ADDR
     int32_t rank, uint32_t sources, uint64_t generation, int32_t tokenOffset)
 {
     using namespace deep_ep::afd;
-    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, Spec::kCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true, true, AfdNativeCapacity::kPaMaxMicrobatchTokens>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -165,7 +165,7 @@ __aicore__ __forceinline__ void RunCombinePiece(GM_ADDR x, GM_ADDR weights, GM_A
         }
         return;
     }
-    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, Spec::kCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -213,7 +213,7 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
         const auto role = read_role_layout(nativeWorkspace);
         const auto send = [&](auto compact) __aicore__ {
             constexpr auto cap = decltype(compact)::value ? kDaWindowTokens : kMaxTokensPerRank;
-            deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, cap, kVecCores,
+            deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, cap, Spec::kCores,
                 kNativeTimeoutCycles, kNativeUbBytes, false, true, decltype(compact)::value, cap, true>(
                 reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
                 reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -272,7 +272,7 @@ __aicore__ inline void RunNativeCombineSend(GM_ADDR x, GM_ADDR weights, GM_ADDR 
         PublishPaRoundReceipt<Ranks>(returnControl, deviceContext, tiling.rank, sources, generation, round.signalSlot);
         return;
     }
-    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kVecCores,
+    deep_ep::afd_combine_send_impl<Ranks, Spec::kFfn, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, Spec::kCores,
         kNativeTimeoutCycles, kNativeUbBytes, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(x), reinterpret_cast<__gm__ float*>(weights),
         reinterpret_cast<__gm__ int*>(recvSrcMetadata), reinterpret_cast<__gm__ int*>(rankPrefix),
@@ -311,8 +311,11 @@ extern "C" __global__ __aicore__ void afd_async_combine_send_v2(GM_ADDR x, GM_AD
     (void)workspace;
 #define RUN_CAM_V2(key, world, model, bf, fp) \
     if (TILING_KEY_IS(key)) { \
-        RunNativeCombineSend<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext, \
-            returnControl, sendBuffer, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeCombineSend<AfdNativeCapacity::PrefixSlots(world), decltype(spec)>(x, weights, recvSrcMetadata, rankPrefix, buffer, nativeWorkspace, deviceContext, \
+                    returnControl, sendBuffer, tilingData); \
+            }); \
     }
     CAM_V2_WIRE_SPECS(RUN_CAM_V2)
 #undef RUN_CAM_V2

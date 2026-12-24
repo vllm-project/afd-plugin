@@ -98,6 +98,27 @@ def adapt_remote_registration(data: bytes) -> bytes:
     )
 
 
+def adapt_topology(topology: bytes) -> bytes:
+    # Preserve Native's Layer 1 selection and errors. Only an absent fabric
+    # layer can fall back to the device's pairwise UB_MEM addresses.
+    discovery = span(
+        topology, b"LocalTopology read_local_topology()", b"int infer_scaleup_ranks("
+    )
+    discovery = substitute(
+        discovery,
+        b"LocalTopology read_local_topology()",
+        b"LocalTopology read_local_topology(py::object& mesh)",
+    )
+    return substitute(
+        discovery,
+        b'    TORCH_CHECK(false, "the device reports no scale-up network layer 1");',
+        b"""    mesh = py::module_::import("afd_plugin.distributed.cam_v2_pd").attr("cam_v2_mesh_links")(
+        local_rank_info, parsed_topology["topo_file_path"]);
+    return {mesh.attr("instance").cast<std::string>(), mesh.attr("plane").cast<std::string>(), {}};
+""",  # noqa: E501
+    )
+
+
 def stage_owner(source: Path, output: Path) -> None:
     host = {}
     for name, expected_blob in PINNED_HOST_INPUTS.items():
@@ -141,11 +162,7 @@ def stage_owner(source: Path, output: Path) -> None:
             topology, b"struct LocalTopology {", b"using WeakGroup"
         )
         + b"\n"
-        + span(
-            topology,
-            b"LocalTopology read_local_topology()",
-            b"int infer_scaleup_ranks(",
-        ),
+        + adapt_topology(topology),
         "native_owner_symmetric.hpp": adapt_allocator(
             host["csrc/kernels/comm/symmetric.hpp"]
         ),

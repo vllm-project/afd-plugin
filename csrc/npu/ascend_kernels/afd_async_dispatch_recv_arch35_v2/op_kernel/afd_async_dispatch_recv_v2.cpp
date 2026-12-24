@@ -15,7 +15,6 @@
 
 namespace {
 constexpr int kExpertAlignment = AfdNativeCapacity::kExpertRowsAlignment;
-constexpr int kAivCount = AfdNativeCapacity::kVectorCores;
 constexpr int kSourceCapacity = AfdNativeDispatchRecvConfig::kMaxTokensPerRank;
 constexpr int kNativeUbBytes = AfdNativeCapacity::kUbBytes;
 constexpr int64_t kNativeTimeoutCycles = 100000000000;
@@ -31,7 +30,7 @@ __aicore__ __forceinline__ void CopyDispatchPiece(GM_ADDR recvBuffer, GM_ADDR na
     GM_ADDR recvTopkWeights, GM_ADDR recvSrcMetadata, int rank, const __gm__ int* sourceBegins, uint64_t stride = 0)
 {
     deep_ep::dispatch_copy_epilogue_impl<Ranks, Spec::kFfn, Spec::kExperts, Spec::kTopK, kExpertAlignment,
-        false, true, kAivCount, Spec::kHidden * BytesPerElement, ScalePacks,
+        false, true, Spec::kCores, Spec::kHidden * BytesPerElement, ScalePacks,
         Capacity, kNativeUbBytes, kNativeTimeoutCycles, false, Sliced, DualDa>(recvBuffer, nativeWorkspace,
         nullptr, reinterpret_cast<__gm__ int*>(rankPrefix), reinterpret_cast<__gm__ int*>(expertPrefix),
         recvX, ScalePacks == 0 ? nullptr : reinterpret_cast<__gm__ deep_ep::sf_pack_t*>(recvSf),
@@ -45,7 +44,7 @@ __aicore__ __forceinline__ void WriteGmmGroupList(GM_ADDR expertPrefix, GM_ADDR 
     auto* prefix = reinterpret_cast<__gm__ int32_t*>(expertPrefix);
     auto* output = reinterpret_cast<__gm__ int64_t*>(groupList);
     constexpr int32_t LocalExperts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
-    for (int32_t expert = AscendC::GetBlockIdx(); expert < LocalExperts; expert += kAivCount) {
+    for (int32_t expert = AscendC::GetBlockIdx(); expert < LocalExperts; expert += Spec::kCores) {
         const auto end = AscendC::ReadGmByPassDCache(prefix + expert);
         const auto start = expert == 0 ? 0 : AscendC::ReadGmByPassDCache(prefix + expert - 1);
         const auto count = deep_ep::math::align(end, kExpertAlignment) - deep_ep::math::align(start, kExpertAlignment);
@@ -157,7 +156,7 @@ __aicore__ __forceinline__ void RunDispatchPiece(GM_ADDR recvBuffer, GM_ADDR nat
         if (tiling.expectedSources == kAfdPlanFrozenPa) {
             auto* counts = reinterpret_cast<__gm__ int64_t*>(groupList);
             constexpr int LocalExperts = Spec::kExperts / AfdNativeCapacity::ExpertPartitions<Ranks, Spec>();
-            for (int expert = AscendC::GetBlockIdx(); expert < LocalExperts; expert += kAivCount) {
+            for (int expert = AscendC::GetBlockIdx(); expert < LocalExperts; expert += Spec::kCores) {
                 AscendC::WriteGmByPassDCache(counts + expert, int64_t{0});
             }
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
@@ -375,7 +374,7 @@ __aicore__ inline void RunNativeDispatchRecv(GM_ADDR recvBuffer, GM_ADDR nativeW
 
     // False selects Native's existing barrier-free DR instantiation.
     deep_ep::dispatch_copy_epilogue_impl<Ranks, Spec::kFfn, Spec::kExperts, Spec::kTopK, kExpertAlignment,
-        false, true, kAivCount, Spec::kHidden * BytesPerElement, ScalePacks,
+        false, true, Spec::kCores, Spec::kHidden * BytesPerElement, ScalePacks,
         kSourceCapacity, kNativeUbBytes, kNativeTimeoutCycles, false>(recvBuffer, nativeWorkspace,
         nullptr, rankEnds, expertEnds,
         recvX, ScalePacks == 0 ? nullptr : reinterpret_cast<__gm__ deep_ep::sf_pack_t*>(recvSf),
@@ -407,12 +406,18 @@ extern "C" __global__ __aicore__ void afd_async_dispatch_recv_v2(GM_ADDR recvBuf
     (void)workspace;
 #define RUN_CAM_V2(key, world, model, bf, fp) \
     if (TILING_KEY_IS(bf)) { \
-        RunNativeDispatchRecv<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>, 2, 0>(recvBuffer, nativeWorkspace, rankPrefix, expertPrefix, \
-            deviceContext, control, groupList, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeDispatchRecv<AfdNativeCapacity::PrefixSlots(world), decltype(spec), 2, 0>(recvBuffer, nativeWorkspace, rankPrefix, expertPrefix, \
+                    deviceContext, control, groupList, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData); \
+            }); \
     } \
     if (TILING_KEY_IS(fp)) { \
-        RunNativeDispatchRecv<AfdNativeCapacity::PrefixSlots(world), AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>, 1, AfdNativeCapacity::model::kFp8ScalePacks>(recvBuffer, nativeWorkspace, rankPrefix, expertPrefix, \
-            deviceContext, control, groupList, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeDispatchRecv<AfdNativeCapacity::PrefixSlots(world), decltype(spec), 1, AfdNativeCapacity::model::kFp8ScalePacks>(recvBuffer, nativeWorkspace, rankPrefix, expertPrefix, \
+                    deviceContext, control, groupList, recvX, recvSf, recvTopkWeights, recvSrcMetadata, tilingData); \
+            }); \
     }
     CAM_V2_WIRE_SPECS(RUN_CAM_V2)
 #undef RUN_CAM_V2

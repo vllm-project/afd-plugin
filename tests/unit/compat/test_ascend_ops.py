@@ -116,6 +116,13 @@ def compact_dispatcher(monkeypatch):
             ops=SimpleNamespace(afd_ascend=namespace),
         ),
     )
+    # The compact dispatcher models the 910C extension, including on a
+    # host where an installed 950 wheel has already registered its ABI.
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin._C_ascend",
+        SimpleNamespace(uses_afd_async_registered_buffers=False),
+    )
     monkeypatch.setattr(ops, "ensure_cam_p2p_ops_available", lambda: None)
     ensure_afd_async_ops_available.cache_clear()
     yield namespace
@@ -142,6 +149,24 @@ def test_async_loader_rejects_registered_buffer_abi(compact_dispatcher):
     schema.arguments = [SimpleNamespace(name=a) for a in ("context", "group_ep")]
     with pytest.raises(RuntimeError, match="compact comm_args/group_name"):
         ensure_afd_async_ops_available()
+
+
+@pytest.mark.parametrize(
+    "cam_v2,missing_owner",
+    [(False, "matching AFD DeepEP owner"), (True, "AFD_CAM_V2_ENABLE=1")],
+)
+def test_registered_transport_requires_its_own_buffer_owner(
+    compact_dispatcher, monkeypatch, cam_v2, missing_owner
+):
+    extension = SimpleNamespace(uses_afd_async_registered_buffers=True)
+    if not cam_v2:
+        extension.CamV2Owner = object()
+    monkeypatch.setitem(sys.modules, "afd_plugin._C_ascend", extension)
+    monkeypatch.setitem(
+        sys.modules, "deep_ep", SimpleNamespace(AFDBuffer=object()) if cam_v2 else None
+    )
+    with pytest.raises(RuntimeError, match=missing_owner):
+        ensure_afd_async_ops_available(cam_v2=cam_v2)
 
 
 _CAM_EXPORTS = tuple(

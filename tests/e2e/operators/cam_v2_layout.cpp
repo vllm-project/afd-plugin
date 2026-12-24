@@ -33,6 +33,10 @@ static_assert(DispatchMetadataBytes(true, kFlash41) == 256);
 static_assert(kFlash41.LocalExperts(4) == 192 && kFlash41.LocalExperts(8) == 96);
 static_assert(kFlash.LocalExperts(4) == 128 && kFlash.LocalExperts(8) == 64);
 static_assert(Flash41::kExperts < kSimtThreads && Flash::kExperts < kSimtThreads);
+static_assert(TransportCores(8, 56) == 32 && TransportCores(8, 64) == 64);
+static_assert(TransportCores(4, 32) == 32 && TransportCores(4, 31) == 0);
+static_assert(TransportCores(LayoutId(8, 4), 56) == 0);
+static_assert(TransportCores(LayoutId(16, 16), 64) == 64);
 
 void check_rectangular_layout()
 {
