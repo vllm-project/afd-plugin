@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -13,19 +12,16 @@ from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_su
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     AFDConfig,
-    afd_config_from_mapping,
     parse_afd_config,
     parse_optional_afd_config,
 )
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
     cam_version,
-    coerce_extra_positive_int,
 )
 from afd_plugin.distributed.cam_v2_pd import (
-    CAM_V2_PD_ROLE_KEY,
     cam_v2_pd_placement,
-    uses_shared_pa_engram,
+    uses_shared_engram,
 )
 
 if TYPE_CHECKING:
@@ -40,163 +36,139 @@ _DRAIN_CHECK_SECONDS = 0.01
 
 
 def is_v41_attention(config: VllmConfig | None) -> bool:
-    if config is None or not isinstance(config.additional_config, dict):
+    if config is None or getattr(
+        getattr(config, "model_config", None), "architecture", None
+    ) not in _V41_ARCHITECTURES:
         return False
-    afd = config.additional_config.get("afd")
+    afd = parse_optional_afd_config(config, validate=False)
     return (
-        isinstance(afd, dict)
-        and afd.get("role") == "attention"
-        and afd.get("connector") == AFD_ASYNC_CONNECTOR
-        and config.model_config is not None
-        and config.model_config.architecture in _V41_ARCHITECTURES
+        afd is not None
+        and afd.is_attention_server
+        and afd.connector == AFD_ASYNC_CONNECTOR
     )
 
 
-def _cam_v2_pa_config(config: VllmConfig) -> AFDConfig | None:
-    """Only the native V4.1 PA service and its paired FFN share this lifecycle."""
-    if not isinstance(config.additional_config, Mapping):
-        return None
-    raw = config.additional_config.get("afd")
-    if not isinstance(raw, Mapping):
-        return None
-    extra = raw.get("connector_extra_config")
-    if not isinstance(extra, Mapping) or extra.get("attention_topology") != "pa":
-        return None
-    if extra.get("cam_v2_pd_role") not in ("pa", "shared_ffn"):
-        return None
-    afd = afd_config_from_mapping(raw, validate=False)
-    if (
-        afd.connector == AFD_ASYNC_CONNECTOR
-        and (afd.role, extra["cam_v2_pd_role"])
-        in (("attention", "pa"), ("ffn", "shared_ffn"))
-        and afd.ffn_compute_backend == "native"
-        and cam_dynamic_quant(extra) == 0
-        and config.model_config is not None
-        and config.model_config.architecture in _V41_ARCHITECTURES
+def uses_private_engram(config: VllmConfig) -> bool:
+    """Preserve an explicit rank-local table through Ascend config derivation."""
+    return (
+        is_v41_attention(config)
+        and config.engram_config is not None
+        and config.engram_config.dp_shared_memory is False
+        and not config.engram_config.embedding_across_dp
+        and config.parallel_config.enable_dbo
+        and os.getenv("P2_V41_DBO") == "1"
+    )
+
+
+def uses_v41_local_replay(config: VllmConfig) -> bool:
+    """V2 shared tables need no per-step DP gather, even with DBO disabled."""
+    if not is_v41_attention(config):
+        return False
+    afd = parse_afd_config(config, validate=False)
+    return (
+        afd.async_dp
         and afd.compute_gate_on_attention
-        and afd.async_dp
         and config.speculative_config is None
         and config.parallel_config.tensor_parallel_size == 1
+        and cam_version(afd.connector_extra_config, role="attention") == "v2"
+        and cam_dynamic_quant(afd.connector_extra_config) == 0
+        and (
+            uses_shared_engram(config)
+            or (afd.ffn_compute_backend == "native"
+                and config.parallel_config.data_parallel_size == 1)
+        )
+    )
+
+
+def _engram_error(config: VllmConfig, afd: AFDConfig, version: str) -> str | None:
+    engram = config.engram_config
+    if (
+        not config.model_config.hf_text_config.engram_layer_ids
+        or engram is None
+        or getattr(engram, "disk_offload", False)
+        or engram.embedding_across_dp
     ):
-        return afd
+        return "requires local Engram lookup without disk offload or DP gathers"
+    if engram.dp_shared_memory:
+        if (
+            version != "v2"
+            or not uses_shared_engram(config)
+            or config.parallel_config.data_parallel_size <= 1
+        ):
+            return "shared Engram requires CAM V2 and CPU offload across local DPs"
+    elif not uses_private_engram(config) or afd.ffn_compute_backend != "mega_ffn":
+        return "rank-local Engram requires the opt-in persistent MegaFFN path"
     return None
 
 
-def is_cam_v2_pa(config: VllmConfig) -> bool:
-    """V4.1 PA owns its replay plan even with DBO disabled."""
-    afd = _cam_v2_pa_config(config)
-    return afd is not None and afd.is_attention_server
-
-
-def allows_pa_dbo(config: VllmConfig) -> bool:
-    """Narrow opt-in via --enable-dbo on the text-only CAM V2 PA path."""
-    afd = _cam_v2_pa_config(config)
-    if afd is None or not afd.is_attention_server:
-        return False
+def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
+    extra = afd.connector_extra_config
     parallel = config.parallel_config
-    model = config.model_config
-    mm = model.multimodal_config
-    width = parallel.prefill_context_parallel_size
-    return (
-        parallel.enable_dbo
-        and parallel.num_ubatches == _UBATCHES
-        and parallel.pipeline_parallel_size
-        == parallel.decode_context_parallel_size
-        == 1
-        and model.enforce_eager
-        and not model.is_encoder_decoder
-        and not model.enable_prompt_embeds
-        and (
-            mm is None
-            or (mm.get_limit_per_prompt("image") == 0 and not mm.enable_mm_embeds)
-        )
-        and not config.cache_config.enable_prefix_caching
-        and uses_shared_pa_engram(config)
-        and afd.num_attention_ranks == parallel.data_parallel_size * width
-        and coerce_extra_positive_int(
-            afd.connector_extra_config.get("attn_ranks_per_dp", 1),
-            field_name="attn_ranks_per_dp",
-        )
-        == width
-    )
+    spec = config.speculative_config
+    version = cam_version(extra, role="attention")
+    placement = cam_v2_pd_placement(config, afd)
+    ranks = placement.local_ranks if placement else afd.num_attention_ranks
+    if (
+        not afd.async_dp
+        or not afd.compute_gate_on_attention
+        or ranks != parallel.data_parallel_size * parallel.prefill_context_parallel_size
+        or (placement is None and parallel.prefill_context_parallel_size != 1)
+        or (afd.ffn_compute_backend == "mega_ffn"
+            and afd.mega_ffn_execution_mode != "persistent")
+    ):
+        return "incompatible local Attention ranks, gating or FFN execution mode"
+    if error := _engram_error(config, afd, version):
+        return error
+    if cam_dynamic_quant(extra) != 0:
+        return "requires BF16 dispatch"
+    if spec is None:
+        if not config.engram_config.dp_shared_memory and extra.get("dynamicQuant") != 0:
+            return "rank-local execution requires explicit dynamicQuant=0"
+    elif not (
+        version == "v1"
+        and getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "enforce_eager", False)
+        and getattr(spec, "draft_model_config", None) is not None
+        and config.model_config.hf_text_config.model_type in ("deepseek_v41", "deepseek_v41_text")
+        and (parallel.data_parallel_size == 1 or not config.engram_config.cpu_offload)
+    ):
+        return "unsupported speculative layout for V4.1 microbatches"
+    return None
 
 
-def uses_private_da_engram(config: VllmConfig) -> bool:
-    """Keep rank-local Engram only for an admitted CAM V2 DA."""
+def v41_ubatch_error(config: VllmConfig) -> str | None:
+    """Explain a configuration conflict. Execution and teardown own their policy."""
     if not is_v41_attention(config):
-        return False
-    extra = config.additional_config["afd"].get("connector_extra_config") or {}
-    return (
-        isinstance(extra, dict)
-        and extra.get(CAM_V2_PD_ROLE_KEY) == "da"
-        and allows_v41_dbo(config)
-    )
-
-
-def allows_v41_dbo(config: VllmConfig) -> bool:
-    """Same opt-in for both vLLM guards, worker validation and model selection."""
-    if os.getenv("P2_V41_DBO") != "1" or not is_v41_attention(config):
-        return False
+        return "requires V4.1 Attention with Async CAM"
+    parallel = config.parallel_config
+    if not parallel.enable_dbo or parallel.num_ubatches != _UBATCHES:
+        return "requires two DBO stages"
+    if not (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size
+        == parallel.decode_context_parallel_size == 1
+    ):
+        return "requires TP1, PP1 and DCP1"
+    model = config.model_config
+    mm = getattr(model, "multimodal_config", None)
+    if (
+        not model.enforce_eager
+        or model.is_encoder_decoder
+        or model.enable_prompt_embeds
+        or (mm is None and model.supports_multimodal_inputs)
+        or (mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds))
+        or config.cache_config.enable_prefix_caching
+    ):
+        return "requires text-only eager execution without prefix caching"
     from vllm.platforms import current_platform
 
     if current_platform.device_type != "npu" or "afd" not in os.getenv(
         "VLLM_PLUGINS", ""
     ).split(","):
-        return False
-    afd = config.additional_config["afd"]
-    parallel = config.parallel_config
-    model = config.model_config
-    text = model.hf_text_config
-    engram = config.engram_config
-    spec = config.speculative_config
-    extra = afd.get("connector_extra_config") or {}
-    local_ranks = afd.get("num_attention_ranks")
+        return "requires the Ascend and AFD plugins"
     try:
-        if cam_version(extra, role="attention") == "v2":
-            placement = cam_v2_pd_placement(config, parse_afd_config(config))
-            if placement is None or placement.role != "da" or spec is not None:
-                return False
-            local_ranks = placement.local_ranks
-    except (TypeError, ValueError):
-        return False
-    if spec is None:
-        if extra.get("dynamicQuant") != 0:
-            return False
-    elif not (
-        getattr(spec, "method", None) == "dspark"
-        and getattr(spec, "enforce_eager", False)
-        and getattr(spec, "draft_model_config", None) is not None
-        and text.model_type in ("deepseek_v41", "deepseek_v41_text")
-        and cam_dynamic_quant(extra) == 0
-        and (
-            parallel.data_parallel_size == 1
-            or (engram is not None and not engram.cpu_offload)
-        )
-    ):
-        return False
-    return (
-        model.enforce_eager
-        and not model.supports_multimodal_inputs
-        and not model.is_encoder_decoder
-        and not model.enable_prompt_embeds
-        and not config.cache_config.enable_prefix_caching
-        and bool(text.engram_layer_ids)
-        and engram is not None
-        and not getattr(engram, "disk_offload", False)
-        and not engram.dp_shared_memory
-        and not engram.embedding_across_dp
-        and parallel.enable_dbo
-        and parallel.num_ubatches == _UBATCHES
-        and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size
-        == parallel.decode_context_parallel_size
-        == 1
-        and local_ranks == parallel.data_parallel_size * parallel.tensor_parallel_size
-        and afd.get("async_dp") is True
-        and afd.get("compute_gate_on_attention") is True
-        and afd.get("ffn_compute_backend") == "mega_ffn"
-        and afd.get("mega_ffn_execution_mode") == "persistent"
-    )
+        return _transport_error(config, parse_afd_config(config, validate=False))
+    except (TypeError, ValueError) as exc:
+        return str(exc)
 
 
 # Upstream: vllm/config/vllm.py (62d4bc3c). The guarded case already has
@@ -210,7 +182,7 @@ def _resolve_and_verify_engram_config(self) -> None:
     # A derived draft inherits the target's Engram settings. Validate those
     # against the target without enabling microbatching on the draft itself.
     target = self
-    if allows_pa_dbo(target):
+    if uses_v41_local_replay(target) and v41_ubatch_error(target) is None:
         from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 
         # Each child uses native Engram validation and its own replay state.
@@ -226,7 +198,7 @@ def _resolve_and_verify_engram_config(self) -> None:
     ):
         target = copy(self)
         target.model_config = spec.target_model_config
-    if not allows_v41_dbo(target):
+    if v41_ubatch_error(target) is not None:
         return VllmConfig._afd_original_engram(self)
     # ### PATCH END
     self.engram_config.verify_model_config(target.model_config)
@@ -242,22 +214,11 @@ def _get_dbo_unsupported_features(self) -> list[str]:
 
     unsupported = VllmConfig._afd_original_dbo_features(self)
     # ### PATCH START: the registered multimodal wrapper accepts text only here.
-    if allows_pa_dbo(self):
-        return [
-            reason
-            for reason in unsupported
-            if reason
-            not in (
-                "dual batch overlap with multimodal models",
-                "dual batch overlap with prefill context parallelism",
-            )
-        ]
-    if allows_v41_dbo(self):
-        unsupported = [
-            reason
-            for reason in unsupported
-            if reason != "dual batch overlap with multimodal models"
-        ]
+    if v41_ubatch_error(self) is None:
+        handled = {"dual batch overlap with multimodal models"}
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            handled.add("dual batch overlap with prefill context parallelism")
+        unsupported = [reason for reason in unsupported if reason not in handled]
     # ### PATCH END
     return unsupported
 

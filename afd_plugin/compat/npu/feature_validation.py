@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack
-from afd_plugin.compat.patches.npu.v41_dbo import allows_pa_dbo, allows_v41_dbo
+from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention, v41_ubatch_error
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -28,7 +28,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
 )
 from afd_plugin.distributed.cam_v2_pd import (
-    configured_da_window_count_enabled,
+    supports_variable_ubatches,
 )
 from afd_plugin.validation import cam_receive_capacity
 
@@ -239,7 +239,7 @@ def _fail_if_unsupported_npu_afd_async_features(
         # transaction, but only TP divides the configured PA row capacity.
         source_shards = (
             parallel_config.tensor_parallel_size
-            if extra_info.cam_v2_pd_role == "pa"
+            if afd_config.is_attention_server and extra_info.cam_v2_pd_role is not None
             else extra_info.attn_ranks_per_dp
         )
         if max_num_batched_tokens > AFD_ASYNC_MAX_SOURCE_ROWS * source_shards:
@@ -262,20 +262,18 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
             )
-        cam_v2_da_dbo = (
-            afd_config.is_attention_server
-            and configured_da_window_count_enabled(afd_config)
-        )
-        if not vllm_config.model_config.enforce_eager or (
-            extra_info.dynamic_quant == 0
-            and (parallel_config.enable_dbo or parallel_config.use_ubatching)
-            and not cam_v2_da_dbo
-            and not allows_pa_dbo(vllm_config)
-            and not allows_v41_dbo(vllm_config)
+        if not vllm_config.model_config.enforce_eager:
+            raise RuntimeError("Ascend 950 Async CAM requires eager execution")
+        if extra_info.dynamic_quant == 0 and (
+            parallel_config.enable_dbo or parallel_config.use_ubatching
         ):
-            raise RuntimeError(
-                "Ascend 950 Async CAM requires eager execution without DBO or ubatching"
-            )
+            if is_v41_attention(vllm_config):
+                if error := v41_ubatch_error(vllm_config):
+                    raise RuntimeError(f"V4.1 Async CAM DBO {error}")
+            elif not supports_variable_ubatches(afd_config):
+                raise RuntimeError(
+                    "Ascend 950 Async CAM requires eager execution without DBO or ubatching"
+                )
         if extra_info.dynamic_quant == 0:
             check_afd_async_mxfp_stack()
     elif backend is CAMBackend.REGISTERED_BUFFER:

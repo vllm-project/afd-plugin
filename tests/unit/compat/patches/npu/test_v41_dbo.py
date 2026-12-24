@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU regression checks for the two independent vLLM admission paths."""
+"""CPU regression checks for V4.1 configuration checks and API shutdown."""
 
 import sys
 from collections.abc import Callable
@@ -51,7 +51,7 @@ def pa_config(config, monkeypatch):
 
 
 def test_cam_pa_accepts_two_pcp_stages_without_legacy_flag(pa_config):
-    assert v41_dbo.allows_pa_dbo(pa_config)
+    assert v41_dbo.v41_ubatch_error(pa_config) is None
 
 
 @pytest.mark.parametrize("dbo", [False, True])
@@ -67,8 +67,8 @@ def test_cam_pa_honors_legacy_aliases_and_connector_defaults(pa_config, dbo):
     extra["attn_ranks_per_dp"] = "2"
     pa_config.parallel_config.enable_dbo = dbo
 
-    assert v41_dbo.is_cam_v2_pa(pa_config)
-    assert v41_dbo.allows_pa_dbo(pa_config) is dbo
+    assert v41_dbo.uses_v41_local_replay(pa_config)
+    assert (v41_dbo.v41_ubatch_error(pa_config) is None) is dbo
     validate_npu_model_runner_v2_config(
         pa_config, expected_role="attention", device_type="npu"
     )
@@ -89,7 +89,7 @@ def test_pa_pcp_requires_shared_engram(pa_config, dbo, cpu, shared, across):
     pa_config.engram_config.cpu_offload = cpu
     pa_config.engram_config.dp_shared_memory = shared
     pa_config.engram_config.embedding_across_dp = across
-    assert not v41_dbo.allows_pa_dbo(pa_config)
+    assert v41_dbo.v41_ubatch_error(pa_config) is not None
     with pytest.raises(ValueError, match="shared Engram"):
         validate_npu_model_runner_v2_config(
             pa_config, expected_role="attention", device_type="npu"
@@ -164,13 +164,13 @@ def test_pa_backend_preflight_without_dbo(pa_config, role, backend):
 )
 def test_cam_pa_rejects_incompatible_placement(pa_config, field, value):
     pa_config.additional_config["afd"]["connector_extra_config"][field] = value
-    assert not v41_dbo.allows_pa_dbo(pa_config)
+    assert v41_dbo.v41_ubatch_error(pa_config) is not None
 
 
 def test_cam_pa_no_dbo_keeps_local_replay(pa_config):
     pa_config.parallel_config.enable_dbo = False
-    assert v41_dbo.is_cam_v2_pa(pa_config)
-    assert not v41_dbo.allows_pa_dbo(pa_config)
+    assert v41_dbo.uses_v41_local_replay(pa_config)
+    assert v41_dbo.v41_ubatch_error(pa_config) is not None
 
 
 @pytest.mark.parametrize(
@@ -195,7 +195,7 @@ def test_cam_pa_no_dbo_keeps_local_replay(pa_config):
     ],
 )
 def test_standalone_dbo_rejects_incompatible_config(config, monkeypatch, change):
-    assert v41_dbo.allows_v41_dbo(config)
+    assert v41_dbo.v41_ubatch_error(config) is None
     afd = config.additional_config["afd"]
     if change == "off":
         monkeypatch.delenv("P2_V41_DBO")
@@ -230,7 +230,7 @@ def test_standalone_dbo_rejects_incompatible_config(config, monkeypatch, change)
         del afd["connector_extra_config"]["dynamicQuant"]
     else:
         afd["connector_extra_config"]["dynamicQuant"] = 1
-    assert not v41_dbo.allows_v41_dbo(config)
+    assert v41_dbo.v41_ubatch_error(config) is not None
 
 
 @pytest.fixture
@@ -264,7 +264,7 @@ def test_standalone_dbo_accepts_model_layout(
     target.additional_config["afd"].update(
         num_attention_ranks=attention, num_ffn_ranks=ffn
     )
-    assert v41_dbo.allows_v41_dbo(target)
+    assert v41_dbo.v41_ubatch_error(target) is None
     validate_npu_model_runner_v2_config(
         target, expected_role="attention", device_type="npu"
     )
@@ -296,7 +296,7 @@ def test_dspark_target_dbo_admission(dspark, attention, ffn, extra):
     dspark.additional_config["afd"].update(
         num_attention_ranks=attention, num_ffn_ranks=ffn, connector_extra_config=extra
     )
-    assert v41_dbo.allows_v41_dbo(dspark)
+    assert v41_dbo.v41_ubatch_error(dspark) is None
     validate_npu_model_runner_v2_config(
         dspark, expected_role="attention", device_type="npu"
     )
@@ -316,7 +316,7 @@ def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
         dspark.additional_config["afd"]["connector_extra_config"]["dynamicQuant"] = "1"
     else:
         dspark.parallel_config.data_parallel_size = 1
-    assert not v41_dbo.allows_v41_dbo(dspark)
+    assert v41_dbo.v41_ubatch_error(dspark) is not None
 
 
 def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
@@ -337,7 +337,7 @@ def test_dspark_draft_validates_target_engram(dspark, monkeypatch):
         dspark.parallel_config,
         dspark.parallel_config,
     ]
-    assert not v41_dbo.allows_v41_dbo(dspark)
+    assert v41_dbo.v41_ubatch_error(dspark) is not None
 
 
 @pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "hbm"])
@@ -581,9 +581,9 @@ def test_disabled_graphs_do_not_require_a_runtime(monkeypatch):
 
 @pytest.mark.parametrize(
     "role,dp,expected",
-    [("da", 4, True), ("pa", 4, False), ("da", 8, False), ("da", 3, False)],
+    [("da", 4, True), ("pa", 4, True), ("da", 8, False), ("da", 3, False)],
 )
-def test_v2_dbo_uses_da_local_placement(config, role, dp, expected):
+def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
     config.parallel_config.data_parallel_size = dp
     afd = config.additional_config["afd"]
     afd.update(num_attention_ranks=8, num_ffn_ranks=8)
@@ -595,15 +595,15 @@ def test_v2_dbo_uses_da_local_placement(config, role, dp, expected):
         attn_ranks_per_dp=1,
         dispatch_dtype="bf16",
     )
-    assert v41_dbo.allows_v41_dbo(config) is expected
+    assert (v41_dbo.v41_ubatch_error(config) is None) is expected
     assert afd["num_attention_ranks"] == 8
 
 
 @pytest.mark.parametrize(
     "role,shared,expected",
-    [("da", False, False), ("da", True, True), ("pa", False, True)],
+    [("da", False, False), ("da", True, True), ("pa", False, False)],
 )
-def test_platform_preserves_only_admitted_da_private_engram(
+def test_platform_preserves_explicit_private_engram(
     config, monkeypatch, role, shared, expected
 ):
     class Platform:
@@ -636,10 +636,10 @@ def test_platform_preserves_only_admitted_da_private_engram(
 
 
 @pytest.mark.parametrize(
-    "role, shared, admitted",
-    [("pa", True, False), ("da", True, False), ("da", False, True)],
+    "role", ["pa", "da"]
 )
-def test_mixed_full_model_engram_admission(config, role, shared, admitted):
+@pytest.mark.parametrize("shared", [False, True])
+def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
     """Check both services with the same local DP and the full expert layout."""
     config.parallel_config.data_parallel_size = 2
     config.engram_config.dp_shared_memory = shared
@@ -655,4 +655,41 @@ def test_mixed_full_model_engram_admission(config, role, shared, admitted):
         attn_ranks_per_dp=1,
         dispatch_dtype="bf16",
     )
-    assert v41_dbo.allows_v41_dbo(config) is admitted
+    if shared:
+        monkeypatch.delenv("P2_V41_DBO")
+    assert v41_dbo.v41_ubatch_error(config) is None
+    assert v41_dbo.uses_v41_local_replay(config) is shared
+    validate_npu_model_runner_v2_config(config, expected_role="attention", device_type="npu")
+    config.parallel_config.num_ubatches = 3
+    with pytest.raises(RuntimeError, match="exactly two"):
+        validate_npu_model_runner_v2_config(config, expected_role="attention", device_type="npu")
+
+
+@pytest.mark.parametrize("role", ["pa", "da"])
+def test_shared_engram_revalidation_uses_native_single_batch(config, role, monkeypatch):
+    monkeypatch.delenv("P2_V41_DBO")
+    parallel = config.parallel_config
+    parallel.data_parallel_size = 2
+    parallel.ubatch_size = 2
+    config.engram_config.dp_shared_memory = True
+    afd = config.additional_config["afd"]
+    afd.update(num_attention_ranks=4, num_ffn_ranks=4)
+    afd["connector_extra_config"].update(
+        cam_version="v2", cam_v2_pd_role=role, attention_topology="mixed", num_pa_dps=2
+    )
+    calls = []
+
+    class Config:
+        def _afd_original_engram(child):
+            calls.append((child.parallel_config.enable_dbo, child.parallel_config.ubatch_size))
+            assert child.engram_config.dp_shared_memory
+            assert child.parallel_config.data_parallel_size == 2
+
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(VllmConfig=Config))
+    monkeypatch.setitem(sys.modules, "vllm.config.vllm", SimpleNamespace(logger=None))
+    for _ in range(2):
+        v41_dbo._resolve_and_verify_engram_config(config)
+    assert calls == [(False, 0)] * 2
+    assert config.parallel_config is parallel
+    assert parallel.enable_dbo and parallel.ubatch_size == 2
+    assert config.engram_config.dp_shared_memory

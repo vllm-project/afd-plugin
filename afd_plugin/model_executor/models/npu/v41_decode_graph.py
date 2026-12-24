@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo, is_v41_attention
+from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram, is_v41_attention
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,7 +39,14 @@ def enable_decode_graphs(config: VllmConfig) -> bool:
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-    if not config.use_v2_model_runner or not allows_v41_dbo(config):
+    if (
+        not config.use_v2_model_runner
+        or not config.model_config.enforce_eager
+        or not uses_private_engram(config)
+        or config.parallel_config.num_ubatches != _CHILDREN
+        or config.additional_config["afd"].get("ffn_compute_backend") != "mega_ffn"
+        or config.additional_config["afd"].get("mega_ffn_execution_mode") != "persistent"
+    ):
         reason = "requires V4.1 eager MRV2 DBO with Async CAM and persistent MegaFFN"
     elif (
         config.parallel_config.data_parallel_size != 1

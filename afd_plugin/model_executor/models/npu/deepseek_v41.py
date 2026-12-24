@@ -25,9 +25,8 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
 
 from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 from afd_plugin.compat.patches.npu.v41_dbo import (
-    allows_pa_dbo,
-    allows_v41_dbo,
-    is_cam_v2_pa,
+    uses_private_engram,
+    uses_v41_local_replay,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
@@ -245,7 +244,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
 
         attn_cls = self.attention_cls
-        if attn_cls is native.DeepseekV41Attention and allows_v41_dbo(vllm_config):
+        if attn_cls is native.DeepseekV41Attention and uses_private_engram(vllm_config):
             attn_cls = AFDDeepseekV41Attention
 
         self.self_attn = attn_cls(
@@ -367,9 +366,9 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
 
         with use_chunked_registration(vllm_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.uses_pa_replay = is_cam_v2_pa(vllm_config)
+        self.uses_local_replay = uses_v41_local_replay(vllm_config)
         if (
-            self.uses_pa_replay
+            self.uses_local_replay
             and vllm_config.parallel_config.prefill_context_parallel_size > 1
         ):
             from afd_plugin.compat.patches.npu.v41_pa_compressor import (
@@ -377,7 +376,11 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             )
 
             install_pa_compressor()
-        if allows_pa_dbo(vllm_config) and vllm_config.cache_config.swa_bounded_replay:
+        if (
+            self.uses_local_replay
+            and vllm_config.parallel_config.enable_dbo
+            and vllm_config.cache_config.swa_bounded_replay
+        ):
             # Native replay rejects a parent with ubatching. Each child runs
             # a native single batch with its own rows and forward context.
             self.decoder_replay_layers = native.make_decoder_replay(
@@ -389,7 +392,7 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
                 vllm_config.compilation_config.static_forward_context[name] = (
                     self.decoder_replay_layers
                 )
-        self.uses_engram_dbo = allows_v41_dbo(vllm_config)
+        self.uses_engram_dbo = uses_private_engram(vllm_config)
         use_graphs = enable_decode_graphs(vllm_config)
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
@@ -410,7 +413,7 @@ class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
     model_cls = AFDDeepseekV41Model
 
     def get_model_state_cls(self):
-        if self.afd_role == "attention" and self.model.uses_pa_replay:
+        if self.afd_role == "attention" and self.model.uses_local_replay:
             from afd_plugin.model_executor.models.npu.v41_pa_state import (
                 AFDDeepseekV41ModelState,
             )

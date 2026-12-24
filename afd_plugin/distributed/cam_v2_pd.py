@@ -74,14 +74,15 @@ def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     )
 
 
-def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
+def supports_variable_ubatches(afd_config: AFDConfig) -> bool:
     return (
         afd_config.connector == AFD_ASYNC_CONNECTOR
-        and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
+        and afd_config.is_attention_server
+        and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) is not None
     )
 
 
-def uses_shared_pa_engram(config: VllmConfig) -> bool:
+def uses_shared_engram(config: VllmConfig) -> bool:
     """Shared host tables avoid an Engram gather across asynchronous DPs."""
     engram = config.engram_config
     return (
@@ -230,7 +231,7 @@ def cam_v2_pd_placement(
         and vllm_config.speculative_config is None
         and cam_dynamic_quant(extra) == 0
     )
-    if needs_shared_engram and not uses_shared_pa_engram(vllm_config):
+    if needs_shared_engram and not uses_shared_engram(vllm_config):
         raise ValueError(
             "CAM V2 V4.1 PA replay requires shared Engram with cpu_offload=true, "
             "dp_shared_memory=true and embedding_across_dp=false"
