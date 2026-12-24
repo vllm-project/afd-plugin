@@ -241,7 +241,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 27 recipes,
-72 single-deployment cases and 16 multi-pod cases. Each recipe and case
+79 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -268,6 +268,7 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
 | Qwen3-30B-A3B, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend auto` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-fp8-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
@@ -277,6 +278,7 @@ table marks service cases.
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
+| GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
@@ -285,6 +287,16 @@ Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
 Attention TP2 row because its adapter rejects Attention TP2. Its graph
 recipe, listed in the first Gemma 4 row, runs the MTP row when
 `MTP_MODEL_PATH` is set.
+The GLM-5.3 row's 8-GPU cases run outside CI. vLLM's `auto` runs its experts
+as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
+SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
+both) pass on two GB200 trays. The cases pass Attention
+`--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
+linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
+ones.
+Its `graph-mtp` cases add MTP (3 draft tokens) on Attention,
+which this matrix has no column for. GLM-5.x runs its FFN on the service
+only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
 
@@ -319,6 +331,7 @@ Runs without AFD, kept as references.
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
 
 ### Gaps
 
@@ -329,9 +342,9 @@ Runs without AFD, kept as references.
   (Blackwell) or a kernel takes transposed scales, the payload falls back to
   BF16; the service's `/status` reports the `payload_format` in use.
 - **`--ubatch-size 2`.** No recipe or case runs it.
-- **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
-  GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
-  in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
+  DeepEP M2N refuses it at startup (it is not in
+  `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the

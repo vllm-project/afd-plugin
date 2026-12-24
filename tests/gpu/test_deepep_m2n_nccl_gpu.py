@@ -24,9 +24,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.nccl import (  # noqa: E402
     NCCL_MIN_COMPUTE_CAPABILITY,
 )
 from tests.gpu.deepep_m2n_harness import (  # noqa: E402
-    BF16_PAYLOAD,
     DEEP_GEMM_EXPERTS,
-    FP8_PAYLOAD,
     TRITON_EXPERTS,
     Case,
     available_gpus,
@@ -46,8 +44,6 @@ pytestmark = pytest.mark.gpu
 
 NCCL = {"transport": "nccl"}
 CAPACITY = 256
-BF16 = BF16_PAYLOAD
-FP8 = FP8_PAYLOAD
 # FP8 e4m3 activations and the block-FP8 Triton experts need Ada or newer.
 FP8_MIN_COMPUTE_CAPABILITY = (8, 9)
 GRAPH_BUCKETS = [1, 8, 64, CAPACITY]
@@ -71,16 +67,14 @@ NCCL_PATHS = {
 }
 
 
-def _skip_unless_supported(
-    topology: M2NTopology, payload_format: str, experts: str
-) -> None:
+def _skip_unless_supported(topology: M2NTopology, fp8: bool, experts: str) -> None:
     if available_gpus() < topology.world_size:
         pytest.skip(f"needs {topology.world_size} GPUs")
     capability = torch.cuda.get_device_capability()
     if capability < NCCL_MIN_COMPUTE_CAPABILITY:
         pytest.skip("the NCCL transport needs SM80+")
-    if payload_format == FP8 and capability < FP8_MIN_COMPUTE_CAPABILITY:
-        pytest.skip("FP8 payloads need SM89+")
+    if fp8 and capability < FP8_MIN_COMPUTE_CAPABILITY:
+        pytest.skip("block-FP8 experts need SM89+")
     if experts != TRITON_EXPERTS:
         from vllm.utils.deep_gemm import is_deep_gemm_supported
 
@@ -96,10 +90,13 @@ def _run(
     scenario: Callable[..., dict[str, Any]] = correctness_scenario,
     scenario_args: dict[str, Any] | None = None,
     experts: str = TRITON_EXPERTS,
-    payload_format: str = BF16,
+    fp8: bool = False,
 ) -> None:
-    """Run ``scenario`` on every rank with ``transport: nccl``; all must pass."""
-    _skip_unless_supported(topology, payload_format, experts)
+    """Run ``scenario`` on every rank with ``transport: nccl``; all must pass.
+
+    ``fp8``: block-FP8 expert weights, else BF16.
+    """
+    _skip_unless_supported(topology, fp8, experts)
     if scenario_args is None:
         scenario_args = {
             "cases": _cases(standard_cases(topology.attn_dp_size, CAPACITY))
@@ -111,7 +108,7 @@ def _run(
         {"capacity_tokens_per_rank": CAPACITY, **NCCL, **(extra_config or {})},
         tmp_path,
         experts=experts,
-        payload_format=payload_format,
+        fp8=fp8,
     )
     failures = [
         f"rank {r.world_rank} ({r.role}):\n{r.error}" for r in results if not r.ok
@@ -126,13 +123,13 @@ def _cases(cases: list[Case]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize(
-    ("ffn_size", "attn_size", "payload_format", "experts"),
+    ("ffn_size", "attn_size", "fp8", "experts"),
     [
-        (1, 1, BF16, TRITON_EXPERTS),
-        (2, 2, BF16, TRITON_EXPERTS),
-        (2, 2, FP8, TRITON_EXPERTS),
-        (1, 3, FP8, TRITON_EXPERTS),
-        (2, 2, FP8, DEEP_GEMM_EXPERTS),
+        (1, 1, False, TRITON_EXPERTS),
+        (2, 2, False, TRITON_EXPERTS),
+        (2, 2, True, TRITON_EXPERTS),
+        (1, 3, True, TRITON_EXPERTS),
+        (2, 2, True, DEEP_GEMM_EXPERTS),
     ],
     ids=[
         "1F1A-bf16",
@@ -142,9 +139,7 @@ def _cases(cases: list[Case]) -> list[dict[str, Any]]:
         "2F2A-fp8-deepgemm-token-major",
     ],
 )
-def test_transport_and_vllm_experts(
-    ffn_size, attn_size, payload_format, experts, tmp_path
-):
+def test_transport_and_vllm_experts(ffn_size, attn_size, fp8, experts, tmp_path):
     """Purpose: for the standard cases (even, uneven, decode, empty, mixed),
     received rows, expert outputs and combined output should match the
     references, with Triton and DeepGEMM experts on token-major rows."""
@@ -152,7 +147,7 @@ def test_transport_and_vllm_experts(
         M2NTopology(ffn_size, attn_size),
         tmp_path,
         experts=experts,
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -177,7 +172,7 @@ def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
         tmp_path,
         extra_config={"num_lanes": 2},
         scenario_args={"cases": _cases(cases)},
-        payload_format=FP8,
+        fp8=True,
     )
 
 
@@ -191,8 +186,8 @@ def test_hot_ffn_rank_routing(tmp_path):
     )
 
 
-@pytest.mark.parametrize("payload_format", [BF16, FP8], ids=["bf16", "fp8"])
-def test_two_lanes_dbo_order(payload_format, tmp_path):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_two_lanes_dbo_order(fp8, tmp_path):
     """Purpose: with two lanes in flight in DBO order (one may be empty), each
     lane's output should match its own reference."""
     _run(
@@ -200,7 +195,7 @@ def test_two_lanes_dbo_order(payload_format, tmp_path):
         tmp_path,
         extra_config={"num_lanes": 2},
         scenario_args={"cases": _cases(lane_cases(2, CAPACITY))},
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -242,11 +237,11 @@ def test_dbo_graph_capture_reuses_sent_rows(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("num_lanes", "payload_format", "hot"),
-    [(1, BF16, False), (2, FP8, False), (1, FP8, True)],
+    ("num_lanes", "fp8", "hot"),
+    [(1, False, False), (2, True, False), (1, True, True)],
     ids=["1lane-bf16", "2lanes-fp8", "1lane-fp8-hot"],
 )
-def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path):
+def test_cuda_graph_capture_and_replay(num_lanes, fp8, hot, tmp_path):
     """Purpose: per-bucket CUDA graphs of several MoE layers should match the
     references on every replay with fresh inputs."""
     _run(
@@ -260,7 +255,7 @@ def test_cuda_graph_capture_and_replay(num_lanes, payload_format, hot, tmp_path)
             "num_layers": GRAPH_LAYERS,
             "hot_ffn_rank": hot,
         },
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -284,7 +279,7 @@ def test_close_cancels_a_blocked_control_receive(tmp_path):
     """Purpose: closing the control plane should stop a blocked FFN receive
     within the join timeout, and the NCCL lanes should then close cleanly."""
     topology = M2NTopology(2, 2)
-    _skip_unless_supported(topology, BF16, TRITON_EXPERTS)
+    _skip_unless_supported(topology, False, TRITON_EXPERTS)
     results = run_ranks(
         topology,
         close_cancels_receive_scenario,

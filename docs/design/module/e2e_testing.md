@@ -82,7 +82,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-93 existing definitions: 72 CUDA and 21 NPU. Stable node IDs and the 19
+100 existing definitions: 79 CUDA and 21 NPU. Stable node IDs and the 19
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -104,7 +104,8 @@ one of the 16 CI selections.
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
 executes declared phases through the serializable Task interface and writes
-`run.json` after cleanup. GSM8K is shared; DSV4's concurrent answer/plumbing
+`run.json` after cleanup; `run.json.ffn_service` records each FFN service rank's
+experts kernel and wire format. GSM8K is shared; DSV4's concurrent answer/plumbing
 semantics remain model-local. Its two concurrent rounds and GSM8K are phases,
 including their existing sample, repetition and concurrency requirements.
 
@@ -212,6 +213,7 @@ tests/e2e/
 ├── runner.py                # Case phase execution; remaining legacy entries
 ├── deployment.py            # Case commands, service startup and cleanup
 ├── checks/mrv2.py           # Host probe preparation and phase windows
+├── checks/speculative.py    # Per-engine drafted and accepted token counters
 ├── mrv2_evidence.py         # Worker-side probe
 ├── ffn_service_evidence.py  # Same probe for the standalone FFN service
 ├── accuracy/<task>.py       # Shared workload and result validation
@@ -288,7 +290,16 @@ controls and four GPU-only standalone FFN service cases (one with the MTP
 assistant on Attention), with no `vllm serve` M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
-([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
+GLM-5.3 entry (`tests/e2e/models/glm_5_3`, 8 GPUs, outside CI) runs its AFD
+cases on the FFN service only
+(`afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f`;
+DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
+twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
+Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
+which reads `/metrics` before and after the task: every Attention engine must
+draft and accept tokens, and accept no more than it drafted. It sets no
+acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
