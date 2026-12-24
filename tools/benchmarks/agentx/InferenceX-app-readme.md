@@ -5,8 +5,9 @@ the [InferenceX dashboard](https://github.com/SemiAnalysisAI/InferenceX-app),
 through its local preview mode. This is for local development: nothing is
 uploaded, and no database is needed. It is not a way to host an AFD website.
 
-> These steps, and the preview file's format, come from reading the dashboard's
-> source at commit `927e6580`. They have not been run against the dashboard yet.
+> Checked on macOS with the dashboard at commit `927e6580` and generated sample
+> cells. The preview format is internal to the dashboard: a later commit may
+> change it.
 
 The dashboard is GPL-3.0 and this repository is Apache-2.0: keep the dashboard in
 its own checkout and do not copy its code here. `inferencex.py` only writes a JSON
@@ -56,7 +57,8 @@ are the same for both.
 
 ## 3. Set up the dashboard
 
-Needs Node.js 26 (26.13.1 or later) and Bun 1.4 or later.
+Needs Bun 1.4 or later. The dashboard asks for Node.js 26.13.1 or later; these
+steps also worked with 24.24.
 
 ```bash
 git clone https://github.com/SemiAnalysisAI/InferenceX-app.git
@@ -74,20 +76,22 @@ mode and only when opened through `localhost` or `127.0.0.1`.
 ## 4. Open the results
 
 ```bash
-E2E_FIXTURES=1 bun run dev
+E2E_FIXTURES=1 bun run dev -- --hostname 127.0.0.1
 ```
 
 `E2E_FIXTURES=1` serves the dashboard's bundled sample data in place of a
-database. Then open both runs together:
+database. `--hostname 127.0.0.1` keeps the server off your network; without it,
+the server listens on every interface. Then open both runs together, on the chart
+InferenceX uses for AgentX:
 
-<http://localhost:3000/infx/inference/glm-5-3?unofficialruns=1,2>
+<http://localhost:3000/infx/inference/glm-5-3?unofficialruns=1,2&i_xmode=interactivity&i_metric=y_tpPerGpu>
 
-For InferenceX's AgentX chart, select the agentic traces scenario, set the x-axis
-to **Interactivity**, **Latency Percentile** to P90, and the y-axis to **Token
-Throughput per Chip**. That is input plus output tokens over every GPU of the
-deployment. A chart can be exported as PNG from its download button.
+It shows **Token Throughput per Chip** (input plus output tokens over every GPU of
+the deployment) against **P90 Interactivity**. Without the two `i_` parameters the
+page opens on tokens per dollar against latency. Change the axes with **X-Axis
+Metric** and **Y-Axis Metric**; the download button exports a PNG or CSV.
 
-After changing a preview file, reload the page.
+After changing a preview file, reload the page; the server needs no restart.
 
 ## Reading the charts
 
@@ -110,6 +114,6 @@ After changing a preview file, reload the page.
 | Symptom | Cause |
 | --- | --- |
 | `GitHub token not configured` | The preview file or directory was not found: check the run id and `INFERENCEX_LOCAL_ARTIFACT_DIR`, then restart `bun run dev`. |
-| `Failed to process unofficial run` | The preview file is not valid; write it again with `inferencex.py preview`. |
-| `DATABASE_READONLY_URL is not set` | The server was started without `E2E_FIXTURES=1`. |
-| A point is missing | The dashboard drops a point without a successful request. Check the cell's `summary.md`. |
+| `Failed to process unofficial run` | The preview file is not valid, or was renamed: its name must match the run id inside. Write it again with `inferencex.py preview`. |
+| `DATABASE_READONLY_URL is not set` in the server's output | The server was started without `E2E_FIXTURES=1`. |
+| A point is missing | **Optimal Only** is on by default and hides points off the frontier; turn it off in the legend. The dashboard also drops a point without a successful request: check the cell's `summary.md`. |
