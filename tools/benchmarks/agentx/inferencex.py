@@ -5,8 +5,8 @@
 
 ``inferencex.py fetch --source DIR`` downloads the InferenceX source at
 ``INFERENCEX_COMMIT`` (Apache-2.0) and keeps its ``infx`` package and LICENSE in
-DIR; none of it is stored in this repository. ``check --source DIR`` verifies
-that DIR holds that commit.
+DIR; none of it is stored in this repository. ``check --source DIR CELL``
+verifies that DIR holds that commit and that the cell's ``run.env`` can be scored.
 
 ``inferencex.py score --source DIR CELL...`` runs InferenceX's scorer
 (``process_agentic_result``) and validator (``validate_agentic_result``) on cells
@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +33,7 @@ import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from summarize import AGENTX_EXPORT, incomplete_reasons, read_env
 
@@ -50,6 +50,27 @@ RESULT_FILE = "result.json"
 VALIDATION_FILE = "validation.json"
 # The scorer looks up the replayed traces in the HF cache.
 INHERITED_ENV = ("PATH", "HOME", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
+
+REQUIRED_SETTINGS = (
+    "CONCURRENCY",
+    "DECODE_GPUS",
+    "DEPLOYMENT",
+    "FRAMEWORK",
+    "HW",
+    "MODEL_PREFIX",
+    "PRECISION",
+    "SERVED_MODEL_NAME",
+    "SERVER_IMAGE",
+    "SPEC_DECODING",
+)
+# Points of one curve differ in concurrency only.
+CURVE_SETTINGS = (
+    *(key for key in REQUIRED_SETTINGS if key != "CONCURRENCY"),
+    *("PRESET", "DATASET", "DATASET_REVISION", "MAX_CONTEXT_LENGTH", "RANDOM_SEED"),
+    *("BENCHMARK_DURATION", "WARMUP_REQUESTS_PER_LANE", "AGENTX_VERSION", "EXTRA_ARGS"),
+    *("PREFILL_GPUS", "PREFILL_INSTANCES", "PREFILL_TP", "PREFILL_EP"),
+    *("DECODE_INSTANCES", "DECODE_TP", "DECODE_EP"),
+)
 
 
 class CellError(Exception):
@@ -80,7 +101,7 @@ def fetch(source: Path) -> None:
 def extract(archive: Path, tree: Path) -> None:
     """Extract the regular files of ``infx`` (without its tests) and the LICENSE."""
     with tarfile.open(archive) as tar:
-        if tar.pax_headers.get("comment") != INFERENCEX_COMMIT:
+        if (tar.pax_headers or {}).get("comment") != INFERENCEX_COMMIT:
             raise CellError(f"the downloaded archive is not {INFERENCEX_COMMIT}")
         for member in tar:
             path = PurePosixPath(*PurePosixPath(member.name).parts[1:])
@@ -108,49 +129,55 @@ def check(source: Path) -> None:
         )
 
 
-def gpus(settings: dict[str, str], role: str) -> int:
-    value = settings.get(f"{role}_GPUS") or "0"
+def whole(settings: dict[str, str], key: str, default: int) -> int:
+    value = settings.get(key) or str(default)
     if not value.isdecimal():
-        raise CellError(f"{role}_GPUS must be a whole number, got {value!r}")
+        raise CellError(f"{key} must be a whole number, got {value!r}")
     return int(value)
 
 
 def pool_env(settings: dict[str, str], role: str) -> dict[str, str]:
     """One pool as the scorer reads it. TP defaults to 1 and EP to the instance's
     GPUs, the DPn/EPn shape of the shipped configs."""
-    instances = int(settings.get(f"{role}_INSTANCES") or 1)
-    total = gpus(settings, role)
+    instances = whole(settings, f"{role}_INSTANCES", 1)
+    total = whole(settings, f"{role}_GPUS", 0)
     if instances < 1 or total % instances:
         raise CellError(f"{role}_GPUS={total} is not {instances} equal instances")
     per_instance = total // instances
-    tp = settings.get(f"{role}_TP") or "1"
+    tp = whole(settings, f"{role}_TP", 1)
+    ep = whole(settings, f"{role}_EP", per_instance)
     return {
         f"{role}_NUM_WORKERS": str(instances),
         f"{role}_GPUS_PER_WORKER": str(per_instance),
-        f"{role}_TP": tp,
-        f"{role}_EP": settings.get(f"{role}_EP") or str(per_instance),
-        f"{role}_DP_ATTN": "true" if int(tp) < per_instance else "false",
+        f"{role}_TP": str(tp),
+        f"{role}_EP": str(ep),
+        f"{role}_DP_ATTN": "true" if tp < per_instance else "false",
     }
 
 
 def scorer_env(settings: dict[str, str]) -> dict[str, str]:
     """``run.env`` settings as the variables InferenceX's scorer reads."""
-    for key in ("CONCURRENCY", "DECODE_GPUS", "HW", "MODEL_PREFIX", "PRECISION"):
+    for key in REQUIRED_SETTINGS:
         if not settings.get(key):
-            raise CellError(f"run.env has no {key}; pass --set {key}=...")
+            raise CellError(f"{key} is not set")
+    deployment = settings["DEPLOYMENT"]
+    if deployment.startswith("pd-") and not whole(settings, "PREFILL_GPUS", 0):
+        raise CellError(f"{deployment} needs PREFILL_GPUS")
+    if deployment == "pd-afd" and not settings.get("DECODE_EP"):
+        raise CellError("pd-afd needs DECODE_EP, its FFN rank count per instance")
     decode = pool_env(settings, "DECODE")
     env = {
         "RUNNER_TYPE": settings["HW"],
         "CONC": settings["CONCURRENCY"],
-        "IMAGE": settings.get("SERVER_IMAGE", ""),
-        "MODEL": settings.get("SERVED_MODEL_NAME", ""),
+        "IMAGE": settings["SERVER_IMAGE"],
+        "MODEL": settings["SERVED_MODEL_NAME"],
         "MODEL_PREFIX": settings["MODEL_PREFIX"],
-        "FRAMEWORK": settings.get("FRAMEWORK") or "vllm",
+        "FRAMEWORK": settings["FRAMEWORK"],
         "PRECISION": settings["PRECISION"],
-        "SPEC_DECODING": settings.get("SPEC_DECODING") or "none",
+        "SPEC_DECODING": settings["SPEC_DECODING"],
         "KV_OFFLOADING": "none",
     }
-    if gpus(settings, "PREFILL"):
+    if whole(settings, "PREFILL_GPUS", 0):
         env |= {"IS_MULTINODE": "true", "DISAGG": "true"}
         env |= pool_env(settings, "PREFILL") | decode
     else:
@@ -165,9 +192,27 @@ def scorer_env(settings: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def score(cell: Path, source: Path, overrides: dict[str, str]) -> bool:
+def rejections(result: dict[str, Any], export: dict[str, Any]) -> list[str]:
+    """What InferenceX's validator does not check: AgentX's own verdict, and that
+    the per-request records and the aggregate describe the same requests."""
+    reasons = []
+    metadata = export.get("metadata") or {}
+    if metadata.get("submission_valid") is False:
+        why = ", ".join(metadata.get("submission_invalid_reasons") or ["no reason"])
+        reasons.append(f"AgentX marked the run invalid: {why}")
+    scored = result["num_requests_successful"]
+    counted = (export.get("request_count") or {}).get("avg")
+    if scored != counted:
+        reasons.append(f"{scored} requests scored, AgentX counted {counted}")
+    return reasons
+
+
+def score(cell: Path, source: Path) -> bool:
     """Score and validate one cell; whether InferenceX accepts it."""
-    settings = read_env(cell / "run.env") | overrides
+    out = cell / "inferencex"
+    for name in (RESULT_FILE, VALIDATION_FILE):  # no stale verdict if this fails
+        (out / name).unlink(missing_ok=True)
+    settings = read_env(cell / "run.env")
     env = scorer_env(settings)
     env |= {key: os.environ[key] for key in INHERITED_ENV if key in os.environ}
     env |= {
@@ -183,10 +228,10 @@ def score(cell: Path, source: Path, overrides: dict[str, str]) -> bool:
         artifacts = Path(scratch) / "aiperf_artifacts"
         artifacts.mkdir()
         for name in SCORER_INPUTS:
-            export = (cell / "agentx" / name).resolve()
-            if not export.is_file():
-                raise CellError(f"{export} is missing")
-            (artifacts / name).symlink_to(export)
+            source_file = (cell / "agentx" / name).resolve()
+            if not source_file.is_file():
+                raise CellError(f"{source_file} is missing")
+            (artifacts / name).symlink_to(source_file)
         env |= {
             "RESULT_DIR": scratch,
             "AGENTIC_OUTPUT_DIR": scratch,
@@ -208,19 +253,18 @@ def score(cell: Path, source: Path, overrides: dict[str, str]) -> bool:
         export = json.loads((artifacts / AGENTX_EXPORT).read_text())
     message = (validation.stdout + validation.stderr).strip()
     print(message)
-    incomplete = incomplete_reasons(settings, export)
-    if incomplete:
-        print(f"{cell} is incomplete: {', '.join(incomplete)}")
-    out = cell / "inferencex"
+    rejected = incomplete_reasons(settings, export) + rejections(result, export)
+    if rejected:
+        print(f"{cell} is not valid: {'; '.join(rejected)}")
     out.mkdir(exist_ok=True)
-    valid = validation.returncode == 0 and not incomplete
+    valid = validation.returncode == 0 and not rejected
     (out / RESULT_FILE).write_text(json.dumps(result, indent=2) + "\n")
     (out / VALIDATION_FILE).write_text(
         json.dumps(
             {
                 "valid": valid,
                 "message": message,
-                "incomplete": incomplete,
+                "rejected": rejected,
                 "failed_request_threshold": float(FAILED_REQUEST_THRESHOLD),
                 "inferencex_commit": INFERENCEX_COMMIT,
             },
@@ -235,20 +279,33 @@ def preview(cells: list[Path], out: Path, run_id: int, label: str) -> Path:
     """Write the cells as one run of the dashboard's local preview.
 
     The dashboard keys an overlay by the run's URL and labels it with the run's
-    branch, so the URL carries the run id and the branch is ``label``.
+    branch, so the URL carries the run id and the branch is ``label``, with the
+    context cap of a capped curve.
     """
     rows = []
     started = []
+    curve: dict[str, str] = {}
     for cell in cells:
         result = cell / "inferencex" / RESULT_FILE
         if not result.is_file():
             raise CellError(f"{cell} is not scored; run `inferencex.py score` first")
         validation = json.loads((cell / "inferencex" / VALIDATION_FILE).read_text())
         if not validation["valid"]:
-            reasons = [*validation["incomplete"], validation["message"]]
+            reasons = [*validation["rejected"], validation["message"]]
             raise CellError(f"{cell} is not a valid point: {'; '.join(reasons)}")
         rows.append(json.loads(result.read_text()))
-        started.append(read_env(cell / "run.env")["STARTED"])
+        settings = read_env(cell / "run.env")
+        started.append(settings["STARTED"])
+        point = {key: settings.get(key, "") for key in CURVE_SETTINGS}
+        point["INFERENCEX_COMMIT"] = validation["inferencex_commit"]
+        curve = curve or point
+        differs = [key for key in point if point[key] != curve[key]]
+        if differs:
+            raise CellError(
+                f"{cell} is not on {cells[0]}'s curve: {', '.join(differs)}"
+            )
+    if curve["MAX_CONTEXT_LENGTH"]:
+        label += f" (max context {curve['MAX_CONTEXT_LENGTH']})"
     document = {
         "run": {
             "id": run_id,
@@ -269,28 +326,14 @@ def preview(cells: list[Path], out: Path, run_id: int, label: str) -> Path:
     return path
 
 
-def setting(text: str) -> tuple[str, str]:
-    key, sep, value = text.partition("=")
-    if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {text!r}")
-    return key, value
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("fetch", "check", "score"):
         commands.add_parser(name).add_argument("--source", type=Path, required=True)
+    commands.choices["check"].add_argument("cell", type=Path, help="RESULT_DIR/RUN_ID")
     command = commands.choices["score"]
     command.add_argument("cells", nargs="+", type=Path, help="RESULT_DIR/RUN_ID")
-    command.add_argument(
-        "--set",
-        action="append",
-        default=[],
-        type=setting,
-        metavar="KEY=VALUE",
-        help="a run.env setting to add or replace, e.g. for a cell of an older harness",
-    )
     command = commands.add_parser("preview")
     command.add_argument("cells", nargs="+", type=Path, help="scored cells of a curve")
     command.add_argument("--out", type=Path, required=True)
@@ -307,9 +350,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"InferenceX {INFERENCEX_COMMIT} in {args.source}")
         elif args.command == "check":
             check(args.source)
+            scorer_env(read_env(args.cell / "run.env"))
         elif args.command == "score":
             check(args.source)
-            valid = [score(cell, args.source, dict(args.set)) for cell in args.cells]
+            valid = [score(cell, args.source) for cell in args.cells]
             return 0 if all(valid) else 1
         else:
             print(preview(args.cells, args.out, args.run_id, args.label))

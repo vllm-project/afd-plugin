@@ -13,28 +13,16 @@ The dashboard is GPL-3.0 and this repository is Apache-2.0: keep the dashboard i
 its own checkout and do not copy its code here. `inferencex.py` only writes a JSON
 file that it reads.
 
-## 1. Score the cells
+## 1. Copy the cells
 
-A cell run with `PRESET=inferencex-fast` or `PRESET=inferencex-standard` is
-already scored: it has an `inferencex/` directory. Copy the cell directories from
-the results volume to your machine and go to step 2.
-
-Score any other cell yourself, with Python 3.11 or later:
+`run_agentx.sh` scores every cell: each has an `inferencex/` directory. Copy the
+cell directories from the results volume to your machine. If scoring itself was
+interrupted, repeat it with Python 3.11 or later:
 
 ```bash
 python3 tools/benchmarks/agentx/inferencex.py fetch --source ~/inferencex-src
 python3 tools/benchmarks/agentx/inferencex.py score --source ~/inferencex-src \
     ~/agentx-results/gb200-pd-high
-```
-
-Scoring needs `run.env`, `agentx/profile_export.jsonl` and
-`agentx/profile_export_aiperf.json` of the cell. A cell from before the presets
-lacks some settings; add them with `--set`:
-
-```bash
-python3 tools/benchmarks/agentx/inferencex.py score --source ~/inferencex-src \
-    --set MODEL_PREFIX=glm5.3 --set PRECISION=fp8 --set SPEC_DECODING=mtp \
-    --set PREFILL_INSTANCES=2 ~/agentx-results/gb200-2p-afd-c96
 ```
 
 ## 2. Write one preview file per curve
@@ -51,7 +39,7 @@ python3 tools/benchmarks/agentx/inferencex.py preview --out "$PREVIEW" \
 ```
 
 This writes `1.json` and `2.json`. A cell that is not scored, did not finish, or
-failed InferenceX's validation is refused. Put native and AFD in separate files:
+failed validation is refused, and so are cells that differ in more than concurrency. Put native and AFD in separate files:
 the dashboard groups points by hardware, framework and speculative method, which
 are the same for both.
 

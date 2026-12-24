@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""AgentX cells are scored and exported only when their settings and data agree."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+AGENTX = Path(__file__).resolve().parents[3] / "tools" / "benchmarks" / "agentx"
+sys.path.insert(0, str(AGENTX))
+
+import inferencex  # noqa: E402
+import summarize  # noqa: E402
+
+SETTINGS = {
+    "CONCURRENCY": "64",
+    "DATASET": "full",
+    "DECODE_EP": "4",
+    "DECODE_GPUS": "8",
+    "DEPLOYMENT": "pd-afd",
+    "FINISHED": "2026-01-01T01:00:00Z",
+    "AGENTX_EXIT": "0",
+    "FRAMEWORK": "vllm",
+    "HW": "gb200",
+    "MODEL_PREFIX": "glm5.3",
+    "PRECISION": "fp8",
+    "PREFILL_GPUS": "16",
+    "PREFILL_INSTANCES": "2",
+    "SERVED_MODEL_NAME": "glm-5.3",
+    "SERVER_IMAGE": "image:tag",
+    "SPEC_DECODING": "mtp",
+    "STARTED": "2026-01-01T00:00:00Z",
+}
+
+
+def write_cell(cell: Path, export: dict | None = None, **settings: str) -> Path:
+    (cell / "agentx").mkdir(parents=True)
+    values = SETTINGS | settings
+    (cell / "run.env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+    (cell / "agentx" / "profile_export.jsonl").write_text("{}\n")
+    (cell / "agentx" / inferencex.AGENTX_EXPORT).write_text(
+        json.dumps({"request_count": {"avg": 100.0}} | (export or {}))
+    )
+    return cell
+
+
+@pytest.fixture
+def scorer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """InferenceX's scorer and validator, accepting 100 requests."""
+
+    def run(command, *, env, **_kwargs):
+        if command[2].endswith("process_agentic_result"):
+            scored = Path(env["RESULT_DIR"]) / "scored.json"
+            scored.write_text(json.dumps({"num_requests_successful": 100}))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(inferencex.subprocess, "run", run)
+
+
+def test_scorer_env_describes_the_deployment():
+    env = inferencex.scorer_env(SETTINGS)
+    assert (env["PREFILL_NUM_WORKERS"], env["PREFILL_GPUS_PER_WORKER"]) == ("2", "8")
+    assert (env["DECODE_EP"], env["DECODE_DP_ATTN"]) == ("4", "true")
+    assert (env["SPEC_DECODING"], env["IMAGE"]) == ("mtp", "image:tag")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("PREFILL_INSTANCES", "two"),
+        ("PREFILL_INSTANCES", "3"),
+        ("PREFILL_GPUS", ""),
+        ("DECODE_TP", "x"),
+        ("DECODE_EP", ""),
+        ("SPEC_DECODING", ""),
+        ("SERVER_IMAGE", ""),
+    ],
+)
+def test_bad_settings_are_rejected(key: str, value: str):
+    with pytest.raises(inferencex.CellError, match=key.removesuffix("_INSTANCES")):
+        inferencex.scorer_env(SETTINGS | {key: value})
+
+
+@pytest.mark.parametrize(
+    "export",
+    [
+        {"request_count": {"avg": 500.0}},
+        {"request_count": None},
+        {"metadata": {"submission_valid": False}},
+    ],
+)
+def test_inconsistent_exports_are_not_valid(scorer, tmp_path: Path, export: dict):
+    cell = write_cell(tmp_path / "cell", export)
+    assert not inferencex.score(cell, tmp_path)
+    with pytest.raises(inferencex.CellError, match="not a valid point"):
+        inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_failed_rescore_leaves_no_result(scorer, tmp_path: Path):
+    cell = write_cell(tmp_path / "cell")
+    assert inferencex.score(cell, tmp_path)
+    (cell / "agentx" / "profile_export.jsonl").unlink()
+    with pytest.raises(inferencex.CellError, match="missing"):
+        inferencex.score(cell, tmp_path)
+    with pytest.raises(inferencex.CellError, match="not scored"):
+        inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_preview_takes_one_curve(scorer, tmp_path: Path):
+    first = write_cell(tmp_path / "a")
+    second = write_cell(tmp_path / "b", CONCURRENCY="96")
+    other = write_cell(tmp_path / "c", DATASET="256k")
+    for cell in (first, second, other):
+        assert inferencex.score(cell, tmp_path)
+    document = json.loads(
+        inferencex.preview([first, second], tmp_path, 1, "label").read_text()
+    )
+    assert len(document["benchmarks"]) == 2
+    with pytest.raises(inferencex.CellError, match="DATASET"):
+        inferencex.preview([first, other], tmp_path, 1, "label")
+
+
+def test_capped_cells_get_their_own_labelled_curve(scorer, tmp_path: Path):
+    full = write_cell(tmp_path / "full", MAX_CONTEXT_LENGTH="")
+    capped = write_cell(tmp_path / "capped", MAX_CONTEXT_LENGTH="262144")
+    for cell in (full, capped):
+        assert inferencex.score(cell, tmp_path)
+    with pytest.raises(inferencex.CellError, match="MAX_CONTEXT_LENGTH"):
+        inferencex.preview([full, capped], tmp_path, 1, "AFD")
+    labels = [
+        json.loads(inferencex.preview([cell], tmp_path, 1, "AFD").read_text())["run"][
+            "head_branch"
+        ]
+        for cell in (full, capped)
+    ]
+    assert labels == ["AFD", "AFD (max context 262144)"]
+    header, _, *rows = summarize.table([full, capped]).splitlines()
+    column = header.split(" | ").index("Max context")
+    assert [row.split(" | ")[column] for row in rows] == ["uncapped", "262144"]
+
+
+def dry_run(**settings: str) -> subprocess.CompletedProcess[str]:
+    env = {
+        "PATH": os.environ["PATH"],
+        "CONFIG": str(AGENTX / "configs" / "pd-low.env"),
+        "HW": "gb200",
+        "URL": "http://proxy",
+        "TOKENIZER": "/model",
+        "DRY_RUN": "1",
+    }
+    return subprocess.run(
+        ["bash", str(AGENTX / "run_agentx.sh")],
+        env=env | settings,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_empty_variables_take_the_defaults():
+    done = dry_run(
+        PRESET="inferencex-fast", DATASET="", PREFILL_GPUS="", CONCURRENCY=""
+    )
+    assert done.returncode == 0, done.stderr
+    assert "--public-dataset semianalysis_cc_traces_weka_062126 " in done.stdout
+    assert "--concurrency 32 " in done.stdout
+    assert "--max-context-length" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({}, "set PRESET"),
+        ({"PRESET": "inferencex-fast", "PREFILL_INSTANCES": "2"}, "PREFILL_GPUS"),
+    ],
+)
+def test_runs_without_the_required_settings_stop(settings: dict, message: str):
+    done = dry_run(**settings)
+    assert done.returncode == 1
+    assert message in done.stderr
+
+
+def test_context_cap_reaches_agentx_and_the_run_id():
+    done = dry_run(PRESET="inferencex-fast", MAX_CONTEXT_LENGTH="262144")
+    assert "--max-context-length 262144 " in done.stdout
+    assert "gb200-pd-native-low-ctx262144-" in done.stdout
+    bad = dry_run(PRESET="inferencex-fast", MAX_CONTEXT_LENGTH="256k")
+    assert "MAX_CONTEXT_LENGTH must be" in bad.stderr
