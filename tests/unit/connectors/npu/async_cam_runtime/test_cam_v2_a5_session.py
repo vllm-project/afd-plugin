@@ -4,7 +4,7 @@
 
 import logging
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -178,6 +178,102 @@ def test_cam_v2_incomplete_attention_forward_is_rejected(cam_v2_attention):
         session.attention_step(),
     ):
         session.dispatch(context, x, routes, weights, 1)
+    assert session.has_pending_attention
+
+
+@pytest.fixture
+def stream_trace(cam_v2_attention, monkeypatch):
+    """Observe stream dependencies at the torch boundary, without a device."""
+    torch = pytest.importorskip("torch")
+    events = []
+
+    def make_stream(name):
+        return SimpleNamespace(
+            name=name,
+            wait_stream=lambda src: events.append(("wait", name, src.name)),
+        )
+
+    consumer = make_stream("consumer")
+    peer = make_stream("peer")
+    cam_v2_attention[0].stream = make_stream("cam")
+    active = consumer
+
+    @contextmanager
+    def use_stream(stream):
+        nonlocal active
+        previous, active = active, stream
+        try:
+            yield
+        finally:
+            active = previous
+
+    def record(tensor, stream):
+        events.append(("record", tensor.data_ptr(), stream.name))
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: active)
+    monkeypatch.setattr(torch.npu, "stream", use_stream)
+    return events, peer
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("pa", 1, 32768, 512), ("da", 1, 32768, 512)], indirect=True
+)
+def test_peer_return_fences_the_original_consumer(cam_v2_attention, stream_trace):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    events, peer = stream_trace
+    result = x.clone()
+
+    def send(*args):
+        events.append(("DS", torch.npu.current_stream(x.device).name))
+
+    def receive(*args):
+        events.append(("CR", torch.npu.current_stream(x.device).name))
+        return result, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(context, x, routes, weights, 1)
+        with torch.npu.stream(peer):
+            output = session.combine(0, context)
+    assert events[0] == ("wait", "cam", "consumer")
+    assert set(events[1:4]) == {
+        ("record", tensor.data_ptr(), "cam") for tensor in (x, routes, weights)
+    }
+    assert events[4:] == [
+        ("DS", "cam"),
+        ("CR", "cam"),
+        ("wait", "consumer", "cam"),
+        ("record", output.data_ptr(), "consumer"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("pa", 1, 32768, 512), ("da", 2, 32768, 512)], indirect=True
+)
+def test_failed_return_blocks_window_reuse_and_owner_release(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+
+    def fail_receive(*args):
+        raise RuntimeError("CR submission failed")
+
+    session.comm_ops.afd_async_combine_recv_arch35_v2 = fail_receive
+    session.owner.close = lambda store: pytest.fail("released outstanding CAM owner")
+    with (
+        pytest.raises(RuntimeError, match="CR submission failed"),
+        session.attention_step(),
+    ):
+        session.dispatch(context, x, routes, weights, 1)
+        session.combine(0, context)
+    assert session.has_pending_attention
+    with pytest.raises(RuntimeError, match="close the session"):
+        session.dispatch(context, x, routes, weights, 1)
+    with pytest.raises(RuntimeError, match="Outstanding CAM V2 PD transaction"):
+        session.prepare_close(initialized=True)
     assert session.has_pending_attention
 
 
