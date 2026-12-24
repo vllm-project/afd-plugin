@@ -185,7 +185,7 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             "vllm.v1.engine.async_llm",
             "AsyncLLM",
             "shutdown",
-            "npu.v41_dbo",
+            "npu.v41_shutdown",
             None,
             id="v41-shutdown",
         ),

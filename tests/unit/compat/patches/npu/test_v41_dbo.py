@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from afd_plugin.compat.npu.runtime_config import uses_v41_local_replay
-from afd_plugin.compat.patches.npu import ascend_platform, v41_dbo
+from afd_plugin.compat.patches.npu import ascend_platform, v41_dbo, v41_shutdown
 from afd_plugin.config import uses_private_engram
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config, npu_vllm_config
@@ -414,7 +414,7 @@ def async_llm(monkeypatch):
 
 @pytest.mark.parametrize("pending", [False, True])
 def test_drain_precedes_cancel_only_for_pending_clients(config, async_llm, pending):
-    v41_dbo.install_shutdown(config)
+    v41_shutdown.install_shutdown(config)
     client = async_llm(config, pending)
     client.shutdown(timeout=30)
     assert client.events == ([30, "cancel"] if pending else ["cancel", 30])
@@ -429,7 +429,7 @@ def test_pa_service_drains_only_pending_clients(
     afd["role"] = role
     afd["connector_extra_config"]["cam_v2_pd_role"] = placement
     pa_config.parallel_config.enable_dbo = False
-    v41_dbo.install_shutdown(pa_config)
+    v41_shutdown.install_shutdown(pa_config)
     client = async_llm(pa_config, pending)
     client.shutdown(timeout=60)
     assert client.events == ([60, "cancel"] if pending else ["cancel", 60])
@@ -438,7 +438,7 @@ def test_pa_service_drains_only_pending_clients(
 def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
     pa_config, async_llm
 ):
-    v41_dbo.install_shutdown(pa_config)
+    v41_shutdown.install_shutdown(pa_config)
     client = async_llm(pa_config, pending=True)
     scheduled: list[Callable[[], object]] = []
     client.loop = SimpleNamespace(
@@ -465,7 +465,7 @@ def test_async_cam_retirement_is_independent_of_dbo(
 ):
     monkeypatch.delenv("P2_V41_DBO")
     config.parallel_config.enable_dbo = enabled
-    v41_dbo.install_shutdown(config)
+    v41_shutdown.install_shutdown(config)
     client = async_llm(config)
     client.shutdown(timeout=30)
     assert client.events == ["cancel", 30]
@@ -477,7 +477,7 @@ def test_async_cam_retirement_is_independent_of_dbo(
 def test_mixed_clients_keep_native_shutdown_for_other_services(
     config, async_llm, other_service
 ):
-    v41_dbo.install_shutdown(config)
+    v41_shutdown.install_shutdown(config)
     other = deepcopy(config)
     if other_service == "no_plugin":
         other.additional_config = {}

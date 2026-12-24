@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Admission and API teardown for eager V4.1 AFD on vLLM 0.34.0."""
+"""Admission for eager V4.1 AFD on vLLM 0.34.0."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ import os
 from copy import copy
 from typing import TYPE_CHECKING
 
-from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
+from afd_plugin.compat.patches.npu.v41_shutdown import (
+    drain_before_engram_shutdown as drain_before_engram_shutdown,
+)
+from afd_plugin.compat.vllm import is_pinned_vllm_runtime
 from afd_plugin.config import (
-    AFD_ASYNC_CONNECTOR,
-    V41_ARCHITECTURES,
     AFDConfig,
     parse_afd_config,
-    parse_optional_afd_config,
     uses_private_engram,
     uses_shared_engram,
 )
@@ -28,26 +28,9 @@ from afd_plugin.distributed.cam_v2_pd import (
 )
 
 if TYPE_CHECKING:
-    from asyncio import Task
-
     from vllm.config import VllmConfig
-    from vllm.v1.engine.output_processor import OutputProcessor
 
 _UBATCHES = 2
-_DRAIN_CHECK_SECONDS = 0.01
-
-
-def drain_before_engram_shutdown(config: VllmConfig) -> bool:
-    """Keep the registered tables alive through the eager CAM V2 quiet barrier."""
-    if not is_v41_attention(config) or not config.model_config.enforce_eager:
-        return False
-    afd = parse_afd_config(config, validate=False)
-    return (
-        afd.async_dp
-        and config.engram_config is not None
-        and config.engram_config.cpu_offload
-        and cam_version(afd.connector_extra_config, role="attention") == "v2"
-    )
 
 
 def uses_private_engram_dbo(config: VllmConfig) -> bool:
@@ -213,85 +196,8 @@ def _get_dbo_unsupported_features(self) -> list[str]:
     return unsupported
 
 
-def _owns_output_reader(config: VllmConfig) -> bool:
-    """An async CAM client can be idle when its worker closes the IPC socket."""
-    afd = parse_optional_afd_config(config, validate=False)
-    return (
-        afd is not None
-        and afd.connector == AFD_ASYNC_CONNECTOR
-        and afd.async_dp
-        and config.model_config is not None
-        and config.model_config.architecture in V41_ARCHITECTURES
-    )
-
-
-def _retire_after_drain(handler: Task, processor: OutputProcessor) -> None:
-    """Retire the async CAM reader between the last response and IPC teardown."""
-    # vLLM runs shutdown in an executor. The API event loop continues to
-    # process outputs while the engine manager waits for remote workers.
-    loop = handler.get_loop()
-
-    def check_drain() -> None:
-        if handler.done():
-            return
-        if processor.has_unfinished_requests():
-            loop.call_later(_DRAIN_CHECK_SECONDS, check_drain)
-        else:
-            handler.cancel()
-
-    if loop.is_running():
-        loop.call_soon_threadsafe(check_drain)
-
-
-# Upstream: vllm/v1/engine/async_llm.py (62d4bc3c). Preserve active drains.
-# Delegate other instances to preserve the installed shutdown implementation.
-# Remove once native shutdown retires the idle MP reader before socket close.
-def shutdown(self, timeout: float | None = None) -> None:
-    from vllm.v1.engine.async_llm import (
-        AsyncLLM,
-        cancel_task_threadsafe,
-        shutdown_prometheus,
-    )
-
-    # ### PATCH START: registration is class-wide, reader ownership is per engine.
-    config = getattr(self, "vllm_config", None)
-    if config is None or not _owns_output_reader(config):
-        return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
-    # ### PATCH END
-    shutdown_prometheus()
-    if renderer := getattr(self, "renderer", None):
-        renderer.shutdown()
-    # ### PATCH START: idle clients must not interpret socket close as engine death.
-    handler = getattr(self, "output_handler", None)
-    processor = getattr(self, "output_processor", None)
-    if handler is not None and processor is not None:
-        if not processor.has_unfinished_requests():
-            cancel_task_threadsafe(handler)
-            handler = None
-        elif timeout:
-            # A pending request still needs the reader. Cancel on the API
-            # loop once its last output is published, with the original
-            # post-shutdown cancellation as a fallback on abort or timeout.
-            _retire_after_drain(handler, processor)
-    # ### PATCH END
-    if engine_core := getattr(self, "engine_core", None):
-        engine_core.shutdown(timeout=timeout)
-    if handler is not None:
-        cancel_task_threadsafe(handler)
-
-
-def _compatible_runtime() -> bool:
-    # A clean checkout without the generated _version.py reports "dev".
-    # The existing MXFP stack validator also verifies both pinned commits.
-    import vllm
-
-    if vllm.__version__ == "dev":
-        return is_vllm_version_supported()
-    return is_target_vllm_compatible(allow_missing=False)
-
-
 def install_config_checks() -> None:
-    if not _compatible_runtime():
+    if not is_pinned_vllm_runtime():
         return
     from vllm.config import VllmConfig
 
@@ -302,13 +208,3 @@ def install_config_checks() -> None:
         VllmConfig._afd_original_dbo_features = features
         VllmConfig._resolve_and_verify_engram_config = _resolve_and_verify_engram_config
         VllmConfig._get_dbo_unsupported_features = _get_dbo_unsupported_features
-
-
-def install_shutdown(config: VllmConfig) -> None:
-    if not _owns_output_reader(config) or not _compatible_runtime():
-        return
-    from vllm.v1.engine.async_llm import AsyncLLM
-
-    if not hasattr(AsyncLLM, "_afd_original_shutdown"):
-        AsyncLLM._afd_original_shutdown = AsyncLLM.shutdown
-        AsyncLLM.shutdown = shutdown

@@ -70,7 +70,18 @@ def is_target_vllm_compatible(*, allow_missing: bool = True) -> bool:
     return installed == _parse_release(TARGET_VLLM_VERSION)
 
 
+def is_pinned_vllm_runtime() -> bool:
+    # A clean checkout without the generated _version.py reports "dev".
+    # The existing MXFP stack validator also verifies both pinned commits.
+    import vllm
+
+    if vllm.__version__ == "dev":
+        return is_vllm_version_supported()
+    return is_target_vllm_compatible(allow_missing=False)
+
+
 __all__ = [
+    "is_pinned_vllm_runtime",
     "SUPPORTED_VLLM_VERSIONS",
     "TARGET_VLLM_VERSION",
     "assert_vllm_version_supported",
