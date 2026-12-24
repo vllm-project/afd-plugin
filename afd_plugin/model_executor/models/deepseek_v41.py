@@ -205,6 +205,9 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Removal plan: remove when vLLM lets a model take its routed experts from
+    # outside. No comparable vLLM PR: vllm#33961 (Elastic AFD, open) changes
+    # DeepSeek-V2 and Step3, not V4.1 or FusedMoEFactory.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
@@ -219,7 +222,15 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
         with use_remote_experts_factory(v4_native, remote_experts):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-    # The remote experts hold no parameters; the FFN role loads their tensors.
+    # Patch reason: the native loader expects a parameter for every routed
+    # expert tensor; the remote experts hold none, and the FFN role loads them.
+    # Patch functionality: drop those tensors, then use vLLM's loader unchanged.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Removal plan: remove with the experts factory swap in __init__. No
+    # comparable vLLM PR: vllm#33961 filters weights by role only for
+    # DeepSeek-V2 and Step3.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(
             (name, tensor) for name, tensor in weights if not _is_expert_weight(name)

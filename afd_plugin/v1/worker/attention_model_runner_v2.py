@@ -488,8 +488,12 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Delegation exception: native loading and model injection remain in super;
     # only the AFD connector handshake follows native loading.
-    # Removal plan: remove when native loading supports connector lifecycle hooks
-    # and vLLM can load a drafter without the target's expert parallelism.
+    # Removal plan, connector lifecycle: remove when native loading supports
+    # connector lifecycle hooks. No comparable vLLM PR: vllm#33961 (Elastic AFD,
+    # open) starts its connector only for the V1 runners.
+    # Removal plan, drafter: remove when vLLM can load a drafter without the
+    # target's expert parallelism. vllm#70841, vllm#66045 and vllm#72728 are not
+    # enough to remove it (see gpu_deepseek_v41_dspark).
     def load_model(
         self,
         load_dummy_weights: bool = False,
