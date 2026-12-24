@@ -33,3 +33,12 @@ steps:
             "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]"
             "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]"
         mirror_hardwares: l4_4
+
+      - label: "E2E · DeepSeekV2-Lite · DeepEP M2N NCCL · GPU V2"
+        timeout_in_minutes: 40
+        commands:
+          - "export AFD_E2E_BACKEND=gpu"
+          - >-
+            pytest -sv
+            "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
+        mirror_hardwares: l4_4
