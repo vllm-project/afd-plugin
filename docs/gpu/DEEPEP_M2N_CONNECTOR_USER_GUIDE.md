@@ -171,11 +171,11 @@ sync, graph mode), so there is no per-layer control traffic.
 
 Before allocating transport buffers, all ranks exchange a handshake and fail
 together if they disagree. The handshake checks the transport, model
-shapes, lane count (DBO), `network`, bucket settings, GPU
+shapes, lane count (DBO), `network` (`afdep` only), bucket settings, GPU
 architecture (the transport's minimum), and the FFN
 deployment (expert parallel, EP size, FFN TP=1, linear expert placement, no
-EPLB, all2all backend and expert weight format), and, with `afdep`, the
-placement of the ranks over NVLink domains. The FFN
+EPLB, all2all backend and expert weight format), and, with `afdep` and
+`nixl_afd`, the placement of the ranks over NVLink domains. The FFN
 adopts the Attention TP size, dispatch capacity and bucket ladder reported by
 the Attention ranks.
 
@@ -375,9 +375,9 @@ follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 | `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
 | `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
 | `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains, or the `nccl` or `nixl_afd` transport) it stays off with a warning. |
-| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
-| `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
-| `network` | `object` | see below | Fabric settings. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning, and plan with the defaults. |
+| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. `nccl` ignores it, with a warning. |
+| `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. `nccl` ignores it, with a warning. |
+| `network` | `object` | see below | Fabric settings. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning, and use the defaults, so its value need not match across ranks. |
 
 `network` keys:
 

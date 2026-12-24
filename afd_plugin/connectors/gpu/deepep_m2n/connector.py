@@ -518,6 +518,7 @@ def local_handshake_info(
     role_rank: int,
     world_rank: int,
     config: DeepEPM2NConfig,
+    traits: TransportTraits,
     hidden_size: int,
     dtype: torch.dtype,
     num_experts: int,
@@ -531,6 +532,11 @@ def local_handshake_info(
     sm: tuple[int, int],
     topology: RankTopology,
 ) -> dict[str, Any]:
+    """This rank's handshake record; ``validate_handshake`` compares them.
+
+    ``traits`` are the selected transport's: a ``network`` setting it ignores
+    is reported as the defaults, so ranks need not agree on it.
+    """
     return {
         "protocol": PROTOCOL_VERSION,
         "role": role,
@@ -549,7 +555,7 @@ def local_handshake_info(
         "cpu_sync_min_tokens": config.cpu_sync_min_tokens,
         "attn_tp_size": attn_tp_size,
         "compute_gate_on_attention": compute_gate_on_attention,
-        "network": str(config.network.to_mapping()),
+        "network": str(handshake_network(config, traits).to_mapping()),
         "ffn_deployment": ffn_deployment,
         "topology": topology.to_mapping(),
     }
@@ -744,10 +750,10 @@ def ignored_options(config: DeepEPM2NConfig, traits: TransportTraits) -> list[st
 def handshake_network(
     config: DeepEPM2NConfig, traits: TransportTraits
 ) -> NetworkConfig:
-    """The network settings the handshake plans with.
+    """The network settings the handshake compares and plans with.
 
     The defaults when the transport ignores ``network``, so a setting it does
-    not read neither fails the plan nor sets the GIN environment.
+    not read neither fails the handshake nor sets the GIN environment.
     """
     return NetworkConfig() if "network" in traits.ignored_options else config.network
 
@@ -1132,6 +1138,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             role_rank=self.role_rank,
             world_rank=self.world_rank,
             config=self.config,
+            traits=traits,
             hidden_size=self.hidden_size,
             dtype=self.dtype,
             num_experts=self.layout.num_experts,
