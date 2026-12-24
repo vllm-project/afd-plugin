@@ -140,8 +140,13 @@ def test_shutdown_joins_native_children_and_releases_owned_stage_state(
     teardown = ["connector", "native"] if role else ["native", "connector"]
     if hybrid:
         teardown.insert(1, "kv")
+    if failure == "abort":
+        teardown = []
+    elif role and failure in teardown:
+        teardown = teardown[: teardown.index(failure) + 1]
     assert calls == ["profiler", "abort", *teardown]
-    assert (runner.ubatch_runner is None) is (failure != "native")
+    released = "native" in teardown and failure != "native"
+    assert (runner.ubatch_runner is None) is released
 
 
 @pytest.mark.parametrize("fail_update", [False, True])
@@ -948,17 +953,14 @@ def test_async_child_metadata_factory_restores_after_failure():
     assert ubatch_utils.DPMetadata is native_metadata
 
 
-def test_hybrid_receiver_drains_before_unregister(monkeypatch):
+def _hybrid_runner(monkeypatch, receiver, calls):
     runner = _runner(async_dp=True, pd_role="da")
-    calls: list[str | tuple[str, bool]] = []
-    engine = object()
-    receiver = SimpleNamespace(
-        request_queue=SimpleNamespace(join=lambda: calls.append("join")),
-        executor=SimpleNamespace(
-            shutdown=lambda wait: calls.append(("shutdown", wait))
-        ),
-        engine=engine,
+    runner.vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeHybridConnector"
     )
+    runner.prof = None
+    runner.connector.close = lambda: calls.append("cam")
+    monkeypatch.setattr(NPUModelRunner, "shutdown", lambda _: calls.append("native"))
     monkeypatch.setattr(npu_v2, "ActiveKVConnector", SimpleNamespace)
     runner.kv_connector = SimpleNamespace(
         kv_connector=SimpleNamespace(
@@ -971,5 +973,36 @@ def test_hybrid_receiver_drains_before_unregister(monkeypatch):
         calls.append("unregister")
 
     monkeypatch.setattr(npu_v2.global_te, "unregister_buffer", unregister)
-    runner._drain_hybrid_kv()
-    assert calls == ["join", ("shutdown", True), "unregister"]
+    return runner
+
+
+@pytest.mark.parametrize("failure", [None, "join", "executor"])
+def test_hybrid_receiver_drains_before_unregister(monkeypatch, failure):
+    calls = []
+    engine = object()
+
+    def call(stage, wait=True):
+        assert wait
+        calls.append(stage)
+        if stage == failure:
+            raise RuntimeError(stage)
+
+    receiver = SimpleNamespace(
+        request_queue=SimpleNamespace(join=lambda: call("join")),
+        executor=SimpleNamespace(shutdown=lambda wait: call("executor", wait)),
+        engine=engine,
+    )
+    runner = _hybrid_runner(monkeypatch, receiver, calls)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            runner.shutdown()
+        assert receiver.engine is engine
+        assert calls == (
+            ["cam", "join"] if failure == "join" else ["cam", "join", "executor"]
+        )
+        with pytest.raises(RuntimeError, match="incomplete"):
+            runner.shutdown()
+    else:
+        runner.shutdown()
+        runner.shutdown()
+        assert calls == ["cam", "join", "executor", "unregister", "native"]

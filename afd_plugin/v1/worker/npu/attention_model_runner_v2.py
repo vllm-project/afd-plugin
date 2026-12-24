@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import MethodType
 from typing import TYPE_CHECKING, cast
@@ -225,6 +225,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
 
     afd_expected_role = "attention"
     ubatch_runner: NPUUBatchRunner | None
+    _afd_shutdown_started = False
+    _afd_shutdown_complete = False
 
     def __init__(
         self,
@@ -568,18 +570,15 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         global_te.unregister_buffer()
 
     def _release_model_resources(self) -> None:
-        try:
-            super().shutdown()
-            # Keep child graph inputs alive until native completion.
-            self.ubatch_runner = None
-        finally:
-            self._afd_pending_metadata = None
+        super().shutdown()
+        # Keep child inputs and metadata alive until native completion.
+        self.ubatch_runner = None
+        self._afd_pending_metadata = None
 
     # Patch reason: native V2 shutdown does not know about AFD's profiler,
     # connector, pending metadata sidecar, or stage-local graph inputs.
-    # Patch functionality: preserve delegated native cleanup and guarantee all
-    # AFD cleanup layers run when any earlier layer raises. Drain eager CAM
-    # peers and disconnect Hybrid KV before unregistering shared Engram tables.
+    # Patch functionality: a failed join or transfer drain must retain its
+    # dependencies. Only the profiler is independent of the worker lifecycle.
     # Signature: matches Ascend NPUModelRunner.shutdown and its vLLM
     # GPUModelRunner.shutdown delegate.
     # Upstream: vllm_ascend/worker/v2/model_runner.py at
@@ -591,26 +590,34 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     # Removal/upstream plan: delete this wrapper if AFD-owned lifecycle moves
     # to a shared composition/factory owner; it never copies native cleanup.
     def shutdown(self) -> None:
-        # ### PATCH START: guarantee profiler/native/connector cleanup.
+        # ### PATCH START: release dependents before their storage.
+        if self._afd_shutdown_complete:
+            return
+        if self._afd_shutdown_started:
+            # A partial unregister is not safe to replay on this worker.
+            raise RuntimeError("AFD shutdown incomplete; restart the worker group")
+        self._afd_shutdown_started = True
         drain_first = drain_before_engram_shutdown(self.vllm_config)
-        # Register in reverse teardown order. Each callback still runs if
-        # a preceding stage raises, including the profiler and stage join.
-        with ExitStack() as cleanup:
-            if not drain_first:
-                cleanup.callback(self.connector.close)
-            cleanup.callback(self._release_model_resources)
+        try:
+            stop_afd_npu_profiler(self.prof)
+        finally:
+            if self.ubatch_runner is not None:
+                self.ubatch_runner.abort_pending_run()
             if drain_first:
-                # Hybrid in Ascend 7dcdb690 registers KV with HIXL but does
-                # not disconnect on shutdown. Both KV and NPU are live here.
+                # Only a successful quiet handshake allows us to retire KV.
+                self.connector.close()
                 kv = self.vllm_config.kv_transfer_config
                 if kv and kv.kv_connector == "MooncakeHybridConnector":
-                    cleanup.callback(self._drain_hybrid_kv)
-                # Host table cleanup can outlast the FFN quiet handshake.
-                cleanup.callback(self.connector.close)
-            if self.ubatch_runner is not None:
-                cleanup.callback(self.ubatch_runner.abort_pending_run)
-            stop_afd_npu_profiler(self.prof)
-        # ### PATCH END: guarantee profiler/native/connector cleanup.
+                    self._drain_hybrid_kv()
+                self._release_model_resources()
+            else:
+                # Other protocols keep the native-first close order.
+                try:
+                    self._release_model_resources()
+                finally:
+                    self.connector.close()
+            self._afd_shutdown_complete = True
+        # ### PATCH END: release dependents before their storage.
 
 
 __all__ = ["AFDNPUAttentionModelRunnerV2"]
