@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from afd_plugin.compat.npu.runtime_config import uses_v41_local_replay
 from afd_plugin.compat.patches.npu import ascend_platform, v41_dbo
 from afd_plugin.config import uses_private_engram
 from afd_plugin.validation import validate_npu_model_runner_v2_config
@@ -68,7 +69,7 @@ def test_cam_pa_honors_legacy_aliases_and_connector_defaults(pa_config, dbo):
     extra["attn_ranks_per_dp"] = "2"
     pa_config.parallel_config.enable_dbo = dbo
 
-    assert v41_dbo.uses_v41_local_replay(pa_config)
+    assert uses_v41_local_replay(pa_config)
     assert (v41_dbo.v41_ubatch_error(pa_config) is None) is dbo
     validate_npu_model_runner_v2_config(
         pa_config, expected_role="attention", device_type="npu"
@@ -170,7 +171,7 @@ def test_cam_pa_rejects_incompatible_placement(pa_config, field, value):
 
 def test_cam_pa_no_dbo_keeps_local_replay(pa_config):
     pa_config.parallel_config.enable_dbo = False
-    assert v41_dbo.uses_v41_local_replay(pa_config)
+    assert uses_v41_local_replay(pa_config)
     assert v41_dbo.v41_ubatch_error(pa_config) is not None
 
 
@@ -667,7 +668,7 @@ def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
     if shared:
         monkeypatch.delenv("P2_V41_DBO")
     assert v41_dbo.v41_ubatch_error(config) is None
-    assert v41_dbo.uses_v41_local_replay(config) is shared
+    assert uses_v41_local_replay(config) is shared
     validate_npu_model_runner_v2_config(
         config, expected_role="attention", device_type="npu"
     )

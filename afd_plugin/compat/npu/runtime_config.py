@@ -11,14 +11,39 @@ from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     MEGA_CONNECTOR,
     is_afd_async_dp,
+    is_v41_attention,
     parse_afd_config,
+    uses_shared_engram,
 )
+from afd_plugin.config_utils import cam_dynamic_quant, cam_version
 from afd_plugin.distributed.cam_v2_pd import supports_variable_ubatches
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 FLASHINFER_ALL2ALLV_BACKEND = "flashinfer_all2allv"
+
+
+def uses_v41_local_replay(config: VllmConfig) -> bool:
+    """V2 shared tables need no per-step DP gather, even with DBO disabled."""
+    if not is_v41_attention(config):
+        return False
+    afd = parse_afd_config(config, validate=False)
+    return (
+        afd.async_dp
+        and afd.compute_gate_on_attention
+        and config.speculative_config is None
+        and config.parallel_config.tensor_parallel_size == 1
+        and cam_version(afd.connector_extra_config, role="attention") == "v2"
+        and cam_dynamic_quant(afd.connector_extra_config) == 0
+        and (
+            uses_shared_engram(config)
+            or (
+                afd.ffn_compute_backend == "native"
+                and config.parallel_config.data_parallel_size == 1
+            )
+        )
+    )
 
 
 def v41_single_batch_config(config: VllmConfig) -> VllmConfig:
@@ -98,4 +123,6 @@ __all__ = [
     "fix_all2all_backend_for_afd",
     "npu_afd_num_ubatches",
     "uses_async_cam_dbo",
+    "uses_v41_local_replay",
+    "v41_single_batch_config",
 ]

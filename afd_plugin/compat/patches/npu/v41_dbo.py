@@ -59,28 +59,6 @@ def uses_private_engram_dbo(config: VllmConfig) -> bool:
     )
 
 
-def uses_v41_local_replay(config: VllmConfig) -> bool:
-    """V2 shared tables need no per-step DP gather, even with DBO disabled."""
-    if not is_v41_attention(config):
-        return False
-    afd = parse_afd_config(config, validate=False)
-    return (
-        afd.async_dp
-        and afd.compute_gate_on_attention
-        and config.speculative_config is None
-        and config.parallel_config.tensor_parallel_size == 1
-        and cam_version(afd.connector_extra_config, role="attention") == "v2"
-        and cam_dynamic_quant(afd.connector_extra_config) == 0
-        and (
-            uses_shared_engram(config)
-            or (
-                afd.ffn_compute_backend == "native"
-                and config.parallel_config.data_parallel_size == 1
-            )
-        )
-    )
-
-
 def _engram_error(config: VllmConfig, afd: AFDConfig, version: str) -> str | None:
     engram = config.engram_config
     if (
@@ -190,14 +168,6 @@ def _resolve_and_verify_engram_config(self) -> None:
     # A derived draft inherits the target's Engram settings. Validate those
     # against the target without enabling microbatching on the draft itself.
     target = self
-    if uses_v41_local_replay(target) and v41_ubatch_error(target) is None:
-        from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
-
-        # Each child uses native Engram validation and its own replay state.
-        child = v41_single_batch_config(target)
-        VllmConfig._afd_original_engram(child)
-        target.engram_config = child.engram_config
-        return
     spec = self.speculative_config
     if (
         getattr(spec, "method", None) == "dspark"
@@ -208,6 +178,18 @@ def _resolve_and_verify_engram_config(self) -> None:
         target.model_config = spec.target_model_config
     if v41_ubatch_error(target) is not None:
         return VllmConfig._afd_original_engram(self)
+    # The NPU runtime facade imports admission during plugin registration.
+    from afd_plugin.compat.npu.runtime_config import (
+        uses_v41_local_replay,
+        v41_single_batch_config,
+    )
+
+    if uses_v41_local_replay(target):
+        # Each child uses native Engram validation and its own replay state.
+        child = v41_single_batch_config(target)
+        VllmConfig._afd_original_engram(child)
+        target.engram_config = child.engram_config
+        return
     # ### PATCH END
     self.engram_config.verify_model_config(target.model_config)
     self.engram_config.resolve_dp_shared_memory(self.parallel_config)

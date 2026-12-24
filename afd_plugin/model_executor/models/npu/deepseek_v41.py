@@ -29,10 +29,12 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
 
-from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
+from afd_plugin.compat.npu.runtime_config import (
+    uses_v41_local_replay,
+    v41_single_batch_config,
+)
 from afd_plugin.compat.patches.npu.v41_dbo import (
     uses_private_engram_dbo,
-    uses_v41_local_replay,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
