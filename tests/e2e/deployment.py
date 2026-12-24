@@ -356,6 +356,10 @@ class ResolvedDeployment:
         """Base status file; rank r writes ``ffn-service-rank-<r>.json``."""
         return self.environment.output_path / FFN_SERVICE_STATUS_FILE
 
+    def ffn_service_rank_status_file(self, rank: int) -> Path:
+        base = self.ffn_service_status_file
+        return base.with_name(f"{base.stem}-rank-{rank}.json")
+
     def proxy_command(self) -> list[str]:
         env = self.environment
         return [
@@ -584,14 +588,30 @@ class ServiceDeployment:
         returncode = launcher.wait(timeout=service.stop_timeout_s)
         if returncode != 0:
             raise RuntimeError(f"FFN service exited with {returncode}")
-        status_file = self.resolved.ffn_service_status_file
         for rank in self.resolved.ffn_service_ranks:
-            rank_file = status_file.with_name(f"{status_file.stem}-rank-{rank}.json")
+            rank_file = self.resolved.ffn_service_rank_status_file(rank)
             status = json.loads(rank_file.read_text())
             if status["phase"] != "stopped" or status["resources_released"] is not True:
                 raise RuntimeError(
                     f"FFN service rank {rank} did not stop cleanly: {status}"
                 )
+
+    def ffn_service_experts(self) -> dict[str, dict[str, str | None]]:
+        """Experts kernel and wire format per FFN service rank on this host.
+
+        Ranks write their status on exit; ranks killed before that are omitted.
+        """
+        experts = {}
+        for rank in self.resolved.ffn_service_ranks:
+            rank_file = self.resolved.ffn_service_rank_status_file(rank)
+            try:
+                status = json.loads(rank_file.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            experts[str(rank)] = {
+                key: status.get(key) for key in ("experts_kernel", "payload_format")
+            }
+        return experts
 
     def start_role(self, role: str) -> None:
         """Launch one local role; multi-pod owns barriers between these calls."""
