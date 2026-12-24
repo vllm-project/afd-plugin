@@ -83,7 +83,14 @@ SUM_DTYPE: Final = torch.float32
 NCCL_MIN_COMPUTE_CAPABILITY: Final = (8, 0)
 # DeepEP kernel, RDMA and timeout settings; NCCL has none of them.
 NCCL_IGNORED_OPTIONS: Final = frozenset(
-    {"num_sms", "num_qps", "cpu_timeout_s", "gpu_timeout_s", "network"}
+    {
+        "num_sms",
+        "num_sms_by_bucket",
+        "num_qps",
+        "cpu_timeout_s",
+        "gpu_timeout_s",
+        "network",
+    }
 )
 NCCL_ROOT_RANK: Final = 0
 # An FFN rank whose PyTorch allocator ran with ``expandable_segments:True``

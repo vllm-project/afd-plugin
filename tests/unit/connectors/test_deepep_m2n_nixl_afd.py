@@ -231,7 +231,12 @@ def test_transport_is_registered_with_its_traits(transport):
     assert transport.traits.min_compute_capability == (9, 0)
     assert transport.traits.nvlink_placement
     assert transport.traits.expert_major_receive
-    assert transport.traits.ignored_options == {"num_sms", "num_qps", "network"}
+    assert transport.traits.ignored_options == {
+        "num_sms",
+        "num_sms_by_bucket",
+        "num_qps",
+        "network",
+    }
 
 
 @pytest.mark.parametrize(
