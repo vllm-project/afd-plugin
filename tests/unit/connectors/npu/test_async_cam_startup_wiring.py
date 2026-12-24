@@ -975,21 +975,34 @@ def test_async_dspark_engram_groups(engram_worker, dp, offload, shared, local):
     assert config.engram_config is engram
 
 
+@pytest.mark.parametrize("opt_in", [True, False])
 @pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("offload", [False, True], ids=["hbm", "host"])
-def test_standalone_dbo_uses_local_engram_only_when_enabled(
-    engram_worker, monkeypatch, enabled, offload
+@pytest.mark.parametrize(
+    "offload,shared,across_dp",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+    ids=["hbm", "host", "shared", "gather"],
+)
+def test_engram_group_follows_storage_independently_of_dbo(
+    engram_worker, monkeypatch, opt_in, enabled, offload, shared, across_dp
 ):
     worker, observed = engram_worker
-    monkeypatch.setenv("P2_V41_DBO", "1" if enabled else "0")
+    monkeypatch.setenv("P2_V41_DBO", "1" if opt_in else "0")
     monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
     sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")  # type: ignore[attr-defined]
     config = worker.vllm_config = npu_v41_dbo_config(
         attention=2, ffn=4, cpu_offload=offload
     )
+    config.parallel_config.enable_dbo = enabled
     engram = config.engram_config
+    engram.dp_shared_memory = shared
+    engram.embedding_across_dp = across_dp
     worker._init_worker_distributed_environment()
-    assert observed == [None if enabled else engram]
+    assert observed == [engram if shared or across_dp else None]
     assert worker.vllm_config is config
     assert config.engram_config is engram
 
