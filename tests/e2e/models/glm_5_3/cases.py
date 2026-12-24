@@ -3,9 +3,9 @@
 """GLM-5.3 MXFP4xFP8 CUDA cases on one 8-GPU node; IDs only at import.
 
 The native baseline runs DP8 with expert parallelism; the AFD cases run
-DeepEP M2N 4A4F with the FFN role on the standalone FFN service, running the
-MXFP4 experts on vLLM's Humming experts kernel. Both use the Humming MoE
-kernel, so the baseline is the control. The AFD cases cover eager, graph,
+DeepEP M2N 4A4F with the FFN role on the standalone FFN service. Both run the
+MXFP4 experts on the kernel vLLM's ``auto`` picks for the GPU; the FFN accepts
+modular kernels only, so the two can differ. The AFD cases cover eager, graph,
 graph + DBO (decode-only micro-batching), graph + MTP and graph + MTP + DBO,
 the modes the 4A4F recipes run; none runs in CI.
 """
@@ -24,7 +24,9 @@ from tests.e2e.case import (
     Gsm8kTask,
     Mrv2Check,
     Phase,
+    Task,
 )
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 SCENARIOS = (
@@ -37,19 +39,26 @@ SCENARIOS = (
 )
 GPU_COUNT = 8
 GSM8K_SAMPLES = 50
+# The AFD eager case evaluates more samples, for a steadier accuracy.
+EAGER_GSM8K_SAMPLES = 100
 GSM8K_THRESHOLD = 0.85
 CAPTURE_SIZE = 16
+# Graph DBO replays only when every Attention rank fills more than half of the
+# captured requests. The concurrency fills all DBO_CAPTURE_SIZE slots of the
+# four ranks, which leaves room for uneven request routing.
+DBO_CAPTURE_SIZE = 8
+DBO_CONCURRENCY = 32
+DBO_MINIMUM_SAMPLES = 2 * DBO_CONCURRENCY
 MAX_MODEL_LEN = 4096
 COMMON_VLLM_ARGS = (
     f"--max-model-len={MAX_MODEL_LEN}",
     "--kv-cache-dtype=fp8",
     "--enable-ep-weight-filter",
     "--api-server-count=1",
+    # BF16 inputs for the MXFP4 linear layers: on SM100, vLLM 0.34 has no kernel
+    # for the checkpoint's block-128 FP8 ones and fails to load.
+    '--quantization-config={"linear":{"activation":null}}',
 )
-# The role that runs the routed experts (the baseline, or the AFD FFN) runs the
-# MXFP4 experts on vLLM's Humming kernel: W4A8 with the checkpoint's block-128
-# FP8 activations, so the M2N payload is FP8. Attention takes no MoE backend.
-EXPERTS_VLLM_ARGS = ("--moe-backend=humming",)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The two roles load different shards of the 415 GB checkpoint and can reach
 # the M2N rendezvous far apart on a cold load; the service default is 600 s.
@@ -86,13 +95,14 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     baseline, graph, dbo, mtp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     half = GPU_COUNT // 2
+    capture_size = DBO_CAPTURE_SIZE if dbo else CAPTURE_SIZE
     deployment = execution.deployment(
         backend="gpu",
         attention=(GPU_COUNT, 1) if baseline else (half, 1),
         ffn=None if baseline else (half, 1),
         connector=None if baseline else "DeepEPM2NAFDConnector",
         compute_gate_on_attention=not baseline,
-        capture_size=CAPTURE_SIZE,
+        capture_size=capture_size,
         dbo=DBO if dbo else None,
     )
     if dbo:
@@ -102,25 +112,35 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         # largest step of max_num_seqs requests.
         deployment = replace(
             deployment,
-            cudagraph_capture_size=CAPTURE_SIZE * (1 + NUM_SPECULATIVE_TOKENS),
+            cudagraph_capture_size=capture_size * (1 + NUM_SPECULATIVE_TOKENS),
             attention=replace(deployment.attention, vllm_args=MTP_VLLM_ARGS),
         )
     if baseline:
         # The native baseline keeps vLLM's default prefill chunk.
-        deployment = replace(
-            deployment,
-            max_num_batched_tokens=None,
-            attention=replace(deployment.attention, vllm_args=EXPERTS_VLLM_ARGS),
-        )
+        deployment = replace(deployment, max_num_batched_tokens=None)
     else:
-        assert deployment.ffn is not None
         deployment = replace(
             deployment,
-            ffn=replace(deployment.ffn, vllm_args=EXPERTS_VLLM_ARGS),
             ffn_service=FfnService(
                 FFN_SERVICE_BACKEND, afd_timeout_s=FFN_SERVICE_AFD_TIMEOUT_S
             ),
         )
+    samples = GSM8K_SAMPLES
+    if dbo:
+        samples = DBO_MINIMUM_SAMPLES
+    elif not (baseline or graph):
+        samples = EAGER_GSM8K_SAMPLES
+    task: Task = Gsm8kTask(
+        Gsm8kSettings(
+            sample_limit=samples,
+            threshold=GSM8K_THRESHOLD,
+            num_concurrent=DBO_CONCURRENCY if dbo else None,
+            minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
+        )
+    )
+    if mtp:
+        # Accuracy and graph replays also pass when every draft is rejected.
+        task = SpeculativeTask(task, engines=deployment.attention.dp)
     return Case(
         id=case_id,
         model="GLM-5.3",
@@ -130,9 +150,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         phases=(
             Phase(
                 "evaluation",
-                Gsm8kTask(
-                    Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
-                ),
+                task,
                 (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if graph
                 else (),

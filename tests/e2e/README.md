@@ -100,7 +100,7 @@ Requires four SM90+ GPUs and `afdEP-comm`, or NIXL for `nixl_afd` (see
 [DeepEP M2N installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)).
 For the Qwen3-30B-A3B cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g. `nixl_afd`) sets
 the connector's transport; unset, it is the default `afdep`. With `nixl_afd`,
-the Humming and Marlin cases skip (not run with it yet). All cases
+the Qwen3-30B-A3B-FP8 cases skip (not run with it yet). All cases
 run 2A2F with `compute_gate_on_attention=true`:
 
 | Scenario | Attention | Execution |
@@ -119,7 +119,9 @@ run 2A2F with `compute_gate_on_attention=true`:
   [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md),
   which loads each model's FFN-only shell.
 - **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_fp8_experts`) runs the
-  graph case with the FFN service on vLLM's Humming experts
+  graph case with the FFN service on the modular kernel vLLM's `auto` picks
+  (`afd-deepep-m2n-faas-fp8-graph-2a2f`; DeepGEMM on SM90, TRT-LLM on SM100;
+  recorded in `run.json.ffn_service`), on vLLM's Humming experts
   (`afd-deepep-m2n-faas-humming-graph-2a2f`, `--moe-backend humming`, FP8
   payload; needs humming-kernels in the image) and on vLLM's Marlin experts
   (`afd-deepep-m2n-faas-marlin-graph-2a2f`, `--moe-backend marlin`, the

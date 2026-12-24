@@ -194,14 +194,17 @@ def test_model_config_rewrites_architecture_in_private_copy(
     [False, True],
     ids=["full-model", "routed-experts-shell"],
 )
+@pytest.mark.parametrize("alias_prefix", ["", "AFD"], ids=["native", "afd-alias"])
 def test_routed_connector_selects_the_ffn_only_shell(
     model_utils,
+    alias_prefix,
     architecture,
     full_architecture,
     routed_architecture,
     routed_experts_connector,
 ):
-    hf_config = SimpleNamespace(architectures=[architecture])
+    configured = alias_prefix + architecture
+    hf_config = SimpleNamespace(architectures=[configured])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
     mapped = model_utils.get_afd_model_config(
@@ -212,7 +215,7 @@ def test_routed_connector_selects_the_ffn_only_shell(
 
     expected = routed_architecture if routed_experts_connector else full_architecture
     assert mapped.hf_config.architectures == [expected]
-    assert hf_config.architectures == [architecture]
+    assert hf_config.architectures == [configured]
 
 
 @pytest.mark.parametrize(
@@ -225,10 +228,19 @@ def test_routed_connector_selects_the_ffn_only_shell(
     ],
     ids=["cuda-full-model", "cuda-ffn-only-model", "npu-full-model"],
 )
+@pytest.mark.parametrize(
+    "architecture",
+    ["GlmMoeDsaForCausalLM", "AFDGlmMoeDsaForCausalLM"],
+    ids=["native", "afd-alias"],
+)
 def test_glm_routed_connector_selects_the_ffn_only_model_on_cuda(
-    model_utils, device_type, routed_experts_connector, expected_architecture
+    model_utils,
+    architecture,
+    device_type,
+    routed_experts_connector,
+    expected_architecture,
 ):
-    hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+    hf_config = SimpleNamespace(architectures=[architecture])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
     mapped = model_utils.get_afd_model_config(
@@ -238,7 +250,18 @@ def test_glm_routed_connector_selects_the_ffn_only_model_on_cuda(
     )
 
     assert mapped.hf_config.architectures == [expected_architecture]
-    assert hf_config.architectures == ["GlmMoeDsaForCausalLM"]
+    assert hf_config.architectures == [architecture]
+
+
+def test_routed_experts_alias_maps_to_itself(model_utils):
+    hf_config = SimpleNamespace(architectures=["AFDGlmMoeDsaRoutedExperts"])
+    original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+
+    mapped = model_utils.get_afd_model_config(
+        original, device_type="cuda", routed_experts_connector=True
+    )
+
+    assert mapped.hf_config.architectures == ["AFDGlmMoeDsaRoutedExperts"]
 
 
 def test_model_config_preserves_distinct_nested_text_config(model_utils):

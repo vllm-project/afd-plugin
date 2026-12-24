@@ -22,7 +22,7 @@ Multi-pod P/D: [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/
 | Checkpoint | Size | FFN `--moe-backend` (in `FFN_ARGS`) | Payload | Recipes |
 | --- | --- | --- | --- | --- |
 | `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | `humming`: W4A8 MXFP4 experts, `deepep_v2` wire, SM90, `humming-kernels` (in `vllm/vllm-openai`); `marlin` = W4A16, `standard` wire | FP8 (BF16 with `marlin`) | `4a4f_*`, ≈96 GB/FFN rank |
-| `zai-org/GLM-5.3` | 756 GB | `deep_gemm`: block-FP8 experts, needs DeepGEMM | FP8 | [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md) |
+| `zai-org/GLM-5.3` | 756 GB | `deep_gemm`: block-FP8 experts, needs DeepGEMM | FP8 on Hopper, BF16 on Blackwell | [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md) |
 
 The payload follows the FFN kernel; the connector's `payload_format` is ignored.
 Run the native control with the same `--moe-backend`.

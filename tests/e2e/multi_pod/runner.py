@@ -624,6 +624,8 @@ def run_case(
                     phase_record.update(status=status, error=str(exc))
             raise
         finally:
+            if ffn_service:
+                record["ffn_service"] = services.ffn_service_experts()
             (environment.output_path / "run.json").write_text(
                 json.dumps(record, indent=2) + "\n"
             )

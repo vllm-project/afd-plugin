@@ -16,8 +16,6 @@
 #   SERVE_ARGS                          array of model/tuning flags, both roles
 #                                       (the FFN service gets no request shaping)
 #   CONNECTOR_CONFIG                    optional connector_extra_config members
-#   FFN_LAUNCH                          optional; worker where the service
-#                                       cannot run the recipe (FP8)
 # Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
 #   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
 #   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
