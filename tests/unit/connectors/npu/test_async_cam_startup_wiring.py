@@ -2691,6 +2691,29 @@ def test_cam_v2_mixed_rejects_invalid_pa_dp_count(cam_v2_session, count):
         cam_v2_session(n=8, tp=2, num_pa_dps=count)
 
 
+@pytest.mark.parametrize(
+    "role, count, accepted",
+    [
+        ("pa", 1, True),
+        ("pa", 2, False),
+        ("da", 1, True),
+        ("da", 2, True),
+        ("da", 3, True),
+        ("da", 4, False),
+        ("shared_ffn", 1, False),
+    ],
+)
+def test_source_window_offer_respects_wire_geometry(modules, role, count, accepted):
+    _, connector, _ = modules
+    config = {"cam_v2_pd_role": role, "window_count": count}
+    if not accepted:
+        with pytest.raises(ValueError, match="window"):
+            connector.AFDAsyncExtraInfo.from_mapping(config)
+        return
+    parsed = connector.AFDAsyncExtraInfo.from_mapping(config)
+    assert parsed.to_mapping()["window_count"] == count
+
+
 def test_cam_v2_pa_dp_count_round_trips(modules):
     _, connector, _ = modules
     config = {"cam_v2_pd_role": "shared_ffn", "num_pa_dps": 5}
@@ -2849,7 +2872,7 @@ def _pd_graph_peers(modules, owners, *, budget, tp=1):
                 max_num_batched_tokens=budget,
                 tp_size=tp,
                 local_rank=0,
-                extra_info=SimpleNamespace(
+                extra_info=cam.AFDAsyncExtraInfo(
                     cam_v2_pd_role=role,
                     attention_topology="da",
                     attn_ranks_per_dp=tp,
@@ -2913,9 +2936,27 @@ def test_da_window_budget_is_validated_before_hccl(modules, budget, tp, admitted
             str(exc) for exc in outcomes
         ]
         return
-    assert all(exc is None for exc in outcomes)
+    assert all(exc is None for exc in outcomes), outcomes
     assert all(owner.da_window_count == 2 for owner in owners)
     assert store.check(owners[0]._keys("da-window", range(tp + 1)))
+
+
+@pytest.mark.parametrize("windows", [1, 3])
+def test_source_offer_is_independent_of_two_logical_stages(modules, windows):
+    owners = startup_world(1, 1)
+    owners[1].plan = FFNGraphPlan(
+        signature="mega_ffn", layer_ids=(0,), requires_service_start=True
+    )
+    startup, peers = _pd_graph_peers(modules, owners, budget=512)
+    peers[0].extra_info = type(peers[0].extra_info)(
+        cam_v2_pd_role="da", attention_topology="da", window_count=windows
+    )
+    store = MemoryStore()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        for future in futures:
+            future.result(timeout=10)
+    assert all(owner.da_window_count == windows for owner in owners)
 
 
 def test_pd_shutdown_wakes_inflight_submit_after_source_quiet(pd_runner):

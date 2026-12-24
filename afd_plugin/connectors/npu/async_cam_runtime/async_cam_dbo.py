@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CAM handoff with receive hooks for shared windows and direct DA receives."""
+"""CAM handoff with receive hooks for shared windows and independent returns."""
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -32,7 +32,7 @@ def send_async_cam_remote_call(
     """Send once and keep the receive closure attached to its source stage.
 
     A shared window needs the peer receive hook before a second send. With
-    separate DA windows, each stage can post and receive from its own window.
+    independent windows, each stage can post and receive on its own slot.
     """
     needs_peer_receive = dbo_enabled()
     if needs_peer_receive:

@@ -72,6 +72,7 @@ from afd_plugin.distributed import (
 )
 from afd_plugin.distributed.cam_v2_pd import (
     CAM_V2_PD_ROLE_KEY,
+    DA_MAX_WINDOWS,
     DA_WINDOW_TOKENS,
     PA_ROUND_LIMIT,
     CamV2PDRole,
@@ -88,9 +89,6 @@ if TYPE_CHECKING:
 
     from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layout import (
         CAMDispatchLayout,
-    )
-    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
-        CamV2A5PDSession,
     )
 
 
@@ -118,6 +116,7 @@ ATTN_RANKS_PER_DP_CONFIG_KEY = "attn_ranks_per_dp"
 _CAM_V2_OPTIONS: Final = (
     "dispatch_dtype",
     "pa_comm_round_tokens",
+    "window_count",
     "attention_topology",
     "num_pa_dps",
 )
@@ -204,6 +203,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
     cam_v2_pd_role: CamV2PDRole | None = None
     dispatch_dtype: str = "mxfp8"
     pa_comm_round_tokens: int = PA_ROUND_LIMIT
+    window_count: int | None = None
     attention_topology: str = "mixed"
     num_pa_dps: int | None = None
     registration_timeout_s: int = DEFAULT_REGISTRATION_TIMEOUT_S
@@ -249,6 +249,9 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             ),
             cam_v2_pd_role=parse_cam_v2_pd_role(raw.get(CAM_V2_PD_ROLE_KEY)),
             dispatch_dtype=raw.get("dispatch_dtype", "mxfp8"),
+            window_count=coerce_optional_extra_positive_int(
+                raw.get("window_count"), field_name="window_count"
+            ),
             pa_comm_round_tokens=coerce_extra_positive_int(
                 raw.get("pa_comm_round_tokens", PA_ROUND_LIMIT),
                 field_name="pa_comm_round_tokens",
@@ -267,6 +270,12 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             if any(key in raw for key in _CAM_V2_OPTIONS):
                 raise ValueError("CAM V2 settings require cam_v2_pd_role")
         else:
+            if result.window_count is not None:
+                if result.cam_v2_pd_role == "shared_ffn":
+                    raise ValueError("window_count is a source-side setting")
+                limit = DA_MAX_WINDOWS if result.cam_v2_pd_role == "da" else 1
+                if result.window_count > limit:
+                    raise ValueError(f"CAM V2 source supports 1..{limit} windows")
             if result.dynamic_quant != 0:
                 raise ValueError("CAM V2 requires dynamicQuant=0")
             if result.dispatch_dtype not in ("mxfp8", "bf16"):
@@ -298,6 +307,8 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             result[CAM_V2_PD_ROLE_KEY] = self.cam_v2_pd_role
             result["dispatch_dtype"] = self.dispatch_dtype
             result["pa_comm_round_tokens"] = self.pa_comm_round_tokens
+            if self.window_count is not None:
+                result["window_count"] = self.window_count
             result["attention_topology"] = self.attention_topology
             if self.num_pa_dps is not None:
                 result["num_pa_dps"] = self.num_pa_dps
@@ -508,16 +519,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     @property
     def allows_overlapping_attention_windows(self) -> bool:
-        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
-            CamV2A5Session,
-        )
-
-        # source_uses_da_windows is negotiated by the PD session, the only
-        # CAM V2 session built at runtime.
-        return (
-            isinstance(self._session, CamV2A5Session)
-            and cast("CamV2A5PDSession", self._session).source_uses_da_windows
-        )
+        limits = self.dispatch_limits
+        return limits is not None and limits.supports_concurrent_dispatch
 
     @property
     def is_initialized(self) -> bool:
@@ -615,7 +618,15 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 parallel = self.vllm_config.parallel_config
                 count = 0
                 if self.extra_info.cam_v2_pd_role == "da":
-                    count = int(parallel.num_ubatches) if parallel.use_ubatching else 1
+                    stages = int(parallel.num_ubatches) if parallel.use_ubatching else 1
+                    count = self.extra_info.window_count or stages
+                    # The native receive hook gives ownership to the next stage.
+                    # Only one shared window or one distinct slot per stage can
+                    # be scheduled without waiting on a non-neighbour.
+                    if 1 < count < stages:
+                        raise ValueError(
+                            "CAM V2 needs one shared window or one per stage"
+                        )
                 self.graph_startup.initialize(
                     store, signature + ":da-mb", da_offer=(da_sources, count)
                 )

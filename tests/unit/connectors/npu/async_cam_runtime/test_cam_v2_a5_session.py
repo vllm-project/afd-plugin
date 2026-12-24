@@ -269,3 +269,31 @@ def test_window_returns_match_original_generation_and_context(cam_v2_attention):
     assert returns == publications
     assert [generation for _, generation in publications] == [1, 2, 3]
     assert publications[0][0] == publications[2][0] != publications[1][0]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_two_stages_can_reuse_one_retired_window(cam_v2_attention):
+    session, first, x, routes, weights = cam_v2_attention
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    sends, returns = [], []
+
+    def send(*args):
+        sends.append((args[4].data_ptr(), args[12]))
+
+    def receive(*args):
+        returns.append((args[1].data_ptr(), args[9]))
+        return x, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(first, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            session.dispatch(second, x, routes, weights, 1)
+        session.combine(0, first)
+        session.dispatch(second, x, routes, weights, 1)
+        session.combine(1, second)
+    assert sends == returns == [(sends[0][0], 1), (sends[0][0], 2)]
+    assert not session.has_pending_attention

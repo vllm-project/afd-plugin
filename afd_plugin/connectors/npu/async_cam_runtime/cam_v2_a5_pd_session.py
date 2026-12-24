@@ -418,10 +418,6 @@ class CamV2A5PDSession(CamV2A5Session):
             binding, self.group, self.topk, self.topology.role_rank, self.device
         )
 
-    @property
-    def source_uses_da_windows(self) -> bool:
-        return self.pd_role == _DA
-
     def _check_owner(self) -> None:
         for path, owner in self._owners.items():
             if status := owner.last_error():
