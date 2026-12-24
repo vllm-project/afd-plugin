@@ -24,7 +24,9 @@ from tests.e2e.case import (
     Gsm8kTask,
     Mrv2Check,
     Phase,
+    Task,
 )
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 SCENARIOS = (
@@ -121,6 +123,17 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                 FFN_SERVICE_BACKEND, afd_timeout_s=FFN_SERVICE_AFD_TIMEOUT_S
             ),
         )
+    task: Task = Gsm8kTask(
+        Gsm8kSettings(
+            sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
+            threshold=GSM8K_THRESHOLD,
+            num_concurrent=DBO_CONCURRENCY if dbo else None,
+            minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
+        )
+    )
+    if mtp:
+        # Accuracy and graph replays also pass when every draft is rejected.
+        task = SpeculativeTask(task, engines=deployment.attention.dp)
     return Case(
         id=case_id,
         model="GLM-5.3",
@@ -130,14 +143,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         phases=(
             Phase(
                 "evaluation",
-                Gsm8kTask(
-                    Gsm8kSettings(
-                        sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
-                        threshold=GSM8K_THRESHOLD,
-                        num_concurrent=DBO_CONCURRENCY if dbo else None,
-                        minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
-                    )
-                ),
+                task,
                 (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if graph
                 else (),

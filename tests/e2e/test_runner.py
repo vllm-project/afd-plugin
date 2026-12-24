@@ -28,6 +28,7 @@ from tests.e2e.case import (
     Phase,
 )
 from tests.e2e.checks.mrv2 import Mrv2Session
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.deployment import ServiceDeployment
 from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
@@ -954,7 +955,10 @@ def test_glm_dbo_workload_fills_both_microbatches_on_every_rank(tmp_path, case_i
         output_path=tmp_path,
     )
     case = glm_cases.build_case(case_id, environment)
-    settings = case.phases[0].task.settings
+    task = case.phases[0].task
+    if isinstance(task, SpeculativeTask):
+        task = task.task
+    settings = task.settings
     captured_requests = case.deployment.max_num_seqs
     requests_per_rank = settings.num_concurrent // case.deployment.attention.rank_count
     assert captured_requests // 2 < requests_per_rank <= captured_requests

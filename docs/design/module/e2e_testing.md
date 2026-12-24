@@ -213,6 +213,7 @@ tests/e2e/
 ├── runner.py                # Case phase execution; remaining legacy entries
 ├── deployment.py            # Case commands, service startup and cleanup
 ├── checks/mrv2.py           # Host probe preparation and phase windows
+├── checks/speculative.py    # Per-engine drafted and accepted token counters
 ├── mrv2_evidence.py         # Worker-side probe
 ├── ffn_service_evidence.py  # Same probe for the standalone FFN service
 ├── accuracy/<task>.py       # Shared workload and result validation
@@ -292,6 +293,10 @@ cases on the FFN service only
 (`afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f`;
 DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
 twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
+Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
+which reads `/metrics` before and after the task: every Attention engine must
+draft and accept tokens, and accept no more than it drafted. It sets no
+acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
