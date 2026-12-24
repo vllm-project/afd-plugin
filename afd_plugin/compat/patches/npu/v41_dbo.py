@@ -8,9 +8,6 @@ import os
 from copy import copy
 from typing import TYPE_CHECKING
 
-from afd_plugin.compat.patches.npu.v41_shutdown import (
-    drain_before_engram_shutdown as drain_before_engram_shutdown,
-)
 from afd_plugin.compat.vllm import is_pinned_vllm_runtime
 from afd_plugin.config import (
     AFDConfig,

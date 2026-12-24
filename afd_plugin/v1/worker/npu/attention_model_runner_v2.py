@@ -43,7 +43,7 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_dbo_dispatch,
     use_npu_ubatch_factory,
 )
-from afd_plugin.compat.patches.npu.v41_dbo import drain_before_engram_shutdown
+from afd_plugin.compat.patches.npu.v41_shutdown import drain_before_engram_shutdown
 from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.connectors import (
     AFDConnectorBase,
