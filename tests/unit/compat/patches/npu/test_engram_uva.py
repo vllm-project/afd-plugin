@@ -130,3 +130,89 @@ def test_shared_mapping_releases_each_chunk_and_restores_factories(uva, monkeypa
         table.close()
     table.close()
     assert not lib.live and lib.freed == 0
+
+
+@pytest.mark.parametrize("fault", ["broadcast", "gather", "barrier", "peer", "lookup", "unreg"])
+def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault):
+    import torch
+
+    lib = Library(fault)
+    monkeypatch.setattr(uva.npu, "CHUNK_ROWS", 4)
+    monkeypatch.setattr(uva.npu, "_host_library", lambda: lib)
+    monkeypatch.setattr(uva.npu.DeviceOperator, "host_register_flags", lambda: 0)
+    monkeypatch.setenv("P2_ENGRAM_REGISTER_MIB", "1")
+    names = []
+
+    def broadcast(payload, **kwargs):
+        names.append(payload[0])
+        if fault == "broadcast":
+            raise RuntimeError("broadcast failed")
+
+    def gather(errors, error, **kwargs):
+        if fault in ("gather", "unreg"):
+            raise RuntimeError("gather failed")
+        errors[0] = error
+        errors[1] = "peer failed" if fault == "peer" else None
+
+    def barrier(**kwargs):
+        if fault == "barrier":
+            raise RuntimeError("barrier failed")
+
+    monkeypatch.setattr(
+        uva,
+        "dist",
+        SimpleNamespace(
+            get_global_rank=lambda *args: 0,
+            broadcast_object_list=broadcast,
+            all_gather_object=gather,
+            barrier=barrier,
+        ),
+    )
+    group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
+    with pytest.raises(RuntimeError, match="failed") as exc:
+        uva.AFDSharedUvaBuffer((9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module())
+    if fault == "unreg":
+        assert len(lib.live) == 2
+        owner = exc.value.host_buffer
+        owner.close()
+        owner.close()
+    assert not lib.live and not lib.freed
+    with pytest.raises(FileNotFoundError):
+        uva.shared_memory.SharedMemory(name=names[0])
+
+
+def test_shared_reader_can_outlive_the_owner(uva, monkeypatch):
+    import torch
+
+    lib = Library(None)
+    monkeypatch.setattr(uva.npu, "CHUNK_ROWS", 4)
+    monkeypatch.setattr(uva.npu, "_host_library", lambda: lib)
+    monkeypatch.setattr(uva.npu.DeviceOperator, "host_register_flags", lambda: 0)
+    monkeypatch.setenv("P2_ENGRAM_REGISTER_MIB", "1")
+    readers = []
+
+    def broadcast(payload, **kwargs):
+        readers.append(uva.shared_memory.SharedMemory(name=payload[0]))
+
+    monkeypatch.setattr(
+        uva,
+        "dist",
+        SimpleNamespace(
+            get_global_rank=lambda *args: 0,
+            broadcast_object_list=broadcast,
+            all_gather_object=lambda errors, error, **kw: errors.__setitem__(0, error),
+            barrier=lambda **kw: None,
+        ),
+    )
+    group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
+    owner = uva.AFDSharedUvaBuffer((9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module())
+    try:
+        owner.tensor.fill_(17)
+        owner.close()
+        assert not lib.live and not lib.freed
+        with pytest.raises(FileNotFoundError):
+            uva.shared_memory.SharedMemory(name=readers[0].name)
+        assert bytes(readers[0].buf) == bytes([17] * 18)
+    finally:
+        owner.close()
+        readers[0].close()

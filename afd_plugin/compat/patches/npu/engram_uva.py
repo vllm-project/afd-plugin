@@ -193,17 +193,31 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         self.ptrs = None
         self.registered: list[ctypes.c_void_p] = []
 
+        self._owns_name = False
+        # ### PATCH START: group setup itself may fail after a local registration.
+        try:
+            self._attach(shape, dtype, device, buffer_name, module, size, rows, row_elements)
+        except BaseException as initialization_error:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                raise npu.HostUvaBufferCleanupError(
+                    self, initialization_error, cleanup_error
+                ) from cleanup_error
+            raise
+        # ### PATCH END
+
+    def _attach(self, shape, dtype, device, buffer_name, module, size, rows, row_elements):
+        group = self.group
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
+                self._owns_name = True
                 payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
-                if self.shm is not None:
-                    self.shm.unlink()
-                    self.shm.close()
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         dist.broadcast_object_list(payload, src=leader, group=cpu_group)
         name = payload[0]
@@ -253,24 +267,22 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         dist.barrier(group=cpu_group)
         # Unlink while the leader still owns the SharedMemory handle: close()
         # clears it. Existing mappings remain valid until each rank closes them.
-        if group.rank_in_group == 0:
-            self._unlink()
+        self._unlink_owned_name()
         if failures:
-            initialization_error = RuntimeError(
-                f"Engram shared-memory initialization failed: {failures}"
-            )
+            raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+
+    def _unlink_owned_name(self) -> None:
+        if self._owns_name:
             try:
-                self.close()
-            except Exception as cleanup_error:
-                # Construction has not returned an owner to the caller yet.
-                # Keep the mapping alive until unregister/close can be retried.
-                raise npu.HostUvaBufferCleanupError(
-                    self, initialization_error, cleanup_error
-                ) from cleanup_error
-            raise initialization_error
+                self.shm.unlink()
+            except FileNotFoundError:
+                pass
+            self._owns_name = False
 
     def close(self) -> None:
-        """Detach only after all registered mappings are drained."""
+        """A local stream fence precedes detach. POSIX frees the last mapping."""
+        # No step or shutdown collective: a failed peer may already be gone.
+        self._unlink_owned_name()
         _unregister(self)
         self.tensor = None
         self.ptrs = None
