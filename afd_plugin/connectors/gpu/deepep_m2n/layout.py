@@ -198,3 +198,21 @@ def plan_transport_layout(
         domain_size=domain_sizes.pop(),
         shape=shape,
     )
+
+
+def role_world_layout(ffn_size: int, attn_size: int) -> TransportLayout:
+    """The role world ``[F0.., A0..]`` as one logical domain.
+
+    The order of a transport that reaches every peer by itself (no NVLink
+    placement, ``TransportTraits.nvlink_placement``): it holds in any pod
+    placement, so the ranks' NVLink domains do not matter.
+    """
+    order = [(FFN_ROLE, rank) for rank in range(ffn_size)]
+    order += [(ATTENTION_ROLE, rank) for rank in range(attn_size)]
+    return TransportLayout(
+        order=tuple(order),
+        ffn_ranks_per_domain=0,
+        num_domains=1,
+        domain_size=ffn_size + attn_size,
+        shape=f"{attn_size}A{ffn_size}F",
+    )
