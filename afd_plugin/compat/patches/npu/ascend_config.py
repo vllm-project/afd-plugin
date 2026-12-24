@@ -18,7 +18,7 @@ from vllm_ascend.ascend_config import (
     validate_additional_config_bool,
 )
 
-from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram
+from afd_plugin.config import uses_private_engram
 
 # Module-level aliases in the pinned target; later lazy imports use the factory.
 _ASCEND_CONFIG_ALIAS_MODULES = (

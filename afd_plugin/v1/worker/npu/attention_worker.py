@@ -24,8 +24,12 @@ from afd_plugin.compat.npu import (
 )
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.compat.npu.runtime_config import configure_async_cam_dbo
-from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention, uses_private_engram
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, is_afd_async_dp
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    is_afd_async_dp,
+    is_v41_attention,
+    uses_private_engram,
+)
 from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,

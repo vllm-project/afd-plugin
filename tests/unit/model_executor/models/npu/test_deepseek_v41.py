@@ -14,7 +14,7 @@ import torch  # noqa: E402
 
 pytest.importorskip("vllm")
 
-from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram  # noqa: E402
+from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram_dbo  # noqa: E402
 from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     expert_weight_bundle,
 )
@@ -140,7 +140,7 @@ def adapter():
         DeepseekV41MoE=torch.nn.Module,
     )
     namespace = dict(
-        uses_private_engram=uses_private_engram,
+        uses_private_engram_dbo=uses_private_engram_dbo,
         torch=torch,
         nn=torch.nn,
         native=native,

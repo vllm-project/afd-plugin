@@ -11,17 +11,20 @@ from typing import TYPE_CHECKING
 from afd_plugin.compat.vllm import is_target_vllm_compatible, is_vllm_version_supported
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
+    V41_ARCHITECTURES,
     AFDConfig,
     parse_afd_config,
     parse_optional_afd_config,
+    uses_private_engram,
+    uses_shared_engram,
 )
+from afd_plugin.config import is_v41_attention as is_v41_attention
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
     cam_version,
 )
 from afd_plugin.distributed.cam_v2_pd import (
     cam_v2_pd_placement,
-    uses_shared_engram,
 )
 
 if TYPE_CHECKING:
@@ -30,24 +33,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.engine.output_processor import OutputProcessor
 
-_V41_ARCHITECTURES = ("DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM")
 _UBATCHES = 2
 _DRAIN_CHECK_SECONDS = 0.01
-
-
-def is_v41_attention(config: VllmConfig | None) -> bool:
-    if (
-        config is None
-        or getattr(getattr(config, "model_config", None), "architecture", None)
-        not in _V41_ARCHITECTURES
-    ):
-        return False
-    afd = parse_optional_afd_config(config, validate=False)
-    return (
-        afd is not None
-        and afd.is_attention_server
-        and afd.connector == AFD_ASYNC_CONNECTOR
-    )
 
 
 def uses_stable_v41_routing(config: VllmConfig) -> bool:
@@ -80,13 +67,10 @@ def drain_before_engram_shutdown(config: VllmConfig) -> bool:
     )
 
 
-def uses_private_engram(config: VllmConfig) -> bool:
-    """Preserve an explicit rank-local table through Ascend config derivation."""
+def uses_private_engram_dbo(config: VllmConfig) -> bool:
+    """The legacy opt-in enables stage state, never selects table storage."""
     return (
-        is_v41_attention(config)
-        and config.engram_config is not None
-        and config.engram_config.dp_shared_memory is False
-        and not config.engram_config.embedding_across_dp
+        uses_private_engram(config)
         and config.parallel_config.enable_dbo
         and os.getenv("P2_V41_DBO") == "1"
     )
@@ -130,7 +114,7 @@ def _engram_error(config: VllmConfig, afd: AFDConfig, version: str) -> str | Non
             or config.parallel_config.data_parallel_size <= 1
         ):
             return "shared Engram requires CAM V2 and CPU offload across local DPs"
-    elif not uses_private_engram(config) or afd.ffn_compute_backend != "mega_ffn":
+    elif not uses_private_engram_dbo(config) or afd.ffn_compute_backend != "mega_ffn":
         return "rank-local Engram requires the opt-in persistent MegaFFN path"
     return None
 
@@ -272,7 +256,7 @@ def _owns_output_reader(config: VllmConfig) -> bool:
         and afd.connector == AFD_ASYNC_CONNECTOR
         and afd.async_dp
         and config.model_config is not None
-        and config.model_config.architecture in _V41_ARCHITECTURES
+        and config.model_config.architecture in V41_ARCHITECTURES
     )
 
 

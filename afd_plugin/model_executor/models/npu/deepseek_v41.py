@@ -31,7 +31,7 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
 
 from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 from afd_plugin.compat.patches.npu.v41_dbo import (
-    uses_private_engram,
+    uses_private_engram_dbo,
     uses_stable_v41_routing,
     uses_v41_local_replay,
 )
@@ -329,7 +329,9 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
 
         attn_cls = self.attention_cls
-        if attn_cls is native.DeepseekV41Attention and uses_private_engram(vllm_config):
+        if attn_cls is native.DeepseekV41Attention and uses_private_engram_dbo(
+            vllm_config
+        ):
             attn_cls = AFDDeepseekV41Attention
 
         self.self_attn = attn_cls(
@@ -504,7 +506,7 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
                 vllm_config.compilation_config.static_forward_context[name] = (
                     self.decoder_replay_layers
                 )
-        self.uses_engram_dbo = uses_private_engram(vllm_config)
+        self.uses_engram_dbo = uses_private_engram_dbo(vllm_config)
         use_graphs = enable_decode_graphs(vllm_config)
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (

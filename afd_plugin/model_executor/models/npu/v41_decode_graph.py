@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention, uses_private_engram
+from afd_plugin.compat.patches.npu.v41_dbo import (
+    is_v41_attention,
+    uses_private_engram_dbo,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -42,7 +45,7 @@ def enable_decode_graphs(config: VllmConfig) -> bool:
     if (
         not config.use_v2_model_runner
         or not config.model_config.enforce_eager
-        or not uses_private_engram(config)
+        or not uses_private_engram_dbo(config)
         or config.parallel_config.num_ubatches != _CHILDREN
         or config.additional_config["afd"].get("ffn_compute_backend") != "mega_ffn"
         or config.additional_config["afd"].get("mega_ffn_execution_mode")

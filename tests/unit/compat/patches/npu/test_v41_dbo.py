@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from afd_plugin.compat.patches.npu import ascend_platform, v41_dbo
+from afd_plugin.config import uses_private_engram
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config, npu_vllm_config
 
@@ -607,8 +608,9 @@ def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
     "role,shared,expected",
     [("da", False, False), ("da", True, True), ("pa", False, False)],
 )
+@pytest.mark.parametrize("dbo", [True, False])
 def test_platform_preserves_explicit_private_engram(
-    config, monkeypatch, role, shared, expected
+    config, monkeypatch, role, shared, expected, dbo
 ):
     class Platform:
         @classmethod
@@ -620,7 +622,10 @@ def test_platform_preserves_explicit_private_engram(
         sys.modules, "vllm_ascend.platform", SimpleNamespace(NPUPlatform=Platform)
     )
     config.parallel_config.data_parallel_size = 4
-    config.parallel_config.ubatch_size = 1
+    config.parallel_config.enable_dbo = dbo
+    config.parallel_config.ubatch_size = int(dbo)
+    if not dbo:
+        monkeypatch.delenv("P2_V41_DBO")
     config.parallel_config.all2all_backend = "allgather_reducescatter"
     config.engram_config.dp_shared_memory = shared
     afd = config.additional_config["afd"]
@@ -636,7 +641,9 @@ def test_platform_preserves_explicit_private_engram(
     assert ascend_platform.apply_afd_ascend_dbo_config_patch()
     Platform.check_and_update_config(config)
     assert config.engram_config.dp_shared_memory is expected
-    assert config.parallel_config.enable_dbo
+    assert config.parallel_config.enable_dbo is dbo
+    assert uses_private_engram(config) is (not shared)
+    assert v41_dbo.uses_private_engram_dbo(config) is (dbo and not shared)
 
 
 @pytest.mark.parametrize("role", ["pa", "da"])

@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig, uses_shared_engram
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
     coerce_extra_positive_int,
@@ -79,17 +79,6 @@ def supports_variable_ubatches(afd_config: AFDConfig) -> bool:
         afd_config.connector == AFD_ASYNC_CONNECTOR
         and afd_config.is_attention_server
         and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) is not None
-    )
-
-
-def uses_shared_engram(config: VllmConfig) -> bool:
-    """Shared host tables avoid an Engram gather across asynchronous DPs."""
-    engram = config.engram_config
-    return (
-        engram is not None
-        and engram.cpu_offload
-        and engram.dp_shared_memory
-        and not engram.embedding_across_dp
     )
 
 

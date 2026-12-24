@@ -11,8 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram
-from afd_plugin.config import parse_optional_afd_config
+from afd_plugin.config import parse_optional_afd_config, uses_private_engram
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -117,15 +116,15 @@ def _restore_afd_dbo_config(
     saved: _AFDDBOConfigSnapshot,
 ) -> None:
     parallel_config = vllm_config.parallel_config
+    if saved.private_engram:
+        # Ascend 7dcdb690 enables shared CPU tables during platform normalization.
+        # Keep the explicit rank-local policy through worker initialization.
+        vllm_config.engram_config.dp_shared_memory = False
     if not saved.enable_dbo and saved.ubatch_size == 0:
         return
     parallel_config.enable_dbo = saved.enable_dbo
     parallel_config.ubatch_size = saved.ubatch_size
     parallel_config.all2all_backend = saved.all2all_backend
-    if saved.private_engram:
-        # Ascend 7dcdb690 enables shared CPU tables during platform normalization.
-        # Keep the explicit rank-local policy through worker initialization.
-        vllm_config.engram_config.dp_shared_memory = False
 
 
 def _has_valid_afd_config(vllm_config: VllmConfig) -> bool:
