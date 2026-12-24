@@ -65,7 +65,10 @@ neither KV handoff nor the correctness of the generated tokens.
 | Owner | Decision and invariant |
 | --- | --- |
 | `cam_v2_pd.py`, `topology.py` | Translate the deployment role once, map local DP positions to global sources and preserve the known PA-only DP4/PCP1 guard. |
-| `v41_dbo.py`, `validation.py` | Validate eager two-stage execution, the local table access method and transport compatibility. Reader retirement uses its own runtime guard. |
+| `v41_dbo.py`, `validation.py` | Admit two-stage execution against the configured table access method and transport capabilities. |
+| `config.py`, `runtime_config.py` | Classify explicit table placement independently of DBO and select local replay. Actual attachment is verified during initialization. |
+| `deepseek_v41.py`, `v41_state.py` | Select reductions by model shape, hardware capability, dtype and parent extent. Retain the original extent across replay compaction. |
+| `v41_shutdown.py` | Retire the AsyncLLM reader and identify workers that must drain peers before native shutdown. |
 | `mrv2_ubatching.py`, `v41_state.py` | Ask an eligible model state for its runner. Preserve the generic runner when the state has no hook. |
 | `v41_ubatch.py`, `v41_microbatch.py`, `v41_threads.py` | Prepare the parent once, verify contiguous row coverage and retain lookup events. Each child owns its writable attention and replay state. |
 | `async_cam.py`, `async_cam_startup.py`, CAM V2 sessions | Negotiate physical windows and publish dispatch limits. Track the original consumer stream, stage and generation until return. |
@@ -126,10 +129,30 @@ sequenceDiagram
 
 This order applies to eligible eager V2 sources with CPU-offloaded Engram.
 The Hybrid-specific step runs only for MooncakeHybridConnector. Ascend owns
-the process-wide transfer engine. Cleanup callbacks still run if an earlier
-step raises. The exception propagates. No shutdown collective assumes a
+the process-wide transfer engine. A failed drain blocks dependent cleanup.
+The exception propagates. No shutdown collective assumes a
 failed peer can rejoin. Remove the receiver-specific workaround when Ascend
 provides the corresponding worker shutdown contract.
+
+### Failure boundaries in Phase 2
+
+The runner proceeds only after each prerequisite succeeds. A failed stage
+abort or CAM close blocks KV and model teardown. Hybrid queue completion
+and executor completion share a 60-second deadline because a final peer
+notification can run after the queue counter reaches zero. A timeout in a
+recognized supervised worker terminates that worker with status 70. Other
+hosts receive a timeout exception. The bound applies to the Hybrid drain,
+not device stream synchronization or the entire server shutdown.
+Never replay partial teardown. Successful shutdown is idempotent.
+
+Shared table rollback removes the module buffer only if it still references
+the registration being retired. Initialization can fail on a peer after
+local publication. A later cleanup retry must preserve a replacement table.
+
+The parent row count controls reduction tiling even if replay compacts
+4096 rows to 128 or 256 to 4. Dispatch continues to use the compact valid
+row count. A single fresh 128-token request at a window of 128 does not
+meet the strict greater-than condition for this compaction.
 
 ## Related changes and overlap
 
@@ -147,13 +170,13 @@ provides the corresponding worker shutdown contract.
 - [#767](https://github.com/vllm-project/afd-plugin/pull/767) is the base
   mixed CAM V2 Persistent service. This changes source limits and return
   ownership while retaining the service, wire layout and rank protocol.
-- [#775](https://github.com/vllm-project/afd-plugin/pull/775) overlaps in
+- [#775](https://github.com/vllm-project/afd-plugin/pull/775) closed without
+  merging at `a9b04707`. Its changes overlap in
   mixed PA admission, shared lookup, numerical stabilization and teardown.
   The routing and tiling changes adapt `72e68792`. The cleanup order adapts
   `7838bcea`. This RFC uses a common execution path for both groups and
   keeps Persistent MegaFFN. It does not import the native-only recipe or
-  Layer 0 support. Reconcile these overlapping hunks before merging either
-  implementation. Do not stack both sets of hooks.
+  Layer 0 support. Do not stack both sets of hooks if that work resumes.
 
 ## Support and evidence
 
