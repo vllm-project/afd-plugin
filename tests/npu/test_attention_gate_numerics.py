@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Opt-in gate/router/activation checks using real Ascend device operators.
 
-Run with AFD_RUN_ASCEND_OP_RUNTIME=1 inside an NPU reservation. Only the
-single-rank TP metadata is stubbed; weights, loading and all arithmetic use
-native implementations. These component checks do not exercise CAM transport.
+Run with AFD_RUN_ASCEND_OP_RUNTIME=1 inside an NPU reservation. Single-rank
+metadata and communication are stubbed. The numerical checks use device
+operators and do not exercise CAM transport.
 """
 
 from __future__ import annotations
@@ -186,6 +186,214 @@ def test_cam_router_matches_native_factory(
     torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
     assert torch.all(ids[:, 0] // 4 == ids[:, 1] // 4)
+
+
+@pytest.fixture
+def v41_runtime(npu_runtime):
+    from vllm_ascend.device.hardware_profile import (
+        HardwareCapability,
+        get_current_hardware_profile,
+    )
+
+    if not get_current_hardware_profile().supports(
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+    ):
+        pytest.skip("requires the fused V4.1 router")
+    return npu_runtime
+
+
+@pytest.fixture
+def v41_routing_case(v41_runtime, monkeypatch):
+    torch = v41_runtime
+    from vllm_ascend.ops.fused_moe.router import fused_topk_router as native
+
+    from afd_plugin.model_executor.models.npu.deepseek_v41 import AFDDeepseekV41MoE
+
+    monkeypatch.setattr(
+        native,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            moe_comm_type=native.MoECommType.MC2,
+            moe_comm_method=SimpleNamespace(pad_and_split_input_ids=lambda ids: ids),
+        ),
+    )
+    experts = 384
+    generator = torch.Generator().manual_seed(417)
+    moe = AFDDeepseekV41MoE.__new__(AFDDeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe.config = SimpleNamespace(
+        scoring_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        n_routed_experts=experts,
+        num_experts_per_tok=6,
+        routed_scaling_factor=1.5,
+        image_sentinel_base_id=native.DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+    )
+    # Supply identical FP32 projection outputs to both selectors.
+    moe.gate = torch.nn.Identity()
+    moe.gate.bias_vl = torch.randn(experts, generator=generator).npu()
+    moe.gate.e_score_correction_bias = torch.randn(experts, generator=generator).npu()
+    moe.gate.tid2eid = None
+    moe.use_fused_router = True
+    logits = torch.randn(128, experts, generator=generator).npu()
+    return moe, logits
+
+
+def test_v41_local_routes_match_native_topk(npu_runtime, v41_routing_case):
+    torch = npu_runtime
+    from vllm_ascend.ops.fused_moe.router.router_factory import (
+        create_ascend_fused_moe_router,
+    )
+
+    moe, logits = v41_routing_case
+    config = moe.config
+    ids = torch.arange(len(logits), dtype=torch.int32)
+    ids[:2] = torch.tensor([-1, config.image_sentinel_base_id])
+    ids = ids.npu()
+    router = create_ascend_fused_moe_router(
+        top_k=config.num_experts_per_tok,
+        global_num_experts=config.n_routed_experts,
+        scoring_func=config.scoring_func,
+        routed_scaling_factor=config.routed_scaling_factor,
+        e_score_correction_bias=moe.gate.e_score_correction_bias,
+        bias_vl=moe.gate.bias_vl,
+    )
+    reference_weights, reference_ids = router.select_experts(
+        logits, logits, topk_indices_dtype=torch.int64, input_ids=ids
+    )
+    _, weights, experts = moe.route(logits, ids)
+    torch.testing.assert_close(experts, reference_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights, reference_weights, rtol=0, atol=0)
+
+
+@pytest.fixture
+def v41_projection_case(v41_routing_case, v41_runtime, monkeypatch):
+    torch = v41_runtime
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm_ascend import ascend_config
+    from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
+
+    moe, _ = v41_routing_case
+    hidden, experts = 5120, moe.config.n_routed_experts
+    generator = torch.Generator().manual_seed(418)
+    checkpoint = (
+        torch.randn(experts, hidden, generator=generator).mul_(0.02).bfloat16().npu()
+    )
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        ascend_config.init_ascend_config(config)
+        try:
+            with torch.device("npu"):
+                gate = AscendGateLinear(
+                    input_size=hidden,
+                    output_size=experts,
+                    params_dtype=torch.bfloat16,
+                    out_dtype=torch.float32,
+                    return_bias=False,
+                    prefix="model.layers.0.mlp.gate",
+                )
+            gate.weight.weight_loader(gate.weight, checkpoint)
+            gate.quant_method.process_weights_after_loading(gate)
+            gate.bias_vl = moe.gate.bias_vl
+            gate.tid2eid = None
+            gate.e_score_correction_bias = moe.gate.e_score_correction_bias
+            moe.gate = gate
+            moe.use_fixed_prefill_tiles = True
+            yield moe, checkpoint
+        finally:
+            ascend_config.clear_ascend_config()
+
+
+@pytest.mark.parametrize("rows", [9, 127, 128, 254, 511, 1143, 2048])
+def test_v41_gate_projection_is_stable_across_short_batches(
+    v41_runtime, v41_projection_case, rows
+):
+    torch = v41_runtime
+    from vllm.forward_context import override_forward_context
+
+    moe, checkpoint = v41_projection_case
+    generator = torch.Generator().manual_seed(697)
+    x = torch.randn(rows, checkpoint.shape[1], generator=generator).bfloat16().npu()
+    ids = torch.arange(rows, dtype=torch.int64, device="npu")
+    parent_context = SimpleNamespace(additional_kwargs={})
+    child_context = SimpleNamespace(additional_kwargs={"afd_parent_rows": rows})
+    with torch.inference_mode(), override_forward_context(parent_context):
+        full = moe.route(x, ids)
+    with torch.inference_mode(), override_forward_context(child_context):
+        split = rows // 2
+        left = moe.route(x[:split], ids[:split])
+        right = moe.route(x[split:], ids[split:])
+        for parent, first, second in zip(full, left, right, strict=True):
+            torch.testing.assert_close(
+                parent, torch.cat((first, second)), atol=0, rtol=0
+            )
+    reference = torch.mm(x.cpu().double(), checkpoint.cpu().double().t()).float()
+    torch.testing.assert_close(full[0].cpu(), reference, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows", [1, 8, 2049])
+def test_v41_native_gate_is_preserved_for_decode_and_large_prefill(
+    v41_runtime, v41_projection_case, rows
+):
+    torch = v41_runtime
+    from vllm.forward_context import override_forward_context
+
+    moe, checkpoint = v41_projection_case
+    generator = torch.Generator().manual_seed(697)
+    x = torch.randn(rows, checkpoint.shape[1], generator=generator).bfloat16().npu()
+    ids = torch.arange(rows, dtype=torch.int64, device="npu")
+    with (
+        torch.inference_mode(),
+        override_forward_context(SimpleNamespace(additional_kwargs={})),
+    ):
+        logits, _, _ = moe.route(x, ids)
+        native = torch.mm(x, checkpoint.t(), out_dtype=torch.float32)
+    torch.testing.assert_close(logits, native, rtol=0, atol=0)
+
+
+@pytest.fixture
+def v41_hc_case(v41_runtime):
+    torch = v41_runtime
+    from afd_plugin.model_executor.models.npu.deepseek_v41 import (
+        AFDDeepseekV41DecoderLayer,
+    )
+
+    layer = AFDDeepseekV41DecoderLayer.__new__(AFDDeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.hc_mult = 4
+    layer.hc_sinkhorn_iters = 20
+    layer.hc_eps = 1e-6
+    layer.norm_eps = 1e-20
+    layer.mlp = SimpleNamespace(use_fixed_prefill_tiles=True)
+    hidden = 5120
+    mix = (layer.hc_mult + 2) * layer.hc_mult
+    generator = torch.Generator().manual_seed(697)
+    fn = torch.randn(mix, layer.hc_mult * hidden, generator=generator) * 0.01
+    base = torch.randn(mix, generator=generator)
+    return layer, (fn.npu(), torch.ones(3, device="npu"), base.npu()), hidden
+
+
+@pytest.mark.parametrize("rows", [9, 127, 128, 254, 256, 1143, 2048])
+def test_v41_pa_hc_preserves_parent_coefficients(v41_runtime, v41_hc_case, rows):
+    torch = v41_runtime
+    from vllm.forward_context import override_forward_context
+
+    layer, params, hidden = v41_hc_case
+    generator = torch.Generator().manual_seed(418)
+    x = torch.randn(rows, layer.hc_mult, hidden, generator=generator).bfloat16().npu()
+    mix = torch.randn(rows, layer.hc_mult, generator=generator).npu()
+    with override_forward_context(SimpleNamespace(additional_kwargs={})):
+        parent = layer.hc_pre(x, *params, mix)
+    context = SimpleNamespace(additional_kwargs={"afd_parent_rows": rows})
+    with override_forward_context(context):
+        for part in (slice(0, rows // 2), slice(rows // 2, rows)):
+            child = layer.hc_pre(x[part], *params, mix[part])
+            for actual, expected in zip(child, parent, strict=True):
+                torch.testing.assert_close(actual, expected[part], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])

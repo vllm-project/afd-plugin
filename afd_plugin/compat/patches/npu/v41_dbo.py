@@ -48,6 +48,23 @@ def is_v41_attention(config: VllmConfig | None) -> bool:
     )
 
 
+def uses_stable_v41_routing(config: VllmConfig) -> bool:
+    """Use one local routing policy for eager V2 sources sharing an FFN."""
+    if not is_v41_attention(config) or not config.model_config.enforce_eager:
+        return False
+    afd = parse_afd_config(config, validate=False)
+    extra = afd.connector_extra_config
+    return (
+        afd.async_dp
+        and afd.compute_gate_on_attention
+        and config.speculative_config is None
+        and config.parallel_config.tensor_parallel_size == 1
+        and cam_version(extra, role="attention") == "v2"
+        and cam_dynamic_quant(extra) == 0
+        and extra.get("attention_topology", "mixed") == "mixed"
+    )
+
+
 def uses_private_engram(config: VllmConfig) -> bool:
     """Preserve an explicit rank-local table through Ascend config derivation."""
     return (

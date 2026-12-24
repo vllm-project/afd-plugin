@@ -15,17 +15,24 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.models.deepseek_v41 import model as native
 from vllm_ascend.models.deepseek_v41.vl_model import (
     AscendDeepseekV41ForCausalLM,
 )
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
+    DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+    DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
     select_deepseek_v4_vision_experts,
 )
 
 from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 from afd_plugin.compat.patches.npu.v41_dbo import (
     uses_private_engram,
+    uses_stable_v41_routing,
     uses_v41_local_replay,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
@@ -43,6 +50,26 @@ from afd_plugin.model_executor.models._weight_utils import (
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
+
+_SELECT_TOPK_GROUP = 1
+_SQRT_SOFTPLUS = 2
+# On arch35, row-dependent K reductions in a short V4.1 Flash prefill
+# can change a close top-k or EOS choice. Keep the native decode and
+# large GEMM paths. The device tests cover the intermediate row sizes.
+_FLASH_GATE_SHAPE = (384, 5120)
+_SHORT_PREFILL_TILE = 128
+_SHORT_PREFILL_MAX_ROWS = 2048
+_SMALL_DECODE_ROWS = 8
+
+
+def _tile_short_prefill(rows: int) -> bool:
+    if not 0 < rows <= _SHORT_PREFILL_MAX_ROWS:
+        return False
+    # Use one policy for both DBO children and the same unsplit prefill.
+    parent_rows = get_forward_context().additional_kwargs.get(
+        "afd_parent_rows", rows
+    )
+    return _SMALL_DECODE_ROWS < parent_rows <= _SHORT_PREFILL_MAX_ROWS
 
 
 def _checkpoint_weight_roles(name: str) -> frozenset[str]:
@@ -89,6 +116,20 @@ class AFDDeepseekV41MoE(nn.Module):
             else None
         )
         uses_hash = not is_draft_layer and layer_idx < config.num_hash_layers
+        self.use_fused_router = (
+            self.gate.bias_vl is not None
+            and config.norm_topk_prob
+            and uses_stable_v41_routing(vllm_config)
+            and get_current_hardware_profile().supports(
+                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            )
+        )
+        self.use_fixed_prefill_tiles = (
+            self.use_fused_router
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and self.gate.weight.shape == _FLASH_GATE_SHAPE
+            and self.gate.weight.dtype == torch.bfloat16
+        )
         self.gate.tid2eid = (
             nn.Parameter(
                 torch.zeros(
@@ -133,6 +174,31 @@ class AFDDeepseekV41MoE(nn.Module):
         )
         self.experts.layer_idx = layer_idx
 
+    def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        if (
+            hidden_states.device.type != "npu"
+            or hidden_states.dtype != torch.bfloat16
+            or not self.use_fixed_prefill_tiles
+            or not _tile_short_prefill(rows)
+        ):
+            return self.gate(hidden_states)
+
+        # AscendGateLinear (7dcdb690) uses a bias-free BF16 GEMM with FP32
+        # output. The right operand's stride also controls K reduction.
+        # Materialize it once per short prefill, leaving the weight intact.
+        weight = self.gate.weight.t().contiguous()
+        extra = -rows % _SHORT_PREFILL_TILE
+        if extra:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, extra))
+        if rows <= _SHORT_PREFILL_TILE:
+            return torch.mm(hidden_states, weight, out_dtype=torch.float32)[:rows]
+        logits = [
+            torch.mm(part, weight, out_dtype=torch.float32)
+            for part in hidden_states.split(_SHORT_PREFILL_TILE)
+        ]
+        return torch.cat(logits)[:rows]
+
     def forward(self, hidden_states, input_ids=None, already_sequence_parallel=False):
         if not hidden_states.shape[0]:
             # An empty replay stage must still publish each layer's generation.
@@ -155,9 +221,30 @@ class AFDDeepseekV41MoE(nn.Module):
         ids = local_hash_input_ids(
             input_ids=input_ids, router_tokens=hidden_states.shape[0]
         )
+        logits = self._gate_logits(hidden_states)
+        sentinel = getattr(
+            self.config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID
+        )
+        if logits.device.type == "npu" and self.use_fused_router:
+            # Match AscendFusedTopKRouter at 7dcdb690. AFD already owns local
+            # IDs, so skip the native router's DP gather. The fused op maps
+            # padding (-1) to zero and incorporates the routed scale once.
+            weights, expert_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+                x=logits,
+                k=self.config.num_experts_per_tok,
+                bias=self.gate.e_score_correction_bias,
+                input_ids=ids,
+                tid2eid=self.gate.tid2eid,
+                routed_scaling_factor=self.config.routed_scaling_factor,
+                group_select_mode=_SELECT_TOPK_GROUP,
+                norm_type=_SQRT_SOFTPLUS,
+                bias_vl=self.gate.bias_vl,
+                image_sentinel_lo=sentinel,
+                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+            )
+            return logits, weights.to(torch.float32), expert_ids.to(torch.int64)
+
         ids = torch.where(ids == -1, 0, ids)
-        logits = self.gate(hidden_states)
-        # 复用原生 Router 的 PyTorch 路径，保留文本 Hash 和图像 bias_vl 语义。
         bias_vl = self.gate.bias_vl
         if bias_vl is None:
             bias_vl = logits.new_zeros((self.config.n_routed_experts,))
@@ -170,7 +257,7 @@ class AFDDeepseekV41MoE(nn.Module):
             top_k=self.config.num_experts_per_tok,
             renormalize=self.config.norm_topk_prob,
             routed_scaling_factor=self.config.routed_scaling_factor,
-            image_sentinel_lo=getattr(self.config, "image_sentinel_base_id", 129257),
+            image_sentinel_lo=sentinel,
         )
         return logits, weights.to(torch.float32), expert_ids
 
@@ -209,7 +296,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
 
     # Upstream: vllm_ascend/models/deepseek_v41/model.py.
     # Native has no MoE factory hook. Copy its constructor only, replacing the
-    # routed MoE allocation. Keep the native write_kv and HC methods.
+    # routed MoE allocation. Keep the native write_kv and HC operators.
     # Signature matches upstream; draft construction is not registered here.
     def __init__(
         self,
@@ -302,6 +389,33 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             self.engram = native.AscendEngram(config, quant_config, f"{prefix}.engram")
         else:
             self.engram = None
+
+    # Upstream: DeepseekV41DecoderLayer.hc_pre, Ascend 7dcdb690.
+    # Arch35 chooses the K reduction from M. Keep short prefills on the
+    # same tile when PA splits or coalesces requests. Each tile invokes
+    # the native HC kernel until it offers batch-invariant reductions.
+    # Signature matches upstream.
+    def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
+        # ### PATCH START: align short prefill HC reductions.
+        if self.mlp.use_fixed_prefill_tiles and _tile_short_prefill(x.shape[0]):
+            chunks = []
+            for start in range(0, x.shape[0], _SHORT_PREFILL_TILE):
+                stop = start + _SHORT_PREFILL_TILE
+                part = x[start:stop]
+                mix = None if pre_mix is None else pre_mix[start:stop]
+                rows = part.shape[0]
+                extra = _SHORT_PREFILL_TILE - rows
+                if extra:
+                    part = nn.functional.pad(part, (0, 0, 0, 0, 0, extra))
+                    if mix is not None:
+                        mix = nn.functional.pad(mix, (0, 0, 0, extra))
+                outputs = super().hc_pre(part, hc_fn, hc_scale, hc_base, mix)
+                chunks.append(tuple(t[:rows] for t in outputs))
+            if len(chunks) == 1:
+                return chunks[0]
+            return tuple(torch.cat(ts) for ts in zip(*chunks, strict=True))
+        # ### PATCH END
+        return super().hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     # Upstream: vllm_ascend/models/deepseek_v41/model.py, 7dcdb690.
     # Only split admitted single-token children at the AFD routing boundary.
