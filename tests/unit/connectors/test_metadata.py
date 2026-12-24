@@ -20,7 +20,9 @@ from afd_plugin.connectors.metadata import (  # noqa: E402
     grouped_counts,
     grouped_starts,
     grouped_topk_ids,
+    pack_control_payload,
     recv_control_payload,
+    unpack_control_payload,
 )
 
 UNREGISTERED_GROUP_MESSAGE = (
@@ -245,6 +247,49 @@ def test_a_control_payload_without_a_quant_mode_reads_as_bf16():
     )
 
     assert decode_control_payload(legacy).quant_mode == 0
+
+
+def test_binary_control_payload_round_trips_multi_stage_and_flags():
+    payload = AFDControlPayload(
+        dp_metadata_list={
+            1: AFDDPMetadata([4, 0, 8], max_tokens_across_dp_cpu=8),
+            0: AFDDPMetadata([16, 16, 16], max_tokens_across_dp_cpu=16),
+        },
+        is_graph_capturing=True,
+        is_warmup=False,
+        is_graph_replaying=True,
+        is_profile=True,
+        quant_mode=4,
+    )
+
+    raw = pack_control_payload(payload)
+    decoded = unpack_control_payload(raw)
+
+    assert sorted(decoded.dp_metadata_list) == [0, 1]
+    assert _tolist(decoded.dp_metadata_list[0].num_tokens_across_dp_cpu) == [16, 16, 16]
+    assert int(decoded.dp_metadata_list[0].max_tokens_across_dp_cpu) == 16
+    assert _tolist(decoded.dp_metadata_list[1].num_tokens_across_dp_cpu) == [4, 0, 8]
+    assert int(decoded.dp_metadata_list[1].max_tokens_across_dp_cpu) == 8
+    assert decoded.is_graph_capturing is True
+    assert decoded.is_warmup is False
+    assert decoded.is_graph_replaying is True
+    assert decoded.is_profile is True
+    assert decoded.quant_mode == 4
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"\x00\x01\x02",
+        b"\x00\x00\x00\x00" * 2,
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00",
+    ],
+    ids=["empty", "unaligned", "short-header", "truncated-stage"],
+)
+def test_binary_control_payload_rejects_malformed_bytes(raw):
+    with pytest.raises(ValueError):
+        unpack_control_payload(raw)
 
 
 @pytest.mark.parametrize("into_buffer", [False, True])

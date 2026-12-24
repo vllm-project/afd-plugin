@@ -737,6 +737,44 @@ def test_ffn_runner_replays_cuda_graph_when_key_exists():
     assert runner.connector.ffn_outputs == []
 
 
+@pytest.mark.parametrize(
+    ("is_replaying", "has_graph", "expected_syncs"),
+    [
+        (True, True, 0),
+        (True, False, 1),
+        (False, True, 1),
+    ],
+    ids=["graph-replay-async", "replay-miss-eager-sync", "eager-sync"],
+)
+def test_connector_driven_step_skips_cuda_sync_only_on_graph_replay(
+    monkeypatch, is_replaying, has_graph, expected_syncs
+):
+    """Steady-state FFN graph replays return to the control receive without a
+    trailing host CUDA sync, while eager and fallback steps still synchronize.
+    """
+    syncs = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(True))
+    runner = _runner_with_connector_and_model(_FakeModel())
+    runner.device = SimpleNamespace(type="cuda")
+    runner.use_cuda_graph = True
+    dp_metadata = {0: _FakeDPMetadata([1])}
+    if has_graph:
+        runner._cuda_graphs = {
+            make_ffn_graph_key(dp_metadata): {"graph": _FakeGraph()},
+        }
+    if not (is_replaying and has_graph):
+        runner.connector.attn_outputs.append(_payload("hidden", _metadata()))
+    runner.connector.recv_dp_metadata_list = lambda: AFDControlPayload(
+        dp_metadata_list=dp_metadata,
+        is_graph_capturing=False,
+        is_warmup=False,
+        is_graph_replaying=is_replaying,
+    )
+
+    assert runner.execute_connector_driven_step(cancel_requested=lambda: False)
+    assert len(syncs) == expected_syncs
+
+
 def test_ffn_runner_skips_replay_when_attention_is_eager():
     runner = _runner_with_connector_and_model(_FakeModel())
     runner.use_cuda_graph = True

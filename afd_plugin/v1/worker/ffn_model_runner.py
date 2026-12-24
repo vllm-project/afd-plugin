@@ -202,8 +202,11 @@ class GPUFFNModelRunner:
         payload. Warmup and capture payloads go to ``capture_model`` when FFN
         CUDA graphs are enabled; every other payload (eager, replay, or an
         eager fallback for a replay without a captured key) goes to
-        ``execute_model``. The step ends with a device synchronize so the
-        caller only sees completed work.
+        ``execute_model``. Non-replay steps (warmup, capture, eager) end with a
+        device synchronize so host buffers and capture state are settled;
+        steady-state graph replays return immediately to the control receive so
+        the next step's replay can enqueue back-to-back on the CUDA stream
+        without a host round-trip bubble.
 
         ``cancel_requested`` tells a cancelled receive apart from a broken
         control plane: when the control plane was closed on purpose (the
@@ -228,6 +231,8 @@ class GPUFFNModelRunner:
         except AFDControlPlaneClosedError:
             if not cancel_requested():
                 raise
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
             return False
         dp_metadata_list = payload.dp_metadata_list
         is_attn_graph_capturing = payload.is_graph_capturing
@@ -240,15 +245,24 @@ class GPUFFNModelRunner:
                 is_warmup=is_warmup,
                 is_attn_graph_capturing=is_attn_graph_capturing,
             )
+            sync_after_step = True
         else:
+            run_mode = graph_run_mode(
+                is_warmup=is_warmup,
+                is_graph_capturing=is_attn_graph_capturing,
+                is_graph_replaying=is_graph_replaying,
+                graph_enabled=bool(self.use_cuda_graph),
+                graph_exists=make_ffn_graph_key(dp_metadata_list) in self._cuda_graphs,
+            )
             self.execute_model(
                 dp_metadata_list=dp_metadata_list,
                 is_graph_capturing=is_attn_graph_capturing,
                 is_warmup=is_warmup,
                 is_graph_replaying=is_graph_replaying,
             )
+            sync_after_step = run_mode is not AFDGraphRunMode.REPLAY
 
-        if self.device.type == "cuda":
+        if sync_after_step and self.device.type == "cuda":
             torch.cuda.synchronize()
         return True
 
@@ -461,6 +475,8 @@ class GPUFFNModelRunner:
 
     def _reset_cuda_graphs(self) -> None:
         if self._cuda_graphs:
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
             logger.warning(
                 "Reloading weights drops %d captured FFN CUDA graphs; the "
                 "affected steps run eagerly",

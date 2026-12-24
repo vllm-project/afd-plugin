@@ -37,7 +37,7 @@ class DeepEPM2NFFNBackend:
     ``receiver_exited`` run on the receiver thread; ``close`` then releases
     the runtime, the compute groups and the weights, in that order.
     ``cancel_receive`` can end an idle receive because the M2N control plane
-    owns an abortable NCCL group.
+    owns a cancellable CPU TCP channel.
     """
 
     def __init__(self, settings: GPUFFNConfig, args: Namespace) -> None:
@@ -66,7 +66,7 @@ class DeepEPM2NFFNBackend:
            creates the connector (no collective yet);
         5. load the FFN model through vLLM's native loader;
         6. start the connector: the collective M2N handshake with Attention,
-           the model-info check, the NCCL control group, the lanes' DeepEP
+           the model-info check, the CPU TCP control channel, the lanes' DeepEP
            buffers and the dispatch-kernel precompile.
 
         Phases: ``loading`` through step 5 (with ``loaded_experts`` and
@@ -142,8 +142,9 @@ class DeepEPM2NFFNBackend:
     def execute_step(self) -> bool:
         """Run one control payload's step through the shared GPU runner method.
 
-        The runner ends every step with a device synchronize, so this method
-        adds no fence of its own.
+        Non-replay steps end with a device synchronize, and
+        ``mark_receiver_exited`` fences the device after the loop exits before
+        any resource teardown.
 
         Returns ``False`` only when ``cancel_receive`` closed the control
         plane while the receive was idle. A closed control plane without a
@@ -159,11 +160,12 @@ class DeepEPM2NFFNBackend:
         """End an idle control receive so a host stop can exit cleanly.
 
         Records the request first, then closes the connector's control plane,
-        which aborts its dedicated NCCL control group; a blocked
-        ``recv_dp_metadata_list`` then raises ``AFDControlPlaneClosedError``
-        and ``execute_step`` returns ``False``. The DeepEP lane buffers keep
-        their own group, so a step already in flight still completes. Same
-        mechanism as ``AFDFFNWorker.stop_ffn_server_loop``.
+        which signals its wakeup pipe and closes the control TCP channel; a
+        blocked ``recv_dp_metadata_list`` then raises
+        ``AFDControlPlaneClosedError`` and ``execute_step`` returns ``False``.
+        The DeepEP lane buffers keep their own group, so a step already in
+        flight still completes. Same mechanism as
+        ``AFDFFNWorker.stop_ffn_server_loop``.
         """
         self._cancel_requested.set()
         if self.runner is not None:

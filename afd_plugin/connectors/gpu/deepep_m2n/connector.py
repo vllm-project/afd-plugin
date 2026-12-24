@@ -54,7 +54,9 @@ Control plane:
     The existing ``AFDControlPayload`` is enough. Every rank derives the same
     per-stage plan from it (dispatch bucket, host sync, graph mode), so no
     per-layer control traffic exists. Attention rank 0 sends each step's
-    payload to every FFN rank over the AFD world's NCCL group.
+    binary-packed payload to every FFN rank over a dedicated CPU TCP channel
+    (``TCP_NODELAY``), avoiding GPU HtoD/NCCL/sync overhead on the step
+    boundary while supporting sub-millisecond local cancellation on shutdown.
 
 Transport:
     Dispatch and combine run on the transport ``connector_extra_config``
@@ -75,7 +77,13 @@ NCCL GIN over RDMA; see ``network.py``).
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+import os
+import select
+import socket
+import struct
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
@@ -84,7 +92,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-from torch.distributed.distributed_c10d import _abort_process_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -144,8 +151,8 @@ from afd_plugin.connectors.metadata import (
     ExpertsSpec,
     LayerExperts,
     RoutedRows,
-    recv_control_payload,
-    send_control_payload,
+    pack_control_payload,
+    unpack_control_payload,
 )
 from afd_plugin.distributed import init_afd_process_group
 
@@ -165,7 +172,9 @@ logger = init_logger(__name__)
 # 8: the FFN runs each layer as vLLM's FusedMoEKernel on global expert ids and
 # reports the one ``payload_format`` it takes (``fp8_use_ue8m0`` replaces
 # ``fp8_scale_pow2``); the ``payload_format`` option is gone.
-PROTOCOL_VERSION = "deepep_m2n/8"
+# 9: the control plane delivers binary-packed payloads over a dedicated CPU
+# TCP channel instead of an NCCL process group.
+PROTOCOL_VERSION = "deepep_m2n/9"
 # Removed option: the wire format follows the FFN's experts kernels.
 DEPRECATED_PAYLOAD_FORMAT_OPTION = "payload_format"
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
@@ -177,7 +186,6 @@ DEFAULT_EXPERT_ALIGNMENT = 1
 IDLE_ALL2ALL_BACKEND = "allgather_reducescatter"
 # DeepEP V2 needs Hopper (SM90) or newer.
 MIN_SM_MAJOR = 9
-PROCESS_GROUP_NAME = "afd_deepep_m2n"
 # CPU (gloo) group for the handshake and DeepEP's communicator bootstrap,
 # created before any NCCL communicator so the network plan can still set NCCL_*.
 BOOTSTRAP_GROUP_NAME = "afd_deepep_m2n_bootstrap"
@@ -188,6 +196,14 @@ TRANSPORT_GROUP_NAME = "afd_deepep_m2n_transport"
 DEFAULT_TIMEOUT_S = 120
 # Only Attention rank 0 sends the per-step control payload.
 CONTROL_SENDER_ATTN_RANK = 0
+# Control TCP framing: 4-byte little-endian body length + binary payload.
+_CONTROL_FRAME_HEADER = struct.Struct("<I")
+_CONTROL_FRAME_HEADER_BYTES = _CONTROL_FRAME_HEADER.size
+_CONTROL_PEER_HELLO = struct.Struct("<I")
+_CONTROL_PEER_HELLO_BYTES = _CONTROL_PEER_HELLO.size
+_CONTROL_RECV_CHUNK_BYTES = 4096
+_CONTROL_LISTEN_BACKLOG_MIN = 16
+_TCP_QUICKACK: int | None = getattr(socket, "TCP_QUICKACK", None)
 # Lanes = in-flight micro-batches (DBO uses two).
 MAX_LANES = 2
 # Highest CUDA stream priority so Attention-side dispatch preparation does not
@@ -984,7 +1000,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
 
     Lifecycle: the runner creates the connector and calls
     ``init_afd_connector`` after weights load: transport import, handshake
-    and network plan, post-load checks, NCCL control group, then the lanes.
+    and network plan, post-load checks, CPU TCP control channel, then the
+    lanes.
     """
 
     @classmethod
@@ -1061,12 +1078,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         )
         self._rendezvous = f"tcp://{afd_config.host}:{afd_config.port}"
         self._timeout = timedelta(seconds=afd_config.afd_process_group_timeout_s)
-        self.group: dist.ProcessGroup | None = None
         self.bootstrap_group: dist.ProcessGroup | None = None
         # The lanes' group: the bootstrap group, or one in transport order.
         self.transport_group: dist.ProcessGroup | None = None
         self.transport: TransportLayout | None = None
         self.network_plan: NetworkPlan | None = None
+        self._peer_hosts: tuple[str, ...] = ()
         self.lanes: M2NLanes[Any] | None = None
         self.lane_streams: list[torch.cuda.Stream] = []
         # Agreed in init_afd_connector: round FP8 payload scales to powers
@@ -1140,10 +1157,14 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         )
         infos: list[dict[str, Any] | None] = [None] * self.layout.union_size
         dist.all_gather_object(infos, info, group=self.bootstrap_group)
+        gathered_infos = [info for info in infos if info is not None]
         result = validate_handshake(
-            [info for info in infos if info is not None],
+            gathered_infos,
             self.layout,
             self.config.network,
+        )
+        self._peer_hosts = tuple(
+            str(item["topology"]["host"]) for item in gathered_infos
         )
         self.network_plan = result.network_plan
         self.attn_tp_size = result.attn_tp_size
@@ -1228,17 +1249,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 else "do_expand=True (expert-major, expert_input_alignment="
                 f"{self.expert_alignment})",
             )
-        # Never the lanes' bootstrap group: the control plane's close() aborts
-        # this group to cancel a pending receive.
-        self.group = init_afd_process_group(
-            backend="nccl",
-            init_method=self._rendezvous,
-            world_size=self.layout.union_size,
-            rank=self.world_rank,
-            group_name=PROCESS_GROUP_NAME,
-            timeout=self._timeout,
-        )
         try:
+            self.control_plane.connect(self.bootstrap_group)
             self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
             # Attention always uses a dedicated lane stream so single-lane
@@ -1995,22 +2007,214 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             raise RuntimeError("DeepEPM2NAFDConnector is not initialized")
 
 
+def _configure_control_socket(sock: socket.socket) -> None:
+    if sock.family in (socket.AF_INET, socket.AF_INET6):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def _enable_tcp_quickack(sock: socket.socket) -> None:
+    if _TCP_QUICKACK is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
+
+
+def _resolve_control_bind_address(
+    rendezvous_host: str, rendezvous_port: int
+) -> tuple[int, str, str]:
+    """Return ``(address_family, bind_any, advertise_ip)`` reachable by peers."""
+    if rendezvous_host in ("", "0.0.0.0"):
+        return socket.AF_INET, "0.0.0.0", "127.0.0.1"
+    if rendezvous_host == "::":
+        return socket.AF_INET6, "::", "::1"
+    infos = socket.getaddrinfo(
+        rendezvous_host, rendezvous_port, type=socket.SOCK_STREAM
+    )
+    ipv4 = [entry for entry in infos if entry[0] == socket.AF_INET]
+    family, _, _, _, sockaddr = ipv4[0] if ipv4 else infos[0]
+    bind_any = "0.0.0.0" if family == socket.AF_INET else "::"
+    peer_ip = str(sockaddr[0])
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        probe.connect(sockaddr)
+        advertise_ip = str(probe.getsockname()[0])
+    if advertise_ip in ("0.0.0.0", "::"):
+        advertise_ip = peer_ip
+    return int(family), bind_any, advertise_ip
+
+
+def _recv_exact_with_timeout(sock: socket.socket, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise RuntimeError("DeepEPM2N control handshake peer closed early")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _close_socket_quietly(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+def _close_fd_quietly(fd: int | None) -> None:
+    if fd is None:
+        return
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
 class DeepEPM2NAFDControlPlane(AFDControlPlane):
-    """Per-step plan derivation plus payload delivery to every FFN rank."""
+    """Per-step plan derivation plus binary CPU TCP delivery to every FFN rank."""
 
     def __init__(self, connector: DeepEPM2NAFDConnector) -> None:
         self.connector = connector
         self._closed = False
+        self._lock = threading.Lock()
+        self._in_recv = 0
+        self._send_socks: tuple[socket.socket, ...] | None = None
+        self._recv_sock: socket.socket | None = None
+        self._cancel_r: int | None = None
+        self._cancel_w: int | None = None
+        self._rx_buf = bytearray()
+
+    def connect(self, bootstrap_group: dist.ProcessGroup) -> None:
+        """Collective over ``bootstrap_group``: connect Attention 0 to all FFN ranks."""
+        connector = self.connector
+        timeout_s = connector._timeout.total_seconds()
+        is_sender = (
+            not connector.is_ffn and connector.role_rank == CONTROL_SENDER_ATTN_RANK
+        )
+        listen_sock: socket.socket | None = None
+        local_endpoint: tuple[int, str, int] | None = None
+        try:
+            if is_sender:
+                family, bind_any, advertise_ip = _resolve_control_bind_address(
+                    connector.afd_config.host, connector.afd_config.port
+                )
+                listen_sock = socket.socket(family, socket.SOCK_STREAM)
+                listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listen_sock.bind((bind_any, 0))
+                listen_sock.listen(max(connector.ffn_size, _CONTROL_LISTEN_BACKLOG_MIN))
+                listen_sock.settimeout(timeout_s)
+                listen_port = int(listen_sock.getsockname()[1])
+                local_endpoint = (family, advertise_ip, listen_port)
+
+            endpoints: list[tuple[int, str, int] | None] = [
+                None
+            ] * connector.layout.union_size
+            dist.all_gather_object(endpoints, local_endpoint, group=bootstrap_group)
+            sender_world = connector.layout.world_rank(
+                "attention", CONTROL_SENDER_ATTN_RANK
+            )
+            endpoint = endpoints[sender_world]
+            if endpoint is None:
+                raise RuntimeError(
+                    "Attention rank 0 did not publish a control-plane endpoint"
+                )
+            family, host_ip, port = endpoint
+
+            if is_sender:
+                assert listen_sock is not None
+                accepted: list[tuple[int, socket.socket]] = []
+                try:
+                    for _ in range(connector.ffn_size):
+                        peer_sock, _ = listen_sock.accept()
+                        peer_sock.settimeout(timeout_s)
+                        _configure_control_socket(peer_sock)
+                        (ffn_role_rank,) = _CONTROL_PEER_HELLO.unpack(
+                            _recv_exact_with_timeout(
+                                peer_sock, _CONTROL_PEER_HELLO_BYTES
+                            )
+                        )
+                        peer_sock.settimeout(None)
+                        accepted.append((ffn_role_rank, peer_sock))
+                except Exception:
+                    for _, peer_sock in accepted:
+                        _close_socket_quietly(peer_sock)
+                    raise
+                sender_host = (
+                    connector._peer_hosts[sender_world]
+                    if sender_world < len(connector._peer_hosts)
+                    else ""
+                )
+
+                def _send_priority(item: tuple[int, socket.socket]) -> tuple[int, int]:
+                    ffn_rank = item[0]
+                    peer_host = (
+                        connector._peer_hosts[ffn_rank]
+                        if ffn_rank < len(connector._peer_hosts)
+                        else ""
+                    )
+                    # Dispatch remote-node TCP packets first while they traverse
+                    # the NIC, then local loopback FFN peers.
+                    is_local = int(bool(sender_host) and peer_host == sender_host)
+                    return (is_local, ffn_rank)
+
+                accepted.sort(key=_send_priority)
+                with self._lock:
+                    self._send_socks = tuple(sock for _, sock in accepted)
+            elif connector.is_ffn:
+                client = socket.socket(family, socket.SOCK_STREAM)
+                try:
+                    client.settimeout(timeout_s)
+                    client.connect((host_ip, port))
+                    _configure_control_socket(client)
+                    client.sendall(_CONTROL_PEER_HELLO.pack(connector.role_rank))
+                    client.settimeout(None)
+                    _enable_tcp_quickack(client)
+                except Exception:
+                    _close_socket_quietly(client)
+                    raise
+                self._attach_recv_socket(client)
+        finally:
+            _close_socket_quietly(listen_sock)
+
+    def _attach_send_sockets(self, socks: Sequence[socket.socket]) -> None:
+        for sock in socks:
+            _configure_control_socket(sock)
+        with self._lock:
+            self._send_socks = tuple(socks)
+
+    def _attach_recv_socket(self, sock: socket.socket) -> None:
+        _configure_control_socket(sock)
+        cancel_r, cancel_w = os.pipe()
+        with self._lock:
+            self._recv_sock = sock
+            self._cancel_r = cancel_r
+            self._cancel_w = cancel_w
+            self._rx_buf.clear()
+
+    def _release_resources_locked(self) -> None:
+        send_socks, self._send_socks = self._send_socks, None
+        recv_sock, self._recv_sock = self._recv_sock, None
+        cancel_r, self._cancel_r = self._cancel_r, None
+        cancel_w, self._cancel_w = self._cancel_w, None
+        self._rx_buf.clear()
+        if send_socks is not None:
+            for sock in send_socks:
+                _close_socket_quietly(sock)
+        _close_socket_quietly(recv_sock)
+        _close_fd_quietly(cancel_r)
+        _close_fd_quietly(cancel_w)
 
     def close(self) -> None:
-        """Cancel a pending receive by aborting the connector's control group."""
-        self._closed = True
-        group = self.connector.group
-        if group is not None:
-            # A graceful shutdown would wait for the idle unmatched receive.
-            # The group is the control plane's own, so the lanes keep theirs.
-            _abort_process_group(group)
-            self.connector.group = None
+        """Cancel a pending receive via the wakeup pipe and release TCP sockets."""
+        with self._lock:
+            self._closed = True
+            cancel_w = self._cancel_w
+            recv_sock = self._recv_sock
+            in_recv = self._in_recv
+            if in_recv == 0:
+                self._release_resources_locked()
+                return
+        if cancel_w is not None:
+            with contextlib.suppress(OSError):
+                os.write(cancel_w, b"\x01")
+        if recv_sock is not None:
+            with contextlib.suppress(OSError):
+                recv_sock.shutdown(socket.SHUT_RDWR)
 
     def _check_closed(self) -> None:
         if self._closed:
@@ -2048,35 +2252,60 @@ class DeepEPM2NAFDControlPlane(AFDControlPlane):
         connector = self.connector
         if connector.is_ffn or connector.role_rank != CONTROL_SENDER_ATTN_RANK:
             return
-        if connector.group is None:
+        send_socks = self._send_socks
+        if send_socks is None:
             raise RuntimeError("DeepEPM2N control plane is not initialized")
-        send_control_payload(
-            payload,
-            dst=list(range(connector.ffn_size)),
-            group=connector.group,
-            device=connector.device,
-        )
+        body = pack_control_payload(payload)
+        frame = _CONTROL_FRAME_HEADER.pack(len(body)) + body
+        for sock in send_socks:
+            sock.sendall(frame)
 
     def recv_dp_metadata_list(self) -> AFDControlPayload:
-        connector = self.connector
-        group = connector.group
-        self._check_closed()
-        if group is None:
-            raise RuntimeError("DeepEPM2N control plane is not initialized")
+        with self._lock:
+            self._check_closed()
+            sock = self._recv_sock
+            cancel_r = self._cancel_r
+            if sock is None or cancel_r is None:
+                raise RuntimeError("DeepEPM2N control plane is not initialized")
+            self._in_recv += 1
         try:
-            return recv_control_payload(
-                src=connector.layout.world_rank("attention", CONTROL_SENDER_ATTN_RANK),
-                group=group,
-                device=connector.device,
-                check_closed=self._check_closed,
-            )
+            while True:
+                self._check_closed()
+                if len(self._rx_buf) >= _CONTROL_FRAME_HEADER_BYTES:
+                    (body_len,) = _CONTROL_FRAME_HEADER.unpack_from(self._rx_buf, 0)
+                    frame_len = _CONTROL_FRAME_HEADER_BYTES + body_len
+                    if len(self._rx_buf) >= frame_len:
+                        body = bytes(
+                            self._rx_buf[_CONTROL_FRAME_HEADER_BYTES:frame_len]
+                        )
+                        del self._rx_buf[:frame_len]
+                        return unpack_control_payload(body)
+                readable, _, _ = select.select([sock, cancel_r], [], [])
+                if cancel_r in readable or self._closed:
+                    raise AFDControlPlaneClosedError(
+                        "DeepEPM2N control plane is closed"
+                    )
+                chunk = sock.recv(_CONTROL_RECV_CHUNK_BYTES)
+                if not chunk:
+                    if self._closed:
+                        raise AFDControlPlaneClosedError(
+                            "DeepEPM2N control plane is closed"
+                        )
+                    raise RuntimeError(
+                        "DeepEPM2N control plane peer closed the connection"
+                    )
+                _enable_tcp_quickack(sock)
+                self._rx_buf.extend(chunk)
         except AFDControlPlaneClosedError:
             raise
         except Exception as error:
-            # The abort fails the pending receive with an error that depends on
-            # where the receive was (NCCL, or torch's lookup of the group).
             if self._closed:
                 raise AFDControlPlaneClosedError(
                     "DeepEPM2N control plane is closed"
                 ) from error
             raise
+        finally:
+            with self._lock:
+                self._in_recv -= 1
+                if self._closed and self._in_recv == 0:
+                    self._release_resources_locked()

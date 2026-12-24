@@ -7,6 +7,8 @@ from __future__ import annotations
 import contextlib
 import itertools
 import logging
+import socket
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -847,34 +849,101 @@ def test_close_without_init_is_safe():
     assert connector.is_initialized is False
 
 
-def test_close_cancels_the_control_receive_but_not_the_lanes_group(monkeypatch):
-    """``close()`` aborts the control group once, never the bootstrap group
-    the lanes use, and later receives raise the cancellation error.
+def _tcp_pair() -> tuple[socket.socket, socket.socket]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        server, _ = listener.accept()
+    return server, client
 
-    Why: the FFN worker joins its metadata-receive thread before the native
-    worker shutdown; a receive nobody can cancel blocks that shutdown. The
-    GPU test ``test_close_cancels_a_blocked_control_receive`` checks the real
-    groups.
+
+def test_tcp_control_plane_delivers_payloads_including_coalesced_frames():
+    """Attention rank 0 delivers binary-packed payloads over TCP to every FFN
+    rank without touching CUDA, handling back-to-back coalesced frames.
     """
-    aborted = []
+    topology = M2NTopology(ffn_size=2, attn_size=2)
+    attn0 = _connector("attention", 0, topology)
+    attn1 = _connector("attention", 1, topology)
+    ffn0 = _connector("ffn", 0, topology)
+    ffn1 = _connector("ffn", 1, topology)
+    s0, c0 = _tcp_pair()
+    s1, c1 = _tcp_pair()
+    attn0.control_plane._attach_send_sockets([s0, s1])
+    ffn0.control_plane._attach_recv_socket(c0)
+    ffn1.control_plane._attach_recv_socket(c1)
 
-    def abort(group):
-        if group in aborted:
-            raise ValueError("group already unregistered")
-        aborted.append(group)
+    p1 = AFDControlPayload(
+        dp_metadata_list={0: AFDDPMetadata([12, 12])},
+        is_graph_capturing=False,
+        is_warmup=False,
+        is_graph_replaying=True,
+    )
+    p2 = AFDControlPayload(
+        dp_metadata_list={0: AFDDPMetadata([24, 24]), 1: AFDDPMetadata([8, 8])},
+        is_graph_capturing=False,
+        is_warmup=True,
+    )
+    try:
+        # Non-sender Attention rank ignores send_dp_metadata_list without sockets.
+        attn1.control_plane.send_dp_metadata_list(p1)
+        attn0.control_plane.send_dp_metadata_list(p1)
+        attn0.control_plane.send_dp_metadata_list(p2)
 
-    monkeypatch.setattr(connector_module, "_abort_process_group", abort)
-    connector = _connector("ffn", 0, M2NTopology(ffn_size=1, attn_size=1))
-    control, bootstrap = SimpleNamespace(), SimpleNamespace()
-    connector.group, connector.bootstrap_group = control, bootstrap
+        for ffn in (ffn0, ffn1):
+            r1 = ffn.control_plane.recv_dp_metadata_list()
+            r2 = ffn.control_plane.recv_dp_metadata_list()
+            assert r1.dp_metadata_list[0].num_tokens_across_dp_cpu.tolist() == [12, 12]
+            assert r1.is_graph_replaying is True
+            assert sorted(r2.dp_metadata_list) == [0, 1]
+            assert r2.dp_metadata_list[1].num_tokens_across_dp_cpu.tolist() == [8, 8]
+            assert r2.is_warmup is True
+    finally:
+        attn0.close()
+        attn1.close()
+        ffn0.close()
+        ffn1.close()
 
-    connector.control_plane.close()
-    connector.close()
-    connector.close()
 
-    assert aborted == [control]
-    with pytest.raises(AFDControlPlaneClosedError):
-        connector.control_plane.recv_dp_metadata_list()
+def test_close_cancels_the_control_receive_but_not_the_lanes_group():
+    """``close()`` wakes a blocked TCP control receive via its pipe without
+    touching the bootstrap group the lanes use, and later receives raise the
+    cancellation error.
+    """
+    topology = M2NTopology(ffn_size=1, attn_size=1)
+    connector = _connector("ffn", 0, topology)
+    bootstrap = SimpleNamespace()
+    connector.bootstrap_group = bootstrap
+    sender_sock, recv_sock = _tcp_pair()
+    connector.control_plane._attach_recv_socket(recv_sock)
+    caught: list[BaseException] = []
+    started = threading.Event()
+
+    def receive() -> None:
+        started.set()
+        try:
+            connector.control_plane.recv_dp_metadata_list()
+        except BaseException as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=receive, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        connector.control_plane.close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(caught) == 1
+        assert isinstance(caught[0], AFDControlPlaneClosedError)
+        assert connector.bootstrap_group is bootstrap
+
+        connector.close()
+        connector.close()
+        with pytest.raises(AFDControlPlaneClosedError):
+            connector.control_plane.recv_dp_metadata_list()
+    finally:
+        sender_sock.close()
 
 
 def test_close_destroys_the_distinct_transport_group_after_lanes(monkeypatch):
@@ -890,15 +959,17 @@ def test_close_destroys_the_distinct_transport_group_after_lanes(monkeypatch):
             events.append("lanes")
 
     monkeypatch.setattr(
-        connector_module, "_abort_process_group", lambda group: events.append("control")
-    )
-    monkeypatch.setattr(
         connector_module.dist,
         "destroy_process_group",
         lambda group: events.append("transport"),
     )
     connector = _connector("ffn", 0, M2NTopology(ffn_size=2, attn_size=2))
-    connector.group = SimpleNamespace()
+    orig_close = connector.control_plane.close
+    monkeypatch.setattr(
+        connector.control_plane,
+        "close",
+        lambda: (events.append("control"), orig_close()),
+    )
     connector.bootstrap_group = SimpleNamespace()
     connector.transport_group = SimpleNamespace()
     connector.lanes = OpenLanes()
@@ -906,44 +977,23 @@ def test_close_destroys_the_distinct_transport_group_after_lanes(monkeypatch):
     connector.close()
     connector.close()
 
-    assert events == ["control", "lanes", "transport"]
+    assert events == ["control", "lanes", "transport", "control"]
 
 
-@pytest.mark.parametrize(
-    ("closes_first", "error", "expected"),
-    [
-        (True, ValueError("group is not initialized"), AFDControlPlaneClosedError),
-        (True, RuntimeError("NCCL communicator aborted"), AFDControlPlaneClosedError),
-        (False, RuntimeError("NCCL transport failure"), RuntimeError),
-    ],
-)
-def test_receive_failure_is_a_cancellation_only_after_a_local_close(
-    monkeypatch, closes_first, error, expected
-):
-    """A receive that fails because this rank closed its control plane
-    raises the cancellation error; any other failure propagates unchanged.
-
-    Why: the FFN worker stops quietly only on a cancellation it requested;
-    the abort surfaces as an error that depends on where the receive was.
+def test_receive_failure_is_a_cancellation_only_after_a_local_close():
+    """An unexpected peer EOF raises a transport error rather than
+    ``AFDControlPlaneClosedError``; only a local close translates to
+    cancellation.
     """
-    monkeypatch.setattr(connector_module, "_abort_process_group", lambda group: None)
     connector = _connector("ffn", 0, M2NTopology(ffn_size=1, attn_size=1))
-    connector.group = SimpleNamespace()
-
-    def failing_receive(**kwargs):
-        if closes_first:
-            connector.control_plane.close()
-        raise error
-
-    monkeypatch.setattr(connector_module, "recv_control_payload", failing_receive)
-
-    with pytest.raises(expected) as caught:
-        connector.control_plane.recv_dp_metadata_list()
-
-    if closes_first:
-        assert caught.value.__cause__ is error
-    else:
-        assert caught.value is error
+    sender_sock, recv_sock = _tcp_pair()
+    connector.control_plane._attach_recv_socket(recv_sock)
+    try:
+        sender_sock.close()
+        with pytest.raises(RuntimeError, match="peer closed"):
+            connector.control_plane.recv_dp_metadata_list()
+    finally:
+        connector.close()
 
 
 def test_data_path_requires_initialization():
