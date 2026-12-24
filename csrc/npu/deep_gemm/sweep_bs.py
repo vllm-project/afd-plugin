@@ -77,8 +77,7 @@ class SplitSweep(Ready):
         if stage != "ffn":
             return super().issue(stage, index, diagnostic)
         for j in range(self.groups):
-            self.serial += 1
-            self.ep.ffn(self.serial, self.claims[index, j] if diagnostic else None)
+            self.post(self.claims[index, j] if diagnostic else None)
 
     def validate_group(self):
         if self.a:
@@ -111,6 +110,12 @@ class SplitSweep(Ready):
                         (n, HIDDEN), float("nan"), dtype=torch.bfloat16, device="npu"
                     )
                 )
+        # Include diagnostics and warmup in the same specialization. Read back
+        # once per shape after the last validation, retaining timed pairs only.
+        per_pair = SLOTS * self.groups
+        warm = (1 + args.warmup) * per_pair
+        timed = args.rounds * repeats(args, n) * per_pair
+        self.reserve_pipeline(warm + timed + per_pair)
         sync()
         self.staged(SLOTS, TICKS[0], True)
         initial = self.validate_group()
@@ -132,7 +137,10 @@ class SplitSweep(Ready):
         final = self.validate_group()
         if self.a:
             check(initial == final, "outputs changed")
-        return dict(inputs=inputs, initial=initial, final=final, rounds=rounds)
+        result = dict(inputs=inputs, initial=initial, final=final, rounds=rounds)
+        if self.pipeline is not None:
+            result["ffn_pipeline"] = self.read_pipeline()[warm : warm + timed]
+        return result
 
 
 class ImageSweep:
@@ -287,6 +295,7 @@ def run(args):
         )
         report = dict(
             mode=args.mode,
+            ffn_profile=not native and bench.case.buf.ffn_profile,
             source_order="native" if native else bench.case.buf.source_order,
             combine_transport="native" if native else bench.case.buf.combine_transport,
             rank=rank,

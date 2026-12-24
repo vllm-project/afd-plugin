@@ -8,6 +8,8 @@ import statistics
 import zipfile
 from pathlib import Path
 
+from ffn_profile import PipelineReport
+
 ATTN = 4
 SLOTS = 2
 TOPK = 6
@@ -254,14 +256,22 @@ def report(paths, out):
     # Pre-switch archives always used contiguous pulls. Native EP references
     # are independent of the split kernel's source order.
     variants = {
-        (rank.get("source_order", "contiguous"), rank.get("combine_transport", "mte"))
+        (
+            rank.get("source_order", "contiguous"),
+            rank.get("combine_transport", "mte"),
+            rank.get("ffn_profile", False),
+        )
         for src in sources
         for mode, ranks in src.items()
         if mode.startswith("cp")
         for rank in ranks.values()
     }
-    check(len(variants) <= 1, "mixed DG source orders or Combine transports")
-    order, transport = next(iter(variants), ("native", "native"))
+    check(
+        len(variants) <= 1,
+        "mixed DG source orders, Combine transports or FFN profile modes",
+    )
+    order, transport, profile = next(iter(variants), ("native", "native", False))
+    pipeline = PipelineReport()
     print("DG source order", order, "Combine transport", transport)
     references = [src["ep4"] for src in sources if "ep4" in src]
     check(len(references) == 1, "supply a single complete native ep4 reference")
@@ -285,6 +295,27 @@ def report(paths, out):
                     [ranks[i] for i in range(len(ranks))], mode, n, references[0]
                 )
                 local = collect(group, mode, n)
+                if profile and mode.startswith("cp"):
+                    cp = int(mode[2:])
+                    per_pair = SLOTS * ATTN // cp
+                    for f_rank, data in enumerate(group[ATTN:]):
+                        samples = data["ffn_pipeline"]
+                        check(
+                            len(samples) == per_pair * len(local), "FFN profile count"
+                        )
+                        for i, record in enumerate(samples):
+                            check(
+                                record[26:29] == [cp * n, 0, cp], "FFN profile geometry"
+                            )
+                            if not local[i // per_pair]["late"]:
+                                pipeline.add(
+                                    record,
+                                    mode=mode,
+                                    rows_per_A=n,
+                                    f_rank=f_rank,
+                                    source_order=order,
+                                    combine_transport=transport,
+                                )
                 item, _ = aggregate(group, mode, n, local)
                 records.append(item)
                 separate.append(dict(run=run, **item))
@@ -312,6 +343,9 @@ def report(paths, out):
             split = record["mode"].startswith("cp")
             record["source_order"] = order if split else "native"
             record["combine_transport"] = transport if split else "native"
+            record["ffn_profile"] = split and profile
+    if profile:
+        pipeline.save(out / "ffn_pipeline.csv")
     save(out / "per_run.csv", separate)
     table = {(r["rows"], r["mode"]): r for r in result}
     matched = []
@@ -328,6 +362,7 @@ def report(paths, out):
                     dict(
                         mode=rec["mode"],
                         source_order=order,
+                        ffn_profile=profile,
                         combine_transport=transport,
                         rows=n,
                         global_tokens=4 * n,
@@ -354,6 +389,7 @@ def report(paths, out):
             claims.append(
                 dict(
                     source_order=order,
+                    ffn_profile=profile,
                     combine_transport=transport,
                     input_rows_per_claim=cp * rec["rows"],
                     mode=rec["mode"],

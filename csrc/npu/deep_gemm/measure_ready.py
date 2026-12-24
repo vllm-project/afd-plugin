@@ -27,6 +27,7 @@ from compare_equal import (
     report_error,
     sync,
 )
+from ffn_profile import PipelineReport
 
 WORLD = DP * 2
 TICKS = (2_000_000, 6_000_000)
@@ -76,6 +77,7 @@ class Ready:
         self.sleep = importlib.import_module("deep_gemm._C").npu_sleep
         self.gens = [0] * SLOTS
         self.serial = 0
+        self.pipeline = None
         self.receipts = torch.empty((SLOTS, 5), device="npu", dtype=torch.int32)
         self.tags = [0] * SLOTS
         self.start = event()
@@ -114,6 +116,33 @@ class Ready:
                 )
         sync()
 
+    def reserve_pipeline(self, calls: int) -> None:
+        self.first_serial = self.serial + 1
+        if not self.a and self.case.buf.ffn_profile:
+            self.pipeline = torch.empty(
+                (calls, self.case.dg._C._async_profile_words),
+                device="npu",
+                dtype=torch.int64,
+            )
+
+    def post(self, receipt) -> None:
+        self.serial += 1
+        row = (
+            self.pipeline[self.serial - self.first_serial]
+            if self.pipeline is not None
+            else None
+        )
+        self.ep.ffn(self.serial, receipt, row)
+
+    def read_pipeline(self) -> list:
+        records = self.pipeline.cpu().tolist()
+        check(
+            [record[0] for record in records]
+            == list(range(self.first_serial, self.serial + 1)),
+            "FFN profile serial mismatch",
+        )
+        return records
+
     def advance(self, width: int) -> None:
         for slot in range(width):
             self.gens[slot] += 1
@@ -127,8 +156,7 @@ class Ready:
         elif stage == "recv":
             self.ep.recv(index, self.tags[index], self.outputs[index])
         else:
-            self.serial += 1
-            self.ep.ffn(self.serial, self.receipts[index] if diagnostic else None)
+            self.post(self.receipts[index] if diagnostic else None)
 
     def validate(self, width: int, receipts: bool = False) -> list:
         if self.a:
@@ -213,6 +241,8 @@ class Ready:
         return dict(ms=result, checks=self.validate(width))
 
     def measure(self, width: int) -> dict:
+        steps, warmup = self.case.args.steps, self.case.args.warmup
+        self.reserve_pipeline(2 * warmup + 3 * steps + width)
         sync()
         ctl = self.control(width)
         sync()
@@ -226,6 +256,15 @@ class Ready:
         for j in range(self.case.args.steps // width):
             for ticks in TICKS if j % 2 == 0 else reversed(TICKS):
                 batches[str(ticks)].append(self.staged(width, ticks))
+        if self.pipeline is not None:
+            records = self.read_pipeline()
+            ctl["ffn_pipeline"] = records[warmup : warmup + steps]
+            it = iter(records[-2 * steps :])
+            for j in range(steps // width):
+                for ticks in TICKS if j % 2 == 0 else reversed(TICKS):
+                    batches[str(ticks)][j]["ffn_pipeline"] = [
+                        next(it) for _ in range(width)
+                    ]
         return dict(
             control=ctl,
             initial=checks,
@@ -264,6 +303,7 @@ def worker(args: argparse.Namespace) -> None:
         report = dict(
             rank=rank,
             weights=case.record["weights"],
+            ffn_profile=case.buf.ffn_profile,
             source_order=case.buf.source_order,
             combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
@@ -291,6 +331,7 @@ def summary(args: argparse.Namespace) -> None:
         json.loads((args.run / f"rank{i}.json").read_text()) for i in range(WORLD)
     ]
     result = {
+        "ffn_profile": reports[0].get("ffn_profile", False),
         "steps": args.steps,
         "warmup": args.warmup,
         "ticks": TICKS,
@@ -298,6 +339,7 @@ def summary(args: argparse.Namespace) -> None:
         "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
     }
+    pipeline = PipelineReport()
     for rows in SHAPES:
         for width in (1, 2):
             key = f"{rows}x{width}"
@@ -327,6 +369,24 @@ def summary(args: argparse.Namespace) -> None:
                         min(g[i] for g in guard) / 1e3 for i in (0, 1)
                     ]
                     check(min(table["guard_min_us"]) >= 0, "dependency overlap")
+                if result["ffn_profile"]:
+                    for rank, item in enumerate(data[DP:]):
+                        batches = (
+                            [item["control"]]
+                            if kind == "continuous"
+                            else item["batches"][kind]
+                        )
+                        for batch in batches:
+                            for record in batch["ffn_pipeline"]:
+                                pipeline.add(
+                                    record,
+                                    mode=kind,
+                                    rows_per_A=rows,
+                                    slots=width,
+                                    f_rank=rank,
+                                    source_order=result["source_order"],
+                                    combine_transport=result["combine_transport"],
+                                )
                 for k in STAGES:
                     group = data[DP:] if k == "ffn" else data[:DP]
                     if kind == "continuous":
@@ -375,6 +435,10 @@ def summary(args: argparse.Namespace) -> None:
         args.run / "ready_metrics.zip", "w", zipfile.ZIP_DEFLATED
     ) as out:
         out.write(dest, dest.name)
+        if result["ffn_profile"]:
+            path = args.run / "ffn_pipeline.csv"
+            pipeline.save(path)
+            out.write(path, path.name)
         for path in sorted(args.run.glob("rank*.json")):
             out.write(path, path.name)
     print("PASS DP1 CP4 EP4", args.run)

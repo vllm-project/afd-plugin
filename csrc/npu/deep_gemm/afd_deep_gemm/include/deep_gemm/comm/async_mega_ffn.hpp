@@ -6,6 +6,17 @@
 namespace deep_gemm::mega_moe::async_mega_ffn {
 using namespace split;
 
+#ifndef AFD_DG_FFN_PROFILE
+#define AFD_DG_FFN_PROFILE 0
+#endif
+constexpr bool kProfile = AFD_DG_FFN_PROFILE != 0;
+
+__aicore__ inline uint64_t cycle() {
+    if constexpr (kProfile)
+        return static_cast<uint64_t>(asc_get_system_cycle());
+    return 0;
+}
+
 // CP1 packs up to eight physical (rank, slot) lanes in bits 0..23 and
 // their count in bits 24..31. Static CP groups retain their logical queue.
 constexpr uint32_t kLaneBits = 3;
@@ -47,11 +58,12 @@ constexpr __aicore__ uint32_t source_stride(uint32_t rows, uint32_t ranks) {
 template <uint32_t CP>
 __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
                              __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers,
-                             uint32_t merge_limit, uint32_t interleaved) {
+                             uint32_t merge_limit, uint32_t interleaved, __gm__ uint64_t* profile) {
     constexpr uint32_t queues = kLanes / CP;
     constexpr uint32_t width = kSources<CP>;
     constexpr bool dynamic = CP == 1 && kMergeCapacity > 1;
     static_assert(kF<CP>.config.get_num_max_m_blocks() >= kLocal + width * kRoutes / layout::BLOCK_M);
+    const auto begin = cycle();
     uint32_t lane = asc_load_dev(&ctl->next);
     uint64_t tag = 0;
     uint64_t members[width]{};
@@ -104,6 +116,7 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
         return true;
     }, [&]() __aicore__ { __asc_aicore::printf("FFN idle timeout F=%u step=%llu\n", owner, step); });
 
+    const auto found = cycle();
     asc_sync_data_barrier(DSB_DDR);
     uint32_t selection = lane;
     if constexpr (dynamic) {
@@ -196,6 +209,12 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
         }
     }
     asc_sync_data_barrier(DSB_DDR);
+    if constexpr (kProfile) {
+        const auto ready = cycle();
+        asc_store_dev(profile, step);
+        asc_store_dev(profile + 1, found - begin);
+        asc_store_dev(profile + 2, ready - found);
+    }
     asc_store_dev(&ctl->claim_step.value, step);
     asc_sync_data_barrier(DSB_DDR);
 }

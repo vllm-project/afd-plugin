@@ -6,9 +6,16 @@ from .async_mega import ATTENTION, AsyncMegaBuffer
 
 
 def async_mega_ffn(
-    buffer: AsyncMegaBuffer, receipt: torch.Tensor | None = None
+    buffer: AsyncMegaBuffer,
+    receipt: torch.Tensor | None = None,
+    *,
+    profile: torch.Tensor | None = None,
 ) -> None:
-    """Optional int32[5] holds generation, DP slot, layer, total rows and F routes."""
+    """Post one claim. Optional int64[32] profile output selects the instrumented JIT.
+
+    The int32 receipt holds one or more (generation, lane, layer, rows, routes)
+    records. Idle and close returns only initialize the first three profile words.
+    """
     buffer.check_active()
     if buffer.rank < ATTENTION:
         raise ValueError("Only F ranks may post FFN work")
@@ -17,6 +24,8 @@ def async_mega_ffn(
         raise RuntimeError("One ordered FFN stream is required per owner")
     if receipt is not None:
         receipt.record_stream(stream)
-    buffer.endpoint.ffn(buffer.serial + 1, receipt)
+    if profile is not None:
+        profile.record_stream(stream)
+    buffer.endpoint.ffn(buffer.serial + 1, receipt, profile)
     buffer.consumer = stream.npu_stream
     buffer.serial += 1

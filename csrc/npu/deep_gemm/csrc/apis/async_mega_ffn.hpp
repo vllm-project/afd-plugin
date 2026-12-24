@@ -5,16 +5,22 @@
 
 namespace deep_gemm::mega_moe::async_mega_ffn {
 
-static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch::Tensor>& receipt) {
+static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch::Tensor>& receipt,
+                 const std::optional<torch::Tensor>& profile) {
     DJ_HOST_ASSERT(ep.rank >= split::kAttention && serial > 0 && !ep.layers.empty());
     if (receipt) {
         DJ_HOST_ASSERT(receipt->device() == ep.handle.buffer.device() && receipt->scalar_type() == torch::kInt32);
         const auto records = ep.width == 1 ? split::kMergeCapacity : 1u;
         DJ_HOST_ASSERT(receipt->is_contiguous() && receipt->numel() == records * split::kTicketWords);
     }
+    if (profile) {
+        DJ_HOST_ASSERT(profile->device() == ep.handle.buffer.device() && profile->scalar_type() == torch::kInt64);
+        DJ_HOST_ASSERT(profile->is_contiguous() && profile->numel() == split::kProfileWords);
+    }
     launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
                           serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr,
-                          ep.merge_limit, ep.interleaved, ep.combine_channels);
+                          ep.merge_limit, ep.interleaved, ep.combine_channels,
+                          profile ? profile->data_ptr<int64_t>() : nullptr);
 }
 
 } // namespace deep_gemm::mega_moe::async_mega_ffn

@@ -30,6 +30,13 @@ Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
 
+def profile_enabled() -> bool:
+    value = os.environ.get("AFD_DG_FFN_PROFILE", "0")
+    if value not in ("0", "1"):
+        raise ValueError("AFD_DG_FFN_PROFILE must be 0 or 1")
+    return value == "1"
+
+
 def selected_transport(override: str | None) -> str:
     if override is not None:
         return override
@@ -94,7 +101,9 @@ class AsyncMegaBuffer:
         if source_order is None:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
         transport = selected_transport(combine_transport)
+        self.ffn_profile = profile_enabled()
         config = [
+            1 + int(self.ffn_profile),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
@@ -123,7 +132,7 @@ class AsyncMegaBuffer:
             self._barrier("comm")
         if 0 in config or any(item != config for item in agreed):
             raise ValueError(
-                "All ranks need the same attn_ranks_per_dp (1/2/4) and "
+                "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
                 f"got {width}/{source_order}/{transport}: {agreed}"

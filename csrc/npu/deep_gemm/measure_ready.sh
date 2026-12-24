@@ -1,5 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
+# shellcheck source=/dev/null
 source ./env.sh || exit 1
 set -euo pipefail
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1
@@ -7,10 +8,11 @@ export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=1600
 unset HCCL_OP_EXPANSION_MODE ASCEND_LAUNCH_BLOCKING
 # Keep NPU event records ordered with direct ACL launches in the same stream.
 export TASK_QUEUE_ENABLE=0
+export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
 mkdir -p build
 run=$(mktemp -d "$PWD/build/ready.XXXXXXXX")
 echo "RUN_DIR=$run"
-if [[ -v EQUAL_REFERENCE ]]; then
+if [[ -n "${EQUAL_REFERENCE+x}" ]]; then
     ref="$EQUAL_REFERENCE"
 else
     ref="$run"

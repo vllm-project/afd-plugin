@@ -175,7 +175,9 @@ __aicore__ inline void aiv0_weight_pipeline(GM buffer, uint32_t num_tokens, uint
 // AIC: shared and routed GEMMs
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
-                                         const layout::Weights& weights, uint32_t core_idx) {
+                                         const layout::Weights& weights, uint32_t core_idx, __gm__ uint64_t* profile) {
+    const auto start = cycle();
+    uint64_t dispatch_wait = 0, linear1_wait = 0, ring_wait = 0;
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
@@ -290,11 +292,19 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Prefetch independent weights before waiting for activations
-                if (k_idx == 0 and (not is_shared or not is_linear1))
+                if (k_idx == 0 and (not is_shared or not is_linear1)) {
+                    const auto before_wait = cycle();
                     comm::wait_for_block<kWorkspace>(buffer, rank_idx,
                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+                    if constexpr (kProfile) {
+                        if (is_linear1)
+                            dispatch_wait += cycle() - before_wait;
+                        else
+                            linear1_wait += cycle() - before_wait;
+                    }
+                }
 
                 // Load activations and scales
                 if (not is_shared)
@@ -357,8 +367,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
                             const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+                            const auto before_wait = cycle();
                             comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
+                            if constexpr (kProfile)
+                                ring_wait += cycle() - before_wait;
                         }
                         // One epilogue credit covers BLOCK_N columns
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
@@ -406,10 +419,21 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     }
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
+    const auto issued = cycle();
     asc_sync_block_wait(PIPE_S, kCleanupReadyID);
     // Each AIC has observed both local readers; join before clearing shared controls.
     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
     asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
+    if constexpr (kProfile) {
+        if (core_idx == 0) {
+            const auto joined = cycle();
+            asc_store_dev(profile + 3, issued - start);
+            asc_store_dev(profile + 4, dispatch_wait);
+            asc_store_dev(profile + 5, linear1_wait);
+            asc_store_dev(profile + 6, ring_wait);
+            asc_store_dev(profile + 7, joined - issued);
+        }
+    }
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
         for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
             asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
@@ -420,7 +444,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 template <uint32_t Group, bool kLowLatency>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
-                                         uint32_t selection, uint32_t interleaved, __gm__ void* channels) {
+                                         uint32_t selection, uint32_t interleaved, __gm__ void* channels,
+                                         __gm__ uint64_t* profile) {
     constexpr auto& kWorkspace = kF<Group>;
     constexpr uint32_t width = kWorkspace.config.num_ranks;
     GM sources[width];
@@ -513,14 +538,37 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
+    // Sample the AIV1 paired with AIC0. No extra fence, completion poll or
+    // cross-core clock subtraction. The issue spans can overlap DMA and GEMM.
+    const auto pending_sources = [&]() __aicore__ -> uint64_t {
+        uint64_t mask = 0;
+        if constexpr (kProfile) {
+            if (core_idx == 0) {
+                const auto ctl = control(local_base(sym));
+                for (uint32_t i = 0; i < kLanes; ++i) {
+                    if (asc_load_dev(&ctl->posted[i].value) != asc_load_dev(&ctl->consumed[i].value))
+                        mask |= uint64_t{1} << (i / kSlots);
+                }
+            }
+        }
+        return mask;
+    };
+    const auto initial_sources = pending_sources();
+    const auto loop_start = cycle();
+    uint64_t half_sources = 0, first_pull = 0, last_pull = 0, first_push = 0, last_push = 0;
+    uint64_t pull_issue = 0, push_issue = 0, pull_busy = 0, output_missing = 0, cq_missing = 0, loops = 0;
+
     const auto advance_dispatch_pull = [&]() __aicore__ {
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
                                                         num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
-                                                        kConfig.get_num_linear1_n_blocks()))
+                                                        kConfig.get_num_linear1_n_blocks())) {
+                if constexpr (kProfile)
+                    ++pull_busy;
                 return;
+            }
 
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin);
             if constexpr (width > 1) {
@@ -541,6 +589,7 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             }
         }
 
+        const auto pull_begin = cycle();
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
@@ -601,9 +650,20 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (member << 24));
         }
 
+        if constexpr (kProfile) {
+            const auto now = cycle();
+            if (!last_pull)
+                first_pull = pull_begin - loop_start;
+            last_pull = now - loop_start;
+            pull_issue += now - pull_begin;
+        }
         if (pull.m_idx_in_block >= pull.valid_m) {
             publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
             ++ pull.pool_block_idx;
+            if constexpr (kProfile) {
+                if (pull.pool_block_idx == (num_routed_m_blocks + 1) / 2)
+                    half_sources = pending_sources();
+            }
             pull.m_idx_in_block = core_idx;
         }
     };
@@ -738,8 +798,11 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         // Keep dispatch and the epilogue running while the NIC drains this
         // group. kCombineSent also grants AIC permission to reuse the ring.
         if (push.pending) {
-            if (jetty.poll() != queue->completions)
+            if (jetty.poll() != queue->completions) {
+                if constexpr (kProfile)
+                    ++cq_missing;
                 return;
+            }
             asc_sync_data_barrier(DSB_DDR);
             queue->start_head = queue->head;
             push.pending = false;
@@ -749,9 +812,13 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
-                                                    kConfig.get_num_linear2_n_blocks())))
+                                                    kConfig.get_num_linear2_n_blocks()))) {
+            if constexpr (kProfile)
+                output_missing += push.pool_block_idx < num_routed_m_blocks;
             return;
+        }
 
+        const auto push_begin = cycle();
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx)
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
@@ -817,26 +884,57 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             if (checkpoint && !push.pending)
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
+        if constexpr (kProfile) {
+            const auto now = cycle();
+            if (!last_push)
+                first_push = push_begin - loop_start;
+            last_push = now - loop_start;
+            push_issue += now - push_begin;
+        }
     };
 
-
     comm::wait_until([&]() __aicore__ {
+        if constexpr (kProfile)
+            ++loops;
         advance_epilogue();
         if (pull.pool_block_idx < num_routed_m_blocks)
             advance_dispatch_pull();
         advance_combine_push();
         return epi.phase == sched::BlockPhase::kDone && push.pool_block_idx == num_routed_m_blocks && !push.pending;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    const auto loop_end = cycle();
     // All AIV1s retire MTE stores or URMA completions before core zero publishes done.
     if (core_idx == 0 && num_routed_m_blocks)
         comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent, num_routed_m_blocks - 1, kNumAICores);
+    if constexpr (kProfile) {
+        if (core_idx == 0) {
+            const auto drained = cycle();
+            const auto final_sources = pending_sources();
+            asc_store_dev(profile + 8, static_cast<uint64_t>(num_routed_m_blocks));
+            asc_store_dev(profile + 9, first_pull);
+            asc_store_dev(profile + 10, last_pull);
+            asc_store_dev(profile + 11, first_push);
+            asc_store_dev(profile + 12, last_push);
+            asc_store_dev(profile + 13, loop_end - loop_start);
+            asc_store_dev(profile + 14, drained - loop_end);
+            asc_store_dev(profile + 15, initial_sources);
+            asc_store_dev(profile + 16, half_sources);
+            asc_store_dev(profile + 17, final_sources);
+            asc_store_dev(profile + 18, pull_issue);
+            asc_store_dev(profile + 19, push_issue);
+            asc_store_dev(profile + 20, pull_busy);
+            asc_store_dev(profile + 21, output_missing);
+            asc_store_dev(profile + 22, cq_missing);
+            asc_store_dev(profile + 23, loops);
+        }
+    }
 }
 
 template <uint32_t CP>
 __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ uint64_t* table,
                                                  uint32_t layers, uint64_t step, float clamp,
                                                  __gm__ uint32_t* receipt, uint32_t merge_limit,
-                                                 uint32_t interleaved, __gm__ void* channels) {
+                                                 uint32_t interleaved, __gm__ void* channels, __gm__ uint64_t* profile) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
@@ -845,7 +943,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const uint32_t owner = sym.rank_idx - kAttention;
     if ASCEND_IS_AIC {
         if (core == 0)
-            claim<CP>(ctl, base, step, receipt, owner, layers, merge_limit, interleaved);
+            claim<CP>(ctl, base, step, receipt, owner, layers, merge_limit, interleaved, profile);
     }
     comm::wait_until([&]() __aicore__ {
         return asc_load_dev(&ctl->claim_step.value) == step;
@@ -860,14 +958,29 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const auto p = table + layer(tag) * 4;
     const layout::Weights weights{load_pair(p), load_pair(p + 2), {}, {}};
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kF<CP>, false>(buffer, count, sym.rank_idx, weights, core);
+        aic_gemm_pipeline<kF<CP>, false>(buffer, count, sym.rank_idx, weights, core, profile);
         return;
     }
     if (asc_get_sub_block_id() == 0) {
         const auto blocks = asc_load_dev(kF<CP>.routed_m_block_count.get_ptr(buffer));
+        const auto start = cycle();
         aiv0_weight_pipeline<kF<CP>, false>(buffer, count, blocks, weights, core);
+        if constexpr (kProfile) {
+            if (core == 0) {
+                asc_store_dev(profile + 24, cycle() - start);
+                uint64_t mask = 0;
+                for (uint32_t m = 0; m < member_count<CP>(selection); ++m)
+                    mask |= uint64_t{1} << (member_lane<CP>(selection, m) / kSlots);
+                asc_store_dev(profile + 25, mask);
+                asc_store_dev(profile + 26, static_cast<uint64_t>(count));
+                asc_store_dev(profile + 27, static_cast<uint64_t>(layer(tag)));
+                asc_store_dev(profile + 28, static_cast<uint64_t>(member_count<CP>(selection)));
+                for (uint32_t i = 29; i < kProfileWords; ++i)
+                    asc_store_dev(profile + i, uint64_t{0});
+            }
+        }
     } else {
-        aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, channels);
+        aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved, channels, profile);
         if (core == 0) {
             // Input reads and writes to all selected peers have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.

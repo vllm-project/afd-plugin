@@ -84,6 +84,47 @@ FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一�
 
 比较两份 `stats/claims.csv` 中相同 `mode` 和 `rows_per_A` 的 `mean_F_ms_per_claim`，结合 `stable` 检查波动。CP4、CP2 能跨卡交错，静态 CP1 作为单来源对照。`summary.csv` 还可观察 Send、Recv 和总卡时。原始 JSON 和 CSV 记录 `source_order`。历史归档按连续访问处理。不同顺序的异步结果须分别汇总，避免混算。此测试测量整个 FFN，无法单独给出链路带宽。
 
+## FFN 流水打点
+
+`AFD_DG_FFN_PROFILE` 支持 `0`（默认关闭）和 `1`。更新本版本后重新执行一次 `build_sweep.sh`，后续开关共用同一个 BS_BUILD。FFN 通过 JIT 选择独立内核，关闭时编译消除打点，开启时每次 F 提交另存 32 个 int64，原通信窗口及回执不变。支持 MTE 和 URMA Combine。正式吞吐用关闭打点的结果。
+
+固定每张 F 每次处理 24576 条路由，比较 CP1 的 16384 行、CP2 的 8192 行和 CP4 的 4096 行。另测每 A 512 行，对应端到端 MBT 32768、每请求 4096 行、两等分微批时后 20 层的单槽大小。
+
+```bash
+(
+    set -euo pipefail
+    export BS_BUILD=/path/from/build_sweep
+    export BS_MODES="ep4 cp1 cp2 cp4" AFD_DG_FFN_PROFILE=1
+    export AFD_DG_SOURCE_ORDER=interleaved AFD_DG_COMBINE_TRANSPORT=mte
+    dg=csrc/npu/deep_gemm
+    log=$(mktemp)
+    bash "$dg/sweep_bs.sh" --rows 512 4096 8192 16384 | tee "$log"
+    run=$(sed -n 's/^SWEEP_DONE //p' "$log")
+    python3 "$dg/sweep_report.py" "$run/raw.zip" --out "$run/stats"
+)
+```
+
+`raw.zip` 保留各 F 的原始记录，`stats/ffn_pipeline.csv` 按模式、行数和 F 分组，和外层 Event 统计排除同一批迟交样本。按 `mode` 和 `rows_per_A` 关联 `claims.csv`。分开汇总打点与未打点归档。历史归档视为关闭。另可在常规 4K 构建上执行 `AFD_DG_FFN_PROFILE=1 bash csrc/npu/deep_gemm/measure_ready.sh`，对照 CP4 连续执行和上游已完成两种情况。结果在 `ready_metrics.zip` 内，`mode` 为 continuous 或外部延迟 ticks。
+
+### 指标口径
+
+每张 F 每次有效领取为一个样本。记录第 0 个 AIC 和对应的 AIV0、AIV1。字段顺序见 [ffn_profile.py](ffn_profile.py)。时长来自 `asc_get_system_cycle()` 的同核差值，保留原始周期。各列默认取样本均值，P50/P95 为升序最近秩。不同核的时间会重叠，不可相加。轮询包含检查本身的成本，新增读时钟、检查和写记录也会扰动流水。
+
+| 字段 | 含义 |
+| --- | --- |
+| `width` / `sources` | 参与的物理槽数 / 去重后的 A 卡数。双槽同卡算一个来源 |
+| `claim_wait_cycles` / `setup_cycles` | 从开始寻找任务到发现首个就绪组 / 随后归并、建专家前缀和写回执的时间。整次空闲返回和关闭排除 |
+| `dispatch_wait_pct` | AIC 检查和等待激活就绪的累计周期除以 AIC 主循环累计周期 |
+| `linear1_wait_pct` / `ring_wait_pct` | 同一分母，分别为等第一轮计算后处理完成、等旧输出回写后复用环形缓冲区 |
+| `aic_cycles` / `join_cycles` / `weights_cycles` | AIC 主循环含上述等待、结束时核间同步、AIV0 权重流水跨度（含等待下游） |
+| `pull_issue_cycles` / `push_issue_cycles` | AIV1 累计拉取和回写代码段用时，含发指令和局部等待。URMA 回写含投递，CQ 轮询单列 |
+| `pull_begin/end`、`push_begin/end` 对应的 `_cycles` 列 | 相对 AIV1 循环起点的首次和末次发起区间边界。`overlap_window_cycles` 取两区间交集长度，含间隙，不能当作 DMA 同时忙碌的周期 |
+| `aiv_cycles` / `drain_cycles` / `push_tail_cycles` | AIV1 循环跨度、循环后等全部核回写完成、最后一次本核回写代码段结束至全核确认的总尾部 |
+| `mean_pull_ring_misses` / `mean_output_misses` / `mean_cq_misses` | 输入环未释放、Linear2 输出未到、URMA CQ 未到的检查次数，结合 `mean_polls` 看。检查失败时仍可推进其他工作 |
+| `other_start_pct` / `other_half_pct` / `other_end_pct` | 当前领取组之外的 A 卡有未领取槽的样本占比。分别在 AIV1 循环前、本核拉取过半 M 块、回写确认后采样，允许不同层。无 M 块时中点记零 |
+
+`new_other_half_pct` 是拉取过半时已有其他 A 卡就绪、且该卡在本次循环开始时没有待取任务的样本占比。单算子分阶段测试在 FFN 前已经提交全部输入。跨任务预取的机会要看端到端数据。计数器不直接测量链路带宽或 MTE 空闲率。
+
 ## 计时与校验
 
 1. 无内核打点。每个异步阶段使用主机 Store 等待所有上游卡的完成事件。先双 Send，再每个 F 连续执行两份所需的全部 FFN，最后双 Recv。各阶段分别延迟约 2 或 6 ms，外部 NPU Event 仅覆盖其后的算子。F 每个计时间隔含连续的 4/CP 次调用，按两份合计统计，并不假设领取顺序。同步版本也用相同延迟后连续两次调用，另保留完全无延迟的连续运行对照。

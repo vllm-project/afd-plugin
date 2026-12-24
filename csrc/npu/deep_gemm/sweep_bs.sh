@@ -16,7 +16,16 @@ echo "RUN_DIR=$run"
 echo "BS_BUILD=$root"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
 export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
-echo "AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
+export AFD_DG_FFN_PROFILE="${AFD_DG_FFN_PROFILE:-0}"
+case "$AFD_DG_FFN_PROFILE" in
+    0|1) ;;
+    *) echo 'AFD_DG_FFN_PROFILE must be 0 or 1' >&2; exit 2 ;;
+esac
+grep -q '^FFN_PROFILE_OK ' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for FFN pipeline support' >&2
+    exit 1
+}
+echo "AFD_DG_FFN_PROFILE=$AFD_DG_FFN_PROFILE AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
 case "$AFD_DG_COMBINE_TRANSPORT" in
     mte|urma) ;;
     *) echo "Expected mte or urma" >&2; exit 2 ;;

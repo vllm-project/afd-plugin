@@ -13,6 +13,7 @@ constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
 constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
 constexpr uint32_t kTicketWords = 5;
+constexpr uint32_t kProfileWords = 32;  // Separate int64 record, never part of the peer window.
 // VA035 CP1 reserves all eight sources even when a launch claims fewer.
 constexpr uint32_t kMergeCapacity = kMaxMbt ? kLanes : 1;
 template <uint32_t CP>

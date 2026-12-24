@@ -22,6 +22,7 @@ from .mega.async_mega import (
     COMBINE_TRANSPORTS,
     AsyncMegaBuffer,
     Ticket,
+    profile_enabled,
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
@@ -59,6 +60,11 @@ def precompile_async(
     return {
         name: Path(entry)
         for name, entry in _C._precompile_async(
-            __version__, _ROOT, arch, attn_ranks_per_dp, transport == "urma"
+            __version__,
+            _ROOT,
+            arch,
+            attn_ranks_per_dp,
+            transport == "urma",
+            profile_enabled(),
         ).items()
     }
