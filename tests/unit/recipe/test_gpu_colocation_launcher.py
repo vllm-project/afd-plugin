@@ -39,6 +39,8 @@ DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
 GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
+# The two-Attention, two-FFN recipes; GLM-5.3's 4A4F ones have their own test.
+M2N_2A2F_RECIPES = [r for r in M2N_RECIPES if r not in GLM_RECIPES]
 P2P_RECIPES = launcher_recipes(f"P2pNcclAFDConnector/*/{STAGE}/*.sh")
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 GLM_GRAPH = M2N / "glm_5_3" / STAGE / "4a4f_graph_dp4tp1.sh"
@@ -63,7 +65,7 @@ def test_recipe_sets_are_found() -> None:
     assert len(GLM_RECIPES) == 5
 
 
-@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_2A2F_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
     pod = commands(recipe)
     ffn, attention = pod["ffn.log"], pod["attn.log"]
