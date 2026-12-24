@@ -297,6 +297,26 @@ Export `HCCL_BUFFSIZE=4096` on every rank to match `hccl_buffer_size`.
 `cam_version` may be omitted (V1 is the default without a PD role). For the
 950 BF16 eager case, set `dynamicQuant=0` and keep the remaining fields.
 
+### V2 native FFN with prefill DBO
+
+For [V4.1 Flash on eight Ascend 950 devices](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md),
+set `attention_topology=mixed`, `num_attention_ranks=4`, `num_ffn_ranks=4`,
+`num_pa_dps=2` and `attn_ranks_per_dp=1`. PA owns logical ranks 0–1, DA
+owns ranks 2–3 and the shared FFN owns ranks 4–7. Physical device IDs
+depend on the links selected for KV transfer. Each Attention service uses
+DP2/TP1/PCP1. Both PA stages reuse the PA source window in order. The DA
+window count is negotiated independently.
+
+Enable `--enable-dbo` on the eager, text-only PA service with CPU-offloaded
+Engram, `dp_shared_memory=true` and `embedding_across_dp=false`. Disable
+prefix caching, speculative decoding and prompt embeddings. Keep DA and
+the native FFN outside DBO for this configuration. PA and DA use the same
+[V4.1 gate selection](../design/module/model_integration.md#deepseek-v41-ascend-boundary).
+Allow a separate DP-shared Engram allocation per service. Keep all four
+Attention devices visible for HIXL and pin the workers per service using
+the [mixed launcher](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/serve_mixed_attention.py).
+Check per-request KV reads on DA as well as the generated continuation.
+
 ### V2 split PA/DA/Shared-FFN launch configuration (4 PA + 4 DA + 8 F)
 
 The A5 V4.1 target-only Persistent recipe uses eight Attention ranks and
@@ -414,8 +434,9 @@ python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 `AFD_CAM_V2_ENABLE` compiles the CAM V2 owner and its bindings into
-`afd_plugin._C_ascend`; a build without it has no V2 provider. At runtime the
-provider library `libafd_async_opapi_v2.so` is resolved from
+`afd_plugin._C_ascend`. The workers load the built-in `CamV2Owner` for V2.
+Only the V1 registered-buffer transport needs Python `deep_ep.AFDBuffer`.
+At runtime the provider library `libafd_async_opapi_v2.so` is resolved from
 `AFD_CAM_V2_OPAPI_LIB_PATH` or from the vendor roots under
 `ASCEND_CUSTOM_OPP_PATH` and the plugin's
 `_cann_ops_custom_v2/vendors/afd-plugin-v2/op_api/lib/`; exactly one
@@ -475,7 +496,12 @@ CAM V2 PD transport registered path=pa role=pa rank=0 physical_device=0 network_
 CAM V2 PD transport registered path=da role=da rank=4 physical_device=4 network_layer=1
 ```
 
-`network_layer` must be 1. With `dispatch_dtype=mxfp8`, each owner also logs
+On a Layer 1 fabric, check for `network_layer=1`. On a single 950DT host
+that only reports a Layer 0 mesh, the compact role windows use direct
+UB_MEM mappings and log `network_layer=0`. The owner requires a distinct
+peer port for each opposite-role device in the same instance and plane.
+A missing port fails registration. The transport never falls back to IP.
+With `dispatch_dtype=mxfp8`, each owner also logs
 `CAM V2 MXFP8 owner rank=... path=... registered_bytes=...`, and shutdown
 logs `CAM V2 PD role owners released rank=...`. A V1 Mega deployment instead
 prints the `Async CAM layered GMM quant=... layers=...` banner described in

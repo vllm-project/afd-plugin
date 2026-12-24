@@ -18,9 +18,12 @@ STAGGER_DELAYS_MS = (65, 180, 380, 590)
 STAGGER_REPEATS = 2
 STAGGER_OUTPUT_TOKENS = 10
 SWITCH_LENGTHS = (128, 8192, 512, 16384, 1024, 4096, 2048, 32768)
+DEFAULT_LONG_PROMPT_TOKENS = 4096
 
 
-def freeze(model: Path) -> dict:
+def freeze(model: Path, long_prompt_tokens: int | None = None) -> dict:
+    if long_prompt_tokens is None:
+        long_prompt_tokens = DEFAULT_LONG_PROMPT_TOKENS
     tok = Tokenizer.from_file(str(model / "tokenizer.json"))
 
     def encode(text):
@@ -53,7 +56,7 @@ def freeze(model: Path) -> dict:
             + "\n"
         )
         for tag, n, key in (
-            ("long", 4096, "A"),
+            ("long", long_prompt_tokens, "A"),
             ("copy-a", 128, "A"),
             ("copy-b", 128, "B"),
             ("load", 5120 if dp == 0 else 1536, "A"),
@@ -66,6 +69,8 @@ def freeze(model: Path) -> dict:
             suffix = encode(tail)
             expected = encode(tail + records[key])
             assert expected[: len(suffix)] == suffix
+            if n < len(prefix) + len(suffix):
+                raise ValueError(f"{n} tokens cannot fit the records and instruction")
             filler = encode(" More background information follows." * n)
             prompt = prefix + filler[: n - len(prefix) - len(suffix)] + suffix
             assert len(prompt) == n
@@ -75,12 +80,28 @@ def freeze(model: Path) -> dict:
     return cases
 
 
+def _complete(url: str, dp: int, payload: dict) -> dict:
+    req = Request(
+        url.rstrip("/") + "/v1/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-data-parallel-rank": str(dp)},
+    )
+    try:
+        with urlopen(req, timeout=300) as resp:
+            return json.load(resp)
+    except HTTPError as exc:
+        raise RuntimeError(
+            f"{url} DP{dp} HTTP {exc.code}: {exc.read()[:512]!r}"
+        ) from exc
+
+
 def replay(
     url: str,
     model: str,
     inputs: dict,
     mode: str,
     *,
+    decode_url: str | None = None,
     delays_ms: tuple[int, ...] = STAGGER_DELAYS_MS,
     repeats: int = STAGGER_REPEATS,
 ) -> dict:
@@ -100,24 +121,38 @@ def replay(
         )
         if n > 1:
             payload["logprobs"] = 1
-        req = Request(
-            url + "/v1/completions",
-            data=json.dumps(payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "X-data-parallel-rank": str(case["dp"]),
-            },
-        )
         start = time.perf_counter()
         if submitted is not None:
             submitted.set_result(start)
-        try:
-            with urlopen(req, timeout=300) as resp:
-                result = json.load(resp)
-        except HTTPError as exc:
-            raise RuntimeError(
-                f"{name}: HTTP {exc.code}: {exc.read()[:512]!r}"
-            ) from exc
+        transfer = {}
+        if decode_url:
+            prefill = dict(
+                payload,
+                max_tokens=1,
+                min_tokens=1,
+                kv_transfer_params={
+                    "do_remote_decode": True,
+                    "do_remote_prefill": False,
+                },
+            )
+            prefill.pop("logprobs", None)
+            producer = _complete(url, case["dp"], prefill)
+            meta = producer.get("kv_transfer_params") or {}
+            blocks = meta.get("remote_block_ids") or []
+            if not meta.get("do_remote_prefill") or not any(blocks):
+                raise ValueError(f"{name} returned no transferable KV blocks")
+            transfer = dict(
+                pa_id=producer["id"],
+                pa_dp=case["dp"],
+                pa_engine=meta["remote_engine_id"],
+                pa_request_id=meta["remote_request_id"],
+                pa_blocks=sum(map(len, blocks)),
+                pa_seconds=time.perf_counter() - start,
+            )
+            # Mooncake truncates the V4.1 producer prompt. DA receives the
+            # original prompt and samples the first actual completion token.
+            payload["kv_transfer_params"] = meta
+        result = _complete(decode_url or url, case["dp"], payload)
         finish = time.perf_counter()
         choice = result["choices"][0]
         ids = choice["token_ids"]
@@ -133,6 +168,7 @@ def replay(
         gold = [] if length else case["expected"][:n]
         return dict(
             name=name,
+            **transfer,
             request_id=result["id"],
             finish_reason=choice["finish_reason"],
             start_s=start,
@@ -152,7 +188,7 @@ def replay(
         return send(f"dp{dp}-copy-a")
 
     gaps = []
-    results = []
+    results: list[dict] = []
     start = time.perf_counter()
     if mode == "stagger":
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -160,7 +196,7 @@ def replay(
                 for delay in delays_ms:
                     pairs = []
                     for dp in (0, 1):
-                        submitted = Future()
+                        submitted: Future[float] = Future()
                         b = pool.submit(send, f"dp{dp}-copy-b", submitted=submitted)
                         a = pool.submit(send_after_b, dp, submitted, delay)
                         pairs.append((b, a))
@@ -234,9 +270,18 @@ def _delays(value: str) -> tuple[int, ...]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", type=Path)
+    parser.add_argument(
+        "--long-prompt-tokens",
+        type=int,
+        help="Length of each long copy prompt when freezing inputs (default 4096)",
+    )
     parser.add_argument("--performance-only", action="store_true")
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--decode-url", help="Forward PA's Mooncake KV metadata to DA")
+    parser.add_argument(
+        "--decode-log", type=Path, help="Check each Mooncake read in DA's INFO log"
+    )
     parser.add_argument("--model", default="dsv41-flash")
     parser.add_argument(
         "--mode",
@@ -249,6 +294,10 @@ def main():
     parser.add_argument("--repeats", type=int, help="Number of stagger sweeps")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.decode_log and not args.decode_url:
+        parser.error("--decode-log requires --decode-url")
+    if args.long_prompt_tokens is not None and args.mode != "freeze":
+        parser.error("--long-prompt-tokens requires --mode freeze")
     if args.mode != "stagger" and (
         args.delays_ms is not None or args.repeats is not None
     ):
@@ -262,7 +311,8 @@ def main():
     if args.mode == "freeze":
         if not args.model_path:
             parser.error("freeze needs --model-path")
-        args.cases.write_text(json.dumps(freeze(args.model_path)) + "\n")
+        cases = freeze(args.model_path, args.long_prompt_tokens)
+        args.cases.write_text(json.dumps(cases) + "\n")
         return
     if not args.output:
         parser.error("replay needs --output")
@@ -272,15 +322,28 @@ def main():
         args.model,
         json.loads(data),
         args.mode,
+        decode_url=args.decode_url,
         delays_ms=args.delays_ms or STAGGER_DELAYS_MS,
         repeats=args.repeats or STAGGER_REPEATS,
     )
     result["performance_only"] = args.performance_only
     result["cases_sha256"] = hashlib.sha256(data).hexdigest()
+    if args.decode_log:
+        # A failed read may still produce HTTP 200 and a KV hit counter.
+        transfers = set()
+        with args.decode_log.open(errors="replace") as log:
+            for line in log:
+                _, marker, detail = line.partition("KV cache transfer for request ")
+                if marker and " took " in detail:
+                    transfers.add(detail.partition(" took ")[0])
+        requested = {row["pa_request_id"] for row in result["results"]}
+        result["kv_reads"] = len(transfers & requested)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print({k: v for k, v in result.items() if k != "results"})
     if len({r["request_id"] for r in result["results"]}) != result["requests"]:
         raise SystemExit("Duplicate request ID")
+    if args.decode_log and result["kv_reads"] != result["requests"]:
+        raise SystemExit("Each request needs a distinct successful Mooncake read")
     if any(
         len(r["ids"]) != (1 if args.mode == "switch" else len(r["expected"]))
         for r in result["results"]

@@ -89,6 +89,13 @@ scenarios and own no workload, threshold, evidence or cleanup requirements.
 DSV4's specialized deployment configuration remains model-local. Shared
 configuration does not generate a common scenario matrix across all models.
 
+The standalone [V4.1 PA replay](../../../tests/e2e/README.md#v41-flash-pa-dbo-with-a-shared-native-ffn)
+can pass a producer's KV metadata to a separate decode endpoint. This mode
+requires nonempty transferable blocks and validates the decoder's tokens
+against the frozen continuations. With `--decode-log`, the driver also
+matches successful Mooncake reads by producer request ID. CI case
+selection is unchanged.
+
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
 executes declared phases through the serializable Task interface and writes

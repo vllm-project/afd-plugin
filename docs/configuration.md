@@ -63,8 +63,11 @@ Each guide owns its extra fields, topology rules and launch examples:
 - [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#afd-configuration): synchronous NPU;
   `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
   (omit the legacy connector-local `compute_gate_on_attention` key).
-- [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
-  requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
+- [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration) requires
+  `async_dp=true` and `compute_gate_on_attention=true`. Use `dynamicQuant=1`
+  on A3 and `dynamicQuant=0` for Ascend 950 CAM V2. In a mixed placement,
+  `num_attention_ranks` counts PA and DA together. Set `num_pa_dps` to the
+  number of prefill replicas and pass `--enable-dbo` to the intended service.
 - [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.

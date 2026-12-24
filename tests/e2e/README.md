@@ -225,6 +225,19 @@ operators before running. For qualification runs, retain `git rev-parse HEAD`,
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
 
+## V4.1 Flash PA DBO with a shared native FFN
+
+The [manual CAM V2 recipe](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md)
+uses `models/deepseek_v41_flash/cam_v2_pa.py` to freeze prompts and check
+generated token IDs. Setting `--url` to PA and `--decode-url` to DA exercises
+the Mooncake KV handoff. The driver records PA's engine ID, number of
+transferable blocks and request ID, then evaluates DA's reply. Supply
+`--decode-log` with the DA INFO log to match a successful Mooncake read to
+each request. Check both PA workers' stage thread logs separately.
+For a server configured for 32K prefill, use `--long-prompt-tokens 32768`
+with `--mode freeze` in a separate cases file. The default remains 4096.
+The length option affects only the two long prompts in `copy` mode.
+
 ## DSV4 Flash async CAM on Ascend 950 (local, 8 NPUs)
 
 `afd-dsv4-flash-async-cam-dp2tp2-ep4` uses four Attention ranks (DP2/TP2)

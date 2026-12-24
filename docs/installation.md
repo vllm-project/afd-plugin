@@ -55,6 +55,36 @@ and the [worker preflight](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/
 
 ### Environment
 
+For DeepSeek V4.1 on Ascend 950, use the two Attention packages from
+the [pinned A5 image recipe](https://github.com/vllm-project/vllm-ascend/blob/7dcdb690caf879a17ab07382880d5773f5202e20/Dockerfile.a5.openEuler#L85-L91).
+When building your own image, install them from the Ascend wheel index
+used by that recipe. Set `SOC_VERSION` for the actual chip when building
+vLLM-Ascend from source. For example, `Ascend950DT` with NPU name
+`9572` uses `ascend950dt_9572`.
+
+```bash
+python -m pip install 'cannbotdsl===0.8.2' 'cannbot-arena-net-ops===0.3.0'
+```
+
+The packaged Attention operators load on the first forward. Check both
+the compute and metadata imports in the worker environment before loading
+the model. An older operator package can fail with a missing
+`cannbotdsl.package` even after the server reports ready.
+
+```bash
+python - <<'PY'
+from vllm_ascend.ops.packaged_attention import _get_dsl_ops
+
+for name in (
+    "quant_lightning_indexer",
+    "quant_sparse_lightning_indexer",
+    "mixed_quant_sparse_flash_mla",
+):
+    compute, metadata = _get_dsl_ops(name)
+    print(name, compute.__module__, metadata.__module__)
+PY
+```
+
 The recorded A3 environment uses the official Ubuntu 22.04 arm64 nightly
 from [vLLM-Ascend build 45558867839](https://github.com/vllm-project/vllm-ascend/actions/runs/45558867839).
 Pull the pinned manifest before installing AFD from the repository root.

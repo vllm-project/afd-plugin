@@ -10,6 +10,7 @@ source revision. See [installation](installation.md) for the pinned runtime stac
 | --- | --- |
 | DeepSeek V2 / V3 / V3.2 | CUDA P2P and synchronous Ascend paths; DeepEP M2N admits V2 only. Each role loads its required components. CUDA rejects speculative decoding and LoRA. |
 | DeepSeek V4 Flash | CUDA P2P or Ascend CAMP2P / Async CAM / Async Mega (A5); backend-specific limits are in the matrix below. CUDA rejects LoRA. |
+| DeepSeek V4.1 Flash | Experimental Ascend 950 CAM V2 prefill with native FFN, including [split PA and DA](../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md#split-pa-and-da-with-a-shared-ffn). See the hardware results and accuracy limits below. |
 | Qwen3 MoE | CUDA; P2P gates on FFN, DeepEP M2N gates on Attention. Rejects sequence-parallel MoE, EPLB, PP, speculative decoding, LoRA and NPU. |
 | Qwen3.5 / Qwen3.6 MoE | CUDA text-only with `--language-model-only`; evidence covers Qwen3.6-35B-A3B native DP4/TP1/EP4, synchronous AFD 2A1F eager/graph, and DeepEP M2N 2A2F eager/graph/Attention TP2 on the FFN Worker and the standalone FFN service. DeepEP M2N gates on Attention, which also runs the gated shared expert. GDN DBO, PP, async and multi-node execution are unsupported; NPU/multimodal are unsupported or unverified, quantization is unverified, and no performance claim is made. |
 
@@ -35,6 +36,74 @@ The Ascend 950 registered-buffer profile uses eager MRV2 on both roles, BF16
 dispatch with `dynamicQuant=0`, Attention DP2/TP2 and FFN EP4/TP1 with MXFP4
 experts. The [eight-device test](../tests/e2e/README.md#dsv4-flash-async-cam-on-ascend-950-local-8-npus)
 checks service readiness, concurrent answers and cleanup.
+
+The [V4.1 Flash split deployment](../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md#split-pa-and-da-with-a-shared-ffn)
+was tested on a single eight-device Ascend 950DT Layer 0 mesh with
+changes based on `a491ca95`, vLLM `62d4bc3c` and MooncakeHybridConnector.
+It uses CAM V2, PA DP2, DA DP2, native FFN EP4, MXFP8 dispatch and
+MXFP4 experts. Only the text-only eager PA service enables two-stage
+DBO. PA and DA each use TP1/PCP1 and DP-shared CPU Engram. Together they
+mapped 377.7 GiB of host tables. Persistent Mega FFN has separate rules.
+
+With the [128-row gate and mHC tiles](design/module/model_integration.md#deepseek-v41-ascend-boundary),
+the `official-55f597c` FP8 checkpoint ran with Ascend `7dcdb690`
+rebuilt using CANN 9.3.0, torch 2.10.0 and torch-npu 2.10.0.post7.
+PA used a 32,768-token step budget, up to ten requests per worker, a
+4,096-token per-request prefill cap and memory utilization 0.80.
+The DBO prefill threshold was eight tokens.
+
+Three cold starts with PA DBO and one without each completed 405
+unique KV reads, matched all 124 chat and retrieval replies including
+two batches of 20 concurrent 32K prompts, and released all eight workers.
+Frozen continuations matched 921/921 raw token IDs, 320/320 additional
+concurrent copy IDs and 512/512 chat-formatted IDs per run. Both PA
+workers reused two stage threads with DBO. Peak sampled PA HBM ranged
+from 92,202 to 93,224 MiB with DBO and reached 97,731 MiB without it,
+out of 98,304 MiB per card.
+
+A separate stress check after the third run sent one 15,360-token raw
+prompt repeatedly to each service without KV handoff. Two of 48 PA
+requests and one of 38 DA requests ended early. DA had DBO disabled.
+On an independent native DP8/EP8 deployment of the same weights and
+rebuilt stack, AFD and DBO were both disabled. The same prompt ended
+early in 6/128 attempts at concurrency eight. A chat-formatted prompt
+of the same length matched 48/48 times. These checks measure the first
+token. They do not isolate the underlying numerical difference.
+
+The torch 2.13.0 image with CANN 9.3.0.P031, Ascend Python `7dcdb690`
+and its bundled `1b11e4f57` extension gave 256/320 token matches for
+the additional short copies at ten sequences per PA worker. With
+eight sequences and the same 20 concurrent clients, two cold starts
+matched 320/320 short copy IDs and 124/124 chat and retrieval replies.
+The first passed the full suite. On the second, a separate 15,360-token
+raw copy request ended early. Direct requests to PA without a KV handoff
+reproduced this once in 48 attempts. The image is not qualified for
+exact raw continuation checks.
+
+Raising only the per-request cap to 32,768 with DBO enabled preserved
+all KV reads, chat and retrieval answers. A 5,120-token prompt ended
+early in the first of six 20-request batches, giving 920/921 raw token
+matches. Peak sampled PA HBM was 92,195 MiB.
+
+Earlier runs before fixed tiles used the same topology and vLLM revision.
+
+- With Ascend Python `7dcdb690`, the image's `1b11e4f57` extension,
+  CANN 9.3.0.P031 and torch 2.13.0, the 1017 FP8 checkpoint matched
+  34/40 short retrieval replies with PA DBO and 32/40 without it.
+  The `official-55f597c` checkpoint matched 40/40 with PA DBO. Both
+  checkpoints matched all long retrieval replies and 921 frozen tokens.
+  They have identical tokenizer and model configurations but different
+  weights. PA HBM peaked at 95,087 and 95,088 MiB with DBO at 0.85.
+- On the rebuilt stack with `official-55f597c`, two raw 128-token prompts
+  returned EOS both with and without PA DBO. At 0.85 PA HBM reached
+  97,495 MiB with DBO. At 0.80 a separate DBO run matched 140/140
+  long or mixed-length retrieval replies, with no allocator retries
+  or OOMs and a peak of 92,793 MiB. A control without PA DBO at 0.80
+  reached 98,295 of 98,304 MiB.
+
+These samples do not bound transient memory use. The checks cover the
+specified deployments and prompts. They do not establish general accuracy
+or bitwise equivalence across batch shapes.
 
 On A3, Async CAM supports DeepSeek-V4 with static EP, PP=PCP=DCP=1, Attention-local
 SP, and Attention `enable_shared_expert_dp=true` with EP and TP > 1.
