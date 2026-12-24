@@ -634,3 +634,26 @@ def test_platform_preserves_only_admitted_da_private_engram(
     Platform.check_and_update_config(config)
     assert config.engram_config.dp_shared_memory is expected
     assert config.parallel_config.enable_dbo
+
+
+@pytest.mark.parametrize(
+    "role, shared, admitted",
+    [("pa", True, False), ("da", True, False), ("da", False, True)],
+)
+def test_mixed_full_model_engram_admission(config, role, shared, admitted):
+    """Check both services with the same local DP and the full expert layout."""
+    config.parallel_config.data_parallel_size = 2
+    config.engram_config.dp_shared_memory = shared
+    config.model_config.hf_text_config.num_hidden_layers = 40
+    config.model_config.multimodal_config = None
+    afd = config.additional_config["afd"]
+    afd.update(num_attention_ranks=4, num_ffn_ranks=4)
+    afd["connector_extra_config"].update(
+        cam_version="v2",
+        cam_v2_pd_role=role,
+        attention_topology="mixed",
+        num_pa_dps=2,
+        attn_ranks_per_dp=1,
+        dispatch_dtype="bf16",
+    )
+    assert v41_dbo.allows_v41_dbo(config) is admitted

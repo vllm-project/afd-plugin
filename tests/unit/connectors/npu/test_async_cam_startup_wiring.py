@@ -2656,6 +2656,22 @@ def test_cam_v2_mixed_negotiates_actual_role_counts(
     assert session.da_rows == da_count * 512 * 6 + 32 * ((31 * (256 // ffn) + 31) // 32)
 
 
+@pytest.mark.parametrize(
+    "pa_dps, masks, first_ffn",
+    [(4, (0x0F, 0x0F), 4), (2, (0x03, 0xFC), 8)],
+)
+def test_cam_v2_binding_preserves_source_positions(
+    cam_v2_session, pa_dps, masks, first_ffn
+):
+    # Equal population counts cannot distinguish compacted DA indices from
+    # global indices. Check the actual masks exchanged by the two endpoints.
+    for role in ("da", "shared_ffn"):
+        session = cam_v2_session(n=8, role=role, tp=1, num_pa_dps=pa_dps)
+        assert session.allocation_signature("")[5:7] == masks
+        if role == "shared_ffn":
+            assert session.transport_rank == first_ffn
+
+
 @pytest.mark.parametrize("count", [0, -1, 4, 5, True, 1.5])
 def test_cam_v2_mixed_rejects_invalid_pa_dp_count(cam_v2_session, count):
     with pytest.raises(ValueError, match="num_pa_dps"):

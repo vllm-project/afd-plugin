@@ -12,7 +12,6 @@ pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
 from afd_plugin.model_executor.models.npu import v41_pa_state as state  # noqa: E402
-from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa  # noqa: E402
 
 
 @pytest.fixture
@@ -39,6 +38,36 @@ def test_suffix_uses_request_slots_and_keeps_short_or_cached_rows(replay):
         is_prefilling_np=np.array([True, True, True, False]),
     )
     assert replay.stage_replay_starts(batch).tolist() == [0, 0, 0, 0, 16]
+
+
+def test_dp_only_suffix_survives_a_split_and_slot_reuse(replay):
+    parent = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([4]),
+        is_prefilling_np=np.array([True]),
+        num_scheduled_tokens=np.array([8]),
+        seq_lens_np=np.array([20]),
+    )
+    replay.parent_starts = replay.stage_replay_starts(parent)
+    for end, width, expected in [(15, 3, 0), (20, 5, 4)]:
+        child = SimpleNamespace(
+            num_reqs=1,
+            idx_mapping_np=parent.idx_mapping_np,
+            is_dummy=False,
+            seq_lens_np=np.array([end]),
+            query_start_loc_np=np.array([0, width]),
+            num_tokens_after_padding=width,
+        )
+        replay.prepare(
+            SimpleNamespace(batch=child, pcp_context=None), state.CUDAGraphMode.NONE
+        )
+        assert replay.num_actual_tokens == expected
+        assert replay.empty_tail is (expected == 0)
+    # A new request can reuse the slot. Its decode must not inherit the suffix.
+    parent.is_prefilling_np[:] = False
+    parent.num_scheduled_tokens[:] = 1
+    parent.seq_lens_np[:] = 2
+    assert replay.stage_replay_starts(parent).tolist() == [0] * 5
 
 
 @pytest.mark.parametrize(
@@ -72,6 +101,8 @@ def test_only_a_globally_empty_pcp_tail_can_skip(
 
 @pytest.fixture
 def prepared_stages(monkeypatch):
+    from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa
+
     # Four rows per stage. Rank 0 owns 0,3 and rank 1 owns 1,2.
     def split(*_):
         return SimpleNamespace(
@@ -145,6 +176,8 @@ def prepared_stages(monkeypatch):
 def test_empty_stage_writes_kv_and_hands_off_each_remaining_layer(
     prepared_stages, monkeypatch
 ):
+    from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa
+
     (first, second), _, actions = prepared_stages
     monkeypatch.setattr(
         pa, "dbo_maybe_run_recv_hook", lambda: actions.append("receive")

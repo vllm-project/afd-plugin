@@ -13,7 +13,7 @@ from tests.unit.fakes.async_ffn import load_host_module
 
 
 @pytest.fixture
-def cam_v2_attention(monkeypatch):
+def cam_v2_attention(monkeypatch, request):
     torch = pytest.importorskip("torch")
     from tests.unit.fakes.dp_metadata import DPMetadata
 
@@ -35,15 +35,25 @@ def cam_v2_attention(monkeypatch):
     runtime = load_host_module(
         monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session"
     )
+    role, windows, quantum, capacity = getattr(request, "param", ("pa", 1, 32768, 512))
     topology = SimpleNamespace(
-        world_rank=0,
+        world_rank=int(role == "da"),
         world_size=4,
         attn_size=2,
         ffn_size=2,
         expert_per_rank=128,
     )
     session = runtime.CamV2A5PDSession(
-        None, topology, 4096, 6, 512, 1, pd_role="pa", dispatch_dtype="bf16"
+        None,
+        topology,
+        4096,
+        6,
+        capacity,
+        1,
+        pd_role=role,
+        da_window_count=windows,
+        pa_comm_round_tokens=quantum,
+        dispatch_dtype="bf16",
     )
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(
@@ -81,7 +91,12 @@ def cam_v2_attention(monkeypatch):
         afd_async_combine_recv_arch35_v2=lambda *args: (x, None),
     )
     session.owner = SimpleNamespace(last_error=lambda: 7)
-    session._owners["pa"] = session.owner
+    session._owners[role] = session.owner
+    if role == "da":
+        session._da_arenas = tuple(
+            {name: torch.empty_like(value) for name, value in session.arena.items()}
+            for _ in range(windows)
+        )
     return session, context, x, routes, weights
 
 
@@ -181,3 +196,76 @@ def test_cam_v2_failed_forward_cannot_reuse_submitted_window(cam_v2_attention):
         session.dispatch(context, x, routes, weights, 1)
     with pytest.raises(RuntimeError, match="device status 7"):
         session.prepare_close(initialized=True)
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("pa", 1, 4096, 10000)], indirect=True
+)
+def test_round_dispatch_reserves_full_generation_span(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+    publications = []
+    returns = []
+
+    def send(*args):
+        publications.append((args[11], args[12], args[14]))
+
+    def receive(*args):
+        returns.append((args[7], args[9], args[10]))
+        return x.expand(args[7], -1), None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        for rows in (10000, 0):
+            session.dispatch(
+                context,
+                x.expand(rows, -1),
+                routes.expand(rows, -1),
+                weights.expand(rows, -1),
+                rows,
+            )
+            assert session.combine(0, context).shape == (rows, 4096)
+    # The device can consume three rounds, but the next publication reserves
+    # the full eight-generation interval even for an empty batch.
+    assert publications == returns == [(10000, 1, 4096), (0, 9, 4096)]
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("da", 2, 32768, 512)], indirect=True
+)
+def test_window_returns_match_original_generation_and_context(cam_v2_attention):
+    session, first, x, routes, weights = cam_v2_attention
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    stale = SimpleNamespace(metadata=first.metadata)
+    publications = []
+    returns = []
+
+    def send(*args):
+        publications.append((args[4].data_ptr(), args[12]))
+
+    def receive(*args):
+        returns.append((args[1].data_ptr(), args[9]))
+        return x, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(first, x, routes, weights, 1)
+        session.dispatch(second, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            session.dispatch(stale, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="matching source batch"):
+            session.combine(0, stale)
+        assert session.combine(0, first).equal(x)
+        assert session.combine(1, second).equal(x)
+        session.dispatch(stale, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="matching source batch"):
+            session.combine(0, first)
+        assert session.combine(0, stale).equal(x)
+    assert returns == publications
+    assert [generation for _, generation in publications] == [1, 2, 3]
+    assert publications[0][0] == publications[2][0] != publications[1][0]
