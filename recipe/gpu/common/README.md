@@ -89,7 +89,7 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `ATTN_TP` / `FFN_TP` | recipe | TP size of the Attention / FFN role. |
 | `CUDAGRAPH_CAPTURE_SIZES` | recipe | Ascending decode graph sizes (graph recipes). |
 | `AFD_CONNECTOR` | recipe | Connector class, for example `P2pNcclAFDConnector` to run an M2N recipe on NCCL P2P. |
-| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
+| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
 | `VLLM_ARGS` | empty | Extra engine flags for both roles. |
 | `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |
@@ -121,9 +121,9 @@ VLLM_ARGS="--max-num-seqs 512" ATTN_ARGS="--no-enable-prefix-caching" \
 the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`, one
 `torchrun` node per pod with FFN GPUs). `FFN_LAUNCH=worker` starts
-`vllm serve`, the default for other connectors. The service runs BF16
-checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
-another connector or `FFN_TP` other than 1 stops with an error.
+`vllm serve`, the default for other connectors. The service runs FFN TP 1
+only, so `faas` with another connector or `FFN_TP` other than 1 stops with an
+error.
 
 The service takes the same engine flags as `vllm serve`, except Attention's
 request shaping: it plans every step and graph capture from Attention's

@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
@@ -14,7 +12,7 @@ from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 def _settings(**overrides):
     return GPUFFNConfig(
         **{
-            "model": Path("/model"),
+            "model": "/model",
             "ffn_ranks": 2,
             "rank": 1,
             **overrides,

@@ -12,7 +12,7 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights, or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend humming` or `marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, DeepSeek-V4-Flash's MXFP4 experts on Marlin (`--moe-backend marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend humming` or `marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
@@ -32,11 +32,13 @@ Routing, shared experts and dense layers run on Attention.
 | `Qwen3MoeForCausalLM` (every layer MoE, no shared experts) | `AFDQwen3MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only: gate and routed experts |
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
+| `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
 | `GlmMoeDsaForCausalLM` (GLM-5.x, service only; not GPU-validated on the service) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
-Qwen3.5/3.6 F holds the gate and shared expert of vLLM's native block but never
-runs them (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
+Qwen3.5/3.6 and DeepSeek-V4 F hold the gate and shared experts of vLLM's
+native block but never run them (about 0.27 GiB per rank for
+Qwen3.6-35B-A3B).
 
 ## Architecture
 
@@ -64,10 +66,13 @@ and 0.78 GiB per rank for DeepSeek-V2-Lite).
 
 ## Launch
 
-Keep the Attention half of an existing recipe under
-`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` or `deepseek_v2_lite/`
-unchanged and replace only the FFN half. Example: 2A2F, graph and DBO on one
-node, Attention on GPUs 0 and 1, F on GPUs 2 and 3:
+The [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md)
+start F this way by default (`FFN_LAUNCH=faas`); the launcher's
+[FFN launch](../../recipe/gpu/common/README.md#ffn-launch) section maps their
+`vllm serve` FFN flags to the service. By hand, start Attention's `vllm serve`
+with `--shutdown-timeout 10` as the recipes do (see [Shutdown](#shutdown)),
+and F as below. Example: 2A2F, graph and DBO on one node, Attention on GPUs 0
+and 1, F on GPUs 2 and 3:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -80,7 +85,7 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL_PATH" \
   --max-cudagraph-capture-size 64 \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[8,16,32,64]}' \
   --enable-dbo --dbo-decode-token-threshold 2 --dbo-prefill-token-threshold 8 \
-  --host 127.0.0.1 --port 18000 &
+  --shutdown-timeout 10 --host 127.0.0.1 --port 18000 &
 
 CUDA_VISIBLE_DEVICES=2,3 torchrun --nproc-per-node=2 \
   --master-addr=127.0.0.1 --master-port=29500 \
@@ -115,6 +120,8 @@ Engine options use vLLM's native engine CLI, as for the
 and connector options go in `--additional-config`, exactly as a `vllm serve`
 FFN would pass them. The executor defaults to `external_launcher`, and the GPU
 backend also defaults `--skip-tokenizer-init` and `--enable-ep-weight-filter`.
+The model is a local checkpoint or a Hugging Face model ID, which vLLM
+downloads as for `vllm serve`; a missing absolute path is a usage error.
 
 | Option | Meaning |
 | --- | --- |
@@ -189,9 +196,15 @@ release only when Attention also shuts down (within the DeepEP GPU timeout,
 3. stop Attention right away;
 4. F exits 0 with `resources_released=true` in its status.
 
+Step 3 needs Attention started with a shutdown timeout, such as the recipes'
+`--shutdown-timeout 10`, so its workers can release the lanes with F. With
+vLLM's default of 0, stopping Attention kills its workers at once. F, already
+releasing after its stop (step 2), then loses its peers in the lane release
+and reports `failed` with `resources_released=false`.
+
 A step that is in flight when the stop arrives completes first; it needs
-Attention to finish the same step. If Attention dies or stops without F,
-F's pending control receive cannot complete: once
+Attention to finish the same step. If Attention dies or stops before F gets a
+stop, F is still waiting in its control receive, which cannot complete: once
 `afd_process_group_timeout_s` passes, PyTorch's NCCL watchdog aborts the F
 ranks (SIGABRT, so no status file is written) and `torchrun` exits non-zero.
 A failure F detects itself (for example a DeepEP timeout in a step) reports
