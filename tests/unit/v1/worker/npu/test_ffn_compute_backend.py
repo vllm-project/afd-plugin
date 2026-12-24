@@ -14,11 +14,12 @@ def test_stage_bank_transfers_only_after_last_layer(monkeypatch, tmp_path, fail)
     from afd_plugin.v1.worker.npu.ffn_compute_backend import _stage_persistent_bank
 
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
-    bank = namedtuple("Bank", "group_keys hidden intermediate w13 s13 w2 s2")
+    Bank = namedtuple("Bank", "group_keys hidden intermediate w13 s13 w2 s2")
     owners, bundles = {}, {}
     for layer in (7, 2):
-        values = [torch.full((2, 3), 10 * layer + i, dtype=torch.uint8)
-                  for i in range(4)]
+        values = [
+            torch.full((2, 3), 10 * layer + i, dtype=torch.uint8) for i in range(4)
+        ]
         a, b, c, d = values
         bundles[layer] = SimpleNamespace(
             w13=a, w13_scale=b, w2=c, w2_scale=d, num_local_experts=2
@@ -37,16 +38,19 @@ def test_stage_bank_transfers_only_after_last_layer(monkeypatch, tmp_path, fail)
         a, c = matrices[layer]
         b, d = scales[layer]
         keys = tuple((layer, rank_idx * 2 + i) for i in range(2))
-        return bank(keys, 128, 64, a, b, c, d)
+        return Bank(keys, 128, 64, a, b, c, d)
 
     def stage():
-        return _stage_persistent_bank(model, bundles, pack, None, 3, torch.device("cpu"))
+        return _stage_persistent_bank(
+            model, bundles, pack, None, 3, torch.device("cpu")
+        )
 
     if fail:
         with pytest.raises(ValueError, match="bad second layer"):
             stage()
-        assert all(owners[i].experts.routed_experts.w2_weight is bundles[i].w2
-                   for i in (7, 2))
+        assert all(
+            owners[i].experts.routed_experts.w2_weight is bundles[i].w2 for i in (7, 2)
+        )
         return
     result = stage()
     assert result.group_keys == ((7, 6), (7, 7), (2, 6), (2, 7))

@@ -33,6 +33,7 @@ def test_sparse_handoff_isolated_across_interleaved_stages(stage, monkeypatch):
     attn.shared_state = original
     assert attn.shared_state is original
     attn._stage_states = states
+    index: int
     monkeypatch.setattr(stage, "dbo_current_ubatch_id", lambda: index)
     fields = ("candidates", "topk_indices", "candidate_lengths", "topk_lengths")
     for index in (0, 1):
@@ -99,10 +100,17 @@ def test_native_swa_builder_consumes_each_stages_rope(stage, monkeypatch):
     assert requests[1].sin.tolist() == [12, 13]
 
 
-@pytest.mark.parametrize("spans", [
-    [(0, 0), (0, 5)], [(0, 2), (1, 5)], [(0, 2), (3, 5)],
-    [(0, 2), (2, 4)], [(0, 2), (2, 6)], [(0, 5)],
-])
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [(0, 0), (0, 5)],
+        [(0, 2), (1, 5)],
+        [(0, 2), (3, 5)],
+        [(0, 2), (2, 4)],
+        [(0, 2), (2, 6)],
+        [(0, 5)],
+    ],
+)
 def test_invalid_engram_partition_stops_before_lookup(stage, spans):
     slices = [SimpleNamespace(token_slice=slice(*span)) for span in spans]
     with pytest.raises(ValueError):
@@ -131,7 +139,10 @@ def test_shared_lookup_keeps_per_layer_events_and_slices_only_rows(stage):
         assert child["engram_pending"] is ready
         assert child["engram_mask"].tolist() == list(range(5))[part.token_slice]
         for layer, rows in parent["engram_lookups"].items():
-            assert child["engram_lookups"][layer].data_ptr() == rows[part.token_slice].data_ptr()
+            assert (
+                child["engram_lookups"][layer].data_ptr()
+                == rows[part.token_slice].data_ptr()
+            )
     parent["engram_lookups"][14] = torch.zeros(4, 2)
     with pytest.raises(RuntimeError, match="extent"):
         stage.engram_stage_views(parent, slices)

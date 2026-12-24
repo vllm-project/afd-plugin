@@ -2965,7 +2965,9 @@ def test_mixed_persistent_window_negotiation(modules, pa_dbo, da_dbo):
     owners = startup_world(4, 4, store)
     for owner in owners[4:]:
         owner.plan = FFNGraphPlan(
-            signature="mega_ffn", layer_ids=tuple(range(40)), requires_service_start=True
+            signature="mega_ffn",
+            layer_ids=tuple(range(40)),
+            requires_service_start=True,
         )
     peers = []
     for rank, role in enumerate(("pa", "pa", "da", "da") + ("shared_ffn",) * 4):
@@ -2981,8 +2983,11 @@ def test_mixed_persistent_window_negotiation(modules, pa_dbo, da_dbo):
             num_ubatches=2 if enabled else 1, use_ubatching=enabled
         )
         peer.extra_info = type(peer.extra_info)(
-            cam_v2_pd_role=role, attention_topology="mixed", num_pa_dps=2,
-            attn_ranks_per_dp=1, dispatch_dtype="bf16",
+            cam_v2_pd_role=role,
+            attention_topology="mixed",
+            num_pa_dps=2,
+            attn_ranks_per_dp=1,
+            dispatch_dtype="bf16",
         )
         peers.append(peer)
     with ThreadPoolExecutor(max_workers=8) as pool:

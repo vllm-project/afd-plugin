@@ -36,9 +36,11 @@ _DRAIN_CHECK_SECONDS = 0.01
 
 
 def is_v41_attention(config: VllmConfig | None) -> bool:
-    if config is None or getattr(
-        getattr(config, "model_config", None), "architecture", None
-    ) not in _V41_ARCHITECTURES:
+    if (
+        config is None
+        or getattr(getattr(config, "model_config", None), "architecture", None)
+        not in _V41_ARCHITECTURES
+    ):
         return False
     afd = parse_optional_afd_config(config, validate=False)
     return (
@@ -104,8 +106,10 @@ def uses_v41_local_replay(config: VllmConfig) -> bool:
         and cam_dynamic_quant(afd.connector_extra_config) == 0
         and (
             uses_shared_engram(config)
-            or (afd.ffn_compute_backend == "native"
-                and config.parallel_config.data_parallel_size == 1)
+            or (
+                afd.ffn_compute_backend == "native"
+                and config.parallel_config.data_parallel_size == 1
+            )
         )
     )
 
@@ -143,8 +147,10 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
         or not afd.compute_gate_on_attention
         or ranks != parallel.data_parallel_size * parallel.prefill_context_parallel_size
         or (placement is None and parallel.prefill_context_parallel_size != 1)
-        or (afd.ffn_compute_backend == "mega_ffn"
-            and afd.mega_ffn_execution_mode != "persistent")
+        or (
+            afd.ffn_compute_backend == "mega_ffn"
+            and afd.mega_ffn_execution_mode != "persistent"
+        )
     ):
         return "incompatible local Attention ranks, gating or FFN execution mode"
     if error := _engram_error(config, afd, version):
@@ -159,7 +165,8 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
         and getattr(spec, "method", None) == "dspark"
         and getattr(spec, "enforce_eager", False)
         and getattr(spec, "draft_model_config", None) is not None
-        and config.model_config.hf_text_config.model_type in ("deepseek_v41", "deepseek_v41_text")
+        and config.model_config.hf_text_config.model_type
+        in ("deepseek_v41", "deepseek_v41_text")
         and (parallel.data_parallel_size == 1 or not config.engram_config.cpu_offload)
     ):
         return "unsupported speculative layout for V4.1 microbatches"
@@ -174,8 +181,10 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
     if not parallel.enable_dbo or parallel.num_ubatches != _UBATCHES:
         return "requires two DBO stages"
     if not (
-        parallel.tensor_parallel_size == parallel.pipeline_parallel_size
-        == parallel.decode_context_parallel_size == 1
+        parallel.tensor_parallel_size
+        == parallel.pipeline_parallel_size
+        == parallel.decode_context_parallel_size
+        == 1
     ):
         return "requires TP1, PP1 and DCP1"
     model = config.model_config
@@ -185,7 +194,9 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
         or model.is_encoder_decoder
         or model.enable_prompt_embeds
         or (mm is None and model.supports_multimodal_inputs)
-        or (mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds))
+        or (
+            mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
+        )
         or config.cache_config.enable_prefix_caching
     ):
         return "requires text-only eager execution without prefix caching"

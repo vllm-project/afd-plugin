@@ -69,9 +69,7 @@ def validate_engram_slices(slices, padded: int) -> None:
             raise ValueError("Expected contiguous nonempty V4.1 token slices")
         start = span.stop
     if len(slices) != 2 or start != padded:
-        raise ValueError(
-            "Expected complete two-way partition of padded Engram rows"
-        )
+        raise ValueError("Expected complete two-way partition of padded Engram rows")
 
 
 def engram_stage_views(parent: dict[str, Any], slices) -> tuple[dict[str, Any], ...]:
@@ -88,9 +86,7 @@ def engram_stage_views(parent: dict[str, Any], slices) -> tuple[dict[str, Any], 
     return tuple(
         dict(
             parent,
-            engram_lookups={
-                layer: t[stage.token_slice] for layer, t in rows.items()
-            },
+            engram_lookups={layer: t[stage.token_slice] for layer, t in rows.items()},
             engram_mask=mask[stage.token_slice],
         )
         for stage in slices

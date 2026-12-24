@@ -18,8 +18,8 @@ internals and the runner holds no per-backend branches.
 from __future__ import annotations
 
 import tempfile
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
 import torch
@@ -221,15 +221,21 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
         fcntl.flock(lock, fcntl.LOCK_EX)
         keys = []
         offset = 0
-        host = []
+        host: list[torch.Tensor] = []
         for layer, b in bundles.items():
-            part = pack(args, {layer: (b.w13, b.w2)}, rank_idx=rank,
-                        scales={layer: (b.w13_scale, b.w2_scale)})
+            part = pack(
+                args,
+                {layer: (b.w13, b.w2)},
+                rank_idx=rank,
+                scales={layer: (b.w13_scale, b.w2_scale)},
+            )
             if not host:
                 bank_type = type(part)
                 geometry = part.hidden, part.intermediate
-                host = [torch.empty((total, *t.shape[1:]), dtype=t.dtype, device="cpu")
-                        for t in part[3:]]
+                host = [
+                    torch.empty((total, *t.shape[1:]), dtype=t.dtype, device="cpu")
+                    for t in part[3:]
+                ]
             keys.extend(part.group_keys)
             end = offset + b.num_local_experts
             for dst, src in zip(host, part[3:], strict=True):
@@ -432,18 +438,30 @@ class MegaFFNServiceBackend:
             local_experts,
             self.device,
         )
-        if (self._persistent_pd and first.quant_format == "MXFP4_E8M0"
-                and self.device.type == "npu"
-                and sum(t.nbytes for b in bundles.values() for t in
-                        (b.w13, b.w2, b.w13_scale, b.w2_scale))
-                > torch.npu.mem_get_info(self.device)[0]):
+        if (
+            self._persistent_pd
+            and first.quant_format == "MXFP4_E8M0"
+            and self.device.type == "npu"
+            and sum(
+                cast(torch.Tensor, t).nbytes
+                for b in bundles.values()
+                for t in (b.w13, b.w2, b.w13_scale, b.w2_scale)
+            )
+            > torch.npu.mem_get_info(self.device)[0]
+        ):
             del bundle
             weights = _stage_persistent_bank(
-                model, bundles, build_service_weights, pack_args,
-                connector.topology.role_rank, self.device,
+                model,
+                bundles,
+                build_service_weights,
+                pack_args,
+                connector.topology.role_rank,
+                self.device,
             )
         else:
-            matrices = {layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()}
+            matrices = {
+                layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()
+            }
             scale_map = {
                 layer: (bundle.w13_scale, bundle.w2_scale)
                 for layer, bundle in bundles.items()

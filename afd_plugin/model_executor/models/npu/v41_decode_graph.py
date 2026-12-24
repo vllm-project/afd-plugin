@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram, is_v41_attention
+from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention, uses_private_engram
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45,7 +45,8 @@ def enable_decode_graphs(config: VllmConfig) -> bool:
         or not uses_private_engram(config)
         or config.parallel_config.num_ubatches != _CHILDREN
         or config.additional_config["afd"].get("ffn_compute_backend") != "mega_ffn"
-        or config.additional_config["afd"].get("mega_ffn_execution_mode") != "persistent"
+        or config.additional_config["afd"].get("mega_ffn_execution_mode")
+        != "persistent"
     ):
         reason = "requires V4.1 eager MRV2 DBO with Async CAM and persistent MegaFFN"
     elif (

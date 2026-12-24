@@ -458,7 +458,9 @@ def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_async_cam_retirement_is_independent_of_dbo(config, async_llm, monkeypatch, enabled):
+def test_async_cam_retirement_is_independent_of_dbo(
+    config, async_llm, monkeypatch, enabled
+):
     monkeypatch.delenv("P2_V41_DBO")
     config.parallel_config.enable_dbo = enabled
     v41_dbo.install_shutdown(config)
@@ -467,7 +469,9 @@ def test_async_cam_retirement_is_independent_of_dbo(config, async_llm, monkeypat
     assert client.events == ["cancel", 30]
 
 
-@pytest.mark.parametrize("other_service", ["no_plugin", "other_connector", "other_model"])
+@pytest.mark.parametrize(
+    "other_service", ["no_plugin", "other_connector", "other_model"]
+)
 def test_mixed_clients_keep_native_shutdown_for_other_services(
     config, async_llm, other_service
 ):
@@ -635,9 +639,7 @@ def test_platform_preserves_explicit_private_engram(
     assert config.parallel_config.enable_dbo
 
 
-@pytest.mark.parametrize(
-    "role", ["pa", "da"]
-)
+@pytest.mark.parametrize("role", ["pa", "da"])
 @pytest.mark.parametrize("shared", [False, True])
 def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
     """Check both services with the same local DP and the full expert layout."""
@@ -659,10 +661,14 @@ def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
         monkeypatch.delenv("P2_V41_DBO")
     assert v41_dbo.v41_ubatch_error(config) is None
     assert v41_dbo.uses_v41_local_replay(config) is shared
-    validate_npu_model_runner_v2_config(config, expected_role="attention", device_type="npu")
+    validate_npu_model_runner_v2_config(
+        config, expected_role="attention", device_type="npu"
+    )
     config.parallel_config.num_ubatches = 3
     with pytest.raises(RuntimeError, match="exactly two"):
-        validate_npu_model_runner_v2_config(config, expected_role="attention", device_type="npu")
+        validate_npu_model_runner_v2_config(
+            config, expected_role="attention", device_type="npu"
+        )
 
 
 @pytest.mark.parametrize("role", ["pa", "da"])
@@ -680,10 +686,15 @@ def test_shared_engram_revalidation_uses_native_single_batch(config, role, monke
     calls = []
 
     class Config:
-        def _afd_original_engram(child):
-            calls.append((child.parallel_config.enable_dbo, child.parallel_config.ubatch_size))
-            assert child.engram_config.dp_shared_memory
-            assert child.parallel_config.data_parallel_size == 2
+        parallel_config: SimpleNamespace
+        engram_config: SimpleNamespace
+
+        def _afd_original_engram(self):
+            calls.append(
+                (self.parallel_config.enable_dbo, self.parallel_config.ubatch_size)
+            )
+            assert self.engram_config.dp_shared_memory
+            assert self.parallel_config.data_parallel_size == 2
 
     monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(VllmConfig=Config))
     monkeypatch.setitem(sys.modules, "vllm.config.vllm", SimpleNamespace(logger=None))

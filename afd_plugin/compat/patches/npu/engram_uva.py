@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scoped registration of large V4.1 host tables on Ascend 7dcdb690."""
 
 import ctypes
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from multiprocessing import shared_memory
 from unittest.mock import patch
 
@@ -196,7 +197,9 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         self._owns_name = False
         # ### PATCH START: group setup itself may fail after a local registration.
         try:
-            self._attach(shape, dtype, device, buffer_name, module, size, rows, row_elements)
+            self._attach(
+                shape, dtype, device, buffer_name, module, size, rows, row_elements
+            )
         except BaseException as initialization_error:
             try:
                 self.close()
@@ -207,7 +210,9 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
             raise
         # ### PATCH END
 
-    def _attach(self, shape, dtype, device, buffer_name, module, size, rows, row_elements):
+    def _attach(
+        self, shape, dtype, device, buffer_name, module, size, rows, row_elements
+    ):
         group = self.group
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
@@ -269,14 +274,14 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         # clears it. Existing mappings remain valid until each rank closes them.
         self._unlink_owned_name()
         if failures:
-            raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
+            raise RuntimeError(
+                f"Engram shared-memory initialization failed: {failures}"
+            )
 
     def _unlink_owned_name(self) -> None:
         if self._owns_name:
-            try:
+            with suppress(FileNotFoundError):
                 self.shm.unlink()
-            except FileNotFoundError:
-                pass
             self._owns_name = False
 
     def close(self) -> None:

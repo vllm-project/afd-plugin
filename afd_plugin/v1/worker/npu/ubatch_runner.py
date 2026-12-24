@@ -462,7 +462,7 @@ class NPUUBatchRunner(UBatchRunner):
                 capture_graph = None
                 stack.close()
 
-        self._pending_finish = finish
+        self._pending_finish: Callable[[], Any] | None = finish
         return finish
         # ### PATCH END: NPU scopes also cover parked capture threads.
 

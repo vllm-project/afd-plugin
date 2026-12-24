@@ -51,6 +51,7 @@ class Library:
         return 0
 
     def aclrtFreeHost(self, ptr):  # noqa: N802 - CANN ABI
+        assert self.storage is not None
         assert not self.live and ptr.value == ctypes.addressof(self.storage)
         self.freed += 1
         return 0
@@ -132,7 +133,9 @@ def test_shared_mapping_releases_each_chunk_and_restores_factories(uva, monkeypa
     assert not lib.live and lib.freed == 0
 
 
-@pytest.mark.parametrize("fault", ["broadcast", "gather", "barrier", "peer", "lookup", "unreg"])
+@pytest.mark.parametrize(
+    "fault", ["broadcast", "gather", "barrier", "peer", "lookup", "unreg"]
+)
 def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault):
     import torch
 
@@ -170,7 +173,9 @@ def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault)
     )
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
     with pytest.raises(RuntimeError, match="failed") as exc:
-        uva.AFDSharedUvaBuffer((9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module())
+        uva.AFDSharedUvaBuffer(
+            (9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module()
+        )
     if fault == "unreg":
         assert len(lib.live) == 2
         owner = exc.value.host_buffer
@@ -205,7 +210,9 @@ def test_shared_reader_can_outlive_the_owner(uva, monkeypatch):
         ),
     )
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
-    owner = uva.AFDSharedUvaBuffer((9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module())
+    owner = uva.AFDSharedUvaBuffer(
+        (9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module()
+    )
     try:
         owner.tensor.fill_(17)
         owner.close()

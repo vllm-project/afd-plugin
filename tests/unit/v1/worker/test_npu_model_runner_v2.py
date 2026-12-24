@@ -81,7 +81,10 @@ def _runner(*, async_dp=False, pd_role=None):
         afd["ffn_compute_backend"] = "mega_ffn"
         afd["mega_ffn_execution_mode"] = "persistent"
         afd["connector_extra_config"].update(
-            cam_version="v2", attention_topology="mixed", cam_v2_pd_role=pd_role, num_pa_dps=2
+            cam_version="v2",
+            attention_topology="mixed",
+            cam_v2_pd_role=pd_role,
+            num_pa_dps=2,
         )
     return runner
 
@@ -947,11 +950,13 @@ def test_async_child_metadata_factory_restores_after_failure():
 
 def test_hybrid_receiver_drains_before_unregister(monkeypatch):
     runner = _runner(async_dp=True, pd_role="da")
-    calls = []
+    calls: list[str | tuple[str, bool]] = []
     engine = object()
     receiver = SimpleNamespace(
         request_queue=SimpleNamespace(join=lambda: calls.append("join")),
-        executor=SimpleNamespace(shutdown=lambda wait: calls.append(("shutdown", wait))),
+        executor=SimpleNamespace(
+            shutdown=lambda wait: calls.append(("shutdown", wait))
+        ),
         engine=engine,
     )
     monkeypatch.setattr(npu_v2, "ActiveKVConnector", SimpleNamespace)

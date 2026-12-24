@@ -66,9 +66,7 @@ def _tile_short_prefill(rows: int) -> bool:
     if not 0 < rows <= _SHORT_PREFILL_MAX_ROWS:
         return False
     # Use one policy for both DBO children and the same unsplit prefill.
-    parent_rows = get_forward_context().additional_kwargs.get(
-        "afd_parent_rows", rows
-    )
+    parent_rows = get_forward_context().additional_kwargs.get("afd_parent_rows", rows)
     return _SMALL_DECODE_ROWS < parent_rows <= _SHORT_PREFILL_MAX_ROWS
 
 

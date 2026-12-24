@@ -128,14 +128,16 @@ def test_source_keeps_send_and_return_ids_paired(
     session.prepare_force_eplb()
     sent = []
     returned = []
+
+    def receive(ids, *args):
+        returned.append(ids.clone())
+        return x.expand(3, -1), None
+
     session.comm_ops = SimpleNamespace(
         afd_async_dispatch_send_arch35_v2=lambda x, sf, ids, weights, *args: (
             sent.append((ids.clone(), weights.clone()))
         ),
-        afd_async_combine_recv_arch35_v2=lambda ids, *args: (
-            x.expand(3, -1),
-            returned.append(ids.clone()),
-        ),
+        afd_async_combine_recv_arch35_v2=receive,
     )
     original = torch.full((3, 6), 33, dtype=torch.int64)
     weights = torch.arange(18, dtype=torch.float32).view(3, 6)
@@ -198,9 +200,7 @@ def test_cam_v2_failed_forward_cannot_reuse_submitted_window(cam_v2_attention):
         session.prepare_close(initialized=True)
 
 
-@pytest.mark.parametrize(
-    "cam_v2_attention", [("pa", 1, 4096, 10000)], indirect=True
-)
+@pytest.mark.parametrize("cam_v2_attention", [("pa", 1, 4096, 10000)], indirect=True)
 def test_round_dispatch_reserves_full_generation_span(cam_v2_attention):
     session, context, x, routes, weights = cam_v2_attention
     publications = []
@@ -232,9 +232,7 @@ def test_round_dispatch_reserves_full_generation_span(cam_v2_attention):
     assert publications == returns == [(10000, 1, 4096), (0, 9, 4096)]
 
 
-@pytest.mark.parametrize(
-    "cam_v2_attention", [("da", 2, 32768, 512)], indirect=True
-)
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
 def test_window_returns_match_original_generation_and_context(cam_v2_attention):
     session, first, x, routes, weights = cam_v2_attention
     second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))

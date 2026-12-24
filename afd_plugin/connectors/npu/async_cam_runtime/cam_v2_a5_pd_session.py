@@ -221,7 +221,10 @@ class CamV2A5PDSession(CamV2A5Session):
             )
         elif self.pd_role == _DA:
             self.dispatch_limits = DispatchLimits(
-                self.da_window_count, self.da_window_count, self.capacity, DA_WINDOW_TOKENS
+                self.da_window_count,
+                self.da_window_count,
+                self.capacity,
+                DA_WINDOW_TOKENS,
             )
 
     @property

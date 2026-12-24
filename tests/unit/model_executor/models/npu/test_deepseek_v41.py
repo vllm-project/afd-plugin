@@ -9,7 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch")
+import torch  # noqa: E402
+
 pytest.importorskip("vllm")
 
 from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram  # noqa: E402
@@ -364,7 +366,7 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
     x = torch.ones(3, 8)
     weights = torch.full((3, 2), 0.75)
     ids = torch.tensor([[0, 383]] * 3)
-    calls = []
+    calls: list[tuple[str, dict | None]] = []
     gate_calls = []
 
     def route(*args):
@@ -410,13 +412,15 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
             shared_experts=shared,
             attention_routing=(weights, ids) if precomputed else None,
         )
-    layout = calls[0][1]["dispatch_layout"]
+    sent = calls[0][1]
+    assert sent is not None
+    layout = sent["dispatch_layout"]
     assert layout.local_tokens == 3
     assert layout.valid_local_tokens == (0 if precomputed else 3)
     assert len(gate_calls) == (0 if precomputed else 1)
     assert [name for name, _ in calls] == ["send", "shared", "yield", "receive"]
-    assert calls[0][1]["topk_weights"] is weights
-    assert calls[0][1]["topk_ids"] is ids
+    assert sent["topk_weights"] is weights
+    assert sent["topk_ids"] is ids
     torch.testing.assert_close(output, x * 5)
 
 

@@ -272,7 +272,8 @@ def _fail_if_unsupported_npu_afd_async_features(
                     raise RuntimeError(f"V4.1 Async CAM DBO {error}")
             elif not supports_variable_ubatches(afd_config):
                 raise RuntimeError(
-                    "Ascend 950 Async CAM requires eager execution without DBO or ubatching"
+                    "Ascend 950 Async CAM requires eager execution "
+                    "without DBO or ubatching"
                 )
         if extra_info.dynamic_quant == 0:
             check_afd_async_mxfp_stack()
