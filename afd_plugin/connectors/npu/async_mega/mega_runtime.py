@@ -160,7 +160,9 @@ class SplitBuffer:
 
         ``sources`` carries one or two ``(dp_index, sequence)`` pairs.  The
         legacy 17-value path stays on ``launch_configuration``; this method is
-        the only place that appends the explicit-plan fields.
+        the only place that appends the explicit-plan fields.  The binding and
+        host tiling reject these explicit plans until device protocol support
+        is implemented.
         """
         if self.rank < self.layout.attention_ranks:
             raise ValueError("explicit pair plans must run on a MoE rank")
@@ -372,7 +374,7 @@ def mega_ffn_pair(
     buffer: SplitBuffer,
     sources: Sequence[tuple[int, int]],
 ) -> torch.Tensor:
-    """Test-only explicit-plan entry point for one or two source DPs."""
+    """Test-only explicit-plan entry point, rejected until device support lands."""
     if buffer.rank < buffer.layout.attention_ranks:
         raise ValueError("fused_moe must run on a MoE rank")
     configuration = buffer.pair_configuration(sources)

@@ -37,6 +37,7 @@ enum class Error : uint32_t {
     Sequence,
     UnusedSource,
     CapacityOverflow,
+    ExplicitPlanUnsupported,
 };
 
 struct Source {
@@ -79,6 +80,8 @@ inline const char *ErrorName(Error error)
             return "unused source slot must use the invalid DP/sequence sentinel";
         case Error::CapacityOverflow:
             return "pair plan output capacity exceeds the tiling range";
+        case Error::ExplicitPlanUnsupported:
+            return "explicit 22-value pair plans are disabled until device protocol support lands";
     }
     return "unknown pair plan error";
 }
@@ -182,6 +185,14 @@ inline Error Parse(const int64_t *config, std::size_t size, Plan &plan)
 inline uint32_t MemberBegin(const Plan &plan, uint32_t source_index)
 {
     return static_cast<uint32_t>(plan.sources[source_index].dp) * plan.dp_width;
+}
+
+// Parsing is intentionally forward-compatible for the 22-value interface, but
+// the current device kernel only understands the legacy dynamic plan.  Both
+// the binding and host tiling must reject explicit plans before any launch.
+inline Error CheckExecution(const Plan &plan)
+{
+    return plan.explicit_plan ? Error::ExplicitPlanUnsupported : Error::None;
 }
 
 inline uint32_t MemberCount(const Plan &plan)

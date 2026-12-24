@@ -546,6 +546,11 @@ static ge::graphStatus Tile(gert::TilingContext *context)
         OP_LOGE(nodeName, "Invalid Mega pair plan: %s", MegaPairPlan::ErrorName(pair_error));
         return ge::GRAPH_FAILED;
     }
+    const MegaPairPlan::Error execution_error = MegaPairPlan::CheckExecution(pair_plan);
+    if (execution_error != MegaPairPlan::Error::None) {
+        OP_LOGE(nodeName, "Mega pair plan execution rejected: %s", MegaPairPlan::ErrorName(execution_error));
+        return ge::GRAPH_FAILED;
+    }
     if (config[0] < 1 || config[1] < 1 || config[0] + config[1] > 768 || config[2] < config[1] ||
         config[2] > 2048 || (config[0] + config[1]) * (config[2] / config[1]) > 16384 || config[2] % config[1] != 0 || config[2] / config[1] > 1024 ||
         config[3] < 1 || config[3] >= (1 << 24) || config[4] < 1024 || config[4] > 8192 || config[4] % 64 ||

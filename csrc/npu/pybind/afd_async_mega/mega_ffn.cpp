@@ -74,6 +74,9 @@ at::Tensor Run(const at::Tensor &context, const std::vector<at::Tensor> &weight1
         MegaPairPlan::Parse(configuration.data(), configuration.size(), pair_plan);
     TORCH_CHECK(plan_error == MegaPairPlan::Error::None, "Invalid Mega FFN configuration: ",
                 MegaPairPlan::ErrorName(plan_error));
+    const MegaPairPlan::Error execution_error = MegaPairPlan::CheckExecution(pair_plan);
+    TORCH_CHECK(execution_error == MegaPairPlan::Error::None, "Mega FFN execution rejected: ",
+                MegaPairPlan::ErrorName(execution_error));
     TORCH_CHECK(configuration[0] > 0 && configuration[1] > 0 && configuration[2] > 0 &&
                 configuration[2] % configuration[1] == 0 && configuration[3] > 0 &&
                 configuration[4] >= 1024 && configuration[4] <= 8192 && configuration[4] % 64 == 0 &&

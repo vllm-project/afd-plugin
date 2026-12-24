@@ -56,6 +56,7 @@ int main()
     assert(plan.local_experts == 4U);
     assert(plan.max_output == 64U);
     assert(plan.attention_ranks == 2U && plan.dp_width == 1U);
+    assert(MegaPairPlan::CheckExecution(plan) == Error::None);
 
     auto single = base();
     single[17] = 1;
@@ -70,6 +71,7 @@ int main()
     assert(plan.max_output == 64U);
     assert(MegaPairPlan::MemberBegin(plan, 0U) == 1U);
     assert(MegaPairPlan::MemberCount(plan) == 1U);
+    assert(MegaPairPlan::CheckExecution(plan) == Error::ExplicitPlanUnsupported);
 
     auto pair = base();
     pair[17] = 2;
@@ -85,6 +87,7 @@ int main()
     assert(plan.max_output == 128U);
     assert(MegaPairPlan::MemberBegin(plan, 0U) == 0U);
     assert(MegaPairPlan::MemberBegin(plan, 1U) == 1U);
+    assert(MegaPairPlan::CheckExecution(plan) == Error::ExplicitPlanUnsupported);
 
     expect_error(base(), 16, Error::ConfigSize);
     expect_error(base(), 18, Error::ConfigSize);
