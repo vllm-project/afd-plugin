@@ -132,11 +132,8 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             parallel.data_parallel_size <= 1 and not is_afd_async_dp(vllm_config)
         ):
             return None
-        from afd_plugin.compat.patches.npu.v41_dbo import allows_pa_dbo
-
-        runner_cls = NPUUBatchRunner
-        if allows_pa_dbo(vllm_config):
-            runner_cls = model_state.get_afd_ubatch_runner_cls()
+        get_runner = getattr(model_state, "get_afd_ubatch_runner_cls", None)
+        runner_cls = NPUUBatchRunner if get_runner is None else get_runner()
         return runner_cls(
             vllm_config,
             device,

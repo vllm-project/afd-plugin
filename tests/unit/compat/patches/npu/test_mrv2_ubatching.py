@@ -88,8 +88,8 @@ def ubatch_factory(monkeypatch):
     "topology,role,hook,expected",
     [
         ("pa", "pa", True, "local"),
-        ("mixed", "pa", True, "default"),
-        ("mixed", "da", True, "default"),
+        ("mixed", "pa", True, "local"),
+        ("mixed", "da", True, "local"),
         ("mixed", "da", False, "default"),
     ],
 )
