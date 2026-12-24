@@ -32,7 +32,6 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
 from afd_plugin.compat.npu.runtime_config import v41_single_batch_config
 from afd_plugin.compat.patches.npu.v41_dbo import (
     uses_private_engram_dbo,
-    uses_stable_v41_routing,
     uses_v41_local_replay,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
@@ -60,6 +59,16 @@ _FLASH_GATE_SHAPE = (384, 5120)
 _SHORT_PREFILL_TILE = 128
 _SHORT_PREFILL_MAX_ROWS = 2048
 _SMALL_DECODE_ROWS = 8
+
+
+def uses_stable_v41_routing(config: VllmConfig, gate_dtype: torch.dtype) -> bool:
+    """V4.1 eager routing eligibility is independent of the FFN transport."""
+    return (
+        config.model_config.enforce_eager
+        and config.speculative_config is None
+        and config.parallel_config.tensor_parallel_size == 1
+        and gate_dtype == torch.bfloat16
+    )
 
 
 def _tile_short_prefill(rows: int) -> bool:
@@ -117,7 +126,7 @@ class AFDDeepseekV41MoE(nn.Module):
         self.use_fused_router = (
             self.gate.bias_vl is not None
             and config.norm_topk_prob
-            and uses_stable_v41_routing(vllm_config)
+            and uses_stable_v41_routing(vllm_config, self.gate.weight.dtype)
             and get_current_hardware_profile().supports(
                 HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
             )
@@ -126,7 +135,6 @@ class AFDDeepseekV41MoE(nn.Module):
             self.use_fused_router
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
             and self.gate.weight.shape == _FLASH_GATE_SHAPE
-            and self.gate.weight.dtype == torch.bfloat16
         )
         self.gate.tid2eid = (
             nn.Parameter(

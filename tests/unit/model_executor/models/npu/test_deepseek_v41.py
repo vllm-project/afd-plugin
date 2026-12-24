@@ -26,6 +26,7 @@ from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     layer_weight_path,
 )
 from tests.unit.fakes.async_ffn import load_host_module  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 
 @pytest.fixture
@@ -163,6 +164,23 @@ def adapter():
     )
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
     return SimpleNamespace(**namespace)
+
+
+@pytest.mark.parametrize(
+    "version, topology", [("v1", None), ("v2", "pa"), ("v2", "mixed")]
+)
+def test_eager_routing_is_independent_of_transport(adapter, version, topology):
+    config = npu_v41_dbo_config()
+    extra = config.additional_config["afd"]["connector_extra_config"]
+    extra["cam_version"] = version
+    if topology:
+        extra["attention_topology"] = topology
+    for dbo in (True, False):
+        config.parallel_config.enable_dbo = dbo
+        assert adapter.uses_stable_v41_routing(config, torch.bfloat16)
+        assert not adapter.uses_stable_v41_routing(config, torch.float16)
+    config.speculative_config = SimpleNamespace(method="dspark")
+    assert not adapter.uses_stable_v41_routing(config, torch.bfloat16)
 
 
 @pytest.mark.parametrize("prefix", ["", "model.", "language_model.model."])
