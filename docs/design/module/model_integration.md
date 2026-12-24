@@ -310,6 +310,38 @@ an exact-answer smoke case; V4 true native DBO still requires model accuracy
 qualification. See
 [E2E testing](e2e_testing.md) and the [layered guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#w4a8-and-w8a8-layered-gmm).
 
+### DeepSeek V4.1 Ascend boundary
+
+For eager CAM V2 mixed PA/DA with native FFN, both Attention services
+use the same V4.1 selector. On devices supporting
+`MOE_GATING_TOP_K_HASH_VISION`, normalized `sqrtsoftplus` routing with
+a vision bias uses Ascend's `moe_gating_top_k_hash`. The reference
+PyTorch selector remains available for other configurations. Small
+differences between the selectors can change expert choices on close
+scores and lead to early EOS in continuation tests.
+
+The model has already partitioned token IDs along with the local rows.
+The selector receives these IDs directly, without a second DP gather.
+The fused operator handles padding IDs (`-1`) and applies the routed
+scale once. CAM receives FP32 weights and INT64 expert IDs on both paths.
+
+On arch35, both `npu_hc_pre_v3` and the gate projection can change their
+reduction order when PA splits a request or combines several requests.
+For the Flash BF16 gate (384 experts, hidden width 5,120) with the fused
+selector and PCP1, mixed PA and DA use 128-row tiles for both operations
+when the parent has 9 to 2,048 rows. The DBO children use the parent's
+row count to select this path. Each gate projection materializes its
+contiguous hidden-by-expert matrix once and accumulates in FP32. Only the
+last tile needs padding. Outputs are sliced before the next operation.
+This leaves Engram hashes, KV writes and CAM dispatch on the original
+rows. Smaller decode batches and larger prefills keep native execution.
+
+The [device checks](../../../tests/npu/test_attention_gate_numerics.py)
+compare mHC coefficients, logits and routes for a split and a full
+prefill. They also compare local routes with the Ascend selector.
+For topology and memory settings, see the
+[split PA/DA recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md#split-pa-and-da-with-a-shared-ffn).
+
 ### Qwen3 MoE CUDA boundary
 
 `AFDQwen3MoeModel` uses the native `decoder_layer_type` injection hook. The

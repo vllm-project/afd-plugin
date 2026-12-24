@@ -123,6 +123,20 @@ execution, sleep/wake, and normal output handling. The model runner owns its
 connector, AFD profiler, pending request metadata, and graph/ubatch
 coordination state. It closes the connector and profiler during shutdown.
 
+In the mixed CAM V2 deployment, the V4.1 PA worker prepares Engram
+lookups once per scheduler batch with the original request boundaries
+and lookback. Its two stages use disjoint views, retaining the layer
+events. Each PCP1 forward context also carries the local parent row
+count for [short-batch mHC](model_integration.md#deepseek-v41-ascend-boundary).
+
+An eager V4.1 CAM V2 Attention worker with native FFN and CPU Engram
+first joins its stage threads. It then drains CAM and unregisters any
+MooncakeHybridConnector buffers while their KV tensors are still live.
+Native shutdown can then release the host tables. This lets every Attention source
+signal that it has stopped dispatching, even when one DP takes longer
+than its peers to release the shared mappings. Graph owners retain their
+native cleanup order.
+
 CUDA overrides the native `Worker._make_model_runner()` factory to construct
 `AFDAttentionModelRunnerV2` and requires the upstream `use_v2_model_runner`
 setting; there is no GPU V1 fallback. NPU applies the

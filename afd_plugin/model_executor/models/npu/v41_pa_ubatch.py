@@ -240,6 +240,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             zip(contexts, local_batches, self.stages, strict=True)
         ):
             ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
+            if pcp is None:
+                # Both children use the same HC and gate policy as their parent.
+                ctx.additional_kwargs["afd_pa_parent_rows"] = offset
             ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
             replay = stage.decoder_replay_state
             if replay is not None and replay.empty_tail:
