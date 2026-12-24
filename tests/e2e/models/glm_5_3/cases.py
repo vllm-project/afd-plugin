@@ -39,6 +39,8 @@ SCENARIOS = (
 )
 GPU_COUNT = 8
 GSM8K_SAMPLES = 50
+# The AFD eager case evaluates more samples, for a steadier accuracy.
+EAGER_GSM8K_SAMPLES = 100
 GSM8K_THRESHOLD = 0.85
 CAPTURE_SIZE = 16
 # Graph DBO replays only when every Attention rank fills more than half of the
@@ -123,9 +125,14 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                 FFN_SERVICE_BACKEND, afd_timeout_s=FFN_SERVICE_AFD_TIMEOUT_S
             ),
         )
+    samples = GSM8K_SAMPLES
+    if dbo:
+        samples = DBO_MINIMUM_SAMPLES
+    elif not (baseline or graph):
+        samples = EAGER_GSM8K_SAMPLES
     task: Task = Gsm8kTask(
         Gsm8kSettings(
-            sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
+            sample_limit=samples,
             threshold=GSM8K_THRESHOLD,
             num_concurrent=DBO_CONCURRENCY if dbo else None,
             minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
