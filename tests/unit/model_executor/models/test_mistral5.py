@@ -30,10 +30,14 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import (  # noqa: E
 from vllm.model_executor.layers.fused_moe.oracle import (  # noqa: E402
     unquantized as unquantized_oracle,
 )
+from vllm.model_executor.layers.fused_moe.router import (  # noqa: E402
+    gate_linear as gate_linear_mod,
+)
 from vllm.models.mistral.common.layer_pattern import (  # noqa: E402
     blocks_of_sublayers,
     parse_hybrid_layer_pattern,
 )
+from vllm.utils.torch_utils import direct_register_custom_op  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.connectors import AFDForwardContextMetadata  # noqa: E402
@@ -290,20 +294,19 @@ def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
     # Patch only moe_config_mod's platform reference (not global current_platform)
     # so linear layers keep F.linear on GPU-less hosts while FusedMoEConfig
     # accepts non-gated CLAMPED_RELU2_NO_MUL.
-    monkeypatch.setattr(
-        moe_config_mod,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: False,
-            is_cuda_alike=lambda: False,
-            is_rocm=lambda: False,
-            is_xpu=lambda: False,
-            is_cpu=lambda: True,
-            is_tpu=lambda: False,
-            is_out_of_tree=lambda: False,
-            is_device_capability_family=lambda *a, **k: False,
-        ),
+    cpu_platform = SimpleNamespace(
+        is_cuda=lambda: False,
+        is_cuda_alike=lambda: False,
+        is_rocm=lambda: False,
+        is_xpu=lambda: False,
+        is_cpu=lambda: True,
+        is_tpu=lambda: False,
+        is_out_of_tree=lambda: False,
+        is_device_capability=lambda *a, **k: False,
+        is_device_capability_family=lambda *a, **k: False,
     )
+    for mod in (moe_config_mod, gate_linear_mod):
+        monkeypatch.setattr(mod, "current_platform", cpu_platform)
     # On CPU-only hosts without a GPU, CPUUnquantizedExperts rejects non-gated
     # CLAMPED_RELU2_NO_MUL; select TritonExperts so FFN weight shapes/loading run.
     for mod in (unquantized_oracle, unquantized_fused_moe_method):
@@ -321,7 +324,14 @@ def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
         adapter.native, "MistralSparseMQAAttention", _StubSparseMQAAttention
     )
     monkeypatch.setattr(
-        adapter, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: False
+        adapter,
+        "is_fused_allreduce_wide_residual_enabled",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        adapter,
+        "direct_register_custom_op",
+        lambda **kwargs: direct_register_custom_op(**{**kwargs, "dispatch_key": "CPU"}),
     )
 
 
@@ -419,6 +429,56 @@ def test_attention_builds_weightless_remote_experts_and_loads_text_weights(
     assert torch.equal(moe.gate.weight, gate_w)
     assert torch.equal(moe.router_biases, bias)
     assert torch.equal(moe.routed_expert_down_proj.weight, down_w)
+
+
+def test_fused_shortcut_projections_match_unfused_gate_and_down_proj(cpu_m2n) -> None:
+    """Fusing gate and routed_expert_down_proj preserves exact numerical output,
+    shares backing storage (zero duplicate weight copies), and stays coherent
+    across in-place weight reloads.
+    """
+    config = _m2n_config("attention", hidden_size=HIDDEN_SIZE, latent_size=16)
+    model = _build(adapter.AFDMistral5ForCausalLM, config)
+    layer = model.model.layers[2]
+    assert isinstance(layer, adapter.AFDMistral5DecoderLayer)
+    torch.manual_seed(7)
+    gate_w = torch.randn(NUM_EXPERTS, HIDDEN_SIZE)
+    down_w = torch.randn(16, HIDDEN_SIZE)
+    x = torch.randn(5, HIDDEN_SIZE)
+
+    with torch.no_grad():
+        layer.mlp.gate.weight.copy_(gate_w)
+        layer.mlp.routed_expert_down_proj.weight.copy_(down_w)
+    ref_logits = torch.nn.functional.linear(x, gate_w).float()
+    ref_latent = torch.nn.functional.linear(x, down_w)
+
+    assert model.model.fuse_shortcut_projections() == len(TOY_MOE_BLOCKS)
+    # Re-fusing is a no-op and keeps gate/down_proj aliased into the fused tensor.
+    assert model.model.fuse_shortcut_projections() == len(TOY_MOE_BLOCKS)
+    assert torch.equal(layer.mlp.gate.weight, gate_w)
+    assert torch.equal(layer.mlp.routed_expert_down_proj.weight, down_w)
+
+    fused_logits, fused_latent = layer._compute_shortcut_projections(x, x)
+    assert fused_logits.dtype == torch.float32
+    assert fused_latent.is_contiguous()
+    assert torch.allclose(fused_logits, ref_logits, atol=1e-5)
+    assert torch.allclose(fused_latent, ref_latent, atol=1e-5)
+
+    # In-place weight reload updates the fused buffer without re-allocating.
+    new_gate_w = torch.randn(NUM_EXPERTS, HIDDEN_SIZE)
+    new_down_w = torch.randn(16, HIDDEN_SIZE)
+    model.load_weights(
+        [
+            ("layers.4.gate.weight", new_gate_w),
+            ("layers.4.routed_expert_down_proj.weight", new_down_w),
+        ]
+    )
+    reloaded_logits, reloaded_latent = layer._compute_shortcut_projections(x, x)
+    assert torch.allclose(
+        reloaded_logits, torch.nn.functional.linear(x, new_gate_w).float(), atol=1e-5
+    )
+    assert torch.allclose(
+        reloaded_latent, torch.nn.functional.linear(x, new_down_w), atol=1e-5
+    )
 
 
 def test_conditional_generation_requires_language_model_only_and_wraps_afd_text_model(

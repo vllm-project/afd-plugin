@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -493,7 +494,86 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
                 fuse_wide_ar=fuse_wide_ar,
                 prefix=prefix,
             )
+        self._fused_gate_out_features = 0
+        self.register_buffer("_fused_gate_down_weight", None, persistent=False)
         # ### PATCH END: build weightless remote routed experts on Attention.
+
+    def fuse_shortcut_projections(self) -> bool:
+        """Fuse ``gate`` and ``routed_expert_down_proj`` into one N-concat weight.
+
+        Both projections are unquantized ``ReplicatedLinear`` layers reading the
+        exact same pre-mixer shortcut tensor. Concatenating their weights along
+        dim 0 and aliasing each parameter's storage back into the fused tensor
+        halves shortcut input reads and GEMM launches at zero extra VRAM while
+        keeping ``gate`` and ``routed_expert_down_proj`` weights live for
+        in-place reloads.
+        """
+        if not isinstance(self.mlp, native_moe.MistralLatentMoE):
+            return False
+        gate = self.mlp.gate
+        down_proj = self.mlp.routed_expert_down_proj
+        if not (
+            isinstance(gate.quant_method, UnquantizedLinearMethod)
+            and isinstance(down_proj.quant_method, UnquantizedLinearMethod)
+            and gate.bias is None
+            and down_proj.bias is None
+            and gate.weight.dtype == down_proj.weight.dtype
+            and gate.weight.device == down_proj.weight.device
+            and gate.weight.shape[1] == down_proj.weight.shape[1]
+        ):
+            self._fused_gate_down_weight = None
+            self._fused_gate_out_features = 0
+            return False
+        num_experts = int(gate.weight.shape[0])
+        latent_size = int(down_proj.weight.shape[0])
+        existing = self._fused_gate_down_weight
+        if (
+            existing is not None
+            and existing.shape == (num_experts + latent_size, gate.weight.shape[1])
+            and existing.dtype == gate.weight.dtype
+            and existing.device == gate.weight.device
+            and gate.weight.data.data_ptr() == existing.data_ptr()
+            and down_proj.weight.data.data_ptr() == existing[num_experts:].data_ptr()
+        ):
+            self._fused_gate_out_features = num_experts
+            return True
+        fused = torch.cat((gate.weight.data, down_proj.weight.data), dim=0).contiguous()
+        gate.weight.data = fused[:num_experts]
+        down_proj.weight.data = fused[num_experts:]
+        self._fused_gate_down_weight = fused
+        self._fused_gate_out_features = num_experts
+        return True
+
+    def _compute_shortcut_projections(
+        self,
+        shortcut: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        fused_weight = self._fused_gate_down_weight
+        if (
+            fused_weight is not None
+            and down_proj_input is shortcut
+            and shortcut.dtype == fused_weight.dtype
+        ):
+            num_experts = self._fused_gate_out_features
+            if shortcut.is_cuda and shortcut.dtype == torch.bfloat16:
+                # Keep FP32 router logits directly from cuBLAS accumulation
+                # (matching GateLinear Tier 6) while casting only the latent
+                # slice back to BF16.
+                fused_out = torch.mm(shortcut, fused_weight.T, out_dtype=torch.float32)
+                router_logits = fused_out[:, :num_experts]
+                routed_input = (
+                    fused_out[:, num_experts:].to(shortcut.dtype).contiguous()
+                )
+            else:
+                fused_out = torch.nn.functional.linear(shortcut, fused_weight)
+                router_logits = fused_out[:, :num_experts].to(torch.float32)
+                routed_input = fused_out[:, num_experts:].contiguous()
+            return router_logits, routed_input
+        assert isinstance(self.mlp, native_moe.MistralLatentMoE)
+        router_logits, _ = self.mlp.gate(shortcut)
+        routed_input, _ = self.mlp.routed_expert_down_proj(down_proj_input)
+        return router_logits, routed_input
 
     # Patch reason: native Mistral5DecoderLayer executes MistralLatentMoE
     # sequentially after Mixer, leaving remote FFN experts idle during Mixer
@@ -539,8 +619,9 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
                     if down_proj_input is shortcut_opt
                     else sequence_parallel_chunk(down_proj_input)
                 )
-            router_logits, _ = self.mlp.gate(shortcut)
-            shortcut_routed_input, _ = self.mlp.routed_expert_down_proj(down_proj_input)
+            router_logits, shortcut_routed_input = self._compute_shortcut_projections(
+                shortcut, down_proj_input
+            )
             torch.ops.vllm.afd_mistral5_shortcut_dispatch(
                 shortcut_routed_input,
                 router_logits,
@@ -725,6 +806,17 @@ class AFDMistral5Model(AFDModelHooks, native.Mistral5Model):
             if self.layer_specs[idx].is_moe
         )
 
+    def fuse_shortcut_projections(self) -> int:
+        """Fuse gate and latent down-proj weights on every local MoE block."""
+        fused_count = 0
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            if isinstance(layer, AFDMistral5DecoderLayer) and (
+                layer.fuse_shortcut_projections()
+            ):
+                fused_count += 1
+        return fused_count
+
 
 class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
     """Mistral 5 text CausalLM whose routed experts execute on the FFN role."""
@@ -808,6 +900,24 @@ class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
         )
         # ### PATCH END: drop routed-expert weights on the Attention role.
 
+    # Patch reason: fusing gate and routed_expert_down_proj weights after
+    # checkpoint loading eliminates one shortcut GEMM launch per MoE layer.
+    # Patch functionality: run upstream AutoWeightsLoader load and then fuse
+    # shortcut projections in place on every local MoE decoder layer.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        loaded = loader.load_weights(
+            self._prepare_weights(weights),
+            mapper=self._packed_weights_mapper(),
+        )
+        # ### PATCH START: fuse gate + routed_expert_down_proj after loading.
+        self.model.fuse_shortcut_projections()
+        # ### PATCH END: fuse gate + routed_expert_down_proj after loading.
+        return loaded
+
 
 class AFDMistral5ForConditionalGeneration(
     AFDCausalLMHooks,
@@ -852,6 +962,23 @@ class AFDMistral5ForConditionalGeneration(
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Whether vLLM can skip this checkpoint tensor on text-only Attention."""
         return self.language_model.is_unused_checkpoint_weight(name)
+
+    # Patch reason: PixtralForConditionalGeneration.load_weights may load nested
+    # language_model parameters without re-entering AFDMistral5ForCausalLM's
+    # load_weights hook depending on checkpoint key routing.
+    # Patch functionality: delegate loading to upstream and ensure shortcut
+    # gate + down_proj weights are fused on the wrapped AFD text model.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
+    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Delegation exception: vision weight mapping and Pixtral AutoWeightsLoader
+    # routing stay in super().load_weights; only the post-load fusion is added.
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = super().load_weights(weights)
+        # ### PATCH START: ensure shortcut projections are fused after load.
+        self.language_model.model.fuse_shortcut_projections()
+        # ### PATCH END: ensure shortcut projections are fused after load.
+        return loaded
 
 
 class _Mistral5ExpertsBlock(nn.Module):
