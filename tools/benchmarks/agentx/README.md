@@ -116,7 +116,8 @@ The score describes the deployment with these settings, all recorded in
 | `PREFILL_TP`, `DECODE_TP` | 1 | tensor parallel size |
 | `PREFILL_EP`, `DECODE_EP` | GPUs per instance | expert parallel size; required for an AFD decode: its FFN rank count |
 
-An AFD decode counts its Attention and FFN GPUs in `DECODE_GPUS`.
+An AFD decode counts its Attention and FFN GPUs in `DECODE_GPUS`. A deployment
+without a prefill role sets `PREFILL_GPUS=0` and its own `DEPLOYMENT` name.
 
 ## Running
 

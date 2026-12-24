@@ -38,6 +38,14 @@ SETTINGS = {
     "STARTED": "2026-01-01T00:00:00Z",
 }
 
+RESULT = {
+    "num_requests_successful": 100,
+    "request_metrics": {
+        "latency": {"intvty": {"p90": 50.0}},
+        "throughput": {"per_gpu": {"total_tput_tps": 3000.0}},
+    },
+}
+
 
 def write_cell(cell: Path, export: dict | None = None, **settings: str) -> Path:
     (cell / "agentx").mkdir(parents=True)
@@ -57,7 +65,7 @@ def scorer(monkeypatch: pytest.MonkeyPatch) -> None:
     def run(command, *, env, **_kwargs):
         if command[2].endswith("process_agentic_result"):
             scored = Path(env["RESULT_DIR"]) / "scored.json"
-            scored.write_text(json.dumps({"num_requests_successful": 100}))
+            scored.write_text(json.dumps(RESULT))
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(inferencex.subprocess, "run", run)
@@ -100,6 +108,22 @@ def test_inconsistent_exports_are_not_valid(scorer, tmp_path: Path, export: dict
     assert not inferencex.score(cell, tmp_path)
     with pytest.raises(inferencex.CellError, match="not a valid point"):
         inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_a_result_without_the_charted_metrics_is_rejected():
+    export = {"request_count": {"avg": 100.0}}
+    assert inferencex.rejections(RESULT, export) == []
+    assert len(inferencex.rejections(RESULT | {"request_metrics": {}}, export)) == 2
+
+
+def test_aggregated_serving_is_explicit(tmp_path: Path):
+    settings = {"DEPLOYMENT": "agg", "PREFILL_GPUS": "0", "PREFILL_INSTANCES": ""}
+    assert inferencex.scorer_env(SETTINGS | settings)["DISAGG"] == "false"
+    with pytest.raises(inferencex.CellError, match="PREFILL_GPUS"):
+        inferencex.scorer_env(SETTINGS | settings | {"METRICS_PREFILL": "http://p"})
+    export = {"input_token_throughput": {"avg": 10.0}}
+    summary = summarize.summarize(write_cell(tmp_path / "agg", export, **settings))
+    assert "input_tok_s_per_prefill_gpu" not in summary["metrics"]
 
 
 def test_failed_rescore_leaves_no_result(scorer, tmp_path: Path):

@@ -221,7 +221,7 @@ def summarize(cell: Path) -> dict[str, Any]:
         metrics["output_tok_s_per_total_gpu"] = metrics["output_tok_s"] / (
             decode_gpus + prefill_gpus
         )
-    if "input_tok_s" in metrics:
+    if "input_tok_s" in metrics and prefill_gpus:
         metrics["input_tok_s_per_prefill_gpu"] = metrics["input_tok_s"] / prefill_gpus
     summary["metrics"] = metrics
     summary["incomplete"] = incomplete_reasons(env, summary)

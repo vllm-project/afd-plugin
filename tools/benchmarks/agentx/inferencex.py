@@ -161,8 +161,9 @@ def scorer_env(settings: dict[str, str]) -> dict[str, str]:
         if not settings.get(key):
             raise CellError(f"{key} is not set")
     deployment = settings["DEPLOYMENT"]
-    if deployment.startswith("pd-") and not whole(settings, "PREFILL_GPUS", 0):
-        raise CellError(f"{deployment} needs PREFILL_GPUS")
+    disaggregated = deployment.startswith("pd-") or settings.get("METRICS_PREFILL")
+    if disaggregated and not whole(settings, "PREFILL_GPUS", 0):
+        raise CellError(f"{deployment} has a prefill role and needs PREFILL_GPUS")
     if deployment == "pd-afd" and not settings.get("DECODE_EP"):
         raise CellError("pd-afd needs DECODE_EP, its FFN rank count per instance")
     decode = pool_env(settings, "DECODE")
@@ -204,6 +205,11 @@ def rejections(result: dict[str, Any], export: dict[str, Any]) -> list[str]:
     counted = (export.get("request_count") or {}).get("avg")
     if scored != counted:
         reasons.append(f"{scored} requests scored, AgentX counted {counted}")
+    metrics = result.get("request_metrics", {})
+    if not metrics.get("latency", {}).get("intvty", {}).get("p90"):
+        reasons.append("no P90 interactivity")
+    if not metrics.get("throughput", {}).get("per_gpu", {}).get("total_tput_tps"):
+        reasons.append("no token throughput per GPU")
     return reasons
 
 
