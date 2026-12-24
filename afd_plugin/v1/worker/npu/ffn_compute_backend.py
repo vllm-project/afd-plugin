@@ -17,6 +17,8 @@ internals and the runner holds no per-backend branches.
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
@@ -199,6 +201,55 @@ def merge_expert_weight_bundles(
     return merged
 
 
+def _stage_persistent_bank(model, bundles, pack, args, rank, device):
+    """Transfer exclusive ownership from the loaded FFN to the packed bank.
+
+    Raw and packed MXFP4 banks can exceed available device memory together.
+    Serialize host staging across local workers sharing the same temp directory.
+    No distributed barrier is needed. A failed transfer aborts worker startup.
+    """
+    # Worker-only dependency. Keep CPU-only imports portable.
+    import fcntl
+
+    owners = model.get_mxfp_expert_layers()
+    for layer, b in bundles.items():
+        routed = owners[layer].experts.routed_experts
+        if routed.w13_weight is not b.w13 or routed.w2_weight is not b.w2:
+            raise ValueError("MegaFFN staging requires the original routed parameters")
+    total = sum(b.num_local_experts for b in bundles.values())
+    with (Path(tempfile.gettempdir()) / "afd-megaffn-pack.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        keys = []
+        offset = 0
+        host = []
+        for layer, b in bundles.items():
+            part = pack(args, {layer: (b.w13, b.w2)}, rank_idx=rank,
+                        scales={layer: (b.w13_scale, b.w2_scale)})
+            if not host:
+                bank_type = type(part)
+                geometry = part.hidden, part.intermediate
+                host = [torch.empty((total, *t.shape[1:]), dtype=t.dtype, device="cpu")
+                        for t in part[3:]]
+            keys.extend(part.group_keys)
+            end = offset + b.num_local_experts
+            for dst, src in zip(host, part[3:], strict=True):
+                dst[offset:end].copy_(src)
+            offset = end
+            del part, src
+        # All blocking D2H copies completed. Only the persistent service can
+        # consume these weights now. Never fall back to the native model.
+        for layer in bundles:
+            routed = owners[layer].experts.routed_experts
+            routed.w13_weight = routed.w2_weight = None
+            routed.w13_weight_scale = routed.w2_weight_scale = None
+        bundles.clear()
+        del b
+        if device.type == "npu":
+            torch.npu.empty_cache()
+        logger.info("MegaFFN staged %d groups on host, uploading bank", total)
+        return bank_type(tuple(keys), *geometry, *(t.to(device) for t in host))
+
+
 class MegaFFNServiceBackend:
     """Convert standardized expert bundles into one MegaFFN service graph.
 
@@ -373,12 +424,6 @@ class MegaFFNServiceBackend:
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )
-        matrices = {layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()}
-        scale_map = {
-            layer: (bundle.w13_scale, bundle.w2_scale)
-            for layer, bundle in bundles.items()
-            if bundle.w13_scale is not None
-        }
         logger.info(
             "MegaFFN weight conversion and WeightBank begin "
             "format=%s layers=%s experts=%d device=%s",
@@ -387,18 +432,35 @@ class MegaFFNServiceBackend:
             local_experts,
             self.device,
         )
-        weights = (
-            build_service_weights(
-                pack_args,
-                matrices,
-                rank_idx=connector.topology.role_rank,
-                scales=scale_map,
+        if (self._persistent_pd and first.quant_format == "MXFP4_E8M0"
+                and self.device.type == "npu"
+                and sum(t.nbytes for b in bundles.values() for t in
+                        (b.w13, b.w2, b.w13_scale, b.w2_scale))
+                > torch.npu.mem_get_info(self.device)[0]):
+            del bundle
+            weights = _stage_persistent_bank(
+                model, bundles, build_service_weights, pack_args,
+                connector.topology.role_rank, self.device,
             )
-            if scale_map
-            else build_service_weights(
-                pack_args, matrices, rank_idx=connector.topology.role_rank
+        else:
+            matrices = {layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()}
+            scale_map = {
+                layer: (bundle.w13_scale, bundle.w2_scale)
+                for layer, bundle in bundles.items()
+                if bundle.w13_scale is not None
+            }
+            weights = (
+                build_service_weights(
+                    pack_args,
+                    matrices,
+                    rank_idx=connector.topology.role_rank,
+                    scales=scale_map,
+                )
+                if scale_map
+                else build_service_weights(
+                    pack_args, matrices, rank_idx=connector.topology.role_rank
+                )
             )
-        )
         logger.info(
             "MegaFFN WeightBank ready groups=%d device=%s",
             total_experts,
