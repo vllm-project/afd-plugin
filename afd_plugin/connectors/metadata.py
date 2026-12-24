@@ -464,7 +464,12 @@ class ExpertsSpec:
             equal on every FFN rank.
         expert_alignment: Row alignment of each slot's group in grouped rows
             (``RoutedRows.expert_ends``). DeepGEMM's grouped GEMM asks for its
-            M alignment (expert-major receive); ``1`` selects token-major.
+            M alignment (128); packed grouped kernels (Humming) use ``1`` with
+            ``grouped_rows=True``; ``1`` with ``grouped_rows=False`` selects
+            token-major.
+        grouped_rows: Whether the FFN receives rows grouped per local expert
+            (``do_expand=True``). ``None`` derives it from
+            ``expert_alignment > 1``.
     """
 
     expert_ids: Mapping[int, tuple[int, ...]]
@@ -472,6 +477,21 @@ class ExpertsSpec:
     fp8_use_ue8m0: bool = False
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     expert_alignment: int = 1
+    grouped_rows: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.grouped_rows is False and self.expert_alignment > 1:
+            raise ValueError(
+                "grouped_rows=False requires expert_alignment=1, got "
+                f"{self.expert_alignment}"
+            )
+
+    @property
+    def is_grouped(self) -> bool:
+        """Whether the FFN receives rows grouped per local expert."""
+        if self.grouped_rows is not None:
+            return self.grouped_rows
+        return self.expert_alignment > 1
 
     def to_mapping(self) -> dict[str, Any]:
         """A picklable, JSON-safe form for the handshake."""
@@ -483,6 +503,7 @@ class ExpertsSpec:
             "fp8_use_ue8m0": self.fp8_use_ue8m0,
             "descriptor": dict(self.descriptor),
             "expert_alignment": self.expert_alignment,
+            "grouped_rows": self.is_grouped,
         }
 
 
