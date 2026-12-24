@@ -133,12 +133,8 @@ def test_shared_mapping_releases_each_chunk_and_restores_factories(uva, monkeypa
     assert not lib.live and lib.freed == 0
 
 
-@pytest.mark.parametrize(
-    "fault", ["broadcast", "gather", "barrier", "peer", "lookup", "unreg"]
-)
-def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault):
-    import torch
-
+@pytest.fixture
+def shared_setup(uva, monkeypatch, fault):
     lib = Library(fault)
     monkeypatch.setattr(uva.npu, "CHUNK_ROWS", 4)
     monkeypatch.setattr(uva.npu, "_host_library", lambda: lib)
@@ -155,7 +151,7 @@ def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault)
         if fault in ("gather", "unreg"):
             raise RuntimeError("gather failed")
         errors[0] = error
-        errors[1] = "peer failed" if fault == "peer" else None
+        errors[1] = "peer failed" if fault == "peer" and len(names) == 1 else None
 
     def barrier(**kwargs):
         if fault == "barrier":
@@ -172,18 +168,44 @@ def test_shared_setup_drains_local_mappings_on_failures(uva, monkeypatch, fault)
         ),
     )
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
+    return lib, names, group
+
+
+@pytest.mark.parametrize(
+    "fault", ["broadcast", "gather", "barrier", "peer", "lookup", "unreg"]
+)
+def test_shared_setup_drains_local_mappings_on_failures(uva, shared_setup, fault):
+    import torch
+
+    lib, names, group = shared_setup
+    module = torch.nn.Module()
     with pytest.raises(RuntimeError, match="failed") as exc:
-        uva.AFDSharedUvaBuffer(
-            (9, 2), torch.uint8, "cpu", group, "codes", torch.nn.Module()
-        )
+        uva.AFDSharedUvaBuffer((9, 2), torch.uint8, "cpu", group, "codes", module)
+    assert "codes_ptrs" not in dict(module.named_buffers())
     if fault == "unreg":
         assert len(lib.live) == 2
         owner = exc.value.host_buffer
+        replacement = torch.tensor([10, 20, 30])
+        module.register_buffer("codes_ptrs", replacement, persistent=False)
         owner.close()
         owner.close()
+        assert module.get_buffer("codes_ptrs") is replacement
     assert not lib.live and not lib.freed
     with pytest.raises(FileNotFoundError):
         uva.shared_memory.SharedMemory(name=names[0])
+
+    if fault == "peer":
+        retry = uva.AFDSharedUvaBuffer(
+            (9, 2), torch.uint8, "cpu", group, "codes", module
+        )
+        try:
+            assert module.get_buffer("codes_ptrs") is retry.ptrs
+            assert "codes_ptrs" not in module.state_dict()
+        finally:
+            retry.close()
+        retry.close()
+        assert "codes_ptrs" not in dict(module.named_buffers())
+        assert not lib.live
 
 
 def test_shared_reader_can_outlive_the_owner(uva, monkeypatch):
