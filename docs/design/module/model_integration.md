@@ -292,8 +292,11 @@ which rejects them before construction with the same message for every model:
 speculative decoding and LoRA for the DeepSeek V2/V3 family, Qwen3 MoE and
 Qwen3.5/3.6, and LoRA for DeepSeek V4, whose Attention keeps the MTP hidden
 states. `validate_gpu_model_runner_v2_config` already rejects pipeline
-parallelism, EPLB and the `use_sequence_parallel_moe` config flag for every GPU
-model at Worker startup, so the shared check leaves them out.
+parallelism, EPLB and the `use_sequence_parallel_moe` config flag for GPU
+models at Worker startup (except DeepEP M2N Attention wrappers listed in
+`ATTENTION_DP_TP_MODEL_ARCHITECTURES` that split routed tokens across TP
+independently of `use_sequence_parallel_moe`, such as Mistral 5), so the shared
+check leaves them out.
 
 ### DeepSeek V4 CUDA boundary
 
@@ -555,9 +558,13 @@ consolidated sublayer checkpoint keys via `blocks_of_sublayers` and
 and MTP tensors.
 
 This path is CUDA-only, text-only (`--language-model-only` for multimodal
-checkpoints), and DeepEP M2N only with `compute_gate_on_attention=true`. It
-rejects P2P, DBO/ubatching, dense-only checkpoints, missing `moe_latent_size`,
-speculative decoding, LoRA, and NPU execution.
+checkpoints), and DeepEP M2N only with `compute_gate_on_attention=true`.
+Attention accepts `DP > 1` combined with `TP > 1` even though vLLM sets
+`use_sequence_parallel_moe` automatically for that layout, because
+`AFDMistral5DecoderLayer` splits routed tokens across TP directly via
+`sequence_parallel_chunk` and keeps `sp_residual` disabled. It rejects P2P,
+DBO/ubatching, dense-only checkpoints, missing `moe_latent_size`, speculative
+decoding, LoRA, and NPU execution.
 
 ## Forward-context contract
 

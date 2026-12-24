@@ -377,6 +377,102 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         )
 
 
+@pytest.mark.parametrize(
+    "role,connector,architecture,accepted",
+    [
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Mistral5ForCausalLM",
+            True,
+            id="mistral5-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "AFDMistral5ForCausalLM",
+            True,
+            id="afd-mistral5-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Mistral5ForConditionalGeneration",
+            True,
+            id="mistral5-mm-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "AFDMistral5ForConditionalGeneration",
+            True,
+            id="afd-mistral5-mm-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Qwen3MoeForCausalLM",
+            False,
+            id="qwen3-moe-rejects-sp-moe",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "DeepseekV2ForCausalLM",
+            False,
+            id="deepseek-v2-rejects-sp-moe",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Qwen3_5MoeForConditionalGeneration",
+            False,
+            id="qwen3-5-rejects-sp-moe",
+        ),
+        pytest.param(
+            "ffn",
+            "DeepEPM2NAFDConnector",
+            "Mistral5RoutedExperts",
+            False,
+            id="ffn-rejects-sp-moe",
+        ),
+        pytest.param(
+            "attention",
+            "P2pNcclAFDConnector",
+            "Mistral5ForCausalLM",
+            False,
+            id="p2p-rejects-sp-moe",
+        ),
+    ],
+)
+def test_routed_transport_allows_dp_tp_sp_moe_only_for_supported_attention_models(
+    mrv2_config, role, connector, architecture, accepted
+):
+    mrv2_config.additional_config["afd"].update(
+        role=role,
+        connector=connector,
+        compute_gate_on_attention=True,
+        num_attention_ranks=4,
+        num_ffn_ranks=2,
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    mrv2_config.parallel_config.data_parallel_size = 2
+    mrv2_config.parallel_config.tensor_parallel_size = 2 if role == "attention" else 1
+    mrv2_config.parallel_config.use_sequence_parallel_moe = True
+    mrv2_config.parallel_config.enable_dbo = False
+    mrv2_config.parallel_config.use_ubatching = False
+
+    if accepted:
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda"
+        )
+        return
+    with pytest.raises(RuntimeError, match="static expert parallelism"):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda"
+        )
+
+
 def _symmetric_ranks(dp_size, tp_size):
     return {
         "parallel_config.data_parallel_size": dp_size,
