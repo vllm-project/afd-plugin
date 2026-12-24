@@ -1095,6 +1095,7 @@ def _experts_spec(
     fp8_use_ue8m0: bool = False,
     descriptor: dict | None = None,
     expert_alignment: int = 1,
+    grouped_rows: bool | None = None,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
@@ -1102,6 +1103,7 @@ def _experts_spec(
         fp8_use_ue8m0=fp8_use_ue8m0,
         descriptor=descriptor or TRITON_EXPERTS,
         expert_alignment=expert_alignment,
+        grouped_rows=grouped_rows,
     )
 
 
@@ -1170,6 +1172,20 @@ def test_model_check_adopts_the_ffn_experts_group_alignment():
     agreed = validate_model_infos(infos, SMALL_LAYOUT)
 
     assert agreed.expert_alignment == 128
+    assert agreed.grouped_rows is True
+
+
+def test_model_check_adopts_packed_grouped_rows():
+    """FFN experts that read packed grouped rows (HummingGroupedExperts) keep
+    expert_alignment=1 while requesting grouped_rows=True (do_expand=True)."""
+    infos = _model_infos(alignments=(1, 1), grouped_rows=True)
+
+    agreed = validate_model_infos(infos, SMALL_LAYOUT)
+
+    assert agreed.expert_alignment == 1
+    assert agreed.grouped_rows is True
+    with pytest.raises(ValueError, match="grouped_rows=False"):
+        ExpertsSpec(expert_ids={1: (0,)}, expert_alignment=128, grouped_rows=False)
 
 
 def test_model_check_skips_when_no_rank_reports():
@@ -1282,12 +1298,16 @@ def test_lanes_are_afdep_comm_buffers_with_the_role_counts(
     assert config["allow_hybrid_mode"] is True
 
 
-@pytest.mark.parametrize(("expert_alignment", "do_expand"), [(1, False), (128, True)])
+@pytest.mark.parametrize(
+    ("expert_alignment", "grouped_rows", "do_expand"),
+    [(1, False, False), (1, True, True), (128, True, True)],
+    ids=["token-major", "packed-grouped", "aligned-grouped"],
+)
 def test_agreed_expert_alignment_selects_the_afdep_comm_receive(
-    monkeypatch, expert_alignment, do_expand
+    monkeypatch, expert_alignment, grouped_rows, do_expand
 ):
-    """The agreed alignment selects the receive: grouped rows (``do_expand``)
-    above 1, token rows at 1.
+    """The agreed layout selects the receive: grouped rows (``do_expand``)
+    when ``grouped_rows`` is set or alignment is above 1, token rows at 1.
 
     Why: every rank must pass the same layout to the collective dispatch.
     """
@@ -1296,6 +1316,7 @@ def test_agreed_expert_alignment_selects_the_afdep_comm_receive(
     topology = M2NTopology(ffn_size=2, attn_size=2)
     connector = _connector("ffn", 0, topology, {})
     connector.expert_alignment = expert_alignment
+    connector._grouped_rows = grouped_rows
     connector.transport_group = SimpleNamespace()
     connector.transport = plan_transport_layout(
         [RankPlacement(*topology.role(rank), "host:a") for rank in range(4)],
@@ -1720,8 +1741,12 @@ def test_ffn_token_major_receive_without_ids_fails(monkeypatch):
         connector.run_experts(payload, lambda rows, out: None)
 
 
-@pytest.mark.parametrize("expert_alignment", [1, 128], ids=["token", "expert"])
-def test_ffn_reports_the_largest_receive(expert_alignment):
+@pytest.mark.parametrize(
+    ("expert_alignment", "grouped_rows"),
+    [(1, False), (1, True), (128, True)],
+    ids=["token", "packed-expert", "aligned-expert"],
+)
+def test_ffn_reports_the_largest_receive(expert_alignment, grouped_rows):
     """The receive bound: token-major, one row per token with top_k routes;
     expert-major, up to min(top_k, experts per rank) rows per token plus each
     group's padding, rounded up to the alignment.
@@ -1733,11 +1758,12 @@ def test_ffn_reports_the_largest_receive(expert_alignment):
     connector._initialized = True
     connector.capacity_tokens_per_rank = 64
     connector.expert_alignment = expert_alignment
+    connector._grouped_rows = grouped_rows
     experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
 
     rows, top_k = connector.max_received_rows
 
-    if expert_alignment == 1:
+    if not grouped_rows:
         assert (rows, top_k) == (3 * 64, M2N_TOP_K)
         return
     live = 3 * 64 * min(M2N_TOP_K, experts_per_rank)

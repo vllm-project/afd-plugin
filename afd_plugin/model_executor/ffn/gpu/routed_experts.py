@@ -32,11 +32,12 @@ until it can preserve the connector's layout and scale placement together.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import torch
 from vllm.model_executor.custom_op import op_registry_oot
@@ -46,6 +47,9 @@ from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapMan
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     _valid_deep_gemm,
     _valid_deep_gemm_shape,
+)
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingGroupedExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
@@ -65,6 +69,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     get_mk_alignment_for_contiguous_layout,
@@ -239,6 +244,63 @@ def decomposed_routed_experts() -> Iterator[None]:
         del op_registry_oot[name]
 
 
+_SCALE_ROWS_BLOCK = 1024
+
+
+@triton.jit
+def _scale_valid_rows_kernel(
+    out_ptr,
+    weights_ptr,
+    num_valid_ptr,
+    hidden: tl.constexpr,
+    block_h: tl.constexpr,
+):
+    row = tl.program_id(0)
+    num_valid = tl.load(num_valid_ptr)
+    if row >= num_valid:
+        return
+    weight = tl.load(weights_ptr + row).to(tl.float32)
+    offs = tl.arange(0, block_h)
+    row_base = row.to(tl.int64) * hidden
+    for start in range(0, hidden, block_h):
+        cols = start + offs
+        mask = cols < hidden
+        val = tl.load(out_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            out_ptr + row_base + cols,
+            (val * weight).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+
+def _scale_valid_rows(
+    out: torch.Tensor,
+    weights: torch.Tensor,
+    num_valid_tokens: torch.Tensor,
+) -> None:
+    """Multiply ``out[r]`` by ``weights[r]`` in fp32 for ``0 <= r < num_valid``.
+
+    Tail rows past ``num_valid`` are never read or written, keeping graph
+    replays free of uninitialized tail traffic and host syncs.
+    """
+    num_rows, hidden = out.shape
+    if num_rows == 0:
+        return
+    if not out.is_cuda:
+        live = min(int(num_valid_tokens.item()), num_rows)
+        if live > 0:
+            out[:live] = (out[:live].float() * weights[:live]).to(out.dtype)
+        return
+    block_h = min(triton.next_power_of_2(hidden), _SCALE_ROWS_BLOCK)
+    _scale_valid_rows_kernel[(num_rows,)](
+        out,
+        weights,
+        num_valid_tokens,
+        hidden=hidden,
+        block_h=block_h,
+    )
+
+
 def _local_expert_ids(routed_experts: RoutedExperts) -> tuple[int, ...]:
     expert_map = routed_experts.expert_map_manager.expert_map
     if expert_map is None:
@@ -284,6 +346,9 @@ class _BoundLayer:
     expert_map: torch.Tensor | None
     # Runs grouped rows with vLLM's grouped DeepGEMM in place (_run_grouped).
     reads_grouped_rows: bool = False
+    # Runs packed grouped rows directly on HummingGroupedExperts
+    # (_run_humming_grouped), bypassing permute/sort/unpermute.
+    reads_humming_grouped_rows: bool = False
 
     @property
     def impl(self) -> FusedMoEKernelModularImpl:
@@ -354,6 +419,17 @@ def _reads_grouped_rows(
         and _valid_deep_gemm_shape(M=alignment, N=intermediate, K=hidden)
         and current_platform.is_device_capability_family(90)
         and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
+    )
+
+
+def _reads_humming_grouped_rows(
+    fused_experts: FusedMoEExpertsModular,
+) -> bool:
+    """Whether the layer can run packed expert-major rows directly on
+    ``HummingGroupedExperts`` without permute/sort/unpermute."""
+    return (
+        isinstance(fused_experts, HummingGroupedExperts)
+        and not fused_experts.is_batched()
     )
 
 
@@ -470,6 +546,7 @@ def _bind_layer(
         reads_grouped_rows=_reads_grouped_rows(
             fused_experts, w1, w2, routed_experts.activation
         ),
+        reads_humming_grouped_rows=_reads_humming_grouped_rows(fused_experts),
     )
 
 
@@ -505,7 +582,9 @@ def _describe(layer: _BoundLayer) -> dict[str, Any]:
         "activation": str(layer.activation),
         "w1": [str(layer.w1.dtype), list(layer.w1.shape)],
         "w2": [str(layer.w2.dtype), list(layer.w2.shape)],
-        "reads_grouped_rows": layer.reads_grouped_rows,
+        "reads_grouped_rows": (
+            layer.reads_grouped_rows or layer.reads_humming_grouped_rows
+        ),
     }
 
 
@@ -536,20 +615,31 @@ class FFNRoutedExperts:
         wire_format = payload_format(
             [layer.fused_experts for layer in self._bound.values()]
         )
-        # Grouped rows run in place only if every layer can: the connector
-        # pads the groups for all layers alike.
-        self._grouped = bool(self._bound) and all(
+        # Grouped rows run in place only if every layer agrees on the same
+        # grouped path: DeepGEMM (aligned groups) or Humming (packed groups).
+        self._deepgemm_grouped = bool(self._bound) and all(
             layer.reads_grouped_rows for layer in self._bound.values()
         )
-        self._expert_alignment = (
-            get_mk_alignment_for_contiguous_layout()[0] if self._grouped else 1
+        self._humming_grouped = (
+            not self._deepgemm_grouped
+            and bool(self._bound)
+            and all(layer.reads_humming_grouped_rows for layer in self._bound.values())
         )
-        self._fp8_ue8m0 = self._grouped and is_deep_gemm_e8m0_used()
-        if self._grouped:
+        self._grouped = self._deepgemm_grouped or self._humming_grouped
+        self._expert_alignment = (
+            get_mk_alignment_for_contiguous_layout()[0] if self._deepgemm_grouped else 1
+        )
+        self._fp8_ue8m0 = self._deepgemm_grouped and is_deep_gemm_e8m0_used()
+        if self._deepgemm_grouped:
             logger.info(
                 "Routed experts read rows grouped per expert in place "
                 "(vLLM grouped DeepGEMM, group alignment %d)",
                 self._expert_alignment,
+            )
+        elif self._humming_grouped:
+            logger.info(
+                "Routed experts read packed rows grouped per expert in place "
+                "(vLLM HummingGroupedExperts, group alignment 1)"
             )
         self.spec = ExpertsSpec(
             expert_ids=expert_ids,
@@ -563,9 +653,13 @@ class FFNRoutedExperts:
                 for layer_idx, layer in self._bound.items()
             },
             expert_alignment=self._expert_alignment,
+            grouped_rows=self._grouped,
         )
         # Inputs the FFN does not route (the prepare step reads the rows).
         self._no_routes: tuple[torch.Tensor, torch.Tensor] | None = None
+        # Shared [E_local + 1] offsets buffer [0, end_0, ..., end_{E-1}] for
+        # HummingGroupedExperts packed grouped execution.
+        self._humming_expert_offsets: torch.Tensor | None = None
         # One callable per layer, built once: the runner asks for each layer
         # on every step.
         self._layers: dict[int, LayerExperts] = {
@@ -585,6 +679,13 @@ class FFNRoutedExperts:
             torch.empty((0, top_k), dtype=torch.float32, device=device),
             torch.empty((0, top_k), dtype=torch.int32, device=device),
         )
+        if self._humming_grouped:
+            max_local_experts = max(
+                layer.num_local_experts for layer in self._bound.values()
+            )
+            self._humming_expert_offsets = torch.zeros(
+                max_local_experts + 1, dtype=torch.int32, device=device
+            )
         for layer in self._bound.values():
             layer.reserve_workspaces(max_rows, top_k)
             if layer.reads_grouped_rows and top_k == 1:
@@ -604,6 +705,9 @@ class FFNRoutedExperts:
         self._buffers.check(rows.num_rows, rows.top_k)
         if self._takes_grouped(layer, rows, out):
             self._run_grouped(layer, rows, out)
+            return
+        if self._takes_humming_grouped(layer, rows, out):
+            self._run_humming_grouped(layer, rows, out)
             return
         assert self._no_routes is not None
         no_weights, no_ids = self._no_routes
@@ -659,7 +763,7 @@ class FFNRoutedExperts:
     ) -> bool:
         """Host-side shape checks only, so a captured graph keeps its path."""
         return (
-            self._grouped
+            self._deepgemm_grouped
             and layer.reads_grouped_rows
             and rows.expert_ends is not None
             and rows.expert_input_alignment == self._expert_alignment
@@ -670,6 +774,123 @@ class FFNRoutedExperts:
             and out.is_contiguous()
             and tuple(out.shape) == (rows.num_rows, layer.hidden_size)
         )
+
+    def _takes_humming_grouped(
+        self, layer: _BoundLayer, rows: RoutedRows, out: torch.Tensor
+    ) -> bool:
+        """Host-side shape checks for packed grouped Humming execution."""
+        return (
+            self._humming_grouped
+            and layer.reads_humming_grouped_rows
+            and self._humming_expert_offsets is not None
+            and rows.expert_ends is not None
+            and rows.expert_input_alignment == 1
+            and out.dtype == layer.act_dtype
+            and out.is_contiguous()
+            and tuple(out.shape) == (rows.num_rows, layer.hidden_size)
+        )
+
+    def _run_humming_grouped(
+        self, layer: _BoundLayer, rows: RoutedRows, out: torch.Tensor
+    ) -> None:
+        """Packed grouped rows on vLLM's ``HummingGroupedExperts`` directly
+        from ``rows.expert_ends`` without token-major permute/sort/unpermute.
+
+        With ``expert_input_alignment=1``, expert ``e`` occupies contiguous
+        rows ``[expert_offsets[e], expert_offsets[e + 1])`` where
+        ``expert_offsets = [0, *rows.expert_ends]``. Tail rows past
+        ``expert_offsets[-1]`` are skipped by both ``process_input`` and
+        ``_scale_valid_rows`` and ignored by ``worker_reply``.
+        """
+        assert rows.expert_ends is not None
+        assert self._humming_expert_offsets is not None
+        fused_experts = cast(HummingGroupedExperts, layer.fused_experts)
+        num_rows = rows.num_rows
+        expert_offsets = self._humming_expert_offsets[: layer.num_local_experts + 1]
+        expert_offsets[1:].copy_(rows.expert_ends)
+        num_valid_tokens = expert_offsets[-1:]
+
+        ws13_shape, ws2_shape, _ = fused_experts.workspace_shapes(
+            num_rows,
+            0,
+            layer.hidden_size,
+            1,
+            layer.global_num_experts,
+            layer.num_local_experts,
+            None,
+            layer.activation,
+        )
+        workspace13, workspace2 = _workspaces(
+            (ws13_shape, layer.act_dtype),
+            (ws2_shape, layer.act_dtype),
+            device=out.device,
+        )
+        buffers = fused_experts.prepare_buffers(
+            workspace13, workspace2, num_rows, 1, layer.activation
+        )
+        valid_shape_m = math.ceil(
+            num_rows * layer.num_local_experts / layer.global_num_experts
+        )
+
+        x, x_scale = rows.x, rows.x_scale
+        if x_scale is not None:
+            # DeepEP returns block-128 scales col-major; Humming expects
+            # row-major [M, K // 128] float32.
+            x, x_scale = x.contiguous(), x_scale.contiguous()
+            inputs, input_scale, input_scale_2 = fused_experts.process_input(
+                "w13",
+                inputs=x,
+                input_scale=x_scale,
+                quanted_input=buffers.get("quanted_gate_up_input", None),
+            )
+        else:
+            w13_config = fused_experts.humming_configs["w13"]
+            w1_hadamard = fused_experts.quant_config.w1_hadamard_block_size
+            needs_w13_proc = w13_config.input_quant_mode.should_quantize or (
+                w1_hadamard is not None and w1_hadamard > 1
+            )
+            inputs, input_scale, input_scale_2 = fused_experts.process_input(
+                "w13",
+                inputs=x,
+                input_scale=None,
+                quanted_input=buffers.get("quanted_gate_up_input", None),
+                num_valid_tokens=num_valid_tokens if needs_w13_proc else None,
+            )
+
+        fused_experts.humming_forward(
+            "w13",
+            inputs=inputs,
+            weight=layer.w1,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=buffers["gate_up_output"],
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_offsets,
+            compute_config=fused_experts.compute_config_str,
+            tuning_config=fused_experts.w13_tuning_config_str,
+        )
+
+        inputs, input_scale, input_scale_2 = fused_experts.process_input(
+            "w2",
+            inputs=buffers["gate_up_output"],
+            quanted_input=buffers["quanted_down_input"],
+            activation=layer.activation,
+            num_valid_tokens=num_valid_tokens,
+        )
+
+        fused_experts.humming_forward(
+            "w2",
+            inputs=inputs,
+            weight=layer.w2,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=out,
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_offsets,
+            compute_config=fused_experts.compute_config_str,
+            tuning_config=fused_experts.w2_tuning_config_str,
+        )
+        _scale_valid_rows(out, rows.topk_weights, num_valid_tokens)
 
     @staticmethod
     def _grouped_workspace_specs(

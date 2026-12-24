@@ -739,13 +739,15 @@ class AgreedExperts:
         fp8_use_ue8m0: Attention quantizes the FP8 payload with scales
             rounded up to powers of two, as vLLM's quantization rounds them
             on the FFN.
-        expert_alignment: Row alignment of each local expert's group:
-            above 1 the expert-major receive, 1 the token-major one.
+        expert_alignment: Row alignment of each local expert's group.
+        grouped_rows: Whether the FFN receives rows grouped per local expert
+            (``do_expand=True``) rather than one row per token.
     """
 
     payload_format: str = BF16_PAYLOAD_FORMAT
     fp8_use_ue8m0: bool = False
     expert_alignment: int = DEFAULT_EXPERT_ALIGNMENT
+    grouped_rows: bool = False
 
 
 def validate_model_infos(
@@ -804,6 +806,12 @@ def validate_model_infos(
                 spec["payload_format"],
                 spec["fp8_use_ue8m0"],
                 spec["expert_alignment"],
+                bool(
+                    spec.get(
+                        "grouped_rows",
+                        int(spec["expert_alignment"]) > DEFAULT_EXPERT_ALIGNMENT,
+                    )
+                ),
             )
         )
         for spec in specs
@@ -813,10 +821,18 @@ def validate_model_infos(
     alignment = int(specs[0]["expert_alignment"])
     if alignment < 1:
         raise RuntimeError(f"FFN experts ask for expert_alignment={alignment}")
+    grouped_rows = bool(
+        specs[0].get("grouped_rows", alignment > DEFAULT_EXPERT_ALIGNMENT)
+    )
+    if not grouped_rows and alignment > DEFAULT_EXPERT_ALIGNMENT:
+        raise RuntimeError(
+            f"FFN experts ask for non-grouped expert_alignment={alignment}"
+        )
     return AgreedExperts(
         payload_format=str(specs[0]["payload_format"]),
         fp8_use_ue8m0=bool(specs[0]["fp8_use_ue8m0"]),
         expert_alignment=alignment,
+        grouped_rows=grouped_rows,
     )
 
 
@@ -1008,6 +1024,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.is_fp8_payload = False
         self.payload_dtype = self.dtype
         self.expert_alignment = DEFAULT_EXPERT_ALIGNMENT
+        self._grouped_rows = False
         self.world_rank = self.layout.world_rank(afd_config.role, role_rank)
         # The FFN runs without TP and learns the Attention TP size and the
         # resulting capacity in the handshake (``_handshake``).
@@ -1200,6 +1217,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
         self.fp8_use_ue8m0 = self.is_fp8_payload and agreed.fp8_use_ue8m0
         self.expert_alignment = agreed.expert_alignment
+        self._grouped_rows = agreed.grouped_rows
         if self.world_rank == 0:
             logger.info(
                 "DeepEP M2N wire: %s%s; receive: %s",
@@ -1348,9 +1366,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
 
     @property
     def token_major(self) -> bool:
-        """FFN receives one row per token with its local expert ids (agreed
-        ``expert_alignment`` of 1), not rows grouped per expert."""
-        return self.expert_alignment == DEFAULT_EXPERT_ALIGNMENT
+        """FFN receives one row per token with its local expert ids, not rows
+        grouped per local expert."""
+        return not (
+            self._grouped_rows or self.expert_alignment > DEFAULT_EXPERT_ALIGNMENT
+        )
 
     @property
     def domain(self) -> tuple[int, int]:
