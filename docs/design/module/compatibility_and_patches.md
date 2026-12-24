@@ -128,7 +128,7 @@ not the package dependency policy.
 | [`async_dp_forward_context.py`](../../../afd_plugin/compat/patches/async_dp_forward_context.py): `vllm.forward_context.set_forward_context` plus already-imported worker aliases | Skips native `DPMetadata` construction/coordination only for AFD async-DP; otherwise uses the copied upstream flow. | Imported by `register_afd`; same target/dev/unknown guard. Rebinds known already-imported aliases so callers do not retain the old function. | [`test_async_dp_forward_context.py`](../../../tests/unit/compat/patches/test_async_dp_forward_context.py) covers async skip and non-async coordination. | Remove when vLLM supports a per-engine-role opt-out from native MoE DP metadata coordination. |
 | [`config_validation.py`](../../../afd_plugin/compat/patches/config_validation.py): `EngineArgs.create_engine_config`, `VllmConfig.__post_init__` | For AFD-owned ubatching with a non-DeepEP backend, temporarily presents `deepep_low_latency` during upstream validation and restores the configured backend. After upstream platform normalization, maps an initial `worker_cls="auto"` to the role-specific CUDA or standard Ascend AFD worker. Native hybrid/multimodal DBO rejection remains intact, including Qwen3.5/3.6 GDN models. | Imported by `register_afd`; accepts the target version, development versions, or missing version metadata. Saves originals on upstream modules under AFD-specific attributes before installing wrappers. Explicit worker paths and non-AFD configs are not remapped. | [`test_config_validation.py`](../../../tests/unit/compat/patches/test_config_validation.py) covers backend relaxation, four role/platform mappings, explicit and non-AFD preservation, repeated validation, unsupported platforms, and dev versions. | Remove the backend branch when upstream validation distinguishes plugin-owned ubatching; remove worker mapping when vLLM offers plugin-owned role-aware worker selection. |
 | [`engine_core.py`](../../../afd_plugin/compat/patches/engine_core.py): `EngineCore.__init__`, `_initialize_kv_caches`, `shutdown`; `EngineCoreProc.run_busy_loop`; `DPEngineCoreProc.run_busy_loop` | AFD FFN becomes a connector daemon: construct executor, skip scheduler/KV setup, return an empty KV-shaped result on late paths, start/monitor/stop the FFN worker loop, and use FFN-safe shutdown. Non-FFN branches copy pinned upstream behavior. | Imported by `register_afd`; Installs under the target/dev compatibility check (also permitting missing version metadata); no saved-original sentinel. Direct class assignment remains tied to the pinned upstream implementation. | [`test_engine_core.py`](../../../tests/unit/compat/patches/test_engine_core.py) covers FFN initialization, non-FFN behavior, and daemon start/stop; role runtime tests cover error propagation. | Remove when vLLM offers a headless connector-daemon engine lifecycle or an executor mode that does not require scheduler/KV ownership. |
-| [`npu/v41_dbo.py`](../../../afd_plugin/compat/patches/npu/v41_dbo.py) | Keep native Engram validation and all DBO conflicts except the text-only wrapper restriction for the eligible V4.1 target below. On eligible V4.1 DBO Attention shutdown, retire an idle output reader before closing the engine and drain active clients first. | The NPU plugin installs both config checks before config construction. Installation and per-instance shutdown both require the full DBO opt-in. Other clients retain native shutdown order even in a shared process. Class sentinels retain originals across repeated registration. | [Config and shutdown tests](../../../tests/unit/compat/patches/npu/test_v41_dbo.py) and [stage isolation tests](../../../tests/unit/model_executor/models/npu/test_v41_microbatch.py) | Remove the checks when upstream accepts plugin-managed Engram batches. Remove the shutdown wrapper when upstream handles idle readers. |
+| [`npu/v41_dbo.py`](../../../afd_plugin/compat/patches/npu/v41_dbo.py) | Keep native Engram validation on each eligible V4.1 stage and preserve unrelated DBO conflicts. Retire idle readers before engine close and drain active clients first. | The NPU plugin installs both config checks before config construction. The per-instance shutdown patch covers the V4.1 DBO opt-in and native V4.1 CAM V2 peers in PA-only or mixed deployments, including peers with DBO off. Other clients retain native shutdown order. | [Config and shutdown tests](../../../tests/unit/compat/patches/npu/test_v41_dbo.py) and [stage isolation tests](../../../tests/unit/model_executor/models/npu/test_v41_microbatch.py) | Remove the checks when upstream accepts plugin-managed Engram batches. Remove the shutdown wrapper when upstream handles idle readers. |
 | [`npu/engram_uva.py`](../../../afd_plugin/compat/patches/npu/engram_uva.py) | Register complete host table chunks and resolve each device address independently. | Scope both buffer factories to the V4.1 Attention model constructor with a nonzero registration cap. Restore the original bindings on exit, including failure. | [Registration and retry tests](../../../tests/unit/compat/patches/npu/test_engram_uva.py) | Remove when native private and DP-shared host buffers support segmented registration. |
 | [`npu/ascend_platform.py`](../../../afd_plugin/compat/patches/npu/ascend_platform.py): `NPUPlatform.check_and_update_config` | Snapshots AFD DBO state, runs upstream normalization, and restores configured `enable_dbo`, `ubatch_size`, and `all2all_backend` in `finally`; non-AFD behavior is unchanged. | Installed through the config facade during AFD NPU normalization and verified again by the worker runtime facade; no version guard. Saves the original on the class and uses a class sentinel. The runtime facade caches success only after the wrapper is installed, so an early missing vLLM-Ascend import remains retryable. | [`test_runtime.py`](../../../tests/unit/compat/test_runtime.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py). | Remove when vLLM-Ascend recognizes plugin-owned DBO workers or no longer clears these fields. |
 | [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves config identity, validation, singleton publication, and cache refresh. DP children install the factory before native Ascend initialization. | Installed by the NPU config facade; rebinds already-loaded aliases. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
@@ -136,6 +136,18 @@ not the package dependency policy.
 | [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
 
 ### Experimental V4.1 Engram microbatching on Ascend
+
+#### CAM V2 prefill with native FFN
+
+The [V4.1 PA recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md)
+enables two eager stages with `--enable-dbo` and DP-shared host Engram.
+For mixed PA and DA, the placement check derives PA's local size from the
+prefill source mask. Each stage runs native single-batch validation and
+owns its replay state. The parent prepares Engram once per step using the
+original request boundaries. The stages consume disjoint views of the
+result. DA and the shared FFN retain their own scheduling.
+
+#### Persistent MegaFFN Attention
 
 Keep vLLM at `62d4bc3c` and vLLM-Ascend at `7dcdb690`. Include `afd` in
 `VLLM_PLUGINS` before startup. On the Attention side set `P2_V41_DBO=1`
@@ -184,7 +196,7 @@ non-dummy one-token decode requests split 1+1 are eligible. Each sequence
 length must be at least two. Prefill, mixed batches, profiling dry runs
 and unsupported layouts stay on the original path.
 
-**Ownership and ordering**
+##### Ownership and ordering
 
 - Each runner child warms up eagerly and owns one metadata graph and one
   prefix graph per layer. Three layers give two plus six graphs. The runner
@@ -213,7 +225,7 @@ and unsupported layouts stay on the original path.
   the original stream wait and output lifetime tracking. No new stream
   synchronization is added to steady replay.
 
-**Fallback and first capture**
+##### Fallback and first capture
 
 Before capture, a change of input storage, stream or builder starts another
 eager warmup for that child. Capture requires a second eligible step with
@@ -240,7 +252,7 @@ First capture is on the request path. In `torch_npu 2.10.0.post7`,
 can therefore stall the peer and incurs eight such calls. Keep the official
 capture contexts intact. Record first capture separately from warm replay.
 
-**Validation still required on the revised code**
+##### Validation still required on the revised code
 
 CPU tests cover eligibility, warmup rebinding, shared metadata remapping,
 RoPE fallback, router handoff and failure propagation. Run
@@ -255,8 +267,9 @@ device release. Measure steady performance separately with tracing off.
 The optional `P2_ENGRAM_REGISTER_MIB=4096` setting works independently of
 DBO. Private host buffers round down to a whole number of gather chunks.
 Shared host buffers register one gather chunk per mapping on each rank.
-Leaving the setting unset or zero keeps native allocation. Shared allocation
-support is independent of DBO, which requires private tables.
+Leaving the setting unset or zero keeps native allocation. The persistent
+MegaFFN DBO path described here requires private tables. Native CAM V2 PA
+DBO uses the DP-shared CPU allocation described above.
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 

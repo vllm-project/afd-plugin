@@ -346,6 +346,13 @@ The native operators write their status outputs into the owner's buffers.
 Attention leaves these outputs on device for both model and standalone
 calls. It drains the last return before destroying the registered windows.
 The opt-in CAM V2 PA/DA sessions own their own window and completion rules.
+In mixed mode PA validates its DBO layout against its own source mask.
+DA negotiates its window count separately. Each native FFN worker serves
+both paths with separate, non-overlapping registered windows. Layer 1 uses
+the existing CTP queues. When the driver reports only a local Layer 0
+mesh, the V2 owner maps each opposite-role device to a distinct UB_MEM
+endpoint. Both paths publish readiness after the payload and retire a
+window only after the matching return generation.
 
 Worker/feature admission follows
 [validation ownership](plugin_boundary.md#adding-or-moving-a-check): the

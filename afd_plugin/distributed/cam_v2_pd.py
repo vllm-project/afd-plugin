@@ -266,9 +266,12 @@ def cam_v2_pd_placement(
         )
     v41_multi_dp_only = (
         role == "pa"
-        and mode == "pa"
         and dp > 1
         and pcp == width == 1
+        and (
+            mode == "pa"
+            or (afd_config.ffn_compute_backend == "native" and parallel.enable_dbo)
+        )
         and vllm_config.model_config.hf_text_config.model_type in _V41_TEXT_MODEL_TYPES
     )
     # Lift this restriction once staggered requests no longer stop early.

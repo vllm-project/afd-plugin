@@ -29,11 +29,12 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner  # noqa: E402
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
 from afd_plugin.v1.worker.npu import ubatch_runner as npu_ubatch  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 Runner = npu_v2.AFDNPUAttentionModelRunnerV2
 
 
-def _runner(*, async_dp=False):
+def _runner(*, async_dp=False, pd_role=None):
     runner = object.__new__(Runner)
     runner.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
@@ -51,6 +52,7 @@ def _runner(*, async_dp=False):
     runner.compilation_config = runner.vllm_config.compilation_config
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.speculator = None
+    runner.kv_connector = native_v2.NO_OP_KV_CONNECTOR
     runner.max_num_tokens = 7
     runner.debugger = None
     runner.afd_config = SimpleNamespace(
@@ -70,6 +72,17 @@ def _runner(*, async_dp=False):
     runner._afd_is_graph_capturing = True
     runner._afd_is_graph_replaying = True
     runner._afd_is_profile = False
+    if pd_role:
+        runner.vllm_config = npu_v41_dbo_config(attention=4, ffn=4)
+        runner.vllm_config.engram_config.dp_shared_memory = True
+        runner.vllm_config.parallel_config.enable_dbo = pd_role == "pa"
+        runner.vllm_config.parallel_config.data_parallel_size = 2
+        afd = runner.vllm_config.additional_config["afd"]
+        afd["ffn_compute_backend"] = "native"
+        afd.pop("mega_ffn_execution_mode")
+        afd["connector_extra_config"].update(
+            attention_topology="mixed", cam_v2_pd_role=pd_role, num_pa_dps=2
+        )
     return runner
 
 
@@ -82,11 +95,26 @@ def test_kv_control_context_does_not_publish_afd_metadata():
     assert context.additional_kwargs == {}
 
 
-@pytest.mark.parametrize("failure", [None, "profiler", "abort", "native"])
+@pytest.mark.parametrize(
+    "role,kv_name",
+    [
+        (None, None),
+        ("pa", None),
+        ("da", "MooncakeConnectorV2"),
+        ("pa", "MooncakeHybridConnector"),
+        ("da", "MooncakeHybridConnector"),
+    ],
+)
+@pytest.mark.parametrize(
+    "failure", [None, "profiler", "abort", "native", "connector", "kv"]
+)
 def test_shutdown_joins_native_children_and_releases_owned_stage_state(
-    monkeypatch, failure
+    monkeypatch, failure, role, kv_name
 ):
-    runner = _runner()
+    runner = _runner(async_dp=role is not None, pd_role=role)
+    if kv_name:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector=kv_name)
+    hybrid = kv_name == "MooncakeHybridConnector"
     calls = []
 
     def call(name):
@@ -98,12 +126,18 @@ def test_shutdown_joins_native_children_and_releases_owned_stage_state(
     runner.connector.close = lambda: call("connector")
     monkeypatch.setattr(npu_v2, "stop_afd_npu_profiler", lambda _: call("profiler"))
     monkeypatch.setattr(NPUModelRunner, "shutdown", lambda _: call("native"))
-    if failure:
+    monkeypatch.setattr(npu_v2.global_te, "unregister_buffer", lambda: call("kv"))
+    if failure and (failure != "kv" or hybrid):
         with pytest.raises(RuntimeError, match=failure):
             runner.shutdown()
     else:
         runner.shutdown()
-    assert calls == ["profiler", "abort", "native", "connector"]
+    # No active stage may publish after CAM closes. Eager V4.1 peers
+    # finish the transport handshake before freeing the Engram tables.
+    teardown = ["connector", "native"] if role else ["native", "connector"]
+    if hybrid:
+        teardown.insert(1, "kv")
+    assert calls == ["profiler", "abort", *teardown]
     assert (runner.ubatch_runner is None) is (failure != "native")
 
 

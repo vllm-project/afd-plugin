@@ -55,6 +55,8 @@ from afd_plugin.v1.worker.npu.mla_graph import (
 
 
 class NPUUBatchRunner(UBatchRunner):
+    # Match vLLM's nullable callback across the local begin and PA finish.
+    _pending_finish: Callable[[], Any] | None
     _decode_stages: tuple[V41DecodeStage, ...] = ()
     _decode_pair = False
 

@@ -54,6 +54,68 @@ def test_cam_pa_accepts_two_pcp_stages_without_legacy_flag(pa_config):
     assert v41_dbo.allows_pa_dbo(pa_config)
 
 
+@pytest.mark.parametrize(
+    "total,pa_dps,local_dp,shared,allowed",
+    [
+        (4, 2, 2, True, True),
+        (4, None, 2, True, True),
+        (5, 2, 2, True, True),
+        (4, 2, 4, True, False),
+        (4, 2, 2, False, False),
+        (8, 4, 4, True, False),
+    ],
+)
+def test_mixed_pa_dbo_uses_only_prefill_ranks(
+    pa_config, total, pa_dps, local_dp, shared, allowed
+):
+    afd = pa_config.additional_config["afd"]
+    afd["num_attention_ranks"] = total
+    extra = afd["connector_extra_config"]
+    extra.update(attention_topology="mixed", attn_ranks_per_dp=1)
+    if pa_dps is not None:
+        extra["num_pa_dps"] = pa_dps
+    pa_config.parallel_config.prefill_context_parallel_size = 1
+    pa_config.parallel_config.data_parallel_size = local_dp
+    pa_config.engram_config.dp_shared_memory = shared
+
+    assert v41_dbo.allows_pa_dbo(pa_config) is allowed
+
+
+@pytest.mark.parametrize(
+    "placement,backend,dbo,expected",
+    [
+        ("pa", "native", True, True),
+        ("pa", "native", False, False),
+        ("pa", "mega_ffn", True, False),
+        ("da", "native", True, False),
+        ("da", "native", False, False),
+        ("shared_ffn", "native", False, False),
+    ],
+)
+def test_mixed_replay_is_scoped_to_the_opted_in_prefill_service(
+    pa_config, placement, backend, dbo, expected
+):
+    afd = pa_config.additional_config["afd"]
+    afd["role"] = "ffn" if placement == "shared_ffn" else "attention"
+    afd["ffn_compute_backend"] = backend
+    afd["connector_extra_config"].update(
+        attention_topology="mixed",
+        cam_v2_pd_role=placement,
+        attn_ranks_per_dp=1,
+        num_pa_dps=2,
+    )
+    parallel = pa_config.parallel_config
+    parallel.data_parallel_size = 4 if placement == "shared_ffn" else 2
+    parallel.prefill_context_parallel_size = 1
+    parallel.enable_dbo = dbo
+
+    assert v41_dbo.is_cam_v2_pa(pa_config) is expected
+    assert v41_dbo.allows_pa_dbo(pa_config) is expected
+    assert v41_dbo.is_cam_v2_mixed_attention(pa_config) is (
+        backend == "native" and placement in ("pa", "da")
+    )
+
+
 @pytest.mark.parametrize("dbo", [False, True])
 def test_cam_pa_honors_legacy_aliases_and_connector_defaults(pa_config, dbo):
     afd = pa_config.additional_config["afd"]
@@ -157,6 +219,7 @@ def test_pa_backend_preflight_without_dbo(pa_config, role, backend):
     ("field", "value"),
     [
         ("cam_v2_pd_role", "da"),
+        ("cam_version", "v1"),
         ("attention_topology", "mixed"),
         ("attn_ranks_per_dp", 1),
         ("dynamicQuant", 1),
@@ -418,14 +481,25 @@ def test_drain_precedes_cancel_only_for_pending_clients(config, async_llm, pendi
     assert client.events == ([30, "cancel"] if pending else ["cancel", 30])
 
 
-@pytest.mark.parametrize("role,placement", [("attention", "pa"), ("ffn", "shared_ffn")])
+@pytest.mark.parametrize(
+    "topology,role,placement",
+    [
+        ("pa", "attention", "pa"),
+        ("pa", "ffn", "shared_ffn"),
+        ("mixed", "attention", "pa"),
+        ("mixed", "attention", "da"),
+        ("mixed", "ffn", "shared_ffn"),
+    ],
+)
 @pytest.mark.parametrize("pending", [False, True])
 def test_pa_service_drains_only_pending_clients(
-    pa_config, async_llm, pending, role, placement
+    pa_config, async_llm, pending, topology, role, placement
 ):
     afd = pa_config.additional_config["afd"]
     afd["role"] = role
-    afd["connector_extra_config"]["cam_v2_pd_role"] = placement
+    afd["connector_extra_config"].update(
+        cam_v2_pd_role=placement, attention_topology=topology
+    )
     pa_config.parallel_config.enable_dbo = False
     v41_dbo.install_shutdown(pa_config)
     client = async_llm(pa_config, pending)

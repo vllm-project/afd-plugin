@@ -16,11 +16,7 @@ from afd_plugin.config import (
     afd_config_from_mapping,
     parse_afd_config,
 )
-from afd_plugin.config_utils import (
-    cam_dynamic_quant,
-    cam_version,
-    coerce_extra_positive_int,
-)
+from afd_plugin.config_utils import cam_dynamic_quant, cam_version
 from afd_plugin.distributed.cam_v2_pd import (
     CAM_V2_PD_ROLE_KEY,
     cam_v2_pd_placement,
@@ -51,23 +47,30 @@ def is_v41_attention(config: VllmConfig | None) -> bool:
     )
 
 
-def _cam_v2_pa_config(config: VllmConfig) -> AFDConfig | None:
-    """Only the native V4.1 PA service and its paired FFN share this lifecycle."""
+def _cam_v2_service_config(config: VllmConfig) -> AFDConfig | None:
+    """All native V4.1 peers must drain before closing the PA transport."""
     if not isinstance(config.additional_config, Mapping):
         return None
     raw = config.additional_config.get("afd")
     if not isinstance(raw, Mapping):
         return None
     extra = raw.get("connector_extra_config")
-    if not isinstance(extra, Mapping) or extra.get("attention_topology") != "pa":
+    if not isinstance(extra, Mapping):
         return None
-    if extra.get("cam_v2_pd_role") not in ("pa", "shared_ffn"):
+    role = extra.get(CAM_V2_PD_ROLE_KEY)
+    topology = extra.get("attention_topology", "mixed")
+    if (
+        role not in ("pa", "da", "shared_ffn")
+        or extra.get("cam_version", "v2") != "v2"
+        or topology not in ("pa", "mixed")
+        or (role == "da" and topology != "mixed")
+    ):
         return None
     afd = afd_config_from_mapping(raw, validate=False)
     if (
         afd.connector == AFD_ASYNC_CONNECTOR
-        and (afd.role, extra["cam_v2_pd_role"])
-        in (("attention", "pa"), ("ffn", "shared_ffn"))
+        and (afd.role, role)
+        in (("attention", "pa"), ("attention", "da"), ("ffn", "shared_ffn"))
         and afd.ffn_compute_backend == "native"
         and cam_dynamic_quant(extra) == 0
         and config.model_config is not None
@@ -82,26 +85,58 @@ def _cam_v2_pa_config(config: VllmConfig) -> AFDConfig | None:
 
 
 def is_cam_v2_pa(config: VllmConfig) -> bool:
-    """V4.1 PA owns its replay plan even with DBO disabled."""
-    afd = _cam_v2_pa_config(config)
-    return afd is not None and afd.is_attention_server
+    """PA-only always owns replay. Mixed PA opts in with DBO."""
+    afd = _cam_v2_service_config(config)
+    if afd is None or not afd.is_attention_server:
+        return False
+    extra = afd.connector_extra_config
+    return extra.get(CAM_V2_PD_ROLE_KEY) == "pa" and (
+        extra.get("attention_topology") == "pa" or config.parallel_config.enable_dbo
+    )
+
+
+def is_cam_v2_mixed_attention(config: VllmConfig) -> bool:
+    """Both eager Attention roles use the same gate across the KV boundary."""
+    afd = _cam_v2_service_config(config)
+    return (
+        afd is not None
+        and afd.is_attention_server
+        and config.model_config.enforce_eager
+        and afd.connector_extra_config.get("attention_topology", "mixed") == "mixed"
+    )
+
+
+def drain_before_engram_shutdown(config: VllmConfig) -> bool:
+    """Eager peers can retire CAM before unregistering large host tables."""
+    afd = _cam_v2_service_config(config)
+    return (
+        afd is not None
+        and afd.is_attention_server
+        and config.model_config.enforce_eager
+        and config.engram_config is not None
+        and config.engram_config.cpu_offload
+    )
 
 
 def allows_pa_dbo(config: VllmConfig) -> bool:
     """Narrow opt-in via --enable-dbo on the text-only CAM V2 PA path."""
-    afd = _cam_v2_pa_config(config)
+    afd = _cam_v2_service_config(config)
     if afd is None or not afd.is_attention_server:
         return False
     parallel = config.parallel_config
     model = config.model_config
     mm = model.multimodal_config
-    width = parallel.prefill_context_parallel_size
+    # The connector counts PA and DA together. Placement validates the
+    # local DP, TP and PCP dimensions against the PA source mask.
+    try:
+        placement = cam_v2_pd_placement(config, afd)
+    except (TypeError, ValueError):
+        return False
     return (
-        parallel.enable_dbo
+        placement is not None
+        and placement.role == "pa"
+        and parallel.enable_dbo
         and parallel.num_ubatches == _UBATCHES
-        and parallel.pipeline_parallel_size
-        == parallel.decode_context_parallel_size
-        == 1
         and model.enforce_eager
         and not model.is_encoder_decoder
         and not model.enable_prompt_embeds
@@ -111,12 +146,6 @@ def allows_pa_dbo(config: VllmConfig) -> bool:
         )
         and not config.cache_config.enable_prefix_caching
         and uses_shared_pa_engram(config)
-        and afd.num_attention_ranks == parallel.data_parallel_size * width
-        and coerce_extra_positive_int(
-            afd.connector_extra_config.get("attn_ranks_per_dp", 1),
-            field_name="attn_ranks_per_dp",
-        )
-        == width
     )
 
 
@@ -292,7 +321,7 @@ def shutdown(self, timeout: float | None = None) -> None:
     # ### PATCH START: registration is class-wide, but DBO is per engine.
     config = getattr(self, "vllm_config", None)
     if config is None or not (
-        allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None
+        allows_v41_dbo(config) or _cam_v2_service_config(config) is not None
     ):
         return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
     # ### PATCH END
@@ -306,7 +335,7 @@ def shutdown(self, timeout: float | None = None) -> None:
         if not processor.has_unfinished_requests():
             cancel_task_threadsafe(handler)
             handler = None
-        elif timeout and _cam_v2_pa_config(config) is not None:
+        elif timeout and _cam_v2_service_config(config) is not None:
             # A pending request still needs the reader. Cancel on the API
             # loop once its last output is published, with the original
             # post-shutdown cancellation as a fallback on abort or timeout.
@@ -344,7 +373,7 @@ def install_config_checks() -> None:
 
 def install_shutdown(config: VllmConfig) -> None:
     if (
-        not (allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None)
+        not (allows_v41_dbo(config) or _cam_v2_service_config(config) is not None)
         or not _compatible_runtime()
     ):
         return
