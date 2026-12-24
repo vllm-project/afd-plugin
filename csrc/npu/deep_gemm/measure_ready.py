@@ -265,6 +265,7 @@ def worker(args: argparse.Namespace) -> None:
             rank=rank,
             weights=case.record["weights"],
             source_order=case.buf.source_order,
+            combine_transport=case.buf.combine_transport,
             extension=dg._C.__file__,
             times={},
         )
@@ -294,6 +295,7 @@ def summary(args: argparse.Namespace) -> None:
         "warmup": args.warmup,
         "ticks": TICKS,
         "source_order": reports[0].get("source_order", "contiguous"),
+        "combine_transport": reports[0].get("combine_transport", "mte"),
         "cases": {},
     }
     for rows in SHAPES:

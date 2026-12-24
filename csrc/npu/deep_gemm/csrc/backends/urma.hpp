@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,8 +31,12 @@ struct UrmaChannels {
     std::vector<std::string> names;
     void* device_channels = nullptr;
 
+    using ExchangePorts = std::function<std::vector<uint16_t>(uint16_t)>;
+
+    UrmaChannels() = default;
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
-                 uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name) {
+                 uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
+                 const ExchangePorts& exchange_ports): UrmaChannels() {
         if (num_ranks == 1)
             return;
         uint32_t* layers = nullptr;
@@ -70,18 +75,12 @@ struct UrmaChannels {
         uint32_t port = 0;
         DG_HCOMM_CHECK(HcommEndpointGetListenPort(endpoint, &port));
         DJ_HOST_ASSERT(port > 0 and port <= UINT16_MAX);
-        std::vector<uint16_t> ports(num_ranks);
-        void* device_ports = nullptr;
-        const size_t num_port_bytes = num_ranks * sizeof(uint16_t);
-        DJ_ACL_CHECK(aclrtMalloc(&device_ports, num_port_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
-        auto local_port = static_cast<uint8_t*>(device_ports) + num_port_bytes;
-        const auto port_value = static_cast<uint16_t>(port);
-        DJ_ACL_CHECK(aclrtMemcpy(local_port, sizeof(port_value), &port_value, sizeof(port_value), ACL_MEMCPY_HOST_TO_DEVICE));
-        const auto stream = c10_npu::getCurrentNPUStream();
-        DG_HCOMM_CHECK(HcclAllGather(local_port, device_ports, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
-        DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-        DJ_ACL_CHECK(aclrtMemcpy(ports.data(), num_port_bytes, device_ports, num_port_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
-        DJ_ACL_CHECK(aclrtFree(device_ports));
+        // VA035 cannot run an AICPU collective on its union communicator.
+        // The caller exchanges ports once, using the same bootstrap as the layout.
+        const auto ports = exchange_ports(static_cast<uint16_t>(port));
+        DJ_HOST_ASSERT(ports.size() == num_ranks && ports[rank_idx] == port);
+        for (const auto peer_port : ports)
+            DJ_HOST_ASSERT(peer_port != 0);
 
         const uint32_t num_channels = std::max(num_jetties, num_ranks - 1);
         // Paired peers must create matching channels; avoid allocating an unused full group
@@ -91,7 +90,7 @@ struct UrmaChannels {
         std::vector<HcommChannelDesc> descs(num_channels);
         DG_HCOMM_CHECK(HcommChannelDescInit(descs.data(), num_channels));
         names.resize(num_channels);
-        channels.resize(num_channels);
+        std::vector<ChannelHandle> pending(num_channels);
         uint32_t channel_idx = 0;
         for (uint32_t group_idx = 0; group_idx < num_groups; ++ group_idx) {
             for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
@@ -118,7 +117,8 @@ struct UrmaChannels {
             }
         }
         DJ_HOST_ASSERT(channel_idx == num_channels);
-        DG_HCOMM_CHECK(HcommChannelCreate(endpoint, COMM_ENGINE_AIV, descs.data(), num_channels, channels.data()));
+        DG_HCOMM_CHECK(HcommChannelCreate(endpoint, COMM_ENGINE_AIV, descs.data(), num_channels, pending.data()));
+        channels.swap(pending);
         std::vector<int32_t> statuses(num_channels, 1);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
         while (true) {

@@ -26,6 +26,8 @@ namespace py = pybind11;
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
 struct SymmBuffer {
+    // The root tensor holds the lease, including any URMA channels.
+    HCCLSymmetricBuffer* registration;
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
@@ -36,6 +38,7 @@ struct SymmBuffer {
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
+        registration = allocation.get();
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
         buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {

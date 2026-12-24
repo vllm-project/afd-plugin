@@ -15,13 +15,18 @@ run=$(mktemp -d "$PWD/build/sweep.XXXXXXXX")
 echo "RUN_DIR=$run"
 echo "BS_BUILD=$root"
 export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
-echo "AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER"
+export AFD_DG_COMBINE_TRANSPORT="${AFD_DG_COMBINE_TRANSPORT:-mte}"
+echo "AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER AFD_DG_COMBINE_TRANSPORT=$AFD_DG_COMBINE_TRANSPORT"
+case "$AFD_DG_COMBINE_TRANSPORT" in
+    mte|urma) ;;
+    *) echo "Expected mte or urma" >&2; exit 2 ;;
+esac
 case "$AFD_DG_SOURCE_ORDER" in
     contiguous|interleaved) ;;
     *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
 esac
-grep -qx 'FFN_SOURCE_ORDER_OK' "$root/offline.log" || {
-    echo 'Rebuild BS_BUILD with build_sweep.sh for source order support' >&2
+grep -q '^FFN_COMBINE_TRANSPORT_OK ' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for Combine transport support' >&2
     exit 1
 }
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
@@ -31,6 +36,8 @@ for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
         export DG_JIT_CACHE_DIR="$run/image:/opt/deep-build-cache/dg_jit"
     else
         export DG_JIT_CACHE_DIR="$cache"
+        # Resolve the selected JIT variant before starting any timed workers.
+        (cd "$root" && python3 -c 'import sys, afd_deep_gemm as dg; print("JIT", dg.precompile_async(arch=3510, attn_ranks_per_dp=int(sys.argv[1])))' "${mode#cp}")
     fi
     echo "START $mode"
     python3 -m torch.distributed.run --standalone --nproc-per-node="$procs" sweep_bs.py "$mode" "$run" "$root" "$@" 2>&1 | tee "$run/$mode.log"

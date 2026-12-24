@@ -18,7 +18,12 @@ from ._C import (
 from .mega import transform_weights_for_mega_moe
 from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
-from .mega.async_mega import AsyncMegaBuffer, Ticket
+from .mega.async_mega import (
+    COMBINE_TRANSPORTS,
+    AsyncMegaBuffer,
+    Ticket,
+    selected_transport,
+)
 from .mega.async_mega_ffn import async_mega_ffn
 
 __version__ = "0.1.6+afd.fd5d22d"
@@ -42,11 +47,18 @@ __all__ = [
 ]
 
 
-def precompile_async(*, arch: int, attn_ranks_per_dp: int = 1) -> dict[str, Path]:
+def precompile_async(
+    *, arch: int, attn_ranks_per_dp: int = 1, combine_transport: str | None = None
+) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
+    transport = selected_transport(combine_transport)
+    if transport not in COMBINE_TRANSPORTS:
+        raise ValueError(
+            f"AFD_DG_COMBINE_TRANSPORT must be one of {COMBINE_TRANSPORTS}"
+        )
     return {
         name: Path(entry)
         for name, entry in _C._precompile_async(
-            __version__, _ROOT, arch, attn_ranks_per_dp
+            __version__, _ROOT, arch, attn_ranks_per_dp, transport == "urma"
         ).items()
     }

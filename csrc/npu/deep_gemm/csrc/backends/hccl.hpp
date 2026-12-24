@@ -50,9 +50,10 @@ private:
     };
 
 public:
-    void init_urma(uint32_t num_jetties) {
+    void init_urma(uint32_t num_jetties, const UrmaChannels::ExchangePorts& exchange_ports) {
         if (urma == nullptr)
-            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties, memory_tag);
+            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties,
+                                                  memory_tag, exchange_ports);
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(

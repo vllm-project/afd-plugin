@@ -34,6 +34,19 @@ CP 版本分别编译组宽 1、2、4。以下为三种配置在本次编译中�
 
 脚本检查扩展位置、编译架构、头文件目录、ELF 算子元数据和二次缓存命中。通过标志为 `ASYNC_BUILD_OK dav-3510 cp=1,2,4 cold=9 reuse=9 npu_initialized=False`。离线检查不加载或运行内核。
 
+## 验证 URMA Combine
+
+升级后完整构建一次主机扩展。默认 `mte`，设置 `AFD_DG_COMBINE_TRANSPORT=urma` 可在启动时切换。Python 调用可显式传 `AsyncMegaBuffer(..., combine_transport="urma")`，预编译时也可向 `precompile_async` 传入同名参数。所有 rank 须一致。两种传输各自缓存 FFN 设备内核，首次选择新模式会触发 JIT。需要支持 UBC_CTP 的八卡环境。
+
+```bash
+export AFD_DG_COMBINE_TRANSPORT=urma
+bash csrc/npu/deep_gemm/build_async.sh
+bash csrc/npu/deep_gemm/compare_cp.sh
+unset AFD_DG_COMBINE_TRANSPORT
+```
+
+检查 `cp_metrics.zip` 各组的 `equal_summary.json`，确认 `combine_transport=urma` 并通过与原版的逐元素比对。既有实测记录均为 MTE。64K 压测与 VA035 使用各自独立的构建。
+
 ## 运行时切换来源顺序
 
 升级后先完整运行一次 `build_async.sh`，随后可以使用同一构建切换模式。所有 rank 需设置相同的 `AFD_DG_SOURCE_ORDER`，默认为 `contiguous`。在 Python 中也可以显式传入 `AsyncMegaBuffer(..., source_order="interleaved")`。配置在创建端点时确定。独立构建的 CP1 每次只处理一张 A，作为单来源对照。CP2、CP4 可检验跨卡交错。VA035 的 CP1 支持动态跨 DP 归并，使用单独的构建。

@@ -9,6 +9,7 @@ namespace deep_gemm::mega_moe::split {
 static void register_apis(py::module_& m) {
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
+        .def("init_urma", &Endpoint::init_urma)
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
@@ -23,13 +24,13 @@ static void register_apis(py::module_& m) {
     m.attr("_async_return_on_idle") = kReturnOnIdle;
     m.attr("_async_workspace_bytes") = py::make_tuple(kABytes, kFBytes<1>, kFBytes<2>, kFBytes<4>);
     m.def("_async_ticket", &ticket);
-    m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width) {
+    m.def("_precompile_async", [](const std::string& version, const std::string& root, int arch, uint32_t width, bool urma) {
         DJ_HOST_ASSERT(arch > 0 && valid_width(width));
         auto compiler = make_jit(version, root, arch);
         py::dict entries;
         for (const auto& [name, code] : {
                 std::pair{"async_attn_send", async_attn_send_source(width)},
-                std::pair{"async_mega_ffn", async_mega_ffn_source(width)},
+                std::pair{"async_mega_ffn", async_mega_ffn_source(width, urma)},
                 std::pair{"async_attn_recv", async_attn_recv_source(width)}}) {
             try {
                 entries[name] = compiler->compile_without_load(name, code).string();

@@ -33,6 +33,28 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## 对比 MTE 和 URMA Combine
+
+先用本版本的 `build_sweep.sh` 完整重建一次。把下方命令中的路径替换为它输出的 `BS_BUILD`。固定来源读取顺序和输入规模，两组都运行 EP4 精度参考。第一次启动新传输模式会在计时前预编译对应的 FFN。
+
+```bash
+(
+    set -euo pipefail
+    export BS_BUILD=/path/from/build_sweep
+    export BS_MODES="ep4 cp4 cp2 cp1" AFD_DG_SOURCE_ORDER=contiguous
+    dg=csrc/npu/deep_gemm
+    for transport in mte urma; do
+        log=$(mktemp)
+        AFD_DG_COMBINE_TRANSPORT="$transport" bash "$dg/sweep_bs.sh" \
+            --rows 128 4096 16384 65536 | tee "$log"
+        run=$(sed -n 's/^SWEEP_DONE //p' "$log")
+        python3 "$dg/sweep_report.py" "$run/raw.zip" --out "$run/stats"
+    done
+)
+```
+
+比较 `stats/claims.csv` 同一 `mode`、`rows_per_A` 下的 `mean_F_ms_per_claim` 和 `stable`。回写包含在 F 侧 FFN 内，A 侧 `recv_ms` 测的是接收与归约，不能单独代表 URMA 传输时间。原始 JSON 和 CSV 记录 `combine_transport`，历史异步数据默认为 `mte`。不同传输或读取顺序的异步归档分开汇总。
+
 ## 对比 F 侧连续和跨卡交错读取
 
 FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一次 `BS_BUILD`。两个模式复用同一构建。以下命令在容器内执行，EP4 参考只生成一次，两次单独汇总，各自验证输入、权重、输出和回执。

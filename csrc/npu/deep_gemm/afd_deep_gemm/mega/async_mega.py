@@ -25,8 +25,15 @@ from .. import _C
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
+COMBINE_TRANSPORTS = ("mte", "urma")
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
+
+
+def selected_transport(override: str | None) -> str:
+    if override is not None:
+        return override
+    return os.environ.get("AFD_DG_COMBINE_TRANSPORT", "mte")
 
 
 class Inputs(NamedTuple):
@@ -74,6 +81,7 @@ class AsyncMegaBuffer:
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
         source_order: str | None = None,
+        combine_transport: str | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -85,10 +93,14 @@ class AsyncMegaBuffer:
         width = attn_ranks_per_dp
         if source_order is None:
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
+        transport = selected_transport(combine_transport)
         config = [
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
+            else 0,
+            COMBINE_TRANSPORTS.index(transport) + 1
+            if transport in COMBINE_TRANSPORTS
             else 0,
         ]
         self.union_store = union_store
@@ -113,15 +125,19 @@ class AsyncMegaBuffer:
             raise ValueError(
                 "All ranks need the same attn_ranks_per_dp (1/2/4) and "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
-                f"got {width}/{source_order}: {agreed}"
+                f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
+                f"got {width}/{source_order}/{transport}: {agreed}"
             )
         self.source_order = source_order
+        self.combine_transport = transport
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
         self.endpoint.interleaved = source_order == "interleaved"
+        if transport == "urma":
+            self.endpoint.init_urma(self._exchange_ports)
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION
@@ -133,6 +149,18 @@ class AsyncMegaBuffer:
         self.closed = False
         torch.npu.synchronize()
         self._barrier("registered")
+
+    def _exchange_ports(self, port: int) -> list[int]:
+        # VA035 has two default process groups, so the port exchange must
+        # use the same eight-rank Store as the peer mapping handshake.
+        size = self.group.size()
+        if self.union_store is not None:
+            self.union_store.set(f"dg/urma/{self.rank}", str(port))
+            return [int(self.union_store.get(f"dg/urma/{i}")) for i in range(size)]
+        local = torch.tensor([port], dtype=torch.int32, device="npu")
+        ports = torch.empty(size, dtype=torch.int32, device="npu")
+        dist.all_gather_into_tensor(ports, local, group=self.group)
+        return ports.cpu().tolist()
 
     def _barrier(self, phase: str) -> None:
         if self.union_store is None:

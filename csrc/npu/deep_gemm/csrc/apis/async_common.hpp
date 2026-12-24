@@ -17,6 +17,15 @@ struct Endpoint {
     const float clamp;
     uint32_t merge_limit = 1;
     bool interleaved = false;
+    void* combine_channels = nullptr;
+
+    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports) {
+        DJ_HOST_ASSERT(combine_channels == nullptr && layers.empty());
+        // Each AIV1 owns one send queue. All ranks also expose a registered peer buffer.
+        handle.registration->init_urma(kNumAICores, exchange_ports);
+        combine_channels = handle.registration->urma->device_channels;
+        DJ_HOST_ASSERT(combine_channels != nullptr);
+    }
 
     void set_merge_limit(uint32_t limit) {
         DJ_HOST_ASSERT(rank >= kAttention && width == 1 && limit >= 1 && limit <= kMergeCapacity);
