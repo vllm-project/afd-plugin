@@ -22,6 +22,7 @@ decoder block indices while skipping all non-expert tensors.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -41,6 +42,9 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
+    CustomRoutingRouter,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -75,6 +79,7 @@ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
     wide_reads,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
@@ -83,6 +88,7 @@ from afd_plugin.connectors import (
     AFDTransferContext,
     AFDTransferMetadata,
 )
+from afd_plugin.connectors.base import AFDRoutedExpertsConnector
 from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
@@ -211,6 +217,89 @@ def _stage_total_tokens(afd_metadata: AFDForwardContextMetadata, stage_idx: int)
     return int(tokens_lens[0] if len(tokens_lens) == 1 else tokens_lens[stage_idx])
 
 
+def _sigmoid_bias_topk_dtype(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    routed_scale: float,
+    bias_space: native_moe.RouterBiasSpace,
+    *,
+    topk_indices_dtype: torch.dtype,
+    is_padding: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run Mistral 5's Triton top-k kernel directly into ``topk_indices_dtype``."""
+    num_tokens, num_experts = logits.shape
+    assert bias.shape == (num_experts,), f"{bias.shape=} for {num_experts=}"
+    assert logits.dtype == bias.dtype == torch.float32, (
+        f"Expected float32 router logits and bias, got {logits.dtype=}, {bias.dtype=}"
+    )
+    assert 0 < topk <= num_experts, f"{topk=} for {num_experts=}"
+    assert logits.stride(1) == 1 and bias.is_contiguous()
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"Unsupported Mistral 5 router bias_space: {bias_space!r}")
+    topk_weights = torch.empty(
+        num_tokens, topk, dtype=torch.float32, device=logits.device
+    )
+    topk_ids = torch.empty(
+        num_tokens, topk, dtype=topk_indices_dtype, device=logits.device
+    )
+    if num_tokens > 0:
+        bitonic, num_warps = (True, 4) if num_tokens <= 256 else (False, 1)
+        native_moe._sigmoid_bias_topk_kernel[(num_tokens,)](
+            logits,
+            bias,
+            topk_weights,
+            topk_ids,
+            is_padding,
+            logits.stride(0),
+            routed_scale,
+            NUM_EXPERTS=num_experts,
+            TOPK=topk,
+            BIAS_ON_LOGITS=(bias_space == "logit"),
+            BLOCK_E=triton.next_power_of_2(num_experts),
+            BLOCK_K=max(triton.next_power_of_2(topk), 2),
+            BITONIC=bitonic,
+            HAS_PADDING=is_padding is not None,
+            num_warps=num_warps,
+        )
+    return topk_weights, topk_ids
+
+
+def _select_experts_with_dtype(
+    runner: MoERunner,
+    routed_input: torch.Tensor,
+    router_logits: torch.Tensor,
+    topk_indices_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select Mistral 5 experts, emitting ``topk_indices_dtype`` without casting."""
+    if (
+        topk_indices_dtype is not None
+        and topk_indices_dtype != torch.int32
+        and router_logits.is_cuda
+        and isinstance(runner.router, CustomRoutingRouter)
+        and isinstance(runner.router.custom_routing_function, partial)
+        and runner.router.custom_routing_function.func
+        is native_moe.sigmoid_bias_routing
+    ):
+        kw = runner.router.custom_routing_function.keywords
+        router_biases = kw.get("router_biases")
+        if router_biases is not None:
+            return _sigmoid_bias_topk_dtype(
+                router_logits,
+                router_biases,
+                runner.router.top_k,
+                kw["routed_scale"],
+                kw["bias_space"],
+                topk_indices_dtype=topk_indices_dtype,
+                is_padding=get_moe_padding_mask(router_logits.shape[0]),
+            )
+    return runner.router.select_experts(
+        hidden_states=routed_input,
+        router_logits=router_logits,
+        topk_indices_dtype=topk_indices_dtype,
+    )
+
+
 def _select_shortcut_topk(
     runner: MoERunner,
     routed_input: torch.Tensor,
@@ -221,12 +310,16 @@ def _select_shortcut_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select Mistral 5 top-k weights/ids, handling TP padding masks cleanly."""
     tp_size = get_tensor_model_parallel_world_size()
-    topk_indices_dtype = runner._quant_method.topk_indices_dtype
+    connector = afd_metadata.connector
+    connector_dtype = (
+        connector.topk_idx_dtype
+        if isinstance(connector, AFDRoutedExpertsConnector)
+        else None
+    )
+    topk_indices_dtype = connector_dtype or runner._quant_method.topk_indices_dtype
     if tp_size <= 1:
-        return runner.router.select_experts(
-            hidden_states=routed_input,
-            router_logits=router_logits,
-            topk_indices_dtype=topk_indices_dtype,
+        return _select_experts_with_dtype(
+            runner, routed_input, router_logits, topk_indices_dtype
         )
 
     total_tokens = _stage_total_tokens(afd_metadata, stage_idx)
@@ -247,18 +340,14 @@ def _select_shortcut_topk(
         original_padding = forward_context.is_padding
         forward_context.is_padding = local_padding
         try:
-            topk_weights, topk_ids = runner.router.select_experts(
-                hidden_states=routed_input,
-                router_logits=router_logits,
-                topk_indices_dtype=topk_indices_dtype,
+            topk_weights, topk_ids = _select_experts_with_dtype(
+                runner, routed_input, router_logits, topk_indices_dtype
             )
         finally:
             forward_context.is_padding = original_padding
     else:
-        topk_weights, topk_ids = runner.router.select_experts(
-            hidden_states=routed_input,
-            router_logits=router_logits,
-            topk_indices_dtype=topk_indices_dtype,
+        topk_weights, topk_ids = _select_experts_with_dtype(
+            runner, routed_input, router_logits, topk_indices_dtype
         )
 
     token_index = tp_rank * local_tokens + torch.arange(
@@ -326,7 +415,7 @@ def _shortcut_combine_impl(
     afd_metadata = _require_afd_metadata()
     stage_idx = int(getattr(forward_context, "ubatch_idx", afd_metadata.stage_idx))
     return afd_metadata.connector.recv_ffn_output(
-        ref_tensor=torch.empty_like(routed_input),
+        ref_tensor=routed_input,
         ubatch_idx=stage_idx,
     )
 

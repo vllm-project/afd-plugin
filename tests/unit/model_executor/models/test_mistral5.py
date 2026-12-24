@@ -516,7 +516,14 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
         events.append("shared")
         return cpu_shared_forward(x)
 
-    class _FakeConnector:
+    class _FakeConnector(adapter.AFDRoutedExpertsConnector):
+        def __init__(self) -> None:
+            pass
+
+        @property
+        def topk_idx_dtype(self) -> torch.dtype:
+            return torch.int64
+
         def send_attn_output(
             self, hidden_states, context, *, topk_ids, topk_weights, **kwargs
         ):
@@ -534,6 +541,37 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
             assert ref_tensor.shape == returned_latent.shape
             assert ubatch_idx == 0
             return returned_latent
+
+        # Abstract methods unused by this Attention-side layer test.
+        @classmethod
+        def parse_extra_config(cls, raw):
+            raise NotImplementedError
+
+        def close(self) -> None:
+            pass
+
+        def init_afd_connector(self, **kwargs) -> None:
+            pass
+
+        @property
+        def is_initialized(self) -> bool:
+            return True
+
+        def recv_attn_output(self, ubatch_idx=0, **kwargs):
+            raise NotImplementedError
+
+        def send_ffn_output(self, ffn_output, context, **kwargs) -> None:
+            raise NotImplementedError
+
+        @property
+        def max_received_rows(self) -> tuple[int, int]:
+            return (0, 0)
+
+        def run_experts(self, payload, experts):
+            raise NotImplementedError
+
+        def synchronize_lanes(self) -> None:
+            pass
 
     monkeypatch.setattr(layer.self_attn, "forward", recorded_attn)
     monkeypatch.setattr(layer.mlp.shared_experts, "forward", recorded_shared)
@@ -566,6 +604,7 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
     assert sent["stage_idx"] == 0
     assert sent["hidden_states"].shape == (3, 16)
     assert sent["topk_ids"].shape == (3, TOP_K)
+    assert sent["topk_ids"].dtype is torch.int64
     assert sent["topk_weights"].shape == (3, TOP_K)
     # Normalized sigmoid weights scaled by routed_scaling_factor once.
     assert torch.allclose(
