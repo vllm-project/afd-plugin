@@ -65,6 +65,19 @@ def uses_stable_v41_routing(config: VllmConfig) -> bool:
     )
 
 
+def drain_before_engram_shutdown(config: VllmConfig) -> bool:
+    """Keep the registered tables alive through the eager CAM V2 quiet barrier."""
+    if not is_v41_attention(config) or not config.model_config.enforce_eager:
+        return False
+    afd = parse_afd_config(config, validate=False)
+    return (
+        afd.async_dp
+        and config.engram_config is not None
+        and config.engram_config.cpu_offload
+        and cam_version(afd.connector_extra_config, role="attention") == "v2"
+    )
+
+
 def uses_private_engram(config: VllmConfig) -> bool:
     """Preserve an explicit rank-local table through Ascend config derivation."""
     return (
