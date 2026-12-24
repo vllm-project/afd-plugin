@@ -333,12 +333,14 @@ class CamV2A5PDSession(CamV2A5Session):
                 self._bind_da_arenas(owner, self._arenas[path], audit)
             cam_logger.info(
                 "CAM V2 PD transport registered path=%s role=%s rank=%d "
-                "physical_device=%d network_layer=%d",
+                "physical_device=%d network_layer=%d windows=%d rows=%d",
                 path,
                 self.pd_role,
                 t.world_rank,
                 audit["physical_device"],
                 audit["network_layer"],
+                windows,
+                capacity,
             )
         if _PA in self._arenas and _DA in self._arenas:
             pa, da = self._arenas[_PA], self._arenas[_DA]

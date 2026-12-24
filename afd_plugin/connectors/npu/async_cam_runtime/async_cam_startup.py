@@ -200,16 +200,16 @@ class AsyncCAMGraphStartup:
                     if source_mask & (1 << rank):
                         if not 1 <= count <= DA_MAX_WINDOWS:
                             raise ValueError(
-                                "CAM V2 DA source supplied an invalid microbatch count"
+                                "CAM V2 DA source supplied an invalid window count"
                             )
                         widths.add(count)
                     elif count != 0:
                         raise ValueError(
-                            "Only Attention DA ranks can supply a microbatch count"
+                            "Only Attention DA ranks can supply a window count"
                         )
                 if len(widths) != 1:
                     raise ValueError(
-                        "CAM V2 DA sources must agree on their microbatch count"
+                        "CAM V2 DA sources must agree on their window count"
                     )
                 (self.da_window_count,) = widths
             if self.mode == "full":

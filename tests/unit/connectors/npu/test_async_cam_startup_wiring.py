@@ -2959,6 +2959,56 @@ def test_source_offer_is_independent_of_two_logical_stages(modules, windows):
     assert all(owner.da_window_count == windows for owner in owners)
 
 
+@pytest.mark.parametrize("pa_dbo,da_dbo", [(True, False), (False, True), (True, True)])
+def test_mixed_persistent_window_negotiation(modules, pa_dbo, da_dbo):
+    store = MemoryStore()
+    owners = startup_world(4, 4, store)
+    for owner in owners[4:]:
+        owner.plan = FFNGraphPlan(
+            signature="mega_ffn", layer_ids=tuple(range(40)), requires_service_start=True
+        )
+    peers = []
+    for rank, role in enumerate(("pa", "pa", "da", "da") + ("shared_ffn",) * 4):
+        startup, templates = _pd_graph_peers(modules, owners, budget=512)
+        peer = templates[1 if role == "shared_ffn" else 0]
+        peer.world_rank = rank
+        peer.graph_startup = owners[rank]
+        peer.attn_size = peer.ffn_size = 4
+        peer.hidden_size, peer.topk, peer.num_routed_experts = 5120, 6, 384
+        peer.max_num_batched_tokens = 512 if role == "da" else 2048
+        enabled = {"pa": pa_dbo, "da": da_dbo, "shared_ffn": False}[role]
+        peer.vllm_config.parallel_config = SimpleNamespace(
+            num_ubatches=2 if enabled else 1, use_ubatching=enabled
+        )
+        peer.extra_info = type(peer.extra_info)(
+            cam_v2_pd_role=role, attention_topology="mixed", num_pa_dps=2,
+            attn_ranks_per_dp=1, dispatch_dtype="bf16",
+        )
+        peers.append(peer)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        for future in futures:
+            future.result(timeout=10)
+    assert {owner.da_window_count for owner in owners} == {2 if da_dbo else 1}
+    assert all(owner.requires_service_start for owner in owners)
+    assert all(owner.layer_ids == tuple(range(40)) for owner in owners)
+
+
+def test_bad_window_coverage_wakes_all_startup_peers(modules):
+    store = MemoryStore()
+    owners = startup_world(1, 1, store)
+    owners[1].plan = FFNGraphPlan(signature="mega_ffn", layer_ids=(0,))
+    startup, peers = _pd_graph_peers(modules, owners, budget=512)
+    peers[0].vllm_config.parallel_config.num_ubatches = 3
+    peers[0].extra_info = type(peers[0].extra_info)(
+        cam_v2_pd_role="da", attention_topology="da", window_count=2
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        errors = [future.exception(timeout=5) for future in futures]
+    assert all("one shared window" in str(error) for error in errors)
+
+
 def test_pd_shutdown_wakes_inflight_submit_after_source_quiet(pd_runner):
     """The blocked PD Submit must observe Stop published from the main thread.
 

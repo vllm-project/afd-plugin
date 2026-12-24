@@ -620,13 +620,6 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 if self.extra_info.cam_v2_pd_role == "da":
                     stages = int(parallel.num_ubatches) if parallel.use_ubatching else 1
                     count = self.extra_info.window_count or stages
-                    # The native receive hook gives ownership to the next stage.
-                    # Only one shared window or one distinct slot per stage can
-                    # be scheduled without waiting on a non-neighbour.
-                    if 1 < count < stages:
-                        raise ValueError(
-                            "CAM V2 needs one shared window or one per stage"
-                        )
                 self.graph_startup.initialize(
                     store, signature + ":da-mb", da_offer=(da_sources, count)
                 )
@@ -643,6 +636,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             # 2 places 513 rows), so the boundary is judged on
             # budget / attn_ranks_per_dp rounded up, not floor division.
             try:
+                # Publish local failures after the store nonce is bound. Otherwise
+                # peers wait for a missing offer until the handshake times out.
+                if self.extra_info.cam_v2_pd_role == "da":
+                    windows = self.graph_startup.da_window_count
+                    if windows is not None and 1 < windows < stages:
+                        raise ValueError(
+                            "CAM V2 needs one shared window or one per stage"
+                        )
                 per_rank_rows = -(-self.max_num_batched_tokens // self.tp_size)
                 if self.extra_info.cam_v2_pd_role == "da" and (
                     per_rank_rows > DA_WINDOW_TOKENS
