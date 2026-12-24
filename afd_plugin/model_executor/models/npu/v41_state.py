@@ -103,6 +103,12 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         outer = get_forward_context()
         with super().forward_context():
             inner = get_forward_context()
+            # Compaction changes the valid dispatch extent, not the batch
+            # that selected the gate and mHC reduction shape. DBO stages
+            # share their unsplit parent; a single batch owns its input.
+            inner.additional_kwargs["afd_parent_rows"] = outer.additional_kwargs.get(
+                "afd_parent_rows", self._input_rows
+            )
             inner.additional_kwargs["afd_valid_rows"] = self.num_actual_tokens
             inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
                 "afd_metadata"
@@ -150,6 +156,7 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
         # ### PATCH START: independent AFD replay batch
+        self._input_rows = inputs.batch.num_tokens_after_padding
         plan = self._build_replay_plan(inputs)
         self.num_actual_tokens = (
             0 if inputs.batch.is_dummy else int(plan.kept_lens.sum())

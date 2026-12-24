@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """V4.1 replay and sampling contracts. Only CPU tensors are used."""
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,58 @@ def replay():
     value.slots = ()
     value.keeps_rows = np.array([False, True, False, False, False])
     return value
+
+
+@pytest.mark.parametrize("parent, kept", [(4096, 128), (256, 4), (128, 32)])
+@pytest.mark.parametrize("dbo", [False, True])
+def test_compact_replay_preserves_parent_rows(replay, monkeypatch, parent, kept, dbo):
+    from vllm import forward_context
+    from vllm.v1.worker import ubatching
+
+    # The input to prepare is a child for DBO and the whole batch otherwise.
+    width = parent // 2 if dbo else parent
+    outer = SimpleNamespace(
+        additional_kwargs={"afd_metadata": object()}, no_compile_layers={}
+    )
+    if dbo:
+        outer.additional_kwargs["afd_parent_rows"] = parent
+    inner = SimpleNamespace(additional_kwargs={})
+    stage = SimpleNamespace(forward_context=outer)
+    monkeypatch.setattr(ubatching, "dbo_enabled", lambda: dbo)
+    monkeypatch.setattr(ubatching, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [stage])
+    current = outer
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: current)
+
+    @contextmanager
+    def native_context(self):
+        nonlocal current
+        current = inner
+        try:
+            yield
+        finally:
+            current = outer
+
+    monkeypatch.setattr(state.DecoderReplayState, "forward_context", native_context)
+    replay.parent_starts = np.array([parent - kept])
+    batch = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=1,
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([parent]),
+        query_start_loc_np=np.array([0, width]),
+        num_tokens_after_padding=width,
+    )
+    replay.prepare(
+        SimpleNamespace(batch=batch, pcp_context=None), state.CUDAGraphMode.NONE
+    )
+    with replay.forward_context():
+        active = forward_context.get_forward_context()
+        assert active.additional_kwargs["afd_parent_rows"] == parent
+        assert active.additional_kwargs["afd_valid_rows"] == min(width, kept)
+        if dbo:
+            assert stage.forward_context is active
+    assert stage.forward_context is outer
 
 
 def test_suffix_uses_request_slots_and_keeps_short_or_cached_rows(replay):
