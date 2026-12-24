@@ -19,6 +19,7 @@
 
 #include "mega_host_compat.h"
 #include "mega_sequence_limit.h"
+#include "mega_pair_plan_contract.h"
 #include <vector>
 #include <cstring>
 #include <cmath>
@@ -535,9 +536,16 @@ static ge::graphStatus Tile(gert::TilingContext *context)
     auto *attrs = context->GetAttrs();
     auto *values = attrs->GetAttrPointer<gert::ContinuousVector>(0);
     auto *activation = attrs->GetAttrPointer<gert::ContinuousVector>(1);
-    if (!values || values->GetSize() != 17 || !activation || activation->GetSize() != 3) { return ge::GRAPH_FAILED; }
+    if (!values || (values->GetSize() != 17 && values->GetSize() != 22) ||
+        !activation || activation->GetSize() != 3) { return ge::GRAPH_FAILED; }
     auto *config = reinterpret_cast<const int64_t *>(values->GetData());
     auto *parameters = reinterpret_cast<const float *>(activation->GetData());
+    MegaPairPlan::Plan pair_plan;
+    const MegaPairPlan::Error pair_error = MegaPairPlan::Parse(config, values->GetSize(), pair_plan);
+    if (pair_error != MegaPairPlan::Error::None) {
+        OP_LOGE(nodeName, "Invalid Mega pair plan: %s", MegaPairPlan::ErrorName(pair_error));
+        return ge::GRAPH_FAILED;
+    }
     if (config[0] < 1 || config[1] < 1 || config[0] + config[1] > 768 || config[2] < config[1] ||
         config[2] > 2048 || (config[0] + config[1]) * (config[2] / config[1]) > 16384 || config[2] % config[1] != 0 || config[2] / config[1] > 1024 ||
         config[3] < 1 || config[3] >= (1 << 24) || config[4] < 1024 || config[4] > 8192 || config[4] % 64 ||
@@ -569,14 +577,26 @@ static ge::graphStatus Tile(gert::TilingContext *context)
     td->splitLaunch = config[14];
     td->actMode = config[15];
     td->actSubMode = config[16];
+    td->pairMode = pair_plan.explicit_plan ? 1U : 0U;
+    td->pairSourceCount = pair_plan.source_count;
+    for (uint32_t index = 0; index < 2U; ++index) {
+        if (pair_plan.explicit_plan && index < pair_plan.source_count) {
+            td->pairDp[index] = static_cast<uint32_t>(pair_plan.sources[index].dp);
+            td->pairSequence[index] = static_cast<uint32_t>(pair_plan.sources[index].sequence);
+        } else {
+            td->pairDp[index] = std::numeric_limits<uint32_t>::max();
+            td->pairSequence[index] = 0U;
+        }
+    }
     td->clampLimit = parameters[0];
     td->activationAlpha = parameters[1];
     td->activationBeta = parameters[2];
     td->topoType = 0;
     td->rankNumPerServer = td->epWorldSize;
-    uint64_t maxOutput = uint64_t(config[3]) * td->splitDpSize * std::min(config[6], config[2] / config[1]);
-    if (maxOutput > INT32_MAX) { return ge::GRAPH_FAILED; }
-    td->maxOutputSize = maxOutput;
+    if (pair_plan.max_output > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return ge::GRAPH_FAILED;
+    }
+    td->maxOutputSize = static_cast<uint32_t>(pair_plan.max_output);
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     td->aicNum = platform.GetCoreNumAic();
     td->blockAivNum = platform.GetCoreNumAiv();

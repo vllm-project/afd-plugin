@@ -21,6 +21,7 @@
 #include "aclnn_common.h"
 // ### PATCH START: AFD shared Mega headers
 #include "mega_layer_selection.h"
+#include "mega_pair_plan_contract.h"
 // ### PATCH END: AFD shared Mega headers
 
 namespace afd_async_mega_ffn {
@@ -68,7 +69,11 @@ static void CheckExpertTensors(const std::vector<at::Tensor> &first,
 
 at::Tensor Run(const at::Tensor &context, const std::vector<at::Tensor> &weight1, const std::vector<at::Tensor> &weight2, const std::vector<at::Tensor> &weight_scales1, const std::vector<at::Tensor> &weight_scales2, const std::vector<int64_t> &configuration, const std::vector<float> &activation_parameters)
 {
-    TORCH_CHECK(configuration.size() == 17, "Expected 17 configuration values");
+    MegaPairPlan::Plan pair_plan;
+    const MegaPairPlan::Error plan_error =
+        MegaPairPlan::Parse(configuration.data(), configuration.size(), pair_plan);
+    TORCH_CHECK(plan_error == MegaPairPlan::Error::None, "Invalid Mega FFN configuration: ",
+                MegaPairPlan::ErrorName(plan_error));
     TORCH_CHECK(configuration[0] > 0 && configuration[1] > 0 && configuration[2] > 0 &&
                 configuration[2] % configuration[1] == 0 && configuration[3] > 0 &&
                 configuration[4] >= 1024 && configuration[4] <= 8192 && configuration[4] % 64 == 0 &&

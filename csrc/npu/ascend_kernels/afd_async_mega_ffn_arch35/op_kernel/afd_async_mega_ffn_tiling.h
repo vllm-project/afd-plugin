@@ -220,5 +220,10 @@ struct MegaFusedMoeTilingData {
     uint32_t splitDpSize;
     uint32_t splitDpStart;
     uint32_t weightLayerCount;
+    // Explicit pair-plan fields; the legacy 17-value path leaves these at their safe defaults.
+    uint32_t pairMode;
+    uint32_t pairSourceCount;
+    uint32_t pairDp[2];
+    uint32_t pairSequence[2];
 };
 #endif

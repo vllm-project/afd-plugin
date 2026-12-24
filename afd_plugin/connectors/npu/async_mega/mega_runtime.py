@@ -19,6 +19,10 @@ from afd_plugin._C_afd_async_mega import (  # noqa: E402
     CommContextManager,
 )
 
+_PAIR_INVALID_DP = -1
+_PAIR_INVALID_SEQUENCE = 0
+_PAIR_MAX_SOURCES = 2
+
 
 def split_sequence(iteration: int) -> int:
     """Map a one-based per-DP iteration to the wire generation."""
@@ -147,6 +151,59 @@ class SplitBuffer:
         self.launch = self.launch % SPLIT_SEQUENCE_MAX + 1
         values = self._configuration.copy()
         values[11], values[13], values[14] = sequence_or_dp_width, tokens, self.launch
+        return values
+
+    def pair_configuration(
+        self, sources: Sequence[tuple[int, int]]
+    ) -> list[int]:
+        """Return the test-only 22-value F configuration for an explicit plan.
+
+        ``sources`` carries one or two ``(dp_index, sequence)`` pairs.  The
+        legacy 17-value path stays on ``launch_configuration``; this method is
+        the only place that appends the explicit-plan fields.
+        """
+        if self.rank < self.layout.attention_ranks:
+            raise ValueError("explicit pair plans must run on a MoE rank")
+        if not 1 <= len(sources) <= _PAIR_MAX_SOURCES:
+            raise ValueError("explicit pair plan requires one or two sources")
+
+        dp_count = self.layout.attention_ranks // self.layout.attn_ranks_per_dp
+        seen: set[int] = set()
+        normalized: list[tuple[int, int]] = []
+        for source in sources:
+            if len(source) != 2:
+                raise ValueError("each source must be a (dp, sequence) pair")
+            dp, sequence = source
+            if isinstance(dp, bool) or not isinstance(dp, int):
+                raise ValueError("source DP must be an integer")
+            if isinstance(sequence, bool) or not isinstance(sequence, int):
+                raise ValueError("source sequence must be an integer")
+            if not 0 <= dp < dp_count:
+                raise ValueError(f"source DP {dp} is outside [0, {dp_count})")
+            if not 1 <= sequence <= SPLIT_SEQUENCE_MAX:
+                raise ValueError(
+                    f"Use per-source sequences in [1, {SPLIT_SEQUENCE_MAX}], "
+                    "wrapping to 1"
+                )
+            if dp in seen:
+                raise ValueError("explicit pair plan selects the same DP twice")
+            seen.add(dp)
+            normalized.append((dp, sequence))
+
+        first = normalized[0]
+        second = (
+            normalized[1]
+            if len(normalized) == 2
+            else (_PAIR_INVALID_DP, _PAIR_INVALID_SEQUENCE)
+        )
+        self.launch = self.launch % SPLIT_SEQUENCE_MAX + 1
+        values = self._configuration.copy()
+        values[11] = self.layout.attn_ranks_per_dp
+        values[13] = self.layout.capacity
+        values[14] = self.launch
+        values.extend(
+            (len(normalized), first[0], first[1], second[0], second[1])
+        )
         return values
 
     def destroy(self) -> None:
@@ -296,6 +353,29 @@ def mega_ffn(
     configuration = buffer.launch_configuration(
         buffer.layout.attn_ranks_per_dp, buffer.layout.capacity
     )
+    return torch.ops.afd_ascend.afd_async_mega_ffn(
+        buffer.context,
+        weight1,
+        weight2,
+        weight_scales1,
+        weight_scales2,
+        configuration,
+        buffer.activation_parameters,
+    )
+
+
+def mega_ffn_pair(
+    weight1: list[torch.Tensor],
+    weight2: list[torch.Tensor],
+    weight_scales1: list[torch.Tensor],
+    weight_scales2: list[torch.Tensor],
+    buffer: SplitBuffer,
+    sources: Sequence[tuple[int, int]],
+) -> torch.Tensor:
+    """Test-only explicit-plan entry point for one or two source DPs."""
+    if buffer.rank < buffer.layout.attention_ranks:
+        raise ValueError("fused_moe must run on a MoE rank")
+    configuration = buffer.pair_configuration(sources)
     return torch.ops.afd_ascend.afd_async_mega_ffn(
         buffer.context,
         weight1,
