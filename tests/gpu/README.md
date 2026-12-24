@@ -12,6 +12,7 @@ M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `test_deepep_m2n_gpu.py` | pytest, up to 4 SM90+ GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
+| `test_deepep_m2n_nccl_gpu.py` | pytest, up to 4 SM80+ GPUs on one node (FP8 cases SM89+) | Dispatch, expert compute and combine on the `nccl` transport checked against references: eager, two lanes, DBO, CUDA-graph replay, `torch.compile`, and NCCL over shared memory and TCP sockets |
 | `test_expert_ids_gpu.py` | pytest, 1 GPU, vLLM | The routed-experts FFN's Triton local -> global expert id kernel matches the torch rule (live-row counts, sentinel ids, int32/int64) and replays in a CUDA graph |
 | `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
 | `deepep_m2n_harness.py` | - | Multi-process harness: rank spawning, deterministic inputs, references, checks, scenarios, and benchmark scenarios |
@@ -58,6 +59,9 @@ replay add `--interleave-roles`. Other 2A2F cases use `--mode independent`,
 
 ## DeepEP M2N requirements
 
+These apply to `test_deepep_m2n_gpu.py` (the `afdep` transport); the `nccl`
+transport has its own [requirements](#nccl-transport-requirements).
+
 - Hopper (SM90) or newer GPUs on one node. Every case needs at most 4 GPUs;
   cases that need more GPUs than are visible skip, and every case skips below
   SM90.
@@ -87,12 +91,22 @@ pytest -sv -m gpu tests/gpu -k fp8
 pytest -sv -m gpu tests/gpu -k "lanes or dbo"
 pytest -sv -m gpu tests/gpu -k "graph"
 
-# Connector tests on another transport (default afdep)
+# Connector tests on another transport (default afdep; nccl has its own suite)
 AFD_DEEPEP_M2N_TRANSPORT=nixl_afd pytest -sv -m gpu tests/gpu/test_deepep_m2n_gpu.py
 # (the combine_sm_handoff cases skip: the handoff stays off with nixl_afd)
 
 # One case
 pytest -sv "tests/gpu/test_deepep_m2n_gpu.py::test_transport_and_vllm_experts[2F2A-fp8]"
+```
+
+## NCCL transport requirements
+
+- vLLM with the plugin installed, and up to 4 GPUs on one node.
+- Cases skip below SM80, FP8 cases below SM89, and the DeepGEMM case where
+  vLLM does not support DeepGEMM. On 4x L4 every case but DeepGEMM runs.
+
+```bash
+pytest -sv -m gpu tests/gpu/test_deepep_m2n_nccl_gpu.py
 ```
 
 Use `CUDA_VISIBLE_DEVICES` to choose the GPUs. The CPU-only unit gate

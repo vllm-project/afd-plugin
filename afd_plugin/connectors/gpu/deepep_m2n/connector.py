@@ -61,16 +61,17 @@ Transport:
     names (``transport``; see ``transport.py``), which builds one lane per
     in-flight micro-batch. Attention ranks call ``source_dispatch`` and
     ``source_collect``, FFN ranks ``worker_receive`` and ``worker_reply``.
-    The default transport is afdEP-comm (``afdep_comm.py``); ``nixl_afd`` is
-    NIXL AFD (``nixl_afd.py``). The connector module itself does not import any
-    transport library.
+    The default transport is afdEP-comm (``afdep_comm.py``); ``nccl``
+    (``nccl.py``) moves the same rows with NCCL point-to-point transfers
+    only, and ``nixl_afd`` (``nixl_afd.py``) with NIXL AFD. The connector
+    module itself does not import any transport library.
 
 Scope: BF16 or FP8 (block-128, fp32 scales, rounded to powers of two when
 vLLM's quantization rounds them on the FFN) payload, chosen from the FFN's
 experts kernels as vLLM's DeepEP V2 chooses its dispatch format; eager,
 ``torch.compile`` (dispatch/combine are custom ops) and CUDA graphs; up to
-two lanes (DBO); one or several nodes (ranks in different NVLink domains use
-NCCL GIN over RDMA; see ``network.py``).
+two lanes (DBO); one or several nodes (with afdEP-comm, ranks in different
+NVLink domains use NCCL GIN over RDMA; see ``network.py``).
 """
 
 from __future__ import annotations
@@ -109,6 +110,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.layout import (
     RankPlacement,
     TransportLayout,
     plan_transport_layout,
+    role_world_layout,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.network import (
     NetworkConfig,
@@ -116,11 +118,11 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
     RankTopology,
     apply_gin_environment,
     discover_local_topology,
+    flat_network_plan,
     plan_network,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     DEFAULT_TRANSPORT,
-    NIXL_AFD_TRANSPORT,
     TRANSPORTS,
     CombineGridHandle,
     CombineStreamLane,
@@ -128,6 +130,8 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (
     M2NDispatchHandle,
     M2NLane,
     M2NLanes,
+    TokenCountsLane,
+    TransportTraits,
     load_transport,
 )
 from afd_plugin.connectors.metadata import (
@@ -175,8 +179,6 @@ DEFAULT_EXPERT_ALIGNMENT = 1
 # vLLM's own MoE all-to-all never runs; this backend allocates no buffers and
 # keeps vLLM's DeepEP out of the process.
 IDLE_ALL2ALL_BACKEND = "allgather_reducescatter"
-# DeepEP V2 needs Hopper (SM90) or newer.
-MIN_SM_MAJOR = 9
 PROCESS_GROUP_NAME = "afd_deepep_m2n"
 # CPU (gloo) group for the handshake and DeepEP's communicator bootstrap,
 # created before any NCCL communicator so the network plan can still set NCCL_*.
@@ -209,7 +211,9 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             (``resolve_num_lanes``).
         network: Fabric settings (GIN, hybrid mode, traffic class); see
             ``network.NetworkConfig``. NICs are NCCL's own per-GPU choice.
-            ``afdep`` only for now, as are ``num_sms`` and ``num_qps``.
+            Read by ``afdep`` only, as are ``num_sms`` and ``num_qps``:
+            ``nccl`` and ``nixl_afd`` warn that they ignore them
+            (``TransportTraits.ignored_options``).
         bucket_granularity: Dispatch bucket is rounded up to this multiple,
             then up to the next rung of the bucket ladder (``bucket_ladder``)
             or, above the ladder, to the capacity, so every step uses one of a
@@ -296,14 +300,6 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("cpu_timeout_s and gpu_timeout_s must be positive")
         if not isinstance(self.combine_sm_handoff, bool):
             raise ValueError("combine_sm_handoff must be a boolean")
-        if self.transport == NIXL_AFD_TRANSPORT and (
-            self.num_sms or self.num_qps or self.network != NetworkConfig()
-        ):
-            raise ValueError(
-                "num_sms, num_qps and network are not supported yet with "
-                "transport 'nixl_afd' (NIXL uses its default kernel SMs and its own "
-                "network setup); leave them at their defaults"
-            )
 
     def to_mapping(self) -> dict[str, Any]:
         return {**asdict(self), "network": self.network.to_mapping()}
@@ -522,6 +518,7 @@ def local_handshake_info(
     role_rank: int,
     world_rank: int,
     config: DeepEPM2NConfig,
+    traits: TransportTraits,
     hidden_size: int,
     dtype: torch.dtype,
     num_experts: int,
@@ -535,6 +532,11 @@ def local_handshake_info(
     sm: tuple[int, int],
     topology: RankTopology,
 ) -> dict[str, Any]:
+    """This rank's handshake record; ``validate_handshake`` compares them.
+
+    ``traits`` are the selected transport's: a ``network`` setting it ignores
+    is reported as the defaults, so ranks need not agree on it.
+    """
     return {
         "protocol": PROTOCOL_VERSION,
         "role": role,
@@ -553,7 +555,7 @@ def local_handshake_info(
         "cpu_sync_min_tokens": config.cpu_sync_min_tokens,
         "attn_tp_size": attn_tp_size,
         "compute_gate_on_attention": compute_gate_on_attention,
-        "network": str(config.network.to_mapping()),
+        "network": str(handshake_network(config, traits).to_mapping()),
         "ffn_deployment": ffn_deployment,
         "topology": topology.to_mapping(),
     }
@@ -561,7 +563,6 @@ def local_handshake_info(
 
 _MUST_MATCH = (
     "protocol",
-    "transport",
     "hidden_size",
     "dtype",
     "num_experts",
@@ -607,14 +608,31 @@ def _check_ffn_deployment(
         )
 
 
+def _require_match(infos: list[dict[str, Any]], key: str) -> None:
+    values = {str(info[key]) for info in infos}
+    if len(values) != 1:
+        raise RuntimeError(f"ranks disagree on {key}: {sorted(values)}")
+
+
 def validate_handshake(
-    infos: list[dict[str, Any]], layout: DeepEPM2NLayout, network: NetworkConfig
+    infos: list[dict[str, Any]],
+    layout: DeepEPM2NLayout,
+    network: NetworkConfig,
+    traits: TransportTraits,
 ) -> HandshakeResult:
-    """Fail fast, before any buffer allocation, if ranks disagree."""
+    """Fail fast, before any buffer allocation, if ranks disagree.
+
+    ``traits`` are the selected transport's: its oldest GPU, and whether the
+    ranks need NVLink placement or the transport takes the role world as is.
+    """
     if len(infos) != layout.union_size:
         raise RuntimeError(
             f"handshake has {len(infos)} ranks, expected {layout.union_size}"
         )
+    # Before the per-rank checks: each rank applies its own transport's
+    # traits, so a transport mismatch would otherwise surface as a GPU
+    # generation error on some ranks.
+    _require_match(infos, "transport")
     for world_rank, info in enumerate(infos):
         expected_role = "ffn" if world_rank < layout.ffn_size else "attention"
         if info["world_rank"] != world_rank or info["role"] != expected_role:
@@ -622,15 +640,14 @@ def validate_handshake(
                 f"world rank {world_rank} reported role={info['role']!r} "
                 f"world_rank={info['world_rank']}, expected {expected_role!r}"
             )
-        if info["sm"][0] < MIN_SM_MAJOR:
+        if tuple(info["sm"]) < traits.min_compute_capability:
+            major, minor = traits.min_compute_capability
             raise RuntimeError(
                 f"world rank {world_rank} has SM{info['sm'][0]}{info['sm'][1]}; "
-                f"DeepEP M2N needs SM{MIN_SM_MAJOR}0 or newer"
+                f"the transport needs SM{major}{minor} or newer"
             )
     for key in _MUST_MATCH:
-        values = {str(info[key]) for info in infos}
-        if len(values) != 1:
-            raise RuntimeError(f"ranks disagree on {key}: {sorted(values)}")
+        _require_match(infos, key)
     if not infos[0]["compute_gate_on_attention"]:
         raise RuntimeError(
             "DeepEP M2N routes tokens on Attention: set "
@@ -671,8 +688,33 @@ def validate_handshake(
         raise RuntimeError(
             f"Attention ranks disagree on bucket_ladder: {sorted(map(str, ladders))}"
         )
-    # Every rank evaluates the same plans on the same list. The network plan
-    # sees the ranks in the transport order the lanes will see.
+    transport, plan = _plan_transport(infos, layout, network, traits)
+    return HandshakeResult(
+        network_plan=plan,
+        attn_tp_size=attn_tp_size,
+        capacity_tokens_per_rank=int(capacities.pop()),
+        bucket_ladder=ladders.pop() or (),
+        transport=transport,
+    )
+
+
+def _plan_transport(
+    infos: list[dict[str, Any]],
+    layout: DeepEPM2NLayout,
+    network: NetworkConfig,
+    traits: TransportTraits,
+) -> tuple[TransportLayout, NetworkPlan]:
+    """The lanes' rank order and network plan; the same on every rank.
+
+    A transport without NVLink placement takes the role world in any pod
+    placement. Otherwise the network plan sees the ranks in the transport
+    order the lanes will see.
+    """
+    if not traits.nvlink_placement:
+        return (
+            role_world_layout(layout.ffn_size, layout.attn_size),
+            flat_network_plan(layout.union_size, network),
+        )
     topologies = [RankTopology.from_mapping(info["topology"]) for info in infos]
     transport = plan_transport_layout(
         [
@@ -692,13 +734,28 @@ def validate_handshake(
         ],
         network,
     )
-    return HandshakeResult(
-        network_plan=plan,
-        attn_tp_size=attn_tp_size,
-        capacity_tokens_per_rank=int(capacities.pop()),
-        bucket_ladder=ladders.pop() or (),
-        transport=transport,
+    return transport, plan
+
+
+def ignored_options(config: DeepEPM2NConfig, traits: TransportTraits) -> list[str]:
+    """Options set away from their defaults that the transport does not read."""
+    defaults = DeepEPM2NConfig()
+    return sorted(
+        name
+        for name in traits.ignored_options
+        if getattr(config, name) != getattr(defaults, name)
     )
+
+
+def handshake_network(
+    config: DeepEPM2NConfig, traits: TransportTraits
+) -> NetworkConfig:
+    """The network settings the handshake compares and plans with.
+
+    The defaults when the transport ignores ``network``, so a setting it does
+    not read neither fails the handshake nor sets the GIN environment.
+    """
+    return NetworkConfig() if "network" in traits.ignored_options else config.network
 
 
 def local_model_info(
@@ -899,6 +956,14 @@ def _register_custom_ops() -> None:
         )
 
 
+def _use_token_counts(lane: M2NLane[Any], plan: StagePlan) -> None:
+    """Hand an eager stage's per-rank token counts to a lane that sizes its
+    transfers by them (``TokenCountsLane``); CUDA-graph stages keep the
+    bucket, which is fixed per capture. Every rank plans the same stage."""
+    if isinstance(lane, TokenCountsLane) and not plan.graph_mode:
+        lane.use_token_counts(plan.tokens_per_attn_rank)
+
+
 def _keep_alive_on(stream: torch.cuda.Stream, *tensors: torch.Tensor | None) -> None:
     """Tell the caching allocator ``tensors`` are used on ``stream``.
 
@@ -1053,11 +1118,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     # Lifecycle
     # ==============================
 
-    def _handshake(self) -> None:
+    def _handshake(self, traits: TransportTraits) -> None:
         """Collective: join the AFD world, check compatibility, plan the network.
 
         Uses gloo only. Sets the DeepEP environment the buffers read when
-        ``init_afd_connector`` creates them.
+        ``init_afd_connector`` creates them. ``traits`` are the selected
+        transport's.
         """
         self.bootstrap_group = init_afd_process_group(
             backend="gloo",
@@ -1072,6 +1138,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             role_rank=self.role_rank,
             world_rank=self.world_rank,
             config=self.config,
+            traits=traits,
             hidden_size=self.hidden_size,
             dtype=self.dtype,
             num_experts=self.layout.num_experts,
@@ -1092,7 +1159,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         result = validate_handshake(
             [info for info in infos if info is not None],
             self.layout,
-            self.config.network,
+            handshake_network(self.config, traits),
+            traits,
         )
         self.network_plan = result.network_plan
         self.attn_tp_size = result.attn_tp_size
@@ -1143,7 +1211,14 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Import the transport's library before any collective, so a missing
         # install fails here rather than after the peers built their groups.
         backend = load_transport(self.config.transport)
-        self._handshake()
+        unused = ignored_options(self.config, backend.traits)
+        if unused:
+            logger.warning(
+                "DeepEP M2N transport %r ignores %s",
+                self.config.transport,
+                ", ".join(unused),
+            )
+        self._handshake(backend.traits)
         _register_custom_ops()
         assert self.bootstrap_group is not None and self.network_plan is not None
         assert self.capacity_tokens_per_rank is not None
@@ -1165,7 +1240,13 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.is_fp8_payload = self.payload_format == FP8_BLOCK128_PAYLOAD_FORMAT
         self.payload_dtype = FP8_DTYPE if self.is_fp8_payload else self.dtype
         self.fp8_use_ue8m0 = self.is_fp8_payload and agreed.fp8_use_ue8m0
-        self.expert_alignment = agreed.expert_alignment
+        # A transport that delivers only token rows overrides the experts'
+        # preference for grouped rows; they then permute the rows themselves.
+        self.expert_alignment = (
+            agreed.expert_alignment
+            if backend.traits.expert_major_receive
+            else DEFAULT_EXPERT_ALIGNMENT
+        )
         if self.world_rank == 0:
             logger.info(
                 "DeepEP M2N wire: %s%s; receive: %s",
@@ -1366,6 +1447,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         lane, plan = self._lanes(stage_idx), self._stage_plan(stage_idx)
         lane_stream = self._lane_stream(stage_idx)
         self._fork_to(lane_stream)
+        _use_token_counts(lane, plan)
         with torch.cuda.stream(lane_stream):
             x, x_scale = hidden_states, None
             if self.is_fp8_payload:
@@ -1425,6 +1507,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         lane, plan = self._lanes(ubatch_idx), self._stage_plan(ubatch_idx)
         lane_stream = self._lane_stream(ubatch_idx)
         self._join_step(ubatch_idx, lane_stream)
+        _use_token_counts(lane, plan)
         with torch.cuda.stream(lane_stream):
             result = lane.worker_receive(
                 bucket=plan.bucket, read_host_counts=plan.do_cpu_sync

@@ -16,7 +16,7 @@ and DBO path.
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel (BF16 rows for MXFP4 experts on Marlin) | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding (V4.1's DSpark runs on Attention alone) |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
-| SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |
+| SM90 or newer (H100, H200, GB200) with the default `afdep` transport; SM80 or newer (for example A100, L4) with `transport: nccl` | GPUs older than the selected transport accepts |
 
 The routed experts must divide evenly across the F ranks. One F rank, which
 holds every expert, also works; the DeepSeek-V2-Lite 2P1A1F recipes run one.
@@ -197,9 +197,11 @@ release only when Attention also shuts down (within the DeepEP GPU timeout,
 
 Step 3 needs Attention started with a shutdown timeout, such as the recipes'
 `--shutdown-timeout 10`, so its workers can release the lanes with F. With
-vLLM's default of 0, stopping Attention kills its workers at once. F, already
-releasing after its stop (step 2), then loses its peers in the lane release
-and reports `failed` with `resources_released=false`.
+vLLM's default of 0, stopping Attention kills its workers at once. With the
+`afdep` transport, F, already releasing after its stop (step 2), then loses its
+peers in the lane release and reports `failed` with `resources_released=false`.
+`nccl` has no transport timeout; see its
+[limitations](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#requirements-and-limitations).
 
 A step that is in flight when the stop arrives completes first; it needs
 Attention to finish the same step. If Attention dies or stops before F gets a
