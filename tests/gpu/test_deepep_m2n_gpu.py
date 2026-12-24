@@ -8,8 +8,10 @@ top-k weight matched bit-exactly) and the MoE FFN output (vLLM's Triton or
 DeepGEMM experts kernel, run through ``FFNRoutedExperts``) against an fp32
 reference; Attention ranks check the combined output against a dense MoE
 reference. The receive layout follows the experts kernel: expert-major for
-DeepGEMM's grouped GEMM, token-major otherwise. The same checks run in eager mode, with
-two lanes (DBO order), under ``torch.compile`` and after CUDA-graph replay.
+DeepGEMM's grouped GEMM on SM90, token-major otherwise. The wire format follows
+the kernel and the GPU: DeepGEMM receives FP8 rows on SM90, BF16 on SM100. The
+same checks run in eager mode, with two lanes (DBO order), under
+``torch.compile`` and after CUDA-graph replay.
 
 Each case is one step: one control payload, then several MoE layers under the
 plan it sets, as the runtime does.
@@ -28,11 +30,9 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 from tests.gpu.deepep_m2n_harness import (  # noqa: E402
-    BF16_PAYLOAD,
     CLOSE_FAILED,
     DEEP_GEMM_EXPERTS,
     DEEP_GEMM_TOKEN_EXPERTS,
-    FP8_PAYLOAD,
     NO_RESULT,
     TRITON_EXPERTS,
     Case,
@@ -56,9 +56,6 @@ from tests.unit.fakes.vllm_config import M2NTopology  # noqa: E402
 pytestmark = pytest.mark.gpu
 
 CAPACITY = 256
-BF16 = BF16_PAYLOAD
-FP8 = FP8_PAYLOAD
-PAYLOADS = [BF16, FP8]
 GRAPH_BUCKETS = [1, 8, 64, CAPACITY]
 GRAPH_REPLAYS = 3
 # Layers per captured graph: several dispatch/combine pairs per graph, as in
@@ -93,9 +90,9 @@ def _run(
     scenario: Callable[..., dict[str, Any]] = correctness_scenario,
     scenario_args: dict[str, Any] | None = None,
     experts: str = TRITON_EXPERTS,
-    payload_format: str = BF16,
+    fp8: bool = False,
 ) -> None:
-    """``payload_format`` picks the experts' weights; the wire follows."""
+    """``fp8``: block-FP8 expert weights, else BF16."""
     _skip_without_gpus(topology, experts)
     if scenario_args is None:
         scenario_args = {
@@ -108,7 +105,7 @@ def _run(
         {"capacity_tokens_per_rank": CAPACITY, **extra_config},
         tmp_path,
         experts=experts,
-        payload_format=payload_format,
+        fp8=fp8,
     )
     failures = [
         f"rank {r.world_rank} ({r.role}):\n{r.error}" for r in results if not r.ok
@@ -141,13 +138,13 @@ def test_non_finite_output_fails_the_numerical_checks(bad_value):
 
 
 @pytest.mark.parametrize(
-    ("ffn_size", "attn_size", "payload_format", "experts"),
+    ("ffn_size", "attn_size", "fp8", "experts"),
     [
-        (2, 2, BF16, TRITON_EXPERTS),
-        (2, 2, FP8, TRITON_EXPERTS),
-        (1, 3, FP8, TRITON_EXPERTS),
-        (2, 2, FP8, DEEP_GEMM_EXPERTS),
-        (2, 2, FP8, DEEP_GEMM_TOKEN_EXPERTS),
+        (2, 2, False, TRITON_EXPERTS),
+        (2, 2, True, TRITON_EXPERTS),
+        (1, 3, True, TRITON_EXPERTS),
+        (2, 2, True, DEEP_GEMM_EXPERTS),
+        (2, 2, True, DEEP_GEMM_TOKEN_EXPERTS),
     ],
     ids=[
         "2F2A-bf16",
@@ -157,22 +154,20 @@ def test_non_finite_output_fails_the_numerical_checks(bad_value):
         "2F2A-fp8-deepgemm-token-major",
     ],
 )
-def test_transport_and_vllm_experts(
-    ffn_size, attn_size, payload_format, experts, tmp_path
-):
+def test_transport_and_vllm_experts(ffn_size, attn_size, fp8, experts, tmp_path):
     """Standard cases (even, uneven, decode, empty, mixed; with and without
     host sync) through dispatch, vLLM's experts and combine.
 
-    Why: the core claim. Pairwise coverage: both formats on 2F2A, FP8 on 1F3A,
-    and DeepGEMM on 2F2A FP8 in both receive layouts; each new topology or
-    format costs a cold DeepEP JIT compile.
+    Why: the core claim. Pairwise coverage: BF16 and FP8 weights on 2F2A, FP8
+    on 1F3A, DeepGEMM on 2F2A in both receive layouts (SM100: token-major in
+    both). Each new topology or format costs a cold DeepEP JIT compile.
     """
     _run(
         M2NTopology(ffn_size, attn_size),
         {},
         tmp_path,
         experts=experts,
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -198,12 +193,12 @@ def test_attention_tp_peers_dispatch_disjoint_slices(tmp_path):
         {"num_lanes": 2},
         tmp_path,
         scenario_args={"cases": _cases(cases)},
-        payload_format=FP8,
+        fp8=True,
     )
 
 
-@pytest.mark.parametrize("payload_format", PAYLOADS, ids=["bf16", "fp8"])
-def test_hot_ffn_rank_routing(payload_format, tmp_path):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_hot_ffn_rank_routing(fp8, tmp_path):
     """Standard cases with every top-k choice on FFN rank 0's experts: rank 0
     receives every token ``top_k`` times, rank 1 receives nothing.
 
@@ -215,16 +210,16 @@ def test_hot_ffn_rank_routing(payload_format, tmp_path):
         {},
         tmp_path,
         scenario_args={"cases": _cases(hot_cases(2, CAPACITY))},
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
 @pytest.mark.parametrize(
-    ("ffn_size", "attn_size", "payload_format"),
-    [(2, 2, BF16), (2, 2, FP8), (1, 3, FP8)],
+    ("ffn_size", "attn_size", "fp8"),
+    [(2, 2, False), (2, 2, True), (1, 3, True)],
     ids=["2F2A-bf16", "2F2A-fp8", "1F3A-fp8"],
 )
-def test_two_lanes_dbo_order(ffn_size, attn_size, payload_format, tmp_path):
+def test_two_lanes_dbo_order(ffn_size, attn_size, fp8, tmp_path):
     """Two lanes with different token counts per lane (including an empty
     lane); Attention dispatches both lanes, then combines both.
 
@@ -236,7 +231,7 @@ def test_two_lanes_dbo_order(ffn_size, attn_size, payload_format, tmp_path):
         {"num_lanes": 2},
         tmp_path,
         scenario_args={"cases": _cases(lane_cases(attn_size, CAPACITY))},
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -244,8 +239,8 @@ def test_two_lanes_dbo_order(ffn_size, attn_size, payload_format, tmp_path):
 DBO_SLEEP_CYCLES = 10_000_000
 
 
-@pytest.mark.parametrize("payload_format", PAYLOADS, ids=["bf16", "fp8"])
-def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(payload_format, tmp_path):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(fp8, tmp_path):
     """Four MoE layers in vLLM's DBO order with the FFN's deferred sends; every
     E0 on the FFN is stretched by a GPU sleep, and C1(L-1) must still finish
     before the stretched E0(L).
@@ -264,13 +259,13 @@ def test_dbo_pipeline_eager_lanes_do_not_wait_for_each_other(payload_format, tmp
             "steps": 2,
             "sleep_cycles": DBO_SLEEP_CYCLES,
         },
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
 @pytest.mark.parametrize("handoff", [False, True], ids=["dbo-order", "handoff"])
-@pytest.mark.parametrize("payload_format", PAYLOADS, ids=["bf16", "fp8"])
-def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_dbo_graph_capture_reuses_sent_rows(fp8, handoff, tmp_path):
     """vLLM's DBO order captured in one graph per side and replayed with
     fresh inputs, every layer checked on both sides after each replay; then
     steps of 2 and 8 MoE layers captured with an FFN that drops each layer's
@@ -308,20 +303,20 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
             "growth_layers": (2, 8),
             "stretch_cycles": DBO_SLEEP_CYCLES // 10,
         },
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
 @pytest.mark.parametrize(
-    ("num_lanes", "payload_format", "hot", "experts"),
+    ("num_lanes", "fp8", "hot", "experts"),
     [
-        (1, BF16, False, TRITON_EXPERTS),
-        (1, FP8, False, TRITON_EXPERTS),
-        (2, FP8, False, TRITON_EXPERTS),
-        (1, FP8, True, TRITON_EXPERTS),
-        (1, FP8, False, DEEP_GEMM_EXPERTS),
-        (1, FP8, True, DEEP_GEMM_EXPERTS),
-        (1, FP8, False, DEEP_GEMM_TOKEN_EXPERTS),
+        (1, False, False, TRITON_EXPERTS),
+        (1, True, False, TRITON_EXPERTS),
+        (2, True, False, TRITON_EXPERTS),
+        (1, True, True, TRITON_EXPERTS),
+        (1, True, False, DEEP_GEMM_EXPERTS),
+        (1, True, True, DEEP_GEMM_EXPERTS),
+        (1, True, False, DEEP_GEMM_TOKEN_EXPERTS),
     ],
     ids=[
         "1lane-bf16",
@@ -333,9 +328,7 @@ def test_dbo_graph_capture_reuses_sent_rows(payload_format, handoff, tmp_path):
         "1lane-fp8-deepgemm-token-major",
     ],
 )
-def test_cuda_graph_capture_and_replay(
-    num_lanes, payload_format, hot, experts, tmp_path
-):
+def test_cuda_graph_capture_and_replay(num_lanes, fp8, hot, experts, tmp_path):
     """Capture one graph per bucket (1, 8, 64, 256), each holding several MoE
     layers, then replay them 3 times interleaved with fresh inputs; check all
     layers after every replay. ``hot`` routes everything to FFN rank 0.
@@ -357,7 +350,7 @@ def test_cuda_graph_capture_and_replay(
             "hot_ffn_rank": hot,
         },
         experts=experts,
-        payload_format=payload_format,
+        fp8=fp8,
     )
 
 
@@ -379,7 +372,7 @@ def test_torch_compile_attention_side(tmp_path):
         tmp_path,
         scenario=compile_scenario,
         scenario_args={"cases": _cases(cases)},
-        payload_format=FP8,
+        fp8=True,
     )
 
 

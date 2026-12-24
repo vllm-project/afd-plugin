@@ -53,6 +53,9 @@ DEEPEP_M2N_NCCL_SCENARIOS = (
 )
 NCCL_TRANSPORT_CONFIG = (("transport", "nccl"),)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
+# The block-FP8 checkpoint on the modular kernel vLLM's `auto` picks: DeepGEMM
+# on SM90, TRT-LLM on SM100.
+DEEPEP_M2N_FP8_AUTO_SCENARIOS = ("afd-deepep-m2n-faas-fp8-graph-2a2f",)
 # DeepEP M2N with the FFN service on vLLM's Humming experts
 # (`--moe-backend humming`) and the FP8 payload. Humming runs only quantized
 # experts, so these cases load the block-FP8 checkpoint (Qwen3-30B-A3B-FP8),
@@ -69,7 +72,11 @@ HUMMING_INPUT_QUANT_CONFIG = (
 # Marlin takes BF16 activations).
 DEEPEP_M2N_MARLIN_SCENARIOS = ("afd-deepep-m2n-faas-marlin-graph-2a2f",)
 # Cases that load Qwen3-30B-A3B-FP8.
-DEEPEP_M2N_FP8_SCENARIOS = DEEPEP_M2N_HUMMING_SCENARIOS + DEEPEP_M2N_MARLIN_SCENARIOS
+DEEPEP_M2N_FP8_SCENARIOS = (
+    DEEPEP_M2N_FP8_AUTO_SCENARIOS
+    + DEEPEP_M2N_HUMMING_SCENARIOS
+    + DEEPEP_M2N_MARLIN_SCENARIOS
+)
 MULTI_POD_IDS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -133,6 +140,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
+        "afd-deepep-m2n-faas-fp8-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-marlin-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-nccl-eager-2a2f": (False, False, False, 2, 1, 2, 1),

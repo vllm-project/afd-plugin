@@ -74,5 +74,7 @@ Attention rank keeps a share of its drafts
 ## Limitations
 
 - Attention TP must be 1; `ATTN_TP=2` fails at startup.
+- The FFN runs on the standalone FFN service only; `FFN_LAUNCH=worker` fails at
+  startup.
 - No DBO or image input. Speculative decoding is DSpark only.
 - See the connector guide for the full list of requirements.

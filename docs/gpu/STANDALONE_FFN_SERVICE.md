@@ -12,7 +12,7 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, or the MXFP4 experts of DeepSeek-V4-Flash or V4.1 on Marlin (`--moe-backend marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, the MXFP4 experts of DeepSeek-V4-Flash or V4.1 on Marlin (`--moe-backend marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend auto`: Humming on SM90, TRT-LLM on SM100); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel (BF16 rows for MXFP4 experts on Marlin) | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding (V4.1's DSpark runs on Attention alone) |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
@@ -33,8 +33,9 @@ Routing, shared experts and dense layers run on Attention.
 | `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
-| `DeepseekV41ForCausalLM` (text-only, `--moe-backend marlin` for MXFP4 experts) | `AFDDeepseekV41RoutedExperts`, an FFN-only shell | `model.layers.<i>.ffn.experts` only: routed experts |
+| `DeepseekV41ForCausalLM` (text-only, service only, `--moe-backend marlin` for MXFP4 experts) | `AFDDeepseekV41RoutedExperts`, an FFN-only shell | `model.layers.<i>.ffn.experts` only: routed experts |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
+| `GlmMoeDsaForCausalLM` (GLM-5.x, service only; validated with GLM-5.3 MXFP4xFP8 on GB200) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
 Qwen3.5/3.6 and DeepSeek-V4 F hold the gate and shared experts of vLLM's
 native block but never run them (about 0.27 GiB per rank for
@@ -168,7 +169,8 @@ port; each rank prints its address at start).
 - `/status`: phase, `loaded_experts`/`total_experts` (this rank's experts over
   all layers; vLLM's loader reports no per-expert progress, so both values are
   reported together after loading), `parameter_bytes`, `local_expert_first`/
-  `local_expert_last`, `payload_format` (the wire in use, once paired),
+  `local_expert_last`, `experts_kernel` (the vLLM experts kernel class the
+  MoE layers run), `payload_format` (the wire in use, once paired),
   `m2n_paired`, `attn_tp_size`,
   `capacity_tokens_per_rank`, `num_buckets`, `network_hybrid`,
   `compute_ep_world_size`, `num_lanes`, `graph_mode`, `dbo` and
