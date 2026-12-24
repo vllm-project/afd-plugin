@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
+import struct
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -617,6 +618,90 @@ def decode_control_payload(payload_bytes: bytes) -> AFDControlPayload:
     )
 
 
+_CONTROL_FLAG_GRAPH_CAPTURING = 1 << 0
+_CONTROL_FLAG_WARMUP = 1 << 1
+_CONTROL_FLAG_GRAPH_REPLAYING = 1 << 2
+_CONTROL_FLAG_PROFILE = 1 << 3
+_CONTROL_HEADER_WORDS = 3
+_CONTROL_STAGE_HEADER_WORDS = 3
+_CONTROL_WORD_BYTES = 4
+
+
+def pack_control_payload(payload: AFDControlPayload) -> bytes:
+    """Pack an ``AFDControlPayload`` into little-endian ``int32`` words.
+
+    Carries the exact same fields as ``encode_control_payload`` without JSON
+    or UTF-8 overhead, for CPU-only binary control channels.
+    """
+    flags = (
+        (_CONTROL_FLAG_GRAPH_CAPTURING if payload.is_graph_capturing else 0)
+        | (_CONTROL_FLAG_WARMUP if payload.is_warmup else 0)
+        | (_CONTROL_FLAG_GRAPH_REPLAYING if payload.is_graph_replaying else 0)
+        | (_CONTROL_FLAG_PROFILE if payload.is_profile else 0)
+    )
+    stage_items = sorted(
+        (int(stage_idx), dp_metadata)
+        for stage_idx, dp_metadata in payload.dp_metadata_list.items()
+    )
+    words: list[int] = [flags, int(payload.quant_mode), len(stage_items)]
+    for stage_idx, dp_metadata in stage_items:
+        counts = [int(value) for value in dp_metadata.num_tokens_across_dp_cpu.tolist()]
+        words.append(stage_idx)
+        words.append(_to_int(dp_metadata.max_tokens_across_dp_cpu))
+        words.append(len(counts))
+        words.extend(counts)
+    return struct.pack(f"<{len(words)}i", *words)
+
+
+def unpack_control_payload(payload_bytes: bytes | memoryview) -> AFDControlPayload:
+    """Rebuild an ``AFDControlPayload`` from ``pack_control_payload``."""
+    raw = memoryview(payload_bytes)
+    if (
+        len(raw) < _CONTROL_HEADER_WORDS * _CONTROL_WORD_BYTES
+        or len(raw) % _CONTROL_WORD_BYTES != 0
+    ):
+        raise ValueError(f"invalid binary AFD control payload length: {len(raw)} bytes")
+    word_count = len(raw) // _CONTROL_WORD_BYTES
+    words = struct.unpack(f"<{word_count}i", raw)
+    flags, quant_mode, num_stages = words[0], words[1], words[2]
+    if num_stages < 0:
+        raise ValueError(f"invalid binary AFD control stage count: {num_stages}")
+    cursor = _CONTROL_HEADER_WORDS
+    dp_metadata_list: dict[int, AFDDPMetadata] = {}
+    for _ in range(num_stages):
+        if cursor + _CONTROL_STAGE_HEADER_WORDS > word_count:
+            raise ValueError("truncated binary AFD control stage header")
+        stage_idx = words[cursor]
+        max_tokens = words[cursor + 1]
+        num_dp = words[cursor + 2]
+        cursor += _CONTROL_STAGE_HEADER_WORDS
+        if num_dp < 0 or cursor + num_dp > word_count:
+            raise ValueError("truncated binary AFD control DP token counts")
+        counts = words[cursor : cursor + num_dp]
+        cursor += num_dp
+        dp_metadata_list[stage_idx] = AFDDPMetadata(
+            num_tokens_across_dp_cpu=torch.tensor(
+                counts, dtype=torch.int32, device="cpu"
+            ),
+            max_tokens_across_dp_cpu=torch.tensor(
+                max_tokens, dtype=torch.int32, device="cpu"
+            ),
+        )
+    if cursor != word_count:
+        raise ValueError(
+            f"unexpected trailing words in binary AFD control payload: "
+            f"{word_count - cursor}"
+        )
+    return AFDControlPayload(
+        dp_metadata_list=dp_metadata_list,
+        is_graph_capturing=bool(flags & _CONTROL_FLAG_GRAPH_CAPTURING),
+        is_warmup=bool(flags & _CONTROL_FLAG_WARMUP),
+        is_graph_replaying=bool(flags & _CONTROL_FLAG_GRAPH_REPLAYING),
+        is_profile=bool(flags & _CONTROL_FLAG_PROFILE),
+        quant_mode=quant_mode,
+    )
+
+
 def send_control_payload(
     payload: AFDControlPayload,
     *,
@@ -717,6 +802,8 @@ __all__ = [
     "grouped_counts",
     "grouped_starts",
     "grouped_topk_ids",
+    "pack_control_payload",
     "recv_control_payload",
     "send_control_payload",
+    "unpack_control_payload",
 ]
