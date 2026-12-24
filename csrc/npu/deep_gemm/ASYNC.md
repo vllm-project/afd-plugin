@@ -34,6 +34,17 @@ CP 版本分别编译组宽 1、2、4。以下为三种配置在本次编译中�
 
 脚本检查扩展位置、编译架构、头文件目录、ELF 算子元数据和二次缓存命中。通过标志为 `ASYNC_BUILD_OK dav-3510 cp=1,2,4 cold=9 reuse=9 npu_initialized=False`。离线检查不加载或运行内核。
 
+## 运行时切换来源顺序
+
+升级后先完整运行一次 `build_async.sh`，随后可以使用同一构建切换模式。所有 rank 需设置相同的 `AFD_DG_SOURCE_ORDER`，默认为 `contiguous`。在 Python 中也可以显式传入 `AsyncMegaBuffer(..., source_order="interleaved")`。配置在创建端点时确定。独立构建的 CP1 每次只处理一张 A，作为单来源对照。CP2、CP4 可检验跨卡交错。VA035 的 CP1 支持动态跨 DP 归并，使用单独的构建。
+
+```bash
+AFD_DG_SOURCE_ORDER=contiguous bash csrc/npu/deep_gemm/compare_cp.sh
+AFD_DG_SOURCE_ORDER=interleaved bash csrc/npu/deep_gemm/compare_cp.sh
+```
+
+原版四卡参考保持不变。检查两组 `equal_summary.json` 的 `source_order` 和逐元素对照结果。下文历史数据对应连续访问，交错模式待 A5 实测。分阶段性能对照见 [SWEEP.md](SWEEP.md)。
+
 ## 调用约定
 
 - 仅针对单机 4A4F，HCCL 组顺序固定为 A0–A3、F0–F3。H=5120，I=2304，384 个路由专家，Top6，每个 F 管理连续 96 个专家。A 保留一个共享专家。每个 A 的两个 DBO 槽独立，单槽 0–4096 行，组内部分成员没有输入时也要发布零行票据。128 行复用 4096 容量。每个端点申请的对称区为 1110 MiB，来自布局值，不含权重、框架及 HCCL 额外空间。

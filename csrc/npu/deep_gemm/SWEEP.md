@@ -33,6 +33,35 @@ python3 -B csrc/npu/deep_gemm/sweep_report.py "$RUN_DIR/raw.zip" --out stats
 
 汇总只需要标准库。可依次传入初测与复测的多个归档，须恰好包含一套完整的 EP4 参考。重复模式按有效样本数加权合并，per_run.csv 记录各作业独立统计。summary.csv 的稳定性标志按所有轮次的极差计算，另列两次作业均值的差异及末次作业自身是否稳定。
 
+## 对比 F 侧连续和跨卡交错读取
+
+FFN 内核新增启动参数，先用上面的 `build_sweep.sh` 重新生成一次 `BS_BUILD`。两个模式复用同一构建。以下命令在容器内执行，EP4 参考只生成一次，两次单独汇总，各自验证输入、权重、输出和回执。
+
+```bash
+(
+    set -euo pipefail
+    export BS_BUILD=/path/from/build_sweep
+    dg=csrc/npu/deep_gemm
+    for order in native contiguous interleaved; do
+        if [[ $order == native ]]; then
+            export BS_MODES=ep4 AFD_DG_SOURCE_ORDER=contiguous
+        else
+            export BS_MODES="cp4 cp2 cp1" AFD_DG_SOURCE_ORDER="$order"
+        fi
+        log=$(mktemp)
+        bash "$dg/sweep_bs.sh" --rows 128 4096 16384 65536 | tee "$log"
+        run=$(sed -n 's/^SWEEP_DONE //p' "$log")
+        if [[ $order == native ]]; then
+            ref="$run/raw.zip"
+        else
+            python3 "$dg/sweep_report.py" "$ref" "$run/raw.zip" --out "$run/stats"
+        fi
+    done
+)
+```
+
+比较两份 `stats/claims.csv` 中相同 `mode` 和 `rows_per_A` 的 `mean_F_ms_per_claim`，结合 `stable` 检查波动。CP4、CP2 能跨卡交错，静态 CP1 作为单来源对照。`summary.csv` 还可观察 Send、Recv 和总卡时。原始 JSON 和 CSV 记录 `source_order`。历史归档按连续访问处理。不同顺序的异步结果须分别汇总，避免混算。此测试测量整个 FFN，无法单独给出链路带宽。
+
 ## 计时与校验
 
 1. 无内核打点。每个异步阶段使用主机 Store 等待所有上游卡的完成事件。先双 Send，再每个 F 连续执行两份所需的全部 FFN，最后双 Recv。各阶段分别延迟约 2 或 6 ms，外部 NPU Event 仅覆盖其后的算子。F 每个计时间隔含连续的 4/CP 次调用，按两份合计统计，并不假设领取顺序。同步版本也用相同延迟后连续两次调用，另保留完全无延迟的连续运行对照。

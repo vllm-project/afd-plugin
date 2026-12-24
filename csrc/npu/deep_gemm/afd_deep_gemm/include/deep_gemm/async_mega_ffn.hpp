@@ -416,7 +416,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 template <uint32_t Group, bool kLowLatency>
 __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          float activation_clamp, uint32_t core_idx, layout::SymBuffer sym,
-                                         uint32_t selection) {
+                                         uint32_t selection, uint32_t interleaved) {
     constexpr auto& kWorkspace = kF<Group>;
     constexpr uint32_t width = kWorkspace.config.num_ranks;
     GM sources[width];
@@ -483,6 +483,9 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 
         uint32_t expert_m_begin;
         uint32_t prefix[width];
+        uint32_t src_m_stride = 1;
+        uint32_t src_m_idx = 0;
+        uint32_t src_m_step = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
@@ -502,6 +505,15 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
                 #pragma unroll
                 for (uint32_t m = 0; m < width - 1; ++m)
                     pull.prefix[m] = asc_load_dev(ends + m);
+                if (interleaved && member_count<Group>(selection) > 1) {
+                    const uint32_t rows = pull.expert.num_expert_tokens;
+                    if (pull.expert_m_begin == 0) {
+                        pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
+                            buffer, pull.expert.local_expert_idx));
+                        pull.src_m_step = kNumAICores * pull.src_m_stride % rows;
+                    }
+                    pull.src_m_idx = static_cast<uint64_t>(pull.expert_m_begin + core_idx) * pull.src_m_stride % rows;
+                }
             }
         }
 
@@ -512,9 +524,17 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
             pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
-            const uint32_t merged_row = pull.expert_m_begin + m_idx_in_block;
+            uint32_t merged_row = pull.expert_m_begin + m_idx_in_block;
             uint32_t member = 0, begin = 0;
             if constexpr (width > 1) {
+                // Only permute the source. The dense GEMM row keeps its original
+                // pool index and carries the selected member and TopK return address.
+                if (pull.src_m_stride != 1) {
+                    merged_row = pull.src_m_idx;
+                    pull.src_m_idx += pull.src_m_step;
+                    if (pull.src_m_idx >= pull.expert.num_expert_tokens)
+                        pull.src_m_idx -= pull.expert.num_expert_tokens;
+                }
                 // Equal prefixes skip zero-count members, including a leading empty shard.
                 #pragma unroll
                 for (uint32_t m = 0; m < width - 1; ++m) {
@@ -753,7 +773,8 @@ __aicore__ inline void aiv1_epilogue_comm(GM buffer, uint32_t num_tokens, uint32
 template <uint32_t CP>
 __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ uint64_t* table,
                                                  uint32_t layers, uint64_t step, float clamp,
-                                                 __gm__ uint32_t* receipt, uint32_t merge_limit) {
+                                                 __gm__ uint32_t* receipt, uint32_t merge_limit,
+                                                 uint32_t interleaved) {
     static_assert(CP == 1 || CP == 2 || CP == 4);
     asc_init();
     const auto core = static_cast<uint32_t>(block_idx);
@@ -762,7 +783,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
     const uint32_t owner = sym.rank_idx - kAttention;
     if ASCEND_IS_AIC {
         if (core == 0)
-            claim<CP>(ctl, base, step, receipt, owner, layers, merge_limit);
+            claim<CP>(ctl, base, step, receipt, owner, layers, merge_limit, interleaved);
     }
     comm::wait_until([&]() __aicore__ {
         return asc_load_dev(&ctl->claim_step.value) == step;
@@ -784,7 +805,7 @@ __global__ __mix__(1, 2) void async_mega_ffn_impl(layout::SymBuffer sym, __gm__ 
         const auto blocks = asc_load_dev(kF<CP>.routed_m_block_count.get_ptr(buffer));
         aiv0_weight_pipeline<kF<CP>, false>(buffer, count, blocks, weights, core);
     } else {
-        aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection);
+        aiv1_epilogue_comm<CP, false>(buffer, count, sym.rank_idx, clamp, core, sym, selection, interleaved);
         if (core == 0) {
             // Input reads and writes to all selected peers have retired. Return each
             // member's original tag, never its group's total or a newer posted tag.

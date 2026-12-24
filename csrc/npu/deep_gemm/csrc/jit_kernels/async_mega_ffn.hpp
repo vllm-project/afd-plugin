@@ -7,6 +7,7 @@ namespace deep_gemm {
 
 static std::string async_mega_ffn_source(uint32_t width) {
     return fmt::format(R"(
+// FFN ABI includes runtime merge_limit and interleaved flags.
 #include <deep_gemm/async_mega_ffn.hpp>
 
 static void __instantiate() {{
@@ -15,7 +16,8 @@ static void __instantiate() {{
 )", width);
 }
 
-static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers, uint64_t step, float clamp, int32_t* receipt, uint32_t merge_limit) {
+static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers,
+                                  uint64_t step, float clamp, int32_t* receipt, uint32_t merge_limit, uint32_t interleaved) {
     const auto code = async_mega_ffn_source(width);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_mega_ffn", code);
@@ -23,7 +25,8 @@ static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sy
     }
     const auto kernel = jit->compile("async_mega_ffn", code);
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores}, sym, table, layers, step, clamp, receipt, merge_limit);
+    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                sym, table, layers, step, clamp, receipt, merge_limit, interleaved);
 }
 
 } // namespace deep_gemm

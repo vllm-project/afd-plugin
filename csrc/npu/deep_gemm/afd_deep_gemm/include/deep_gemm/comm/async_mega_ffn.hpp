@@ -25,11 +25,29 @@ constexpr __aicore__ uint32_t member_count(uint32_t selection) {
     return CP;
 }
 
+// Scalar AIC counterpart of the native SIMT comm::get_src_m_stride.
+// A coprime stride visits every routed row once across all blocks of an expert.
+constexpr __aicore__ uint32_t source_stride(uint32_t rows, uint32_t ranks) {
+    if (ranks <= 1)
+        return 1;
+    for (uint32_t stride = (rows + ranks - 1) / ranks;; ++stride) {
+        uint32_t a = stride, b = rows;
+        while (b) {
+            const uint32_t remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        if (a == 1)
+            return stride;
+    }
+}
+
 // Each F has one claimant. Probe complete DP/slot groups without consuming
 // any partial group or forcing a ready DBO slot to wait for its sibling.
 template <uint32_t CP>
 __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
-                             __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers, uint32_t merge_limit) {
+                             __gm__ uint32_t* receipt, uint32_t owner, uint32_t layers,
+                             uint32_t merge_limit, uint32_t interleaved) {
     constexpr uint32_t queues = kLanes / CP;
     constexpr uint32_t width = kSources<CP>;
     constexpr bool dynamic = CP == 1 && kMergeCapacity > 1;
@@ -123,11 +141,12 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
             inputs[m] = inbox<CP>(base, member_lane<CP>(selection, m));
             remaining[m] = rows(members[m]) * kTopK;
         }
+        const bool permute = interleaved && size > 1;
         // Repeat the final prefix through unused columns. The expert cursor
         // reads the last column, even when only one source was ready.
         for (uint32_t e = 0; e < kLocal; ++e) {
             const auto ends = kF<CP>.expert_src_m_end.get_ptr(scratch, e * kF<CP>.config.src_m_end_gm_stride);
-            uint32_t prefix = 0;
+            uint32_t prefix = 0, rank_mask = 0, ranks = 0;
             #pragma unroll
             for (uint32_t m = 0; m < width; ++m) {
                 const uint32_t count = m < size ? asc_load_dev(&inputs[m]->count[e]) : 0u;
@@ -137,9 +156,17 @@ __aicore__ inline void claim(__gm__ Control* ctl, GM base, uint64_t step,
                     trap();
                 }
                 remaining[m] -= count;
+                if (permute && count) {
+                    // Both DBO slots of an A rank share its link, even across lane wrap.
+                    const uint32_t bit = 1u << (member_lane<CP>(selection, m) / kSlots);
+                    ranks += (rank_mask & bit) == 0;
+                    rank_mask |= bit;
+                }
                 prefix += count;
                 asc_store_dev(ends + m, prefix);
             }
+            if (permute)
+                asc_store_dev(kF<CP>.expert_src_m_stride.get_ptr(scratch, e), source_stride(prefix, ranks));
             routes += prefix;
             blocks += kF<CP>.config.template get_routed_m_blocks<false>(prefix);
         }

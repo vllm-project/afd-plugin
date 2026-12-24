@@ -13,7 +13,8 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
         DJ_HOST_ASSERT(receipt->is_contiguous() && receipt->numel() == records * split::kTicketWords);
     }
     launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
-                          serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr, ep.merge_limit);
+                          serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr,
+                          ep.merge_limit, ep.interleaved);
 }
 
 } // namespace deep_gemm::mega_moe::async_mega_ffn

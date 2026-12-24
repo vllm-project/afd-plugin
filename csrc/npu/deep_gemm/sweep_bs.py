@@ -287,6 +287,7 @@ def run(args):
         )
         report = dict(
             mode=args.mode,
+            source_order="native" if native else bench.case.buf.source_order,
             rank=rank,
             extension=str(ext),
             weights=bench.weights,

@@ -1,5 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
+# shellcheck source=/dev/null
 source ./env.sh || exit 1
 set -euo pipefail
 export OMP_NUM_THREADS=4 OMP_PROC_BIND=false PYTHONUNBUFFERED=1 TASK_QUEUE_ENABLE=0
@@ -13,6 +14,16 @@ test -d "$cache"
 run=$(mktemp -d "$PWD/build/sweep.XXXXXXXX")
 echo "RUN_DIR=$run"
 echo "BS_BUILD=$root"
+export AFD_DG_SOURCE_ORDER="${AFD_DG_SOURCE_ORDER:-contiguous}"
+echo "AFD_DG_SOURCE_ORDER=$AFD_DG_SOURCE_ORDER"
+case "$AFD_DG_SOURCE_ORDER" in
+    contiguous|interleaved) ;;
+    *) echo "Expected contiguous or interleaved" >&2; exit 2 ;;
+esac
+grep -qx 'FFN_SOURCE_ORDER_OK' "$root/offline.log" || {
+    echo 'Rebuild BS_BUILD with build_sweep.sh for source order support' >&2
+    exit 1
+}
 for mode in ${BS_MODES:-ep4 ep8 cp4 cp2 cp1}; do
     procs=8
     if [[ "$mode" == ep4 ]]; then procs=4; fi

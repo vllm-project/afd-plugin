@@ -13,6 +13,7 @@ static void register_apis(py::module_& m) {
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)
         .def("set_merge_limit", &Endpoint::set_merge_limit)
+        .def_readwrite("interleaved", &Endpoint::interleaved)
         .def("ffn", &async_mega_ffn::step)
         .def("recv", &async_attn_recv::recv);
     m.attr("_async_dims") = py::make_tuple(kAttention, kOwners, kSlots, kCapacity, kLayers,

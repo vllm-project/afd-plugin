@@ -16,6 +16,7 @@ struct Endpoint {
     torch::Tensor pointers;
     const float clamp;
     uint32_t merge_limit = 1;
+    bool interleaved = false;
 
     void set_merge_limit(uint32_t limit) {
         DJ_HOST_ASSERT(rank >= kAttention && width == 1 && limit >= 1 && limit <= kMergeCapacity);

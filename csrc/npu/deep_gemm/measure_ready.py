@@ -264,6 +264,7 @@ def worker(args: argparse.Namespace) -> None:
         report = dict(
             rank=rank,
             weights=case.record["weights"],
+            source_order=case.buf.source_order,
             extension=dg._C.__file__,
             times={},
         )
@@ -288,7 +289,13 @@ def summary(args: argparse.Namespace) -> None:
     reports = [
         json.loads((args.run / f"rank{i}.json").read_text()) for i in range(WORLD)
     ]
-    result = {"steps": args.steps, "warmup": args.warmup, "ticks": TICKS, "cases": {}}
+    result = {
+        "steps": args.steps,
+        "warmup": args.warmup,
+        "ticks": TICKS,
+        "source_order": reports[0].get("source_order", "contiguous"),
+        "cases": {},
+    }
     for rows in SHAPES:
         for width in (1, 2):
             key = f"{rows}x{width}"

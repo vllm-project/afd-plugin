@@ -1,5 +1,6 @@
 """Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from .. import _C
 ) = _C._async_dims
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
+SOURCE_ORDERS = ("contiguous", "interleaved")
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
@@ -71,43 +73,55 @@ class AsyncMegaBuffer:
         attn_ranks_per_dp: int = 1,
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
+        source_order: str | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
         self.group = group
         self.rank = group.rank()
         self.device = torch.npu.current_device()
-        # Negotiate once before registering memory: mixed CP widths imply
-        # different inbox offsets. No host collective in Send, FFN or Recv.
+        # Agree before registering memory, including on invalid settings. No
+        # host collective or environment lookup in Send, FFN or Recv.
         width = attn_ranks_per_dp
-        valid = type(width) is int and width in (1, 2, 4)
+        if source_order is None:
+            source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
+        config = [
+            width if type(width) is int and width in (1, 2, 4) else 0,
+            SOURCE_ORDERS.index(source_order) + 1
+            if source_order in SOURCE_ORDERS
+            else 0,
+        ]
         self.union_store = union_store
         backend = group._get_backend(torch.device("npu"))
         if union_store is None:
-            local = torch.tensor(
-                [width if valid else 0], dtype=torch.int32, device="npu"
+            local = torch.tensor(config, dtype=torch.int32, device="npu")
+            configs = torch.empty(
+                group.size() * len(config), dtype=torch.int32, device="npu"
             )
-            widths = torch.empty(group.size(), dtype=torch.int32, device="npu")
-            dist.all_gather_into_tensor(widths, local, group=group)
-            agreed = widths.cpu().tolist()
+            dist.all_gather_into_tensor(configs, local, group=group)
+            agreed = configs.view(group.size(), -1).cpu().tolist()
             name = backend.get_hccl_comm_name(self.rank)
         else:
             # The VA035 workers have separate four-rank default groups. Use
             # their common TCPStore to bootstrap the eight AIV peer mappings
             # without issuing an AICPU collective on the union communicator.
-            union_store.set(f"width/{self.rank}", str(width if valid else 0))
-            agreed = [int(union_store.get(f"width/{i}")) for i in range(group.size())]
+            union_store.set(f"config/{self.rank}", bytes(config))
+            agreed = [list(union_store.get(f"config/{i}")) for i in range(group.size())]
             name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             self._barrier("comm")
-        if not valid or any(w != width for w in agreed):
+        if 0 in config or any(item != config for item in agreed):
             raise ValueError(
-                f"Expected one common attn_ranks_per_dp in 1/2/4: {agreed}"
+                "All ranks need the same attn_ranks_per_dp (1/2/4) and "
+                f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
+                f"got {width}/{source_order}: {agreed}"
             )
+        self.source_order = source_order
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
+        self.endpoint.interleaved = source_order == "interleaved"
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION

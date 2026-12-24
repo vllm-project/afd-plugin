@@ -251,6 +251,18 @@ def save(path, rows):
 def report(paths, out):
     check(len(set(f.resolve() for f in paths)) == len(paths), "duplicate archive")
     sources = [load(path) for path in paths]
+    # Pre-switch archives always used contiguous pulls. Native EP references
+    # are independent of the split kernel's source order.
+    orders = {
+        rank.get("source_order", "contiguous")
+        for src in sources
+        for mode, ranks in src.items()
+        if mode.startswith("cp")
+        for rank in ranks.values()
+    }
+    check(len(orders) <= 1, "mixed DG source orders: report each order separately")
+    order = next(iter(orders), "native")
+    print("DG source order", order)
     references = [src["ep4"] for src in sources if "ep4" in src]
     check(len(references) == 1, "supply a single complete native ep4 reference")
     result, rounds, pairs, separate = [], [], [], []
@@ -295,6 +307,11 @@ def report(paths, out):
             rounds.extend(r)
             pairs.extend(frames)
     out.mkdir(parents=True, exist_ok=True)
+    for records in (result, separate, rounds, pairs):
+        for record in records:
+            record["source_order"] = (
+                order if record["mode"].startswith("cp") else "native"
+            )
     save(out / "per_run.csv", separate)
     table = {(r["rows"], r["mode"]): r for r in result}
     matched = []
@@ -310,6 +327,7 @@ def report(paths, out):
                 matched.append(
                     dict(
                         mode=rec["mode"],
+                        source_order=order,
                         rows=n,
                         global_tokens=4 * n,
                         baseline=baseline,
@@ -334,6 +352,7 @@ def report(paths, out):
             calls = rec["ffns_per_F"]
             claims.append(
                 dict(
+                    source_order=order,
                     input_rows_per_claim=cp * rec["rows"],
                     mode=rec["mode"],
                     rows_per_A=rec["rows"],

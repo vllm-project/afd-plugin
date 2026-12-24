@@ -1,5 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
+# shellcheck source=/dev/null
 source ./env.sh || exit 1
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -31,7 +32,9 @@ root = Path("afd_deep_gemm").resolve()
 cache = Path(os.environ["DG_JIT_CACHE_DIR"])
 check(Path(dg._C.__file__).resolve().parent == root, "wrong host extension")
 check(not torch.npu.is_initialized(), "unexpected device context")
+check(hasattr(dg._C._AsyncEndpoint, "interleaved"), "rebuild host extension with build_async.sh")
 print("HOST_OK", dg._C.__file__, dg._C._async_dims)
+print("FFN_SOURCE_ORDER_OK")
 print("WORKSPACE_BYTES A,F1,F2,F4", dg._C._async_workspace_bytes)
 unique = set()
 for cp in (1, 2, 4):
