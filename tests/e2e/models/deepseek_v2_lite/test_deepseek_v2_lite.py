@@ -19,6 +19,7 @@ from tests.conftest import (
 from tests.e2e.environment import model_case_command
 from tests.e2e.models.deepseek_v2_lite.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+    DEEPEP_M2N_NCCL_SCENARIOS,
     DEEPEP_M2N_SCENARIOS,
     V2_SINGLE_RANK_SCENARIOS,
     stable_ids,
@@ -116,5 +117,16 @@ def test_deepseek_v2_lite_deepep_m2n(scenario: str, tmp_path: Path) -> None:
     ids=DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
 )
 def test_deepseek_v2_lite_deepep_m2n_ffn_service(scenario: str, tmp_path: Path) -> None:
+    command = build_runner_command(scenario, tmp_path / scenario)
+    run_case_entry(command, tmp_path / scenario)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    "scenario", DEEPEP_M2N_NCCL_SCENARIOS, ids=DEEPEP_M2N_NCCL_SCENARIOS
+)
+def test_deepseek_v2_lite_deepep_m2n_nccl(scenario: str, tmp_path: Path) -> None:
+    """Purpose: DeepEP M2N with ``transport: nccl``, the FFN on the standalone
+    FFN service, should pass GSM8K."""
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)

@@ -9,6 +9,7 @@ the model.
 prefill_decode_colocation/
 ├── 2a2f_eager_dp2tp1.sh       # eager, FFN DP2/TP1, Attention DP2/TP1
 ├── 2a2f_graph_dp2tp1.sh       # graph, FFN DP2/TP1, Attention DP2/TP1
+├── 2a2f_graph_dp2tp1_nccl.sh  # the same over the NCCL transport (SM80+)
 ├── 2a2f_graph_dbo_dp2tp1.sh   # graph + DBO, FFN DP2/TP1, Attention DP2/TP1
 └── 2a2f_eager_dp1tp2.sh       # eager, FFN DP2/TP1, Attention DP1/TP2
 prefill_decode_disaggregation/
@@ -35,6 +36,16 @@ These match the DeepSeek-V2-Lite DeepEP M2N E2E cases
 (`test_deepseek_v2_lite_deepep_m2n` in
 [`tests/e2e`](../../../../tests/e2e/README.md#deepep-m2n-scenarios));
 `ATTN_TP=2` matches the Attention TP2 case.
+
+`2a2f_graph_dp2tp1_nccl.sh` sets `connector_extra_config` to
+`{"transport": "nccl"}`: the connector moves the rows with NCCL
+point-to-point transfers only, with no afdEP-comm, so it runs on SM80 or
+newer GPUs such as 4x L4 and needs no DeepEP install (see
+[Transports](../../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#transports)).
+It sets `FFN_LAUNCH=faas`, so the FFN runs on the standalone FFN service,
+and matches the E2E case `afd-deepep-m2n-nccl-graph-2a2f`
+(`test_deepseek_v2_lite_deepep_m2n_nccl`). It is a functional fallback: every
+FFN rank receives every token.
 
 ## Notes
 

@@ -189,6 +189,19 @@ def plan_network(topologies: list[RankTopology], config: NetworkConfig) -> Netwo
     )
 
 
+def flat_network_plan(num_ranks: int, config: NetworkConfig) -> NetworkPlan:
+    """The plan of a transport without NVLink placement: one logical domain
+    of every rank, no GIN. Such a transport (NCCL) picks NVLink, PCIe, shared
+    memory, RDMA or sockets to each peer itself."""
+    return NetworkPlan(
+        num_domains=1,
+        ranks_per_domain=num_ranks,
+        use_gin=False,
+        hybrid=False,
+        rdma_traffic_class=config.rdma_traffic_class,
+    )
+
+
 def _domain_blocks(topologies: list[RankTopology]) -> list[list[int]]:
     """Ranks grouped by NVLink domain; DeepEP needs equal, contiguous blocks.
 
