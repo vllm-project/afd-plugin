@@ -414,7 +414,7 @@ class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):
 
     def get_model_state_cls(self):
         if self.afd_role == "attention" and self.model.uses_local_replay:
-            from afd_plugin.model_executor.models.npu.v41_pa_state import (
+            from afd_plugin.model_executor.models.npu.v41_state import (
                 AFDDeepseekV41ModelState,
             )
 

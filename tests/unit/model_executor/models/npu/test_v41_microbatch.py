@@ -97,3 +97,41 @@ def test_native_swa_builder_consumes_each_stages_rope(stage, monkeypatch):
         requests.append(req)
     assert requests[0].cos.tolist() == [3, 4]
     assert requests[1].sin.tolist() == [12, 13]
+
+
+@pytest.mark.parametrize("spans", [
+    [(0, 0), (0, 5)], [(0, 2), (1, 5)], [(0, 2), (3, 5)],
+    [(0, 2), (2, 4)], [(0, 2), (2, 6)], [(0, 5)],
+])
+def test_invalid_engram_partition_stops_before_lookup(stage, spans):
+    slices = [SimpleNamespace(token_slice=slice(*span)) for span in spans]
+    with pytest.raises(ValueError):
+        stage.validate_engram_slices(slices, 5)
+
+
+def test_shared_lookup_keeps_per_layer_events_and_slices_only_rows(stage):
+    import torch
+
+    slices = [
+        SimpleNamespace(token_slice=slice(0, 3)),
+        SimpleNamespace(token_slice=slice(3, 5)),
+    ]
+    mask_ready = object()
+    ready = {1: object(), 14: object()}
+    parent = dict(
+        engram_lookups={layer: torch.arange(14).reshape(7, 2) for layer in ready},
+        engram_mask=torch.arange(7),
+        engram_pending=ready,
+        engram_mask_ready_event=mask_ready,
+    )
+    stage.validate_engram_slices(slices, 5)
+    views = stage.engram_stage_views(parent, slices)
+    for child, part in zip(views, slices, strict=True):
+        assert child["engram_mask_ready_event"] is mask_ready
+        assert child["engram_pending"] is ready
+        assert child["engram_mask"].tolist() == list(range(5))[part.token_slice]
+        for layer, rows in parent["engram_lookups"].items():
+            assert child["engram_lookups"][layer].data_ptr() == rows[part.token_slice].data_ptr()
+    parent["engram_lookups"][14] = torch.zeros(4, 2)
+    with pytest.raises(RuntimeError, match="extent"):
+        stage.engram_stage_views(parent, slices)

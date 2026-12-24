@@ -28,7 +28,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
 
-    from .v41_pa_ubatch import DeepseekV41UBatchRunner
+    from .v41_ubatch import DeepseekV41UBatchRunner
 
 
 class AFDDeepseekV41ReplayState(DecoderReplayState):
@@ -171,7 +171,7 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
 class AFDDeepseekV41ModelState(EngramModelState):
     @staticmethod
     def get_afd_ubatch_runner_cls() -> type[DeepseekV41UBatchRunner]:
-        from .v41_pa_ubatch import DeepseekV41UBatchRunner
+        from .v41_ubatch import DeepseekV41UBatchRunner
 
         return DeepseekV41UBatchRunner
 

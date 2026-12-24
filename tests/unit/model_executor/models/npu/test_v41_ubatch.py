@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""V4.1 PA replay and sampling contracts. Only CPU tensors are used."""
+"""V4.1 replay and sampling contracts. Only CPU tensors are used."""
 
 from types import SimpleNamespace
 
@@ -11,7 +11,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
-from afd_plugin.model_executor.models.npu import v41_pa_state as state  # noqa: E402
+from afd_plugin.model_executor.models.npu import v41_state as state  # noqa: E402
 
 
 @pytest.fixture
@@ -101,7 +101,7 @@ def test_only_a_globally_empty_pcp_tail_can_skip(
 
 @pytest.fixture
 def prepared_stages(monkeypatch):
-    from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa
+    from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
 
     # Four rows per stage. Rank 0 owns 0,3 and rank 1 owns 1,2.
     def split(*_):
@@ -112,14 +112,14 @@ def prepared_stages(monkeypatch):
             prefill_len_np=np.array([8]),
         )
 
-    parts = [pa.UBatchSlice(slice(0, 1), slice(i, i + 4)) for i in (0, 4)]
+    parts = [runner_module.UBatchSlice(slice(0, 1), slice(i, i + 4)) for i in (0, 4)]
     native = SimpleNamespace(
         create_ubatch_slices=lambda *_: parts,
         _slice_input_batch=split,
-        UBatchState=pa.ubatch_utils.UBatchState,
+        UBatchState=runner_module.ubatch_utils.UBatchState,
     )
-    monkeypatch.setattr(pa, "ubatch_utils", native)
-    monkeypatch.setattr(pa, "build_attn_state", lambda *_: None)
+    monkeypatch.setattr(runner_module, "ubatch_utils", native)
+    monkeypatch.setattr(runner_module, "build_attn_state", lambda *_: None)
     parent = SimpleNamespace(global_batch=None, build_attention_context=lambda *_: None)
     local = SimpleNamespace(num_tokens=2, num_tokens_after_padding=2, is_padding=False)
     pcp = SimpleNamespace(
@@ -137,7 +137,7 @@ def prepared_stages(monkeypatch):
         aux_hidden_state_layers=(),
     )
 
-    class HostRunner(pa.DeepseekV41UBatchRunner):
+    class HostRunner(runner_module.DeepseekV41UBatchRunner):
         def _make_forward_contexts(self, *args):
             return [
                 SimpleNamespace(additional_kwargs={}, no_compile_layers={})
@@ -176,13 +176,13 @@ def prepared_stages(monkeypatch):
 def test_empty_stage_writes_kv_and_hands_off_each_remaining_layer(
     prepared_stages, monkeypatch
 ):
-    from afd_plugin.model_executor.models.npu import v41_pa_ubatch as pa
+    from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
 
     (first, second), _, actions = prepared_stages
     monkeypatch.setattr(
-        pa, "dbo_maybe_run_recv_hook", lambda: actions.append("receive")
+        runner_module, "dbo_maybe_run_recv_hook", lambda: actions.append("receive")
     )
-    monkeypatch.setattr(pa, "dbo_yield", lambda: actions.append("yield"))
+    monkeypatch.setattr(runner_module, "dbo_yield", lambda: actions.append("yield"))
     hidden = torch.ones(2, 4)
     out, mix = first.no_compile_layers["tail"](hidden, hidden, None, None)
     assert actions == ["KV"] + ["receive", "yield"] * 19

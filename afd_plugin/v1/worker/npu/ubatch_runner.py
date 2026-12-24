@@ -422,7 +422,7 @@ class NPUUBatchRunner(UBatchRunner):
             ):
                 return model(**inputs)
 
-        # Scope both native execution and the V4.1 PA eager stage threads. Restore the
+        # Scope both native execution and the V4.1 eager stage threads. Restore the
         # parent context even if a child fails before native begin returns finish.
         stack = ExitStack()
         stack.enter_context(
