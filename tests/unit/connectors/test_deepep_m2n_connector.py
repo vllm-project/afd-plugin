@@ -1362,8 +1362,9 @@ def test_attention_ops_take_the_stage_from_the_live_dbo_micro_batch(monkeypatch)
         def dispatch_attention(self, hidden_states, topk_ids, topk_weights, stage):
             self.calls.append(("dispatch", stage))
 
-        def combine_attention(self, out, stage):
+        def combine_attention(self, ref_tensor, stage):
             self.calls.append(("combine", stage))
+            return ref_tensor
 
     recorder = _RecordingConnector()
     connector_id = -1
@@ -2061,23 +2062,28 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
     connector.lane_streams = [lane_stream]
     connector.stage_plans = {0: SimpleNamespace(bucket=2, do_cpu_sync=False)}
 
+    assert connector.topk_idx_dtype is torch.int64
+
     x = torch.zeros((2, 4), dtype=torch.bfloat16)
-    ids = torch.zeros((2, 2), dtype=torch.int32)
+    ids = torch.zeros((2, 2), dtype=torch.int64)
     weights = torch.ones((2, 2), dtype=torch.float32)
-    out = torch.zeros((2, 4), dtype=torch.bfloat16)
+    ref = torch.zeros((2, 4), dtype=torch.bfloat16)
 
     connector.dispatch_attention(x, ids, weights, stage_idx=0)
-    connector.combine_attention(out, stage_idx=0)
+    combined = connector.combine_attention(ref, stage_idx=0)
 
     assert log == [
         ("wait_stream", "lane0", "main"),
         ("dispatch", "lane0", (2, 4)),
         ("keep_alive", "lane0"),
+        ("wait_stream", "lane0", "main"),
         ("collect", "lane0"),
         ("wait_stream", "main", "lane0"),
         ("keep_alive", "main"),
     ]
-    assert torch.equal(out, torch.ones((2, 4), dtype=torch.bfloat16))
+    assert torch.equal(combined, torch.ones((2, 4), dtype=torch.bfloat16))
+    # Returned directly without copying into the caller's reference tensor.
+    assert torch.equal(ref, torch.zeros((2, 4), dtype=torch.bfloat16))
 
 
 def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
@@ -2151,10 +2157,10 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
     x = torch.zeros((2, 4), dtype=torch.bfloat16)
     ids = torch.zeros((2, 2), dtype=torch.int32)
     weights = torch.ones((2, 2), dtype=torch.float32)
-    out = torch.zeros((2, 4), dtype=torch.bfloat16)
+    ref = torch.zeros((2, 4), dtype=torch.bfloat16)
 
     connector.dispatch_attention(x, ids, weights, stage_idx=0)
-    connector.combine_attention(out, stage_idx=0)
+    combined = connector.combine_attention(ref, stage_idx=0)
 
     # Multi-domain (including hybrid=off where logical_domain is (1, world_size)):
     # walks 1 predecessor hop to skip afdEP-comm's 1-block completion kernel.
@@ -2166,6 +2172,7 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
         ("dispatch", "lane0", (2, 4)),
         ("keep_alive", "lane0"),
         ("dispatch_edge", "main", "node-comm0-None-min2-hops0"),
+        ("wait_stream", "lane0", "main"),
         ("collect", "lane0"),
         ("wait_stream", "main", "lane0"),
         ("keep_alive", "main"),
@@ -2174,7 +2181,7 @@ def test_attention_dispatch_sm_handoff_gates_caller_during_capture(monkeypatch):
         ("keep_alive", "lane0"),
         ("dispatch_edge", "main", "node-comm0-None-min2-hops1"),
     ]
-    assert torch.equal(out, torch.ones((2, 4), dtype=torch.bfloat16))
+    assert torch.equal(combined, torch.ones((2, 4), dtype=torch.bfloat16))
 
 
 def test_capture_edges_launched_kernel_walks_past_single_block_completion(monkeypatch):

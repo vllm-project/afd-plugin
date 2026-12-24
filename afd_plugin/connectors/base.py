@@ -357,6 +357,11 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
         top_k)`` of any ``RoutedRows``, to size the experts' workspaces."""
         raise NotImplementedError
 
+    @property
+    def topk_idx_dtype(self) -> torch.dtype | None:
+        """Expert-id dtype the connector consumes without casting, or ``None``."""
+        return None
+
     @abstractmethod
     def run_experts(
         self,

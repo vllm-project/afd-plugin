@@ -884,20 +884,29 @@ def _dispatch_op_fake(
     return None
 
 
-def _combine_op_impl(out: torch.Tensor, connector_id: int, stage_idx: int) -> None:
-    _CONNECTORS[connector_id].combine_attention(out, _live_stage_idx(stage_idx))
+def _combine_op_impl(
+    ref_tensor: torch.Tensor, connector_id: int, stage_idx: int
+) -> torch.Tensor:
+    return _CONNECTORS[connector_id].combine_attention(
+        ref_tensor, _live_stage_idx(stage_idx)
+    )
 
 
-def _combine_op_fake(out: torch.Tensor, connector_id: int, stage_idx: int) -> None:
-    return None
+def _combine_op_fake(
+    ref_tensor: torch.Tensor, connector_id: int, stage_idx: int
+) -> torch.Tensor:
+    del connector_id, stage_idx
+    return torch.empty_like(ref_tensor)
 
 
 def _register_custom_ops() -> None:
     """Register the Attention-side ops once per process.
 
     Wrapping dispatch and combine in opaque custom ops keeps them intact under
-    ``torch.compile``. ``hidden_states`` / ``out`` are declared mutated so the
-    side-effecting ops are never dropped or reordered.
+    ``torch.compile``. ``hidden_states`` / ``ref_tensor`` are declared mutated
+    so TorchInductor keeps dispatch and combine ordered even when a caller
+    passes a distinct reference tensor, while combine returns the collected
+    tensor directly without copying into ``ref_tensor``.
     """
     if not hasattr(torch.ops.vllm, _DISPATCH_OP):
         direct_register_custom_op(
@@ -910,7 +919,7 @@ def _register_custom_ops() -> None:
         direct_register_custom_op(
             op_name=_COMBINE_OP,
             op_func=_combine_op_impl,
-            mutates_args=["out"],
+            mutates_args=["ref_tensor"],
             fake_impl=_combine_op_fake,
         )
 
@@ -1331,6 +1340,13 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         return self._initialized
 
     @property
+    def topk_idx_dtype(self) -> torch.dtype | None:
+        """Expert-id dtype the transport lanes consume without casting."""
+        if not self.lanes:
+            return None
+        return self.lanes[0].topk_idx_dtype
+
+    @property
     def token_major(self) -> bool:
         """FFN receives one row per token with its local expert ids (agreed
         ``expert_alignment`` of 1), not rows grouped per expert."""
@@ -1390,10 +1406,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         ubatch_idx: int = 0,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """Combine into ``ref_tensor``: ``sum_k weight_k * expert_k(token)``."""
+        """Combine and return ``sum_k weight_k * expert_k(token)``."""
         self._check_initialized()
-        torch.ops.vllm.afd_deepep_m2n_combine(ref_tensor, self._op_id, ubatch_idx)
-        return ref_tensor
+        return torch.ops.vllm.afd_deepep_m2n_combine(
+            ref_tensor, self._op_id, ubatch_idx
+        )
 
     def dispatch_attention(
         self,
@@ -1415,12 +1432,22 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 x, x_scale = per_token_group_quant_fp8(
                     hidden_states, FP8_BLOCK_SIZE, use_ue8m0=self.fp8_use_ue8m0
                 )
+            lane_topk_ids = (
+                topk_ids
+                if topk_ids.dtype == lane.topk_idx_dtype
+                else topk_ids.to(lane.topk_idx_dtype)
+            )
+            lane_topk_weights = (
+                topk_weights
+                if topk_weights.dtype == torch.float32
+                else topk_weights.float()
+            )
             # The transport takes exact dtypes and contiguous tensors; the lane
             # raises if the stage's previous exchange was not collected.
             lane.source_dispatch(
                 x.contiguous(),
-                topk_ids.to(lane.topk_idx_dtype).contiguous(),
-                topk_weights.float().contiguous(),
+                lane_topk_ids.contiguous(),
+                lane_topk_weights.contiguous(),
                 x_scale,
                 bucket=plan.bucket,
                 read_host_counts=plan.do_cpu_sync,
@@ -1429,21 +1456,28 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         if self._dispatch_handoff_capturing():
             self._gate_caller_on_dispatch(lane)
 
-    def combine_attention(self, out: torch.Tensor, stage_idx: int) -> None:
-        """Eager body of the combine custom op: lane combine, then copy to out."""
+    def combine_attention(
+        self, ref_tensor: torch.Tensor, stage_idx: int
+    ) -> torch.Tensor:
+        """Eager body of the combine custom op: defer launch, collect, return."""
         self._check_initialized()
         lane_stream = self._lane_stream(stage_idx)
+        # Order combine after caller-stream compute so CUDA graph capture does
+        # not start source_collect() right after dispatch and spin SMs while
+        # Mixer/Shared Expert (or DBO's other micro-batch) are running.
+        self._fork_to(lane_stream)
         with torch.cuda.stream(lane_stream):
             combined = self._lanes(stage_idx).source_collect()
-        if combined.shape != out.shape:
+        if combined.shape != ref_tensor.shape:
             raise RuntimeError(
-                f"combined shape {tuple(combined.shape)} != out {tuple(out.shape)}"
+                f"combined shape {tuple(combined.shape)} != "
+                f"ref {tuple(ref_tensor.shape)}"
             )
         current = torch.cuda.current_stream(self.device)
         if lane_stream != current:
             current.wait_stream(lane_stream)
             _keep_alive_on(current, combined)
-        out.copy_(combined)
+        return combined
 
     # ==============================
     # FFN side
