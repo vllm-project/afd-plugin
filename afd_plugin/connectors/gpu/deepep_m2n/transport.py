@@ -12,7 +12,9 @@ the role API the connector calls: Attention ranks ``source_dispatch`` and
 ``connector_extra_config.transport`` names the transport. The registry maps
 the name to the module that implements it, imported only when the connector
 initializes, so a transport's library is needed only where that transport is
-selected.
+selected. A transport's ``TransportTraits`` tell the connector's handshake
+what the transport needs from the deployment (GPU generation, NVLink
+placement, receive layouts).
 """
 
 from __future__ import annotations
@@ -22,7 +24,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -32,6 +42,7 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.gpu.deepep_m2n.network import NetworkPlan
 
 AFDEP_COMM_TRANSPORT: Final[str] = "afdep"
+NCCL_TRANSPORT: Final[str] = "nccl"
 NIXL_AFD_TRANSPORT: Final[str] = "nixl_afd"
 DEFAULT_TRANSPORT: Final[str] = AFDEP_COMM_TRANSPORT
 # Transport name -> (module, class). Imported lazily by ``load_transport``.
@@ -40,6 +51,10 @@ TRANSPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         AFDEP_COMM_TRANSPORT: (
             "afd_plugin.connectors.gpu.deepep_m2n.afdep_comm",
             "AfdepCommTransport",
+        ),
+        NCCL_TRANSPORT: (
+            "afd_plugin.connectors.gpu.deepep_m2n.nccl",
+            "NcclTransport",
         ),
         NIXL_AFD_TRANSPORT: (
             "afd_plugin.connectors.gpu.deepep_m2n.nixl_afd",
@@ -168,6 +183,28 @@ class M2NLane(Protocol[HandleT]):
 
 
 @runtime_checkable
+class TokenCountsLane(Protocol):
+    """Optional lane capability: exact per-source sizes for eager stages.
+
+    A transport whose transfer sizes are host values every rank must agree on
+    (NCCL) sends ``bucket`` rows per Attention rank by default. Before an
+    eager (not CUDA-graph) stage's dispatch, the connector hands such a lane
+    the stage plan's token count of every Attention rank, which every rank
+    derives from the same control payload; that dispatch and its combine
+    then move exactly those rows. A dispatch without a preceding call uses
+    the bucket.
+    """
+
+    def use_token_counts(self, tokens_per_attention_rank: tuple[int, ...]) -> None:
+        """Size the next dispatch and its combine by these counts.
+
+        Raises ``RuntimeError`` during a CUDA-graph capture, whose exchanges
+        keep their capture-time sizes on every replay.
+        """
+        ...
+
+
+@runtime_checkable
 class CombineStreamLane(Protocol):
     """Optional lane capability that ``combine_sm_handoff`` needs.
 
@@ -247,8 +284,68 @@ class LaneBuildContext:
     gpu_timeout_s: int
 
 
+@dataclass(frozen=True)
+class TransportTraits:
+    """What a transport needs from the deployment, read by the handshake.
+
+    Every transport declares its own (``M2NTransport.traits``): none is
+    inherited from another transport.
+
+    Attributes:
+        min_compute_capability: Oldest GPU ``(major, minor)`` the transport
+            runs on; the handshake rejects older ranks.
+        nvlink_placement: The transport addresses ranks by NVLink domain: the
+            handshake orders the ranks domain by domain
+            (``plan_transport_layout``) and plans RDMA between domains
+            (``plan_network``). Otherwise the lanes see the role world
+            ``[F0.., A0..]`` in any placement and the transport picks the
+            path to each peer itself.
+        expert_major_receive: The transport can deliver rows grouped per
+            local expert. Otherwise the FFN receives token-major rows, also
+            when its experts would read grouped rows in place.
+        ignored_options: ``connector_extra_config`` keys the transport does
+            not read; the connector warns when one is set.
+    """
+
+    min_compute_capability: tuple[int, int]
+    nvlink_placement: bool
+    expert_major_receive: bool
+    ignored_options: frozenset[str] = frozenset()
+
+
+# afdEP-comm's (DeepEP V2) traits. Here rather than in afdep_comm.py, so the
+# handshake and its tests read them without afdEP-comm installed.
+AFDEP_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
+    min_compute_capability=(9, 0),
+    nvlink_placement=True,
+    expert_major_receive=True,
+)
+# NIXL AFD's traits, here for the same reason. NIXL picks its kernel SMs and
+# its network setup itself, so it reads none of the options listed.
+NIXL_AFD_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
+    min_compute_capability=(9, 0),
+    nvlink_placement=True,
+    expert_major_receive=True,
+    ignored_options=frozenset({"num_sms", "num_qps", "network"}),
+)
+
+
 class M2NTransport(ABC):
-    """A dispatch/combine backend of the DeepEP M2N connector."""
+    """A dispatch/combine backend of the DeepEP M2N connector.
+
+    A transport class sets ``traits``; defining one without them raises
+    ``TypeError``, so a new transport cannot run under another's GPU and
+    placement requirements by omission.
+    """
+
+    traits: ClassVar[TransportTraits]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not isinstance(cls.__dict__.get("traits"), TransportTraits):
+            raise TypeError(
+                f"transport {cls.__name__} must set traits to its TransportTraits"
+            )
 
     @abstractmethod
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[Any]:
