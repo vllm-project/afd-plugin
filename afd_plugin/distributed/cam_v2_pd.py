@@ -74,11 +74,16 @@ def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     )
 
 
-def supports_variable_ubatches(afd_config: AFDConfig) -> bool:
+def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
+    """Whether the connector accepts a configured DA window count.
+
+    This controls CAM V2 DA transport windows, not generic Attention
+    microbatch admission. In particular, a PA rank must not inherit the DA
+    range merely because it carries a ``cam_v2_pd_role``.
+    """
     return (
         afd_config.connector == AFD_ASYNC_CONNECTOR
-        and afd_config.is_attention_server
-        and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) is not None
+        and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
     )
 
 

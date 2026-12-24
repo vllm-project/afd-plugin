@@ -28,7 +28,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.transaction_layout import (
     AFD_ASYNC_MAX_SOURCE_ROWS,
 )
 from afd_plugin.distributed.cam_v2_pd import (
-    supports_variable_ubatches,
+    configured_da_window_count_enabled,
 )
 from afd_plugin.validation import cam_receive_capacity
 
@@ -264,13 +264,18 @@ def _fail_if_unsupported_npu_afd_async_features(
             )
         if not vllm_config.model_config.enforce_eager:
             raise RuntimeError("Ascend 950 Async CAM requires eager execution")
+        cam_v2_da_dbo = (
+            afd_config.is_attention_server
+            and configured_da_window_count_enabled(afd_config)
+        )
+        v41_dbo = is_v41_attention(vllm_config)
         if extra_info.dynamic_quant == 0 and (
             parallel_config.enable_dbo or parallel_config.use_ubatching
         ):
-            if is_v41_attention(vllm_config):
+            if v41_dbo:
                 if error := v41_ubatch_error(vllm_config):
                     raise RuntimeError(f"V4.1 Async CAM DBO {error}")
-            elif not supports_variable_ubatches(afd_config):
+            elif not cam_v2_da_dbo:
                 raise RuntimeError(
                     "Ascend 950 Async CAM requires eager execution "
                     "without DBO or ubatching"

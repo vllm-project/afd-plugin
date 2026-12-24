@@ -288,6 +288,46 @@ def test_cam_v2_uses_local_dp_count_for_unequal_roles(
     )
 
 
+@pytest.mark.parametrize(
+    "pd_role,num_ubatches,error",
+    [
+        ("pa", 1, "exactly two ubatches"),
+        ("pa", 3, "exactly two ubatches"),
+        ("da", 1, None),
+        ("da", 3, None),
+        ("da", 4, "CAM V2 DA supports up to 3 microbatches"),
+    ],
+)
+def test_cam_v2_ubatches_keep_generic_and_da_boundaries(
+    mrv2_config, pd_role, num_ubatches, error
+):
+    """Only configured DA windows retain the 1..3 range."""
+    config = mrv2_vllm_config(
+        role="attention",
+        num_attention_ranks=1,
+        num_ffn_ranks=1,
+        data_parallel_size=1,
+        tensor_parallel_size=1,
+    )
+    config.additional_config["afd"].update(
+        connector="CAMAsyncAFDConnector",
+        **{"async": True},
+        compute_gate_on_attention=True,
+        connector_extra_config={
+            "cam_v2_pd_role": pd_role,
+            "attention_topology": pd_role,
+            "attn_ranks_per_dp": 1,
+        },
+    )
+    config.parallel_config.use_ubatching = True
+    config.parallel_config.num_ubatches = num_ubatches
+    expectation = pytest.raises(RuntimeError, match=error) if error else nullcontext()
+    with expectation:
+        validate_npu_model_runner_v2_config(
+            config, expected_role="attention", device_type="npu"
+        )
+
+
 @pytest.mark.parametrize("draft_eager", [True, False])
 def test_async_cam_target_graph_accepts_dspark_tp4(
     monkeypatch, mrv2_config, draft_eager

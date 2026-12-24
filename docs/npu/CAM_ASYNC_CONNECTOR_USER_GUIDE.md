@@ -76,6 +76,12 @@ per-ubatch model forwards, and output merge. Native
 splitting can divide one request across microbatches. Native draft-model/MTP
 paths other than DeepSeek-V4 DSpark are unsupported.
 
+On Ascend 950 BF16, only the model-specific V4.1 layouts (including mixed
+PA/DA with two logical microbatches) and the existing CAM V2 DA ubatching
+forms are admitted. A generic non-V4.1 PA configuration does not inherit the
+DA range. `num_ubatches` is a logical computation width; it is not the number
+of registered transport buffers.
+
 ### DeepSeek-V4 target Attention graph
 
 For a DeepSeek-V4 deployment, replace Attention's `--enforce-eager`
@@ -499,6 +505,15 @@ never joins Attention's DBO thread schedule. Native thresholds select eligible
 prefill/decode batches and must be at least the microbatch count. Native slicing determines token and request ranges,
 including parent padding and requests crossing a microbatch boundary. The model
 owns SP padding and each owner's layout restoration/TP collectives.
+
+For a CAM V2 DA source, explicitly enabled native ubatching keeps its existing
+width of one through three logical microbatches. The optional
+`connector_extra_config.window_count` chooses the number of physical transport
+buffers; when omitted it defaults to the DA stage count, and one means that the
+stages reuse a retired shared window. PA always owns one physical window even
+when two logical microbatches are active. Startup negotiation derives
+`max_inflight` from those buffers and admits no more concurrent transactions
+than the advertised window count.
 
 The connector keeps configuration, topology, HCCL, payload validation and
 lifecycle coordination in `async_cam.py`. Its Push session keeps a FIFO per

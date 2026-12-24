@@ -101,6 +101,10 @@ The optional CAM V2 `connector_extra_config.window_count` belongs to a
 source. PA accepts one. DA defaults to its stage count when ubatching is
 enabled and one otherwise. A shared FFN cannot supply the option. The
 session reports the negotiated limits. The wire ABI is unchanged.
+Logical microbatch count, physical window count and in-flight transaction
+limit are separate admission quantities: generic non-V4.1 PA does not inherit
+CAM V2 DA's configured window range; V4.1 mixed PA/DA uses two logical
+microbatches while its PA source still owns one physical window.
 
 ### Startup and shutdown failure handling
 

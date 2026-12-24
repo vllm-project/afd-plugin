@@ -214,6 +214,40 @@ def test_a5_v41_eager_admission(a5_bf16, role, architecture):
     fail_if_unsupported_npu_afd_features(config)
 
 
+@pytest.mark.parametrize("pd_role", ["pa", "da"])
+@pytest.mark.parametrize("num_ubatches", [1, 2, 3])
+def test_a5_generic_cam_pa_does_not_inherit_da_ubatching(
+    a5_bf16, pd_role, num_ubatches
+):
+    """Role-neutral V4 stays bounded; only the configured DA topology opts in."""
+    config = _config_with(
+        role="attention",
+        data_parallel_size=1,
+        tensor_parallel_size=1,
+        num_attention_ranks=1,
+        num_ffn_ranks=1,
+        use_ubatching=True,
+        num_ubatches=num_ubatches,
+        ubatch_size=4,
+        model={"dtype": a5_bf16},
+        extra_config={
+            "dynamicQuant": 0,
+            "cam_v2_pd_role": pd_role,
+            "attention_topology": pd_role,
+            "attn_ranks_per_dp": 1,
+        },
+        **ASYNC_CAM,
+    )
+    config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+    expectation = (
+        nullcontext()
+        if pd_role == "da"
+        else pytest.raises(RuntimeError, match="requires eager execution")
+    )
+    with expectation:
+        fail_if_unsupported_npu_afd_features(config)
+
+
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize(
     "attn_tp,batch,allowed",

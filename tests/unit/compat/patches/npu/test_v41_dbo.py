@@ -673,7 +673,7 @@ def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
         config, expected_role="attention", device_type="npu"
     )
     config.parallel_config.num_ubatches = 3
-    with pytest.raises(RuntimeError, match="exactly two"):
+    with pytest.raises(RuntimeError, match="two DBO stages"):
         validate_npu_model_runner_v2_config(
             config, expected_role="attention", device_type="npu"
         )

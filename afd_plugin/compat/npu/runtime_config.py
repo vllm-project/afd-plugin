@@ -16,7 +16,7 @@ from afd_plugin.config import (
     uses_shared_engram,
 )
 from afd_plugin.config_utils import cam_dynamic_quant, cam_version
-from afd_plugin.distributed.cam_v2_pd import supports_variable_ubatches
+from afd_plugin.distributed.cam_v2_pd import configured_da_window_count_enabled
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -67,9 +67,9 @@ def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:
     if not parallel.use_ubatching:
         return
 
-    if supports_variable_ubatches(afd_config):
+    if configured_da_window_count_enabled(afd_config):
         # vLLM's explicit DBO mode fixes the width at two. Native ubatching
-        # already carries the configured width for the CAM V2 connector.
+        # already carries the configured width for the CAM V2 DA connector.
         return
     parallel.enable_dbo = True
     # Normalizing ubatching happens after ParallelConfig validation.

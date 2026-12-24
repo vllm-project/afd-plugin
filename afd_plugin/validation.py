@@ -18,8 +18,9 @@ from afd_plugin.config import (
     parse_afd_config,
 )
 from afd_plugin.distributed.cam_v2_pd import (
+    DA_MAX_WINDOWS,
     cam_v2_pd_placement,
-    supports_variable_ubatches,
+    configured_da_window_count_enabled,
 )
 from afd_plugin.v1.worker.cuda_graph import (
     AFDCUDAGraphPolicy,
@@ -49,7 +50,6 @@ VLLM_GPU_WORKER_FQCN: Final[str] = "vllm.v1.worker.gpu_worker.Worker"
 VLLM_ASCEND_NPU_WORKER_FQCN: Final[str] = "vllm_ascend.worker.worker.NPUWorker"
 VLLM_ASCEND_310P_WORKER_FQCN: Final[str] = "vllm_ascend._310p.worker_310p.NPUWorker310"
 VLLM_ASCEND_XLITE_WORKER_FQCN: Final[str] = "vllm_ascend.xlite.xlite_worker.XliteWorker"
-MRV2_MAX_CAM_V2_UBATCHES: Final[int] = 3
 MRV2_NUM_UBATCHES: Final[int] = 2
 GPU_MRV2_CONNECTORS: Final[tuple[str, ...]] = (
     "P2pNcclAFDConnector",
@@ -262,19 +262,22 @@ def validate_npu_model_runner_v2_config(
         validate_async_cam_attention_graph(vllm_config)
     uses_dbo = parallel.enable_dbo or parallel.use_ubatching
     if uses_dbo:
-        if supports_variable_ubatches(afd_config) and not is_v41_attention(vllm_config):
-            if not 1 <= parallel.num_ubatches <= MRV2_MAX_CAM_V2_UBATCHES:
+        if is_v41_attention(vllm_config):
+            if error := v41_ubatch_error(vllm_config):
+                raise RuntimeError(f"V4.1 Async CAM DBO {error}")
+        elif configured_da_window_count_enabled(afd_config):
+            if not 1 <= parallel.num_ubatches <= DA_MAX_WINDOWS:
                 raise RuntimeError(
-                    f"CAM V2 supports up to {MRV2_MAX_CAM_V2_UBATCHES} microbatches"
+                    f"CAM V2 DA supports up to {DA_MAX_WINDOWS} microbatches"
                 )
         elif parallel.num_ubatches != MRV2_NUM_UBATCHES:
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO requires exactly two ubatches"
             )
-        if is_v41_attention(vllm_config):
-            if error := v41_ubatch_error(vllm_config):
-                raise RuntimeError(f"V4.1 Async CAM DBO {error}")
-        elif vllm_config.speculative_config is not None:
+        if (
+            not is_v41_attention(vllm_config)
+            and vllm_config.speculative_config is not None
+        ):
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO does not support speculative decoding"
             )
