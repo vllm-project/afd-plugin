@@ -9,7 +9,7 @@ produces both: it scrapes the engines' `/metrics` itself (`--server-metrics`). W
 the whole deployment, prefill included, with long multi-turn contexts.
 
 - **Client:** [`agentx-harness`](https://pypi.org/project/agentx-harness/)
-  `1.0.14` (NVIDIA AIPerf with an `agentx` scenario; Python 3.11-3.13), in its
+  `1.0.15` (NVIDIA AIPerf with an `agentx` scenario; Python 3.11-3.13), in its
   own venv: its pins differ from vLLM's.
 - **Traces:** the public SemiAnalysis Claude Code traces on Hugging Face,
   fetched at setup time into the HF cache and never stored in the repository.
@@ -27,6 +27,7 @@ recorded timeline (sub-agent fan-out included), streaming chat completions
 with `ignore_eos`, a 3600 s window, 10 warmup requests per lane excluded,
 trajectory starts sampled between 25% and 75% of each trace, a cache-busted
 first turn, server-reported token counts, seed 42, and a 10% failure limit.
+A preset or a setting below can shorten the window and the warmup.
 `--max-context-length N` drops **whole traces** whose recorded peak exceeds
 `N`, so two deployments being compared must use the same dataset and `N`.
 
@@ -34,11 +35,14 @@ first turn, server-reported token counts, seed 42, and a 10% failure limit.
 
 | File | Purpose |
 | --- | --- |
-| [`setup.sh`](setup.sh) | Create the venv, fill the HF cache with the call AgentX makes, and check the revision a run will read against the lock. The only step that needs network access. |
+| [`setup.sh`](setup.sh) | Create the venv, fetch the InferenceX scorer, fill the HF cache with the call AgentX makes, and check the revision a run will read against the lock. The only step that needs network access. |
 | [`run_agentx.sh`](run_agentx.sh) | Run one cell: preflight (cached dataset revision included), `agentx profile` with `--server-metrics`, the summary. |
 | [`dataset_revision.py`](dataset_revision.py) | Load a dataset as AgentX does and print the revision loaded. |
+| [`inferencex.py`](inferencex.py) | Fetch the pinned InferenceX source, score and validate cells with it, and export them for its dashboard. |
+| [`InferenceX-app-readme.md`](InferenceX-app-readme.md) | View cells in a local copy of the InferenceX dashboard. |
 | [`summarize.py`](summarize.py) | Per cell: `summary.json` and `summary.md`. With `--table`: one table, one row per cell, with a status column. |
 | `configs/common.env` | Settings every cell shares: served model name, endpoint, seed, dataset, maximum context, slice duration. |
+| `configs/inferencex-{fast,standard}.env` | Run settings of InferenceX (`PRESET`). |
 | `configs/<deployment>-<load>.env` | Load config (`CONFIG`): deployment, load point, client concurrency. |
 | `configs/hw/<hw>.env` | Hardware config (`HW`): decode and prefill GPU counts, the scaled-point factor. |
 | [`k8s/agentx-job.yaml`](k8s/agentx-job.yaml) | Client Job template (`AGENTX_STEP=setup` or `run`). |
@@ -66,6 +70,56 @@ the same keys.
   over 8) and names the load point `<point>-scaled`. Run it only after the
   unscaled point of the same cell, and only if that left the decode KV pool
   below 50% at P95.
+
+## InferenceX presets
+
+`PRESET` runs a cell with the replay arguments
+[InferenceX](https://github.com/SemiAnalysisAI/InferenceX) uses for GLM-5.3, then
+scores and validates it with InferenceX's own code:
+
+| | `inferencex-fast` | `inferencex-standard` | No preset |
+| --- | --- | --- | --- |
+| Window | 1200 s | 3600 s | 3600 s |
+| Warmup requests per lane | 1 | 10 | 10 |
+| Dataset | uncapped | uncapped | `_256k` |
+| `--max-context-length` | none | none | 262144 |
+| Phase starts | recorded spacing | recorded spacing | burst |
+| InferenceX scorer | yes | yes | no |
+
+```bash
+PRESET=inferencex-fast CONFIG=tools/benchmarks/agentx/configs/pd-high.env HW=gb200 \
+SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 ... \
+    tools/benchmarks/agentx/run_agentx.sh
+```
+
+- Use one preset for every cell of a comparison, and name it with the results:
+  the window and the warmup change relative performance.
+- The uncapped traces reach ~990 K tokens. Requests above the deployment's
+  `--max-model-len` fail, and a cell with more than 10% failed requests is not
+  valid. For a deployment that serves 256 K, set
+  `DATASET=semianalysis_cc_traces_weka_062126_256k MAX_CONTEXT_LENGTH=262144` with
+  the preset; such a cell is not comparable with InferenceX's published GLM-5.3
+  results.
+- `setup.sh` fetches the `_256k` traces only. For the uncapped ones run it with
+  `DATASETS="semianalysis_cc_traces_weka_062126 semianalysis_cc_traces_weka_062126_256k"`.
+- The two AgentX settings that differ from InferenceX are the 30 s
+  `SLICE_DURATION`, which only shapes the exports `summarize.py` reads, and the
+  AgentX version, pinned here to `1.0.15`, the lowest InferenceX accepts for
+  GLM-5.3.
+
+`INFERENCEX_SCORE=1` scores a cell without a preset. The score describes the
+deployment with these settings, all recorded in `run.env`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MODEL_PREFIX`, `PRECISION`, `FRAMEWORK` | `glm5.3`, `fp8`, `vllm` | InferenceX's names for what was served |
+| `SPEC_DECODING` | `none` | `none` or `mtp` |
+| `SERVER_IMAGE` | empty | image of the engines |
+| `PREFILL_INSTANCES`, `DECODE_INSTANCES` | 1 | engine instances that `PREFILL_GPUS` and `DECODE_GPUS` divide into |
+| `PREFILL_TP`, `DECODE_TP` | 1 | tensor parallel size |
+| `PREFILL_EP`, `DECODE_EP` | GPUs per instance | expert parallel size; an AFD decode sets its FFN rank count |
+
+An AFD decode counts its Attention and FFN GPUs in `DECODE_GPUS`.
 
 ## Running
 
@@ -96,8 +150,8 @@ role each is; `METRICS_DECODE` lists the decode engines (for an AFD decode, the
 Attention API on port 18000). With data parallelism, one API server reports
 every engine of its instance. AgentX also tries `URL`'s `/metrics`; the proxy
 has none, which AgentX logs once and skips. A variable
-set in the environment wins over `CONFIG`, `CONFIG` over `hw/$HW.env`, and
-that over `common.env`, so `CONCURRENCY=64` on the command line runs a config
+set in the environment wins over `PRESET`, `PRESET` over `CONFIG`, `CONFIG` over
+`hw/$HW.env`, and that over `common.env`, so `CONCURRENCY=64` on the command line runs a config
 at another load point.
 `BENCHMARK_DURATION` shortens the window (the scenario's minimum is 900 s);
 `DRY_RUN=1` prints the AgentX command.
@@ -106,7 +160,8 @@ at another load point.
 the served model, a metrics endpoint does not answer, the cached dataset is not
 the locked revision, or the cell's directory already holds a result. It runs
 AgentX with `HF_HUB_OFFLINE=1`, so nothing is downloaded inside the window,
-and exits with AgentX's status.
+and exits with AgentX's status, or with 1 when AgentX succeeded but InferenceX's
+validator rejects the cell.
 
 Results, under `RESULT_DIR/RUN_ID/`:
 
@@ -116,6 +171,8 @@ Results, under `RESULT_DIR/RUN_ID/`:
 | `agentx/` | AgentX artifacts: `profile_export_aiperf.json` / `.csv`, timeslices, per-request `profile_export.jsonl`, `server_metrics_export.json` / `.csv` |
 | `agentx.log` | client log |
 | `summary.json`, `summary.md` | the cell's numbers |
+| `inferencex/result.json` | InferenceX's aggregate for the point, with P90 interactivity and total tok/s per GPU (scored cells) |
+| `inferencex/validation.json` | InferenceX's verdict and the commit of its code (scored cells) |
 
 Across cells:
 
@@ -136,6 +193,10 @@ python3 tools/benchmarks/agentx/summarize.py --table /artifacts/agentx/gb200-* -
 | Prefix-cache hit rate per role | `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries` growth over the window |
 | Decode prompt tokens by KV transfer | `vllm:prompt_tokens_by_source{source="external_kv_transfer"}` over all sources, on the decode engines: near 100% when P/D hands every prompt over |
 
+`inferencex/result.json` takes throughput from the first request start to the last
+request end, so it differs slightly from AgentX's own `output_token_throughput`
+above. Do not mix the two in one table.
+
 The server metrics come from AgentX's `server_metrics_export.json`, which
 covers the measured window only (warmup excluded). Means are over the whole
 window; P95s and the prefill-queue thirds are over the `SLICE_DURATION`
@@ -155,9 +216,9 @@ not the number next to the marker.
 - The traces include long contexts: the deployment's `--max-model-len` must
   cover `MAX_CONTEXT_LENGTH`, and every engine must hold one such sequence in
   its KV cache.
-- AgentX 1.0.14 workers can start taking requests before their dataset is
+- AgentX workers can start taking requests before their dataset is
   configured (`'Worker' object has no attribute '_conversation_cache'`); every
-  request of such a run fails. Seen on a small local run; rerun the cell.
+  request of such a run fails. Seen with 1.0.14 on a small local run; rerun the cell.
 - The client is CPU-heavy at high concurrency; a starved client under-delivers
   load, which shows as effective concurrency far below the configured one with
   an empty decode queue.

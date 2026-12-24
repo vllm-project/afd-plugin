@@ -1,7 +1,7 @@
 # AgentX client Job (CPU only). Render with envsubst, e.g.
 #   NAME=agentx-gb200-pd-low IMAGE=vllm/vllm-openai:v0.34.0 AFD_REPO=/models/afd-plugin \
 #   MODELS_PVC=<weights pvc> ARTIFACTS_PVC=<artifacts pvc> AGENTX_STEP=run \
-#   CONFIG=configs/pd-low.env HW=gb200 SCALED= URL=http://glm-proxy:18305 \
+#   PRESET= DATASETS= CONFIG=configs/pd-low.env HW=gb200 SCALED= URL=http://glm-proxy:18305 \
 #   METRICS_PREFILL="..." METRICS_DECODE="..." RUN_ID=gb200-pd-low \
 #     envsubst < agentx-job.yaml | kubectl apply -f -
 # The script uses Kubernetes $(VAR) expansion, which envsubst leaves alone.
@@ -41,7 +41,8 @@ spec:
             - {name: AGENTX_VENV, value: /models/.agentx-venv}
             - {name: HF_HOME, value: /models/.hf_home}
             - {name: TOKENIZER, value: /models/GLM-5.3}  # run only
-            - {name: DATASETS, value: "semianalysis_cc_traces_weka_062126_256k"}
+            - {name: DATASETS, value: "${DATASETS}"}  # setup only; empty = setup.sh's default
+            - {name: PRESET, value: "${PRESET}"}
             - {name: CONFIG, value: "${CONFIG}"}
             - {name: HW, value: "${HW}"}
             - {name: SCALED, value: "${SCALED}"}

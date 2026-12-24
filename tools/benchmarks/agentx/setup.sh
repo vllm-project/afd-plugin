@@ -5,7 +5,8 @@
 # Prepare the AgentX client once per volume: a venv with agentx-harness, and
 # the trace datasets in the HF cache, fetched with the call AgentX makes and
 # then checked, read offline as a run reads them, against the revision in
-# data/datasets.lock. Runs need network access only here; run_agentx.sh then
+# data/datasets.lock. It also fetches the pinned InferenceX source whose scorer
+# and validator inferencex.py runs. Runs need network access only here; run_agentx.sh then
 # works offline. See tools/benchmarks/agentx/README.md.
 #
 # Usage:
@@ -14,8 +15,9 @@
 #
 # Variables (default):
 #   AGENTX_VENV          venv to create or reuse                     (required)
-#   AGENTX_VERSION       agentx-harness version                      (1.0.14)
+#   AGENTX_VERSION       agentx-harness version                      (1.0.15)
 #   DATASETS             AgentX dataset names, space separated       (semianalysis_cc_traces_weka_062126_256k)
+#   INFERENCEX_DIR       where the InferenceX source goes            ($AGENTX_VENV/inferencex)
 #   HF_HOME              HF cache the runs will read                 (inherited)
 #   ALLOW_DATASET_DRIFT  1 = warn instead of stop on another revision (empty)
 #   VENV_PYTHON          interpreter for the venv, 3.11-3.13         (python3)
@@ -23,7 +25,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 AGENTX_VENV=${AGENTX_VENV:?set AGENTX_VENV to the venv path}
-AGENTX_VERSION=${AGENTX_VERSION:-1.0.14}
+AGENTX_VERSION=${AGENTX_VERSION:-1.0.15}
 DATASETS=${DATASETS:-semianalysis_cc_traces_weka_062126_256k}
 PY=$AGENTX_VENV/bin/python
 
@@ -52,7 +54,10 @@ installed=$("$PY" -c 'import importlib.metadata as m; print(m.version("agentx-ha
 [[ $installed == "$AGENTX_VERSION" ]] || die "$AGENTX_VENV has agentx-harness $installed, want $AGENTX_VERSION"
 echo "agentx $installed"
 
-# 2. The datasets. AgentX loads the current revision (it passes none), so fetch
+# 2. InferenceX's scorer and validator, at the commit inferencex.py pins.
+"$PY" "$HERE/inferencex.py" fetch --source "${INFERENCEX_DIR:-$AGENTX_VENV/inferencex}"
+
+# 3. The datasets. AgentX loads the current revision (it passes none), so fetch
 #    with its call, then read the copy back offline, as run_agentx.sh does, and
 #    compare that revision with the lock.
 for dataset in $DATASETS; do

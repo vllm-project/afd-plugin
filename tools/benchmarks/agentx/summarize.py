@@ -280,7 +280,7 @@ def cell_markdown(summary: dict[str, Any]) -> str:
             f"dataset `{env.get('DATASET', '?')}`"
             f" @ `{env.get('DATASET_REVISION', '?')[:12]}`"
         ),
-        f"max context {env.get('MAX_CONTEXT_LENGTH', '?')}",
+        f"max context {env.get('MAX_CONTEXT_LENGTH', '?') or 'uncapped'}",
         (
             f"decode / prefill GPUs {env.get('DECODE_GPUS', '?')}"
             f" / {env.get('PREFILL_GPUS', '?')}"
