@@ -33,6 +33,7 @@ _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
     "Qwen3_5MoeForConditionalGeneration": "AFDQwen3_5MoeRoutedExperts",
+    "GlmMoeDsaForCausalLM": "AFDGlmMoeDsaRoutedExperts",
 }
 
 # No PP, EPLB or SP MoE here: the GPU validator rejects them for every model.
@@ -75,7 +76,7 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
-        # An explicit AFD alias maps as its native name does.
+        # Preflight accepts the AFD alias too, so resolve both spellings alike.
         native_arch = model_arch.removeprefix("AFD")
         if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":
             raise ValueError(

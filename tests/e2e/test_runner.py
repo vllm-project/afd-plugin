@@ -28,6 +28,7 @@ from tests.e2e.case import (
     Phase,
 )
 from tests.e2e.checks.mrv2 import Mrv2Session
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.deployment import ServiceDeployment
 from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
@@ -35,6 +36,7 @@ from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
 from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.glm_5_3 import cases as glm_cases
 from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
 from tests.e2e.multi_pod import runner as multi_pod_runner
@@ -940,6 +942,29 @@ def test_ffn_service_runs_the_probe_entry_for_graph_evidence(
     assert ("--worker-extension-cls" in record["commands"]["attention"]) is probed
 
 
+@pytest.mark.parametrize(
+    "case_id", [case_id for case_id in glm_cases.SCENARIOS if "-dbo-" in case_id]
+)
+def test_glm_dbo_workload_fills_both_microbatches_on_every_rank(tmp_path, case_id):
+    """vLLM replays a split graph only if every rank passes half the capture."""
+    environment = CaseEnvironment(
+        model="/models/glm",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(glm_cases.GPU_COUNT))),
+        output_path=tmp_path,
+    )
+    case = glm_cases.build_case(case_id, environment)
+    task = case.phases[0].task
+    if isinstance(task, SpeculativeTask):
+        task = task.task
+    settings = task.settings
+    captured_requests = case.deployment.max_num_seqs
+    requests_per_rank = settings.num_concurrent // case.deployment.attention.rank_count
+    assert captured_requests // 2 < requests_per_rank <= captured_requests
+    assert settings.minimum_samples >= settings.num_concurrent
+
+
 def _twin(service_id: str) -> str:
     return service_id.replace("-faas-", "-", 1)
 
@@ -951,6 +976,61 @@ def _twin(service_id: str) -> str:
 def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
     twins = [_twin(case_id) for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS]
     assert sorted(twins) == sorted(cases.DEEPEP_M2N_SCENARIOS)
+
+
+@pytest.mark.parametrize(
+    "cases, model, case_id",
+    [
+        pytest.param(cases, model, case_id, id=f"{_family(cases)}-{case_id}")
+        for cases, model in ((qwen3_cases, "/models/qwen3"), (v2_cases, "/models/v2"))
+        for case_id in cases.DEEPEP_M2N_NCCL_SCENARIOS
+    ],
+)
+def test_nccl_cases_launch_their_ffn_service_twin_on_the_nccl_transport(
+    tmp_path, monkeypatch, cases, model, case_id
+):
+    """Purpose: each NCCL case should launch its FFN service case's deployment
+    (the FFN on the standalone service, as the ``_nccl`` recipe runs it) with
+    ``transport: nccl`` on both roles."""
+    monkeypatch.delenv("AFD_DEEPEP_M2N_TRANSPORT", raising=False)
+    environment = CaseEnvironment(
+        model=model,
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
+    case = cases.build_case(case_id, environment)
+    _, record = runner.prepare_case(case, environment)
+
+    assert case.deployment.ffn_service is not None
+    assert replace(case.deployment, connector_extra_config=()) == twin.deployment
+    for command in record["commands"].values():
+        config = json.loads(command[command.index("--additional-config") + 1])
+        assert config["afd"]["connector_extra_config"] == {"transport": "nccl"}
+
+
+@pytest.mark.parametrize("case_id", qwen3_cases.DEEPEP_M2N_NCCL_SCENARIOS)
+def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
+    tmp_path, monkeypatch, case_id
+):
+    """Purpose: with ``AFD_DEEPEP_M2N_TRANSPORT=nixl_afd``, a Qwen3 NCCL case
+    should still carry only ``transport: nccl``, while its FFN service twin
+    should take the switch's transport."""
+    monkeypatch.setenv("AFD_DEEPEP_M2N_TRANSPORT", "nixl_afd")
+    environment = CaseEnvironment(
+        model="/models/qwen3",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    case = qwen3_cases.build_case(case_id, environment)
+    twin = qwen3_cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
+
+    assert case.deployment.connector_extra_config == (("transport", "nccl"),)
+    assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
 
 
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():

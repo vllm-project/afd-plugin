@@ -1375,6 +1375,8 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
                 phase_record["error"] = str(exc)
         raise
     finally:
+        if effective.deployment.ffn_service is not None:
+            record["ffn_service"] = services.ffn_service_experts()
         (environment.output_path / "run.json").write_text(
             json.dumps(record, indent=2) + "\n"
         )

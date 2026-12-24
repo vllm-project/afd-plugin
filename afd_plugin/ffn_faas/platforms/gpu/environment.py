@@ -56,7 +56,8 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         fails before any weight is read. Maps ``LOCAL_RANK``
         to the visible GPU the way vLLM's GPU Worker does: first registers the
         ``--device-ids`` assignment that ``config`` resolved, then maps through
-        it (and ``CUDA_VISIBLE_DEVICES``). Requires SM90 or newer.
+        it (and ``CUDA_VISIBLE_DEVICES``). Requires the transport's GPU
+        generation (SM90 or newer for afdEP-comm, SM80 for NCCL).
         """
         self.require_uninitialized()
         self.require_launcher_environment()
@@ -66,14 +67,11 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-        from afd_plugin.connectors.gpu.deepep_m2n.connector import (
-            MIN_SM_MAJOR,
-            DeepEPM2NConfig,
-        )
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NConfig
         from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
 
         connector_config = DeepEPM2NConfig.from_mapping(settings.connector_extra_config)
-        load_transport(connector_config.transport)
+        transport = load_transport(connector_config.transport)
 
         # Same step as vLLM's GPU Worker.init_device: register --device-ids
         # before mapping the local rank to a device.
@@ -87,9 +85,11 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         )
         device = torch.device("cuda", visible_index)
         major, minor = torch.cuda.get_device_capability(device)
-        if major < MIN_SM_MAJOR:
+        if (major, minor) < transport.traits.min_compute_capability:
+            need_major, need_minor = transport.traits.min_compute_capability
             raise RuntimeError(
-                f"DeepEP M2N needs SM{MIN_SM_MAJOR}0 or newer, got SM{major}{minor}"
+                f"DeepEP M2N transport {connector_config.transport!r} needs "
+                f"SM{need_major}{need_minor} or newer, got SM{major}{minor}"
             )
         torch.accelerator.set_device_index(device)
         self._device = device

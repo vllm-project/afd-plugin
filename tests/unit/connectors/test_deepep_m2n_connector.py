@@ -31,7 +31,11 @@ from afd_plugin.connectors.gpu.deepep_m2n import (  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
     AgreedExperts,
     DeepEPM2NConfig,
+    HandshakeResult,
+    StagePlan,
     bucket_ladder,
+    handshake_network,
+    ignored_options,
     local_handshake_info,
     local_model_info,
     plan_stage,
@@ -64,11 +68,16 @@ from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     RankPlacement,
     plan_transport_layout,
 )
+from afd_plugin.connectors.gpu.deepep_m2n.nccl import NcclTransport  # noqa: E402
 from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     NetworkConfig,
     RankTopology,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    AFDEP_TRANSPORT_TRAITS,
+    NIXL_AFD_TRANSPORT_TRAITS,
+    M2NTransport,
+    TransportTraits,
     load_transport,
 )
 from afd_plugin.connectors.metadata import ExpertsSpec  # noqa: E402
@@ -119,6 +128,7 @@ def _handshake(
     hosts: str | None = None,
     attn_tp_size: int = 1,
     config: DeepEPM2NConfig | None = None,
+    traits: TransportTraits = AFDEP_TRANSPORT_TRAITS,
 ) -> list[dict]:
     """Handshake infos; rank r runs on host hosts[r] (one NVLink domain per host).
 
@@ -134,6 +144,7 @@ def _handshake(
             role_rank=world_rank if is_ffn else world_rank - layout.ffn_size,
             world_rank=world_rank,
             config=config or DeepEPM2NConfig(),
+            traits=traits,
             hidden_size=M2N_HIDDEN_SIZE,
             dtype=torch.bfloat16,
             num_experts=layout.num_experts,
@@ -175,7 +186,9 @@ def test_config_defaults_and_round_trip():
     ("raw", "message"),
     [
         ({"bogus": 1}, "unknown DeepEPM2NAFDConnector options"),
-        ({"transport": "nccl"}, "transport must be one of"),
+        # gloo stays unsupported: a transport only moves rows, and gloo cannot
+        # cancel a blocked receive.
+        ({"transport": "gloo"}, "transport must be one of"),
         # Not options: --moe-backend picks the kernel, the kernel the layout.
         (
             {"expert_backend": "deepgemm"},
@@ -202,10 +215,6 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
         ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
-        # NIXL sizes its kernels and network itself: rejected, not ignored.
-        ({"transport": "nixl_afd", "num_sms": 24}, "not supported yet"),
-        ({"transport": "nixl_afd", "num_qps": 8}, "not supported yet"),
-        ({"transport": "nixl_afd", "network": {"hybrid": "off"}}, "not supported yet"),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
@@ -539,7 +548,10 @@ def test_handshake_resolves_attention_transport_settings(attn_size, tp_size):
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=attn_size, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, attn_tp_size=tp_size), layout, NetworkConfig()
+        _handshake(layout, attn_tp_size=tp_size),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert (
@@ -573,7 +585,12 @@ def test_handshake_rejects_attention_tp_and_capacity_mismatches(overrides, messa
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, overrides), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, overrides),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 @pytest.mark.parametrize(
@@ -596,7 +613,12 @@ def test_handshake_rejects_mismatches(overrides, message):
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, overrides), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, overrides),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 def test_handshake_plans_gin_across_nvlink_domains():
@@ -609,7 +631,10 @@ def test_handshake_plans_gin_across_nvlink_domains():
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, hosts="aabb"), layout, NetworkConfig()
+        _handshake(layout, hosts="aabb"),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert result.network_plan.use_gin
@@ -631,7 +656,10 @@ def test_handshake_gives_interleaved_pods_the_per_domain_transport():
     layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
 
     result = validate_handshake(
-        _handshake(layout, hosts="abab"), layout, NetworkConfig()
+        _handshake(layout, hosts="abab"),
+        layout,
+        NetworkConfig(),
+        AFDEP_TRANSPORT_TRAITS,
     )
 
     assert result.transport.order == (
@@ -667,7 +695,12 @@ def test_handshake_rejects_unsupported_domain_layouts(
     layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
 
     with pytest.raises(RuntimeError, match=message):
-        validate_handshake(_handshake(layout, hosts=hosts), layout, NetworkConfig())
+        validate_handshake(
+            _handshake(layout, hosts=hosts),
+            layout,
+            NetworkConfig(),
+            AFDEP_TRANSPORT_TRAITS,
+        )
 
 
 def test_handshake_rejects_mismatched_network_config():
@@ -680,7 +713,187 @@ def test_handshake_rejects_mismatched_network_config():
     infos[1]["network"] = "something else"
 
     with pytest.raises(RuntimeError, match="disagree on network"):
-        validate_handshake(infos, layout, NetworkConfig())
+        validate_handshake(infos, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
+
+
+ADA = (8, 9)
+NCCL_CONFIG = DeepEPM2NConfig.from_mapping({"transport": "nccl"})
+
+
+@pytest.mark.parametrize(
+    ("ffn_size", "attn_size", "hosts"),
+    [(2, 2, "aaaa"), (2, 2, "aaab"), (3, 3, "abbaab"), (2, 2, "abab")],
+    ids=["one-host", "unequal-hosts", "uneven-ffn-per-host", "interleaved"],
+)
+def test_nccl_handshake_takes_any_placement_in_role_order_on_ada(
+    ffn_size, attn_size, hosts
+):
+    """Purpose: with ``transport: nccl``, SM89 ranks in any host placement
+    should pass the handshake, with the role-world layout and no GIN."""
+    layout = DeepEPM2NLayout(ffn_size=ffn_size, attn_size=attn_size, num_experts=96)
+    infos = _handshake(
+        layout, hosts=hosts, config=NCCL_CONFIG, traits=NcclTransport.traits
+    )
+    for info in infos:
+        info["sm"] = list(ADA)
+
+    result = validate_handshake(infos, layout, NetworkConfig(), NcclTransport.traits)
+
+    assert result.transport.is_identity
+    assert not result.network_plan.use_gin
+
+
+def test_nccl_handshake_still_rejects_pre_ampere_gpus():
+    """Purpose: with ``transport: nccl``, an SM75 rank should fail the
+    handshake with an SM80 message."""
+    layout = DeepEPM2NLayout(ffn_size=1, attn_size=1, num_experts=128)
+
+    with pytest.raises(RuntimeError, match="SM80 or newer"):
+        validate_handshake(
+            _handshake(
+                layout,
+                {(1, "sm"): [7, 5]},
+                config=NCCL_CONFIG,
+                traits=NcclTransport.traits,
+            ),
+            layout,
+            NetworkConfig(),
+            NcclTransport.traits,
+        )
+
+
+@pytest.mark.parametrize("sm", [HOPPER, ADA], ids=["sm90", "sm89"])
+@pytest.mark.parametrize("nccl_role", ["ffn", "attention"])
+def test_handshake_rejects_mixed_afdep_and_nccl_ranks(nccl_role, sm):
+    """Purpose: when one role selects ``nccl`` and the other ``afdep``,
+    every rank (whichever transport's traits it applies) should fail on the
+    transport disagreement, also on SM89 where ``afdep`` ranks are too old."""
+    layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=96)
+    afdep = _handshake(layout)
+    nccl = _handshake(layout, config=NCCL_CONFIG, traits=NcclTransport.traits)
+    infos = [
+        nccl_info if nccl_info["role"] == nccl_role else afdep_info
+        for afdep_info, nccl_info in zip(afdep, nccl, strict=True)
+    ]
+    for info in infos:
+        info["sm"] = list(sm)
+
+    for traits in (AFDEP_TRANSPORT_TRAITS, NcclTransport.traits):
+        with pytest.raises(RuntimeError, match="ranks disagree on transport"):
+            validate_handshake(infos, layout, NetworkConfig(), traits)
+
+
+def test_nccl_transport_reports_the_deepep_options_it_ignores():
+    """Purpose: options set that ``nccl`` does not use should be reported;
+    options it uses should not."""
+    config = DeepEPM2NConfig.from_mapping(
+        {
+            "transport": "nccl",
+            "num_sms": 20,
+            "network": {"gin": "on"},
+            "num_lanes": 2,
+            "expert_num_sms": 100,
+        }
+    )
+
+    assert ignored_options(config, NcclTransport.traits) == ["network", "num_sms"]
+    assert ignored_options(config, load_transport("afdep").traits) == []
+
+
+def test_nixl_afd_transport_reports_the_options_it_ignores():
+    """Purpose: with ``transport: nixl_afd``, ``num_sms``, ``num_qps`` and
+    ``network`` set away from their defaults should be accepted and reported
+    as ignored, and the handshake should plan with the default network, so
+    ``network.gin=off`` cannot fail a plan across NVLink domains."""
+    config = DeepEPM2NConfig.from_mapping(
+        {
+            "transport": "nixl_afd",
+            "num_sms": 24,
+            "num_qps": 8,
+            "network": {"gin": "off"},
+            "num_lanes": 2,
+        }
+    )
+
+    assert ignored_options(config, NIXL_AFD_TRANSPORT_TRAITS) == [
+        "network",
+        "num_qps",
+        "num_sms",
+    ]
+    assert handshake_network(config, NIXL_AFD_TRANSPORT_TRAITS) == NetworkConfig()
+    assert handshake_network(config, AFDEP_TRANSPORT_TRAITS) == config.network
+
+
+def _handshake_with_network_on_one_role(
+    transport: str, traits: TransportTraits, role: str
+) -> HandshakeResult:
+    """Validate 2A2F records where only ``role`` sets ``network.gin=off``."""
+    layout = DeepEPM2NLayout(ffn_size=2, attn_size=2, num_experts=128)
+    plain, with_network = (
+        _handshake(
+            layout,
+            config=DeepEPM2NConfig.from_mapping({"transport": transport, **extra}),
+            traits=traits,
+        )
+        for extra in ({}, {"network": {"gin": "off"}})
+    )
+    infos = [
+        changed if changed["role"] == role else default
+        for default, changed in zip(plain, with_network, strict=True)
+    ]
+    return validate_handshake(infos, layout, NetworkConfig(), traits)
+
+
+@pytest.mark.parametrize("role", ["ffn", "attention"])
+@pytest.mark.parametrize(
+    ("transport", "traits"),
+    [("nccl", NcclTransport.traits), ("nixl_afd", NIXL_AFD_TRANSPORT_TRAITS)],
+    ids=["nccl", "nixl_afd"],
+)
+def test_handshake_accepts_an_ignored_network_on_one_role(transport, traits, role):
+    """Purpose: with a transport that ignores ``network``, setting it on one
+    role only should pass the handshake, as the warning promises."""
+    result = _handshake_with_network_on_one_role(transport, traits, role)
+
+    assert not result.network_plan.use_gin
+
+
+@pytest.mark.parametrize("role", ["ffn", "attention"])
+def test_afdep_handshake_rejects_network_on_one_role(role):
+    """Purpose: ``afdep`` reads ``network``, so setting it on one role only
+    should still fail every rank."""
+    with pytest.raises(RuntimeError, match="ranks disagree on network"):
+        _handshake_with_network_on_one_role("afdep", AFDEP_TRANSPORT_TRAITS, role)
+
+
+def test_every_transport_declares_its_own_traits():
+    """Purpose: each registered transport should carry its own traits
+    (afdEP-comm and NIXL AFD SM90 with NVLink placement, NCCL SM80 in any
+    placement), and defining a transport without traits should fail instead
+    of inheriting another transport's requirements. NIXL AFD's registry entry
+    is checked in ``test_deepep_m2n_nixl_afd.py``, against a NIXL stand-in."""
+    assert load_transport("afdep").traits is AFDEP_TRANSPORT_TRAITS
+    assert load_transport("nccl").traits is NcclTransport.traits
+    assert (
+        AFDEP_TRANSPORT_TRAITS.min_compute_capability,
+        AFDEP_TRANSPORT_TRAITS.nvlink_placement,
+    ) == ((9, 0), True)
+    assert (
+        NcclTransport.traits.min_compute_capability,
+        NcclTransport.traits.nvlink_placement,
+    ) == ((8, 0), False)
+    assert NIXL_AFD_TRANSPORT_TRAITS is not AFDEP_TRANSPORT_TRAITS
+    assert (
+        NIXL_AFD_TRANSPORT_TRAITS.min_compute_capability,
+        NIXL_AFD_TRANSPORT_TRAITS.nvlink_placement,
+        NIXL_AFD_TRANSPORT_TRAITS.expert_major_receive,
+    ) == ((9, 0), True, True)
+
+    with pytest.raises(TypeError, match="must set traits"):
+
+        class _NoTraits(M2NTransport):
+            def build_lanes(self, context):
+                raise NotImplementedError
 
 
 def test_config_parses_network_section_and_tunables():
@@ -1063,7 +1276,7 @@ def test_handshake_rejects_ffn_deployments_that_misplace_experts(key, value):
     with pytest.raises(
         RuntimeError, match=f"FFN world rank 1 is deployed with .*{key}"
     ):
-        validate_handshake(infos, layout, NetworkConfig())
+        validate_handshake(infos, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
 
 
 def test_handshake_requires_gate_on_attention():
@@ -1079,9 +1292,9 @@ def test_handshake_requires_gate_on_attention():
     )
 
     with pytest.raises(RuntimeError, match="disagree on compute_gate_on_attention"):
-        validate_handshake(mixed, layout, NetworkConfig())
+        validate_handshake(mixed, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
     with pytest.raises(RuntimeError, match="compute_gate_on_attention=true"):
-        validate_handshake(neither, layout, NetworkConfig())
+        validate_handshake(neither, layout, NetworkConfig(), AFDEP_TRANSPORT_TRAITS)
 
 
 TRITON_EXPERTS = {"experts": "TritonExperts"}
@@ -1793,6 +2006,38 @@ def test_combine_sm_handoff_turns_on_only_for_dbo_in_one_nvlink_domain(
     connector._init_combine_sm_handoff()
 
     assert connector.combine_sm_handoff is enabled
+
+
+class _CountingFFNLane(_FFNLane):
+    """FFN lane that records the token counts it is given."""
+
+    def __init__(self, index: int = 0) -> None:
+        super().__init__(index)
+        self.counts: list[tuple[int, ...]] = []
+
+    def use_token_counts(self, tokens_per_attention_rank):
+        self.counts.append(tokens_per_attention_rank)
+
+
+def test_connector_hands_token_counts_only_for_eager_stages(monkeypatch):
+    """Purpose: the connector should give the lane per-rank token counts for
+    eager stages, and none for CUDA-graph stages."""
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    lane = _CountingFFNLane()
+    connector.lanes = [lane]
+
+    for graph_mode in (False, True):
+        connector.stage_plans = {
+            0: StagePlan(
+                tokens_per_attn_rank=(3, 5),
+                bucket=8,
+                do_cpu_sync=False,
+                graph_mode=graph_mode,
+            )
+        }
+        connector.recv_attn_output(0)
+
+    assert lane.counts == [(3, 5)]
 
 
 class _FFNLaneWithoutCombineStream(_FFNLane):

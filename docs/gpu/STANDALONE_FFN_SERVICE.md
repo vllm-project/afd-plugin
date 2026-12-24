@@ -12,11 +12,11 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, or DeepSeek-V4-Flash's MXFP4 experts on Marlin (`--moe-backend marlin`); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, DeepSeek-V4-Flash's MXFP4 experts on Marlin (`--moe-backend marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend auto`: Humming on SM90, TRT-LLM on SM100); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
 | `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
-| SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |
+| SM90 or newer (H100, H200, GB200) with the default `afdep` transport; SM80 or newer (for example A100, L4) with `transport: nccl` | GPUs older than the selected transport accepts |
 
 The routed experts must divide evenly across the F ranks. One F rank, which
 holds every expert, also works; the DeepSeek-V2-Lite 2P1A1F recipes run one.
@@ -34,6 +34,7 @@ Routing, shared experts and dense layers run on Attention.
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
+| `GlmMoeDsaForCausalLM` (GLM-5.x, service only; validated with GLM-5.3 MXFP4xFP8 on GB200) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
 DeepSeek-V4 F holds the gate and shared experts of vLLM's native block but
 never runs them.
@@ -167,7 +168,8 @@ port; each rank prints its address at start).
 - `/status`: phase, `loaded_experts`/`total_experts` (this rank's experts over
   all layers; vLLM's loader reports no per-expert progress, so both values are
   reported together after loading), `parameter_bytes`, `local_expert_first`/
-  `local_expert_last`, `payload_format` (the wire in use, once paired),
+  `local_expert_last`, `experts_kernel` (the vLLM experts kernel class the
+  MoE layers run), `payload_format` (the wire in use, once paired),
   `m2n_paired`, `attn_tp_size`,
   `capacity_tokens_per_rank`, `num_buckets`, `network_hybrid`,
   `compute_ep_world_size`, `num_lanes`, `graph_mode`, `dbo` and
@@ -196,9 +198,11 @@ release only when Attention also shuts down (within the DeepEP GPU timeout,
 
 Step 3 needs Attention started with a shutdown timeout, such as the recipes'
 `--shutdown-timeout 10`, so its workers can release the lanes with F. With
-vLLM's default of 0, stopping Attention kills its workers at once. F, already
-releasing after its stop (step 2), then loses its peers in the lane release
-and reports `failed` with `resources_released=false`.
+vLLM's default of 0, stopping Attention kills its workers at once. With the
+`afdep` transport, F, already releasing after its stop (step 2), then loses its
+peers in the lane release and reports `failed` with `resources_released=false`.
+`nccl` has no transport timeout; see its
+[limitations](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#requirements-and-limitations).
 
 A step that is in flight when the stop arrives completes first; it needs
 Attention to finish the same step. If Attention dies or stops before F gets a
