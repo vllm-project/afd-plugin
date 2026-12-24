@@ -15,6 +15,7 @@ from afd_plugin.config import (
     AFDConfig,
     afd_config_from_mapping,
     parse_afd_config,
+    parse_optional_afd_config,
 )
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
@@ -261,8 +262,20 @@ def _get_dbo_unsupported_features(self) -> list[str]:
     return unsupported
 
 
+def _owns_output_reader(config: VllmConfig) -> bool:
+    """An async CAM client can be idle when its worker closes the IPC socket."""
+    afd = parse_optional_afd_config(config, validate=False)
+    return (
+        afd is not None
+        and afd.connector == AFD_ASYNC_CONNECTOR
+        and afd.async_dp
+        and config.model_config is not None
+        and config.model_config.architecture in _V41_ARCHITECTURES
+    )
+
+
 def _retire_after_drain(handler: Task, processor: OutputProcessor) -> None:
-    """Retire the CAM PA reader between the last response and IPC teardown."""
+    """Retire the async CAM reader between the last response and IPC teardown."""
     # vLLM runs shutdown in an executor. The API event loop continues to
     # process outputs while the engine manager waits for remote workers.
     loop = handler.get_loop()
@@ -289,11 +302,9 @@ def shutdown(self, timeout: float | None = None) -> None:
         shutdown_prometheus,
     )
 
-    # ### PATCH START: registration is class-wide, but DBO is per engine.
+    # ### PATCH START: registration is class-wide, reader ownership is per engine.
     config = getattr(self, "vllm_config", None)
-    if config is None or not (
-        allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None
-    ):
+    if config is None or not _owns_output_reader(config):
         return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
     # ### PATCH END
     shutdown_prometheus()
@@ -306,7 +317,7 @@ def shutdown(self, timeout: float | None = None) -> None:
         if not processor.has_unfinished_requests():
             cancel_task_threadsafe(handler)
             handler = None
-        elif timeout and _cam_v2_pa_config(config) is not None:
+        elif timeout:
             # A pending request still needs the reader. Cancel on the API
             # loop once its last output is published, with the original
             # post-shutdown cancellation as a fallback on abort or timeout.
@@ -343,10 +354,7 @@ def install_config_checks() -> None:
 
 
 def install_shutdown(config: VllmConfig) -> None:
-    if (
-        not (allows_v41_dbo(config) or _cam_v2_pa_config(config) is not None)
-        or not _compatible_runtime()
-    ):
+    if not _owns_output_reader(config) or not _compatible_runtime():
         return
     from vllm.v1.engine.async_llm import AsyncLLM
 

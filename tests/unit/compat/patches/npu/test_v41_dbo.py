@@ -457,32 +457,31 @@ def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
     assert client.events == ["final response", "cancel", "close IPC"]
 
 
-def test_flag_off_leaves_native_shutdown_installed(config, async_llm, monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_async_cam_retirement_is_independent_of_dbo(config, async_llm, monkeypatch, enabled):
     monkeypatch.delenv("P2_V41_DBO")
-    native = async_llm.shutdown
+    config.parallel_config.enable_dbo = enabled
     v41_dbo.install_shutdown(config)
-    assert async_llm.shutdown is native
+    client = async_llm(config)
+    client.shutdown(timeout=30)
+    assert client.events == ["cancel", 30]
 
 
-@pytest.mark.parametrize("opt_out", ["flag", "config"])
-def test_mixed_clients_keep_native_shutdown_for_opt_out(
-    config, async_llm, monkeypatch, opt_out
+@pytest.mark.parametrize("other_service", ["no_plugin", "other_connector", "other_model"])
+def test_mixed_clients_keep_native_shutdown_for_other_services(
+    config, async_llm, other_service
 ):
     v41_dbo.install_shutdown(config)
-    enabled = async_llm(config)
     other = deepcopy(config)
-    if opt_out == "flag":
-        monkeypatch.delenv("P2_V41_DBO")
+    if other_service == "no_plugin":
+        other.additional_config = {}
+    elif other_service == "other_connector":
+        other.additional_config["afd"]["connector"] = "CAMP2pAFDConnector"
     else:
-        other.parallel_config.enable_dbo = False
-    v41_dbo.install_shutdown(other)
-    disabled = async_llm(other)
-    disabled.shutdown(timeout=30)
-    assert disabled.events == [30, "cancel"]
-
-    monkeypatch.setenv("P2_V41_DBO", "1")
-    enabled.shutdown(timeout=30)
-    assert enabled.events == ["cancel", 30]
+        other.model_config.architecture = "DeepseekV4ForCausalLM"
+    client = async_llm(other)
+    client.shutdown(timeout=30)
+    assert client.events == [30, "cancel"]
 
 
 @pytest.fixture
