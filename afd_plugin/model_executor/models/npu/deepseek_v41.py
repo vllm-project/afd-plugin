@@ -57,6 +57,10 @@ from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
     SHORT_PREFILL_TILE,
     V41NumericPolicy,
 )
+from afd_plugin.model_executor.models.npu.v41_shared_experts import (
+    AFDDeepseekV41SharedExperts,
+    resolve_v41_routed_quant_type,
+)
 
 _SELECT_TOPK_GROUP = 1
 _SQRT_SOFTPLUS = 2
@@ -134,21 +138,6 @@ class AFDDeepseekV41MoE(nn.Module):
             if uses_hash
             else nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
         )
-        self.shared_experts = (
-            native.DeepseekV41MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.moe_intermediate_size
-                * config.n_shared_experts,
-                hidden_act=config.hidden_act,
-                swiglu_limit=config.swiglu_limit,
-                quant_config=vllm_config.quant_config,
-                reduce_results=True,
-                is_sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe,
-                prefix=f"{prefix}.shared_experts",
-            )
-            if config.n_shared_experts
-            else None
-        )
         self.experts = build_expert(
             vllm_config,
             gate=self.gate,
@@ -162,6 +151,27 @@ class AFDDeepseekV41MoE(nn.Module):
             prefix=f"{prefix}.experts",
         )
         self.experts.layer_idx = layer_idx
+        if config.n_shared_experts:
+            routed_quant_type = resolve_v41_routed_quant_type(
+                vllm_config.quant_config,
+                self.experts.routed_experts,
+                f"{prefix}.experts",
+                lora_enabled=vllm_config.lora_config is not None,
+            )
+            self.shared_experts = AFDDeepseekV41SharedExperts(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size
+                * config.n_shared_experts,
+                hidden_act=config.hidden_act,
+                swiglu_limit=config.swiglu_limit,
+                quant_config=vllm_config.quant_config,
+                reduce_results=True,
+                is_sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe,
+                prefix=f"{prefix}.shared_experts",
+                routed_quant_type=routed_quant_type,
+            )
+        else:
+            self.shared_experts = None
 
     def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         rows = hidden_states.shape[0]
