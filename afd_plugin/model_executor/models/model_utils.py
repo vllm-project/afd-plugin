@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
     _DEEPSEEK_V41_MODEL_REGISTRATIONS,
+    _GLM54_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -63,7 +64,8 @@ def has_afd_model_registration(model_config: ModelConfig) -> bool:
     """Return whether the architecture has an AFD registration mapping."""
 
     return any(
-        model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
+        model_arch in _GLM54_MODEL_REGISTRATIONS
+        or model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
         for model_arch in model_config.hf_config.architectures
     )
 
