@@ -19,6 +19,27 @@ RUN_SETTINGS = frozenset(
         "NUM_PREFILL",
         "SERVE_HOST",
         "FFN_STATUS_HOST",
+        # pd_multipod.sh
+        "ROLE",
+        "POD_INDEX",
+        "DBO",
+        "MODE",
+        "LEADER_HOST",
+        "NIXL_HOST",
+        "PREFILL_HOSTS",
+        "DECODE_HOSTS",
+        "PODS_PER_INSTANCE",
+        "GPUS_PER_POD",
+        "PD_RECIPE_LIB",
+        "UCX_TLS",
+        "NUM_SPECULATIVE_TOKENS",
+        "NUM_SPECULATIVE_TOKENS_PREFILL",
+        "CUDAGRAPH_CAPTURE_SIZES",
+        "MAX_NUM_SEQS_ATTN",
+        "MAX_NUM_SEQS_DECODE",
+        "PREFILL_INSTANCES",
+        "MAX_NUM_BATCHED_TOKENS_PREFILL",
+        "MAX_NUM_BATCHED_TOKENS_DECODE",
     }
 )
 # Attention's request shaping, which the FFN service never gets.
