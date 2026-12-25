@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Host manifest and checkpoint role policy for GLM-5.4 AFD."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from afd_plugin.model_executor.models._weight_utils import (
+    ATTENTION_ROLE,
+    FFN_ROLE,
+)
+from afd_plugin.model_executor.models.npu.glm54_weights import (
+    build_glm54_execution_plan,
+    filter_glm54_role_weights,
+    glm54_checkpoint_weight_roles,
+)
+
+
+@dataclass(frozen=True)
+class _Layout:
+    start: int
+    loop_layers: int
+    cycles: int
+    physical_layers: int
+
+    @property
+    def first_loop_end(self) -> int:
+        return self.start + self.loop_layers
+
+    @property
+    def coda_start(self) -> int:
+        return self.start + self.cycles * self.loop_layers
+
+    @property
+    def coda_shift(self) -> int:
+        return (self.cycles - 1) * self.loop_layers
+
+    @property
+    def effective_layers(self) -> int:
+        return self.physical_layers + self.coda_shift
+
+    def physical_layer(self, slot: int) -> int:
+        if slot < self.start:
+            return slot
+        if slot < self.coda_start:
+            return self.start + (slot - self.start) % self.loop_layers
+        return slot - self.coda_shift
+
+
+def test_full_fixture_manifest_uses_logical_physical_and_canonical_identities():
+    plan = build_glm54_execution_plan(
+        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        first_k_dense_replace=3,
+    )
+
+    assert len(plan.calls) == 103
+    assert plan.physical_banks == tuple(range(3, 78))
+    assert plan.canonical_modules == (*range(3, 54), *range(82, 106))
+
+    first = plan.call_for_invocation(0)
+    assert (first.logical_slot, first.physical_bank) == (3, 3)
+    assert (first.canonical_module_slot, first.native_moe_index) == (3, 0)
+    assert first.wire_bank_slot == 0
+
+    loop1 = plan.call_for_logical(26)
+    assert (loop1.invocation_index, loop1.physical_bank) == (23, 26)
+    assert (loop1.canonical_module_slot, loop1.native_moe_index) == (26, 23)
+    assert loop1.wire_bank_slot == 23
+
+    loop2 = plan.call_for_logical(54)
+    assert (loop2.invocation_index, loop2.physical_bank) == (51, 26)
+    assert (loop2.canonical_module_slot, loop2.native_moe_index) == (26, 23)
+
+    coda = plan.call_for_logical(82)
+    assert (coda.invocation_index, coda.physical_bank) == (79, 54)
+    assert (coda.canonical_module_slot, coda.native_moe_index) == (82, 51)
+    assert coda.wire_bank_slot == 51
+
+    last = plan.call_for_invocation(102)
+    assert (last.logical_slot, last.physical_bank) == (105, 77)
+    assert (last.canonical_module_slot, last.native_moe_index) == (105, 74)
+    assert last.wire_bank_slot == 74
+
+    for logical_slot in (0, 1, 2):
+        with pytest.raises(ValueError, match="not a remote MoE call"):
+            plan.call_for_logical(logical_slot)
+
+
+def test_manifest_is_derived_from_layout_not_fixture_numbers():
+    plan = build_glm54_execution_plan(
+        _Layout(start=2, loop_layers=2, cycles=3, physical_layers=8),
+        first_k_dense_replace=1,
+    )
+
+    assert len(plan.calls) == 11
+    assert plan.physical_banks == (1, 2, 3, 4, 5, 6, 7)
+    assert plan.canonical_modules == (1, 2, 3, 8, 9, 10, 11)
+    coda = plan.call_for_logical(8)
+    assert (coda.invocation_index, coda.physical_bank) == (7, 4)
+    assert coda.canonical_module_slot == 8
+    assert plan.call_for_logical(4).physical_bank == 2
+    assert plan.call_for_logical(6).canonical_module_slot == 2
+
+    payload = plan.as_dict()
+    assert len(payload["calls"]) == 11
+    assert payload["physical_banks"] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_manifest_rejects_dense_layers_inside_loop_region():
+    layout = _Layout(start=2, loop_layers=2, cycles=2, physical_layers=6)
+    with pytest.raises(ValueError, match="dense prefix must precede"):
+        build_glm54_execution_plan(layout, first_k_dense_replace=3)
+
+
+def test_manifest_requires_at_least_two_loop_cycles():
+    layout = _Layout(start=2, loop_layers=2, cycles=1, physical_layers=6)
+    with pytest.raises(ValueError, match="at least 2 loop cycles"):
+        build_glm54_execution_plan(layout, first_k_dense_replace=1)
+
+
+@pytest.mark.parametrize(
+    ("name", "sync_roles", "async_roles"),
+    [
+        (
+            "model.language_model.layers.26.self_attn.q_b_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.26.self_attn.indexer.weights_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.26.mlp.gate.weight",
+            FFN_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.26.mlp.gate.e_score_correction_bias",
+            FFN_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.26.mlp.shared_experts.gate_up_proj.weight",
+            FFN_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.26.mlp.experts.0.w13_weight",
+            FFN_ROLE,
+            FFN_ROLE,
+        ),
+        (
+            "model.layers.0.mlp.gate_up_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        ("model.embed_tokens.weight", ATTENTION_ROLE, ATTENTION_ROLE),
+        ("lm_head.weight", ATTENTION_ROLE, ATTENTION_ROLE),
+        ("model.norm.weight", ATTENTION_ROLE, ATTENTION_ROLE),
+        ("loop_region_gate_1_weight", ATTENTION_ROLE, ATTENTION_ROLE),
+        (
+            "model.damp_gates.0.proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        ("model.rot.weight", ATTENTION_ROLE, ATTENTION_ROLE),
+    ],
+)
+def test_checkpoint_roles_encode_sync_and_async_placement(
+    name, sync_roles, async_roles
+):
+    assert glm54_checkpoint_weight_roles(
+        name, routes_on_attention=False
+    ) == sync_roles
+    assert glm54_checkpoint_weight_roles(
+        name, routes_on_attention=True
+    ) == async_roles
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "model.visual.blocks.0.attn.qkv.weight",
+        "visual.blocks.0.attn.qkv.weight",
+        "mtp.layers.0.self_attn.q_proj.weight",
+        "model.mtp.layers.0.self_attn.q_proj.weight",
+    ],
+)
+def test_vision_and_mtp_paths_are_explicitly_unowned(name):
+    assert glm54_checkpoint_weight_roles(
+        name, routes_on_attention=True
+    ) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "model.layers.3.unknown_op.weight",
+        "model.unknown.weight",
+        "model.layers.3.mlp",
+    ],
+)
+def test_unknown_checkpoint_paths_are_rejected(name):
+    with pytest.raises(ValueError, match="GLM-5.4"):
+        glm54_checkpoint_weight_roles(name, routes_on_attention=False)
+
+
+def test_filter_yields_only_selected_role_weights():
+    weights = [
+        ("model.layers.0.self_attn.q_proj.weight", "attn"),
+        ("model.layers.0.mlp.experts.0.w13_weight", "routed"),
+        ("model.layers.0.mlp.gate.weight", "gate"),
+        ("model.visual.blocks.0.weight", "vision"),
+    ]
+    sync_ffn = [
+        name
+        for name, _ in filter_glm54_role_weights(
+            weights,
+            role="ffn",
+            routes_on_attention=False,
+        )
+    ]
+    async_attention = [
+        name
+        for name, _ in filter_glm54_role_weights(
+            weights,
+            role="attention",
+            routes_on_attention=True,
+        )
+    ]
+
+    assert sync_ffn == [
+        "model.layers.0.mlp.experts.0.w13_weight",
+        "model.layers.0.mlp.gate.weight",
+    ]
+    assert async_attention == [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.mlp.gate.weight",
+    ]
