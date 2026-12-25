@@ -823,6 +823,20 @@ class AFDDeepseekV4ForCausalLM(native.AscendDeepseekV4ForCausalLM):
             and isinstance(layer.mlp, native.DeepseekV4MoE)
         }
 
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        """Withdraw routed tensors after a backend owns an independent copy."""
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            release_routed_expert_weights,
+        )
+
+        release_routed_expert_weights(
+            layers,
+            {
+                layer: moe.experts.routed_experts
+                for layer, moe in self.get_mxfp_expert_layers().items()
+            },
+        )
+
     def compute_ffn_output(
         self,
         hidden_states: torch.Tensor,

@@ -40,6 +40,7 @@ from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     ExpertWeightBundle,
     expert_weight_bundle,
+    release_routed_expert_weights,
 )
 from afd_plugin.model_executor.ffn.npu.remote import local_hash_input_ids
 from afd_plugin.model_executor.ffn.remote import build_expert
@@ -650,3 +651,13 @@ class AFDDeepseekV41ForCausalLM(AscendDeepseekV41ForCausalLM):
             )
             for layer, moe in self.get_mxfp_expert_layers().items()
         }
+
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        """Withdraw routed tensors after a backend owns an independent copy."""
+        release_routed_expert_weights(
+            layers,
+            {
+                layer: moe.experts.routed_experts
+                for layer, moe in self.get_mxfp_expert_layers().items()
+            },
+        )

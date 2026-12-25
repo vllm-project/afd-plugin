@@ -9,7 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from afd_plugin.model_executor.ffn.npu.expert_weights import expert_weight_bundle
+from afd_plugin.model_executor.ffn.npu.expert_weights import (
+    expert_weight_bundle,
+    release_routed_expert_weights,
+)
 
 
 def mxfp4_routed(scale_dtype):
@@ -93,3 +96,13 @@ def test_mxfp4_accepts_load_pipeline_layouts():
     routed.w2_weight_scale = torch.zeros(2, 1, 32, 2, dtype=torch.uint8)
     bundle = export(routed)
     assert validate_expert_weight_bundles({4: bundle})[4] is bundle
+
+
+def test_release_routed_weights_preflights_the_whole_directory():
+    routed = mxfp4_routed(torch.uint8)
+
+    with pytest.raises(ValueError, match="unavailable.*2"):
+        release_routed_expert_weights((1, 2), {1: routed})
+
+    assert routed.w13_weight is not None
+    assert routed.w2_weight is not None

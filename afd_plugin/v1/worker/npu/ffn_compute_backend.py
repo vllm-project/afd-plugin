@@ -71,6 +71,10 @@ class FFNModel(Protocol):
     def get_experts_layer_indices(self) -> tuple[int, ...]: ...
     def get_ffn_layer_id_limit(self) -> int: ...
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]: ...
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        """Withdraw loaded routed tensors after an irreversible host copy."""
+        ...
+
     def get_mxfp_expert_layers(self) -> dict[int, Any]: ...
     def get_quantized_expert_weights(
         self,
@@ -201,6 +205,10 @@ def merge_expert_weight_bundles(
     return merged
 
 
+def _upload_persistent_bank(bank_type, keys, geometry, host, device):
+    return bank_type(tuple(keys), *geometry, *(t.to(device) for t in host))
+
+
 def _stage_persistent_bank(model, bundles, pack, args, rank, device):
     """Transfer exclusive ownership from the loaded FFN to the packed bank.
 
@@ -211,11 +219,6 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
     # Worker-only dependency. Keep CPU-only imports portable.
     import fcntl
 
-    owners = model.get_mxfp_expert_layers()
-    for layer, b in bundles.items():
-        routed = owners[layer].experts.routed_experts
-        if routed.w13_weight is not b.w13 or routed.w2_weight is not b.w2:
-            raise ValueError("MegaFFN staging requires the original routed parameters")
     total = sum(b.num_local_experts for b in bundles.values())
     with (Path(tempfile.gettempdir()) / "afd-megaffn-pack.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -223,12 +226,16 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
         offset = 0
         host: list[torch.Tensor] = []
         for layer, b in bundles.items():
-            part = pack(
-                args,
-                {layer: (b.w13, b.w2)},
-                rank_idx=rank,
-                scales={layer: (b.w13_scale, b.w2_scale)},
-            )
+            matrices = {layer: (b.w13, b.w2)}
+            if b.w13_scale is None:
+                part = pack(args, matrices, rank_idx=rank)
+            else:
+                part = pack(
+                    args,
+                    matrices,
+                    rank_idx=rank,
+                    scales={layer: (b.w13_scale, b.w2_scale)},
+                )
             if not host:
                 bank_type = type(part)
                 geometry = part.hidden, part.intermediate
@@ -244,16 +251,32 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
             del part, src
         # All blocking D2H copies completed. Only the persistent service can
         # consume these weights now. Never fall back to the native model.
-        for layer in bundles:
-            routed = owners[layer].experts.routed_experts
-            routed.w13_weight = routed.w2_weight = None
-            routed.w13_weight_scale = routed.w2_weight_scale = None
+        model.release_expert_weight_layers(tuple(bundles))
         bundles.clear()
         del b
         if device.type == "npu":
             torch.npu.empty_cache()
-        logger.info("MegaFFN staged %d groups on host, uploading bank", total)
-        return bank_type(tuple(keys), *geometry, *(t.to(device) for t in host))
+        host_bytes = sum(t.nbytes for t in host)
+        free_before = (
+            int(torch.npu.mem_get_info(device)[0]) if device.type == "npu" else None
+        )
+        logger.info(
+            "MegaFFN staged %d groups on host host_bytes=%d device_free_before=%s",
+            total,
+            host_bytes,
+            free_before,
+        )
+        weights = _upload_persistent_bank(bank_type, keys, geometry, host, device)
+        if device.type == "npu":
+            free_after = int(torch.npu.mem_get_info(device)[0])
+            logger.info(
+                "MegaFFN bank uploaded device_free_before=%d "
+                "device_free_after=%d device_delta=%d",
+                free_before,
+                free_after,
+                free_before - free_after,
+            )
+        return weights
 
 
 class MegaFFNServiceBackend:
@@ -415,6 +438,9 @@ class MegaFFNServiceBackend:
             )
         first = bundles[min(bundles)]
         local_experts = first.num_local_experts
+        hidden_size = first.hidden_size
+        intermediate_size = first.intermediate_size
+        quant_format = first.quant_format
         total_experts = sum(bundle.num_local_experts for bundle in bundles.values())
         if any(bundle.num_local_experts > local_experts for bundle in bundles.values()):
             raise ValueError("Expert bundle exceeds CAM session expert capacity")
@@ -424,8 +450,8 @@ class MegaFFNServiceBackend:
         # while the service runner addresses the pooled global groups. The old
         # flow mutated one shared args object between the two meanings.
         pack_args = MegaFfnArgs(
-            hidden_size=first.hidden_size,
-            moe_intermediate_size=first.intermediate_size,
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
             n_routed_experts=local_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
@@ -433,14 +459,17 @@ class MegaFFNServiceBackend:
         logger.info(
             "MegaFFN weight conversion and WeightBank begin "
             "format=%s layers=%s experts=%d device=%s",
-            first.quant_format,
+            quant_format,
             tuple(bundles),
             local_experts,
             self.device,
         )
+        # Staging clears the bundle dictionary before upload. Drop the last
+        # loop and metadata references so no raw routed Tensor survives there.
+        del first, bundle
         if (
             self._persistent_pd
-            and first.quant_format == "MXFP4_E8M0"
+            and quant_format == "MXFP4_E8M0"
             and self.device.type == "npu"
             and sum(
                 cast(torch.Tensor, t).nbytes
@@ -449,7 +478,6 @@ class MegaFFNServiceBackend:
             )
             > torch.npu.mem_get_info(self.device)[0]
         ):
-            del bundle
             weights = _stage_persistent_bank(
                 model,
                 bundles,
@@ -485,8 +513,8 @@ class MegaFFNServiceBackend:
             self.device,
         )
         service_args = MegaFfnArgs(
-            hidden_size=first.hidden_size,
-            moe_intermediate_size=first.intermediate_size,
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
             n_routed_experts=total_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,

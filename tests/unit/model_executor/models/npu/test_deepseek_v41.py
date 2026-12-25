@@ -17,6 +17,7 @@ pytest.importorskip("vllm")
 from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram_dbo  # noqa: E402
 from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     expert_weight_bundle,
+    release_routed_expert_weights,
 )
 from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     ATTENTION_ROLE,
@@ -147,6 +148,7 @@ def adapter():
         native=native,
         AscendDeepseekV41ForCausalLM=torch.nn.Module,
         expert_weight_bundle=expert_weight_bundle,
+        release_routed_expert_weights=release_routed_expert_weights,
         layer_weight_path=layer_weight_path,
         filter_role_weights=filter_role_weights,
         ATTENTION_ROLE=ATTENTION_ROLE,
@@ -253,6 +255,27 @@ def test_attention_has_no_routed_weight_bundles(export_model):
     ]
     assert export_model.get_experts_layer_indices() == ()
     assert export_model.get_expert_weight_bundles() == {}
+
+
+def test_served_model_retires_only_the_requested_routed_layers(export_model):
+    layers = export_model.language_model.model.layers
+    routes = []
+    for layer_id in (0, 1):
+        routed = SimpleNamespace(
+            w13_weight=torch.ones(2, 4, 8, dtype=torch.bfloat16),
+            w2_weight=torch.ones(2, 8, 4, dtype=torch.bfloat16),
+        )
+        moe = torch.nn.Module()
+        moe.experts = SimpleNamespace(routed_experts=routed)
+        layers.append(SimpleNamespace(layer_idx=layer_id, mlp=moe))
+        routes.append(routed)
+
+    export_model.release_expert_weight_layers((0,))
+
+    assert routes[0].w13_weight is None
+    assert routes[0].w2_weight is None
+    assert routes[1].w13_weight is not None
+    assert routes[1].w2_weight is not None
 
 
 def test_decoder_constructor_does_not_allocate_native_routed_experts(adapter):

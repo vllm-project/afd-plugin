@@ -692,6 +692,24 @@ layer-major WeightBank. It requires Eager execution, static routed-only SwiGLU
 experts and one shared limit across Target/Draft layers. Shared experts,
 dynamic EPLB and unbound CAM Pull retirement are rejected.
 
+Bundle export only borrows tensors from the loaded model. When the raw routed
+weights and the persistent WeightBank cannot coexist in device memory,
+`_stage_persistent_bank()` packs and copies one layer at a time into a CPU
+bank, then transfers ownership through the model-owned
+`release_expert_weight_layers()` contract. The FaaS loader and the served V4
+and V4.1 model wrappers implement that contract at the same boundary; the
+backend no longer reads executor-specific model internals or clears fields
+itself. A pack or host-allocation failure occurs before retirement and leaves
+the original model usable. After retirement, a device-upload failure terminates
+startup as fail-stop and must not fall back to the native executor.
+
+Workers on one host hold a file lock across host staging, ownership transfer
+and device upload, so two workers cannot build and upload persistent banks at
+the same time. Staging logs the packed host-bank bytes and, on NPU, free device
+memory before and after upload. These values bound the memory actually handed
+to the bank; process RSS and device allocator peaks still require external
+measurement during the real-device qualification.
+
 Each F-side transaction calls `submit_service()` once. The service graph owns
 Poll, DispatchRecv, planning, quantization, expert compute and CombineSend;
 AFD does not repeat receive/send outside the graph. This is a finite service

@@ -146,3 +146,18 @@ def test_bundle_export_rejects_w4a8_with_producer_format_error():
     )
     with pytest.raises(ValueError, match="unsupported routed-expert format.*W4A8"):
         model.get_expert_weight_bundles()
+
+
+def test_loaded_routed_weights_can_be_irrevocably_retired():
+    routed = _bf16_routed()
+    routed.moe_config = _moe_config()
+    model = _loaded_bundle_model(
+        routed, _BundleAdapter(layer_indices=(2,), routed_scaling_factor=1.5)
+    )
+
+    model.release_expert_weight_layers((2,))
+
+    assert routed.w13_weight is None
+    assert routed.w2_weight is None
+    with pytest.raises(RuntimeError, match="already retired"):
+        model.release_expert_weight_layers((2,))
