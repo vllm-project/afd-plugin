@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytest
 
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
@@ -18,42 +16,12 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     filter_glm54_role_weights,
     glm54_checkpoint_weight_roles,
 )
-
-
-@dataclass(frozen=True)
-class _Layout:
-    start: int
-    loop_layers: int
-    cycles: int
-    physical_layers: int
-
-    @property
-    def first_loop_end(self) -> int:
-        return self.start + self.loop_layers
-
-    @property
-    def coda_start(self) -> int:
-        return self.start + self.cycles * self.loop_layers
-
-    @property
-    def coda_shift(self) -> int:
-        return (self.cycles - 1) * self.loop_layers
-
-    @property
-    def effective_layers(self) -> int:
-        return self.physical_layers + self.coda_shift
-
-    def physical_layer(self, slot: int) -> int:
-        if slot < self.start:
-            return slot
-        if slot < self.coda_start:
-            return self.start + (slot - self.start) % self.loop_layers
-        return slot - self.coda_shift
+from tests.unit.fakes.glm54 import Glm54TestLayout
 
 
 def test_full_fixture_manifest_uses_logical_physical_and_canonical_identities():
     plan = build_glm54_execution_plan(
-        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        Glm54TestLayout(start=26, loop_layers=28, cycles=2, physical_layers=78),
         first_k_dense_replace=3,
     )
 
@@ -92,7 +60,7 @@ def test_full_fixture_manifest_uses_logical_physical_and_canonical_identities():
 
 def test_manifest_is_derived_from_layout_not_fixture_numbers():
     plan = build_glm54_execution_plan(
-        _Layout(start=2, loop_layers=2, cycles=3, physical_layers=8),
+        Glm54TestLayout(start=2, loop_layers=2, cycles=3, physical_layers=8),
         first_k_dense_replace=1,
     )
 
@@ -111,13 +79,13 @@ def test_manifest_is_derived_from_layout_not_fixture_numbers():
 
 
 def test_manifest_rejects_dense_layers_inside_loop_region():
-    layout = _Layout(start=2, loop_layers=2, cycles=2, physical_layers=6)
+    layout = Glm54TestLayout(start=2, loop_layers=2, cycles=2, physical_layers=6)
     with pytest.raises(ValueError, match="dense prefix must precede"):
         build_glm54_execution_plan(layout, first_k_dense_replace=3)
 
 
 def test_manifest_requires_at_least_two_loop_cycles():
-    layout = _Layout(start=2, loop_layers=2, cycles=1, physical_layers=6)
+    layout = Glm54TestLayout(start=2, loop_layers=2, cycles=1, physical_layers=6)
     with pytest.raises(ValueError, match="at least 2 loop cycles"):
         build_glm54_execution_plan(layout, first_k_dense_replace=1)
 
@@ -274,7 +242,7 @@ def test_filter_yields_only_selected_role_weights():
 
 def test_ffn_runner_plan_uses_logical_calls_and_canonical_owner_indices():
     plan = build_glm54_execution_plan(
-        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        Glm54TestLayout(start=26, loop_layers=28, cycles=2, physical_layers=78),
         first_k_dense_replace=3,
     )
 
@@ -288,7 +256,7 @@ def test_ffn_runner_plan_uses_logical_calls_and_canonical_owner_indices():
 
 def test_ffn_modules_deduplicate_physical_banks_with_canonical_prefixes():
     plan = build_glm54_execution_plan(
-        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        Glm54TestLayout(start=26, loop_layers=28, cycles=2, physical_layers=78),
         first_k_dense_replace=3,
     )
 
