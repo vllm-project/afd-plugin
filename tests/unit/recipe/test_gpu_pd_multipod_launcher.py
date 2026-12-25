@@ -125,9 +125,9 @@ def test_decode_token_budget_is_separate_from_the_prefill() -> None:
     }
     prefill = commands(NATIVE, ROLE="prefill", **POD, **env)["prefill.log"]
     decode = commands(NATIVE, ROLE="decode", **POD, **env)["decode.log"]
-    attention = commands(
-        AFD, ROLE="afd", POD_INDEX="2", DBO="1", **AFD_POD, **env
-    )["attn.log"]
+    attention = commands(AFD, ROLE="afd", POD_INDEX="2", DBO="1", **AFD_POD, **env)[
+        "attn.log"
+    ]
 
     assert "--max-num-batched-tokens 16384 " in prefill
     assert "--max-num-batched-tokens 2048 " in decode
