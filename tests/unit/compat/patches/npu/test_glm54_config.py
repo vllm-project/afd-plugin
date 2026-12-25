@@ -43,6 +43,7 @@ def _model_config(
     hf_config = SimpleNamespace(
         architectures=[architecture],
         num_hidden_layers=78,
+        moe_layer_freq=1,
     )
     if separate_text_config:
         text_config = SimpleNamespace(
@@ -506,6 +507,7 @@ def _vllm_config(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pipeline_parallel_size,
             enable_dbo=enable_dbo,
+            use_sequence_parallel_moe=False,
         ),
         quant_config=None,
     )
@@ -692,3 +694,30 @@ def test_attention_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
     assert selected.hf_config.architectures == [
         GLM54_AFD_CAUSAL_LM_ARCHITECTURE
     ]
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("moe_layer_freq", "sequence_parallel_moe", "message"),
+    [
+        (2, False, "moe_layer_freq=1"),
+        (1, True, "sequence-parallel MoE"),
+    ],
+    ids=["frequency", "sequence-parallel"],
+)
+def test_afd_glm_rejects_unsupported_common_topologies(
+    monkeypatch,
+    role,
+    moe_layer_freq,
+    sequence_parallel_moe,
+    message,
+):
+    _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, role=role)
+    vllm_config.model_config.hf_config.moe_layer_freq = moe_layer_freq
+    vllm_config.parallel_config.use_sequence_parallel_moe = (
+        sequence_parallel_moe
+    )
+
+    with pytest.raises(ValueError, match=message):
+        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)

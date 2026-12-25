@@ -17,6 +17,9 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from afd_plugin.compat.patches.npu.glm54_config import (
+    validate_glm54_afd_common_config,
+)
 from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 from afd_plugin.model_executor.models.npu.glm54_weights import (
@@ -156,6 +159,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
                 "AFDGlm54SyncFFN requires CAMP2pAFDConnector; "
                 "use the Mega F model for async Mega"
             )
+        validate_glm54_afd_common_config(vllm_config)
         del prefix  # The F-only shell is a top-level model with canonical names.
         text_config = vllm_config.model_config.hf_text_config
         native = _load_glm54_native()

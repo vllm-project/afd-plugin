@@ -17,6 +17,9 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models import deepseek_v2 as native_v2
 from vllm_ascend.models.glm54 import model as native_glm
 
+from afd_plugin.compat.patches.npu.glm54_config import (
+    validate_glm54_afd_common_config,
+)
 from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy
 from afd_plugin.model_executor.models.model_utils import (
@@ -306,6 +309,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
                 "AFDGlm54ForCausalLM requires CAMP2pAFDConnector; "
                 "the Mega A runner is a separate adapter"
             )
+        validate_glm54_afd_common_config(vllm_config)
         self.afd_config = afd_config
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
