@@ -177,9 +177,10 @@ def _load_megakernel_packers():
     from pathlib import Path
 
     spec = importlib.util.find_spec("blockrt")
-    if spec is None or not spec.submodule_search_locations:
-        pytest.skip("MegaKernel Python sources are unavailable")
-    package = Path(next(iter(spec.submodule_search_locations)))
+    locations = spec.submodule_search_locations if spec is not None else None
+    if not locations:
+        return pytest.skip("MegaKernel Python sources are unavailable")
+    package = Path(locations[0])
     modules = {}
     for name, relative in (
         ("mega_ffn_args", "models/mega_ffn/ffn_args.py"),
