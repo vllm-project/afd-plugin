@@ -67,7 +67,7 @@ neither KV handoff nor the correctness of the generated tokens.
 | `cam_v2_pd.py`, `topology.py` | Translate the deployment role once, map local DP positions to global sources and preserve the known PA-only DP4/PCP1 guard. |
 | `v41_dbo.py`, `validation.py` | Admit two-stage execution against the configured table access method and transport capabilities. |
 | `config.py`, `runtime_config.py` | Classify explicit table placement independently of DBO and select local replay. Actual attachment is verified during initialization. |
-| `deepseek_v41.py`, `v41_state.py` | Select reductions by model shape, hardware capability, dtype and parent extent. Retain the original extent across replay compaction. |
+| `deepseek_v41.py`, `v41_state.py`, `v41_numeric_policy.py` | Select reductions from one model policy and the parent extent. Retain that extent across microbatches and replay compaction; keep valid dispatch rows separate. |
 | `v41_shutdown.py` | Retire the AsyncLLM reader and identify workers that must drain peers before native shutdown. |
 | `mrv2_ubatching.py`, `v41_state.py` | Ask an eligible model state for its runner. Preserve the generic runner when the state has no hook. |
 | `v41_ubatch.py`, `v41_microbatch.py`, `v41_threads.py` | Prepare the parent once, verify contiguous row coverage and retain lookup events. Each child owns its writable attention and replay state. |
@@ -80,11 +80,13 @@ neither KV handoff nor the correctness of the generated tokens.
 1. The parent prepares positions, lookup results and completion events. The
    two child token slices cover the padded extent exactly once. Overlapping
    requests may span both slices. Writable sparse-attention state stays local.
-2. The runner supplies `afd_parent_rows` to both forward contexts. On the
-   eligible Flash BF16 path the gate and mHC use 128-row tiles for parent
-   batches of 9 through 2048 rows. A short tail follows its parent. Trim
-   padded outputs before dispatch. Small decode and larger batches retain
-   the existing projection path.
+2. The runner supplies `afd_parent_rows` to both forward contexts. The
+   shared-Engram V4.1 runner uses the unsplit (and, under PCP, global) padded
+   batch extent. The generic private-Engram runner validates contiguous token
+   slices and recovers the same extent from their coverage. On the eligible
+   Flash BF16 path the gate and mHC use 128-row tiles for parent batches of
+   9 through 2048 rows. A short or padded tail follows its parent. Small
+   decode and larger batches retain the existing projection path.
 3. The connector binds `DispatchLimits` after startup. A stage index is a
    logical identifier. A physical window is a registered buffer. The number
    of outstanding calls is bounded by `max_inflight <= window_count`.
@@ -105,6 +107,47 @@ Logical microbatch count, physical window count and in-flight transaction
 limit are separate admission quantities: generic non-V4.1 PA does not inherit
 CAM V2 DA's configured window range; V4.1 mixed PA/DA uses two logical
 microbatches while its PA source still owns one physical window.
+
+### Row extents and numeric policy
+
+Four row quantities describe different execution boundaries:
+
+| Quantity | Meaning | Consumer |
+| --- | --- | --- |
+| `afd_parent_rows` | The unsplit, padded parent width. Under PCP it is the global batch width. | Gate and mHC reduction policy. It is inherited unchanged through nested Replay. |
+| `afd_valid_rows` | The current stage's real token rows, excluding padding. Compact Replay replaces it with the rows retained after compaction. | Dispatch and CAM payload length. |
+| Padding rows | The padded execution width minus the actual rows of that stage. They are excluded from `afd_valid_rows`. | They remain part of the parent width used by the model policy. |
+| Replay rows | The retained rows after the Replay suffix selection and gather. | The nested execution and dispatch after compaction. |
+
+The shared-Engram V4.1 runner publishes the parent width to both children.
+The generic private-Engram runner recovers the same width from the complete,
+contiguous coverage of native token slices and rejects an empty stage list,
+gaps, overlaps or a non-unit step. It publishes only the parent extent: its
+model-specific metadata owns the actual dispatch rows, so the generic layer
+does not manufacture an `afd_valid_rows` value. Nested Replay inherits the
+outer parent extent before applying compaction. Forking a child context never
+changes its sibling or the outer context.
+
+`supports_stable_v41_routing` describes model capability: eager execution,
+no speculative decoding, TP1 and a BF16 gate. It does not inspect transport
+or attention topology. `uses_stable_v41_routing` preserves the deployment
+scope with existing device evidence: V4.1 attention, asynchronous DP,
+attention-side gating, CAM V2, BF16 dispatch and the mixed topology (or its
+default). Moving parent extents does not widen that enablement scope.
+
+One frozen `V41NumericPolicy` is derived from each gate and shared by Gate
+projection, mHC preprocessing and fused TopK. The fused router produces
+both IDs and weights; the slow path stays paired for both outputs. Fixed
+128-row tiling applies when child rows are in `1..2048` and the parent
+extent is in `9..2048`; parent batches up to 8 or above 2048 keep the native
+projection. PCP greater than one retains fused routing eligibility where the
+rollout scope allows it, but disables fixed tiling.
+
+The CPU contracts cover the 8/9, 127/128/129 and 2048/2049 boundaries,
+unequal child widths, an empty tail, padded parents, nested Compact Replay,
+DBO on and off across Shared Replay, and runner selection for both Shared
+and Private Engram. The NPU Gate/mHC/router checks use the same policy object;
+they qualify device numerics independently from these propagation contracts.
 
 ### Startup and shutdown failure handling
 
@@ -153,10 +196,10 @@ Shared table rollback removes the module buffer only if it still references
 the registration being retired. Initialization can fail on a peer after
 local publication. A later cleanup retry must preserve a replacement table.
 
-The parent row count controls reduction tiling even if replay compacts
-4096 rows to 128 or 256 to 4. Dispatch continues to use the compact valid
-row count. A single fresh 128-token request at a window of 128 does not
-meet the strict greater-than condition for this compaction.
+Even when Replay compacts 4096 rows to 128 or 256 to 4, the parent row count
+still controls reduction tiling and dispatch uses the compact valid count.
+A single fresh 128-token request at a window of 128 does not meet the strict
+greater-than condition for this compaction.
 
 ## Related changes and overlap
 

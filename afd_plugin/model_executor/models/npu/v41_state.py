@@ -25,6 +25,8 @@ from vllm_ascend.models.deepseek_v41.decoder_replay_state import (
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
+from afd_plugin.compat.npu.forward_context import inherit_afd_parent_rows
+
 if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
 
@@ -36,6 +38,7 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
     # use the scheduler step's suffix, even if one contains only its prefix.
     parent_starts = None
     global_kept = None
+    _input_rows = 0
 
     def stage_replay_starts(self, batch):
         """Absolute suffix start per request slot, shared by both microbatches."""
@@ -106,8 +109,10 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
             # Compaction changes the valid dispatch extent, not the batch
             # that selected the gate and mHC reduction shape. DBO stages
             # share their unsplit parent; a single batch owns its input.
-            inner.additional_kwargs["afd_parent_rows"] = outer.additional_kwargs.get(
-                "afd_parent_rows", self._input_rows
+            inherit_afd_parent_rows(
+                outer,
+                inner,
+                default_rows=self._input_rows,
             )
             inner.additional_kwargs["afd_valid_rows"] = self.num_actual_tokens
             inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
@@ -153,10 +158,17 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
         if self.slots is None:
             self._initialize(inputs)
+        # Parent extent is the unsplit padded batch, before PCP or Replay
+        # compaction. afd_valid_rows remains independent below.
+        parent_batch = (
+            inputs.batch
+            if inputs.pcp_context is None
+            else inputs.pcp_context.global_batch
+        )
+        self._input_rows = parent_batch.num_tokens_after_padding
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
         # ### PATCH START: independent AFD replay batch
-        self._input_rows = inputs.batch.num_tokens_after_padding
         plan = self._build_replay_plan(inputs)
         self.num_actual_tokens = (
             0 if inputs.batch.is_dummy else int(plan.kept_lens.sum())

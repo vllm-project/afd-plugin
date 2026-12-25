@@ -29,6 +29,7 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
 
+from afd_plugin.compat.npu.forward_context import get_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import (
     uses_v41_local_replay,
     v41_single_batch_config,
@@ -52,34 +53,16 @@ from afd_plugin.model_executor.models._weight_utils import (
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
+from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
+    SHORT_PREFILL_TILE,
+    V41NumericPolicy,
+)
 
 _SELECT_TOPK_GROUP = 1
 _SQRT_SOFTPLUS = 2
 # On arch35, row-dependent K reductions in a short V4.1 Flash prefill
 # can change a close top-k or EOS choice. Keep the native decode and
 # large GEMM paths. The device tests cover the intermediate row sizes.
-_FLASH_GATE_SHAPE = (384, 5120)
-_SHORT_PREFILL_TILE = 128
-_SHORT_PREFILL_MAX_ROWS = 2048
-_SMALL_DECODE_ROWS = 8
-
-
-def uses_stable_v41_routing(config: VllmConfig, gate_dtype: torch.dtype) -> bool:
-    """V4.1 eager routing eligibility is independent of the FFN transport."""
-    return (
-        config.model_config.enforce_eager
-        and config.speculative_config is None
-        and config.parallel_config.tensor_parallel_size == 1
-        and gate_dtype == torch.bfloat16
-    )
-
-
-def _tile_short_prefill(rows: int) -> bool:
-    if not 0 < rows <= _SHORT_PREFILL_MAX_ROWS:
-        return False
-    # Use one policy for both DBO children and the same unsplit prefill.
-    parent_rows = get_forward_context().additional_kwargs.get("afd_parent_rows", rows)
-    return _SMALL_DECODE_ROWS < parent_rows <= _SHORT_PREFILL_MAX_ROWS
 
 
 def _checkpoint_weight_roles(name: str) -> frozenset[str]:
@@ -126,18 +109,15 @@ class AFDDeepseekV41MoE(nn.Module):
             else None
         )
         uses_hash = not is_draft_layer and layer_idx < config.num_hash_layers
-        self.use_fused_router = (
-            self.gate.bias_vl is not None
-            and config.norm_topk_prob
-            and uses_stable_v41_routing(vllm_config, self.gate.weight.dtype)
-            and get_current_hardware_profile().supports(
+        self.numeric_policy = V41NumericPolicy.from_gate(
+            vllm_config,
+            gate_dtype=self.gate.weight.dtype,
+            gate_shape=tuple(self.gate.weight.shape),
+            has_vision_bias=self.gate.bias_vl is not None,
+            norm_topk_prob=config.norm_topk_prob,
+            hardware_supports_fused_router=get_current_hardware_profile().supports(
                 HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
-            )
-        )
-        self.use_fixed_prefill_tiles = (
-            self.use_fused_router
-            and vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and self.gate.weight.shape == _FLASH_GATE_SHAPE
+            ),
         )
         self.gate.tid2eid = (
             nn.Parameter(
@@ -188,23 +168,28 @@ class AFDDeepseekV41MoE(nn.Module):
         if (
             hidden_states.device.type != "npu"
             or hidden_states.dtype != torch.bfloat16
-            or not self.use_fixed_prefill_tiles
-            or not _tile_short_prefill(rows)
+            or not self.numeric_policy.may_tile_short_prefill(rows)
         ):
+            return self.gate(hidden_states)
+        parent_rows = get_afd_parent_rows(
+            get_forward_context(),
+            default_rows=rows,
+        )
+        if not self.numeric_policy.tiles_short_prefill(rows, parent_rows):
             return self.gate(hidden_states)
 
         # AscendGateLinear (7dcdb690) uses a bias-free BF16 GEMM with FP32
         # output. The right operand's stride also controls K reduction.
         # Materialize it once per short prefill, leaving the weight intact.
         weight = self.gate.weight.t().contiguous()
-        extra = -rows % _SHORT_PREFILL_TILE
+        extra = -rows % SHORT_PREFILL_TILE
         if extra:
             hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, extra))
-        if rows <= _SHORT_PREFILL_TILE:
+        if rows <= SHORT_PREFILL_TILE:
             return torch.mm(hidden_states, weight, out_dtype=torch.float32)[:rows]
         logits = [
             torch.mm(part, weight, out_dtype=torch.float32)
-            for part in hidden_states.split(_SHORT_PREFILL_TILE)
+            for part in hidden_states.split(SHORT_PREFILL_TILE)
         ]
         return torch.cat(logits)[:rows]
 
@@ -234,7 +219,7 @@ class AFDDeepseekV41MoE(nn.Module):
         sentinel = getattr(
             self.config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID
         )
-        if logits.device.type == "npu" and self.use_fused_router:
+        if logits.device.type == "npu" and self.numeric_policy.fused_router:
             # Match AscendFusedTopKRouter at 7dcdb690. AFD already owns local
             # IDs, so skip the native router's DP gather. The fused op maps
             # padding (-1) to zero and incorporates the routed scale once.
@@ -408,14 +393,21 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     # Signature matches upstream.
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
         # ### PATCH START: align short prefill HC reductions.
-        if self.mlp.use_fixed_prefill_tiles and _tile_short_prefill(x.shape[0]):
+        rows = x.shape[0]
+        if not self.mlp.numeric_policy.may_tile_short_prefill(rows):
+            return super().hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
+        parent_rows = get_afd_parent_rows(
+            get_forward_context(),
+            default_rows=rows,
+        )
+        if self.mlp.numeric_policy.tiles_short_prefill(rows, parent_rows):
             chunks = []
-            for start in range(0, x.shape[0], _SHORT_PREFILL_TILE):
-                stop = start + _SHORT_PREFILL_TILE
+            for start in range(0, x.shape[0], SHORT_PREFILL_TILE):
+                stop = start + SHORT_PREFILL_TILE
                 part = x[start:stop]
                 mix = None if pre_mix is None else pre_mix[start:stop]
                 rows = part.shape[0]
-                extra = _SHORT_PREFILL_TILE - rows
+                extra = SHORT_PREFILL_TILE - rows
                 if extra:
                     part = nn.functional.pad(part, (0, 0, 0, 0, 0, extra))
                     if mix is not None:

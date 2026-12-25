@@ -14,6 +14,7 @@ import torch  # noqa: E402
 
 pytest.importorskip("vllm")
 
+from afd_plugin.compat.npu.forward_context import get_afd_parent_rows  # noqa: E402
 from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram_dbo  # noqa: E402
 from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     expert_weight_bundle,
@@ -25,6 +26,11 @@ from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     FFN_ROLE,
     filter_role_weights,
     layer_weight_path,
+)
+from afd_plugin.model_executor.models.npu.v41_numeric_policy import (  # noqa: E402
+    SHORT_PREFILL_TILE,
+    V41NumericPolicy,
+    supports_stable_v41_routing,
 )
 from tests.unit.fakes.async_ffn import load_host_module  # noqa: E402
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
@@ -154,6 +160,9 @@ def adapter():
         ATTENTION_ROLE=ATTENTION_ROLE,
         FFN_ROLE=FFN_ROLE,
         BOTH_ROLES=BOTH_ROLES,
+        get_afd_parent_rows=get_afd_parent_rows,
+        SHORT_PREFILL_TILE=SHORT_PREFILL_TILE,
+        V41NumericPolicy=V41NumericPolicy,
     )
     tree = ast.Module(
         body=[
@@ -171,7 +180,7 @@ def adapter():
 @pytest.mark.parametrize(
     "version, topology", [("v1", None), ("v2", "pa"), ("v2", "mixed")]
 )
-def test_eager_routing_is_independent_of_transport(adapter, version, topology):
+def test_eager_routing_is_independent_of_transport(version, topology):
     config = npu_v41_dbo_config()
     extra = config.additional_config["afd"]["connector_extra_config"]
     extra["cam_version"] = version
@@ -179,10 +188,10 @@ def test_eager_routing_is_independent_of_transport(adapter, version, topology):
         extra["attention_topology"] = topology
     for dbo in (True, False):
         config.parallel_config.enable_dbo = dbo
-        assert adapter.uses_stable_v41_routing(config, torch.bfloat16)
-        assert not adapter.uses_stable_v41_routing(config, torch.float16)
+        assert supports_stable_v41_routing(config, torch.bfloat16)
+        assert not supports_stable_v41_routing(config, torch.float16)
     config.speculative_config = SimpleNamespace(method="dspark")
-    assert not adapter.uses_stable_v41_routing(config, torch.bfloat16)
+    assert not supports_stable_v41_routing(config, torch.bfloat16)
 
 
 @pytest.mark.parametrize("prefix", ["", "model.", "language_model.model."])

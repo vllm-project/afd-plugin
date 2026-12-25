@@ -208,6 +208,9 @@ def v41_routing_case(v41_runtime, monkeypatch):
     from vllm_ascend.ops.fused_moe.router import fused_topk_router as native
 
     from afd_plugin.model_executor.models.npu.deepseek_v41 import AFDDeepseekV41MoE
+    from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
+        V41NumericPolicy,
+    )
 
     monkeypatch.setattr(
         native,
@@ -234,7 +237,10 @@ def v41_routing_case(v41_runtime, monkeypatch):
     moe.gate.bias_vl = torch.randn(experts, generator=generator).npu()
     moe.gate.e_score_correction_bias = torch.randn(experts, generator=generator).npu()
     moe.gate.tid2eid = None
-    moe.use_fused_router = True
+    moe.numeric_policy = V41NumericPolicy(
+        fused_router=True,
+        fixed_prefill_tiles=True,
+    )
     logits = torch.randn(128, experts, generator=generator).npu()
     return moe, logits
 
@@ -274,6 +280,10 @@ def v41_projection_case(v41_routing_case, v41_runtime, monkeypatch):
     from vllm_ascend import ascend_config
     from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
 
+    from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
+        V41NumericPolicy,
+    )
+
     moe, _ = v41_routing_case
     hidden, experts = 5120, moe.config.n_routed_experts
     generator = torch.Generator().manual_seed(418)
@@ -302,7 +312,10 @@ def v41_projection_case(v41_routing_case, v41_runtime, monkeypatch):
             gate.tid2eid = None
             gate.e_score_correction_bias = moe.gate.e_score_correction_bias
             moe.gate = gate
-            moe.use_fixed_prefill_tiles = True
+            moe.numeric_policy = V41NumericPolicy(
+                fused_router=True,
+                fixed_prefill_tiles=True,
+            )
             yield moe, checkpoint
         finally:
             ascend_config.clear_ascend_config()
@@ -361,6 +374,9 @@ def v41_hc_case(v41_runtime):
     from afd_plugin.model_executor.models.npu.deepseek_v41 import (
         AFDDeepseekV41DecoderLayer,
     )
+    from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
+        V41NumericPolicy,
+    )
 
     layer = AFDDeepseekV41DecoderLayer.__new__(AFDDeepseekV41DecoderLayer)
     torch.nn.Module.__init__(layer)
@@ -368,7 +384,12 @@ def v41_hc_case(v41_runtime):
     layer.hc_sinkhorn_iters = 20
     layer.hc_eps = 1e-6
     layer.norm_eps = 1e-20
-    layer.mlp = SimpleNamespace(use_fixed_prefill_tiles=True)
+    layer.mlp = SimpleNamespace(
+        numeric_policy=V41NumericPolicy(
+            fused_router=True,
+            fixed_prefill_tiles=True,
+        )
+    )
     hidden = 5120
     mix = (layer.hc_mult + 2) * layer.hc_mult
     generator = torch.Generator().manual_seed(697)

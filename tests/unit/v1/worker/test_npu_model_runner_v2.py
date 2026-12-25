@@ -30,6 +30,7 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner  # noqa: E402
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
 from afd_plugin.v1.worker.npu import ubatch_runner as npu_ubatch  # noqa: E402
+from afd_plugin.v1.worker.npu.ubatch_runner import _parent_rows_from_slices  # noqa: E402
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 Runner = npu_v2.AFDNPUAttentionModelRunnerV2
@@ -723,7 +724,10 @@ def test_stage_prepare_uses_independent_builders_and_detaches_cache(
 def test_native_child_contexts_preserve_dp_and_own_ascend_kwargs(monkeypatch):
     runner = object.__new__(npu_ubatch.NPUUBatchRunner)
     runner.vllm_config = SimpleNamespace(additional_config={})
-    slices = [SimpleNamespace(num_tokens=4), SimpleNamespace(num_tokens=4)]
+    slices = [
+        SimpleNamespace(num_tokens=4, token_slice=slice(0, 4)),
+        SimpleNamespace(num_tokens=4, token_slice=slice(4, 8)),
+    ]
     dp = [object(), object()]
     contexts = [
         SimpleNamespace(attn_metadata={"stage": i}, dp_metadata=dp[i]) for i in range(2)
@@ -754,8 +758,85 @@ def test_native_child_contexts_preserve_dp_and_own_ascend_kwargs(monkeypatch):
     assert contexts[1].additional_kwargs["num_tokens"] == 4
     assert contexts[1].additional_kwargs["dbo_enabled"]
     assert [ctx.additional_kwargs["ubatch_idx"] for ctx in contexts] == [0, 1]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [8, 8]
     contexts[1].additional_kwargs["mc2_mask"].zero_()
     assert contexts[0].additional_kwargs["mc2_mask"].all()
+
+
+@pytest.mark.parametrize(
+    "actual,padded",
+    [
+        (8, 8),
+        (9, 9),
+        (127, 128),
+        (128, 128),
+        (129, 129),
+        (5, 10),
+        (2048, 2048),
+        (2049, 2049),
+    ],
+)
+def test_native_child_contexts_publish_the_unsplit_padded_parent_rows(
+    monkeypatch, actual, padded
+):
+    batch = _ascend_batch(actual, padded)
+    slices = ubatch_utils.create_ubatch_slices(batch, 2)
+    contexts = [
+        SimpleNamespace(attn_metadata={"stage": stage_idx}, dp_metadata=object())
+        for stage_idx in range(2)
+    ]
+    runner = object.__new__(npu_ubatch.NPUUBatchRunner)
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    monkeypatch.setattr(
+        ubatch_utils.UBatchRunner,
+        "_make_forward_contexts",
+        lambda *args: contexts,
+    )
+    monkeypatch.setattr(
+        npu_ubatch.current_platform,
+        "set_additional_forward_context",
+        lambda *args, **kwargs: {"num_tokens": kwargs["num_tokens"]},
+    )
+
+    returned = runner._make_forward_contexts(slices, [], [], [])
+
+    assert returned == contexts
+    assert [ctx.additional_kwargs["num_tokens"] for ctx in contexts] == [
+        stage.num_tokens for stage in slices
+    ]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [
+        padded,
+        padded,
+    ]
+
+
+@pytest.mark.parametrize(
+    "spans,expected",
+    [
+        ([slice(0, 4), slice(4, 8)], 8),
+        ([slice(0, 7), slice(7, 9)], 9),
+        ([slice(0, 8), slice(8, 8)], 8),
+    ],
+)
+def test_generic_children_recover_the_padded_parent_extent(spans, expected):
+    stages = [SimpleNamespace(token_slice=span) for span in spans]
+    assert _parent_rows_from_slices(stages) == expected
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [],
+        [slice(1, 4)],
+        [slice(0, 4), slice(5, 8)],
+        [slice(0, 4), slice(3, 8)],
+        [slice(0, 8, 2)],
+    ],
+)
+def test_generic_children_reject_incomplete_or_ambiguous_parent_coverage(spans):
+    stages = [SimpleNamespace(token_slice=span) for span in spans]
+    with pytest.raises(ValueError, match="contiguous|at least one"):
+        _parent_rows_from_slices(stages)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
@@ -918,10 +999,17 @@ def test_async_native_context_creation_without_sp(monkeypatch, dp_size):
     )
     native_metadata = ubatch_utils.DPMetadata
     contexts = runner._make_forward_contexts(
-        [SimpleNamespace(num_tokens=3)] * 2, [None, None], [{}, {}], [None, None]
+        [
+            SimpleNamespace(num_tokens=3, token_slice=slice(0, 3)),
+            SimpleNamespace(num_tokens=3, token_slice=slice(3, 6)),
+        ],
+        [None, None],
+        [{}, {}],
+        [None, None],
     )
     assert all(ctx.dp_metadata is None for ctx in contexts)
     assert [ctx.additional_kwargs["ubatch_idx"] for ctx in contexts] == [0, 1]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [6, 6]
     assert ubatch_utils.DPMetadata is native_metadata
 
 

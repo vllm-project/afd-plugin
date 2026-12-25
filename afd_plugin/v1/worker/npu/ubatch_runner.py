@@ -33,6 +33,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
+from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_child_dp_metadata,
@@ -52,6 +53,19 @@ from afd_plugin.v1.worker.npu.mla_graph import (
     use_ubatch_graph_registration,
     use_ubatch_replay_metadata,
 )
+
+
+def _parent_rows_from_slices(ubatch_slices: UBatchSlices) -> int:
+    """Recover the unsplit padded extent from native's contiguous partition."""
+    cursor = 0
+    for stage in ubatch_slices:
+        span = stage.token_slice
+        if span.step not in (None, 1) or span.start != cursor or span.stop < span.start:
+            raise ValueError("Microbatch token slices must cover one contiguous batch")
+        cursor = span.stop
+    if not ubatch_slices:
+        raise ValueError("Microbatch preparation requires at least one stage")
+    return cursor
 
 
 class NPUUBatchRunner(UBatchRunner):
@@ -365,6 +379,7 @@ class NPUUBatchRunner(UBatchRunner):
             for ctx, graphs in zip(contexts, self._decode_stages, strict=True):
                 if graphs.metadata is not None and ctx.attn_metadata is graphs.metadata:
                     ctx.additional_kwargs["afd_v41_decode_stage"] = graphs
+        set_afd_parent_rows(contexts, _parent_rows_from_slices(ubatch_slices))
         return contexts
 
     def _begin_ubatch_execution(

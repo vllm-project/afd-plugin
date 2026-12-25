@@ -25,6 +25,7 @@ from vllm_ascend.worker.v2.attn_utils import (
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
+from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
 from afd_plugin.model_executor.models.npu.v41_microbatch import (
     engram_stage_views,
@@ -156,6 +157,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         pcp = parent.pcp_manager
         has_layout = pcp is not None and not input_batch.is_dummy
         global_batch = pcp.global_batch if has_layout else input_batch
+        parent_rows = global_batch.num_tokens_after_padding
         slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
@@ -244,8 +246,6 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             zip(contexts, local_batches, self.stages, strict=True)
         ):
             ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
-            if pcp is None:
-                ctx.additional_kwargs["afd_parent_rows"] = offset
             ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
             replay = stage.decoder_replay_state
             if replay is not None and replay.empty_tail:
@@ -253,6 +253,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
                     _empty_replay, model, replay.layers
                 )
+        # PCP changes each child's local execution width. Gate and mHC still
+        # consult the unsplit parent extent; PCP>1 remains disabled by policy.
+        set_afd_parent_rows(contexts, parent_rows)
 
         self.local_batches = local_batches
         self.sampling_restore = None
