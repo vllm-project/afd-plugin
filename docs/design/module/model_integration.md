@@ -647,22 +647,31 @@ and replaces the FFN slot (`block_sparse_moe` or `mlp`) with a parameter-free
 `MiniMaxM3MLP` and serves it through `compute_ffn_output()`; native forward,
 attention backends, quantization, and parameter mapping stay upstream-owned.
 
-Checkpoint weights are filtered once by layer-stage path before the native
-loader runs: `self_attn` and the two layer norms load on Attention,
-`block_sparse_moe` and `mlp` load on FFN, shared non-layer paths load on both
-roles, and vision-tower, projector, and MTP paths are dropped. An unclassified
-layer path raises instead of silently loading on both roles. On the Attention
-role the adapter overrides `_set_moe_parameters()` because the role builds no
-local MoE.
+Both wrappers filter the checkpoint iterator before calling the native loader.
+The shared `_weight_utils` path parser handles text and `language_model.`
+prefixes. Non-layer vocabulary/finalization weights load only on Attention;
+attention and decoder norms load on Attention, dense/MoE weights on FFN.
+Vision and MTP paths are dropped; unknown decoder stages fail explicitly.
+The VL alias requires `--language-model-only`. Attention retains native
+tower staging; FFN replaces the vision tower with `PPMissingLayer` rather
+than constructing vision parameters. The native text-only forward and FFN
+compute hook consume the language model, not the tower.
 
-The multimodal checkpoint is text-only in AFD: the VL wrapper keeps the native
-vision tower construction for pipeline bookkeeping but requires
-`--language-model-only`, and the LM class is swapped for the AFD causal-LM
-wrapper. This path requires Ascend NPU, synchronous `CAMP2pAFDConnector`,
-`compute_gate_on_attention=false`, and pipeline-parallel size 1. It rejects
-sequence-parallel MoE, EPLB, speculative decoding, and LoRA during
-construction. Native graph/DBO execution and hardware accuracy are not yet
-validated.
+The admitted path is synchronous CAMP2P with FFN-side routing and mode 0.
+DBO/ubatching, sequence-parallel MoE, EPLB, PP, speculative decoding and
+LoRA are rejected. DBO/ubatching rejection occurs at Worker admission and
+again in both model wrappers before allocation.
+Async CAM/Mega are outside this adapter's qualification.
+
+Host tests in
+[`test_minimax_m3.py`](../../../tests/unit/model_executor/models/npu/test_minimax_m3.py)
+execute the real AFD constructors, loading and shared proxy with isolated
+native/transport dependencies; they require neither vLLM nor vLLM-Ascend.
+The [NPU E2E cases](../../../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
+cover four- and eight-device launches, GSM8K, graph replay and strict cleanup.
+They are manual/periodic cases; adding them does not qualify hardware or
+replace the existing four-device PR gate. Recorded A5 evidence and limits
+are owned by [support](../../support.md).
 
 ## Forward-context contract
 

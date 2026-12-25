@@ -302,6 +302,46 @@ the unset step for cases that evaluate GSM8K. Plan the reservation and
 increase the guard timeout for that workload. Full GSM8K alone allows
 up to eight hours per evaluation.
 
+## MiniMax-M3 NPU cases (manual/periodic)
+
+`tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py` uses the common managed
+Case lifecycle and strict cleanup. The native control is stopped and reaped
+before a subsequent AFD case starts; a leftover listener fails preflight.
+
+| Scenario | Layout | Devices |
+| --- | --- | ---: |
+| `baseline-minimax-m3-eager-4` | Native DP4/TP1/EP | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-2a2f` | Attention DP2/TP1, FFN DP2/TP1 | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-4a4f` | Attention DP4/TP1, FFN DP4/TP1 | 8 |
+
+Select a local MiniMax-M3 text or VL checkpoint that fits the layout; the
+case adds `--language-model-only` only for the VL architecture. The default
+evaluation is GSM8K-100 at accuracy >= 0.90, four concurrent requests and
+2048 output tokens. Graph cases require replay evidence from both roles.
+DBO is disabled, the gate stays on FFN and transport mode is 0.
+KV cache uses the native `auto` default; the cases do not force FP8 KV.
+The retained manual TP2 diagnostic commands use different placement, budgets
+and ports, as detailed in the
+[configuration comparison](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md#01-当前-e2e-与保留的-tp2-诊断命令).
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3
+export AFD_NPU_E2E_MODEL=/path/to/MiniMax-M3.1-Flash
+python -m pytest -q -s \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[baseline-minimax-m3-eager-4]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-eager-2a2f]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-graph-2a2f]"
+```
+
+For 4A4F select eight devices and the corresponding node IDs. A capacity
+failure on four devices is a failed prerequisite, not permission to relabel
+an eight-device run as the four-device case. These NPU cases remain outside
+the current four-device CUDA PR gate; actual NPU execution is required before
+claiming qualification. Historical manual results are in
+[support](../../docs/support.md#validation-limits); optional token-parity
+steps and the native-to-AFD process handoff are in the
+[MiniMax runbook](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md).
+
 ## DSV4 Flash CUDA qualification
 
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py` qualifies DeepSeek-V4-Flash on

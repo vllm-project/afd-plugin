@@ -28,7 +28,19 @@ def fail_if_unsupported_npu_afd_features(
 ) -> None:
     """Check additional NPU features after common Worker deployment admission."""
 
+    # Registrations are initialized after compat.npu is imported.
+    from afd_plugin import _MINIMAX_MODEL_REGISTRATIONS
+
     afd_config = afd_config or parse_afd_config(vllm_config)
+    architectures = (
+        getattr(vllm_config.model_config.hf_config, "architectures", ()) or ()
+    )
+    parallel_config = vllm_config.parallel_config
+    if any(
+        architecture.removeprefix("AFD") in _MINIMAX_MODEL_REGISTRATIONS
+        for architecture in architectures
+    ) and (parallel_config.enable_dbo or parallel_config.use_ubatching):
+        raise RuntimeError("AFD MiniMax-M3 does not support DBO or ubatching")
     is_dsv4 = _is_dsv4_target(vllm_config)
     if afd_config.connector == AFD_ASYNC_CONNECTOR and _is_dsv41_target(vllm_config):
         raise RuntimeError(
