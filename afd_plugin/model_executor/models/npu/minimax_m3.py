@@ -17,7 +17,7 @@ checkpoints run through ``--language-model-only``; the vision tower is staged
 by vLLM and receives no AFD weights.
 """
 
-from collections.abc import Iterable, Iterator, MutableSequence, Sequence
+from collections.abc import Iterable, MutableSequence, Sequence
 from typing import Any
 
 import torch
@@ -27,7 +27,11 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.platforms import current_platform
 
 from afd_plugin.config import AFDConfig, parse_afd_config
-from afd_plugin.model_executor.models.deepseek_v2 import RemoteFFNProxy
+from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy
+from afd_plugin.model_executor.models._weight_utils import (
+    filter_role_weights,
+    layer_weight_path,
+)
 from afd_plugin.model_executor.models.model_utils import AFDCausalLMHooks
 
 try:
@@ -42,27 +46,12 @@ _ATTENTION_ROLE = "attention"
 _FFN_ROLE = "ffn"
 _ATTENTION_ROLES = frozenset((_ATTENTION_ROLE,))
 _FFN_ROLES = frozenset((_FFN_ROLE,))
-_BOTH_ROLES = frozenset((_ATTENTION_ROLE, _FFN_ROLE))
 _NO_ROLES: frozenset[str] = frozenset()
 # Vision parameters are staged by the native multimodal wrapper on both roles
 # but never executed by the text-only AFD path.
 _MULTIMODAL_NAME_PARTS = frozenset(
     ("vision_tower", "multi_modal_projector", "patch_merge_mlp"),
 )
-
-
-def _weight_layer_path(name: str) -> tuple[int, str, tuple[str, ...]] | None:
-    """Return ``(layer index, stage, remainder)`` for a native decoder path."""
-    parts = name.split(".")
-    for marker_idx, part in enumerate(parts[:-2]):
-        if part != "layers":
-            continue
-        try:
-            layer_idx = int(parts[marker_idx + 1])
-        except ValueError:
-            continue
-        return layer_idx, parts[marker_idx + 2], tuple(parts[marker_idx + 3 :])
-    return None
 
 
 def _checkpoint_weight_roles(name: str) -> frozenset[str]:
@@ -76,9 +65,11 @@ def _checkpoint_weight_roles(name: str) -> frozenset[str]:
     if "mtp" in parts:
         return _NO_ROLES
 
-    layer_path = _weight_layer_path(name)
+    layer_path = layer_weight_path(name)
     if layer_path is None:
-        return _BOTH_ROLES
+        # Only Attention embeds tokens, finalizes hidden states and samples.
+        # FFN eager/warmup/graph all enter the per-layer compute hook instead.
+        return _ATTENTION_ROLES
 
     _layer_idx, stage, _remainder = layer_path
     if stage in ("self_attn", "input_layernorm", "post_attention_layernorm"):
@@ -86,17 +77,6 @@ def _checkpoint_weight_roles(name: str) -> frozenset[str]:
     if stage in ("block_sparse_moe", "mlp"):
         return _FFN_ROLES
     raise RuntimeError(f"unclassified MiniMax-M3 checkpoint weight: {name}")
-
-
-def _iter_role_weights(
-    weights: Iterable[tuple[str, torch.Tensor]],
-    *,
-    role: str,
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Consume a checkpoint iterator once and retain this role's paths."""
-    for name, loaded_weight in weights:
-        if role in _checkpoint_weight_roles(name):
-            yield name, loaded_weight
 
 
 def _validate_supported_config(
@@ -313,7 +293,8 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
 
         self.vocab_size = text_config.vocab_size
         self.num_hidden_layers = text_config.num_hidden_layers
-        if native.get_pp_group().is_first_rank:
+        # ### PATCH START: vocabulary parameters belong to Attention only.
+        if self.afd_role == _ATTENTION_ROLE and native.get_pp_group().is_first_rank:
             self.embed_tokens = native.VocabParallelEmbedding(
                 text_config.vocab_size,
                 text_config.hidden_size,
@@ -322,6 +303,7 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
             )
         else:
             self.embed_tokens = native.PPMissingLayer()
+        # ### PATCH END: vocabulary parameters belong to Attention only.
 
         # ### PATCH START: role-aware decoder factory.
         self.start_layer, self.end_layer, self.layers = native.make_layers(
@@ -339,13 +321,15 @@ class AFDMiniMaxM3Model(native.MiniMaxM3Model):
         )
         # ### PATCH END: role-aware decoder factory.
 
-        if native.get_pp_group().is_last_rank:
+        # ### PATCH START: only Attention finalizes the model hidden states.
+        if self.afd_role == _ATTENTION_ROLE and native.get_pp_group().is_last_rank:
             self.norm = native.GemmaRMSNorm(
                 config.hidden_size,
                 eps=config.rms_norm_eps,
             )
         else:
             self.norm = native.PPMissingLayer()
+        # ### PATCH END: only Attention finalizes the model hidden states.
         self.make_empty_intermediate_tensors = (
             native.make_pp_empty_intermediate_tensors(
                 self,
@@ -413,7 +397,8 @@ class AFDMiniMaxM3SparseForCausalLM(
             prefix=native.maybe_prefix(prefix, "model"),
         )
         # ### PATCH END: inject the role-aware model.
-        if native.get_pp_group().is_last_rank:
+        # ### PATCH START: only Attention computes logits and samples.
+        if self.afd_role == _ATTENTION_ROLE and native.get_pp_group().is_last_rank:
             self.lm_head = native.ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
@@ -423,6 +408,7 @@ class AFDMiniMaxM3SparseForCausalLM(
             self.logits_processor = native.LogitsProcessor(config.vocab_size)
         else:
             self.lm_head = native.PPMissingLayer()
+        # ### PATCH END: only Attention computes logits and samples.
 
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -456,7 +442,9 @@ class AFDMiniMaxM3SparseForCausalLM(
     # Signature: matches upstream; no added parameters.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # ### PATCH START: filter the checkpoint stream by AFD execution role.
-        role_weights = _iter_role_weights(weights, role=self.afd_role)
+        role_weights = filter_role_weights(
+            weights, role=self.afd_role, classify=_checkpoint_weight_roles
+        )
         # ### PATCH END: filter the checkpoint stream by AFD execution role.
         return super().load_weights(role_weights)
 
@@ -570,7 +558,9 @@ class AFDMiniMaxM3SparseForConditionalGeneration(
     # Signature: matches upstream; no added parameters.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # ### PATCH START: load each checkpoint path only on its owning role.
-        role_weights = _iter_role_weights(weights, role=self.afd_role)
+        role_weights = filter_role_weights(
+            weights, role=self.afd_role, classify=_checkpoint_weight_roles
+        )
         # ### PATCH END: load each checkpoint path only on its owning role.
         return super().load_weights(role_weights)
 

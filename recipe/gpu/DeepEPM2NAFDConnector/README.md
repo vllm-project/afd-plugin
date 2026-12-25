@@ -14,28 +14,44 @@ lists only its defaults and model-specific notes.
 
 Recipe names encode their layout, DP/TP shape, and mode. DeepSeek-V2-Lite and
 Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
-`2a2f_eager_dp1tp2.sh`; Qwen3-235B-A22B-FP8 provides `2a2f` eager, graph and
-DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. Each model README lists its
-exact filenames and defaults.
+`2a2f_eager_dp1tp2.sh`. DeepSeek-V2-Lite also provides
+`2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
+the standalone FFN service. DeepSeek-V4-Flash and Gemma 4 26B-A4B (its text
+model) provide `2a2f_{eager,graph}_dp2tp1.sh`. Each model README lists its exact
+filenames and defaults.
 
 ```text
 .
 ├── deepseek_v2_lite/       # BF16 payload
-├── qwen3_30b_a3b/          # BF16 payload
-└── qwen3_235b_a22b_fp8/    # FP8 payload (fp8_block128_fp32)
+├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
+├── gemma4_26b_a4b/         # BF16 payload, text model
+└── qwen3_30b_a3b/          # BF16 payload
 ```
 
-Each script sets the model, its tuning and mode flags, and runs the shared
-[colocation launcher](../common/README.md), which documents the layout,
-every setting, and how to run a recipe directly or in a pod.
+Each `prefill_decode_colocation` script sets the model, its tuning and mode
+flags, and runs the shared [colocation launcher](../common/README.md), which
+documents the layout, every setting, and how to run a recipe directly or in a
+pod. The `prefill_decode_disaggregation` scripts run on the shared
+[disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
+see the
+[DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
+
+The recipes run the FFN on the
+[standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md) by
+default; `FFN_LAUNCH=worker` runs it as `vllm serve` instead. See
+[FFN launch](../common/README.md#ffn-launch).
 
 ## Prerequisites
 
-- SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
-  the model README for memory needs.
-- vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. DeepGEMM is the copy bundled in the vLLM wheel. See
+- SM90 or newer GPUs; recipes ending in `_nccl` use the NCCL transport
+  (`transport: nccl`) and run on SM80 or newer. The default `2A2F` layout
+  uses 4 GPUs on one host; see the model README for memory needs.
+- vLLM `v0.34.0` and the plugin installed in one environment, plus
+  afdEP-comm (the `afdep` extra) for every recipe except the `_nccl` ones.
+  Block-FP8 checkpoints use the DeepGEMM in the vLLM wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
+  With `transport: nixl_afd` in `connector_extra_config`, NIXL with AFD mode
+  replaces afdEP-comm (same section).
 - When afdEP-comm was built against the `nvidia-nccl` wheel, export its
   location before running a script:
 
@@ -44,12 +60,14 @@ every setting, and how to run a recipe directly or in a pod.
   export AFDEP_NCCL_ROOT=$NCCL LD_LIBRARY_PATH=$NCCL/lib:${LD_LIBRARY_PATH:-}
   ```
 
-- Free ports `6239` (AFD rendezvous), `18000` (Attention API) and `18001`
-  (FFN, serves no requests); across pods also `13345` (Attention DP RPC) and
-  `13355` (FFN DP RPC).
+- Free ports `6239` (AFD rendezvous), `6240` (the FFN service's `torchrun`
+  world), `18000` (Attention API) and `18001` up to `18000` plus the pod's FFN
+  GPUs (the FFN service ranks' management API, or the `vllm serve` FFN's API
+  on `18001`); across pods also `13345` (Attention DP RPC) and `13355`
+  (`vllm serve` FFN DP RPC).
 
-The scripts call `vllm serve` directly rather than through `uv run`, so they
-use the environment that holds afdEP-comm.
+The scripts call `vllm serve` and `torchrun` directly rather than through
+`uv run`, so they use the environment that holds afdEP-comm.
 
 ## Layout
 
@@ -74,7 +92,7 @@ bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a
 
 Send traffic to the Attention server on port `18000` once `attn.log` prints
 `Application startup complete`. The first start on a host compiles transport
-and DeepGEMM kernels, so it is slower than later starts. Raise
+and experts kernels, so it is slower than later starts. Raise
 `CUDAGRAPH_CAPTURE_SIZES` together with `--max-num-seqs`, so decode batches
 stay in a captured size. Across pods, pass the fabric's NCCL settings (for
 example `NCCL_IB_HCA`) through the environment; see
@@ -86,7 +104,11 @@ Kubernetes.
 The **`deploy-afd-k8s`** skill (`.agents/skills/deploy-afd-k8s/SKILL.md`)
 deploys a recipe as one pod per `LAYOUT` entry; see
 [Running in a pod](../common/README.md#running-in-a-pod). The image must
-contain afdEP-comm; the `vllm/vllm-openai` image already bundles DeepGEMM.
+contain afdEP-comm; the `vllm/vllm-openai` image already includes the
+experts kernels.
+
+`prefill_decode_disaggregation` recipes are out of scope for the skill; run
+those locally instead.
 
 ## Checking a deployment
 
@@ -131,15 +153,13 @@ the benchmark settings and running it against vanilla vLLM.
 - Both roles set `compute_gate_on_attention: true` and run with
   `--enable-expert-parallel` and `--enable-ep-weight-filter` (in each
   recipe's `SERVE_ARGS`), so each FFN rank reads only its own experts.
-- The FFN keeps vLLM's default `--moe-backend auto`, which the plugin pins to
-  `triton` so the expert weights stay in the layout the connector reads.
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The
   dispatch capacity is the larger of `--max-num-batched-tokens` and the
   largest capture size, so lowering `--max-num-batched-tokens` shrinks the
   transport buffers.
 - With DBO the connector uses two lanes; DBO must be on for both roles.
-- `expert_num_sms` and `num_sms` split SMs between the DeepGEMM experts and
-  the transport kernels; pass them with `M2N_EXTRA_CONFIG`. See
+- `expert_num_sms` and `num_sms` split SMs between vLLM's DeepGEMM experts
+  and the transport kernels; pass them with `M2N_EXTRA_CONFIG`. See
   [`connector_extra_config`](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config).
 - `FULL_DECODE_ONLY` is the only CUDA graph mode.

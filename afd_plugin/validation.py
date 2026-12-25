@@ -55,9 +55,30 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeForCausalLM",
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
+    "GlmMoeDsaForCausalLM",
+    "GlmMoeDsaRoutedExperts",
     "DeepseekV2RoutedExperts",
+    "Gemma4ForCausalLM",
+    "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
+    "DeepseekV4ForCausalLM",
 )
+# Routing models whose MoE block has no sequence-parallel split under AFD (AFD
+# pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
+# send all the tokens: Attention must run TP1. Values name the model in errors.
+ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "Gemma4ForCausalLM": "Gemma 4",
+    # The native DSA layer all-reduces the MoE output in the next layer's norm.
+    "GlmMoeDsaForCausalLM": "GLM-5.x",
+}
+# CUDA routing models with no P2P path and whose FFN runs only on the
+# standalone FFN service, not on the vllm serve FFN Worker. Values name the
+# model in errors.
+M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "GlmMoeDsaForCausalLM": "GLM-5.x",
+    "GlmMoeDsaRoutedExperts": "GLM-5.x",
+}
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -85,6 +106,15 @@ def cam_receive_capacity() -> int:
     return capacity
 
 
+def is_v41_mega_attention(config: VllmConfig, afd: AFDConfig | None) -> bool:
+    if afd is None or afd.connector != MEGA_CONNECTOR or afd.role != "attention":
+        return False
+    return (
+        getattr(config.model_config.hf_text_config, "model_type", None)
+        == "deepseek_v41"
+    )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (
@@ -102,10 +132,14 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         if afd_config.is_attention_server
         else afd_config.num_ffn_ranks
     )
-    distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    distributed = (
+        parallel.data_parallel_size
+        * parallel.tensor_parallel_size
+        * parallel.prefill_context_parallel_size
+    )
     if configured != distributed:
         raise RuntimeError(
-            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "
+            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP * PCP: "
             f"configured={configured}, distributed={distributed}",
         )
 
@@ -135,8 +169,14 @@ def validate_gpu_model_runner_v2_config(
     *,
     expected_role: str,
     device_type: str,
+    ffn_service: bool = False,
 ) -> AFDCUDAGraphPolicy:
     """Validate the shared GPU ModelRunnerV2 deployment constraints.
+
+    ``ffn_service`` names the caller on the FFN role: the standalone FFN
+    service passes True, ``AFDFFNWorker`` keeps the default. Both may run
+    under ``external_launcher`` (torchrun), so the executor cannot tell them
+    apart.
 
     For the Attention role these checks guard native ModelRunnerV2 execution.
     For the FFN role they validate only the paired deployment and the
@@ -156,6 +196,26 @@ def validate_gpu_model_runner_v2_config(
         )
 
     parallel = vllm_config.parallel_config
+    # Accept the native architecture and its role-local AFD alias.
+    architectures = vllm_config.model_config.hf_config.architectures
+    # The models check this too, but only after distributed init.
+    for architecture in architectures:
+        model = M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES.get(
+            architecture.removeprefix("AFD")
+        )
+        if model is None:
+            continue
+        if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
+            raise RuntimeError(
+                f"AFD {model} on CUDA supports only {DEEPEP_M2N_CONNECTORS}, "
+                f"got {afd_config.connector!r}"
+            )
+        if expected_role == "ffn" and not ffn_service:
+            raise RuntimeError(
+                f"AFD {model} runs the FFN on the standalone FFN service "
+                "(python -m afd_plugin.ffn_faas serve); the vllm serve FFN "
+                "Worker is not supported"
+            )
     # DeepEP M2N: Attention may run TP > 1, each TP rank dispatching its own
     # slice of the tokens. FFN experts are not TP-sharded; that and the other
     # deployment checks (expert placement, all2all backend, weight format) run
@@ -173,8 +233,6 @@ def validate_gpu_model_runner_v2_config(
             raise RuntimeError(
                 f"{afd_config.connector} requires compute_gate_on_attention=true"
             )
-        # Accept the native architecture and its role-local AFD alias.
-        architectures = vllm_config.model_config.hf_config.architectures
         if not any(
             architecture.removeprefix("AFD") in ATTENTION_ROUTING_MODEL_ARCHITECTURES
             for architecture in architectures
@@ -183,6 +241,16 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
+        # The models check this too, but only after distributed init.
+        for architecture in architectures:
+            model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
+            )
+            if model is not None and parallel.tensor_parallel_size != 1:
+                raise RuntimeError(
+                    f"AFD {model} with {afd_config.connector} requires "
+                    "tensor_parallel_size=1"
+                )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (
@@ -239,7 +307,13 @@ def validate_npu_model_runner_v2_config(
     # live in feature_validation and run from both workers before this point.
 
     parallel = vllm_config.parallel_config
-    validate_no_pp_or_cp(vllm_config)
+    if not is_v41_mega_attention(vllm_config, afd_config):
+        validate_no_pp_or_cp(vllm_config)
+    elif (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise RuntimeError("DeepSeek V4.1 Mega requires PP1 and DCP1")
     validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel

@@ -15,7 +15,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from afd_plugin.config_utils import coerce_extra_positive_int
-from afd_plugin.connectors.base import ConnectorExtraInfo
+from afd_plugin.connectors.base import (
+    DEFAULT_FFN_LOOP_JOIN_TIMEOUT_S,
+    ConnectorExtraInfo,
+)
 
 HEADER_MAGIC = 0x41464447
 HEADER_VERSION = 5
@@ -196,13 +199,28 @@ class GpuAsyncExtraInfo(ConnectorExtraInfo):
     ring_depth: int = 0
     ring_depth_pinned: bool = False
     recv_poll_timeout_ms: int = 50
+    reply_timeout_s: int = 120
+
+    def stop_timeout_s(self, afd_process_group_timeout_s: float) -> float:
+        # The current recv may finish one poll after a stop request. Only then
+        # does drain start its own deadline; leave time to propagate its error.
+        return (
+            self.recv_poll_timeout_ms / 1000
+            + afd_process_group_timeout_s
+            + DEFAULT_FFN_LOOP_JOIN_TIMEOUT_S
+        )
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> GpuAsyncExtraInfo:
         raw = {} if raw is None else raw
         if not isinstance(raw, Mapping):
             raise TypeError("Async GPU connector_extra_config must be a mapping")
-        allowed = {"attn_ranks_per_dp", "ring_depth", "recv_poll_timeout_ms"}
+        allowed = {
+            "attn_ranks_per_dp",
+            "ring_depth",
+            "recv_poll_timeout_ms",
+            "reply_timeout_s",
+        }
         unknown = sorted(str(key) for key in raw if key not in allowed)
         if unknown:
             raise ValueError(
@@ -218,6 +236,10 @@ class GpuAsyncExtraInfo(ConnectorExtraInfo):
                 field_name="ring_depth",
             ),
             ring_depth_pinned="ring_depth" in raw,
+            reply_timeout_s=coerce_extra_positive_int(
+                raw.get("reply_timeout_s", cls.reply_timeout_s),
+                field_name="reply_timeout_s",
+            ),
             recv_poll_timeout_ms=coerce_extra_positive_int(
                 raw.get("recv_poll_timeout_ms", 50),
                 field_name="recv_poll_timeout_ms",
@@ -228,6 +250,7 @@ class GpuAsyncExtraInfo(ConnectorExtraInfo):
         result = {
             "attn_ranks_per_dp": self.attn_ranks_per_dp,
             "recv_poll_timeout_ms": self.recv_poll_timeout_ms,
+            "reply_timeout_s": self.reply_timeout_s,
         }
         if self.ring_depth_pinned:
             result["ring_depth"] = self.ring_depth

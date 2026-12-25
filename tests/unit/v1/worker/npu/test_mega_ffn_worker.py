@@ -36,8 +36,7 @@ def test_npu_ffn_worker_drives_mega_runner_without_device_sync(monkeypatch):
     )
     worker._run_ffn_server_loop()
 
-    # Mega polls its single lane completion event; the worker must not add
-    # a device-wide fence to each submission.
+    # The connector limits queue depth; the worker must not fence each submission.
     assert calls == [("bind", worker.device), "step"]
 
 

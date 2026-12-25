@@ -132,7 +132,10 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             parallel.data_parallel_size <= 1 and not is_afd_async_dp(vllm_config)
         ):
             return None
-        return NPUUBatchRunner(
+        afd = parse_afd_config(vllm_config)
+        get_runner_cls = getattr(model_state, "get_afd_ubatch_runner_cls", None)
+        runner_cls = NPUUBatchRunner if get_runner_cls is None else get_runner_cls()
+        return runner_cls(
             vllm_config,
             device,
             model_state,
@@ -140,7 +143,7 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             kv_cache_config,
             max_num_reqs,
             kernel_block_sizes=runner.kernel_block_sizes,
-            timeout_s=parse_afd_config(vllm_config).afd_process_group_timeout_s,
+            timeout_s=afd.afd_process_group_timeout_s,
         )
         # ### PATCH END: AFD NPU constructor dispatch.
 

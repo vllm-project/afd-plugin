@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
@@ -14,7 +12,7 @@ from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 def _settings(**overrides):
     return GPUFFNConfig(
         **{
-            "model": Path("/model"),
+            "model": "/model",
             "ffn_ranks": 2,
             "rank": 1,
             **overrides,
@@ -46,10 +44,6 @@ def test_execution_mode_and_lanes(graph, dbo, graph_mode, num_lanes):
         ({"local_rank": -1}, "local rank must be nonnegative"),
         ({"shutdown_timeout": float("inf")}, "finite and positive"),
         (
-            {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}},
-            "payload_format='bf16'",
-        ),
-        (
             {"connector_extra_config": {"num_lanes": 2}},
             "disagrees with no --enable-dbo",
         ),
@@ -63,7 +57,6 @@ def test_execution_mode_and_lanes(graph, dbo, graph_mode, num_lanes):
         "ffn-ranks",
         "local-rank",
         "shutdown-timeout",
-        "fp8-payload",
         "lanes-without-dbo",
         "lanes-with-dbo",
     ],

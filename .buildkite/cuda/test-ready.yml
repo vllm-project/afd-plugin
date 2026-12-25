@@ -15,7 +15,7 @@ steps:
             tests/npu/test_afd_async_performance.py
             tests/npu/test_afd_async_golden.py
             tests/npu/test_gmm_layered_performance.py
-          - "pytest -sv tests/gpu/test_attention_routing.py"
+          - "pytest -sv tests/gpu/test_attention_routing.py tests/gpu/test_expert_ids_gpu.py"
         mirror_hardwares: l4_1
         notify:
           - github_check:
@@ -41,3 +41,15 @@ steps:
         notify:
           - github_check:
               name: "ready / E2E · DeepSeekV2-Lite · GPU V2"
+
+      - label: "E2E · DeepSeekV2-Lite · DeepEP M2N NCCL · GPU V2"
+        timeout_in_minutes: 40
+        commands:
+          - "export AFD_E2E_BACKEND=gpu"
+          - >-
+            pytest -sv
+            "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
+        mirror_hardwares: l4_4
+        notify:
+          - github_check:
+              name: "ready / E2E · DeepSeekV2-Lite · DeepEP M2N NCCL · GPU V2"

@@ -14,6 +14,7 @@ from vllm.models.deepseek_v4.nvidia.flashmla import (  # noqa: E402
     DeepseekV4FlashMLAAttention,
 )
 
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
 from tests.unit.fakes.deepseek_v4 import afd_stage_context  # noqa: E402
 
@@ -102,10 +103,17 @@ def construction_env(monkeypatch):
     monkeypatch.setattr(adapter.native, "make_layers", fake_make_layers)
 
 
-def _make_model(monkeypatch, *, role: str, vllm_config=None):
+def _make_model(
+    monkeypatch,
+    *,
+    role: str,
+    vllm_config=None,
+    connector: str = "P2pNcclAFDConnector",
+    compute_gate_on_attention: bool = False,
+):
     afd_config = SimpleNamespace(
-        compute_gate_on_attention=False,
-        connector="P2pNcclAFDConnector",
+        compute_gate_on_attention=compute_gate_on_attention,
+        connector=connector,
         role=role,
     )
     monkeypatch.setattr(
@@ -119,7 +127,7 @@ def _make_model(monkeypatch, *, role: str, vllm_config=None):
 
 
 def _make_layer(monkeypatch, *, role: str, layer_idx: int):
-    afd_config = SimpleNamespace(role=role)
+    afd_config = SimpleNamespace(connector="P2pNcclAFDConnector", role=role)
     monkeypatch.setattr(
         adapter,
         "parse_afd_config",
@@ -195,6 +203,37 @@ def test_v4_model_rejects_lora_before_construction(monkeypatch):
 
     with pytest.raises(RuntimeError, match="DeepSeek-V4 does not support LoRA"):
         _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("connector", "compute_gate_on_attention", "tp_size", "message"),
+    [
+        ("CAMP2pAFDConnector", False, 1, "P2pNcclAFDConnector or"),
+        ("P2pNcclAFDConnector", True, 1, "compute_gate_on_attention=true with"),
+        (DEEPEP_M2N_CONNECTOR, False, 1, "compute_gate_on_attention=true with"),
+        (DEEPEP_M2N_CONNECTOR, True, 2, "requires tensor_parallel_size=1"),
+    ],
+    ids=["other-connector", "p2p-attention-gate", "m2n-ffn-gate", "m2n-tp2"],
+)
+@pytest.mark.usefixtures("construction_env")
+def test_v4_model_rejects_unsupported_connector_settings(
+    monkeypatch, role, connector, compute_gate_on_attention, tp_size, message
+):
+    """Why: DeepEP M2N routes on Attention, so it needs the gate there, and
+    with AFD's V4 sequence parallelism off every Attention TP rank would send
+    all the tokens. P2P routes on the FFN."""
+    vllm_config = _vllm_config()
+    vllm_config.parallel_config.tensor_parallel_size = tp_size
+
+    with pytest.raises(RuntimeError, match=message):
+        _make_model(
+            monkeypatch,
+            role=role,
+            vllm_config=vllm_config,
+            connector=connector,
+            compute_gate_on_attention=compute_gate_on_attention,
+        )
 
 
 def test_v4_ffn_model_has_no_head_mhc_parameters(
@@ -275,31 +314,27 @@ def test_v4_finalizes_only_attention_owned_mhc_broadcast(
     torch.testing.assert_close(broadcast, expected * 1.5)
 
 
-def test_v4_attention_model_allocates_mtp_buffer_for_spec_decode(
-    monkeypatch,
-    construction_env,
+@pytest.mark.parametrize(
+    ("method", "expected_shape"),
+    [("mtp", (8, 16)), ("dspark", None)],
+)
+def test_v4_attention_model_mtp_buffer_matches_draft_method(
+    monkeypatch, construction_env, method, expected_shape
 ):
     vllm_config = _vllm_config()
+    # vLLM reports both methods through use_eagle().
     vllm_config.speculative_config = SimpleNamespace(
         use_eagle=lambda: True,
         uses_draft_model=lambda: False,
+        use_dspark=lambda: method == "dspark",
     )
-    afd_config = SimpleNamespace(
-        compute_gate_on_attention=False,
-        connector="P2pNcclAFDConnector",
-        role="attention",
-    )
-    monkeypatch.setattr(
-        adapter,
-        "parse_afd_config",
-        lambda *_args, **_kwargs: afd_config,
-    )
-    model = adapter.AFDDeepseekV4Model(vllm_config=vllm_config)
+    model = _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
 
     hidden_states = adapter.AFDDeepseekV4ForCausalLM.get_mtp_target_hidden_states(
         SimpleNamespace(model=model)
     )
-    assert hidden_states.shape == (8, 16)
+    shape = None if hidden_states is None else tuple(hidden_states.shape)
+    assert shape == expected_shape
 
 
 def test_v4_ffn_layer_passes_hash_layer_contract_to_moe(

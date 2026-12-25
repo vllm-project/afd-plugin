@@ -22,7 +22,7 @@ prefill_decode_colocation/
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64 |
-| Payload | BF16 (no `connector_extra_config`); the FFN runs DeepGEMM experts |
+| Payload | BF16 (no `connector_extra_config`); the FFN runs vLLM's Triton experts |
 
 These match the Qwen3 MoE DeepEP M2N E2E cases (`afd-deepep-m2n-*-2a2f` and
 the two-pod `2A0F,0A2F` and `1A1F,1A1F` cases in

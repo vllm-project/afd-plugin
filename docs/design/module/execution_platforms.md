@@ -5,6 +5,8 @@ status: draft
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
+  - "@ronenkat"
+  - "@francisleely"
 primary_code_paths:
   - "afd_plugin/compat/profiler.py"
   - "afd_plugin/compat/npu/forward_context.py"
@@ -28,7 +30,11 @@ validation_paths:
   - "tests/unit/compat/test_profiler.py"
   - "tests/unit/compat/test_ascend_ops.py"
   - "tests/unit/compat/npu/test_profiler.py"
+  - "tests/unit/package/test_afd_async_build.py"
   - "tests/unit/package/test_ascend_build_files.py"
+  - "tests/unit/package/test_ascend_op_host_build.py"
+  - "tests/unit/package/test_mega_activation_patch.py"
+  - "tests/unit/package/test_mega_build_files.py"
   - "tests/unit/v1/worker/test_cuda_graph.py"
   - "tests/unit/v1/worker/test_dbo.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
@@ -125,7 +131,7 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P), `afdEP-comm` + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
+| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P, and DeepEP M2N `nccl`), `afdEP-comm` or NIXL AFD (`nixl_afd`) + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
 | Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid

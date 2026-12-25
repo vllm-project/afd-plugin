@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CUDA DeepSeek-V4-Flash correctness and separate DBO qualification cases."""
+"""CUDA DeepSeek-V4-Flash correctness, DBO and DeepEP M2N qualification cases."""
 
 from __future__ import annotations
 
@@ -17,6 +17,13 @@ from tests.e2e.models.deepseek_v4_flash.cases import (
 from tests.e2e.models.deepseek_v4_flash.cases import (
     GPU_DBO_IDS as DSV4_GPU_DBO_SCENARIOS,
 )
+from tests.e2e.models.deepseek_v4_flash.cases import (
+    GPU_DEEPEP_M2N_IDS as DSV4_GPU_DEEPEP_M2N_SCENARIOS,
+)
+from tests.e2e.models.deepseek_v4_flash.cases import (
+    GPU_NATIVE_REFERENCE_ID as DSV4_GPU_NATIVE_REFERENCE_SCENARIO,
+)
+from tests.e2e.models.deepseek_v4_flash.completions import NATIVE_REFERENCE_ENV
 from tests.e2e.models.deepseek_v4_flash.gpu_config import (
     DSV4_GPU_DEVICE_COUNT,
 )
@@ -66,3 +73,27 @@ def test_deepseek_v4_flash_gpu(scenario: str, tmp_path: Path) -> None:
 def test_deepseek_v4_flash_gpu_dbo(scenario: str, tmp_path: Path) -> None:
     """Qualify DBO separately with the shared nonempty-stage execution oracle."""
     run_case_entry(build_runner_command(scenario, tmp_path), tmp_path)
+
+
+@pytest.fixture(scope="module")
+def native_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One run of the native control, shared by the DeepEP M2N cases."""
+    output_dir = tmp_path_factory.mktemp("native-reference")
+    run_case_entry(
+        build_runner_command(DSV4_GPU_NATIVE_REFERENCE_SCENARIO, output_dir), output_dir
+    )
+    return output_dir
+
+
+@pytest.mark.e2e
+@pytest.mark.slow
+@pytest.mark.parametrize("scenario", DSV4_GPU_DEEPEP_M2N_SCENARIOS)
+def test_deepseek_v4_flash_gpu_deepep_m2n_ffn_service(
+    scenario: str, tmp_path: Path, native_reference: Path
+) -> None:
+    """DeepEP M2N on the FFN service; token logprobs must match native vLLM's."""
+    run_case_entry(
+        build_runner_command(scenario, tmp_path),
+        tmp_path,
+        env={**os.environ, NATIVE_REFERENCE_ENV: str(native_reference)},
+    )

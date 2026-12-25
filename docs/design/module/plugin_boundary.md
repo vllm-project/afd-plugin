@@ -22,8 +22,10 @@ related_code_paths:
 depends_on: []
 validation_paths:
   - "tests/unit/config/**"
+  - "tests/unit/package/test_docs_contracts.py"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
+  - "tests/unit/test_sync_attention_gate_validation.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
@@ -162,9 +164,10 @@ CAM async Mega always use the NPU worker family.
 
 CUDA and Ascend require ModelRunnerV2. Role workers apply an additional
 CPU-safe deployment validator before
-communication resources are created. Both roles must use PP/PCP/DCP size 1,
-role ranks equal to DP x TP, static EP, and a registered AFD model; elastic EP
-and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
+communication resources are created. Both roles require PP and DCP size 1,
+role ranks equal to DP x TP x PCP, static EP, and a registered AFD model.
+PCP greater than 1 is supported only on text-only DeepSeek V4.1 Async Mega
+Attention. Elastic EP and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
 `DeepEPM2NAFDConnector`, with connector-specific gate and topology rules. When
 DBO or ubatching is enabled, it requires exactly two microbatches.
 See the [runtime matrix](../../support.md#tested-runtime-matrix) for
@@ -206,11 +209,11 @@ device initialization. ModelRunner constructors and the NPU FFN selection
 factory consume that admission; they do not repeat the deployment checklist.
 Standalone runtime harnesses explicitly perform the same applicable admission.
 
-`validation.py` owns common MRV2, PP/CP, role DP x TP, static EP, execution mode
+`validation.py` owns common MRV2, PP/CP, role DP x TP x PCP, static EP, execution mode
 and DBO constraints. NPU Attention normalizes Async CAM DBO; both NPU Workers
 apply the all2all backend correction before common admission and the rules in
 `compat/npu/feature_validation.py`. That module keeps DSV4/DSpark restrictions,
-connector extras, Attention TP matching, expert divisibility and Push/Pull
+connector extras, Attention replica width, expert divisibility and Push/Pull
 envelopes. DBO's threshold guard stays at the mutation point. A model alias or
 DBO normalization does not justify running the entire checklist again when
 the inputs to those rules remain unchanged.
@@ -292,14 +295,16 @@ switch does not activate AFD or relax AFD validation.
 
 The following invariants are normative:
 
-- `ENTRY-INV-001`: top-level package, configuration, and validation imports are
-  safe without vLLM or a device backend installed.
-- `CFG-INV-001`: `additional_config["afd"]` is the canonical configuration
-  channel; aliases are compatibility inputs only.
-- `ENTRY-INV-002`: registration is idempotent within one process and model
-  registration is not reported complete after a required registration error.
-- `CFG-INV-002`: invalid role, topology, connector, endpoint, or worker-class
-  wiring fails before communication resources are initialized.
+- `ENTRY-INV-001`: Top-level package, configuration, and validation imports
+  MUST remain safe without vLLM or a device backend installed.
+- `CFG-INV-001`: `additional_config["afd"]` MUST remain the canonical
+  configuration channel; aliases MUST be accepted as compatibility inputs only
+  and MUST NOT be combined with their canonical keys.
+- `ENTRY-INV-002`: Registration MUST be idempotent within one process, and
+  model registration MUST NOT be reported complete after a required
+  registration error.
+- `CFG-INV-002`: Invalid role, topology, connector, endpoint, or worker-class
+  wiring MUST fail before communication resources are initialized.
 
 ## Upstream relationship and validation requirements
 

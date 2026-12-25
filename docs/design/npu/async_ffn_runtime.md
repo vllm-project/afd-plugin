@@ -1,3 +1,40 @@
+---
+title: MRV2 Async CAM FFN eager/FULL runtime
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+primary_code_paths: []
+related_code_paths:
+  - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/ffn_worker.py"
+  - "afd_plugin/connectors/npu/async_cam.py"
+  - "afd_plugin/connectors/npu/async_cam_runtime/**"
+  - "afd_plugin/ffn_faas/**"
+depends_on:
+  - "../module/ffn_runtime.md"
+  - "../module/connector_contracts.md"
+  - "../module/execution_platforms.md"
+validation_paths:
+  - "tests/unit/v1/worker/test_async_ffn_graph.py"
+  - "tests/unit/v1/worker/test_async_ffn_runtime.py"
+  - "tests/unit/connectors/npu/test_async_cam.py"
+  - "tests/unit/connectors/npu/test_async_cam_session.py"
+  - "tests/unit/connectors/npu/test_async_cam_startup.py"
+  - "tests/unit/connectors/npu/test_async_cam_startup_wiring.py"
+  - "tests/npu/async_cam_runtime.py"
+  - "tests/e2e/models/deepseek_v4_flash/ffn_graph.py"
+upstream_refs:
+  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
+verified_platform_refs:
+  - "Ascend A3/910C DeepSeek-V4 Flash W4A8/W8A8 eager and FULL evidence in PR #651 and docs/support.md"
+related_issues:
+  - "#129"
+last_reviewed: 2026-12-07
+---
+
 # MRV2 Async CAM FFN eager/FULL runtime
 
 FULL captures one routed-expert transaction: dispatch receive (DR),

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -10,6 +12,7 @@ pytest.importorskip("vllm")
 
 from vllm.models.deepseek_v4.nvidia import model as native  # noqa: E402
 
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.models.deepseek_v4 import (  # noqa: E402
     AFDDeepseekV4ForCausalLM,
     _checkpoint_weight_roles,
@@ -18,15 +21,24 @@ from tests.unit.fakes.weights import OneShotWeights as _OneShotWeights  # noqa: 
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "m2n_roles"),
     [
-        "layers.0.ffn.gate.weight",
-        "layers.1.ffn.experts.0.w1.weight",
-        "model.layers.2.ffn.shared_experts.w2.weight",
+        ("layers.0.ffn.gate.weight", ("attention", "ffn")),
+        ("layers.0.ffn.gate.tid2eid", ("attention", "ffn")),
+        ("layers.3.ffn.gate.bias", ("attention", "ffn")),
+        ("model.layers.2.ffn.shared_experts.w2.weight", ("attention", "ffn")),
+        ("layers.1.ffn.experts.0.w1.weight", ("ffn",)),
     ],
 )
-def test_v4_raw_checkpoint_ffn_paths_are_ffn_owned(name):
+def test_v4_raw_checkpoint_ffn_paths_are_ffn_owned(name, m2n_roles):
+    """Over P2P the FFN owns every ``ffn`` path.
+
+    Why: under DeepEP M2N Attention runs the gate and the shared experts, so
+    they load on both roles; FFN's native block needs them but never runs them.
+    """
     assert _checkpoint_weight_roles(name) == frozenset(("ffn",))
+    m2n = _checkpoint_weight_roles(name, routes_on_attention=True)
+    assert m2n == frozenset(m2n_roles)
 
 
 @pytest.mark.parametrize(
@@ -63,10 +75,11 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
 
 
 @pytest.mark.parametrize(
-    ("role", "expected_names"),
+    ("role", "connector", "expected_names"),
     [
         (
             "attention",
+            "P2pNcclAFDConnector",
             [
                 "layers.0.attn.fused_wqa_wkv.weight",
                 "layers.0.hc_ffn_fn",
@@ -76,8 +89,21 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
         ),
         (
             "ffn",
+            "P2pNcclAFDConnector",
             [
                 "layers.0.ffn.gate.weight",
+                "embed.weight",
+            ],
+        ),
+        # DeepEP M2N routes on Attention, so Attention loads the gate too.
+        (
+            "attention",
+            DEEPEP_M2N_CONNECTOR,
+            [
+                "layers.0.attn.fused_wqa_wkv.weight",
+                "layers.0.hc_ffn_fn",
+                "layers.0.ffn.gate.weight",
+                "model.hc_head_fn",
                 "embed.weight",
             ],
         ),
@@ -86,6 +112,7 @@ def test_v4_raw_checkpoint_public_paths_are_shared(name):
 def test_v4_load_weights_filters_raw_checkpoint_names_once(
     monkeypatch,
     role,
+    connector,
     expected_names,
 ):
     names = [
@@ -111,6 +138,7 @@ def test_v4_load_weights_filters_raw_checkpoint_names_once(
     )
     model = object.__new__(AFDDeepseekV4ForCausalLM)
     object.__setattr__(model, "afd_role", role)
+    object.__setattr__(model, "afd_config", SimpleNamespace(connector=connector))
 
     result = model.load_weights(weights)
 

@@ -78,6 +78,14 @@ spec:
             esac
           }
 
+          # The FFN service (the launcher's FFN_LAUNCH=faas) logs no marker:
+          # its local rank 0 answers /ready on the launcher's FFN port once it
+          # has paired with Attention.
+          log_ready() {
+            [ -f "/work/$1" ] && grep -q "$(ready_marker "$1")" "/work/$1" && return 0
+            [ "$1" = ffn.log ] && curl -fsS "http://127.0.0.1:${TEMPLATE_FFN_PORT}/ready" >/dev/null 2>&1
+          }
+
           # One startup budget shared by every log marker and /health. Keep
           # it below the 60-minute Ready wait in resources/deploy.md (step
           # 4f), so a slow pod fails here with its own ERROR: reason first.
@@ -89,7 +97,7 @@ spec:
           for log in $LOGS; do
             marker="$(ready_marker "$log")"
             echo "--- waiting on $log (marker: $marker) ---"
-            until [ -f "/work/$log" ] && grep -q "$marker" "/work/$log"; do
+            until log_ready "$log"; do
               kill -0 "$RECIPE_PID" 2>/dev/null || fail "recipe process exited before $log came up"
               past_deadline && fail "timed out after ${STARTUP_TIMEOUT_S}s waiting for $log"
               sleep 10

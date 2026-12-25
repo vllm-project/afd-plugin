@@ -118,11 +118,11 @@ structures outside worker modules, and copies outside patch directories can
 change the contract.
 
 Make small, complete adaptations for the upstream change. Prefer target-version
-extension points, inheritance, and composition. Refresh retained patches from
-the exact target function and reapply necessary AFD differences, following
-repository signature, comment, marker, and architectural review requirements.
-Remove patches whose behavior upstream has taken over when the evidence supports
-removal.
+extension points, inheritance, and composition. Use the
+[patch source audit](../../../docs/design/module/compatibility_and_patches.md#verify-patch-sources-during-upgrades)
+for affected patches, including copies and wrappers brought in from AFD main
+without a conflict. Remove patches whose behavior upstream has taken over when
+the evidence supports removal.
 
 Align required dependency pins, version checks, and lockfiles with the target
 source and runtime. Update affected tests and deployment entry points as well;
@@ -215,16 +215,18 @@ Upgrade branch and result remote/branch
 Observed vLLM main SHA, selected target, and reason for any lag
 Approved round scope, required checks, resource limits, and approval decision
 Completed vLLM adaptation SHA and pending interval or tasks
+Affected patch symbols, target source comparisons, and unresolved entries
 Tested AFD source commit, runtime identity, commands/results, and evidence links
 Latest hardware-validated version, configuration, and results; unvalidated scope
 Allocated device-minutes used; deferred validation and the interval it covers
 Known limits, user-accepted scope decisions, and next action
 ```
 
-Advance the completed vLLM starting point only after agreed adaptations and
-required checks finish. Save partial code, failures, or environment gaps as work
-in progress. A single probe does not certify the entire interval. On resumption,
-inspect existing changes and evidence to avoid repeating completed work.
+Before advancing the completed vLLM starting point, reconcile the patch inventory
+with the result commit and finish the agreed adaptations and required checks.
+Save partial code, failures, or environment gaps as work in progress. A single
+probe does not certify the entire interval. On resumption, inspect existing
+changes and evidence to avoid repeating completed work.
 
 With existing push authorization for the specific maintenance branch, reuse it
 and push normally. Otherwise finish locally and report the pending result.

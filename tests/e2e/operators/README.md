@@ -17,7 +17,6 @@ capacity. An independent CPU oracle checks routed weighted sums; each run
 includes empty ranks, sparse routes, first/last experts, a single-token batch,
 and repeated window use. Tolerances are fixed in the script before execution.
 
-The retired non-layered checkpoint probe remains available on earlier
-revisions for a before/after comparison. Validate the current layered
-implementation using the numerical and real-model fixtures in the
+Validate the current layered implementation using the numerical and real-model
+fixtures in the
 [NPU testing guide](../../../docs/design/npu/async_ffn_runtime.md#validation).

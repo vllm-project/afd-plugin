@@ -1,3 +1,42 @@
+---
+title: Routed-only CAM asynchronous operators
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@francisleely"
+primary_code_paths: []
+related_code_paths:
+  - "csrc/npu/ascend_kernels/afd_async_dispatch_send/**"
+  - "csrc/npu/ascend_kernels/afd_async_dispatch_recv/**"
+  - "csrc/npu/ascend_kernels/afd_async_combine_send/**"
+  - "csrc/npu/ascend_kernels/afd_async_combine_recv/**"
+  - "csrc/npu/pybind/afd_async_bindings.cpp"
+  - "afd_plugin/compat/npu/ops.py"
+  - "afd_plugin/connectors/npu/async_cam.py"
+depends_on:
+  - "../module/execution_platforms.md"
+  - "../module/connector_contracts.md"
+validation_paths:
+  - "tests/unit/compat/test_ascend_ops.py"
+  - "tests/unit/package/test_afd_async_build.py"
+  - "tests/npu/test_afd_async_ops.py"
+  - "tests/npu/test_afd_async_harness.py"
+  - "tests/npu/test_afd_async_golden.py"
+  - "tests/npu/test_afd_async_performance.py"
+  - "tests/npu/afd_async_precision.py"
+  - "tests/npu/afd_async_performance.py"
+upstream_refs:
+  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
+verified_platform_refs:
+  - "Ascend A3/910C routed-only CAM operator checks in tests/npu/README.md"
+related_issues:
+  - "#369"
+last_reviewed: 2026-12-07
+---
+
 # Routed-only CAM asynchronous operators
 
 The AFD native package contains four experimental asynchronous communication

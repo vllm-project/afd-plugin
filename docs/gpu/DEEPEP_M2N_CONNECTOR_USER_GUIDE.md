@@ -6,16 +6,19 @@
 side and sends each token only to the FFN ranks that own its selected experts
 (an M:N, expert-routed exchange). Dispatch and combine run on
 [afdEP-comm](https://github.com/afdEP/afdEP-comm)'s DeepEP-derived
-transport, one `Buffer` per lane; the FFN runs its local experts with
-[DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) grouped GEMMs by default.
+transport, one `Buffer` per lane, or on the `nccl` transport (see
+[Transports](#transports)); the FFN runs its local experts on vLLM's
+experts kernel, selected by the FFN's `--moe-backend` (Triton for BF16,
+[DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) for block FP8).
 This guide documents installation, the configuration contract, the required
 vLLM settings, supported layouts, and operational limits.
 
 ## When to use `DeepEPM2NAFDConnector`
 
 Use this connector for CUDA decode deployments of a supported MoE model on
-Hopper (SM90) or newer GPUs, when Attention and FFN run as separate vLLM
-processes. Unlike `P2pNcclAFDConnector`, which moves every token's hidden
+Hopper (SM90) or newer GPUs (Ampere (SM80) or newer with the `nccl`
+transport), when Attention and FFN run as separate vLLM processes. Unlike
+`P2pNcclAFDConnector`, which moves every token's hidden
 state to one FFN rank, this connector computes the gate and top-k on Attention
 and dispatches only the routed copies of each token to the FFN ranks that hold
 those experts. FFN ranks run only routed experts and send the weighted rows
@@ -29,10 +32,36 @@ Supported models:
   Attention runs the dense layers and the shared experts; the shared experts
   overlap the dispatch and the FFN. With Attention TP > 1 each TP rank runs
   them, with replicated weights, on the token slice it dispatches.
+- GLM-5.x (`GlmMoeDsaForCausalLM`, validated with GLM-5.3 MXFP4xFP8 on
+  GB200 over the `afdep` transport; see the
+  [support matrix](../support.md)) on vLLM's NVIDIA DSA model.
+  Attention runs the DSA attention, the three dense layers and the shared
+  expert; the FFN runs the routed experts. For the MXFP4 experts
+  (`RedHatAI/GLM-5.3-MXFP4xFP8`), `--moe-backend auto` picks TRT-LLM on SM100
+  (BF16 payload) and Humming on SM90 (FP8 payload, not run on the FFN service
+  yet). On SM100, pass Attention
+  `--quantization-config '{"linear":{"activation":null}}'`; without it vLLM
+  0.34 fails to load the checkpoint. The block-128 FP8 checkpoint
+  (`zai-org/GLM-5.3`) uses `--moe-backend deep_gemm` (Hopper) and the FP8
+  payload; it has not run on the FFN service yet. MTP runs natively on the
+  Attention ranks (its draft experts stay local). DBO runs eager or with CUDA graphs, with or without MTP,
+  with decode-only micro-batching, each micro-batch keeping its own DSA
+  top-k state. Attention TP > 1 and micro-batched prefill are rejected.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
+- DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the
+  gate, including the hash layers' routing by token ID, and the shared
+  experts. On the FFN, set `--moe-backend marlin`, which runs V4-Flash's MXFP4
+  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which no
+  E2E case runs). Attention warms up for minutes, so raise
+  `afd_process_group_timeout_s`. See the
+  [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
+- Gemma 4 MoE (`Gemma4ForCausalLM`, through
+  `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
+  at Attention TP1 and without DBO. Attention runs the dense MLP and the
+  router of every layer.
 
-DeepSeek-V3 and GLM-DSA are rejected with this connector.
+DeepSeek-V3 is rejected with this connector.
 
 ## How it works
 
@@ -70,8 +99,43 @@ For every MoE layer and stage, in the same order on every rank:
 - Attention computes the gate and top-k, then `send_attn_output()` dispatches
   the routed rows; `recv_ffn_output()` combines the returned rows.
 - FFN `recv_attn_output()` receives the rows for its local experts,
-  `run_experts()` runs them, and `send_ffn_output()` sends the weighted rows
-  back.
+  `run_experts()` runs them on the layer's vLLM experts kernel, and
+  `send_ffn_output()` sends the weighted rows back.
+
+The FFN's experts kernel sets the receive layout. The FFN reports it in the
+post-load handshake and every rank uses it:
+
+| FFN experts kernel | Receive layout |
+| --- | --- |
+| DeepGEMM (`--moe-backend deep_gemm`) on block-FP8 experts, Hopper (SM90) | Expert-major: rows grouped per local expert, each group aligned to 128 rows. DeepGEMM reads the receive buffer in place, without vLLM's permute and gather. |
+| Any other kernel, including DeepGEMM on Blackwell | Token-major: one row per token with its local expert ids (`-1` for experts on other ranks) and top-k weights; one reply row per token. |
+
+These are vLLM's two DeepEP V2 receive layouts (`do_expand=True` and
+`do_expand=False`). The FFN runs each MoE layer as vLLM's `FusedMoEKernel`,
+on the inputs vLLM's DeepEP V2 receive hands the kernel under DP+EP. It runs:
+
+- Kernels vLLM pairs with DeepEP V2 (Triton, DeepGEMM, Humming). With
+  `--moe-backend auto` vLLM picks among them as for native DeepEP V2
+  (DeepGEMM on block-FP8 experts). Triton's weight-only int4/int8 kernel
+  (`TritonWNA16Experts`) fails at load: it adds the outputs of the routes it
+  skips, stale values when routes go to other FFN ranks
+  ([vllm#54083](https://github.com/vllm-project/vllm/pull/54083), open). Use
+  `--moe-backend marlin` for those experts.
+- Marlin, a `Standard` kernel, only when `--moe-backend marlin` names it, as
+  vLLM runs it under allgather EP. Other `Standard` kernels fail at load.
+
+Any other kernel fails when the FFN loads.
+
+The wire is FP8 block-128 (e4m3 rows, one fp32 scale per 128 channels) when
+every FFN layer's kernel takes block-FP8 input, as vLLM's DeepEP V2 quantizes
+before dispatch, else BF16. FP8 scales are rounded as vLLM's quantization
+rounds them on the FFN (DeepGEMM E8M0).
+
+vLLM logs the chosen backend (`Using DEEPGEMM Fp8 MoE backend ...`). The
+plugin logs the wire and layout (`DeepEP M2N wire: ...`) and each layer's
+kernel (`Routed experts: ...`) at INFO on the `afd_plugin` logger, which
+vLLM's default logging configuration hides; add that logger in a file passed
+with `VLLM_LOGGING_CONFIG_PATH` to see them.
 
 Dispatch and combine are collectives over the whole AFD world: every rank
 takes part in every MoE layer and stage, including ranks with no tokens. An
@@ -81,10 +145,36 @@ They run on the transport named by `connector_extra_config.transport`. A
 transport builds one lane per in-flight micro-batch and implements the lane
 role API in
 [`transport.py`](../../afd_plugin/connectors/gpu/deepep_m2n/transport.py);
-the connector keeps the stage plans, lane streams and experts. afdEP-comm
-([`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py))
-is the default and only transport, and is imported only when the connector
-initializes.
+the connector keeps the stage plans, lane streams and experts. Each
+transport module is imported only when the connector initializes.
+
+### Transports
+
+| `transport` | Module | Needs |
+| --- | --- | --- |
+| `afdep` (default) | [`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py) | afdEP-comm, SM90+ |
+| `nccl` | [`nccl.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nccl.py) | vLLM's NCCL only, SM80+ |
+| `nixl_afd` (experimental) | [`nixl_afd.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nixl_afd.py) | NIXL with AFD mode (see [Installation](#installation)), SM90+, hidden size divisible by 256 |
+
+`nccl` moves rows with NCCL send/recv through vLLM's `PyNcclCommunicator`,
+one communicator per lane over the role world (FFN ranks, then Attention
+ranks):
+
+- Dispatch: each Attention rank sends every FFN rank its block of tokens:
+  rows, FP8 scales, global top-k ids and weights.
+- Receive: each FFN rank maps the ids to its local experts (`-1` for the
+  others) and passes the rows to its experts token-major.
+- Combine: each FFN rank zeroes the rows with no local expert and returns
+  each Attention rank its block; Attention sums the blocks in fp32.
+- Sizes: CUDA-graph stages send `bucket` rows per Attention rank, eager
+  stages each rank's token count. Both ends derive them from the stage plan,
+  so no counts are exchanged.
+
+NCCL picks the path to each peer (NVLink, PCIe, shared memory,
+InfiniBand/RoCE or sockets); its `NCCL_*` environment variables apply.
+
+`nccl` is meant for the FFN on the standalone FFN service: its recipe
+(`_nccl`, `FFN_LAUNCH=faas`) and its E2E cases run it there.
 
 ### Control plane
 
@@ -95,28 +185,34 @@ sync, graph mode), so there is no per-layer control traffic.
 ### Startup handshake
 
 Before allocating transport buffers, all ranks exchange a handshake and fail
-together if they disagree. The handshake checks the transport, payload format, model
-shapes, lane count (DBO), `network`, bucket settings, GPU
-architecture (SM90 or newer), and the FFN deployment (expert parallel, EP
-size, FFN TP=1, linear expert placement, no EPLB, all2all backend and expert
-weight format), and the placement of the ranks over NVLink domains. The FFN
+together if they disagree. The handshake checks the transport, model
+shapes, lane count (DBO), `network` (`afdep` only), bucket settings, GPU
+architecture (the transport's minimum), and the FFN
+deployment (expert parallel, EP size, FFN TP=1, linear expert placement, no
+EPLB, all2all backend and expert weight format), and, with `afdep` and
+`nixl_afd`, the placement of the ranks over NVLink domains. The FFN
 adopts the Attention TP size, dispatch capacity and bucket ladder reported by
 the Attention ranks.
 
-The handshake also compares a protocol version, which changes whenever the
-handshake or wire contract does (`deepep_m2n/3` added `transport`). Ranks
-whose plugin versions use different protocols fail with `ranks disagree on
-protocol`, even when their options are identical. Upgrade and restart every
+The handshake also compares a protocol version (`deepep_m2n/N`), which
+changes whenever the handshake or wire contract does. Ranks whose plugin
+versions use different protocols fail with `ranks disagree on protocol`, even
+when their options are identical. Upgrade and restart every
 Attention and FFN rank of a deployment together, including standalone FFN
 services; upgrading one role at a time is not supported.
 
 ## Installation
 
-The connector needs three components in addition to the plugin and vLLM:
+What the connector needs in addition to the plugin and vLLM depends on the
+selected [transport](#transports). `transport: nccl` uses the NCCL that vLLM
+already loads, so skip step 1 for it: it needs no afdEP-comm, NCCL device
+headers or `AFDEP_NCCL_ROOT`. See
+[GPU installation](../installation.md#gpu-installation) for the extras each
+transport needs.
 
-1. **afdEP-comm**, installed by the plugin's `afdep` extra (the `afdep-comm`
-   package, pinned in `pyproject.toml`). Uninstall an older `afdep` package
-   first; both provide the `afdep` module.
+1. **afdEP-comm**, for `transport: afdep` only, installed by the plugin's
+   `afdep` extra (the `afdep-comm` package, pinned in `pyproject.toml`).
+   Uninstall an older `afdep` package first; both provide the `afdep` module.
 
    ```bash
    python -m pip uninstall -y afdep
@@ -148,18 +244,89 @@ The connector needs three components in addition to the plugin and vLLM:
      python -m afdep doctor --build
    ```
 
-2. **DeepGEMM**, required by the default `deepgemm` expert backend. The
-   connector uses the copy bundled in the vLLM wheel
-   (`vllm.third_party.deep_gemm`). Every vLLM `v0.34.0` CUDA build ships it,
-   including the `vllm/vllm-openai` image, so no extra step is needed.
-   A separately installed upstream `deep_gemm` package is not used by the
-   connector (vLLM's own kernels prefer it when present).
+   With `transport: nixl_afd` (experimental), NIXL AFD takes afdEP-comm's
+   place: a NIXL build whose `nixl.runtime.ep` has AFD mode
+   (NIXL's `dev/nixl_afd` branch, under review in
+   [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917), not
+   merged into NIXL `main` yet). NIXL's AFD mode needs a hidden size divisible
+   by 256.
 
-   DeepGEMM compiles its kernels just in time on first use, so the first start
-   on a host is slower. The `fused_experts` expert backend (vLLM's Triton
-   kernels) runs without DeepGEMM; it is a reference backend.
+   The steps as tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0),
+   from NIXL's `dev/nixl_afd` branch at `2df93f25`:
 
-3. A GPU with compute capability 9.0 or newer on every rank.
+   1. Remove the image's NIXL 1.5.2 wheels. vLLM's MoE code imports them, and
+      with them installed the built NIXL's bindings failed to load (undefined
+      symbol):
+
+      ```bash
+      python -m pip uninstall -y nixl nixl-cu12 nixl-cu13
+      ```
+
+   2. Install Abseil as shared libraries, as NIXL's `contrib/Dockerfile` does.
+      With Meson's static Abseil, `libnixl_common.so` and `libserdes.so` each
+      carried a copy and `ElasticBuffer()` aborted:
+
+      ```bash
+      git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
+      cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
+        -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
+      cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
+      ```
+
+   3. Build UCX with CUDA, the GPU device API and its development headers, as
+      NIXL's EP
+      [requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)
+      list. Across NVLink domains, build it with GDA (`--with-gda`, which needs
+      UCX's `gpunetio` submodule; the GitHub tarball leaves it out); in one
+      domain `--without-gda` works. `<ucx>` is the install prefix, `<cuda>`
+      the CUDA toolkit:
+
+      ```bash
+      ./autogen.sh
+      ./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
+        --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
+        --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
+        --with-cuda=<cuda> --with-gda
+      make -j 12 && make install-strip
+      ```
+
+   4. Build and install NIXL with the EP runtime, as NIXL's
+      [EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)
+      describes. Drop the `git checkout` to build the branch's latest commit
+      instead of the tested one; `nixl_cuda_arch_list` is `90` for H100 and
+      `100` for GB200:
+
+      ```bash
+      git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
+      git checkout 2df93f25
+      pip install meson ninja
+      export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
+      export CPATH=$(python -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
+      meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+        -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+        -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
+      meson compile -C build && meson install -C build
+      ```
+
+   5. Set the runtime paths of the Meson install (`<nixl>` is the NIXL clone)
+      and check that NIXL's AFD mode imports:
+
+      ```bash
+      lib=/usr/local/lib/$(uname -m)-linux-gnu
+      export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
+      export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      export NIXL_PLUGIN_DIR=$lib/plugins
+      python -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
+      ```
+
+2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
+   checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
+   `vllm/vllm-openai` image. It compiles its kernels on first use, so the
+   first start on a host is slower.
+
+3. A GPU with the transport's minimum compute capability on every rank:
+   9.0 or newer for `afdep`, 8.0 or newer for `nccl`.
 
 ## Configuration
 
@@ -177,7 +344,7 @@ AFD configuration is supplied through vLLM's `--additional-config` under the
     "num_ffn_ranks": 2,
     "compute_gate_on_attention": true,
     "connector_extra_config": {
-      "payload_format": "bf16"
+      "num_lanes": 1
     }
   }
 }
@@ -198,23 +365,34 @@ AFD configuration is supplied through vLLM's `--additional-config` under the
 
 ### `connector_extra_config`
 
-Unknown keys are rejected. All keys are optional.
+Unknown keys are rejected. All keys are optional. There is no experts or
+layout setting: the FFN runs the kernel vLLM builds for `--moe-backend`, and
+that kernel decides the receive layout (see [Data path](#data-path)).
+
+Removed options: `expert_backend` is rejected as an unknown key. Remove it
+from both roles' configs and choose the FFN kernel with `--moe-backend` on
+the FFN: `deep_gemm` or `auto` for a block-FP8 checkpoint, `triton` in place
+of `fused_experts`, and `auto` (or nothing) in place of `deepgemm` on a BF16
+checkpoint. Restart every Attention and FFN rank together: the handshake
+rejects ranks on an older plugin version.
+
+Deprecated: `payload_format` is ignored with a warning. The wire format
+follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `transport` | `str` | `"afdep"` | Dispatch/combine backend. `"afdep"` (afdEP-comm) is the only registered transport. Must match on both roles; the handshake rejects ranks that disagree. |
-| `payload_format` | `str` | `"bf16"` | Dispatch wire format: `"bf16"` or `"fp8_block128_fp32"` (FP8 e4m3 rows with one fp32 scale per 128 channels). The FFN must load matching expert weights: BF16 weights for `bf16`, block-128 FP8 weights (for example an FP8 checkpoint with `weight_block_size=[128, 128]`) for `fp8_block128_fp32`. |
-| `expert_backend` | `str` | `"deepgemm"` | `"deepgemm"` (DeepGEMM grouped GEMMs) or `"fused_experts"` (vLLM `fused_experts`, a reference path). |
+| `transport` | `str` | `"afdep"` | Dispatch/combine backend: `"afdep"` (afdEP-comm), `"nccl"` (NCCL point-to-point only) or `"nixl_afd"` (NIXL AFD, experimental); see [Transports](#transports) and each transport's [limitations](#requirements-and-limitations). Must match on both roles; the handshake rejects ranks that disagree. |
 | `capacity_tokens_per_rank` | `int \| null` | `null` | Largest dispatch one Attention rank issues per call (with Attention TP, its slice); sizes the transport buffers. `null` uses the larger of `max_num_batched_tokens` and the largest CUDA-graph capture size, divided by the Attention TP size. |
-| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport buffer each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
+| `num_lanes` | `int \| null` | `null` | In-flight micro-batches, one transport lane each, `1` or `2`. `null` uses vLLM's micro-batch count: 2 with DBO, otherwise 1. |
 | `bucket_granularity` | `int` | `1` | Dispatch buckets are rounded up to this multiple, then to the next rung of the bucket ladder derived from the CUDA-graph capture sizes. Every step uses one of a few kernel sets compiled at startup. |
 | `cpu_sync_min_tokens` | `int` | `0` | Eager steps whose bucket is below this value skip the host sync that reads receive counts; FFN ranks then allocate the worst-case receive size. `0` always syncs in eager mode. Graph steps never sync. |
-| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
-| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
-| `expert_num_sms` | `int` | `0` | SMs used by the FFN's DeepGEMM expert kernels; must be even. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
-| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
-| `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
-| `network` | `object` | see below | Fabric settings. |
+| `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
+| `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
+| `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
+| `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains, or the `nccl` or `nixl_afd` transport) it stays off with a warning. |
+| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. `nccl` ignores it, with a warning. |
+| `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. `nccl` ignores it, with a warning. |
+| `network` | `object` | see below | Fabric settings. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning, and use the defaults, so its value need not match across ranks. |
 
 `network` keys:
 
@@ -242,7 +420,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | `triton` or `auto`. `auto` is pinned to `triton`; any other backend is rejected because it reorders the expert weights that the connector reads. |
+| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). Do not set it on Attention. GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's MXFP4 experts also run on Marlin, over BF16 activations (GPU-tested on the `standard` wire). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
@@ -257,6 +435,8 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | FFN DP x TP1 | Required. FFN experts are not TP-sharded. |
 | One node | Supported; ranks reach each other over NVLink. |
 | Several nodes or pods | Supported for the placements below. The fabric must route between the NICs NCCL picks. |
+
+The placement rules below apply to `afdep`; `nccl` accepts any placement.
 
 Write each pod's ranks as `<a>A<f>F`, in pod order (on HGX every pod is one
 NVLink domain; on NVL72, pods in one NVLink clique form one domain). A
@@ -351,15 +531,20 @@ CUDA_VISIBLE_DEVICES=2,3 vllm serve /path/to/Qwen3-30B-A3B \
   --additional-config '{"afd":{"role":"ffn","connector":"DeepEPM2NAFDConnector","host":"127.0.0.1","port":6239,"num_attention_ranks":2,"num_ffn_ranks":2,"compute_gate_on_attention":true}}'
 ```
 
-Send API traffic only to the Attention server. For eager, DBO, Attention TP
-and FP8 examples, see the
+Send API traffic only to the Attention server. For eager, DBO and Attention
+TP examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite and text-only Qwen3.6-35B-A3B, the
-FFN side can instead run as the standalone FFN service
+The FFN side can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
-constructs no vLLM Worker; see the
-[standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
+constructs no vLLM Worker; the recipes start the FFN that way by default. See
+the [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md) for the
+models it runs. Text-only Gemma 4 26B-A4B is validated with the FFN on that
+service only.
+
+For prefill/decode disaggregation (2P1A1F, with the FFN on the service), see
+the DeepSeek-V2-Lite
+[disaggregation recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v2_lite/README.md#prefilldecode-disaggregation).
 
 ## Validation
 
@@ -367,30 +552,83 @@ constructs no vLLM Worker; see the
   [`tests/unit/connectors/test_deepep_m2n_connector.py`](../../tests/unit/connectors/test_deepep_m2n_connector.py)
   runs against a fake afdEP module when afdEP-comm is not installed;
   [`test_deepep_m2n_layout.py`](../../tests/unit/connectors/test_deepep_m2n_layout.py)
-  checks the placement table above.
+  checks the placement table above;
+  [`test_deepep_m2n_nccl.py`](../../tests/unit/connectors/test_deepep_m2n_nccl.py)
+  checks the `nccl` lanes over an in-process loopback;
+  [`test_deepep_m2n_nixl_afd.py`](../../tests/unit/connectors/test_deepep_m2n_nixl_afd.py)
+  checks the NIXL AFD transport's buffer setup and exchanges against a NIXL
+  stand-in.
 - GPU connector tests: [`tests/gpu`](../../tests/gpu/README.md) checks
-  dispatch, DeepGEMM experts and combine against references on one node.
+  dispatch, the FFN's experts (Triton, and DeepGEMM in both receive
+  layouts) and combine against references on one node;
+  `test_deepep_m2n_nccl_gpu.py` runs them on the `nccl` transport.
 - Model E2E: the Qwen3 MoE cases `afd-deepep-m2n-*-2a2f` in
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
   graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the
   Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
-  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
+  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`. Each has
+  a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
+  service. The `afd-deepep-m2n-nccl-*` cases of Qwen3 MoE and
+  DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
+  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
+  on the standalone FFN service only.
+- CI: ready runs the DeepSeek-V2-Lite `afd-deepep-m2n-nccl-graph-dbo-2a2f`
+  case on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
+  H100, and the `nccl` device tests and DeepSeek-V2-Lite graph case on L4.
 
 ## Requirements and limitations
 
-- SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
-  text-only Qwen3.5/Qwen3.6 MoE without DBO.
+All transports:
+
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only Gemma 4 MoE at
+  Attention TP1 without DBO, or DeepSeek-V4 at Attention TP1.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.
 - CUDA graphs are limited to `FULL_DECODE_ONLY`; DBO uses exactly two
   micro-batches and must be enabled on both roles or neither.
-- Every rank must take part in every MoE layer and stage. The transport uses
-  `cpu_timeout_s` and `gpu_timeout_s` for host waits and kernel spins. See
+- Every rank must take part in every MoE layer and stage.
+- Every rank runs the configured transport; there is no fallback.
+
+`afdep`:
+
+- SM90 or newer on every rank; the handshake rejects older GPUs.
+- afdEP-comm installed (see [Installation](#installation)).
+- Rank placement as in [Supported layouts](#supported-layouts).
+- `cpu_timeout_s` and `gpu_timeout_s` bound host waits and kernel spins. See
   [Recovering from a startup failure](#recovering-from-a-startup-failure) for
   failures during collective construction.
-- There is no fallback to another transport.
+
+`nccl`:
+
+- SM80 or newer on every rank; the handshake rejects older GPUs.
+- vLLM's PyNCCL on every rank (`VLLM_DISABLE_PYNCCL` unset, NCCL library
+  loadable); otherwise every rank fails at startup, naming the ranks without
+  it.
+- Any rank placement.
+- The FFN receives rows token-major; DeepGEMM experts permute them.
+- Each FFN rank receives every Attention rank's tokens.
+- `num_sms`, `num_qps`, `cpu_timeout_s`, `gpu_timeout_s` and `network` are
+  ignored, with a warning.
+- No timeout: a rank whose peer died waits in NCCL until it is killed.
+- No `expandable_segments:True` on any rank (`PYTORCH_ALLOC_CONF`, or
+  `PYTORCH_CUDA_ALLOC_CONF` when the former is unset); otherwise every rank
+  fails at startup, naming the ranks that set it. An FFN rank with it hung
+  on its first receive with no error, and Attention receives the combine
+  into the same kind of buffers.
+
+`nixl_afd` (experimental):
+
+- SM90 or newer on every rank; the handshake rejects older GPUs.
+- NIXL with AFD mode installed (see [Installation](#installation)); across
+  NVLink domains, UCX built with GDA.
+- Rank placement as in [Supported layouts](#supported-layouts); across NVLink
+  domains NIXL runs hybrid AFD (RDMA between domains).
+- Hidden size divisible by 256.
+- `num_sms`, `num_qps` and `network` are ignored, with a warning: NIXL picks
+  its kernel SMs and sets up its network itself.
+- `combine_sm_handoff` stays off, with a warning.
 
 ### Recovering from a startup failure
 

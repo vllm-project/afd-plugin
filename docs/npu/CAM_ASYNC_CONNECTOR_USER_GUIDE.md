@@ -12,8 +12,10 @@ Current runtime constraints and validation evidence are summarized in the
 
 > [!WARNING]
 > CAM async is experimental. V4 true DBO boundary qualification and performance
-> remain unverified. The [0.32 validation record](https://github.com/vllm-project/afd-plugin/pull/507)
-> describes historical results and their limitations.
+> remain unverified. Current A3 evidence is recorded in the
+> [0.34 A3 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651);
+> the [0.32 validation record](https://github.com/vllm-project/afd-plugin/pull/507)
+> preserves historical results and their limitations.
 
 ## When to use this connector
 

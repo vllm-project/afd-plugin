@@ -11,7 +11,6 @@ the MoE gate and top-k, and FFN runs only the routed experts.
 """
 
 import copy
-import threading
 from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -20,7 +19,6 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3MoeConfig
 from vllm.config import VllmConfig
-from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_moe as native
 from vllm.platforms import current_platform
 
@@ -34,7 +32,12 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    RemoteFFNProxy,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -45,6 +48,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.model_utils import (
     AFDRoutedExpertsCausalLMHooks,
     AFDRoutedExpertsModelHooks,
+    connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
 
@@ -52,8 +56,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 ROUTED_STAGE = "mlp"
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
 
 
 def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
@@ -63,11 +65,6 @@ def _is_moe_layer(config: Qwen3MoeConfig, layer_idx: int) -> bool:
         and config.num_experts > 0
         and (layer_idx + 1) % config.decoder_sparse_step == 0
     )
-
-
-def _routes_on_attention(afd_config: AFDConfig) -> bool:
-    """Whether the DeepEP M2N runner performs gate and top-k on Attention."""
-    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def _checkpoint_weight_roles(
@@ -106,12 +103,13 @@ def _validate_supported_config(
     # DeepEP M2N routes on Attention. Its FFN runs only routed experts and
     # keeps the native gate built but unused.
     # validate_gpu_model_runner_v2_config requires the Attention-side gate.
-    if afd_config.compute_gate_on_attention and not _routes_on_attention(afd_config):
+    routes_on_attention = connector_requires_attention_topk_routing(afd_config)
+    if afd_config.compute_gate_on_attention and not routes_on_attention:
         raise RuntimeError(
             "AFD Qwen3 MoE requires compute_gate_on_attention=false, except "
             f"with {' or '.join(DEEPEP_M2N_CONNECTORS)}",
         )
-    if _routes_on_attention(afd_config):
+    if routes_on_attention:
         text_config = vllm_config.model_config.hf_text_config
         # The routed FFN runner serves MoE layers only; a dense layer would
         # have no owner.
@@ -142,11 +140,11 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
     # Patch reason: native Qwen3 MoE constructs both Attention and FFN modules.
     # Patch functionality: construct only the large modules owned by the AFD role.
     # Attention MoE layers build vLLM's block from a config view without the
-    # shared expert. Under a lock, qwen3_moe.FusedMoEFactory builds remote
-    # experts with build_expert() for this thread only, until it is restored.
+    # shared expert; use_remote_experts_factory() sends its experts factory
+    # call to build_expert().
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     # is_fused_checkpoint_transposed is accepted for upstream signature parity;
     # AFD never builds the fused-checkpoint MoE path.
     def __init__(
@@ -204,45 +202,28 @@ class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
                 block_config = copy.copy(vllm_config)
                 block_config.model_config = copy.copy(vllm_config.model_config)
                 block_config.model_config.hf_text_config = text_config
-                # This constructor owns the swap from reading vLLM's factory
-                # until restoring it; other Attention constructors wait.
-                with _FACTORY_SWAP_LOCK:
-                    native_factory = native.FusedMoEFactory
-                    if native_factory is not fused_moe.FusedMoEFactory:
-                        raise RuntimeError(
-                            "qwen3_moe.FusedMoEFactory is already replaced"
-                        )
-                    owner = threading.get_ident()
 
-                    # Drops the gate unless Attention computes it, and what
-                    # build_expert() sets itself.
-                    def remote_experts(**kwargs: Any) -> "MoERunner":
-                        # Blocks built on other threads keep vLLM's experts.
-                        if threading.get_ident() != owner:
-                            return native_factory(**kwargs)
-                        for name in (
-                            "quant_config",
-                            "enable_eplb",
-                            "num_redundant_experts",
-                            "is_sequence_parallel",
-                        ):
-                            del kwargs[name]
-                        if not afd_config.compute_gate_on_attention:
-                            kwargs["gate"] = None
-                        return build_expert(vllm_config, **kwargs)
+                # Drops the gate unless Attention computes it, and what
+                # build_expert() sets itself.
+                def remote_experts(**kwargs: Any) -> "MoERunner":
+                    for name in BUILD_EXPERT_FIXED_ARGS:
+                        del kwargs[name]
+                    if not afd_config.compute_gate_on_attention:
+                        kwargs["gate"] = None
+                    return build_expert(vllm_config, **kwargs)
 
-                    native.FusedMoEFactory = remote_experts
-                    try:
-                        self.mlp = native.Qwen3MoeSparseMoeBlock(
-                            vllm_config=block_config,
-                            prefix=f"{prefix}.mlp",
-                        )
-                    finally:
-                        native.FusedMoEFactory = native_factory
+                with use_remote_experts_factory(native, remote_experts):
+                    self.mlp = native.Qwen3MoeSparseMoeBlock(
+                        vllm_config=block_config,
+                        prefix=f"{prefix}.mlp",
+                    )
                 if not afd_config.compute_gate_on_attention:
                     self.mlp.gate = None
                 # TP peers hold the same tokens; each sends only its slice.
-                if _routes_on_attention(afd_config) and self.mlp.tp_size > 1:
+                if (
+                    connector_requires_attention_topk_routing(afd_config)
+                    and self.mlp.tp_size > 1
+                ):
                     self.mlp.is_sequence_parallel = True
             else:
                 self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
@@ -333,8 +314,8 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # Patch functionality: construct AFDQwen3MoeModel and keep the native
     # lifecycle and MoE metadata.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: avoid constructing the full native model first.
         nn.Module.__init__(self)
@@ -405,8 +386,8 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
     # Patch functionality: retain only role-owned checkpoint paths, then use the
     # native loader unchanged for mapping, packing, and loaded-parameter results.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/qwen3_moe.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # ### PATCH START: filter the checkpoint stream by AFD execution role.
         role_weights = filter_role_weights(
@@ -414,7 +395,9 @@ class AFDQwen3MoeForCausalLM(AFDRoutedExpertsCausalLMHooks, native.Qwen3MoeForCa
             role=self.afd_role,
             classify=partial(
                 _checkpoint_weight_roles,
-                routes_on_attention=_routes_on_attention(self.afd_config),
+                routes_on_attention=connector_requires_attention_topk_routing(
+                    self.afd_config
+                ),
             ),
         )
         # ### PATCH END: filter the checkpoint stream by AFD execution role.

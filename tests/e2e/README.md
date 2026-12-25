@@ -1,11 +1,19 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 64
-single-deployment definitions (52 CUDA: 22 V2-Lite, 13 Qwen3 MoE, 9 Qwen3.6
-MoE, 8 DSV4 Flash; 12 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync CAMP2P)
-plus 16 GPU multi-pod entries use model-local `cases.py` builders; CI selects
-16 unique node IDs across ready/merge (7) and weekly (9) gates.
+MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 91
+single-deployment definitions (70 CUDA: 27 V2-Lite, 19 Qwen3 MoE, 9 Qwen3.6
+MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
+Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
+entries use model-local Case builders; CI selects 19 existing node IDs across
+ready/merge (8) and weekly (11) gates, while the DSV4.1 watch is a
+manual/periodic gate.
+
+A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+`models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
+See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
+TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
+These opt-in cases await A5 qualification and are outside the current CI gates.
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
@@ -24,7 +32,8 @@ Key environment variables:
 | --- | --- |
 | `AFD_E2E_BACKEND` | `gpu` or `npu`. |
 | `AFD_E2E_DEVICES` | Comma-separated device IDs (default `0,1,2,3` for 4-device gates; 2A1F uses the first 3). |
-| `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
+| `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen / Gemma 4 suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
+| `AFD_GPU_E2E_FP8_MODEL` | Local `Qwen3-30B-A3B-FP8` path for the Qwen3 MoE Humming case; when unset, it downloads into `HF_HOME`. |
 | `HF_HOME` | Hugging Face cache root; set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` for offline runs. |
 | `AFD_GSM8K_LIMIT` / `AFD_GSM8K_THRESHOLD` | Local debug overrides (`all` runs all 1319 samples). Lowering either marks the run as debug and fails pytest acceptance. |
 | `AFD_E2E_API_PORT_BASE` / `AFD_E2E_AFD_PORT` | Offset API (default `8000`) and AFD rendezvous ports on shared hosts. |
@@ -52,7 +61,7 @@ python -m pytest tests/e2e/test_runner.py
 DeepSeek-V2-Lite selects scenario IDs from `AFD_E2E_BACKEND` at pytest
 collection time, so export the matching backend before running each block.
 
-GPU ready/merge gate (7 cases):
+GPU ready/merge gate (8 cases):
 
 ```bash
 export HF_HOME=/path/to/huggingface
@@ -67,7 +76,8 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]"
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
 ```
 
 NPU manual validation (4 cases; select the P2P entry or explicit node IDs):
@@ -87,29 +97,47 @@ python -m pytest -q -s \
 
 ### DeepEP M2N scenarios
 
-Requires four SM90+ GPUs and `afdEP-comm` (see
+Requires four SM90+ GPUs and `afdEP-comm`, or NIXL for `nixl_afd` (see
 [DeepEP M2N installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)).
-All cases run 2A2F with `compute_gate_on_attention=true`:
+For the Qwen3-30B-A3B cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g. `nixl_afd`) sets
+the connector's transport; unset, it is the default `afdep`. The
+`afd-deepep-m2n-nccl-*` cases always run `nccl`. With `nixl_afd`,
+the Qwen3-30B-A3B-FP8 cases skip (not run with it yet). All cases
+run 2A2F with `compute_gate_on_attention=true`:
 
 | Scenario | Attention | Execution |
 | --- | --- | --- |
 | `afd-deepep-m2n-eager-2a2f` | DP2 x TP1 | Eager |
 | `afd-deepep-m2n-graph-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph |
-| `afd-deepep-m2n-graph-dbo-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph + DBO (weekly CI for Qwen3 MoE) |
+| `afd-deepep-m2n-graph-dbo-2a2f` | DP2 x TP1 | `FULL_DECODE_ONLY` graph + DBO (weekly CI for Qwen3 MoE, with its service twin) |
 | `afd-deepep-m2n-eager-tp2-2a2f` | DP1 x TP2 | Eager |
 | `afd-deepep-m2n-graph-tp2-2a2f` | DP1 x TP2 | `FULL_DECODE_ONLY` graph |
 
 - **Qwen3-30B-A3B** (`test_qwen3_moe_deepep_m2n`) and **DeepSeek-V2-Lite**
   (`test_deepseek_v2_lite_deepep_m2n`) cover all five scenarios;
   `test_qwen3_moe_deepep_m2n_ffn_service` and
-  `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the eager, graph,
-  graph+DBO, and graph-tp2 twins (`afd-deepep-m2n-faas-*-2a2f`) on the
-  [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md).
-  DeepSeek-V2 has no FFN-only shell yet, so the service loads its role-aware
-  AFD model.
+  `test_deepseek_v2_lite_deepep_m2n_ffn_service` run the same five as twins
+  (`afd-deepep-m2n-faas-*-2a2f`) on the
+  [standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md),
+  which loads each model's FFN-only shell.
+- **Qwen3-30B-A3B-FP8** (`test_qwen3_moe_deepep_m2n_fp8_experts`) runs the
+  graph case with the FFN service on the modular kernel vLLM's `auto` picks
+  (`afd-deepep-m2n-faas-fp8-graph-2a2f`; DeepGEMM on SM90, TRT-LLM on SM100;
+  recorded in `run.json.ffn_service`), on vLLM's Humming experts
+  (`afd-deepep-m2n-faas-humming-graph-2a2f`, `--moe-backend humming`, FP8
+  payload; needs humming-kernels in the image) and on vLLM's Marlin experts
+  (`afd-deepep-m2n-faas-marlin-graph-2a2f`, `--moe-backend marlin`, the
+  `standard` wire with a BF16 payload).
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
+- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager and
+  graph text-only (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
+  on the FFN service only, without DBO or Attention TP2; `test_gemma4` runs
+  its native `baseline-{eager,graph}` controls. Every case passes
+  `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
+  corrupts Gemma 4 output even without AFD. The baselines drop the preset's
+  8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
@@ -117,13 +145,29 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
   [`.agents/skills/run-e2e/resources/k8-multi-pod.md`](../../.agents/skills/run-e2e/resources/k8-multi-pod.md).
   For connector-only device tests without a model, see [GPU device tests](../gpu/README.md).
 
+The `afd-deepep-m2n-nccl-*-2a2f` cases run on the `nccl` transport
+(`transport: nccl`, SM80+): `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
+graph-dbo) and `test_deepseek_v2_lite_deepep_m2n_nccl` (eager, graph,
+graph-dbo, graph-tp2). Each launches the deployment of its
+`afd-deepep-m2n-faas-*` case, the FFN on the standalone FFN service as the
+`_nccl` recipe runs it, with `transport: nccl` set on both roles. Only the
+DeepSeek-V2-Lite cases fit 4x L4; the Qwen3 MoE cases need larger GPUs
+(at FFN EP2 each FFN rank holds ~29 GB of BF16 experts).
+
+Every `afdep` scenario has a service twin. The `vllm serve` cases stay for comparison
+until the GPU FFN Worker path is removed
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+
 ```bash
 export AFD_E2E_BACKEND=gpu AFD_E2E_DEVICES=0,1,2,3
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_fp8_experts
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n
 python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
+python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
 ```
 
 ### DeepSeek-V2-Lite 2A1F and full GPU MRV2 matrix
@@ -144,7 +188,9 @@ scope and known DeepSeek-V2-Lite DBO shutdown limitations.
 
 ### Weekly GSM8K
 
-Weekly CI runs 9 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py`:
+Weekly CI runs 11 E2E cases plus `tests/gpu/test_deepep_m2n_gpu.py`,
+`tests/gpu/test_ffn_faas_gpu.py` and, on 4x L4,
+`tests/gpu/test_deepep_m2n_nccl_gpu.py`:
 
 ```bash
 # Qwen3 MoE P2P (4 cases: baseline-graph, afd-{eager,graph,graph-dbo}-2a1f)
@@ -153,19 +199,62 @@ python -m pytest -q -s tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_
 # Qwen3.6 MoE P2P text-only (3 cases: baseline-graph, afd-{eager,graph}-2a1f; GDN DBO unsupported)
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6
 
-# DeepSeek-V2-Lite 2A1F graph+DBO and Qwen3 MoE DeepEP M2N graph+DBO
+# DeepSeek-V2-Lite 2A1F graph+DBO, and Qwen3 MoE DeepEP M2N graph+DBO on
+# `vllm serve` and on the FFN service
 python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-graph-dbo-2a1f]" \
-  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n[afd-deepep-m2n-graph-dbo-2a2f]"
+  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n[afd-deepep-m2n-graph-dbo-2a2f]" \
+  "tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service[afd-deepep-m2n-faas-graph-dbo-2a2f]"
+
+# DeepSeek-V2-Lite DeepEP M2N on the NCCL transport, graph (4x L4)
+python -m pytest -q -s \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]"
 ```
 
 Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.
 
+## MiniMax-M3 NPU cases (manual/periodic)
+
+`tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py` uses the common managed
+Case lifecycle and strict cleanup. The native control is stopped and reaped
+before a subsequent AFD case starts; a leftover listener fails preflight.
+
+| Scenario | Layout | Devices |
+| --- | --- | ---: |
+| `baseline-minimax-m3-eager-4` | Native DP4/TP1/EP | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-2a2f` | Attention DP2/TP1, FFN DP2/TP1 | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-4a4f` | Attention DP4/TP1, FFN DP4/TP1 | 8 |
+
+Select a local MiniMax-M3 text or VL checkpoint that fits the layout; the
+case adds `--language-model-only` only for the VL architecture. The default
+evaluation is GSM8K-100 at accuracy >= 0.90, four concurrent requests and
+2048 output tokens. Graph cases require replay evidence from both roles.
+DBO is disabled, the gate stays on FFN and transport mode is 0.
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3
+export AFD_NPU_E2E_MODEL=/path/to/MiniMax-M3.1-Flash
+python -m pytest -q -s \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[baseline-minimax-m3-eager-4]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-eager-2a2f]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-graph-2a2f]"
+```
+
+For 4A4F select eight devices and the corresponding node IDs. A capacity
+failure on four devices is a failed prerequisite, not permission to relabel
+an eight-device run as the four-device case. These NPU cases remain outside
+the current four-device CUDA PR gate; actual NPU execution is required before
+claiming qualification. Historical manual results are in
+[support](../../docs/support.md#validation-limits); optional token-parity
+steps and the native-to-AFD process handoff are in the
+[MiniMax runbook](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md).
+
 ## DSV4 Flash CUDA qualification
 
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py` qualifies DeepSeek-V4-Flash on
-CUDA with synchronous `P2pNcclAFDConnector` (gate on FFN, 4096 context, 1024
-batch budget, `kv-cache-dtype=fp8`, prefix caching off). Each case runs two
+CUDA with synchronous `P2pNcclAFDConnector` (gate on FFN) and with
+`DeepEPM2NAFDConnector` (gate on Attention), both at 4096 context, 1024 batch
+budget, `kv-cache-dtype=fp8` and prefix caching off. Each case runs two
 rounds of 10 concurrent arithmetic requests (verifying Hash-router token-ID
 freshness across replay) followed by GSM8K:
 
@@ -173,6 +262,7 @@ freshness across replay) followed by GSM8K:
 | --- | --- | ---: |
 | `test_deepseek_v4_flash_gpu` | `baseline-dsv4-flash-{eager,graph}` (DP2/EP2), `afd-dsv4-flash-{eager,graph}-2a2f` | 2 / 4 |
 | `test_deepseek_v4_flash_gpu_dbo` | `baseline-dsv4-flash-{eager,graph}-dbo`, `afd-dsv4-flash-{eager,graph}-dbo-2a2f` | 2 / 4 |
+| `test_deepseek_v4_flash_gpu_deepep_m2n_ffn_service` | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, after one run of `baseline-dsv4-flash-eager-dp4` (DP4/EP4) | 4 |
 
 ```bash
 export HF_HOME=/path/to/huggingface
@@ -181,7 +271,27 @@ export AFD_GPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash
 
 python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_gpu.py::test_deepseek_v4_flash_gpu
 python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_gpu.py::test_deepseek_v4_flash_gpu_dbo
+python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_gpu.py::test_deepseek_v4_flash_gpu_deepep_m2n_ffn_service
 ```
+
+The DeepEP M2N suite runs the same workload over `DeepEPM2NAFDConnector`
+with the gate on Attention and the FFN on the
+[standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md) with
+`--moe-backend marlin`. It needs four SM90+ GPUs and `afdEP-comm`. The FFN
+receives routes, not token IDs, so these cases have no Hash input check.
+Instead, the entry first runs the native control
+`baseline-dsv4-flash-eager-dp4`, and each case's two concurrent rounds are
+compared with the control's over the top 20 candidates of every generated
+token. On average a case must list at least 0.84 of the control's
+candidates, and the logprob gap over the candidates both list must stay
+within 1.0; a candidate only one run lists counts against the first limit
+alone. On H100, native and correct AFD runs share 0.86 to 0.90 of the
+candidates at 0.55 to 0.72 apart, and one Hash layer routed with another
+token's routes shares 0.82 at 1.2 apart. The control runs DP4/EP4 to fit 80 GB
+GPUs; the DP2/EP2 baselines hold about 77 GiB of weights per GPU. Like the
+FFN, the control runs `--moe-backend marlin`. To run one
+case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
+output path of a finished control run; without it the case is a debug run.
 
 Defaults: API/AFD ports `19480`/`6457`, startup timeout `1800s` (override via
 `AFD_GPU_DSV4_E2E_API_PORT`, `AFD_GPU_DSV4_E2E_AFD_PORT`,
@@ -222,7 +332,8 @@ python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py
 Defaults: API ports `19280`/`19281`, AFD port `6455`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_E2E_API_PORT`, `AFD_NPU_DSV4_E2E_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`). Build the 910C
-operators before running. For qualification runs, retain `git rev-parse HEAD`,
+operators before running. For operator-level round-trip numerical checks, see
+[operator checks](operators/README.md). For qualification runs, retain `git rev-parse HEAD`,
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
 
@@ -269,6 +380,30 @@ python -m pytest -q -s \
 
 Defaults: API ports `19380`/`19381`, AFD port `6456`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_SYNC_E2E_API_PORT`, `AFD_NPU_DSV4_SYNC_E2E_AFD_PORT`,
+`AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
+
+## DeepSeek-V4.1 sync CAMP2P watch (local A5, 8 NPUs)
+
+`tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py` is a repeated
+end-to-end watch for the DeepSeek-V4.1 synchronous `CAMP2pAFDConnector` path.
+It starts Attention DP4/TP1 + FFN DP4/TP1 with the gate on FFN, `FULL_DECODE_ONLY`
+graph, Engram on Attention only, 9216 context, 64 sequences, 3072 batch tokens,
+and `--no-swa-bounded-replay`, then sends three rounds of four chat requests.
+Each round requires non-empty answers; this is a liveness/plumbing watch, not an
+accuracy oracle.
+
+The case requires the plugin branch carrying the V4.1 registration (#693) and an
+official/MXFP checkpoint:
+
+```bash
+export AFD_E2E_BACKEND=npu
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4.1-Flash
+AFD_E2E_DEVICES=0,1,2,3,4,5,6,7 python -m pytest -q -s \
+  tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py
+```
+
+Defaults: API port `19380`, AFD port `6456`, startup timeout `1800s` (override
+via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
 
 ## DSV4 Flash DSpark core cases (local A3)

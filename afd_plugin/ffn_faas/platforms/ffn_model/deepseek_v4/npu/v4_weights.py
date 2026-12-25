@@ -33,8 +33,9 @@ from afd_plugin.model_executor.ffn.npu.expert_weights import (
 class RoutedParameterContainer(nn.Module):
     """Factory hook that retains native parameters without a forward runner.
 
-    The explicit keyword contract matches vLLM ced6857's FusedMoEFactory runner
-    hook. Changes fail at construction instead of disappearing in **kwargs.
+    The explicit keyword contract matches the FusedMoEFactory runner hook in
+    vLLM 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca. Changes fail at construction
+    instead of disappearing in **kwargs.
     No MoERunner, MC2 dispatcher or opposite-role module is constructed.
     """
 
@@ -136,7 +137,7 @@ class V4RoutedWeightOwner(nn.Module):
         layers[key] = layer
         return layer
 
-    # Upstream: vLLM-Ascend 8d4409d6256d8a6729140ddcc0d1889e3f96cdd6,
+    # Upstream: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
     # vllm_ascend/models/deepseek_v4/model.py, AscendDeepseekV4ForCausalLM.
     # Adaptation reason: reuse its expert-aware name mapping/weight_loader
     # without constructing a CausalLM. The receiver contract is hf config,

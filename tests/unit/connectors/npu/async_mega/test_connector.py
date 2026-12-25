@@ -135,7 +135,7 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
         def query(self):
             return False
 
-    connector.lane.completion = _PendingEvent()
+    connector.lane.stream = SimpleNamespace(record_event=_PendingEvent)
 
     with pytest.raises(RuntimeError, match="retain resources"):
         connector.close()
@@ -173,7 +173,7 @@ def _attention_connector(num_ubatches=2):
     connector.ubatch_outputs = [None] * num_ubatches
     connector._recv_locks = [threading.Lock() for _ in range(num_ubatches)]
     connector._send_lock = threading.Lock()
-    connector.attn_tp = 1
+    connector.attn_ranks_per_dp = 1
     connector.role_rank = 0
     connector.ops = _FakeOps()
     return connector

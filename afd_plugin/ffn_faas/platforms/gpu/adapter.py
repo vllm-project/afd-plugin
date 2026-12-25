@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR
 from afd_plugin.ffn_faas.interfaces import FFNLaunch
 from afd_plugin.ffn_faas.platforms.gpu.settings import (
-    BF16_PAYLOAD,
     FFN_GRAPH_MODE,
     GPUFFNConfig,
 )
@@ -68,6 +67,21 @@ def uses_cuda_graphs(args: Namespace) -> bool:
     return True
 
 
+def resolve_model(model: str) -> str:
+    """Return the model as ``vllm serve`` takes it.
+
+    An existing local path is returned resolved. Any other name, such as
+    ``Qwen/Qwen3-30B-A3B``, is a Hugging Face model ID: vLLM's config and
+    weight loaders download it, as on the Worker path. A missing absolute path
+    raises ``FileNotFoundError``, so a mistyped folder is a usage error rather
+    than a Hub lookup.
+    """
+    path = Path(model).expanduser()
+    if path.is_absolute() or path.exists():
+        return str(path.resolve(strict=True))
+    return model
+
+
 class GPUDeepEPM2NAdapter:
     """Keep GPU, topology and connector options out of the host loop.
 
@@ -96,9 +110,10 @@ class GPUDeepEPM2NAdapter:
         the ``ffn`` role, and the ``torchrun`` ``WORLD_SIZE``,
         ``--data-parallel-size`` and ``afd.num_ffn_ranks`` must agree. TP is 1
         with expert parallelism, so vLLM's EP group is the F world. The model
-        path is resolved without interpreting its architecture; vLLM and the
-        AFD model registry own model selection. Raises ``ValueError`` or
-        ``OSError``, which the entry point reports as a usage error.
+        goes through ``resolve_model`` without interpreting its architecture;
+        vLLM and the AFD model registry own model selection. Raises
+        ``ValueError`` or ``OSError``, which the entry point reports as a usage
+        error.
         """
         afd, launcher = configure_ffn_engine_args(args, connector=DEEPEP_M2N_CONNECTOR)
         if args.tensor_parallel_size != 1 or not args.enable_expert_parallel:
@@ -106,10 +121,10 @@ class GPUDeepEPM2NAdapter:
                 "GPU standalone FFN requires --tensor-parallel-size 1 and "
                 "--enable-expert-parallel"
             )
-        model_path = Path(args.model).resolve(strict=True)
-        args.model = str(model_path)
+        model = resolve_model(args.model)
+        args.model = model
         settings = GPUFFNConfig(
-            model=model_path,
+            model=model,
             ffn_ranks=launcher.world_size,
             rank=launcher.rank,
             local_rank=launcher.local_rank,
@@ -121,12 +136,11 @@ class GPUDeepEPM2NAdapter:
         return FFNLaunch(
             rank=launcher.rank,
             local_rank=launcher.local_rank,
-            model_path=str(model_path),
+            model_path=model,
             backend_name=DEEPEP_M2N_CONNECTOR,
             shutdown_timeout=settings.shutdown_timeout,
             backend_factory=partial(create_backend, settings, args),
             initial_status={
-                "payload_format": BF16_PAYLOAD,
                 "num_lanes": settings.num_lanes,
                 "graph_mode": settings.graph_mode,
                 "dbo": settings.dbo,

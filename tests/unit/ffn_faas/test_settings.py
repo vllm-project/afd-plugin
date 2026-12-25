@@ -50,6 +50,36 @@ def test_engine_configuration_keeps_user_values(checkpoint_dir, launcher, positi
 
 
 @pytest.mark.parametrize(
+    "ffn_ranks,rank,given,expected",
+    [
+        pytest.param(1, 0, None, None, id="one-rank"),
+        pytest.param(1, 0, 0, None, id="one-rank-given"),
+        pytest.param(2, 1, None, 1, id="two-ranks"),
+        pytest.param(2, 1, 1, 1, id="two-ranks-given"),
+    ],
+)
+def test_data_parallel_rank_is_set_only_for_several_ffn_ranks(
+    checkpoint_dir, monkeypatch, ffn_ranks, rank, given, expected
+):
+    """vLLM reads an explicit DP rank as external DP load balancing and refuses
+    that at DP 1, so one FFN rank leaves it unset, even a matching one given on
+    the command line. Several FFN ranks keep the launcher's RANK."""
+    monkeypatch.setenv("WORLD_SIZE", str(ffn_ranks))
+    monkeypatch.setenv("RANK", str(rank))
+    monkeypatch.setenv("LOCAL_RANK", str(rank))
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    args = cam_cli_args(
+        checkpoint_dir, data_parallel_size=ffn_ranks, data_parallel_rank=given
+    )
+    args.additional_config["afd"]["num_ffn_ranks"] = ffn_ranks
+
+    launch = AscendCAMAdapter().configure(args)
+
+    assert (launch.rank, launch.local_rank) == (rank, rank)
+    assert args.data_parallel_rank == expected
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"data_parallel_size": 1},

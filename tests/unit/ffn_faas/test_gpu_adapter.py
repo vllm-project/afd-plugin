@@ -17,6 +17,7 @@ from afd_plugin.ffn_faas.platforms import get_platform_adapter
 REPO_ROOT = Path(__file__).resolve().parents[3]
 NATIVE_MODULES = ("torch", "vllm", "afdep", "deep_gemm")
 GRAPH = ("--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}')
+HUB_MODEL_ID = "Qwen/Qwen3-30B-A3B"
 
 
 def _afd_config(**overrides) -> str:
@@ -45,15 +46,15 @@ def configure(tmp_path):
     pytest.importorskip("vllm")
     from afd_plugin.ffn_faas.__main__ import create_parser
 
-    model = tmp_path / "model"
-    model.mkdir()
+    local_model = tmp_path / "model"
+    local_model.mkdir()
 
-    def run(*options, afd=None, data_parallel_size="2"):
+    def run(*options, afd=None, data_parallel_size="2", model=str(local_model)):
         adapter = get_platform_adapter("gpu-deepep-m2n")
         args = create_parser(adapter).parse_args(
             [
                 "serve",
-                str(model),
+                model,
                 "--backend",
                 "gpu-deepep-m2n",
                 "--data-parallel-size",
@@ -96,7 +97,6 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert launch.model_path == str((tmp_path / "model").resolve())
     assert launch.backend_name == "DeepEPM2NAFDConnector"
     assert launch.initial_status == {
-        "payload_format": "bf16",
         "num_lanes": 2,
         "graph_mode": "FULL_DECODE_ONLY",
         "dbo": True,
@@ -107,6 +107,22 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert args.data_parallel_rank == 1
     assert args.distributed_executor_backend == "external_launcher"
     assert args.skip_tokenizer_init and args.enable_ep_weight_filter
+
+
+def test_a_hugging_face_model_id_not_present_locally_is_left_to_vllm(
+    launch_env, configure, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)  # no folder of that name here
+
+    launch, args = configure("--enforce-eager", model=HUB_MODEL_ID)
+
+    assert launch.model_path == HUB_MODEL_ID
+    assert args.model == HUB_MODEL_ID
+
+
+def test_a_missing_absolute_model_path_is_rejected(launch_env, configure, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        configure("--enforce-eager", model=str(tmp_path / "missing"))
 
 
 def test_eager_launch_runs_one_lane(launch_env, configure):
@@ -146,12 +162,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
             {"connector_extra_config": {"num_lanes": 2}},
             "num_lanes",
         ),
-        (
-            {},
-            ("--enforce-eager",),
-            {"connector_extra_config": {"payload_format": "fp8_block128_fp32"}},
-            "payload_format='bf16'",
-        ),
     ],
     ids=[
         "world-size",
@@ -160,7 +170,6 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         "tensor-parallel",
         "connector",
         "lanes-vs-dbo",
-        "fp8-payload",
     ],
 )
 def test_invalid_launch_is_rejected(
@@ -203,3 +212,25 @@ def test_cli_reports_a_bad_launch_as_a_usage_error(tmp_path):
     )
     assert result.returncode == 2
     assert "must agree" in result.stderr
+
+
+def test_one_ffn_rank_leaves_the_data_parallel_rank_to_vllm(monkeypatch, configure):
+    """A 2P1A1F-style single FFN rank: vLLM reads an explicit DP rank as
+    external DP load balancing and refuses that at DP 1."""
+    for key, value in {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}.items():
+        monkeypatch.setenv(key, value)
+    launch, args = configure(
+        *GRAPH,
+        "--enable-dbo",
+        afd={"num_attention_ranks": 1, "num_ffn_ranks": 1},
+        data_parallel_size="1",
+    )
+
+    assert (launch.rank, launch.local_rank) == (0, 0)
+    assert launch.initial_status["num_lanes"] == 2
+    # vLLM selects external load balancing from these two engine arguments.
+    from vllm.engine.arg_utils import EngineArgs
+
+    engine_args = EngineArgs.from_cli_args(args)
+    assert engine_args.data_parallel_rank is None
+    assert not engine_args.data_parallel_external_lb

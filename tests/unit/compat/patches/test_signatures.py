@@ -190,6 +190,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="dbo-dispatch",
         ),
         pytest.param(
+            GPU_DP,
+            None,
+            "sync_cudagraph_and_dp_padding",
+            "gpu_mrv2_ubatching",
+            None,
+            id="dbo-padding-sync",
+        ),
+        pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
             None,
             "prepare_inputs_to_capture",
@@ -220,6 +228,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             None,
             "ubatch-prepare",
             id="ubatch-prepare",
+        ),
+        pytest.param(
+            GPU_UBATCH,
+            "UBatchRunner",
+            "prepare",
+            None,
+            "dsa-indexer-sm-budget",
+            id="dsa-indexer-sm-budget",
         ),
         pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
@@ -334,7 +350,8 @@ def test_patch_preserves_upstream_signature(
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
         adapter_module == "gpu_mrv2_ubatching"
-        or scope_name in {"fullgraph-replay", "v4-workspace-slot"}
+        or scope_name
+        in {"fullgraph-replay", "v4-workspace-slot", "dsa-indexer-sm-budget"}
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
@@ -413,6 +430,14 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter._use_flashmla_workspace_slot(binding, 0)
+    elif scope_name == "dsa-indexer-sm-budget":
+        # GLM-5.x DBO binds this inside the AFD preparation wrapper, which the
+        # ubatch-prepare case checks; check the inner replacement directly.
+        from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as adapter
+
+        native_class = getattr(target, owner)
+        binding = native_class.__new__(native_class)
+        scope = adapter.use_dsa_indexer_sm_budget(binding)
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

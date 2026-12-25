@@ -45,7 +45,7 @@ repos:
       - id: markdownlint-cli2
         language_version: lts
         args: [--fix]
-        files: (^docs/|^recipe/|(^|/)README\.md$)
+        files: (^docs/|^recipe/|^tests/.*\.md$|(^|/)README\.md$)
         # Agent skill docs and CLAUDE.md are not user-facing docs/READMEs.
         exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/|^\.agents/
 
@@ -116,6 +116,13 @@ repos:
         language: python
         files: ^\.buildkite/.*\.ya?ml$
         additional_dependencies: [pyyaml, check-jsonschema==0.38.0]
+
+      - id: check-docs
+        name: Validate documentation links and design contracts
+        entry: python tools/pre_commit/check_docs.py
+        language: python
+        pass_filenames: false
+        files: (\.md$|^afd_plugin/|^csrc/|^tests/|^\.github/CODEOWNERS$|^setup\.py$|^MANIFEST\.in$|^pyproject\.toml$|^tools/pre_commit/check_docs\.py$)
 
       - id: suggestion
         name: Suggestion

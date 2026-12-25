@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deploy DSV4 Flash with Async Mega"
+  short_description: "Launch the A5 eight-card Async Mega recipe and verify serving"
+  default_prompt: "Use $deploy-dsv4-flash-mega to launch DeepSeek-V4-Flash on eight A5 NPUs with the 4A4F Async Mega recipe and verify multi-token inference."

@@ -1356,7 +1356,13 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
             services.ensure_alive()
             services.finish()
         record["execution"] = {"status": "passed"}
-        record["acceptance_passed"] = record["configuration"]["eligible"]
+        graceful_ok = (
+            not effective.require_graceful_shutdown
+            or record.get("shutdown", {}).get("status") == "graceful"
+        )
+        record["acceptance_passed"] = (
+            record["configuration"]["eligible"] and graceful_ok
+        )
         return record
     except BaseException as exc:
         record["execution"] = {
@@ -1369,6 +1375,8 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
                 phase_record["error"] = str(exc)
         raise
     finally:
+        if effective.deployment.ffn_service is not None:
+            record["ffn_service"] = services.ffn_service_experts()
         (environment.output_path / "run.json").write_text(
             json.dumps(record, indent=2) + "\n"
         )

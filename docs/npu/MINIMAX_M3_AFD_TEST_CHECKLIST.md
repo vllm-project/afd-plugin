@@ -1,8 +1,10 @@
-# MiniMax-M3 AFD 验证方案（PR #530）
+# MiniMax-M3 AFD 验证方案（PR #694）
 
 本文件是交给服务器 agent 执行的自包含 runbook：第 0 节是执行契约（怎么准备、
-何时停止、交什么证据），第 1 节起是逐阶段命令与判据。**当前 PR 只完成了 CPU
-契约层验证，A 组之后的所有项均未在 NPU 上执行过**，不要把"未执行"记为"通过"。
+何时停止、交什么证据），第 1 节起是逐阶段命令与判据。历史 A5 结果及其版本范围见
+[支持与验证记录](../support.md#validation-limits)。当前代码的设备回归优先执行
+[MiniMax E2E 用例](../../tests/e2e/README.md#minimax-m3-npu-cases-manualperiodic)，
+下面的逐阶段命令用于定位权重、角色边界和输出差异。
 
 ## 0. 执行契约（先读完再动手）
 
@@ -57,9 +59,9 @@ gate 留在 FFN 侧，Attention 只发送归一化后的 hidden states。`comput
 | A（静态门禁） | A1–A5 全绿 | 停止。属环境/依赖问题，修好环境后从 A 重跑 |
 | B（权重归属 dry-run） | 无 `unclassified`，计数自洽 | 停止并上报报错 key。属代码问题，不要绕过 |
 | C（native 控制组） | 服务能起，16 条请求有输出 | 停止。说明权重/环境本身不可用，与 AFD 无关 |
-| D（AFD eager 1A1F） | `mismatches: 0` | 记录 diff；先跑完 H，再停止，不进入 E/F/G |
+| D（AFD eager 2A2F/TP2） | `mismatches: 0` | 记录 diff；先跑完 H，再停止，不进入 E/F/G |
 | E（长 prompt） | 完成且与 native 一致 | 停止，附 connector/attention 日志尾部 |
-| F（图模式 / DBO） | 与 native 一致 | 记录为 `failed`，可继续 G/H（F 属可选组） |
+| F（图模式） | 与 native 一致 | 记录为 `failed`，可继续 G/H（F 属可选组） |
 | G（VL text-only） | 启动成功且 0 mismatch | 记录并继续 H |
 | H（负向契约 7 条） | 7/7 命中预期错误 | 记录未命中的用例，继续 I |
 | I（角色隔离） | Attention HBM 明显低于 FFN | 记录数据即可，不阻塞 |
@@ -77,7 +79,7 @@ runs/<ts>/B_weights/    counts.log  index.json(仅路径引用)
 runs/<ts>/C_native/     native_eager.log  native_eager.json
 runs/<ts>/D_afd_eager/  afd_attn.log  afd_ffn.log  afd_eager.json  diff.log
 runs/<ts>/E_long/       long_prompt.log  long_prompt.json
-runs/<ts>/F_graph_dbo/  attn.log  ffn.log  compare.log
+runs/<ts>/F_graph/      attn.log  ffn.log  compare.log
 runs/<ts>/G_vl/         attn.log  ffn.log  compare.log
 runs/<ts>/H_negative/   h1.log ... h7.log
 runs/<ts>/I_memory/     npu_smi_before.txt  npu_smi_after.txt
@@ -91,7 +93,7 @@ runs/<ts>/SUMMARY.md
 ### 0.6 上报模板（每条失败一段，不要合并）
 
 ```text
-阶段: D（AFD eager 1A1F）
+阶段: D（AFD eager 2A2F/TP2）
 命令: <完整命令>
 期望: mismatches: 0
 实际: mismatches: 3 / 启动超时 / 报错文本
@@ -134,12 +136,13 @@ mkdir -p runs
 ### A1. 单元测试与注册表
 
 ```bash
-python -m pytest tests/unit/model_executor/models/test_minimax_m3_weight_policy.py \
+python -m pytest tests/unit/model_executor/models/npu/test_minimax_m3.py \
+                 tests/unit/model_executor/models/test_model_utils.py \
                  tests/unit/package/test_package.py -q
 ```
 
-**预期**：全部通过。`test_minimax_m3_weight_policy.py` 在缺 `torch`/`vllm`/`vllm_ascend`
-的机器上会整体 skip，这不算通过——必须在依赖齐全的环境里看到 `passed`。
+**预期**：全部通过。MiniMax 构造、权重加载和真实远端代理的协议测试仅需 CPU
+PyTorch，不依赖安装 vLLM 或 vLLM-Ascend；缺 PyTorch 时的 skip 不计为执行通过。
 
 ### A2. pre-commit 等价门禁
 
@@ -147,9 +150,7 @@ python -m pytest tests/unit/model_executor/models/test_minimax_m3_weight_policy.
 pre-commit run --from-ref origin/main --to-ref HEAD
 ```
 
-**预期**：除 `mixed-line-ending` 外全部通过。该 hook 在 Windows
-（`core.autocrlf=true`）上会因工作树 CRLF 误报，Linux 上是干净的；本机已用
-`git hash-object --no-filters` 逐文件确认 blob 为纯 LF。
+**预期**：全部通过，包括行尾、类型、文档与格式检查。
 
 ### A3. 适配器注册可解析
 
@@ -204,7 +205,7 @@ print("vllm_ascend", getattr(vllm_ascend, "__version__", "unknown"))
 PY
 ```
 
-**预期**：`torch_npu` 可导入，`vllm` 为 `0.32.0`，`vllm_ascend` 与固定提交一致。
+**预期**：`torch_npu` 可导入，`vllm` 为 `0.34.0`，`vllm_ascend` 与固定提交一致。
 注意 AFD 只注册 `AFD*` 别名类，原生 `MiniMaxM3*` 仍由 vLLM-Ascend 的注册表解析。
 
 ---
@@ -237,12 +238,12 @@ PY
 **预期**：
 
 - 不抛 `RuntimeError: unclassified MiniMax-M3 checkpoint weight`；
-- `both` 等于 embedding / final norm / lm_head 的数量；
+- `both` 为 0，embedding / final norm / lm_head 只归 Attention；
 - 文本 checkpoint 的 `dropped` 为 0 或有 `mtp` 层时等于 MTP 参数数；
 - VL checkpoint 的 `dropped` 等于 `vision_tower` + `multi_modal_projector` +
   `patch_merge_mlp` 参数数。
 
-**不通过时**：把报错的 key 贴到 PR #530，需要扩展
+**不通过时**：把报错的 key 记录到 PR #694 的验证结果，需要扩展
 `_checkpoint_weight_roles` 的 stage 分类，而不是放宽为"未分类即双侧加载"。
 
 ---
@@ -254,12 +255,16 @@ PY
 ### C1. 起服务（纯文本 checkpoint）
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1 VLLM_PLUGINS=ascend \
+command -v ss >/dev/null || { echo '需要安装 iproute2/iproute，缺 ss 时停止'; exit 1; }
+ASCEND_RT_VISIBLE_DEVICES=0,1 \
+VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,ascend_service_profiling \
 vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
   --host 127.0.0.1 --port 18000 \
   --tensor-parallel-size 2 --max-model-len 4096 --max-num-seqs 8 \
   --enable-expert-parallel --enforce-eager \
   > runs/native_eager.log 2>&1 &
+NATIVE_PID=$!
+printf '%s\n' "$NATIVE_PID" > runs/native.pid
 ```
 
 **注意**：`--language-model-only` 只对**多模态 checkpoint** 有效；文本 checkpoint
@@ -289,7 +294,9 @@ req = urllib.request.Request(
     f"http://127.0.0.1:{port}/v1/completions", body,
     {"Content-Type": "application/json"})
 data = json.load(urllib.request.urlopen(req, timeout=1800))
-json.dump([c["text"] for c in data["choices"]], open(out, "w"))
+texts = [c["text"] for c in sorted(data["choices"], key=lambda c: c["index"])]
+assert len(texts) == len(prompts) and all(text.strip() for text in texts)
+json.dump(texts, open(out, "w"))
 print("saved", out, "prompt_tokens", data["usage"]["prompt_tokens"])
 PY
 ```
@@ -297,9 +304,44 @@ PY
 **预期**：16 条 greedy 输出写入 `runs/native_eager.json`，`finish_reason` 为
 `length` 或 `stop`，无空串。
 
+### C3. 停止并回收 native 服务，再复用设备和端口
+
+C1、C2、C3 和 D 组在同一个 shell 中执行，确保 `wait` 可以回收本 shell 的子进程。
+
+```bash
+NATIVE_PID="$(cat runs/native.pid)"
+kill -INT "$NATIVE_PID"
+for _ in $(seq 1 120); do
+  state="$(ps -o stat= -p "$NATIVE_PID")"
+  [[ -z "$state" || "$state" == Z* ]] && break
+  sleep 1
+done
+state="$(ps -o stat= -p "$NATIVE_PID")"
+if [[ -n "$state" && "$state" != Z* ]]; then
+  echo 'native 未退出，保留日志并停止，不启动 AFD' >&2
+  exit 1
+fi
+native_status=0
+wait "$NATIVE_PID" || native_status=$?
+[[ "$native_status" == 0 || "$native_status" == 130 ]] || {
+  echo "native 退出异常: $native_status" >&2; exit 1;
+}
+python - <<'PY'
+import socket
+for port in (18000, 18001):
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", port))
+print("native reaped; AFD HTTP ports are free")
+PY
+npu-smi info
+```
+
+确认设备 0、1 无本次 native worker 残留后再进入 D；若端口或设备仍被占用，
+记录 PID 并停止，不对未知进程执行 kill。
+
 ---
 
-## D. AFD eager 基线（1A1F，同步 CAMP2p，FFN 侧 gating）
+## D. AFD eager 基线（2A2F/TP2，同步 CAMP2p，FFN 侧 gating）
 
 拓扑：Attention 2 die（`0,1`）+ FFN 2 die（`2,3`），`compute_gate_on_attention=false`，
 `quant_mode=0`。两个进程的 `host`/`port`/`num_attention_ranks`/`num_ffn_ranks` 必须
@@ -308,24 +350,78 @@ PY
 ### D1. 先起 FFN 角色
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=2,3 VLLM_PLUGINS=ascend,afd \
+ASCEND_RT_VISIBLE_DEVICES=2,3 \
+VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,ascend_service_profiling,afd \
 vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
   --host 127.0.0.1 --port 18001 \
   --tensor-parallel-size 2 --max-model-len 4096 --max-num-seqs 8 \
   --enable-expert-parallel --enforce-eager \
   --additional-config '{"afd":{"role":"ffn","connector":"CAMP2pAFDConnector","host":"'"$HOST"'","port":'"$AFD_PORT"',"num_attention_ranks":2,"num_ffn_ranks":2,"compute_gate_on_attention":false,"connector_extra_config":{"ffn_core_num":8,"hccl_buffer_size":2048,"quant_mode":0}}}' \
   > runs/afd_ffn.log 2>&1 &
+FFN_PID=$!
+printf '%s\n' "$FFN_PID" > runs/afd_ffn.pid
 ```
 
 ### D2. 再起 Attention 角色
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1 VLLM_PLUGINS=ascend,afd \
+ASCEND_RT_VISIBLE_DEVICES=0,1 \
+VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,ascend_service_profiling,afd \
 vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
   --host 127.0.0.1 --port 18000 \
   --tensor-parallel-size 2 --max-model-len 4096 --max-num-seqs 8 \
+  --enable-expert-parallel --enforce-eager \
   --additional-config '{"afd":{"role":"attention","connector":"CAMP2pAFDConnector","host":"'"$HOST"'","port":'"$AFD_PORT"',"num_attention_ranks":2,"num_ffn_ranks":2,"compute_gate_on_attention":false,"connector_extra_config":{"attn_core_num":8,"hccl_buffer_size":2048,"quant_mode":0}}}' \
   > runs/afd_attn.log 2>&1 &
+ATTN_PID=$!
+printf '%s\n' "$ATTN_PID" > runs/afd_attn.pid
+
+require_afd_listener() {
+python - "$ATTN_PID" "$SERVED" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+launcher, served = int(sys.argv[1]), sys.argv[2]
+deadline = time.monotonic() + 1800
+while True:
+    os.kill(launcher, 0)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18000/v1/models", timeout=5) as response:
+            models = json.load(response)
+        if served not in {item["id"] for item in models["data"]}:
+            raise RuntimeError("AFD returned an unexpected served model")
+        break
+    except (urllib.error.URLError, TimeoutError):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("AFD readiness timeout") from None
+        time.sleep(1)
+
+listeners = subprocess.check_output(
+    ["ss", "-H", "-ltnp", "sport = :18000"], text=True
+)
+owners = {int(pid) for pid in re.findall(r"pid=(\d+)", listeners)}
+if not owners:
+    raise RuntimeError("Cannot identify the API listener; check ss permissions")
+for owner in owners:
+    current = owner
+    seen = set()
+    while current > 1 and current not in seen and current != launcher:
+        seen.add(current)
+        status = Path(f"/proc/{current}/status").read_text()
+        current = int(re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE).group(1))
+    if current != launcher:
+        raise RuntimeError(f"Listener {owner} is not owned by AFD launcher {launcher}")
+print(f"AFD ready; launcher={launcher}; listener_pids={sorted(owners)}")
+PY
+}
+require_afd_listener || exit 1
 ```
 
 **预期**：
@@ -342,6 +438,7 @@ vllm serve "$MODEL" --trust-remote-code --served-model-name "$SERVED" \
 ### D3. 同一负载，对比 greedy 输出
 
 ```bash
+require_afd_listener || exit 1
 python - "$SERVED" 18000 runs/native_eager.json runs/afd_eager.json <<'PY'
 import json, sys, urllib.request
 
@@ -360,13 +457,17 @@ req = urllib.request.Request(
     f"http://127.0.0.1:{port}/v1/completions", body,
     {"Content-Type": "application/json"})
 data = json.load(urllib.request.urlopen(req, timeout=1800))
-texts = [c["text"] for c in data["choices"]]
+texts = [c["text"] for c in sorted(data["choices"], key=lambda c: c["index"])]
+assert len(texts) == len(prompts) and all(text.strip() for text in texts)
 json.dump(texts, open(out, "w"))
 ref = json.load(open(baseline))
+assert len(ref) == len(texts)
 bad = [(i, a, b) for i, (a, b) in enumerate(zip(ref, texts)) if a != b]
 print("mismatches:", len(bad))
 for i, a, b in bad[:4]:
     print(f"#{i}\n  native: {a[:80]!r}\n  afd   : {b[:80]!r}")
+if bad:
+    raise SystemExit(1)
 PY
 ```
 
@@ -406,7 +507,7 @@ PY
 
 ---
 
-## F. 图模式与 DBO（可选，D 组通过后再做）
+## F. 图模式（可选，D 组通过后再做）
 
 在 D1/D2 两条命令上追加：
 
@@ -416,14 +517,9 @@ PY
 
 同时**显式去掉** D 组加的 `--enforce-eager`（图模式不接受该参数）。
 
-以及 DBO：
+DBO 不纳入本次 MiniMax 验收，保持关闭。
 
-```bash
-  --enable-dbo --dbo-decode-token-threshold 2 \
-  --dbo-prefill-token-threshold 12 --ubatch-size 2
-```
-
-**预期**：图捕获阶段无 OOM、capture size 覆盖实际 batch；DBO 下 16 条 greedy
+**预期**：图捕获阶段无 OOM、capture size 覆盖实际 batch；16 条 greedy
 输出仍与 `runs/native_eager.json` 完全一致。若图模式失败但 eager 通过，先记录
 失败阶段（capture vs replay）再判断是否需降级，不要直接改适配器代码。
 
@@ -482,7 +578,7 @@ npu-smi info
 
 **预期**：Attention 侧进程的 HBM 明显低于 FFN 侧（Mixtral 型 MoE 的专家权重只在
 FFN 侧）。若两侧接近，说明 `load_weights` 过滤没有生效，回到 B/D 组排查
-`_iter_role_weights` 是否被 `super().load_weights` 二次消费。
+共享 `filter_role_weights` 的分类结果及原生 loader 的加载记录。
 
 ---
 
@@ -498,16 +594,16 @@ runs/
   afd_ffn.log           npu_smi_before.txt / npu_smi_after.txt
 ```
 
-1. 把以下结论回填 PR #530 的 Test Result：
+1. 把以下结论保存到 PR #694 对应的本地验证记录：
 
 | 项 | 结果 |
 | --- | --- |
 | A1–A5 静态门禁 | |
 | B 权重归属 dry-run | |
 | C native 控制组 | |
-| D AFD eager 1A1F 输出一致性 | mismatches = ? |
+| D AFD eager 2A2F/TP2 输出一致性 | mismatches = ? |
 | E 长 prompt | |
-| F 图模式 / DBO | |
+| F 图模式 | |
 | G VL + `--language-model-only` | |
 | H 负向契约 7/7 | |
 | I 角色内存隔离 | |

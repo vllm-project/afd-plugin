@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from afdep import Config, Lanes
 
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
+    AFDEP_TRANSPORT_TRAITS,
     LaneBuildContext,
     M2NLanes,
     M2NTransport,
@@ -41,6 +42,8 @@ AFDEP_FP8_PAYLOAD: Final[AfdepPayload] = "fp8"
 class AfdepCommTransport(M2NTransport):
     """One afdEP-comm ``Buffer`` per lane on the transport group."""
 
+    traits = AFDEP_TRANSPORT_TRAITS
+
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[DispatchHandle]:
         config = Config(
             capacity_tokens_per_rank=context.capacity_tokens_per_rank,
@@ -54,6 +57,9 @@ class AfdepCommTransport(M2NTransport):
             attention_ranks=context.attention_ranks,
             ffn_ranks_per_domain=context.transport_layout.ffn_ranks_per_domain,
             expert_alignment=context.expert_alignment,
+            # DeepEP's dispatch argument: False receives token-major rows
+            # (afdEP-comm 1.3.0); their replies stay BF16.
+            do_expand=not context.token_major,
             payload=(
                 AFDEP_FP8_PAYLOAD if context.use_fp8_payload else AFDEP_BF16_PAYLOAD
             ),

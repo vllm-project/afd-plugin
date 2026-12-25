@@ -136,13 +136,17 @@ class AFDMetadataProviderMixin:
             for ub in ubatch_slices
         ]
         for stage_idx, context in enumerate(forward_contexts):
+            context.additional_kwargs = dict(context.additional_kwargs or {})
+            if "afd_valid_rows" in context.additional_kwargs:
+                metadata.tokens_unpadded_lens[stage_idx] = context.additional_kwargs[
+                    "afd_valid_rows"
+                ]
             stage = metadata.clone()
             stage.stage_idx = stage_idx
             stage.tokens_start_loc = [metadata.tokens_start_loc[stage_idx]]
             stage.requests_start_loc = [metadata.requests_start_loc[stage_idx]]
             stage.tokens_lens = [metadata.tokens_lens[stage_idx]]
             stage.tokens_unpadded_lens = [metadata.tokens_unpadded_lens[stage_idx]]
-            context.additional_kwargs = dict(context.additional_kwargs or {})
             context.additional_kwargs["afd_metadata"] = stage
         self._afd_pending_metadata = metadata
         self._afd_suppress_metadata_send = True

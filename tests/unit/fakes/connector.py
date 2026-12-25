@@ -78,10 +78,12 @@ class FakeRoutedConnector(AFDRoutedExpertsConnector):
     def close(self) -> None:
         self.events.append(("close",))
 
-    def init_afd_connector(self, *, moe_layer_indices=None, local_experts=None):
+    max_received_rows = (16, 1)
+
+    def init_afd_connector(self, *, moe_layer_indices=None, experts_spec=None):
         self.init_kwargs = {
             "moe_layer_indices": moe_layer_indices,
-            "local_experts": local_experts,
+            "experts_spec": experts_spec,
         }
         self.initialized = True
 
@@ -109,8 +111,8 @@ class FakeRoutedConnector(AFDRoutedExpertsConnector):
             ),
         )
 
-    def run_experts(self, payload, weights):
-        self.events.append(("run", payload.hidden_states, weights))
+    def run_experts(self, payload, experts):
+        self.events.append(("run", payload.hidden_states, experts))
         return f"out({payload.hidden_states})"
 
     def send_ffn_output(self, ffn_output, context, **kwargs) -> None:

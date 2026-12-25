@@ -9,6 +9,17 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 
+class LoadedModel:
+    """Small loader result retaining inference-only parameter state."""
+
+    def __init__(self):
+        self.trainable = True
+
+    def requires_grad_(self, enabled):
+        self.trainable = enabled
+        return self
+
+
 def load_host_module(monkeypatch, name):
     spec = importlib.util.spec_from_file_location(
         name, Path(__file__).resolve().parents[3] / (name.replace(".", "/") + ".py")

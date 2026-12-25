@@ -287,6 +287,39 @@ def test_routed_transport_preserves_runner_and_gate_policy(
         )
 
 
+@pytest.mark.parametrize(
+    "architecture, model",
+    [
+        ("DeepseekV4ForCausalLM", "DeepSeek-V4"),
+        ("AFDDeepseekV4ForCausalLM", "DeepSeek-V4"),
+        ("Gemma4ForCausalLM", "Gemma 4"),
+        ("AFDGemma4ForCausalLM", "Gemma 4"),
+        ("GlmMoeDsaForCausalLM", "GLM-5.x"),
+        ("AFDGlmMoeDsaForCausalLM", "GLM-5.x"),
+    ],
+)
+def test_routed_transport_requires_attention_tp1(mrv2_config, architecture, model):
+    mrv2_config.additional_config["afd"].update(
+        connector="DeepEPM2NAFDConnector",
+        compute_gate_on_attention=True,
+        num_attention_ranks=2,
+    )
+    mrv2_config.parallel_config.data_parallel_size = 1
+    mrv2_config.parallel_config.tensor_parallel_size = 2
+    # DP1/TP2 with matching rank counts passes every other check (Qwen3 MoE).
+    validate_gpu_model_runner_v2_config(
+        mrv2_config, expected_role="attention", device_type="cuda"
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    with pytest.raises(
+        RuntimeError,
+        match=f"AFD {model} with DeepEPM2NAFDConnector requires tensor_parallel_size=1",
+    ):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role="attention", device_type="cuda"
+        )
+
+
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize(
     "architecture, accepted",
@@ -298,14 +331,26 @@ def test_routed_transport_preserves_runner_and_gate_policy(
         pytest.param("AFDQwen3MoeRoutedExperts", True, id="afd-qwen3-moe-routed"),
         pytest.param("DeepseekV2ForCausalLM", True, id="deepseek-v2"),
         pytest.param("AFDDeepseekV2ForCausalLM", True, id="afd-deepseek-v2"),
+        pytest.param("GlmMoeDsaForCausalLM", True, id="glm-moe-dsa"),
+        pytest.param("AFDGlmMoeDsaForCausalLM", True, id="afd-glm-moe-dsa"),
+        # The FFN-only model the routed-experts architecture map selects.
+        pytest.param("AFDGlmMoeDsaRoutedExperts", True, id="afd-glm-routed-experts"),
         pytest.param("DeepseekV2RoutedExperts", True, id="deepseek-v2-routed"),
         pytest.param("AFDDeepseekV2RoutedExperts", True, id="afd-deepseek-v2-routed"),
         pytest.param("DeepseekV3ForCausalLM", False, id="deepseek-v3"),
         pytest.param("AFDDeepseekV3ForCausalLM", False, id="afd-deepseek-v3"),
+        pytest.param("Gemma4ForCausalLM", True, id="gemma4"),
+        pytest.param("AFDGemma4ForCausalLM", True, id="afd-gemma4"),
+        pytest.param("Gemma4RoutedExperts", True, id="gemma4-routed"),
+        pytest.param("AFDGemma4RoutedExperts", True, id="afd-gemma4-routed"),
+        # The checkpoint's multimodal class; AFD serves the text-only one.
+        pytest.param("Gemma4ForConditionalGeneration", False, id="gemma4-multimodal"),
         pytest.param("Qwen3_5MoeForConditionalGeneration", True, id="qwen3-5-moe"),
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"
         ),
+        pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
+        pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
     ],
 )
 def test_routed_transport_requires_model_that_routes_on_attention(
@@ -315,10 +360,12 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         role=role, connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
     )
     mrv2_config.model_config.hf_config.architectures = [architecture]
+    # GLM-5.x runs its FFN on the standalone FFN service only.
+    ffn_service = role == "ffn" and "GlmMoeDsa" in architecture
 
     if accepted:
         validate_gpu_model_runner_v2_config(
-            mrv2_config, expected_role=role, device_type="cuda"
+            mrv2_config, expected_role=role, device_type="cuda", ffn_service=ffn_service
         )
         return
     # Workers validate before the connector joins the AFD world; rejecting a
@@ -327,6 +374,77 @@ def test_routed_transport_requires_model_that_routes_on_attention(
     with pytest.raises(RuntimeError, match="DeepEPM2NAFDConnector supports only"):
         validate_gpu_model_runner_v2_config(
             mrv2_config, expected_role=role, device_type="cuda"
+        )
+
+
+_GLM_ARCHITECTURES = {
+    "attention": ("GlmMoeDsaForCausalLM", "AFDGlmMoeDsaForCausalLM"),
+    # AFDFFNWorker validates the checkpoint's architecture, the FFN service
+    # the FFN-only alias it has already selected.
+    "ffn": (
+        "GlmMoeDsaForCausalLM",
+        "AFDGlmMoeDsaForCausalLM",
+        "AFDGlmMoeDsaRoutedExperts",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "role, architecture",
+    [
+        pytest.param(role, architecture, id=f"{role}-{architecture}")
+        for role, architectures in _GLM_ARCHITECTURES.items()
+        for architecture in architectures
+    ],
+)
+# torchrun runs both FFN hosts under external_launcher, so the executor must
+# not decide which host it is.
+@pytest.mark.parametrize("executor", ["mp", "external_launcher"])
+@pytest.mark.parametrize(
+    "connector, ffn_service, error",
+    [
+        pytest.param(
+            "P2pNcclAFDConnector",
+            True,
+            "AFD GLM-5.x on CUDA supports only",
+            id="p2p",
+        ),
+        pytest.param(
+            "DeepEPM2NAFDConnector",
+            False,
+            "AFD GLM-5.x runs the FFN on the standalone FFN service",
+            id="m2n-ffn-worker",
+        ),
+        pytest.param("DeepEPM2NAFDConnector", True, None, id="m2n-ffn-service"),
+    ],
+)
+def test_glm_preflight_admits_only_m2n_with_the_ffn_service(
+    monkeypatch,
+    mrv2_config,
+    role,
+    architecture,
+    executor,
+    connector,
+    ffn_service,
+    error,
+):
+    mrv2_config.additional_config["afd"].update(
+        role=role, connector=connector, compute_gate_on_attention=True
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    mrv2_config.parallel_config.distributed_executor_backend = executor
+    # Only the FFN role has two hosts; Attention never passes ffn_service.
+    caller = {"ffn_service": ffn_service} if role == "ffn" else {}
+    if error is None or (role == "attention" and connector != "P2pNcclAFDConnector"):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda", **caller
+        )
+        return
+    # Rejected before distributed init, without the model runtime.
+    monkeypatch.setitem(sys.modules, MODEL_UTILS_MODULE, None)
+    with pytest.raises(RuntimeError, match=error):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda", **caller
         )
 
 

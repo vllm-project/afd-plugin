@@ -124,8 +124,17 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
         "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
         "AFDDSparkDeepseekV4ForCausalLM"
     ),
+    # CUDA follows native vLLM, which serves GLM-5.x with the NVIDIA DSA model;
+    # NPU keeps the DeepSeek V2-derived wrapper.
     "GlmMoeDsaForCausalLM": (
         "afd_plugin.model_executor.models.deepseek_v2:AFDGlmMoeDsaForCausalLM"
+        if importlib.util.find_spec("torch_npu") is not None
+        else "afd_plugin.model_executor.models.deepseek_v32:AFDGlmMoeDsaForCausalLM"
+    ),
+    # FFN-only GLM-5.x model for routed-experts connectors (CUDA only; the
+    # routed-experts architecture map applies to CUDA).
+    "GlmMoeDsaRoutedExperts": (
+        "afd_plugin.model_executor.models.deepseek_v32:AFDGlmMoeDsaRoutedExperts"
     ),
 }
 
@@ -138,6 +147,15 @@ _QWEN_MODEL_REGISTRATIONS = {
     ),
 }
 
+_GEMMA4_MODEL_REGISTRATIONS = {
+    "Gemma4ForCausalLM": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4ForCausalLM"
+    ),
+    "Gemma4RoutedExperts": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
+    ),
+}
+
 _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     {
         "Qwen3_5MoeForConditionalGeneration": (
@@ -146,9 +164,18 @@ _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     }
 )
 
-# The native MiniMax-M3 implementation is Ascend-only, so both architectures
-# resolve to the NPU adapter. Non-NPU hosts are rejected when the AFD model
+# The native DeepSeek-V4.1 implementation is Ascend-only, so the architecture
+# resolves to the NPU adapter. Non-NPU hosts are rejected when the AFD model
 # config is built, before any model module is imported.
+_DEEPSEEK_V41_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "DeepseekV41ForCausalLM": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41:"
+            "AFDDeepseekV41ForCausalLM"
+        ),
+    }
+)
+
 _MINIMAX_MODEL_REGISTRATIONS = MappingProxyType(
     {
         "MiniMaxM3SparseForCausalLM": (
@@ -165,8 +192,10 @@ _MINIMAX_MODEL_REGISTRATIONS = MappingProxyType(
 _MODEL_REGISTRATIONS = MappingProxyType(
     {
         **_DEEPSEEK_MODEL_REGISTRATIONS,
+        **_GEMMA4_MODEL_REGISTRATIONS,
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
+        **_DEEPSEEK_V41_MODEL_REGISTRATIONS,
         **_MINIMAX_MODEL_REGISTRATIONS,
     }
 )
@@ -268,6 +297,8 @@ __all__ = [
     "parse_optional_afd_config",
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
+    "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
+    "_GEMMA4_MODEL_REGISTRATIONS",
     "_MINIMAX_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",

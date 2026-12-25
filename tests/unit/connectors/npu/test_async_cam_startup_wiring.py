@@ -28,6 +28,7 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
 from tests.unit.fakes.async_ffn import (
+    LoadedModel,
     load_async_modules,
     load_ffn_owners,
     load_host_module,
@@ -313,21 +314,6 @@ def test_mega_binding_failure_reaches_peer_and_retains_resources(
     with pytest.raises(RuntimeError, match="startup retains resources"):
         h.runner.shutdown()
     assert h.connector.is_initialized
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "ffn_two_stream",
-        "ffn_compute_aic_num",
-        "ffn_compute_aiv_num",
-        "ffn_combine_aiv_num",
-    ],
-)
-def test_removed_two_stream_options_are_rejected(modules, field):
-    _, connector, _ = modules
-    with pytest.raises(ValueError, match="unknown AFD async connector_extra_config"):
-        connector.AFDAsyncExtraInfo.from_mapping({field: True})
 
 
 @pytest.mark.parametrize("mode", ["eager", "full"])
@@ -955,11 +941,12 @@ def test_ffn_runner_loads_model_and_rejects_second_load(
     connector = SimpleNamespace(
         ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
     )
-    device, model = SimpleNamespace(type="npu"), object()
+    device, model = SimpleNamespace(type="npu"), LoadedModel()
     connector_name = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
     config = npu_vllm_config(role="ffn", connector=connector_name)
     config.model_config.enforce_eager = False
     config.model_config.hf_config = SimpleNamespace(num_hidden_layers=43)
+    config.model_config.hf_text_config = config.model_config.hf_config
     config.scheduler_config.max_num_seqs = 6
     config.load_config = object()
     if speculative_tokens is not None:
@@ -1003,6 +990,8 @@ def test_ffn_runner_loads_model_and_rejects_second_load(
         vllm_config=config, model_config=config.model_config
     )
     assert runner.get_model() is model and runner.model_memory_usage == 1234
+    if not async_connector:
+        assert model.trainable is False
     with pytest.raises(RuntimeError, match="already loaded"):
         runner.load_model()
 

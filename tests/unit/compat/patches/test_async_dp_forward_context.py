@@ -147,9 +147,13 @@ def _load_patch_module(monkeypatch: pytest.MonkeyPatch, *, version: str = "0.34.
         "vllm_ascend.worker.v2.aclgraph_utils",
     ):
         monkeypatch.delitem(sys.modules, name, raising=False)
-    ascend_alias = types.ModuleType("vllm_ascend.ascend_forward_context")
-    vars(ascend_alias)["set_forward_context"] = forward_module.set_forward_context
-    monkeypatch.setitem(sys.modules, ascend_alias.__name__, ascend_alias)
+    for name in (
+        "vllm_ascend.ascend_forward_context",
+        "vllm_ascend.models.deepseek_v41.decoder_replay_state",
+    ):
+        consumer = types.ModuleType(name)
+        vars(consumer)["set_forward_context"] = forward_module.set_forward_context
+        monkeypatch.setitem(sys.modules, name, consumer)
     source = (
         Path(__file__).resolve().parents[4]
         / "afd_plugin/compat/patches/async_dp_forward_context.py"
@@ -161,14 +165,24 @@ def _load_patch_module(monkeypatch: pytest.MonkeyPatch, *, version: str = "0.34.
     return module
 
 
-def test_async_dp_forward_context_skips_dp_metadata(monkeypatch):
+@pytest.mark.parametrize(
+    ("alias", "connector"),
+    [
+        ("vllm_ascend.ascend_forward_context", "CAMAsyncAFDConnector"),
+        (
+            "vllm_ascend.models.deepseek_v41.decoder_replay_state",
+            "CAMAsyncMegaAFDConnector",
+        ),
+    ],
+)
+def test_async_dp_forward_context_skips_dp_metadata(monkeypatch, alias, connector):
     _load_patch_module(monkeypatch)
     forward_module = sys.modules["vllm.forward_context"]
-    ascend_alias = sys.modules["vllm_ascend.ascend_forward_context"]
+    ascend_alias = sys.modules[alias]
 
     with ascend_alias.set_forward_context(
         attn_metadata=object(),
-        vllm_config=_config(),
+        vllm_config=_config(connector=connector),
         num_tokens=4,
     ):
         context = forward_module.current_forward_context
