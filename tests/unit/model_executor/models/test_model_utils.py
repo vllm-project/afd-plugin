@@ -186,8 +186,13 @@ def test_model_config_rewrites_architecture_in_private_copy(
             "AFDGemma4ForCausalLM",
             "AFDGemma4RoutedExperts",
         ),
+        (
+            "Qwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeRoutedExperts",
+        ),
     ],
-    ids=["qwen3-moe", "deepseek-v2", "gemma4"],
+    ids=["qwen3-moe", "deepseek-v2", "gemma4", "qwen3-5-moe"],
 )
 @pytest.mark.parametrize(
     "routed_experts_connector",
@@ -287,7 +292,12 @@ def test_model_config_preserves_unregistered_architecture(model_utils):
 
 @pytest.mark.parametrize(
     "architecture",
-    ["Qwen3_5MoeForConditionalGeneration", "AFDQwen3_5MoeForConditionalGeneration"],
+    [
+        "Qwen3_5MoeForConditionalGeneration",
+        "AFDQwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeRoutedExperts",
+        "AFDQwen3_5MoeRoutedExperts",
+    ],
 )
 def test_model_config_rejects_qwen_on_npu_without_mutation(model_utils, architecture):
     hf_config = SimpleNamespace(architectures=[architecture])

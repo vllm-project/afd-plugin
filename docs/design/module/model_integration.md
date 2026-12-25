@@ -167,7 +167,8 @@ plain attribute instead of probing with `getattr`.
 | Adapter | Pairs | Why |
 | --- | --- | --- |
 | DeepSeek V2 family | Base, routed experts, router logits | Serves routed-experts connectors and GPU P2P with the gate on Attention. |
-| Qwen3 MoE, Qwen3.5/3.6 | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
+| Qwen3 MoE | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
+| Qwen3.5/3.6 | Base | With DeepEP M2N, the FFN role is the experts-only shell, which serves the routed experts itself. |
 | Gemma 4 | Base, on the CausalLM | DeepEP M2N only; Attention keeps vLLM's inner model, and the FFN role is the experts-only shell, which serves the routed experts itself. |
 | CUDA DeepSeek V4 | Base, routed experts | Gate on Attention only with DeepEP M2N. Its MoE sits under `layer.ffn`, so its inner model overrides `get_routed_experts`. |
 | Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
@@ -192,7 +193,7 @@ hook implementations and router payload.
 | Gemma 4 CUDA role boundary | [`gemma4.py`](../../../afd_plugin/model_executor/models/gemma4.py) | [`test_gemma4.py`](../../../tests/unit/model_executor/models/test_gemma4.py) |
 | CUDA routed-experts kernels | [`ffn/gpu/routed_experts.py`](../../../afd_plugin/model_executor/ffn/gpu/routed_experts.py) | [`test_routed_experts.py`](../../../tests/unit/model_executor/ffn/gpu/test_routed_experts.py), FFN expert output vs fp32 math in [`test_deepep_m2n_gpu.py`](../../../tests/gpu/test_deepep_m2n_gpu.py) |
 | CUDA remote-experts boundary | [`ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py), [`gpu/p2p.py`](../../../afd_plugin/connectors/gpu/p2p.py) | [`test_remote.py`](../../../tests/unit/model_executor/ffn/test_remote.py), [`test_p2p_experts_contract.py`](../../../tests/unit/connectors/test_p2p_experts_contract.py), [`test_deepseek_v2_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_proxy.py), bit-exact native-kernel parity in [`test_attention_routing.py`](../../../tests/gpu/test_attention_routing.py) |
-| Shared FFN-only routed-experts shell | [`ffn/experts_shell.py`](../../../afd_plugin/model_executor/ffn/experts_shell.py), [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py), [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py) | [`test_experts_shell.py`](../../../tests/unit/model_executor/ffn/test_experts_shell.py), [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), bit-exact GPU checkpoint expert-view parity in [`test_experts_shell_gpu.py`](../../../tests/gpu/test_experts_shell_gpu.py) |
+| Shared FFN-only routed-experts shell | [`ffn/experts_shell.py`](../../../afd_plugin/model_executor/ffn/experts_shell.py), [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py), [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py), [`qwen3_5.py`](../../../afd_plugin/model_executor/models/qwen3_5.py) | [`test_experts_shell.py`](../../../tests/unit/model_executor/ffn/test_experts_shell.py), [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), [`test_qwen3_5_routed_experts.py`](../../../tests/unit/model_executor/models/test_qwen3_5_routed_experts.py), bit-exact GPU checkpoint expert-view parity in [`test_experts_shell_gpu.py`](../../../tests/gpu/test_experts_shell_gpu.py) |
 | Forward-context adapter | [`forward_context.py`](../../../afd_plugin/forward_context.py) | [`test_forward_context.py`](../../../tests/unit/test_forward_context.py) |
 | NPU Async CAM native DBO handoff | [`async_cam_dbo.py`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_dbo.py), [`npu/ubatch_runner.py`](../../../afd_plugin/v1/worker/npu/ubatch_runner.py) | [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py) |
 | Ascend DeepSeek V4 FFN W8A8 post-load scales | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [`test_deepseek_v4_weights.py`](../../../tests/unit/model_executor/models/npu/test_deepseek_v4_weights.py) |
@@ -223,15 +224,17 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
 | `Qwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` |
+| `Qwen3_5MoeRoutedExperts` | `AFDQwen3_5MoeRoutedExperts` | `AFDQwen3_5MoeRoutedExperts` (internal FFN-only alias) |
 
 Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
 checkpoint architecture and resolve to vLLM's native model class.
 For CUDA FFN workers and standalone GPU FFN services using a routed-experts
-connector, Qwen3 MoE, DeepSeek V2 and Gemma 4 select their internal FFN-only
-shell alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts` /
-`AFDGemma4RoutedExperts`, backed by `AFDFFNExpertsModel`) instead of the
-CausalLM wrapper.
+connector, Qwen3 MoE, DeepSeek V2, Gemma 4 and Qwen3.5/3.6 select their
+internal FFN-only shell alias (`AFDQwen3MoeRoutedExperts` /
+`AFDDeepseekV2RoutedExperts` / `AFDGemma4RoutedExperts` /
+`AFDQwen3_5MoeRoutedExperts`, backed by `AFDFFNExpertsModel`) instead of the
+full model wrapper.
 
 The DeepSeek and DeepSeek V2/V3/V3.2 aliases, and the GLM alias on NPU, share
 the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, DeepSeek
@@ -254,7 +257,7 @@ needed by the split execution.
 | Attention module and KV-facing computation | Constructed and executed. | Not constructed. |
 | MoE with `compute_gate_on_attention=false` | CUDA constructs the native MoE shell without a gate; its experts are a `FusedMoEFactory` runner without expert weights that sends the hidden states. NPU sends after post-Attention normalization. | Native gate and experts are constructed and executed from connector input. |
 | MoE with `compute_gate_on_attention=true`, CUDA P2P | CUDA keeps the native gate on the shell and passes it to the `FusedMoEFactory` runner, which applies it and sends the router logits with the hidden states. | Expert MLP is constructed and consumes transferred router logits or routed payloads without rerunning the gate. |
-| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, or the full native block of Qwen3.5/3.6 or DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
+| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, only the routed experts for Qwen3.5/3.6 (`AFDQwen3_5MoeRoutedExperts`), or the full native block of DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
 | Dense MLP, normal mode | Not constructed; output is sent after post-Attention normalization. | Constructed and executed from connector input. |
 | Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed and a dense-layer FFN compute request is rejected. |
 | Embedding, final norm, pipeline placeholders | Created according to the pinned pipeline-rank rules. | Same wrapper lifecycle rules; only role-required parameters are loaded. |
@@ -529,7 +532,8 @@ built from a config view without the shared expert, then drops the gate and
 the shared-expert gate; it sends hidden states only, and FFN owns the gate and
 all experts. With DeepEP M2N, as in DeepSeek's M2N row, Attention keeps the
 gate and the gated shared expert, sends the routes and runs the shared expert;
-FFN loads the gate and shared expert too but runs only routed experts. At
+the FFN role builds `AFDQwen3_5MoeRoutedExperts`, which holds and loads only
+the routed experts, as vLLM's block builds them. At
 Attention TP > 1 the block is built from a parallel-config view with vLLM's
 token split on, so vLLM builds the shared expert whole and each TP rank runs it
 on its own slice. A shared expert that vLLM would fuse into the experts kernel
@@ -654,7 +658,8 @@ filtering:
   parameters because those layers execute on Attention.
 - With a routed-experts connector (DeepEP M2N), DeepSeek's MoE `shared_experts`
   parameters load on Attention only; FFN builds its MoE without shared experts.
-  Qwen3.5/3.6 loads its gate and gated shared expert on both roles instead.
+  Qwen3.5/3.6's FFN shell loads only the routed experts, so its gate and gated
+  shared expert load on Attention only too.
 - Model-specific missing, fused, redundant, and pipeline parameters retain the
   upstream skip/mapping behavior instead of being treated as AFD errors.
 
