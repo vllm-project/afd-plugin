@@ -13,15 +13,6 @@ import importlib.metadata as metadata
 import traceback
 from types import SimpleNamespace
 
-_GLM_CONFIG_ARCHITECTURES = (
-    "GlmLoopForCausalLM",
-    "GlmLoopForConditionalGeneration",
-    "AFDGlmLoopForCausalLM",
-    "AFDGlmLoopForConditionalGeneration",
-    "AFDGlm54SyncFFN",
-    "AFDGlm54MegaFFN",
-)
-
 
 def _version(name: str) -> str:
     try:
@@ -92,16 +83,30 @@ def _probe_config_map():
 
     from afd_plugin.compat.patches.npu.glm54_config import (
         AFDGlm54ModelConfig,
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
     )
 
+    architectures = (
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+    )
     missing = [
         architecture
-        for architecture in _GLM_CONFIG_ARCHITECTURES
+        for architecture in architectures
         if MODELS_CONFIG_MAP.get(architecture) is not AFDGlm54ModelConfig
     ]
     if missing:
         raise AssertionError(f"missing GLM config hooks: {missing}")
-    return f"{len(_GLM_CONFIG_ARCHITECTURES)} GLM config hooks installed"
+    return f"{len(architectures)} GLM config hooks installed"
 
 
 def _probe_registry_classes():
@@ -120,6 +125,12 @@ def _probe_registry_classes():
 
 
 def _probe_admission_helper():
+    from afd_plugin.compat.patches.npu.glm54_config import (
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
+    )
     from afd_plugin.model_executor.models.model_utils import (
         has_afd_model_registration,
     )
@@ -131,13 +142,13 @@ def _probe_admission_helper():
             )
         )
 
-    if not accepted("AFDGlmLoopForCausalLM"):
+    if not accepted(GLM54_AFD_CAUSAL_LM_ARCHITECTURE):
         raise AssertionError("A alias is not admitted")
-    if not accepted("AFDGlm54SyncFFN"):
+    if not accepted(GLM54_SYNC_FFN_ARCHITECTURE):
         raise AssertionError("F alias is not admitted")
-    if accepted("AFDGlmLoopForConditionalGeneration"):
+    if accepted(GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE):
         raise AssertionError("unimplemented conditional alias is admitted")
-    if accepted("AFDGlm54MegaFFN"):
+    if accepted(GLM54_MEGA_FFN_ARCHITECTURE):
         raise AssertionError("unimplemented Mega alias is admitted")
     return "F/A admitted; conditional/Mega rejected"
 
