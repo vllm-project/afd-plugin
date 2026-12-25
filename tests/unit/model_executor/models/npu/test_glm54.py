@@ -4,16 +4,24 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from afd_plugin.config import CAMP2P_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall  # noqa: E402
-from afd_plugin.model_executor.models.npu.glm54 import Glm54FfnShell  # noqa: E402
+from afd_plugin.model_executor.models.npu import glm54  # noqa: E402
+from afd_plugin.model_executor.models.npu.glm54 import (  # noqa: E402
+    AFDGlm54SyncFFN,
+    Glm54FfnShell,
+)
 from afd_plugin.model_executor.models.npu.glm54_weights import (  # noqa: E402
     Glm54ExecutionPlan,
     Glm54FfnCall,
 )
+from tests.unit.fakes.glm54 import Glm54TestLayout  # noqa: E402
 
 
 def _plan() -> Glm54ExecutionPlan:
@@ -77,3 +85,122 @@ def test_shell_rejects_dense_or_unknown_logical_slots():
     shell, _ = _shell()
     with pytest.raises(ValueError, match="not a remote FFN call"):
         shell.compute_ffn_output(torch.tensor([[1.0]]), layer_idx=0)
+
+
+def _fake_native(built: list[object]) -> SimpleNamespace:
+    class _Layout:
+        @staticmethod
+        def from_config(_config):
+            return Glm54TestLayout(
+                start=26, loop_layers=28, cycles=2, physical_layers=78
+            )
+
+    class _MoE(torch.nn.Module):
+        def __init__(
+            self,
+            *,
+            config,
+            parallel_config,
+            quant_config,
+            prefix,
+            routed_scale_mode,
+        ):
+            super().__init__()
+            self.prefix = prefix
+            self.routed_scale_mode = routed_scale_mode
+            built.append(self)
+
+        def forward(self, hidden_states):
+            return hidden_states
+
+    class _DeepseekModel:
+        @staticmethod
+        def load_weights(_model, weights):
+            return {name for name, _ in weights}
+
+    scale_mode = SimpleNamespace(
+        ROUTER="router",
+        OUTPUT="output",
+        OUTPUT_FP16_GUARD="output-fp16-guard",
+    )
+    deepseek_v2 = SimpleNamespace(
+        DeepseekV2MoE=_MoE,
+        DeepseekV2Model=_DeepseekModel,
+        RoutedScaleMode=scale_mode,
+        rocm_aiter_ops=SimpleNamespace(is_fused_moe_enabled=lambda: False),
+    )
+    return SimpleNamespace(
+        layout=SimpleNamespace(
+            Glm54Layout=_Layout,
+            remap_glm54_weight_name=lambda name, _layout: name,
+        ),
+        glm_model=SimpleNamespace(
+            map_glm54_checkpoint_weight=lambda name, tensor, _quant: (name, tensor),
+        ),
+        deepseek_v2=deepseek_v2,
+    )
+
+
+def _sync_ffn_config(*, role: str = "ffn", connector: str = CAMP2P_CONNECTOR):
+    text_config = SimpleNamespace(
+        model_type="glm_loop_text",
+        first_k_dense_replace=3,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+    )
+    return SimpleNamespace(
+        additional_config={"afd": {"role": role, "connector": connector}},
+        model_config=SimpleNamespace(hf_text_config=text_config),
+        parallel_config=SimpleNamespace(
+            eplb_config=SimpleNamespace(num_redundant_experts=0)
+        ),
+        quant_config=None,
+    )
+
+
+def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
+    built: list[object] = []
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
+
+    model = AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
+
+    assert len(built) == 75
+    assert built[0].prefix == "model.layers.3.mlp"
+    assert built[-1].prefix == "model.layers.105.mlp"
+    assert {module.prefix for module in built} == {
+        f"model.layers.{slot}.mlp" for slot in model.get_experts_layer_indices()
+    }
+    assert all(module.routed_scale_mode == "output-fp16-guard" for module in built)
+    assert len(model.get_ffn_execution_plan()) == 103
+    hidden = torch.tensor([[1.0]])
+    assert model.compute_ffn_output(hidden, layer_idx=54) is hidden
+
+
+def test_sync_ffn_filters_checkpoint_to_ffn_owned_tensors(monkeypatch):
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native([]))
+    model = AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
+    weights = [
+        ("model.layers.3.self_attn.q_proj.weight", "attn"),
+        ("model.layers.3.mlp.gate.weight", "gate"),
+        ("model.layers.3.mlp.shared_experts.down_proj.weight", "shared"),
+        ("model.layers.3.mlp.experts.0.w13_weight", "routed"),
+        ("model.visual.blocks.0.weight", "vision"),
+    ]
+
+    loaded = model.load_weights(iter(weights))
+
+    assert loaded == {
+        "model.layers.3.mlp.gate.weight",
+        "model.layers.3.mlp.shared_experts.down_proj.weight",
+        "model.layers.3.mlp.experts.0.w13_weight",
+    }
+
+
+def test_sync_ffn_rejects_other_roles_and_connectors(monkeypatch):
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native([]))
+    with pytest.raises(ValueError, match="requires the FFN role"):
+        AFDGlm54SyncFFN(vllm_config=_sync_ffn_config(role="attention"))
+    with pytest.raises(ValueError, match="requires CAMP2pAFDConnector"):
+        AFDGlm54SyncFFN(
+            vllm_config=_sync_ffn_config(connector="CAMAsyncMegaAFDConnector")
+        )
