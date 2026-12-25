@@ -983,6 +983,25 @@ def test_a_transported_pair_is_refused_for_experts_that_take_another_activation(
     assert experts.seen == [], "expert execution ran on mismatched quantization"
 
 
+def test_a_transported_pair_reaches_experts_that_take_an_fp8_activation(loaded):
+    """W8A8MXFP and W4A8MXFP accept the transported E4M3 pair."""
+
+    module, context, _ = loaded
+    context._EXTRA_CTX.moe_comm_method = _AllGatherComm(_moe_config())
+    experts = _Experts()
+    experts.quant_type = 6  # W4A8MXFP: FP8 activation, FP4 weights
+    component = module.AFDExternalRoutingMoE(experts)
+
+    component.forward(
+        torch.zeros(4, 64, dtype=torch.float8_e4m3fn),
+        topk_ids=torch.zeros(4, 1, dtype=torch.int32),
+        topk_weights=torch.ones(4, 1),
+        activation_scale=_e8m0_rows(4, 2),
+    )
+
+    assert experts.seen, "the routed experts never ran"
+
+
 class _PlanConnector:
     """Return one payload per (logical call, stage) and record wire identity."""
 
