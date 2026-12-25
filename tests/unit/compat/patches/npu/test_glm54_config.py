@@ -27,6 +27,12 @@ from afd_plugin.config import (
     CAMP2P_CONNECTOR,
     MEGA_CONNECTOR,
 )
+from afd_plugin.model_executor.models.model_utils import (
+    get_afd_model_config,
+    has_afd_model_registration,
+)
+from afd_plugin.validation import validate_npu_model_runner_v2_config
+from tests.unit.fakes.vllm_config import npu_vllm_config
 
 
 def _model_config(
@@ -597,3 +603,54 @@ def test_register_glm54_model_configs_installs_native_and_aliases():
         GLM54_MEGA_FFN_ARCHITECTURE,
     }
     assert set(model_config_map.values()) == {AFDGlm54ModelConfig}
+
+
+def test_ffn_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
+    """The real config hook, admission check, and selector agree on the F alias."""
+    _install_fake_native(monkeypatch)
+    vllm_config = npu_vllm_config(role="ffn")
+    vllm_config.quant_config = None
+    hf_config = vllm_config.model_config.hf_config
+    hf_config.architectures = [GLM54_CAUSAL_LM_ARCHITECTURE]
+    vllm_config.model_config.hf_text_config = hf_config
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert vllm_config.model_config.hf_config.architectures == [
+        GLM54_SYNC_FFN_ARCHITECTURE
+    ]
+    assert has_afd_model_registration(vllm_config.model_config)
+    validate_npu_model_runner_v2_config(
+        vllm_config,
+        expected_role="ffn",
+        device_type="npu",
+    )
+    selected = get_afd_model_config(
+        vllm_config.model_config,
+        device_type="npu",
+    )
+    assert selected.hf_config.architectures == [
+        GLM54_SYNC_FFN_ARCHITECTURE
+    ]
+
+    from afd_plugin import _GLM54_MODEL_REGISTRATIONS
+
+    assert _GLM54_MODEL_REGISTRATIONS[GLM54_SYNC_FFN_ARCHITECTURE].endswith(
+        ":AFDGlm54SyncFFN"
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+    ],
+)
+def test_unregistered_glm_aliases_are_not_admitted(architecture):
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture])
+    )
+
+    assert not has_afd_model_registration(model_config)
