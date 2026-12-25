@@ -22,6 +22,7 @@ from afd_plugin.distributed.cam_v2_pd import (
     cam_v2_pd_placement,
     configured_da_window_count_enabled,
 )
+from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.v1.worker.cuda_graph import (
     AFDCUDAGraphPolicy,
     cudagraph_mode_name,
@@ -260,7 +261,10 @@ def validate_npu_model_runner_v2_config(
         and not vllm_config.model_config.enforce_eager
     ):
         validate_async_cam_attention_graph(vllm_config)
-    uses_dbo = parallel.enable_dbo or parallel.use_ubatching
+    plan = resolve_execution_plan(vllm_config, afd_config)
+    uses_dbo = bool(
+        plan.uses_microbatch or parallel.enable_dbo or parallel.use_ubatching
+    )
     if uses_dbo:
         if is_v41_attention(vllm_config):
             if error := v41_ubatch_error(vllm_config):
@@ -287,7 +291,7 @@ def validate_npu_model_runner_v2_config(
             raise RuntimeError("Async CAM requires async DP (async=true)")
         if not afd_config.compute_gate_on_attention:
             raise RuntimeError("Async CAM requires compute_gate_on_attention=true")
-        if uses_dbo and not afd_config.is_attention_server:
+        if plan.uses_microbatch and not afd_config.is_attention_server:
             raise RuntimeError("Async CAM DBO/ubatching requires the Attention role")
         if (
             not vllm_config.model_config.enforce_eager
@@ -308,11 +312,11 @@ def validate_npu_model_runner_v2_config(
             raise RuntimeError(
                 "Mega requires eager execution, async DP and Attention routing"
             )
-        if uses_dbo and not afd_config.is_attention_server:
+        if plan.uses_microbatch and not afd_config.is_attention_server:
             raise RuntimeError("Mega DBO/ubatching requires the Attention role")
     else:
         if (
-            uses_dbo
+            plan.uses_microbatch
             and expected_role == "attention"
             and parallel.data_parallel_size <= 1
         ):

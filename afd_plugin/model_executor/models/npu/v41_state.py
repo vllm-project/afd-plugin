@@ -120,6 +120,9 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
             ]
             inner.no_compile_layers = outer.no_compile_layers
             if not ubatching.dbo_enabled():
+                inner.ubatch_idx = getattr(outer, "ubatch_idx", 0)
+                inner.additional_kwargs["ubatch_idx"] = inner.ubatch_idx
+                inner.additional_kwargs["dbo_enabled"] = False
                 yield
                 return
             idx = ubatching.dbo_current_ubatch_id()

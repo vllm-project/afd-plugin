@@ -79,6 +79,7 @@ from afd_plugin.distributed.cam_v2_pd import (
     cam_v2_role_source_masks,
     parse_cam_v2_pd_role,
 )
+from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
 
 if TYPE_CHECKING:
@@ -619,7 +620,19 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 count = 0
                 if self.extra_info.cam_v2_pd_role == "da":
                     stages = int(parallel.num_ubatches) if parallel.use_ubatching else 1
-                    count = self.extra_info.window_count or stages
+                    if self.extra_info.window_count is not None:
+                        count = self.extra_info.window_count
+                    else:
+                        afd_cfg = getattr(self, "afd_config", None)
+                        plan = resolve_execution_plan(self.vllm_config, afd_cfg)
+                        if (
+                            afd_cfg is not None
+                            and afd_cfg.execution_plan is not None
+                            and plan.uses_serial_microbatch
+                        ):
+                            count = 1
+                        else:
+                            count = stages
                 self.graph_startup.initialize(
                     store, signature + ":da-mb", da_offer=(da_sources, count)
                 )
