@@ -256,6 +256,20 @@ def _native_glm54_config_module() -> ModuleType:
     return config
 
 
+def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
+    """Reject AFD GLM topologies that need a different invocation contract."""
+    text_config = vllm_config.model_config.hf_text_config
+    if getattr(text_config, "moe_layer_freq", 1) != 1:
+        raise ValueError(
+            "GLM-5.4 AFD requires moe_layer_freq=1; "
+            "non-contiguous MoE layers need a shared A/F layer-kind plan"
+        )
+    if vllm_config.parallel_config.use_sequence_parallel_moe:
+        raise ValueError(
+            "GLM-5.4 AFD does not support sequence-parallel MoE"
+        )
+
+
 def _validate_glm54_ffn_config(
     vllm_config: VllmConfig,
     native_config: ModuleType,
@@ -317,6 +331,7 @@ class AFDGlm54ModelConfig:
                 native_config.Glm54ModelConfig.verify_and_update_model_config
             ),
         )
+        validate_glm54_afd_common_config(vllm_config)
         if afd_config.role == "ffn":
             _validate_glm54_ffn_config(vllm_config, native_config)
         else:
@@ -349,4 +364,5 @@ __all__ = [
     "normalize_glm54_model_config",
     "register_glm54_model_configs",
     "select_glm54_architecture",
+    "validate_glm54_afd_common_config",
 ]

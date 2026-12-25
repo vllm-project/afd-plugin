@@ -145,6 +145,7 @@ def _sync_ffn_config(*, role: str = "ffn", connector: str = CAMP2P_CONNECTOR):
     text_config = SimpleNamespace(
         model_type="glm_loop_text",
         first_k_dense_replace=3,
+        moe_layer_freq=1,
         qk_nope_head_dim=64,
         qk_rope_head_dim=64,
     )
@@ -152,7 +153,8 @@ def _sync_ffn_config(*, role: str = "ffn", connector: str = CAMP2P_CONNECTOR):
         additional_config={"afd": {"role": role, "connector": connector}},
         model_config=SimpleNamespace(hf_text_config=text_config),
         parallel_config=SimpleNamespace(
-            eplb_config=SimpleNamespace(num_redundant_experts=0)
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
+            use_sequence_parallel_moe=False,
         ),
         quant_config=None,
     )
@@ -204,3 +206,15 @@ def test_sync_ffn_rejects_other_roles_and_connectors(monkeypatch):
         AFDGlm54SyncFFN(
             vllm_config=_sync_ffn_config(connector="CAMAsyncMegaAFDConnector")
         )
+
+
+def test_sync_ffn_rejects_unsupported_common_topologies():
+    config = _sync_ffn_config()
+    config.model_config.hf_text_config.moe_layer_freq = 2
+    with pytest.raises(ValueError, match="moe_layer_freq=1"):
+        AFDGlm54SyncFFN(vllm_config=config)
+
+    config = _sync_ffn_config()
+    config.parallel_config.use_sequence_parallel_moe = True
+    with pytest.raises(ValueError, match="sequence-parallel MoE"):
+        AFDGlm54SyncFFN(vllm_config=config)
