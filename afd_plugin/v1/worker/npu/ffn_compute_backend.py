@@ -267,7 +267,7 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
             free_before,
         )
         weights = _upload_persistent_bank(bank_type, keys, geometry, host, device)
-        if device.type == "npu":
+        if device.type == "npu" and free_before is not None:
             free_after = int(torch.npu.mem_get_info(device)[0])
             logger.info(
                 "MegaFFN bank uploaded device_free_before=%d "

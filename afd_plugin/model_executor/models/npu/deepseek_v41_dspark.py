@@ -5,6 +5,7 @@
 import re
 from collections.abc import Iterable, Iterator
 from copy import copy
+from typing import Any, cast
 
 from torch import Tensor, nn
 from vllm_ascend.models.deepseek_v41 import dspark as native
@@ -189,7 +190,9 @@ class AFDV41DraftExperts(native.DSparkDeepseekV41ForCausalLM):
         release_routed_expert_weights(
             layers,
             {
-                int(i): layer.mlp.experts.routed_experts
+                # ``layers`` iterates as Tensor | Module in vLLM's loose typing;
+                # every entry is a DeepSeek V4.1 decoder layer with a MoE mlp.
+                int(i): cast(Any, layer.mlp).experts.routed_experts
                 for i, layer in self.model.layers.items()
             },
         )

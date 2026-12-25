@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from operator import index
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, cast
 
 if TYPE_CHECKING:
     import torch
@@ -27,7 +27,9 @@ def _row_extent(value: object, *, name: str) -> int:
     if isinstance(value, bool):
         raise TypeError(f"{name} must be an integer row count")
     try:
-        rows = index(value)
+        # Deliberately duck-typed: anything without __index__ raises the
+        # TypeError below, which is the rejection path callers rely on.
+        rows = index(cast("SupportsIndex", value))
     except TypeError as exc:
         raise TypeError(f"{name} must be an integer row count") from exc
     if rows < 0:

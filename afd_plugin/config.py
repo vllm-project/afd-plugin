@@ -329,7 +329,8 @@ def uses_private_engram(config: VllmConfig) -> bool:
 def uses_shared_engram(config: VllmConfig) -> bool:
     """Shared host tables avoid an Engram gather across asynchronous DPs."""
     engram = config.engram_config
-    return (
+    # dp_shared_memory is Optional in vLLM; the and-chain would leak None.
+    return bool(
         engram is not None
         and engram.cpu_offload
         and engram.dp_shared_memory
