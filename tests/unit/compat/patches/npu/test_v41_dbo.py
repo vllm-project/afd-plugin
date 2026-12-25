@@ -385,7 +385,9 @@ def async_llm(monkeypatch):
             self.vllm_config = config
             self.events: list[int | str | None] = []
             self.pending = pending
-            self.loop = SimpleNamespace(is_running=lambda: False)
+            self.loop = SimpleNamespace(
+                is_running=lambda: False, is_closed=lambda: False
+            )
             self.output_handler = SimpleNamespace(
                 get_loop=lambda: self.loop,
                 done=lambda: "cancel" in self.events,
@@ -418,6 +420,90 @@ def test_drain_precedes_cancel_only_for_pending_clients(config, async_llm, pendi
     client = async_llm(config, pending)
     client.shutdown(timeout=30)
     assert client.events == ([30, "cancel"] if pending else ["cancel", 30])
+
+
+@pytest.mark.parametrize("timeout", [None, 0])
+def test_pending_client_cancels_after_engine_without_positive_timeout(
+    config, async_llm, timeout
+):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config, pending=True)
+
+    client.shutdown(timeout=timeout)
+
+    assert client.events == [timeout, "cancel"]
+
+
+@pytest.mark.parametrize(
+    ("error_type", "message"),
+    [
+        (TimeoutError, "shutdown timed out"),
+        (RuntimeError, "engine exited"),
+        (SystemExit, "engine crashed"),
+    ],
+)
+def test_engine_failure_still_cancels_reader_and_preserves_first_error(
+    config, async_llm, error_type, message
+):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config, pending=True)
+
+    def fail_engine(timeout):
+        client.events.append(timeout)
+        raise error_type(message)
+
+    def fail_cancel():
+        client.events.append("cancel")
+        raise RuntimeError("secondary reader failure")
+
+    client.engine_core.shutdown = fail_engine
+    client.output_handler.cancel = fail_cancel
+
+    with pytest.raises(error_type, match=message):
+        client.shutdown(timeout=30)
+
+    assert client.events == [30, "cancel"]
+
+
+def test_stopped_reader_loop_cancels_directly_instead_of_scheduling(
+    config, async_llm, monkeypatch
+):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config, pending=True)
+    module = sys.modules["vllm.v1.engine.async_llm"]
+    monkeypatch.setattr(
+        module,
+        "cancel_task_threadsafe",
+        lambda task: client.events.append("scheduled"),
+    )
+    client.output_handler.cancel = lambda: client.events.append("direct")
+
+    client.shutdown(timeout=30)
+
+    assert client.events == [30, "direct"]
+
+
+def test_closed_reader_loop_needs_no_cancel_schedule(config, async_llm):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config, pending=True)
+    client.loop = SimpleNamespace(
+        is_running=lambda: False,
+        is_closed=lambda: True,
+    )
+
+    client.shutdown(timeout=30)
+
+    assert client.events == [30]
+
+
+def test_repeated_shutdown_does_not_cancel_reader_twice(config, async_llm):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config)
+
+    client.shutdown(timeout=30)
+    client.shutdown(timeout=30)
+
+    assert client.events == ["cancel", 30, 30]
 
 
 @pytest.mark.parametrize("role,placement", [("attention", "pa"), ("ffn", "shared_ffn")])

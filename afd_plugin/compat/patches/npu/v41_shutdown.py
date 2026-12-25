@@ -68,6 +68,22 @@ def _retire_after_drain(handler: Task, processor: OutputProcessor) -> None:
         loop.call_soon_threadsafe(check_drain)
 
 
+def _cancel_output_reader(handler: Task, cancel_task_threadsafe) -> None:
+    """Cancel a reader on a live loop without scheduling onto a stopped loop."""
+    if handler.done():
+        return
+    loop = handler.get_loop()
+    if loop.is_closed():
+        return
+    if loop.is_running():
+        cancel_task_threadsafe(handler)
+    else:
+        # No loop code can race this synchronous cancellation. Scheduling with
+        # call_soon_threadsafe would leave a pending reader behind if the loop
+        # never runs again.
+        handler.cancel()
+
+
 # Upstream: vllm/v1/engine/async_llm.py (62d4bc3c). Preserve active drains.
 # Delegate other instances to preserve the installed shutdown implementation.
 # Remove once native shutdown retires the idle MP reader before socket close.
@@ -99,10 +115,22 @@ def shutdown(self, timeout: float | None = None) -> None:
             # post-shutdown cancellation as a fallback on abort or timeout.
             _retire_after_drain(handler, processor)
     # ### PATCH END
-    if engine_core := getattr(self, "engine_core", None):
-        engine_core.shutdown(timeout=timeout)
-    if handler is not None:
-        cancel_task_threadsafe(handler)
+    engine_failed = False
+    try:
+        if engine_core := getattr(self, "engine_core", None):
+            engine_core.shutdown(timeout=timeout)
+    except BaseException:
+        engine_failed = True
+        raise
+    finally:
+        if handler is not None:
+            try:
+                _cancel_output_reader(handler, cancel_task_threadsafe)
+            except BaseException:
+                # EngineCore's failure is the first fault. A secondary reader
+                # cancellation failure must not replace it.
+                if not engine_failed:
+                    raise
 
 
 def install_shutdown(config: VllmConfig) -> None:
