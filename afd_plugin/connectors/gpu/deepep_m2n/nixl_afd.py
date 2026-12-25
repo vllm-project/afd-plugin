@@ -6,9 +6,9 @@ Dispatch and combine run on NIXL's ``ElasticBuffer`` in AFD mode
 (``role``): one buffer per lane on the transport group, as afdEP-comm does.
 
 Each buffer launches its kernels on NIXL's default SM count
-(``num_launch_sms``) and NIXL sets up its network itself (see
-``DeepEPM2NConfig``). Across NVLink domains NIXL runs hybrid AFD (RDMA
-between domains).
+(``num_launch_sms``) and NIXL sets up its network itself, so the transport's
+traits list ``num_sms``, ``num_qps`` and ``network`` as ignored. Across NVLink
+domains NIXL runs hybrid AFD (RDMA between domains).
 
 Experimental: needs NIXL with AFD mode: NIXL's ``dev/nixl_afd`` branch
 (under review in https://github.com/ai-dynamo/nixl/pull/2917), not merged
@@ -26,6 +26,7 @@ import torch.distributed as dist
 from nixl.runtime import ep
 
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
+    NIXL_AFD_TRANSPORT_TRAITS,
     LaneBuildContext,
     M2NLanes,
     M2NTransport,
@@ -181,6 +182,8 @@ class NixlLanes:
 
 class NixlAFDTransport(M2NTransport):
     """A NIXL ``ElasticBuffer`` per lane on the transport group."""
+
+    traits = NIXL_AFD_TRANSPORT_TRAITS
 
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[NixlDispatchHandle]:
         layout = context.transport_layout

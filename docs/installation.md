@@ -24,15 +24,24 @@ uv sync --group dev --extra vllm
 
 The optional GPU extra pins `vllm==0.34.0`.
 
-`DeepEPM2NAFDConnector` needs a transport: the `afdep` extra (afdEP-comm,
-the default, command below), or NIXL's `dev/nixl_afd` branch for the
-experimental `nixl_afd` transport. See
-[Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation) in the
-connector guide. Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds.
+`DeepEPM2NAFDConnector` with its default transport (`afdep`, SM90+) also
+needs the `afdep` extra (afdEP-comm):
 
 ```bash
 uv sync --group dev --extra vllm --extra afdep
 ```
+
+With `transport: nccl` (SM80+), the `vllm` extra above is enough. It uses
+vLLM's NCCL and needs no afdEP-comm.
+
+The experimental `transport: nixl_afd` (SM90+) uses NIXL's `dev/nixl_afd`
+branch in place of afdEP-comm. Follow the
+[NIXL AFD installation steps](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#nixl-afd-transport-experimental)
+to build the tested commit.
+
+Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds with every
+transport. See [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
+in the connector guide.
 
 ## Ascend NPU installation
 

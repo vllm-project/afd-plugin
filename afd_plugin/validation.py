@@ -55,10 +55,13 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeForCausalLM",
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
+    "GlmMoeDsaForCausalLM",
+    "GlmMoeDsaRoutedExperts",
     "DeepseekV2RoutedExperts",
     "Gemma4ForCausalLM",
     "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5MoeRoutedExperts",
     "DeepseekV4ForCausalLM",
 )
 # Routing models whose MoE block has no sequence-parallel split under AFD (AFD
@@ -67,6 +70,15 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
 ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV4ForCausalLM": "DeepSeek-V4",
     "Gemma4ForCausalLM": "Gemma 4",
+    # The native DSA layer all-reduces the MoE output in the next layer's norm.
+    "GlmMoeDsaForCausalLM": "GLM-5.x",
+}
+# CUDA routing models with no P2P path and whose FFN runs only on the
+# standalone FFN service, not on the vllm serve FFN Worker. Values name the
+# model in errors.
+M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "GlmMoeDsaForCausalLM": "GLM-5.x",
+    "GlmMoeDsaRoutedExperts": "GLM-5.x",
 }
 
 
@@ -158,8 +170,14 @@ def validate_gpu_model_runner_v2_config(
     *,
     expected_role: str,
     device_type: str,
+    ffn_service: bool = False,
 ) -> AFDCUDAGraphPolicy:
     """Validate the shared GPU ModelRunnerV2 deployment constraints.
+
+    ``ffn_service`` names the caller on the FFN role: the standalone FFN
+    service passes True, ``AFDFFNWorker`` keeps the default. Both may run
+    under ``external_launcher`` (torchrun), so the executor cannot tell them
+    apart.
 
     For the Attention role these checks guard native ModelRunnerV2 execution.
     For the FFN role they validate only the paired deployment and the
@@ -179,6 +197,26 @@ def validate_gpu_model_runner_v2_config(
         )
 
     parallel = vllm_config.parallel_config
+    # Accept the native architecture and its role-local AFD alias.
+    architectures = vllm_config.model_config.hf_config.architectures
+    # The models check this too, but only after distributed init.
+    for architecture in architectures:
+        model = M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES.get(
+            architecture.removeprefix("AFD")
+        )
+        if model is None:
+            continue
+        if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
+            raise RuntimeError(
+                f"AFD {model} on CUDA supports only {DEEPEP_M2N_CONNECTORS}, "
+                f"got {afd_config.connector!r}"
+            )
+        if expected_role == "ffn" and not ffn_service:
+            raise RuntimeError(
+                f"AFD {model} runs the FFN on the standalone FFN service "
+                "(python -m afd_plugin.ffn_faas serve); the vllm serve FFN "
+                "Worker is not supported"
+            )
     # DeepEP M2N: Attention may run TP > 1, each TP rank dispatching its own
     # slice of the tokens. FFN experts are not TP-sharded; that and the other
     # deployment checks (expert placement, all2all backend, weight format) run
@@ -196,8 +234,6 @@ def validate_gpu_model_runner_v2_config(
             raise RuntimeError(
                 f"{afd_config.connector} requires compute_gate_on_attention=true"
             )
-        # Accept the native architecture and its role-local AFD alias.
-        architectures = vllm_config.model_config.hf_config.architectures
         if not any(
             architecture.removeprefix("AFD") in ATTENTION_ROUTING_MODEL_ARCHITECTURES
             for architecture in architectures

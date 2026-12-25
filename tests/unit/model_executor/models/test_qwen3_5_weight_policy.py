@@ -20,7 +20,6 @@ from tests.unit.fakes.weights import OneShotWeights  # noqa: E402
 
 ATTENTION = frozenset(("attention",))
 FFN = frozenset(("ffn",))
-BOTH = ATTENTION | FFN
 NONE: frozenset[str] = frozenset()
 
 
@@ -63,12 +62,15 @@ def test_qwen_checkpoint_weight_roles(name, roles):
 @pytest.mark.parametrize(
     ("name", "roles"),
     [
-        ("model.language_model.model.layers.0.mlp.gate.weight", BOTH),
+        ("model.language_model.model.layers.0.mlp.gate.weight", ATTENTION),
         (
             "model.language_model.model.layers.0.mlp.shared_expert.gate_proj.weight",
-            BOTH,
+            ATTENTION,
         ),
-        ("model.language_model.model.layers.0.mlp.shared_expert_gate.weight", BOTH),
+        (
+            "model.language_model.model.layers.0.mlp.shared_expert_gate.weight",
+            ATTENTION,
+        ),
         (
             "model.language_model.model.layers.0.mlp.experts.0.down_proj.weight",
             FFN,
@@ -76,11 +78,11 @@ def test_qwen_checkpoint_weight_roles(name, roles):
     ],
 )
 def test_qwen_checkpoint_weight_roles_when_attention_routes(name, roles):
-    """With DeepEP M2N, both roles load the gate and the gated shared expert,
-    and only the FFN loads the routed experts.
+    """With DeepEP M2N, Attention loads the gate and the gated shared expert, and
+    the FFN only the routed experts.
 
-    Why: Attention routes and runs the shared expert with them, and the FFN's
-    native block still holds them, which vLLM's strict loader requires.
+    Why: Attention routes and runs the shared expert, and the FFN runs the
+    routes it receives.
     """
     assert _checkpoint_weight_roles(name, routes_on_attention=True) == roles
 

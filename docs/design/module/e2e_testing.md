@@ -82,7 +82,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-84 existing definitions: 63 CUDA and 21 NPU. Stable node IDs and the 16
+91 existing definitions: 70 CUDA and 21 NPU. Stable node IDs and the 19
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -104,7 +104,8 @@ one of the 16 CI selections.
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
 executes declared phases through the serializable Task interface and writes
-`run.json` after cleanup. GSM8K is shared; DSV4's concurrent answer/plumbing
+`run.json` after cleanup; `run.json.ffn_service` records each FFN service rank's
+experts kernel and wire format. GSM8K is shared; DSV4's concurrent answer/plumbing
 semantics remain model-local. Its two concurrent rounds and GSM8K are phases,
 including their existing sample, repetition and concurrency requirements.
 
@@ -212,6 +213,7 @@ tests/e2e/
 ├── runner.py                # Case phase execution; remaining legacy entries
 ├── deployment.py            # Case commands, service startup and cleanup
 ├── checks/mrv2.py           # Host probe preparation and phase windows
+├── checks/speculative.py    # Per-engine drafted and accepted token counters
 ├── mrv2_evidence.py         # Worker-side probe
 ├── ffn_service_evidence.py  # Same probe for the standalone FFN service
 ├── accuracy/<task>.py       # Shared workload and result validation
@@ -231,9 +233,10 @@ cleanup. Production code does not depend on the E2E harness.
   AFD gate topology **MUST** match the selected suite: DeepSeek-V2-Lite
   defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F; Gemma 4 MoE, DeepEP
   M2N only, uses 2A2F. Weekly CI also
-  selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case and the Qwen3
+  selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case, the Qwen3
   MoE DeepEP M2N 2A2F Graph + DBO case, with the FFN role on `vllm serve` and
-  on the standalone FFN service.
+  on the standalone FFN service, and the DeepSeek-V2-Lite DeepEP M2N
+  NCCL-transport 2A2F Graph case.
 - `E2E-INV-003` — Cases sharing devices or ports **MUST** run sequentially,
   remain order-independent, and release owned process groups before the next
   case.
@@ -267,8 +270,9 @@ cleanup. Production code does not depend on the E2E harness.
 | `afd-v2-eager-dbo-dp2` | CUDA ModelRunnerV2 eager DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with eager DBO enabled. |
 | `afd-v2-graph-dbo-dp2` | CUDA ModelRunnerV2 graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
 
-CUDA ready/merge CI selects seven DeepSeek-V2-Lite cases: the native baseline
-and the six DP2/TP2/DBO V2 cases. The V2 DP2 cases replace the three duplicate
+CUDA ready/merge CI selects eight DeepSeek-V2-Lite cases: the native baseline,
+the six DP2/TP2/DBO V2 cases, and the DeepEP M2N NCCL-transport Graph + DBO
+case `afd-deepep-m2n-nccl-graph-dbo-2a2f`. The V2 DP2 cases replace the three duplicate
 GPU 2A2F cases; the eager/DBO comparison retains 128 samples, concurrency 12
 and the 0.27 accuracy threshold. The backend-neutral 2A2F IDs remain available
 for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
@@ -276,16 +280,26 @@ for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
 cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
-five each. Unfiltered DeepSeek module collection includes its ten DeepEP and
-FFN service IDs even on NPU; NPU runs select the P2P entry or
-explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
+five each. The DeepEP M2N NCCL-transport entries add four GPU-only cases for
+DeepSeek and three for Qwen3 MoE. Unfiltered DeepSeek module collection includes its fourteen DeepEP,
+FFN service and NCCL-transport IDs even on NPU; NPU runs select the P2P entry or
+explicit node IDs. The local-only TP2 Graph + DBO case is outside the eight-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
 controls and two GPU-only standalone FFN service cases, with no `vllm serve`
 M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
-([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
+GLM-5.3 entry (`tests/e2e/models/glm_5_3`, 8 GPUs, outside CI) runs its AFD
+cases on the FFN service only
+(`afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f`;
+DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
+twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
+Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
+which reads `/metrics` before and after the task: every Attention engine must
+draft and accept tokens, and accept no more than it drafted. It sets no
+acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
@@ -293,7 +307,8 @@ execution summaries after evaluation. The summaries must prove actual replay
 or two-stage execution; dummy/profile/capture work does not qualify. Pure
 eager and native baseline cases, and performance comparisons, omit the probe.
 NPU DBO retains its live split check from existing runtime logs.
-CUDA ready/merge CI runs in one 80-minute job. Put slower coverage in a
+CUDA ready/merge CI runs the seven P2P and baseline cases in one 80-minute job
+and the NCCL-transport case in a 40-minute job. Put slower coverage in a
 scheduled job.
 
 Prefer graph coverage. Keep one eager smoke test unless a feature cannot run in
@@ -426,7 +441,8 @@ Separate local-only DeepEP M2N entries run `compute_gate_on_attention=true` on
 standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
 multi-node execution are outside this case; quantization is unverified.
 `AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
-transport of the Qwen3 MoE DeepEP M2N entries; with `nixl_afd`, the FP8-experts
+transport of the Qwen3 MoE DeepEP M2N entries other than the `nccl` ones,
+which always run `nccl`; with `nixl_afd`, the FP8-experts
 entries (Humming, Marlin) skip until they have run on it.
 
 ## Accuracy gate

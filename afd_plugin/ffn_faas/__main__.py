@@ -29,7 +29,11 @@ def create_parser(adapter: FFNPlatformAdapter) -> argparse.ArgumentParser:
     parser = adapter.create_parser()
     parser.description = __doc__
     parser.add_argument("command", choices=["serve"])
-    parser.add_argument("model_tag", nargs="?", help="local model checkpoint")
+    parser.add_argument(
+        "model_tag",
+        nargs="?",
+        help="local model checkpoint (GPU backend: or a Hugging Face model ID)",
+    )
     parser.add_argument("--backend", choices=SUPPORTED_BACKENDS, default="ascend-cam")
     parser.add_argument(
         "--receiver-shutdown-timeout",
