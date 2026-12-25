@@ -189,6 +189,14 @@ _MODEL_REGISTRATIONS = MappingProxyType(
     }
 )
 
+_GLM54_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "AFDGlm54SyncFFN": (
+            "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
+        ),
+    }
+)
+
 
 def register_afd_ascend_ops() -> None:
     """Order A3 vendors for native Prefill without registering AFD models."""
@@ -276,11 +284,25 @@ def register_afd() -> None:
         )
 
         apply_afd_ascend_config_patch()
+        if importlib.util.find_spec("vllm_ascend") is not None:
+            try:
+                from afd_plugin.compat.patches.npu.glm54_config import (
+                    register_glm54_model_configs,
+                )
+            except ImportError:
+                _logger.debug(
+                    "AFD plugin: GLM-5.4 config registration skipped",
+                    exc_info=True,
+                )
+            else:
+                register_glm54_model_configs()
 
     from vllm.model_executor.models import ModelRegistry
 
     for model_arch, model_cls in _MODEL_REGISTRATIONS.items():
         ModelRegistry.register_model(f"AFD{model_arch}", model_cls)
+    for model_alias, model_cls in _GLM54_MODEL_REGISTRATIONS.items():
+        ModelRegistry.register_model(model_alias, model_cls)
 
     _registered = True
 
@@ -298,6 +320,7 @@ __all__ = [
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
     "_GEMMA4_MODEL_REGISTRATIONS",
+    "_GLM54_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",
