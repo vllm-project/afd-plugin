@@ -10,11 +10,19 @@ Registration of the aliases is wired when the model adapter lands.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from copy import deepcopy
-from typing import Final, Protocol, TypeVar
+from types import ModuleType
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
-from afd_plugin.config import CAMP2P_CONNECTOR, MEGA_CONNECTOR
+from afd_plugin.config import (
+    CAMP2P_CONNECTOR,
+    MEGA_CONNECTOR,
+    parse_optional_afd_config,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 GLM54_CAUSAL_LM_ARCHITECTURE: Final[str] = "GlmLoopForCausalLM"
 GLM54_CONDITIONAL_GENERATION_ARCHITECTURE: Final[str] = (
@@ -45,6 +53,20 @@ _GLM54_KNOWN_ARCHITECTURES: Final[frozenset[str]] = frozenset(
         GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
         *_GLM54_F_ALIASES,
     )
+)
+_GLM54_CONFIG_ARCHITECTURES: Final[tuple[str, ...]] = (
+    GLM54_CAUSAL_LM_ARCHITECTURE,
+    GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+    GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+    GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+    GLM54_SYNC_FFN_ARCHITECTURE,
+    GLM54_MEGA_FFN_ARCHITECTURE,
+)
+_GLM54_SUPPORTED_QUANTIZATION: Final[tuple[str, ...]] = (
+    "fp8",
+    "mxfp8",
+    "modelopt_mxfp8",
+    "ascend",
 )
 
 
@@ -227,7 +249,96 @@ def normalize_glm54_model_config(
     return mapped
 
 
+def _native_glm54_config_module() -> ModuleType:
+    """Load vLLM-Ascend's GLM config module only on the target stack."""
+    from vllm_ascend.models.glm54 import config
+
+    return config
+
+
+def _validate_glm54_ffn_config(
+    vllm_config: VllmConfig,
+    native_config: ModuleType,
+) -> None:
+    """Run the F-only GLM checks without A SFA/attention/KV/Graph gates."""
+    model_config = vllm_config.model_config
+    text_config = model_config.hf_text_config
+    native_config.LoopConfig.from_hf_config(text_config)
+
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.4 currently requires PP=1")
+    if getattr(parallel_config, "enable_dbo", False):
+        raise ValueError("GLM-5.4 does not support DBO")
+
+    quant_config = vllm_config.quant_config
+    if (
+        quant_config is not None
+        and getattr(quant_config, "get_name", lambda: "")()
+        not in _GLM54_SUPPORTED_QUANTIZATION
+    ):
+        raise ValueError(
+            "GLM-5.4 supports native FP8/MXFP8 or Ascend quantization"
+        )
+
+    dtype = getattr(model_config, "dtype", None)
+    if dtype is not None:
+        import torch
+
+        if dtype != torch.bfloat16:
+            raise ValueError("GLM-5.4 FFN requires BF16")
+
+
+class AFDGlm54ModelConfig:
+    """Config hooks registered for GLM-5.4 native and AFD architectures."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config) -> None:
+        native_config = _native_glm54_config_module()
+        native_config.Glm54ModelConfig.verify_and_update_model_config(
+            model_config
+        )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: VllmConfig) -> None:
+        afd_config = parse_optional_afd_config(vllm_config, validate=False)
+        native_config = _native_glm54_config_module()
+        if afd_config is None:
+            native_config.Glm54ModelConfig.verify_and_update_config(
+                vllm_config
+            )
+            return
+
+        vllm_config.model_config = normalize_glm54_model_config(
+            vllm_config.model_config,
+            role=afd_config.role,
+            connector=afd_config.connector,
+            verify_and_update=(
+                native_config.Glm54ModelConfig.verify_and_update_model_config
+            ),
+        )
+        if afd_config.role == "ffn":
+            _validate_glm54_ffn_config(vllm_config, native_config)
+        else:
+            native_config.Glm54ModelConfig.verify_and_update_config(
+                vllm_config
+            )
+
+
+def register_glm54_model_configs(
+    model_config_map: MutableMapping[str, type] | None = None,
+) -> None:
+    """Install the GLM-5.4 config hooks in the target model-config map."""
+    if model_config_map is None:
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+        model_config_map = MODELS_CONFIG_MAP
+    for architecture in _GLM54_CONFIG_ARCHITECTURES:
+        model_config_map[architecture] = AFDGlm54ModelConfig
+
+
 __all__ = [
+    "AFDGlm54ModelConfig",
     "GLM54_AFD_CAUSAL_LM_ARCHITECTURE",
     "GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE",
     "GLM54_CAUSAL_LM_ARCHITECTURE",
@@ -236,5 +347,6 @@ __all__ = [
     "GLM54_SYNC_FFN_ARCHITECTURE",
     "native_glm54_architecture",
     "normalize_glm54_model_config",
+    "register_glm54_model_configs",
     "select_glm54_architecture",
 ]
