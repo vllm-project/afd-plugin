@@ -11,6 +11,7 @@ pytest.importorskip("vllm")
 pytest.importorskip("torch_npu")
 pytest.importorskip("vllm_ascend")
 
+from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.activation import SituAndMul  # noqa: E402
 from vllm_ascend.ops.fused_moe.shared_experts import (  # noqa: E402
@@ -48,7 +49,7 @@ def _shared(
     swiglu_limit=0.0,
 ):
     module = AFDDeepseekV41SharedExperts.__new__(AFDDeepseekV41SharedExperts)
-    torch.nn.Module.__init__(module)
+    nn.Module.__init__(module)
     module.routed_quant_type = routed_quant_type
     module.gate_up_proj = gate_up_proj
     module.down_proj = down_proj
@@ -59,7 +60,7 @@ def _shared(
 
 def _routed_layer():
     layer = AFDRemoteRoutedExperts.__new__(AFDRemoteRoutedExperts)
-    torch.nn.Module.__init__(layer)
+    nn.Module.__init__(layer)
     layer.weight_loader = lambda *args, **kwargs: None
     layer.moe_config = SimpleNamespace()
     return layer
@@ -200,21 +201,21 @@ def test_moe_passes_resolved_routed_quant_type_to_shared_experts(  # long-test: 
                 quant_method=SimpleNamespace(quant_type=QuantType.W4A8MXFP)
             )
 
-    class Gate(torch.nn.Module):
+    class Gate(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
-            self.weight = torch.nn.Parameter(
+            self.weight = nn.Parameter(
                 torch.zeros(4, 8, dtype=torch.bfloat16),
                 requires_grad=False,
             )
 
-    class Shared(torch.nn.Module):
+    class Shared(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
             self.routed_quant_type = kwargs["routed_quant_type"]
 
     routed = _routed_layer()
-    experts = torch.nn.Module()
+    experts = nn.Module()
     experts.routed_experts = routed
     vllm_config = npu_v41_dbo_config()
     vllm_config.lora_config = None
@@ -343,7 +344,7 @@ def test_w4a8_mxfp_situ_matches_native_mx_pipeline(  # long-test: op contract
     act_scale = torch.ones((2, 1), dtype=torch.uint8)
     output = torch.ones((2, 4), dtype=torch.bfloat16)
     activation = SituAndMul.__new__(SituAndMul)
-    torch.nn.Module.__init__(activation)
+    nn.Module.__init__(activation)
     activation.beta = 0.5
     activation.linear_beta = linear_beta
 

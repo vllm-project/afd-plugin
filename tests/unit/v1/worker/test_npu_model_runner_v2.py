@@ -30,7 +30,9 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner  # noqa: E402
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
 from afd_plugin.v1.worker.npu import ubatch_runner as npu_ubatch  # noqa: E402
-from afd_plugin.v1.worker.npu.ubatch_runner import _parent_rows_from_slices  # noqa: E402
+from afd_plugin.v1.worker.npu.ubatch_runner import (  # noqa: E402
+    _parent_rows_from_slices,
+)
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 Runner = npu_v2.AFDNPUAttentionModelRunnerV2

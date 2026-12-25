@@ -151,6 +151,7 @@ class AFDDeepseekV41MoE(nn.Module):
             prefix=f"{prefix}.experts",
         )
         self.experts.layer_idx = layer_idx
+        self.shared_experts: AFDDeepseekV41SharedExperts | None
         if config.n_shared_experts:
             routed_quant_type = resolve_v41_routed_quant_type(
                 vllm_config.quant_config,
