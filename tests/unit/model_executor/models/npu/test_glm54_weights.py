@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     FFN_ROLE,
@@ -269,3 +270,41 @@ def test_filter_yields_only_selected_role_weights():
         "model.layers.0.self_attn.q_proj.weight",
         "model.layers.0.mlp.gate.weight",
     ]
+
+
+def test_ffn_runner_plan_uses_logical_calls_and_canonical_owner_indices():
+    plan = build_glm54_execution_plan(
+        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        first_k_dense_replace=3,
+    )
+
+    calls = plan.ffn_execution_calls()
+    by_logical = {call.logical_layer_idx: call for call in calls}
+    assert len(calls) == 103
+    assert calls[0] == FfnExecutionCall(3, 3)
+    assert by_logical[54] == FfnExecutionCall(54, 26)
+    assert by_logical[82] == FfnExecutionCall(82, 82)
+
+
+def test_ffn_modules_deduplicate_physical_banks_with_canonical_prefixes():
+    plan = build_glm54_execution_plan(
+        _Layout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        first_k_dense_replace=3,
+    )
+
+    modules = plan.ffn_modules
+    assert len(modules) == 75
+    assert [module.canonical_module_slot for module in modules] == list(
+        plan.canonical_modules
+    )
+    assert [module.physical_bank for module in modules] == list(
+        plan.physical_banks
+    )
+    coda = next(module for module in modules if module.canonical_module_slot == 82)
+    assert coda.physical_bank == 54
+    assert coda.native_moe_index == 51
+    assert coda.module_prefix == "model.layers.82.mlp"
+    assert all(
+        module.module_prefix == f"model.layers.{module.canonical_module_slot}.mlp"
+        for module in modules
+    )

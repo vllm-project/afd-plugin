@@ -14,6 +14,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
 
+from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     FFN_ROLE,
@@ -76,6 +77,16 @@ class Glm54FfnCall:
 
 
 @dataclass(frozen=True)
+class Glm54FfnModule:
+    """One deduplicated FFN parameter owner, keyed by canonical slot."""
+
+    canonical_module_slot: int
+    physical_bank: int
+    native_moe_index: int
+    module_prefix: str
+
+
+@dataclass(frozen=True)
 class Glm54ExecutionPlan:
     """Read-only invocation, physical-bank and canonical-module manifest."""
 
@@ -108,6 +119,44 @@ class Glm54ExecutionPlan:
                 return call.canonical_module_slot
         raise ValueError(
             f"GLM-5.4 physical bank {physical_bank} is not a remote MoE bank"
+        )
+
+    def ffn_execution_calls(self) -> tuple[FfnExecutionCall, ...]:
+        """Return the generic runner plan: logical calls over canonical owners."""
+        return tuple(
+            FfnExecutionCall(
+                logical_layer_idx=call.logical_slot,
+                moe_layer_idx=call.canonical_module_slot,
+            )
+            for call in self.calls
+        )
+
+    @property
+    def ffn_modules(self) -> tuple[Glm54FfnModule, ...]:
+        """Return one canonical FFN module per unique physical MoE bank.
+
+        The module prefix uses the canonical layer index, not the physical
+        bank, because the GLM checkpoint remapper places shared weights at the
+        canonical module location.  The physical bank remains available as a
+        separate lookup key.
+        """
+        by_canonical: dict[int, Glm54FfnCall] = {}
+        for call in self.calls:
+            previous = by_canonical.get(call.canonical_module_slot)
+            if previous is not None and previous.physical_bank != call.physical_bank:
+                raise ValueError(
+                    "GLM-5.4 canonical module has multiple physical banks"
+                )
+            if previous is None:
+                by_canonical[call.canonical_module_slot] = call
+        return tuple(
+            Glm54FfnModule(
+                canonical_module_slot=canonical,
+                physical_bank=call.physical_bank,
+                native_moe_index=call.native_moe_index,
+                module_prefix=f"model.layers.{canonical}.mlp",
+            )
+            for canonical, call in sorted(by_canonical.items())
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -309,6 +358,7 @@ def filter_glm54_role_weights(
 __all__ = [
     "Glm54ExecutionPlan",
     "Glm54FfnCall",
+    "Glm54FfnModule",
     "Glm54LayoutView",
     "build_glm54_execution_plan",
     "filter_glm54_role_weights",

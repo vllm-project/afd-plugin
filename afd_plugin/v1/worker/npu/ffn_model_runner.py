@@ -27,6 +27,10 @@ from afd_plugin.connectors import (
     AFDForwardContextMetadata,
     AFDTransferContext,
 )
+from afd_plugin.model_executor.ffn.execution import (
+    FfnExecutionCall,
+    resolve_ffn_execution_plan,
+)
 from afd_plugin.v1.worker.attention_metadata import (
     _resolve_world_ranks,
 )
@@ -275,8 +279,15 @@ class AFDNPUFFNModelRunner:
         # The wire slot carries one payload: either ids or Attention-side routing.
         recv_routing = self.model.afd_requires_attention_routing
         recv_input_ids = False if recv_routing else self.model.afd_requires_input_ids
+        execution_calls = resolve_ffn_execution_plan(self.model)
+        if execution_calls is None:
+            execution_calls = tuple(
+                FfnExecutionCall(layer_idx, layer_idx)
+                for layer_idx in _ffn_layer_indices(self)
+            )
 
-        for layer_idx in _ffn_layer_indices(self):
+        for call in execution_calls:
+            layer_idx = call.logical_layer_idx
             for stage_idx in stage_ids:
                 num_tokens_across_dp = _ffn_token_counts_across_ranks(
                     self.connector,
@@ -326,7 +337,7 @@ class AFDNPUFFNModelRunner:
                     metadata.stage_idx = stage_idx
                     forward_context.additional_kwargs["afd_metadata"] = metadata
                     assert states, "Context.states must not be None"
-                    _set_moe_layer_index(forward_context, layer_idx)
+                    _set_moe_layer_index(forward_context, call.moe_layer_idx)
 
                     # Only a model that declared Attention-side routing gets the
                     # extra keywords. Passing them unconditionally changes the call

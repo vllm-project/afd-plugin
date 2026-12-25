@@ -17,6 +17,7 @@ from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
     parse_afd_config,
 )
+from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 
 if TYPE_CHECKING:
     import torch
@@ -175,6 +176,16 @@ class AFDModelHooks:
         """Return the MoE layer indices; every AFD model overrides this."""
         raise NotImplementedError("AFD model must declare its MoE layer inventory")
 
+    def get_ffn_execution_plan(self) -> tuple[FfnExecutionCall, ...] | None:
+        """Return one logical FFN call per wire invocation, if not physical order.
+
+        The default keeps the legacy runner behavior: execute the model's
+        physical MoE indices (or every layer when the gate is on FFN).  A
+        looped model overrides this to keep logical wire identity separate from
+        the canonical module that owns the weights.
+        """
+        return None
+
 
 class AFDRoutedExpertsModelHooks(AFDModelHooks):
     """Inner-model hooks for adapters that serve a routed-experts connector.
@@ -258,6 +269,9 @@ class AFDCausalLMHooks:
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return self.afd_inner_model().get_experts_layer_indices()
+
+    def get_ffn_execution_plan(self) -> tuple[FfnExecutionCall, ...] | None:
+        return self.afd_inner_model().get_ffn_execution_plan()
 
 
 class AFDRoutedExpertsCausalLMHooks(AFDCausalLMHooks):
