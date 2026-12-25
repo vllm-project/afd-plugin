@@ -161,6 +161,9 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
             "afd_plugin.model_executor.models.qwen3_5:"
             "AFDQwen3_5MoeForConditionalGeneration"
         ),
+        "AFDQwen3_5MoeRoutedExperts": (
+            "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeRoutedExperts"
+        ),
     }
     registration.plugin.register_afd()
     registration.plugin.register_afd()

@@ -33,6 +33,7 @@ validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/recipe/test_gpu_colocation_launcher.py"
+  - "tests/unit/recipe/test_gpu_pd_multipod_launcher.py"
   - "tests/unit/recipe/test_gpu_disaggregation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
@@ -186,18 +187,19 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
-  DeepSeek-V2, DeepSeek-V4.1 and Gemma 4 use the shared `AFDFFNExpertsModel`
-  FFN-only shell (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts`,
-  `AFDDeepseekV41RoutedExperts` and `AFDGemma4RoutedExperts`) for both standalone
+  DeepSeek-V2, DeepSeek-V4.1, Gemma 4 and Qwen3.5/3.6 use the shared
+  `AFDFFNExpertsModel` FFN-only shell (`AFDQwen3MoeRoutedExperts`,
+  `AFDDeepseekV2RoutedExperts`, `AFDDeepseekV41RoutedExperts`,
+  `AFDGemma4RoutedExperts` and `AFDQwen3_5MoeRoutedExperts`) for both standalone
   `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell builds only the
-  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (only the experts
-  for DeepSeek-V4.1, at `model.layers.<i>.ffn.experts`, and for Gemma 4, at
-  `model.layers.<i>.experts`). It leaves dense layers empty, omits shared
+  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (DeepSeek-V4.1: only
+  the experts, at `model.layers.<i>.ffn.experts`; Gemma 4: only the
+  experts, at `model.layers.<i>.experts`; Qwen3.5/3.6: only the experts, at
+  `model.layers.<i>.mlp.experts`). It leaves dense layers empty, omits shared
   experts, embedding, final norm and LM head, and loads through vLLM's
-  `DefaultModelLoader`, so the EP weight filter, FusedMoE expert loading, and
-  strict loaded-weights check run unchanged. Qwen3.5/3.6 has no shell, so F loads
-  `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
-  native MoE block and no embedding, norms or LM head.
+  `DefaultModelLoader`, so the EP
+  weight filter, FusedMoE expert loading, and strict loaded-weights check run
+  unchanged.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the
   model through that runner, starts the connector, and delegates each step to
   `execute_connector_driven_step()`, the method the Worker loop also calls.
@@ -240,7 +242,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 29 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 34 recipes,
 81 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -279,6 +281,7 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
+| GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
@@ -286,16 +289,16 @@ table marks service cases.
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
 Attention TP2 rows because its adapter rejects both.
-The GLM-5.3 row's 8-GPU cases run outside CI. vLLM's `auto` runs its experts
-as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
+The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
+experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
 SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
 both) pass on two GB200 trays. The cases pass Attention
 `--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
 linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
 ones.
-Its `graph-mtp` cases add MTP (3 draft tokens) on Attention,
-which this matrix has no column for. GLM-5.x and DeepSeek-V4.1 run their
-FFN on the service only; the `vllm serve` FFN Worker is rejected.
+The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
+Attention, which this matrix has no column for. GLM-5.x and DeepSeek-V4.1 run
+their FFN on the service only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
 
@@ -332,15 +335,16 @@ Runs without AFD, kept as references.
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
 | DeepSeek-V4.1-Flash | DP6 | eager | `baseline-dsv41-flash-eager-dp6` |
 | GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
+| GLM-5.3 (block-128 FP8) | P/D: DP8 instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
 
 ### Gaps
 
-- **FP8.** No recipe or E2E case runs block-FP8 experts on DeepGEMM; the FFN
-  service's GPU test does, and the Qwen3-30B-A3B-FP8 cases run Humming and
-  Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is
-  `fp8_block128_fp32` on Hopper. Where DeepGEMM takes packed UE8M0 scales
-  (Blackwell) or a kernel takes transposed scales, the payload falls back to
-  BF16; the service's `/status` reports the `payload_format` in use.
+- **FP8.** Only the GLM-5.3 multi-pod recipes run GLM's block-FP8 experts; no
+  E2E case does. The Qwen3-30B-A3B-FP8 cases run block-FP8 experts on vLLM's
+  `auto` kernel, Humming and Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is `fp8_block128_fp32` on Hopper. Where
+  DeepGEMM takes packed UE8M0 scales (Blackwell) or a kernel takes transposed
+  scales, the payload falls back to BF16; the service's `/status` reports the
+  `payload_format` in use.
 - **`--ubatch-size 2`.** No recipe or case runs it.
 - **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
   DeepEP M2N refuses it at startup (it is not in

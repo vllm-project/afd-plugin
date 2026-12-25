@@ -9,13 +9,20 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
+from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
+from vllm.model_executor.models.utils import WeightsMapper
 
 from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
+    AFDConfig,
     parse_optional_afd_config,
+)
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
 )
 from afd_plugin.model_executor.ffn.remote import (
     BUILD_EXPERT_FIXED_ARGS,
@@ -24,15 +31,13 @@ from afd_plugin.model_executor.ffn.remote import (
 )
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
-    BOTH_ROLES,
     FFN_ROLE,
     filter_role_weights,
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.model_utils import (
+    AFDCausalLMHooks,
     AFDModelHooks,
-    AFDRoutedExpertsCausalLMHooks,
-    AFDRoutedExpertsModelHooks,
     connector_requires_attention_topk_routing,
     reject_unsupported_features,
 )
@@ -43,10 +48,26 @@ if TYPE_CHECKING:
 _NO_ROLES: frozenset[str] = frozenset()
 
 
-def _validate_qwen_text_only(model_config: ModelConfig) -> None:
-    """Reject multimodal Qwen execution before constructing the visual path."""
-    multimodal_config = model_config.multimodal_config
-    if multimodal_config.language_model_only is not True:
+def _validate_qwen_config(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
+    """Reject unsupported configurations on both roles, before construction."""
+    routes_on_attention = connector_requires_attention_topk_routing(afd_config)
+    if afd_config.compute_gate_on_attention != routes_on_attention:
+        raise RuntimeError(
+            "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
+            f"with {' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
+        )
+    # Under M2N, Attention also loads the shared-expert weights.
+    if routes_on_attention:
+        text_config = vllm_config.model_config.hf_text_config
+        if text_config.shared_expert_intermediate_size <= 0:
+            raise RuntimeError(
+                f"AFD Qwen3.5/3.6 with {afd_config.connector} requires a "
+                "shared expert (shared_expert_intermediate_size > 0)",
+            )
+    reject_unsupported_features(
+        vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
+    )
+    if vllm_config.model_config.multimodal_config.language_model_only is not True:
         raise RuntimeError(
             "AFD Qwen3.5/3.6 currently supports text-only execution only; "
             "pass --language-model-only",
@@ -60,8 +81,7 @@ def _checkpoint_weight_roles(
 ) -> frozenset[str]:
     """Classify one native Qwen3.5/3.6 checkpoint path by AFD owner.
 
-    With ``routes_on_attention`` the gate and gated shared expert go to both
-    roles: Attention runs them; FFN's native block needs them but never runs them.
+    With ``routes_on_attention`` Attention runs the gate and gated shared expert.
     """
     parts = name.split(".")
     if "visual" in parts or "mtp" in parts:
@@ -73,12 +93,10 @@ def _checkpoint_weight_roles(
         return ATTENTION_ROLE
 
     _layer_idx, stage, remainder = layer_path
-    if stage in ("linear_attn", "self_attn"):
-        return ATTENTION_ROLE
     if stage != "mlp":
         return ATTENTION_ROLE
     if remainder and remainder[0] in ("gate", "shared_expert", "shared_expert_gate"):
-        return BOTH_ROLES if routes_on_attention else FFN_ROLE
+        return ATTENTION_ROLE if routes_on_attention else FFN_ROLE
     if remainder and remainder[0] == "experts":
         return FFN_ROLE
     raise RuntimeError(f"unclassified Qwen MoE checkpoint weight: {name}")
@@ -110,13 +128,6 @@ class _TokenSplitMoEParallelConfig:
     def __getattr__(self, name: str) -> Any:
         # Every other field is vLLM's.
         return getattr(self._parallel_config, name)
-
-
-class MissingAttentionStage(nn.Module):
-    """Parameter-free FFN-role placeholder for Attention/GDN modules."""
-
-    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        raise RuntimeError("Attention is not constructed on the AFD FFN role")
 
 
 class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
@@ -245,12 +256,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
                 eps=config.rms_norm_eps,
             )
         else:
-            if self.layer_type == "linear_attention":
-                self.linear_attn = MissingAttentionStage()
-            elif self.layer_type == "full_attention":
-                self.self_attn = MissingAttentionStage()
-            else:
-                raise ValueError(f"Invalid layer_type {self.layer_type}")
+            self.self_attn = native.PPMissingLayer()
             self.mlp = native.Qwen3NextSparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
@@ -291,7 +297,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
         "inputs_embeds": 0,
     }
 )
-class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa: N801
+class AFDQwen3_5Model(AFDModelHooks, native.Qwen3_5Model):  # noqa: N801
     """Native Qwen model lifecycle with AFD role-aware decoder layers."""
 
     fall_back_to_pt_during_load = False
@@ -373,7 +379,7 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
 
 
 class AFDQwen3_5MoeForCausalLM(  # noqa: N801
-    AFDRoutedExpertsCausalLMHooks,
+    AFDCausalLMHooks,
     native.Qwen3_5MoeForCausalLM,
 ):
     """Text-generation shell that owns the role-aware native Qwen model."""
@@ -442,7 +448,7 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
 
 
 class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
-    AFDRoutedExpertsCausalLMHooks,
+    AFDCausalLMHooks,
     native.Qwen3_5MoeForConditionalGeneration,
 ):
     """Qwen3.5/3.6 checkpoint wrapper for text-only AFD execution."""
@@ -458,24 +464,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
         if afd_config is None:
             raise RuntimeError("AFD Qwen conditional model requires AFD activation")
-        routes_on_attention = connector_requires_attention_topk_routing(afd_config)
-        if afd_config.compute_gate_on_attention != routes_on_attention:
-            raise RuntimeError(
-                "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
-                f"with {' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
-            )
-        # Under M2N, Attention also loads the shared-expert weights.
-        if routes_on_attention:
-            text_config = vllm_config.model_config.hf_text_config
-            if text_config.shared_expert_intermediate_size <= 0:
-                raise RuntimeError(
-                    f"AFD Qwen3.5/3.6 with {afd_config.connector} requires a "
-                    "shared expert (shared_expert_intermediate_size > 0)",
-                )
-        reject_unsupported_features(
-            vllm_config, "Qwen3.5/3.6", "speculative decoding", "LoRA"
-        )
-        _validate_qwen_text_only(vllm_config.model_config)
+        _validate_qwen_config(vllm_config, afd_config)
         # ### PATCH END
 
         nn.Module.__init__(self)
@@ -550,4 +539,37 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         return loaded
 
 
-__all__ = ["AFDQwen3_5MoeForConditionalGeneration"]
+def _build_routed_experts(
+    vllm_config: VllmConfig, _layer_idx: int, prefix: str
+) -> nn.Module:
+    """vLLM's routed experts, without the block's gate and shared expert."""
+    config = vllm_config.model_config.hf_text_config
+    experts = fused_moe.FusedMoEFactory(
+        num_experts=config.num_experts,
+        top_k=config.num_experts_per_tok,
+        hidden_size=config.hidden_size,
+        intermediate_size=config.moe_intermediate_size,
+        quant_config=vllm_config.quant_config,
+        prefix=f"{prefix}.experts",
+    )
+    return nn.ModuleDict({"experts": experts})
+
+
+class AFDQwen3_5MoeRoutedExperts(AFDFFNExpertsModel):  # noqa: N801
+    """FFN-only Qwen3.5/3.6 MoE model for the DeepEP M2N connector."""
+
+    experts_spec = FFNExpertsSpec[Any](
+        ffn_submodule="mlp",
+        is_moe_layer=lambda _config, _layer_idx: True,
+        build_sparse_block=_build_routed_experts,
+        is_routed_expert_weight=lambda name: (
+            _checkpoint_weight_roles(name, routes_on_attention=True) == FFN_ROLE
+        ),
+        # vLLM's loader takes the checkpoint's prefix and vLLM's own.
+        hf_to_vllm_mapper=native.Qwen3_5MoeForCausalLM.hf_to_vllm_mapper
+        | WeightsMapper(orig_to_new_prefix={"language_model.model.": "model."}),
+        validate=_validate_qwen_config,
+    )
+
+
+__all__ = ["AFDQwen3_5MoeForConditionalGeneration", "AFDQwen3_5MoeRoutedExperts"]
