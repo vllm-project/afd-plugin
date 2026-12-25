@@ -126,6 +126,9 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDGlmMoeDsaRoutedExperts": (
             "afd_plugin.model_executor.models.deepseek_v32:AFDGlmMoeDsaRoutedExperts"
         ),
+        "AFDGlm54SyncFFN": (
+            "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
+        ),
         "AFDDeepseekV4ForCausalLM": (
             "afd_plugin.model_executor.models.npu.deepseek_v4:AFDDeepseekV4ForCausalLM"
             if registration.device == "npu"

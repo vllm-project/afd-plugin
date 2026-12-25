@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from afd_plugin.compat.patches.npu import glm54_config
 from afd_plugin.compat.patches.npu.glm54_config import (
+    AFDGlm54ModelConfig,
     GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
     GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
     GLM54_CAUSAL_LM_ARCHITECTURE,
@@ -17,6 +19,7 @@ from afd_plugin.compat.patches.npu.glm54_config import (
     GLM54_SYNC_FFN_ARCHITECTURE,
     native_glm54_architecture,
     normalize_glm54_model_config,
+    register_glm54_model_configs,
     select_glm54_architecture,
 )
 from afd_plugin.config import (
@@ -448,3 +451,149 @@ def test_normalize_leaves_non_glm_config_untouched():
     )
 
     assert mapped is original
+
+
+def _install_fake_native(monkeypatch):
+    calls: list[tuple[str, object]] = []
+
+    class _Glm54ModelConfig:
+        @staticmethod
+        def verify_and_update_model_config(model_config):
+            calls.append(("model", list(model_config.hf_config.architectures)))
+            model_config.hf_config.num_hidden_layers = 106
+
+        @staticmethod
+        def verify_and_update_config(vllm_config):
+            calls.append(
+                ("config", vllm_config.model_config.hf_config.architectures[0])
+            )
+
+    class _LoopConfig:
+        @staticmethod
+        def from_hf_config(config):
+            calls.append(("loop", config.num_hidden_layers))
+
+    native = SimpleNamespace(
+        Glm54ModelConfig=_Glm54ModelConfig,
+        LoopConfig=_LoopConfig,
+    )
+    monkeypatch.setattr(glm54_config, "_native_glm54_config_module", lambda: native)
+    return calls
+
+
+def _vllm_config(
+    architecture: str,
+    *,
+    role: str = "attention",
+    connector: str = CAMP2P_CONNECTOR,
+    afd: bool = True,
+    pipeline_parallel_size: int = 1,
+    enable_dbo: bool = False,
+):
+    model_config = _model_config(architecture)
+    additional_config = (
+        {"afd": {"role": role, "connector": connector}} if afd else {}
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        additional_config=additional_config,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pipeline_parallel_size,
+            enable_dbo=enable_dbo,
+        ),
+        quant_config=None,
+    )
+
+
+def test_model_config_hook_delegates_to_native_verifier(monkeypatch):
+    calls = _install_fake_native(monkeypatch)
+    model_config = _model_config(GLM54_CAUSAL_LM_ARCHITECTURE)
+
+    AFDGlm54ModelConfig.verify_and_update_model_config(model_config)
+
+    assert calls == [("model", [GLM54_CAUSAL_LM_ARCHITECTURE])]
+    assert model_config.hf_config.num_hidden_layers == 106
+
+
+def test_config_lifecycle_delegates_non_afd_config(monkeypatch):
+    calls = _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, afd=False)
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert calls == [("config", GLM54_CAUSAL_LM_ARCHITECTURE)]
+    assert vllm_config.model_config.hf_config.architectures == [
+        GLM54_CAUSAL_LM_ARCHITECTURE
+    ]
+
+
+def test_config_lifecycle_selects_ffn_alias_without_a_validation(monkeypatch):
+    calls = _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        role="ffn",
+    )
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert vllm_config.model_config.hf_config.architectures == [
+        GLM54_SYNC_FFN_ARCHITECTURE
+    ]
+    assert calls == [
+        ("model", [GLM54_CAUSAL_LM_ARCHITECTURE]),
+        ("loop", 106),
+    ]
+
+
+def test_config_lifecycle_selects_attention_alias_and_validates(monkeypatch):
+    calls = _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE)
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert vllm_config.model_config.hf_config.architectures == [
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE
+    ]
+    assert calls == [
+        ("model", [GLM54_CAUSAL_LM_ARCHITECTURE]),
+        ("config", GLM54_AFD_CAUSAL_LM_ARCHITECTURE),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pipeline_parallel_size", "enable_dbo", "message"),
+    [
+        (2, False, "PP=1"),
+        (1, True, "does not support DBO"),
+    ],
+    ids=["pp", "dbo"],
+)
+def test_ffn_lifecycle_rejects_common_unsupported_configurations(
+    monkeypatch, pipeline_parallel_size, enable_dbo, message
+):
+    _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        role="ffn",
+        pipeline_parallel_size=pipeline_parallel_size,
+        enable_dbo=enable_dbo,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+
+def test_register_glm54_model_configs_installs_native_and_aliases():
+    model_config_map = {}
+
+    register_glm54_model_configs(model_config_map)
+
+    assert set(model_config_map) == {
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+    }
+    assert set(model_config_map.values()) == {AFDGlm54ModelConfig}
