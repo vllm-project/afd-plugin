@@ -241,7 +241,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 39 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
 77 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -280,24 +280,21 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
-| GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | R | R | R | R | `4a4f_{eager,graph,graph_mtp,dbo,mtp_dbo}_dp4tp1.sh` |
-| GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F` (gb200) or `0A8F,0A8F,8A0F,8A0F` (h100); two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
+| GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
 Attention TP2 rows because its adapter rejects both.
-The GLM-5.3 E2E row's 8-GPU cases run outside CI. vLLM's `auto` runs its experts
-as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
+The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
+experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
 SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
 both) pass on two GB200 trays. The cases pass Attention
 `--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
 linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
 ones.
-The GLM-5.3 recipes use the same settings, but have not run on the FFN service
-themselves. The
-`graph-mtp` cases and the MTP recipes add MTP (3 draft tokens) on Attention,
-which this matrix has no column for. GLM-5.x runs its FFN on the service
+The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
+Attention, which this matrix has no column for. GLM-5.x runs its FFN on the service
 only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
@@ -333,16 +330,14 @@ Runs without AFD, kept as references.
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
-| GLM-5.3-MXFP4xFP8 | DP8 | eager, graph | `baseline-eager`, `native_dp8.sh` |
-| GLM-5.3 (block-128 FP8) | P/D: DP8 (gb200) or DP32 (h100) instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
-| GLM-5.3 (block-128 FP8) | P/D: 1P1D and 2P2D, one DP4 engine per pod | eager prefill, graph decode, optional MTP | `1p1d_dp4tp1.sh`, `2p2d_dp4tp1.sh` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
+| GLM-5.3 (block-128 FP8) | P/D: DP8 instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
 
 ### Gaps
 
-- **FP8.** Only the GLM-5.3 multi-pod recipes, not GPU-validated, run
-  GLM's block-FP8 experts; no E2E case does. The Qwen3-30B-A3B-FP8 cases run
-  block-FP8 experts on vLLM's `auto` kernel, Humming and Marlin. With `--moe-backend
-  deep_gemm` on the FFN, the payload is `fp8_block128_fp32` on Hopper. Where
+- **FP8.** Only the GLM-5.3 multi-pod recipes run GLM's block-FP8 experts; no
+  E2E case does. The Qwen3-30B-A3B-FP8 cases run block-FP8 experts on vLLM's
+  `auto` kernel, Humming and Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is `fp8_block128_fp32` on Hopper. Where
   DeepGEMM takes packed UE8M0 scales (Blackwell) or a kernel takes transposed
   scales, the payload falls back to BF16; the service's `/status` reports the
   `payload_format` in use.

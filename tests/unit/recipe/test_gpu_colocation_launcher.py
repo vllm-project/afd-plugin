@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.e2e.models.glm_5_3 import cases as glm_cases
 from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
@@ -39,12 +38,8 @@ GEMMA4_RECIPES = [r for r in M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
-# The two-Attention, two-FFN recipes; GLM-5.3's 4A4F ones have their own test.
-M2N_2A2F_RECIPES = [r for r in M2N_RECIPES if r not in GLM_RECIPES]
 P2P_RECIPES = launcher_recipes(f"P2pNcclAFDConnector/*/{STAGE}/*.sh")
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
-GLM_GRAPH = M2N / "glm_5_3" / STAGE / "4a4f_graph_dp4tp1.sh"
 P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
@@ -63,10 +58,9 @@ def test_recipe_sets_are_found() -> None:
     assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 9
     assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
-    assert len(GLM_RECIPES) == 5
 
 
-@pytest.mark.parametrize("recipe", M2N_2A2F_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
     pod = commands(recipe)
     ffn, attention = pod["ffn.log"], pod["attn.log"]
@@ -138,39 +132,6 @@ def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
     assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
 
 
-@pytest.mark.parametrize("recipe", GLM_RECIPES, ids=recipe_id)
-def test_glm_recipes_start_the_ffn_service(recipe: Path) -> None:
-    commands_by_log = commands(recipe, POD="AFD_0")
-    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
-
-    # FFN on the pod's first four GPUs, one torchrun node.
-    assert ffn.startswith(
-        "CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node=4 "
-        "--nnodes=1 --node-rank=0 --master-addr=127.0.0.1 "
-        "--master-port=6240 " + SERVICE
-    )
-    assert "--tensor-parallel-size 1 --data-parallel-size 4 " in ffn
-    assert attention.startswith("CUDA_VISIBLE_DEVICES=4,5,6,7 vllm serve /models/m ")
-    assert ATTENTION_STOP in attention
-
-
-@pytest.mark.parametrize("recipe", GLM_RECIPES, ids=recipe_id)
-def test_glm_recipes_match_the_e2e_kernel_settings(recipe: Path) -> None:
-    """vLLM picks the experts kernel, which differs by GPU. Only Attention runs
-    the MXFP4 linear layers, which vLLM 0.34 cannot load on SM100 as stored."""
-    pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
-    ffn, attention = pod["ffn.log"], pod["attn.log"]
-
-    (linear_inputs,) = (
-        arg
-        for arg in glm_cases.COMMON_VLLM_ARGS
-        if arg.startswith("--quantization-config")
-    )
-    assert linear_inputs in attention
-    assert linear_inputs not in ffn
-    assert "--moe-backend" not in ffn + attention
-
-
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
 def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -> None:
     """The FFN runs V4-Flash's MXFP4 routed experts on vLLM's Marlin kernel.
@@ -236,18 +197,6 @@ def test_ffn_service_runs_one_torchrun_node_per_ffn_pod(
     # Every rank keeps the total DP size; torchrun's RANK gives its DP rank.
     assert "--data-parallel-size 2 " in ffn
     assert "--headless" not in ffn and "--data-parallel-size-local" not in ffn
-
-
-@pytest.mark.parametrize(("pod", "api_servers"), [("AFD_0", "1"), ("AFD_1", "0")])
-def test_only_the_lead_attention_pod_serves_the_api(pod: str, api_servers: str) -> None:
-    """vLLM rejects API servers on a headless pod, and the FFN service's parser
-    rejects the front-end flag, so the launcher overrides or drops the
-    recipe's ``--api-server-count``."""
-    commands_by_log = commands(GLM_GRAPH, LAYOUT="4A4F,4A4F", POD=pod)
-    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
-
-    assert attention.rsplit("--api-server-count ", 1)[1].startswith(api_servers)
-    assert "--api-server-count" not in ffn
 
 
 @pytest.mark.parametrize(

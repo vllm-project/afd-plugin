@@ -22,7 +22,6 @@ RUN_SETTINGS = frozenset(
         # pd_multipod.sh
         "ROLE",
         "POD_INDEX",
-        "HW",
         "DBO",
         "MODE",
         "LEADER_HOST",
@@ -39,9 +38,8 @@ RUN_SETTINGS = frozenset(
         "MAX_NUM_SEQS_ATTN",
         "MAX_NUM_SEQS_DECODE",
         "PREFILL_INSTANCES",
-        "DECODE_INSTANCES",
-        "ENABLE_MTP",
-        "ENABLE_PREFIX_CACHING",
+        "MAX_NUM_BATCHED_TOKENS_PREFILL",
+        "MAX_NUM_BATCHED_TOKENS_DECODE",
     }
 )
 # Attention's request shaping, which the FFN service never gets.

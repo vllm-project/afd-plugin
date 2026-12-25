@@ -8,29 +8,23 @@
 # baseline/glm_5_3/prefill_decode_disaggregation/multipod_pd_fp8.sh. The decode
 # is one Attention + FFN deployment over the pods of LAYOUT (pod POD_INDEX runs
 # entry AFD_<POD_INDEX>); Attention takes the KV over NIXL, the FFN (the
-# standalone FFN service, FP8 experts) holds none. HW picks the
-# profile: gb200 = prefill DP8 over 2 x 4 GPUs, decode 0A4F,0A4F,4A0F,4A0F;
-# h100 = prefill DP32 over 4 x 8 GPUs, decode 0A8F,0A8F,8A0F,8A0F.
+# standalone FFN service, FP8 experts) holds none. Default:
+# prefill DP8 over 2 x 4 GPUs, decode 0A4F,0A4F,4A0F,4A0F.
 # Settings and running in pods: recipe/gpu/common/README.md
 # shellcheck disable=SC1090,SC2034  # the sourced launchers read these variables
 
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3}
 SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-glm-5.3}
 PD_ROLES="prefill afd proxy" DECODE_PORT=18000   # the Attention API
-case ${HW:-gb200} in
-    gb200) GPUS_PER_POD=${GPUS_PER_POD:-4} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-2}
-           LAYOUT=${LAYOUT:-0A4F,0A4F,4A0F,4A0F} ;;
-    h100) GPUS_PER_POD=${GPUS_PER_POD:-8} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-4}
-          LAYOUT=${LAYOUT:-0A8F,0A8F,8A0F,8A0F} ;;
-    *) echo "HW must be gb200 or h100, got '$HW'" >&2; exit 1 ;;
-esac
+GPUS_PER_POD=${GPUS_PER_POD:-4} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-2}
+LAYOUT=${LAYOUT:-0A4F,0A4F,4A0F,4A0F}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 
 # Prefill: identical in multipod_pd_fp8.sh, so both deployments share it.
 ENGINE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
              --enable-prefix-caching)
 PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
-              --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
+              --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS_PREFILL:-8192}"
               --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")
 
 # Decode (afd_colocation.sh). vLLM picks the FFN's experts kernel for the GPU,
@@ -38,7 +32,7 @@ PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 MODE=${MODE:-graph}
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8,16,24,32}   # ascending
-ATTN_BATCHED_TOKENS=4096
+ATTN_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS_DECODE:-1024}
 SERVE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
             --max-num-seqs "${MAX_NUM_SEQS_ATTN:-32}" --max-num-batched-tokens "$ATTN_BATCHED_TOKENS"
             --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_DECODE:-0.9}")

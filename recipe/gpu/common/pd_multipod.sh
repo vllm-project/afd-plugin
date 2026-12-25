@@ -21,8 +21,8 @@
 #   ENGINE_ARGS                    array: flags of every native engine
 #   PREFILL_ARGS / DECODE_ARGS     arrays: flags of one native role
 #   DECODE_PORT                    port of the decoders the proxy sends to
-#   PD_PREFILL_INSTANCES / PD_DECODE_INSTANCES  optional: the instance counts
-#                                  the proxy requires in PREFILL_HOSTS / DECODE_HOSTS
+#   PD_PREFILL_INSTANCES           optional: the number of prefill instances the
+#                                  proxy requires in PREFILL_HOSTS
 #   for ROLE=afd: the afd_colocation.sh recipe variables (AFD_CONNECTOR,
 #   LAYOUT, MODE, CUDAGRAPH_CAPTURE_SIZES, SERVE_ARGS, FFN_ARGS, ...)
 # Run settings (environment): ROLE, POD_INDEX, TP, LEADER_HOST, NIXL_HOST,
@@ -126,8 +126,6 @@ pd_afd_serve() {
     # TERM, so a restart would leave the old servers holding the GPUs.
     trap 'kill -TERM $(jobs -p) 2> /dev/null' TERM INT
     afd_colocation_serve "$@"
-    # A trapped signal ends its wait early; wait for the servers themselves.
-    while [[ -n $(jobs -pr) ]]; do wait; done
 }
 
 # pd_backends DEFAULT_PORT ENTRY... -> HOSTS, PORTS: proxy backends given as
@@ -142,23 +140,14 @@ pd_backends() {
     done
 }
 
-# pd_require_count NAME VALUE COUNT ROLE: a recipe with a fixed instance count
-# gets exactly that many leaders in NAME.
-pd_require_count() {
-    local name=$1 value=$2 count=$3 role=$4 entries
-    [[ -z $count ]] && return 0
-    read -ra entries <<< "$value"
-    ((${#entries[@]} == count)) || pd_die "$name must list the $count $role instance leaders, got '$value'"
-}
-
 pd_proxy_serve() {
     local repo prefill_hosts prefill_ports extra entries
     repo=${AFD_REPO:-$(cd "$PD_LIB_DIR/../../.." && pwd)}
     : "${PREFILL_HOSTS:?set PREFILL_HOSTS to the prefill instance leaders}"
     : "${DECODE_HOSTS:?set DECODE_HOSTS to the decode instance leaders}"
-    pd_require_count PREFILL_HOSTS "$PREFILL_HOSTS" "${PD_PREFILL_INSTANCES:-}" prefill
-    pd_require_count DECODE_HOSTS "$DECODE_HOSTS" "${PD_DECODE_INSTANCES:-}" decode
     read -ra entries <<< "$PREFILL_HOSTS"
+    ((${#entries[@]} == ${PD_PREFILL_INSTANCES:-${#entries[@]}})) \
+        || pd_die "PREFILL_HOSTS must list the $PD_PREFILL_INSTANCES prefill instance leaders, got '$PREFILL_HOSTS'"
     pd_backends "$PD_PREFILL_PORT" "${entries[@]}"
     prefill_hosts=("${HOSTS[@]}") prefill_ports=("${PORTS[@]}")
     read -ra entries <<< "$DECODE_HOSTS"

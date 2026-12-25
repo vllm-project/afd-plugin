@@ -6,8 +6,9 @@ Dry runs (``AFD_DRY_RUN=1``) of the GLM-5.3 FP8 recipes check what
 ``pd_multipod.sh`` decides: how a native instance splits data parallelism
 across its pods, which role produces and which consumes KV, which ``LAYOUT``
 entry an AFD pod runs, what the proxy lists, and which pods it refuses. The
-recipes' vLLM settings are not checked here. One real run (fake servers)
-checks that an AFD pod stops its servers on SIGTERM.
+recipes' vLLM settings are not checked here, except that the prefill and
+decode token budgets stay separate. Real runs (fake servers) check that an AFD
+pod stops its servers on SIGTERM and fails when one of them does.
 """
 
 from __future__ import annotations
@@ -30,8 +31,6 @@ AFD = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_pd_afd_fp8.sh"
 NATIVE_MTP = RECIPES / "baseline" / STAGE / "multipod_pd_mtp_fp8.sh"
 AFD_MTP = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_pd_afd_mtp_fp8.sh"
 AFD_2P = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_2p_afd_mtp_fp8.sh"
-DP4_1P1D = RECIPES / "baseline" / STAGE / "1p1d_dp4tp1.sh"
-DP4_2P2D = RECIPES / "baseline" / STAGE / "2p2d_dp4tp1.sh"
 
 POD = {"LEADER_HOST": "lead", "NIXL_HOST": "10.0.0.5"}
 AFD_POD = {"NIXL_HOST": "10.0.0.5", "FFN_HEAD_HOST": "ffn0", "ATTN_HEAD_HOST": "attn0"}
@@ -45,10 +44,10 @@ def _kv_role(role: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("hw", "pod", "expected", "absent"),
+    ("shape", "pod", "expected", "absent"),
     [
         (
-            "gb200",
+            {},
             "0",
             (
                 "--data-parallel-size 8 --data-parallel-size-local 4 "
@@ -56,9 +55,9 @@ def _kv_role(role: str) -> str:
             ),
             "--headless",
         ),
-        ("gb200", "1", "--headless --data-parallel-start-rank 4 ", None),
+        ({}, "1", "--headless --data-parallel-start-rank 4 ", None),
         (
-            "h100",
+            {"GPUS_PER_POD": "8", "PODS_PER_INSTANCE": "4"},
             "3",
             "--data-parallel-size 32 --data-parallel-size-local 8 "
             "--data-parallel-address lead --data-parallel-rpc-port 13365 "
@@ -68,9 +67,9 @@ def _kv_role(role: str) -> str:
     ],
 )
 def test_native_instance_pods_split_data_parallelism(
-    hw: str, pod: str, expected: str, absent: str | None
+    shape: dict[str, str], pod: str, expected: str, absent: str | None
 ) -> None:
-    command = commands(NATIVE, ROLE="prefill", HW=hw, POD_INDEX=pod, **POD)[
+    command = commands(NATIVE, ROLE="prefill", POD_INDEX=pod, **shape, **POD)[
         "prefill.log"
     ]
 
@@ -80,10 +79,15 @@ def test_native_instance_pods_split_data_parallelism(
 
 def test_one_pod_instance_runs_without_a_leader() -> None:
     """``PODS_PER_INSTANCE=1``: one engine on the pod's GPUs, no headless peers."""
-    command = commands(DP4_1P1D, ROLE="decode", NIXL_HOST="10.0.0.5")["decode.log"]
+    command = commands(
+        NATIVE,
+        ROLE="decode",
+        GPUS_PER_POD="8",
+        PODS_PER_INSTANCE="1",
+        NIXL_HOST="10.0.0.5",
+    )["decode.log"]
 
-    assert command.startswith("env CUDA_VISIBLE_DEVICES=0\\,1\\,2\\,3 ")
-    assert "--tensor-parallel-size 1 --data-parallel-size 4 " in command
+    assert "--tensor-parallel-size 1 --data-parallel-size 8 " in command
     assert "--data-parallel-address" not in command
     assert "--headless" not in command
 
@@ -114,8 +118,26 @@ def test_afd_recipes_run_the_native_prefill(native: Path, afd: Path) -> None:
     assert commands(native, **env) == commands(afd, **env)
 
 
+def test_decode_token_budget_is_separate_from_the_prefill() -> None:
+    env = {
+        "MAX_NUM_BATCHED_TOKENS_PREFILL": "16384",
+        "MAX_NUM_BATCHED_TOKENS_DECODE": "2048",
+    }
+    prefill = commands(NATIVE, ROLE="prefill", **POD, **env)["prefill.log"]
+    decode = commands(NATIVE, ROLE="decode", **POD, **env)["decode.log"]
+    attention = commands(
+        AFD, ROLE="afd", POD_INDEX="2", DBO="1", **AFD_POD, **env
+    )["attn.log"]
+
+    assert "--max-num-batched-tokens 16384 " in prefill
+    assert "--max-num-batched-tokens 2048 " in decode
+    assert "--max-num-batched-tokens 2048 " in attention
+    # DBO must never split a prefill step.
+    assert "--dbo-prefill-token-threshold 2049 " in attention
+
+
 def test_afd_pods_run_their_layout_entry_and_attention_takes_the_kv() -> None:
-    # gb200 LAYOUT 0A4F,0A4F,4A0F,4A0F: FFN pods first.
+    # Default LAYOUT 0A4F,0A4F,4A0F,4A0F: FFN pods first.
     ffn = commands(AFD, ROLE="afd", POD_INDEX="0", **AFD_POD)
     attention = commands(AFD, ROLE="afd", POD_INDEX="2", **AFD_POD)
 
@@ -126,6 +148,48 @@ def test_afd_pods_run_their_layout_entry_and_attention_takes_the_kv() -> None:
     assert "--port 18000" in attention["attn.log"]
     assert "--kv-transfer-config" not in ffn["ffn.log"]
     assert "--served-model-name" not in ffn["ffn.log"]
+
+
+@pytest.mark.parametrize(
+    ("layout", "pod"),
+    [("0A4F,4A0F", "0"), ("0A4F,4A0F", "1"), ("4A4F", "0")],
+    ids=["ffn", "attention", "both"],
+)
+def test_afd_decode_fails_when_a_server_fails(
+    tmp_path: Path, layout: str, pod: str
+) -> None:
+    # A launcher that exits with 0, or keeps a peer running, hides the failure
+    # from the pod's restart policy while the other pods wait.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # The FFN fails; a peer in the same pod would run on.
+    attention = "exec sleep 300" if layout == "4A4F" else "exit 7"
+    for name, body in (("torchrun", "exit 7"), ("vllm", attention)):
+        fake = bin_dir / name
+        fake.write_text(f"#!/bin/sh\n{body}\n")
+        fake.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if key not in RUN_SETTINGS}
+    env.pop("AFD_DRY_RUN", None)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+        MODEL_PATH="/models/m",
+        ROLE="afd",
+        LAYOUT=layout,
+        POD_INDEX=pod,
+        **AFD_POD,
+    )
+
+    result = subprocess.run(
+        ["bash", str(AFD)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 7
+    assert "failed with status 7" in result.stderr
 
 
 def _alive(pid: int) -> bool:
@@ -207,26 +271,11 @@ def test_proxy_lists_every_instance_leader(
     assert "--port 18305 " in command
 
 
-@pytest.mark.parametrize(
-    ("env", "message"),
-    [
-        (
-            {"PREFILL_HOSTS": "p0", "DECODE_HOSTS": "d0 d1"},
-            "PREFILL_HOSTS must list the 2 prefill instance leaders",
-        ),
-        (
-            {"PREFILL_HOSTS": "p0 p1", "DECODE_HOSTS": "d0"},
-            "DECODE_HOSTS must list the 2 decode instance leaders",
-        ),
-    ],
-)
-def test_proxy_rejects_a_wrong_instance_count(
-    env: dict[str, str], message: str
-) -> None:
-    result = run(DP4_2P2D, ROLE="proxy", **env)
+def test_proxy_rejects_a_wrong_prefill_instance_count() -> None:
+    result = run(AFD_2P, ROLE="proxy", PREFILL_HOSTS="p0", DECODE_HOSTS="attn0")
 
     assert result.returncode != 0
-    assert message in result.stderr
+    assert "PREFILL_HOSTS must list the 2 prefill instance leaders" in result.stderr
 
 
 @pytest.mark.parametrize(
