@@ -191,6 +191,10 @@ _MODEL_REGISTRATIONS = MappingProxyType(
 
 _GLM54_MODEL_REGISTRATIONS = MappingProxyType(
     {
+        "AFDGlmLoopForCausalLM": (
+            "afd_plugin.model_executor.models.npu.glm54_a:"
+            "AFDGlm54ForCausalLM"
+        ),
         "AFDGlm54SyncFFN": (
             "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
         ),
