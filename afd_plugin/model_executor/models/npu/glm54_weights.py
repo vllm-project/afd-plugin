@@ -46,6 +46,9 @@ _HOST_ATTENTION_PREFIXES: Final[tuple[str, ...]] = (
     "model.damp_gates.",
     "damp_gates.",
 )
+_DENSE_MLP_HEADS: Final[frozenset[str]] = frozenset(
+    ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+)
 
 
 class Glm54LayoutView(Protocol):
@@ -279,7 +282,9 @@ def glm54_checkpoint_weight_roles(
             return FFN_ROLE
         if head in ("gate", "shared_experts"):
             return ATTENTION_ROLE if routes_on_attention else FFN_ROLE
-        return ATTENTION_ROLE
+        if head in _DENSE_MLP_HEADS:
+            return ATTENTION_ROLE
+        raise ValueError(f"Unknown GLM-5.4 MLP weight path: {name}")
     raise ValueError(f"Unknown GLM-5.4 checkpoint weight path: {name}")
 
 

@@ -136,6 +136,21 @@ def test_conditional_generation_requires_an_implemented_text_only_wrapper():
             role="attention",
             connector=CAMP2P_CONNECTOR,
         )
+    with pytest.raises(ValueError, match="not implemented"):
+        select_glm54_architecture(
+            GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+            role="attention",
+            connector=CAMP2P_CONNECTOR,
+        )
+    assert (
+        select_glm54_architecture(
+            GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+            role="attention",
+            connector=CAMP2P_CONNECTOR,
+            text_only_conditional_generation_available=True,
+        )
+        == GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE
+    )
 
 
 def test_ffn_aliases_are_backend_and_role_specific():
@@ -241,28 +256,182 @@ def test_normalize_rejects_unimplemented_conditional_wrapper_without_mutation():
     ]
 
 
-def test_normalize_is_idempotent_after_alias_selection():
-    original = _model_config(GLM54_CAUSAL_LM_ARCHITECTURE)
+@pytest.mark.parametrize(
+    ("source_arch", "separate_text", "role", "connector", "available", "expected"),
+    [
+        (
+            GLM54_CAUSAL_LM_ARCHITECTURE,
+            False,
+            "attention",
+            CAMP2P_CONNECTOR,
+            False,
+            GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        ),
+        (
+            GLM54_CAUSAL_LM_ARCHITECTURE,
+            False,
+            "ffn",
+            CAMP2P_CONNECTOR,
+            False,
+            GLM54_SYNC_FFN_ARCHITECTURE,
+        ),
+        (
+            GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+            True,
+            "attention",
+            CAMP2P_CONNECTOR,
+            True,
+            GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        ),
+        (
+            GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+            True,
+            "ffn",
+            MEGA_CONNECTOR,
+            False,
+            GLM54_MEGA_FFN_ARCHITECTURE,
+        ),
+    ],
+)
+def test_repeated_normalization_restores_native_identity(
+    source_arch,
+    separate_text,
+    role,
+    connector,
+    available,
+    expected,
+):
+    original = _model_config(source_arch, separate_text_config=separate_text)
+    seen: list[str] = []
 
     def verify_and_update(config):
+        seen.append(config.hf_config.architectures[0])
         config.hf_config.num_hidden_layers = 106
+        config.hf_config.loop_physical_num_hidden_layers = 78
+        config.hf_config.index_topk_pattern = "FS"
+        config.hf_config.quantization_config = {
+            "modules_to_not_convert": [
+                "model.layers.82.self_attn.q_b_proj",
+            ]
+        }
+        if config.hf_text_config is not config.hf_config:
+            config.hf_text_config.num_hidden_layers = 106
 
     first = normalize_glm54_model_config(
         original,
-        role="ffn",
-        connector=MEGA_CONNECTOR,
+        role=role,
+        connector=connector,
         verify_and_update=verify_and_update,
+        text_only_conditional_generation_available=available,
     )
     second = normalize_glm54_model_config(
         first,
-        role="ffn",
-        connector=MEGA_CONNECTOR,
+        role=role,
+        connector=connector,
+        verify_and_update=verify_and_update,
+        text_only_conditional_generation_available=available,
+    )
+
+    assert seen == [source_arch, source_arch]
+    assert first.hf_config.architectures == [expected]
+    assert second.hf_config.architectures == [expected]
+    assert original.hf_config.architectures == [source_arch]
+    assert second.hf_config.num_hidden_layers == 106
+    assert second.hf_config.loop_physical_num_hidden_layers == 78
+    assert second.hf_config.index_topk_pattern == "FS"
+    assert second.hf_config.quantization_config == {
+        "modules_to_not_convert": ["model.layers.82.self_attn.q_b_proj"]
+    }
+    assert first.hf_config.index_topk_pattern == "FS"
+    if separate_text:
+        assert second.hf_text_config is not second.hf_config
+        assert second.hf_text_config.architectures == [
+            GLM54_CAUSAL_LM_ARCHITECTURE
+        ]
+        assert original.hf_text_config.architectures == [
+            GLM54_CAUSAL_LM_ARCHITECTURE
+        ]
+
+
+def test_already_aliased_attention_restores_native_identity_without_marker():
+    original = _model_config(GLM54_AFD_CAUSAL_LM_ARCHITECTURE)
+    seen: list[str] = []
+
+    def verify_and_update(config):
+        seen.append(config.hf_config.architectures[0])
+
+    mapped = normalize_glm54_model_config(
+        original,
+        role="attention",
+        connector=CAMP2P_CONNECTOR,
         verify_and_update=verify_and_update,
     )
 
-    assert first.hf_config.architectures == [GLM54_MEGA_FFN_ARCHITECTURE]
-    assert second.hf_config.architectures == [GLM54_MEGA_FFN_ARCHITECTURE]
-    assert second.hf_config.num_hidden_layers == 106
+    assert seen == [GLM54_CAUSAL_LM_ARCHITECTURE]
+    assert mapped.hf_config.architectures == [GLM54_AFD_CAUSAL_LM_ARCHITECTURE]
+
+
+def test_already_aliased_conditional_requires_availability_and_source_identity():
+    original = _model_config(
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        separate_text_config=True,
+    )
+    with pytest.raises(ValueError, match="not implemented"):
+        normalize_glm54_model_config(
+            original,
+            role="attention",
+            connector=CAMP2P_CONNECTOR,
+            verify_and_update=lambda _config: None,
+        )
+
+    seen: list[str] = []
+
+    def verify_and_update(config):
+        seen.append(config.hf_config.architectures[0])
+        config.hf_config.num_hidden_layers = 106
+
+    mapped = normalize_glm54_model_config(
+        original,
+        role="attention",
+        connector=CAMP2P_CONNECTOR,
+        verify_and_update=verify_and_update,
+        text_only_conditional_generation_available=True,
+    )
+    assert seen == [GLM54_CONDITIONAL_GENERATION_ARCHITECTURE]
+    assert mapped.hf_config.architectures == [
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE
+    ]
+    assert mapped.hf_text_config is not mapped.hf_config
+
+
+def test_ffn_alias_without_source_identity_is_rejected():
+    original = _model_config(GLM54_SYNC_FFN_ARCHITECTURE)
+    with pytest.raises(ValueError, match="native_architecture"):
+        normalize_glm54_model_config(
+            original,
+            role="ffn",
+            connector=CAMP2P_CONNECTOR,
+            verify_and_update=lambda _config: None,
+        )
+
+
+def test_ffn_alias_accepts_explicit_native_identity():
+    original = _model_config(GLM54_SYNC_FFN_ARCHITECTURE)
+    seen: list[str] = []
+
+    def verify_and_update(config):
+        seen.append(config.hf_config.architectures[0])
+
+    mapped = normalize_glm54_model_config(
+        original,
+        role="ffn",
+        connector=CAMP2P_CONNECTOR,
+        verify_and_update=verify_and_update,
+        native_architecture=GLM54_CAUSAL_LM_ARCHITECTURE,
+    )
+
+    assert seen == [GLM54_CAUSAL_LM_ARCHITECTURE]
+    assert mapped.hf_config.architectures == [GLM54_SYNC_FFN_ARCHITECTURE]
 
 
 def test_normalize_leaves_non_glm_config_untouched():

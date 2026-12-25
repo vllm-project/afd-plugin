@@ -160,6 +160,26 @@ def test_manifest_requires_at_least_two_loop_cycles():
             ATTENTION_ROLE,
         ),
         (
+            "model.layers.0.mlp.gate_up_proj.weight_scale_inv",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.0.mlp.up_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            ATTENTION_ROLE,
+            ATTENTION_ROLE,
+        ),
+        (
             "model.layers.0.input_layernorm.weight",
             ATTENTION_ROLE,
             ATTENTION_ROLE,
@@ -208,6 +228,8 @@ def test_vision_and_mtp_paths_are_explicitly_unowned(name):
         "model.layers.3.unknown_op.weight",
         "model.unknown.weight",
         "model.layers.3.mlp",
+        "model.layers.3.mlp.unknown_op.weight",
+        "model.layers.3.mlp.router.weight",
     ],
 )
 def test_unknown_checkpoint_paths_are_rejected(name):
