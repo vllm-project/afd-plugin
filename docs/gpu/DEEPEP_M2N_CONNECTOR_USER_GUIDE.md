@@ -252,7 +252,7 @@ transport needs.
    by 256.
 
    The steps as tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0),
-   from NIXL's `dev/nixl_afd` branch at `2df93f25`:
+   from NIXL's `dev/nixl_afd` branch at `e6ba3d6`:
 
    1. Remove the image's NIXL 1.5.2 wheels. vLLM's MoE code imports them, and
       with them installed the built NIXL's bindings failed to load (undefined
@@ -299,7 +299,7 @@ transport needs.
 
       ```bash
       git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
-      git checkout 2df93f25
+      git checkout e6ba3d6db5a99d8ac050feede27e735accf8c070
       pip install meson ninja
       export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
       export CPATH=$(python -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
