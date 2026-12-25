@@ -1,0 +1,39 @@
+# GLM-5.3 with DeepEPM2NAFDConnector
+
+GLM-5.3 (`GlmMoeDsaForCausalLM`) is supported with `DeepEPM2NAFDConnector`,
+including prefill/decode disaggregation with an AFD decode. The recipes are
+multi-node and run the block-128 FP8 checkpoint `zai-org/GLM-5.3` (756 GB):
+
+| Recipe | Deployment |
+| --- | --- |
+| [`multipod_pd_afd_fp8.sh`](prefill_decode_disaggregation/README.md) | 1 native prefill instance + AFD decode |
+| [`multipod_pd_afd_mtp_fp8.sh`](prefill_decode_disaggregation/README.md#mtp) | The same with MTP |
+| [`multipod_2p_afd_mtp_fp8.sh`](prefill_decode_disaggregation/README.md#two-prefill-instances) | 2 native prefill instances + 8-GPU AFD decode, MTP |
+
+Native control without AFD:
+[`baseline/glm_5_3/prefill_decode_disaggregation/`](../../baseline/glm_5_3/prefill_decode_disaggregation/README.md).
+
+## Roles
+
+- **Attention:** DSA attention, indexer, 3 dense layers, shared expert, MTP
+  draft; no routed experts (`--enable-ep-weight-filter`).
+- **FFN:** `AFDGlmMoeDsaRoutedExperts` (routed experts and routers of the 75
+  MoE layers) on the
+  [standalone FFN service](../../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
+  only (`FFN_LAUNCH=faas`, the default); `FFN_LAUNCH=worker` is rejected.
+- **Experts kernel:** vLLM's `auto` picks DeepGEMM on SM90 and TRT-LLM on
+  SM100; pass `--moe-backend` in `FFN_ARGS` to override it (modular kernels
+  only). The payload follows the kernel, FP8 on SM90 and BF16 on SM100; the
+  service's `/status` reports the `payload_format` in use.
+- **Runtime:** `vllm/vllm-openai:v0.34.0`; build afdEP-comm against its
+  `nvidia-nccl-cu13` wheel (`AFDEP_NCCL_ROOT`, `LD_LIBRARY_PATH`, see the
+  [connector README](../README.md#prerequisites)). Keep vLLM's bundled
+  DeepGEMM for the DSA indexer.
+
+## Limitations
+
+- Attention TP1 only (the DSA layer reduces the MLP output in the next
+  layer's RMSNorm).
+- DBO splits decode steps only; micro-batched GLM prefill is not correct yet.
+  With MTP, verification steps split on request boundaries.
+- No P2P connector.

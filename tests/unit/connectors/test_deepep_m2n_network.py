@@ -4,17 +4,22 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import struct
 
 import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from vllm.third_party import pynvml  # noqa: E402
+
 from afd_plugin.connectors.gpu.deepep_m2n.network import (  # noqa: E402
     NetworkConfig,
     RankTopology,
     apply_gin_environment,
+    nvlink_domain_id,
     plan_network,
 )
 
@@ -115,3 +120,93 @@ def test_gin_environment_follows_the_plan(monkeypatch):
 
     apply_gin_environment(plan_network(_two_hosts(), NetworkConfig()))
     assert "EP_DISABLE_GIN" not in os.environ
+
+
+_CLUSTER = bytes.fromhex("00112233445566778899aabbccddeeff")
+_CLIQUE = 7
+
+
+def _fake_fabric(monkeypatch, *, state, status, versioned=True):
+    """Patch vLLM's pynvml so each fabric query writes NVML's C struct bytes.
+
+    The bytes follow nvml.h, not vLLM's ctypes classes, so a class whose
+    layout differs from NVML's reads the wrong fields.
+    """
+
+    def write(ref, raw):
+        ctypes.memmove(ctypes.addressof(ref._obj), raw, len(raw))
+
+    def legacy_query(handle, ref):
+        # nvmlGpuFabricInfo_t: clusterUuid[16], status, cliqueId, state.
+        write(ref, struct.pack("<16siII", _CLUSTER, status, _CLIQUE, state))
+
+    def versioned_query(handle, ref):
+        if not versioned:
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_FUNCTION_NOT_FOUND)
+        # nvmlGpuFabricInfo_v2_t: version, clusterUuid[16], status, cliqueId,
+        # state, healthMask.
+        raw = struct.pack(
+            "<I16siIII",
+            pynvml.nvmlGpuFabricInfo_v2,
+            _CLUSTER,
+            status,
+            _CLIQUE,
+            state,
+            0,
+        )
+        write(ref, raw)
+
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByPciBusId", lambda pci: pci)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetGpuFabricInfo", legacy_query)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetGpuFabricInfoV", versioned_query)
+
+
+def test_nvl72_domain_is_the_fabric_clique(monkeypatch):
+    """A completed NVLink fabric names its NVL72 clique.
+
+    Why: vLLM's vendored c_nvmlGpuFabricInfo_t declares clusterUuid as 80
+    bytes where NVML's has 16, so the legacy query read state 0 on GB200 and
+    split one NVL72 clique into per-host domains; the transport then rejected
+    the domain count. The versioned query's struct matches NVML's.
+    """
+    _fake_fabric(
+        monkeypatch,
+        state=pynvml.NVML_GPU_FABRIC_STATE_COMPLETED,
+        status=pynvml.NVML_SUCCESS,
+    )
+
+    assert nvlink_domain_id("0008:01:00.0") == f"nvl:{_CLUSTER.hex()}:{_CLIQUE}"
+
+
+@pytest.mark.parametrize(
+    ("state", "status", "versioned"),
+    [
+        pytest.param(
+            pynvml.NVML_GPU_FABRIC_STATE_IN_PROGRESS,
+            pynvml.NVML_SUCCESS,
+            True,
+            id="fabric-not-completed",
+        ),
+        pytest.param(
+            pynvml.NVML_GPU_FABRIC_STATE_COMPLETED,
+            pynvml.NVML_ERROR_UNKNOWN,
+            True,
+            id="fabric-probe-failed",
+        ),
+        pytest.param(
+            pynvml.NVML_GPU_FABRIC_STATE_COMPLETED,
+            pynvml.NVML_SUCCESS,
+            False,
+            id="driver-without-versioned-query",
+        ),
+    ],
+)
+def test_unusable_fabric_info_is_one_domain_per_host(
+    monkeypatch, state, status, versioned
+):
+    """Fabric info that names no usable clique gives no domain id, so the
+    caller falls back to one domain per host."""
+    _fake_fabric(monkeypatch, state=state, status=status, versioned=versioned)
+
+    assert nvlink_domain_id("0008:01:00.0") is None

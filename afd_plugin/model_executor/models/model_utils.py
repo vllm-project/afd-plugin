@@ -32,6 +32,7 @@ _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration": "AFDQwen3_5MoeRoutedExperts",
     "GlmMoeDsaForCausalLM": "AFDGlmMoeDsaRoutedExperts",
 }
 
@@ -179,9 +180,9 @@ class AFDRoutedExpertsModelHooks(AFDModelHooks):
     """Inner-model hooks for adapters that serve a routed-experts connector.
 
     Adapters whose MoE layers keep vLLM's ``RoutedExperts`` at
-    ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family, Qwen3 MoE
-    and Qwen3.5/3.6). CUDA DeepSeek V4 opts in too and overrides the lookup,
-    because its MoE block is ``layer.ffn``. Others do not expose the accessor,
+    ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family and Qwen3
+    MoE). CUDA DeepSeek V4 opts in too and overrides the lookup, because its MoE
+    block is ``layer.ffn``. Others do not expose the accessor,
     so a routed-experts runner fails at the attribute lookup instead of walking
     a layer that has no such module.
     """
