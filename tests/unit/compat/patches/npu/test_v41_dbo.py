@@ -496,6 +496,19 @@ def test_closed_reader_loop_needs_no_cancel_schedule(config, async_llm):
     assert client.events == [30]
 
 
+def test_shutdown_after_import_teardown_still_releases_reader(
+    config, async_llm, monkeypatch
+):
+    v41_shutdown.install_shutdown(config)
+    client = async_llm(config, pending=True)
+    # __del__ may run after the import machinery has removed async_llm.
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", None)
+
+    client.shutdown()
+
+    assert client.events == [None, "cancel"]
+
+
 def test_repeated_shutdown_does_not_cancel_reader_twice(config, async_llm):
     v41_shutdown.install_shutdown(config)
     client = async_llm(config)

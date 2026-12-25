@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 from afd_plugin.compat.vllm import is_pinned_vllm_runtime
@@ -88,16 +89,14 @@ def _cancel_output_reader(handler: Task, cancel_task_threadsafe) -> None:
 # Delegate other instances to preserve the installed shutdown implementation.
 # Remove once native shutdown retires the idle MP reader before socket close.
 def shutdown(self, timeout: float | None = None) -> None:
-    from vllm.v1.engine.async_llm import (
-        AsyncLLM,
-        cancel_task_threadsafe,
-        shutdown_prometheus,
-    )
-
-    # ### PATCH START: registration is class-wide, reader ownership is per engine.
+    # ### PATCH START: __del__ can run after Python has disabled imports.
+    runtime = self._afd_shutdown_runtime
+    cancel_task_threadsafe = runtime.cancel_task_threadsafe
+    shutdown_prometheus = runtime.shutdown_prometheus
+    # Registration is class-wide, reader ownership is per engine.
     config = getattr(self, "vllm_config", None)
     if config is None or not _owns_output_reader(config):
-        return AsyncLLM._afd_original_shutdown(self, timeout=timeout)
+        return self._afd_original_shutdown(timeout=timeout)
     # ### PATCH END
     shutdown_prometheus()
     if renderer := getattr(self, "renderer", None):
@@ -136,8 +135,10 @@ def shutdown(self, timeout: float | None = None) -> None:
 def install_shutdown(config: VllmConfig) -> None:
     if not _owns_output_reader(config) or not is_pinned_vllm_runtime():
         return
-    from vllm.v1.engine.async_llm import AsyncLLM
+    runtime = import_module("vllm.v1.engine.async_llm")
+    AsyncLLM = runtime.AsyncLLM
 
     if not hasattr(AsyncLLM, "_afd_original_shutdown"):
+        AsyncLLM._afd_shutdown_runtime = runtime
         AsyncLLM._afd_original_shutdown = AsyncLLM.shutdown
         AsyncLLM.shutdown = shutdown
