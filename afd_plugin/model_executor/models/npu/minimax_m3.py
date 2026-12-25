@@ -8,13 +8,13 @@ native layer forward on the Attention role and replaces only the FFN module
 with the AFD remote proxy.  The FFN role constructs the native dense MLP or
 ``MiniMaxM3MoE`` block and exposes it through the runner-facing
 ``compute_ffn_output`` hook.  Only the active role's large modules are
-constructed; the opposite role's module is never allocated.
+constructed; the opposite role's execution modules are placeholders.
 
 The adapter requires synchronous ``CAMP2pAFDConnector`` with
 ``compute_gate_on_attention=false``: the MoE gate stays with the native FFN
 block, so Attention sends only post-normalization hidden states.  Multimodal
-checkpoints run through ``--language-model-only``; the vision tower is staged
-by vLLM and receives no AFD weights.
+checkpoints run through ``--language-model-only``. Attention retains native
+tower staging; FFN uses a placeholder and neither role loads vision weights.
 """
 
 from collections.abc import Iterable, MutableSequence, Sequence
@@ -47,8 +47,8 @@ _FFN_ROLE = "ffn"
 _ATTENTION_ROLES = frozenset((_ATTENTION_ROLE,))
 _FFN_ROLES = frozenset((_FFN_ROLE,))
 _NO_ROLES: frozenset[str] = frozenset()
-# Vision parameters are staged by the native multimodal wrapper on both roles
-# but never executed by the text-only AFD path.
+# Attention retains native tower staging; FFN uses a parameter-free placeholder.
+# The text-only AFD path neither loads nor executes vision weights.
 _MULTIMODAL_NAME_PARTS = frozenset(
     ("vision_tower", "multi_modal_projector", "patch_merge_mlp"),
 )
@@ -93,6 +93,8 @@ def _validate_supported_config(
             "AFD MiniMax-M3 requires compute_gate_on_attention=false",
         )
     parallel_config = vllm_config.parallel_config
+    if parallel_config.enable_dbo or parallel_config.use_ubatching:
+        raise RuntimeError("AFD MiniMax-M3 does not support DBO or ubatching")
     if parallel_config.use_sequence_parallel_moe:
         raise RuntimeError("AFD MiniMax-M3 does not support sequence-parallel MoE")
     if parallel_config.enable_eplb:
@@ -476,14 +478,20 @@ class AFDMiniMaxM3VLModel(native_vl.MiniMaxM3VLModel):
         if isinstance(vision_config, dict):
             vision_config = native_vl.PretrainedConfig.from_dict(vision_config)
 
-        projector_hidden_size = getattr(config, "projector_hidden_size", None)
-        self.vision_tower = native_vl.MiniMaxVLVisionModel(
-            config=vision_config,
-            text_hidden_size=text_config.hidden_size,
-            projector_hidden_size=projector_hidden_size,
-            quant_config=vllm_config.quant_config,
-            prefix=native_vl.maybe_prefix(prefix, "vision_tower"),
-        )
+        # ### PATCH START: FFN never executes the text-only vision path.
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        if afd_config.is_ffn_server:
+            self.vision_tower = native.PPMissingLayer()
+        else:
+            projector_hidden_size = getattr(config, "projector_hidden_size", None)
+            self.vision_tower = native_vl.MiniMaxVLVisionModel(
+                config=vision_config,
+                text_hidden_size=text_config.hidden_size,
+                projector_hidden_size=projector_hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=native_vl.maybe_prefix(prefix, "vision_tower"),
+            )
+        # ### PATCH END: FFN never executes the text-only vision path.
         # ### PATCH START: construct the role-aware language model.
         self.language_model = AFDMiniMaxM3SparseForCausalLM(
             vllm_config=vllm_config,
@@ -508,11 +516,12 @@ class AFDMiniMaxM3SparseForConditionalGeneration(
     # language model. Forward and multimodal interfaces stay native.
     # Signature: matches upstream; no added parameters.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        # ### PATCH START: enforce the text-only AFD contract.
+        # ### PATCH START: enforce supported runtime and text-only execution.
         afd_config = parse_afd_config(vllm_config, validate=False)
+        _validate_supported_config(vllm_config, afd_config)
         _validate_text_only(vllm_config.model_config)
         nn.Module.__init__(self)
-        # ### PATCH END: enforce the text-only AFD contract.
+        # ### PATCH END: enforce supported runtime and text-only execution.
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config

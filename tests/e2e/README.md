@@ -1,13 +1,11 @@
 # End-to-End Tests
 
-Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 91
-single-deployment definitions (70 CUDA: 27 V2-Lite, 19 Qwen3 MoE, 9 Qwen3.6
-MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
-Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
-entries use model-local Case builders; CI selects 19 existing node IDs across
-ready/merge (8) and weekly (11) gates, while the DSV4.1 watch is a
-manual/periodic gate.
+Hardware E2E suites use model-local Case builders for single-deployment and
+multi-pod entries. The model directories contain CUDA and NPU cases;
+CI selects explicit pytest node IDs in the ready/merge and weekly pipelines.
+The [E2E inventory](../../docs/design/module/e2e_testing.md) records the gate
+structure. DeepSeek-V4.1 watch and MiniMax NPU cases are manual/periodic
+selections outside the existing four-device CUDA PR gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -230,6 +228,10 @@ case adds `--language-model-only` only for the VL architecture. The default
 evaluation is GSM8K-100 at accuracy >= 0.90, four concurrent requests and
 2048 output tokens. Graph cases require replay evidence from both roles.
 DBO is disabled, the gate stays on FFN and transport mode is 0.
+KV cache uses the native `auto` default; the cases do not force FP8 KV.
+The retained manual TP2 diagnostic commands use different placement, budgets
+and ports, as detailed in the
+[configuration comparison](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md#01-当前-e2e-与保留的-tp2-诊断命令).
 
 ```bash
 export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3

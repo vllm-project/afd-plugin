@@ -8,7 +8,7 @@ source revision. See [installation](installation.md) for the pinned runtime stac
 
 | Model family | Execution scope |
 | --- | --- |
-| MiniMax-M3 / MiniMax-M3.1-Flash | Ascend NPU only, synchronous CAMP2P, FFN-side routing, mode 0; text and VL aliases (VL requires `--language-model-only`). Eager and `FULL_DECODE_ONLY` graph; SP MoE, EPLB, PP, speculative decoding and LoRA rejected. DBO/PCP and Async CAM/Mega are outside qualification. |
+| MiniMax-M3 / MiniMax-M3.1-Flash | Ascend NPU only, synchronous CAMP2P, FFN-side routing, mode 0; text and VL aliases (VL requires `--language-model-only`). Eager and `FULL_DECODE_ONLY` graph; DBO/ubatching, SP MoE, EPLB, PP, speculative decoding and LoRA rejected. PCP and Async CAM/Mega are outside qualification. |
 | DeepSeek V2 / V3 / V3.2 | CUDA P2P and synchronous Ascend paths; DeepEP M2N admits V2 only. Each role loads its required components. CUDA rejects speculative decoding and LoRA. |
 | GLM-5.x (`GlmMoeDsaForCausalLM`) | CUDA DeepEP M2N with the `afdep` transport (not run on `nixl_afd`) on vLLM's NVIDIA DSA model, Attention TP1, MXFP4 (Humming on SM90, TRT-LLM on SM100) or block-128 FP8 experts; MTP on the Attention ranks; DBO eager or graph with decode-only micro-batching, with or without MTP. Rejects P2P, Attention TP > 1, PP, SP MoE, micro-batched prefill and the `vllm serve` FFN Worker (the FFN runs on the standalone FFN service). Ascend keeps the DeepSeek V2-derived path. Launch recipes (TP1 Attention with the standalone M2N FFN service) follow in a separate PR; until then, see the [E2E definitions](../tests/e2e/models/glm_5_3/test_glm_5_3.py). |
 | DeepSeek V4 Flash | CUDA P2P or DeepEP M2N, or Ascend CAMP2P / Async CAM / Async Mega (A5); backend-specific limits are in the matrix below. CUDA rejects LoRA. |
@@ -61,11 +61,12 @@ for exact stack pins):
 
 MiniMax has a historical manual A5 4A4F report in
 [PR 694](https://github.com/vllm-project/afd-plugin/pull/694): W4A4 MXFP4
-MiniMax-M3.1-Flash, vLLM 0.34.0 / vLLM-Ascend `7dcdb690`, eager/graph
+MiniMax-M3.1-Flash, FP8 KV, vLLM 0.34.0 / vLLM-Ascend `7dcdb690`, eager/graph
 generation and graph GSM8K 94.39 on 2026-12-03. That record retains its
 original build scope. The new [MiniMax E2E definitions](../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
 provide a four-device native control, eager/graph 2A2F and eight-device
-eager/graph 4A4F cases; device execution of these definitions is pending.
+eager/graph 4A4F cases using native `auto` KV defaults; device execution of
+these definitions is pending.
 They require a checkpoint that fits the selected topology and do not replace
 the existing four-device CUDA PR gate.
 

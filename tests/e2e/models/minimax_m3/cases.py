@@ -59,8 +59,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "0.90",
         "--block-size",
         "128",
-        "--kv-cache-dtype",
-        "fp8",
     )
     if "MiniMaxM3SparseForConditionalGeneration" in architectures:
         common_args += ("--language-model-only",)

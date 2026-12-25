@@ -584,11 +584,16 @@ The shared `_weight_utils` path parser handles text and `language_model.`
 prefixes. Non-layer vocabulary/finalization weights load only on Attention;
 attention and decoder norms load on Attention, dense/MoE weights on FFN.
 Vision and MTP paths are dropped; unknown decoder stages fail explicitly.
-The VL alias requires `--language-model-only`.
+The VL alias requires `--language-model-only`. Attention retains native
+tower staging; FFN replaces the vision tower with `PPMissingLayer` rather
+than constructing vision parameters. The native text-only forward and FFN
+compute hook consume the language model, not the tower.
 
 The admitted path is synchronous CAMP2P with FFN-side routing and mode 0.
-Sequence-parallel MoE, EPLB, PP, speculative decoding and LoRA are rejected.
-Async CAM/Mega and DBO are outside this adapter's qualification.
+DBO/ubatching, sequence-parallel MoE, EPLB, PP, speculative decoding and
+LoRA are rejected. DBO/ubatching rejection occurs at Worker admission and
+again in both model wrappers before allocation.
+Async CAM/Mega are outside this adapter's qualification.
 
 Host tests in
 [`test_minimax_m3.py`](../../../tests/unit/model_executor/models/npu/test_minimax_m3.py)

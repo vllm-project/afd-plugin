@@ -8,7 +8,26 @@
 
 ## 0. 执行契约（先读完再动手）
 
-### 0.1 获取代码与安装
+### 0.1 当前 E2E 与保留的 TP2 诊断命令
+
+首次回归以新增的 manual/periodic E2E 为主。后面的 C–J 节保留 TP2 诊断配方，
+用于定位问题，不是当前 E2E 的另一种启动方式，也不是 12-03 A5 实测配置。
+
+| 项目 | 当前 E2E | 保留的 C–J 诊断命令 |
+| --- | --- | --- |
+| native 控制组 | DP4/TP1，4 卡 | TP2，2 卡 |
+| AFD 拓扑 | 2A2F：两角色 DP2/TP1；4A4F：两角色 DP4/TP1 | 2A2F：两角色 DP1/TP2 |
+| context / max seqs | 9216 / 16 | 4096 / 8 |
+| batch token budget | 3072 | 未覆盖，使用运行栈默认 |
+| KV cache dtype | native `auto`，未覆盖 CLI | native `auto`，未覆盖 CLI |
+| HTTP / rendezvous | 默认 8000、8001 / 1239 | 18000、18001 / 6239 |
+| 判据 | GSM8K-100 >= 0.90；Graph 检查两角色 replay；strict cleanup | 16 条 greedy 输出一致及分阶段诊断 |
+
+12-03 的历史 A5 4A4F 报告明确记录了 FP8 KV；该证据属于当时的构建。
+本轮 E2E 保持 native `auto` 默认，先验证角色拆分。若另测 FP8 KV，单独记录
+被测 SHA、生效配置、结果与证据，不把历史记录视为新用例通过。
+
+### 0.2 获取代码与安装
 
 ```bash
 git clone https://github.com/vllm-project/afd-plugin.git
@@ -26,7 +45,7 @@ python -c "import afd_plugin._cann_ops_custom" && echo CANN_OPS_OK
 `pip install -e .` 必须成功：entry point `afd_plugin:register_afd` 与 CAMP2p 算子
 都来自这一步，缺任何一项后面的 AFD 阶段都无意义。
 
-### 0.2 硬性前提（任一不满足：停止并上报，不要降级执行）
+### 0.3 硬性前提（任一不满足：停止并上报，不要降级执行）
 
 - 单机 ≥ 4 张 NPU die（2 Attention + 2 FFN），同一 `$HOST` 可达；
 - `torch_npu` 可导入，`vllm` 固定在 `0.34.0`（`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`），
@@ -38,13 +57,14 @@ python -c "import afd_plugin._cann_ops_custom" && echo CANN_OPS_OK
 - 各阶段命令的 `--max-model-len`、量化配置、attention 后端必须前后一致，否则
   D/E 的逐字对比无意义。
 
-### 0.2.1 AFD 组合边界
+### 0.3.1 AFD 组合边界
 
 MiniMax-M3 适配器只支持同步 `CAMP2pAFDConnector` + `compute_gate_on_attention=false`：
 gate 留在 FFN 侧，Attention 只发送归一化后的 hidden states。`compute_gate_on_attention=true`
 （包括 MXFP8 的 gate-on-Attention 组合）在该适配器中没有消费端，**不要把它当作应通过的正例**。
+DBO / ubatching 在 Worker admission 和模型构造时均显式拒绝。
 
-### 0.3 角色边界（硬约束）
+### 0.4 角色边界（硬约束）
 
 - 只执行验证，**不修改仓库代码、测试、权重和本方案**；发现问题记录并上报，
   本地改代码"让它过"会让这次验证失去意义；
@@ -52,7 +72,7 @@ gate 留在 FFN 侧，Attention 只发送归一化后的 hidden states。`comput
 - 同一失败命令最多重试 1 次，仍失败就停止并上报，不要反复重启；
 - 模型权重和完整日志不要上传到公网，只回传结论、错误片段和 `runs/` 目录清单。
 
-### 0.4 阶段门禁与中止条件
+### 0.5 阶段门禁与中止条件
 
 | 阶段 | 通过条件 | 不通过时的动作 |
 | --- | --- | --- |
@@ -63,13 +83,13 @@ gate 留在 FFN 侧，Attention 只发送归一化后的 hidden states。`comput
 | E（长 prompt） | 完成且与 native 一致 | 停止，附 connector/attention 日志尾部 |
 | F（图模式） | 与 native 一致 | 记录为 `failed`，可继续 G/H（F 属可选组） |
 | G（VL text-only） | 启动成功且 0 mismatch | 记录并继续 H |
-| H（负向契约 7 条） | 7/7 命中预期错误 | 记录未命中的用例，继续 I |
+| H（负向契约 8 条） | 8/8 命中预期错误 | 记录未命中的用例，继续 I |
 | I（角色隔离） | Attention HBM 明显低于 FFN | 记录数据即可，不阻塞 |
 | J（收尾） | 两角色干净退出 | 若 hang，保留栈与日志后强制结束并上报 |
 
 A/B/C/D 任一失败即视为"环境或代码不可用"，不要继续用后续阶段"补偿"。
 
-### 0.5 证据与产物
+### 0.6 证据与产物
 
 统一放在 `runs/<YYYYmmdd-HHMM>/`，每阶段一个子目录：
 
@@ -81,16 +101,16 @@ runs/<ts>/D_afd_eager/  afd_attn.log  afd_ffn.log  afd_eager.json  diff.log
 runs/<ts>/E_long/       long_prompt.log  long_prompt.json
 runs/<ts>/F_graph/      attn.log  ffn.log  compare.log
 runs/<ts>/G_vl/         attn.log  ffn.log  compare.log
-runs/<ts>/H_negative/   h1.log ... h7.log
+runs/<ts>/H_negative/   h1.log ... h8.log
 runs/<ts>/I_memory/     npu_smi_before.txt  npu_smi_after.txt
 runs/<ts>/SUMMARY.md
 ```
 
 每个阶段写一条 `result.json`：
 `{"stage": "D", "command": "...", "exit_code": 0, "verdict": "pass|fail|skipped",
-"detail": "...", "artifacts": ["afd_attn.log"]}`。`SUMMARY.md` 汇总 0.4 的表格。
+"detail": "...", "artifacts": ["afd_attn.log"]}`。`SUMMARY.md` 汇总 0.5 的表格。
 
-### 0.6 上报模板（每条失败一段，不要合并）
+### 0.7 上报模板（每条失败一段，不要合并）
 
 ```text
 阶段: D（AFD eager 2A2F/TP2）
@@ -517,7 +537,7 @@ PY
 
 同时**显式去掉** D 组加的 `--enforce-eager`（图模式不接受该参数）。
 
-DBO 不纳入本次 MiniMax 验收，保持关闭。
+DBO / ubatching 会被显式拒绝，图模式验收保持 DBO 关闭。
 
 **预期**：图捕获阶段无 OOM、capture size 覆盖实际 batch；16 条 greedy
 输出仍与 `runs/native_eager.json` 完全一致。若图模式失败但 eager 通过，先记录
@@ -534,7 +554,8 @@ DBO 不纳入本次 MiniMax 验收，保持关闭。
 
 **预期**：
 
-- 两个角色都能启动，vision tower 被原生 staging 但不执行；
+- 两个角色都能启动；Attention 保留原生 tower staging，FFN 使用 `PPMissingLayer`；
+- text-only 路径两角色均不加载、执行 vision 权重；
 - `runs/afd_attn.log` 与 `runs/afd_ffn.log` 均不出现 vision 参数加载报错；
 - D3 的 greedy 对比与文本 checkpoint 一样为 0 mismatch。
 
@@ -558,8 +579,9 @@ Attention 命令做基线，逐个替换 `--additional-config` / 追加参数，
 | H5 | `--speculative-config '{"method":"eagle3","model":...}'` | `AFD MiniMax-M3 does not support speculative decoding` |
 | H6 | `--enable-lora` + 任一 LoRA 参数 | `AFD MiniMax-M3 does not support LoRA` |
 | H7 | SP MoE（需 `TP>1`、`DP>1`、`--enable-expert-parallel` 且 all2all backend 为 `allgather_reducescatter` 等） | `AFD MiniMax-M3 does not support sequence-parallel MoE` |
+| H8 | `--enable-dbo --dbo-decode-token-threshold 2 --dbo-prefill-token-threshold 12 --ubatch-size 2` | `AFD MiniMax-M3 does not support DBO or ubatching` |
 
-**判定**：7 条全部命中且进程退出码非 0。任何一条被放行，都是契约守卫失效。
+**判定**：8 条全部命中且进程退出码非 0。任何一条被放行，都是契约守卫失效。
 
 H2 特别注意：connecter 内部 `connector_extra_config.compute_gate_on_attention`
 与 AFD 顶层字段必须同为 `false`，否则也会被 connector 校验拦下。
@@ -605,7 +627,7 @@ runs/
 | E 长 prompt | |
 | F 图模式 | |
 | G VL + `--language-model-only` | |
-| H 负向契约 7/7 | |
+| H 负向契约 8/8 | |
 | I 角色内存隔离 | |
 | 环境版本（torch_npu / vllm / vllm-ascend commit） | |
 

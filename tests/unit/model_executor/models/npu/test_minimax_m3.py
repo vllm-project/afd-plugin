@@ -153,3 +153,18 @@ def test_constructors_reject_non_npu_platforms(build_model, host, monkeypatch):
     monkeypatch.setattr(host.adapter.current_platform, "device_type", "cuda")
     with pytest.raises(RuntimeError, match="supports Ascend NPU only"):
         build_model("attention")
+
+
+@pytest.mark.parametrize("role", ("attention", "ffn"))
+@pytest.mark.parametrize("flag", ("enable_dbo", "use_ubatching"))
+def test_dbo_and_ubatching_fail_during_construction(build_model, role, flag):
+    with pytest.raises(RuntimeError, match="does not support DBO or ubatching"):
+        build_model(role, **{flag: True})
+
+
+def test_vl_ffn_has_no_vision_parameters(host):
+    model = host.adapter.AFDMiniMaxM3SparseForConditionalGeneration(
+        vllm_config=minimax_config(role="ffn", multimodal=True)
+    )
+    assert isinstance(model.vision_tower, torch.nn.Identity)
+    assert list(model.vision_tower.parameters()) == []

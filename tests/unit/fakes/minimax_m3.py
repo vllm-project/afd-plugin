@@ -39,6 +39,12 @@ class Attention(nn.Module):
         self.qkv_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
 
+class VisionTower(nn.Module):
+    def __init__(self, *, text_hidden_size, **kwargs):
+        super().__init__()
+        self.proj = nn.Linear(text_hidden_size, text_hidden_size, bias=False)
+
+
 class NativeCausalLM(nn.Module):
     def _set_moe_parameters(self):
         self.moe_layers = [
@@ -219,7 +225,7 @@ def load_adapter(monkeypatch):
         "vllm_ascend.models.minimax_m3.minimax_m3_vl",
         MiniMaxM3VLModel=nn.Module,
         MiniMaxM3SparseForConditionalGeneration=NativeVL,
-        MiniMaxVLVisionModel=nn.Identity,
+        MiniMaxVLVisionModel=VisionTower,
         PretrainedConfig=TextConfig,
         maybe_prefix=native.maybe_prefix,
     )
