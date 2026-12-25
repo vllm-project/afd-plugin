@@ -221,7 +221,7 @@ def summarize(cell: Path) -> dict[str, Any]:
         metrics["output_tok_s_per_total_gpu"] = metrics["output_tok_s"] / (
             decode_gpus + prefill_gpus
         )
-    if "input_tok_s" in metrics:
+    if "input_tok_s" in metrics and prefill_gpus:
         metrics["input_tok_s_per_prefill_gpu"] = metrics["input_tok_s"] / prefill_gpus
     summary["metrics"] = metrics
     summary["incomplete"] = incomplete_reasons(env, summary)
@@ -280,7 +280,7 @@ def cell_markdown(summary: dict[str, Any]) -> str:
             f"dataset `{env.get('DATASET', '?')}`"
             f" @ `{env.get('DATASET_REVISION', '?')[:12]}`"
         ),
-        f"max context {env.get('MAX_CONTEXT_LENGTH', '?')}",
+        f"max context {env.get('MAX_CONTEXT_LENGTH', '?') or 'uncapped'}",
         (
             f"decode / prefill GPUs {env.get('DECODE_GPUS', '?')}"
             f" / {env.get('PREFILL_GPUS', '?')}"
@@ -312,6 +312,7 @@ TABLE_COLUMNS = [
     "Status",
     "Deployment",
     "Conc.",
+    "Max context",
     "GPUs (P / D)",
     "Out tok/s / decode GPU",
     "Out tok/s / total GPU",
@@ -340,6 +341,7 @@ def table_row(summary: dict[str, Any]) -> list[str]:
         status_text(summary),
         env.get("DEPLOYMENT", "?"),
         env.get("CONCURRENCY", "?"),
+        env.get("MAX_CONTEXT_LENGTH", "?") or "uncapped",
         f"{env.get('PREFILL_GPUS', '?')} / {env.get('DECODE_GPUS', '?')}",
         fmt(m.get(per_decode, math.nan)),
         fmt(m.get(per_total, math.nan)),

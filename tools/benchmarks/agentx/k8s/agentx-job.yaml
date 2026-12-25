@@ -1,9 +1,12 @@
 # AgentX client Job (CPU only). Render with envsubst, e.g.
 #   NAME=agentx-gb200-pd-low IMAGE=vllm/vllm-openai:v0.34.0 AFD_REPO=/models/afd-plugin \
 #   MODELS_PVC=<weights pvc> ARTIFACTS_PVC=<artifacts pvc> AGENTX_STEP=run \
-#   CONFIG=configs/pd-low.env HW=gb200 SCALED= URL=http://glm-proxy:18305 \
+#   PRESET=inferencex-fast CONFIG=configs/pd-low.env HW=gb200 URL=http://glm-proxy:18305 \
+#   SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 \
 #   METRICS_PREFILL="..." METRICS_DECODE="..." RUN_ID=gb200-pd-low \
 #     envsubst < agentx-job.yaml | kubectl apply -f -
+# A variable left out renders empty, and the scripts then use their default. A 2P
+# deployment adds PREFILL_INSTANCES=2 PREFILL_GPUS=16, an AFD 4A4F decode DECODE_EP=4.
 # The script uses Kubernetes $(VAR) expansion, which envsubst leaves alone.
 # AGENTX_STEP=setup prepares the venv and the dataset cache once (needs network);
 # AGENTX_STEP=run runs one cell offline. The client must run in the cluster so no
@@ -41,7 +44,21 @@ spec:
             - {name: AGENTX_VENV, value: /models/.agentx-venv}
             - {name: HF_HOME, value: /models/.hf_home}
             - {name: TOKENIZER, value: /models/GLM-5.3}  # run only
-            - {name: DATASETS, value: "semianalysis_cc_traces_weka_062126_256k"}
+            - {name: DATASETS, value: "${DATASETS}"}  # setup only; empty = setup.sh's default
+            - {name: PRESET, value: "${PRESET}"}
+            - {name: SPEC_DECODING, value: "${SPEC_DECODING}"}
+            - {name: SERVER_IMAGE, value: "${SERVER_IMAGE}"}
+            - {name: CONCURRENCY, value: "${CONCURRENCY}"}
+            - {name: DATASET, value: "${DATASET}"}
+            - {name: MAX_CONTEXT_LENGTH, value: "${MAX_CONTEXT_LENGTH}"}
+            - {name: PREFILL_GPUS, value: "${PREFILL_GPUS}"}
+            - {name: PREFILL_INSTANCES, value: "${PREFILL_INSTANCES}"}
+            - {name: PREFILL_TP, value: "${PREFILL_TP}"}
+            - {name: PREFILL_EP, value: "${PREFILL_EP}"}
+            - {name: DECODE_GPUS, value: "${DECODE_GPUS}"}
+            - {name: DECODE_INSTANCES, value: "${DECODE_INSTANCES}"}
+            - {name: DECODE_TP, value: "${DECODE_TP}"}
+            - {name: DECODE_EP, value: "${DECODE_EP}"}
             - {name: CONFIG, value: "${CONFIG}"}
             - {name: HW, value: "${HW}"}
             - {name: SCALED, value: "${SCALED}"}

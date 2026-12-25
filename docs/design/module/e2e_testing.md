@@ -32,6 +32,7 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
+  - "tests/unit/benchmarks/test_agentx_inferencex.py"
   - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
   - "tests/e2e/models/deepseek_v4_flash/mega_cases.py"
   - "tests/e2e/test_runner.py"
