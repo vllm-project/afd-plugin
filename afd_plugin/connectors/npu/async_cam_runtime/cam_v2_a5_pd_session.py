@@ -17,7 +17,10 @@ from afd_plugin.connectors.metadata import (
     AFDTransferContext,
     AFDTransferMetadata,
 )
-from afd_plugin.connectors.npu.async_cam_runtime.backend import RegisteredExpertBatch
+from afd_plugin.connectors.npu.async_cam_runtime.backend import (
+    DispatchLimits,
+    RegisteredExpertBatch,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session import (
     CAM_V2_SOURCE_ROWS,
     CAM_V2_TIMEOUT_SECONDS,
@@ -202,11 +205,27 @@ class CamV2A5PDSession(CamV2A5Session):
         self._pa_span = (
             CAM_V2_SOURCE_ROWS + self.pa_round_tokens - 1
         ) // self.pa_round_tokens
+        self._bind_source_limits()
         self._owners: dict[str, CamV2Owner] = {}
         self._arenas: dict[str, dict[str, torch.Tensor]] = {}
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
         self._poll_timestamps: torch.Tensor | None = None
+
+    def _bind_source_limits(self) -> None:
+        # Only the protocol adapter knows which wire layout owns this source.
+        # The F endpoint consumes both layouts, never dispatches on either.
+        if self.pd_role == _PA:
+            self.dispatch_limits = DispatchLimits(
+                1, 1, min(self.capacity, CAM_V2_SOURCE_ROWS), self.pa_round_tokens
+            )
+        elif self.pd_role == _DA:
+            self.dispatch_limits = DispatchLimits(
+                self.da_window_count,
+                self.da_window_count,
+                self.capacity,
+                DA_WINDOW_TOKENS,
+            )
 
     @property
     def da_rows(self) -> int:
@@ -265,6 +284,7 @@ class CamV2A5PDSession(CamV2A5Session):
         self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
         if self.startup.da_window_count is not None:
             self.da_window_count = self.startup.da_window_count
+            self._bind_source_limits()
         t = self.topology
         for path, windows in ((_PA, 1), (_DA, self.da_window_count)):
             mask = self._source_masks[path]
@@ -316,12 +336,14 @@ class CamV2A5PDSession(CamV2A5Session):
                 self._bind_da_arenas(owner, self._arenas[path], audit)
             cam_logger.info(
                 "CAM V2 PD transport registered path=%s role=%s rank=%d "
-                "physical_device=%d network_layer=%d",
+                "physical_device=%d network_layer=%d windows=%d rows=%d",
                 path,
                 self.pd_role,
                 t.world_rank,
                 audit["physical_device"],
                 audit["network_layer"],
+                windows,
+                capacity,
             )
         if _PA in self._arenas and _DA in self._arenas:
             pa, da = self._arenas[_PA], self._arenas[_DA]
@@ -400,10 +422,6 @@ class CamV2A5PDSession(CamV2A5Session):
         return MegaFFNServiceBinding(
             binding, self.group, self.topk, self.topology.role_rank, self.device
         )
-
-    @property
-    def source_uses_da_windows(self) -> bool:
-        return self.pd_role == _DA
 
     def _check_owner(self) -> None:
         for path, owner in self._owners.items():

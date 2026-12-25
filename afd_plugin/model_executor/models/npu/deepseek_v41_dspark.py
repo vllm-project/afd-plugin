@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Experimental role-local V4.1 DSpark adapter."""
 
 import re
 from collections.abc import Iterable, Iterator
 from copy import copy
+from typing import Any, cast
 
 from torch import Tensor, nn
 from vllm_ascend.models.deepseek_v41 import dspark as native
 
-from afd_plugin.model_executor.ffn.npu.expert_weights import expert_weight_bundle
+from afd_plugin.model_executor.ffn.npu.expert_weights import (
+    expert_weight_bundle,
+    release_routed_expert_weights,
+)
 
 # Match checkpoint names before the Ascend loader maps ffn -> mlp. Fused
 # parameter names alone cannot prove that every expert shard was supplied.
@@ -180,3 +185,14 @@ class AFDV41DraftExperts(native.DSparkDeepseekV41ForCausalLM):
             )
             for i, layer in self.model.layers.items()
         }
+
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        release_routed_expert_weights(
+            layers,
+            {
+                # ``layers`` iterates as Tensor | Module in vLLM's loose typing;
+                # every entry is a DeepSeek V4.1 decoder layer with a MoE mlp.
+                int(i): cast(Any, layer.mlp).experts.routed_experts
+                for i, layer in self.model.layers.items()
+            },
+        )

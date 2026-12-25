@@ -149,7 +149,7 @@ def factory_namespace() -> Iterator[
     ns: dict[str, Any] = {
         "ascend_config": native,
         "AscendConfig": NativeConfig,
-        "uses_private_da_engram": lambda config: False,
+        "uses_private_engram": lambda config: False,
         "SchedulerConfig": SimpleNamespace(
             from_additional_config=lambda config: config
         ),
@@ -184,7 +184,7 @@ class AscendConfigLifecycleTests(unittest.TestCase):
                     additional_config={},
                     engram_config=SimpleNamespace(dp_shared_memory=False),
                 )
-                ns["uses_private_da_engram"] = lambda cfg, admitted=admitted: admitted
+                ns["uses_private_engram"] = lambda cfg, admitted=admitted: admitted
                 derive = ns["AscendConfig"].derive_and_validate
 
                 def normalize(instance, cfg, derive=derive):

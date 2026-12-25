@@ -975,21 +975,34 @@ def test_async_dspark_engram_groups(engram_worker, dp, offload, shared, local):
     assert config.engram_config is engram
 
 
+@pytest.mark.parametrize("opt_in", [True, False])
 @pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("offload", [False, True], ids=["hbm", "host"])
-def test_standalone_dbo_uses_local_engram_only_when_enabled(
-    engram_worker, monkeypatch, enabled, offload
+@pytest.mark.parametrize(
+    "offload,shared,across_dp",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+    ids=["hbm", "host", "shared", "gather"],
+)
+def test_engram_group_follows_storage_independently_of_dbo(
+    engram_worker, monkeypatch, opt_in, enabled, offload, shared, across_dp
 ):
     worker, observed = engram_worker
-    monkeypatch.setenv("P2_V41_DBO", "1" if enabled else "0")
+    monkeypatch.setenv("P2_V41_DBO", "1" if opt_in else "0")
     monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
     sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")  # type: ignore[attr-defined]
     config = worker.vllm_config = npu_v41_dbo_config(
         attention=2, ffn=4, cpu_offload=offload
     )
+    config.parallel_config.enable_dbo = enabled
     engram = config.engram_config
+    engram.dp_shared_memory = shared
+    engram.embedding_across_dp = across_dp
     worker._init_worker_distributed_environment()
-    assert observed == [None if enabled else engram]
+    assert observed == [engram if shared or across_dp else None]
     assert worker.vllm_config is config
     assert config.engram_config is engram
 
@@ -2489,8 +2502,21 @@ def test_cam_v2_factor_negotiates_aligned_budget(
 def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, windows, rows):
     session = cam_v2_session(role="da", windows=windows)
     assert session.capacity == 512 and session.da_window_count == windows
+    limits = session.dispatch_limits
+    assert limits.window_count == limits.max_inflight == windows
+    assert limits.max_tokens_per_dispatch == limits.max_tokens_per_round == 512
+    assert limits.supports_concurrent_dispatch is (windows > 1)
     assert session.da_rows == rows
     assert session.pa_rows == 59008
+
+
+def test_round_source_separates_message_capacity_from_round_size(cam_v2_session):
+    session = cam_v2_session(role="pa", tp=1, pa_comm_round_tokens=4096)
+    limits = session.dispatch_limits
+    assert limits.window_count == limits.max_inflight == 1
+    assert limits.max_tokens_per_dispatch == 32768
+    assert limits.max_tokens_per_round == 4096
+    assert not limits.supports_concurrent_dispatch
 
 
 @pytest.mark.parametrize("quantum", [0, 32769])
@@ -2656,10 +2682,49 @@ def test_cam_v2_mixed_negotiates_actual_role_counts(
     assert session.da_rows == da_count * 512 * 6 + 32 * ((31 * (256 // ffn) + 31) // 32)
 
 
+@pytest.mark.parametrize(
+    "pa_dps, masks, first_ffn",
+    [(4, (0x0F, 0x0F), 4), (2, (0x03, 0xFC), 8)],
+)
+def test_cam_v2_binding_preserves_source_positions(
+    cam_v2_session, pa_dps, masks, first_ffn
+):
+    # Equal population counts cannot distinguish compacted DA indices from
+    # global indices. Check the actual masks exchanged by the two endpoints.
+    for role in ("da", "shared_ffn"):
+        session = cam_v2_session(n=8, role=role, tp=1, num_pa_dps=pa_dps)
+        assert session.allocation_signature("")[5:7] == masks
+        if role == "shared_ffn":
+            assert session.transport_rank == first_ffn
+
+
 @pytest.mark.parametrize("count", [0, -1, 4, 5, True, 1.5])
 def test_cam_v2_mixed_rejects_invalid_pa_dp_count(cam_v2_session, count):
     with pytest.raises(ValueError, match="num_pa_dps"):
         cam_v2_session(n=8, tp=2, num_pa_dps=count)
+
+
+@pytest.mark.parametrize(
+    "role, count, accepted",
+    [
+        ("pa", 1, True),
+        ("pa", 2, False),
+        ("da", 1, True),
+        ("da", 2, True),
+        ("da", 3, True),
+        ("da", 4, False),
+        ("shared_ffn", 1, False),
+    ],
+)
+def test_source_window_offer_respects_wire_geometry(modules, role, count, accepted):
+    _, connector, _ = modules
+    config = {"cam_v2_pd_role": role, "window_count": count}
+    if not accepted:
+        with pytest.raises(ValueError, match="window"):
+            connector.AFDAsyncExtraInfo.from_mapping(config)
+        return
+    parsed = connector.AFDAsyncExtraInfo.from_mapping(config)
+    assert parsed.to_mapping()["window_count"] == count
 
 
 def test_cam_v2_pa_dp_count_round_trips(modules):
@@ -2820,7 +2885,7 @@ def _pd_graph_peers(modules, owners, *, budget, tp=1):
                 max_num_batched_tokens=budget,
                 tp_size=tp,
                 local_rank=0,
-                extra_info=SimpleNamespace(
+                extra_info=cam.AFDAsyncExtraInfo(
                     cam_v2_pd_role=role,
                     attention_topology="da",
                     attn_ranks_per_dp=tp,
@@ -2884,9 +2949,82 @@ def test_da_window_budget_is_validated_before_hccl(modules, budget, tp, admitted
             str(exc) for exc in outcomes
         ]
         return
-    assert all(exc is None for exc in outcomes)
+    assert all(exc is None for exc in outcomes), outcomes
     assert all(owner.da_window_count == 2 for owner in owners)
     assert store.check(owners[0]._keys("da-window", range(tp + 1)))
+
+
+@pytest.mark.parametrize("windows", [1, 3])
+def test_source_offer_is_independent_of_two_logical_stages(modules, windows):
+    owners = startup_world(1, 1)
+    owners[1].plan = FFNGraphPlan(
+        signature="mega_ffn", layer_ids=(0,), requires_service_start=True
+    )
+    startup, peers = _pd_graph_peers(modules, owners, budget=512)
+    peers[0].extra_info = type(peers[0].extra_info)(
+        cam_v2_pd_role="da", attention_topology="da", window_count=windows
+    )
+    store = MemoryStore()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        for future in futures:
+            future.result(timeout=10)
+    assert all(owner.da_window_count == windows for owner in owners)
+
+
+@pytest.mark.parametrize("pa_dbo,da_dbo", [(True, False), (False, True), (True, True)])
+def test_mixed_persistent_window_negotiation(modules, pa_dbo, da_dbo):
+    store = MemoryStore()
+    owners = startup_world(4, 4, store)
+    for owner in owners[4:]:
+        owner.plan = FFNGraphPlan(
+            signature="mega_ffn",
+            layer_ids=tuple(range(40)),
+            requires_service_start=True,
+        )
+    peers = []
+    for rank, role in enumerate(("pa", "pa", "da", "da") + ("shared_ffn",) * 4):
+        startup, templates = _pd_graph_peers(modules, owners, budget=512)
+        peer = templates[1 if role == "shared_ffn" else 0]
+        peer.world_rank = rank
+        peer.graph_startup = owners[rank]
+        peer.attn_size = peer.ffn_size = 4
+        peer.hidden_size, peer.topk, peer.num_routed_experts = 5120, 6, 384
+        peer.max_num_batched_tokens = 512 if role == "da" else 2048
+        enabled = {"pa": pa_dbo, "da": da_dbo, "shared_ffn": False}[role]
+        peer.vllm_config.parallel_config = SimpleNamespace(
+            num_ubatches=2 if enabled else 1, use_ubatching=enabled
+        )
+        peer.extra_info = type(peer.extra_info)(
+            cam_v2_pd_role=role,
+            attention_topology="mixed",
+            num_pa_dps=2,
+            attn_ranks_per_dp=1,
+            dispatch_dtype="bf16",
+        )
+        peers.append(peer)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        for future in futures:
+            future.result(timeout=10)
+    assert {owner.da_window_count for owner in owners} == {2 if da_dbo else 1}
+    assert all(owner.requires_service_start for owner in owners)
+    assert all(owner.layer_ids == tuple(range(40)) for owner in owners)
+
+
+def test_bad_window_coverage_wakes_all_startup_peers(modules):
+    store = MemoryStore()
+    owners = startup_world(1, 1, store)
+    owners[1].plan = FFNGraphPlan(signature="mega_ffn", layer_ids=(0,))
+    startup, peers = _pd_graph_peers(modules, owners, budget=512)
+    peers[0].vllm_config.parallel_config.num_ubatches = 3
+    peers[0].extra_info = type(peers[0].extra_info)(
+        cam_v2_pd_role="da", attention_topology="da", window_count=2
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(startup, peer, store) for peer in peers]
+        errors = [future.exception(timeout=5) for future in futures]
+    assert all("one shared window" in str(error) for error in errors)
 
 
 def test_pd_shutdown_wakes_inflight_submit_after_source_quiet(pd_runner):

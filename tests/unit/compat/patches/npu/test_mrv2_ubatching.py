@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -15,6 +16,9 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+
+from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config
 
 torch = pytest.importorskip("torch")
 from torch import Tensor  # noqa: E402
@@ -57,6 +61,55 @@ def _load_functions(path, names, namespace):
         ),
         namespace,
     )
+
+
+@pytest.fixture
+def ubatch_factory(monkeypatch):
+    native = SimpleNamespace(maybe_build_ubatch_runner=None)
+    monkeypatch.setitem(
+        sys.modules,
+        "afd_plugin.v1.worker.npu.ubatch_runner",
+        SimpleNamespace(NPUUBatchRunner=lambda *a, **kw: "default"),
+    )
+    scope = {
+        "contextmanager": contextmanager,
+        "model_runner": native,
+        "ubatch_utils": SimpleNamespace(create_sm_control_context=None),
+        "is_afd_async_dp": is_afd_async_dp,
+        "parse_afd_config": parse_afd_config,
+    }
+    _load_functions(PATCH_PATH, {"use_npu_ubatch_factory"}, scope)
+    with scope["use_npu_ubatch_factory"](SimpleNamespace(kernel_block_sizes=[128])):
+        yield native.maybe_build_ubatch_runner
+    assert native.maybe_build_ubatch_runner is None
+
+
+@pytest.mark.parametrize(
+    "topology,role,hook,expected",
+    [
+        ("pa", "pa", True, "local"),
+        ("mixed", "pa", True, "local"),
+        ("mixed", "da", True, "local"),
+        ("mixed", "da", False, "default"),
+    ],
+)
+def test_v41_ubatch_runner_selection(ubatch_factory, topology, role, hook, expected):
+    config = npu_v41_dbo_config(attention=2, ffn=4)
+    config.parallel_config.use_ubatching = True
+    config.model_config.multimodal_config = None
+    config.engram_config.dp_shared_memory = True
+    afd = config.additional_config["afd"]
+    afd.update(
+        ffn_compute_backend="native", num_attention_ranks=2 if topology == "pa" else 4
+    )
+    afd.pop("mega_ffn_execution_mode")
+    afd["connector_extra_config"].update(
+        attention_topology=topology, cam_v2_pd_role=role, attn_ranks_per_dp=1
+    )
+    state = SimpleNamespace()
+    if hook:
+        state.get_afd_ubatch_runner_cls = lambda: lambda *a, **kw: "local"
+    assert ubatch_factory(config, None, state, [], None, 2) == expected
 
 
 @pytest.fixture

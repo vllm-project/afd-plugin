@@ -78,7 +78,7 @@ def test_da_owner_count_is_negotiated_before_registration(counts, expected):
         errors = [future.exception(timeout=3) for future in futures]
     if expected is None:
         assert all(
-            error is not None and "microbatch count" in str(error) for error in errors
+            error is not None and "window count" in str(error) for error in errors
         )
     else:
         assert errors == [None] * 4

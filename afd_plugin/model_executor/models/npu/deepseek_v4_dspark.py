@@ -298,6 +298,21 @@ class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
             and isinstance(layer.mlp, native.DeepseekV4MoE)
         }
 
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            release_routed_expert_weights,
+        )
+
+        release_routed_expert_weights(
+            layers,
+            {
+                layer.layer_idx: layer.mlp.experts.routed_experts
+                for layer in self.model.layers.values()
+                if isinstance(layer, AFDDeepseekV4DecoderLayer)
+                and isinstance(layer.mlp, native.DeepseekV4MoE)
+            },
+        )
+
     def get_quantized_expert_weights(self) -> tuple[list[QuantizedExpertWeights], str]:
         return _extract_quantized_expert_weights(self.model.layers.values())
 

@@ -56,6 +56,43 @@ class V41AttentionStates:
         self.current().reset()
 
 
+def validate_engram_slices(slices, padded: int) -> None:
+    """Check coverage before scheduling any asynchronous lookup."""
+    start = 0
+    for stage in slices:
+        span = stage.token_slice
+        if (
+            span.step not in (None, 1)
+            or span.start != start
+            or not start < span.stop <= padded
+        ):
+            raise ValueError("Expected contiguous nonempty V4.1 token slices")
+        start = span.stop
+    if len(slices) != 2 or start != padded:
+        raise ValueError("Expected complete two-way partition of padded Engram rows")
+
+
+def engram_stage_views(parent: dict[str, Any], slices) -> tuple[dict[str, Any], ...]:
+    """Slice token rows only. Both consumers wait on the producer's events."""
+    padded = slices[-1].token_slice.stop
+    rows, mask = parent["engram_lookups"], parent["engram_mask"]
+    if (
+        not rows
+        or mask.shape[0] < padded
+        or any(t.shape[0] < padded for t in rows.values())
+    ):
+        raise RuntimeError("Invalid parent Engram buffer extent")
+
+    return tuple(
+        dict(
+            parent,
+            engram_lookups={layer: t[stage.token_slice] for layer, t in rows.items()},
+            engram_mask=mask[stage.token_slice],
+        )
+        for stage in slices
+    )
+
+
 class AFDEngramModelState(EngramModelState):
     """Prepare one lookup in the parent context and pass views to both children."""
 
@@ -78,40 +115,11 @@ class AFDEngramModelState(EngramModelState):
                 "Missing parent forward context or pending Engram inputs"
             )
         padded = self._engram_inputs["padded_tokens"]
-        start = 0
-        for stage in slices:
-            span = stage.token_slice
-            if (
-                span.step not in (None, 1)
-                or span.start != start
-                or not start < span.stop <= padded
-            ):
-                raise ValueError("Expected contiguous nonempty V4.1 token slices")
-            start = span.stop
-        if len(slices) != 2 or start != padded:
-            raise ValueError(
-                "Expected complete two-way partition of padded Engram rows"
-            )
+        validate_engram_slices(slices, padded)
         parent = self.prepare_engram()
         if set(parent) != {"engram_lookups", "engram_mask"}:
             raise RuntimeError("V4.1 DBO requires synchronous parent lookup and mask")
-        rows, mask = parent["engram_lookups"], parent["engram_mask"]
-        if (
-            not rows
-            or mask.shape[0] < padded
-            or any(t.shape[0] < padded for t in rows.values())
-        ):
-            raise RuntimeError("Invalid parent Engram buffer extent")
-        # Both readers finish on the ordered MRV2 stream before the next producer.
-        return tuple(
-            dict(
-                engram_lookups={
-                    layer: t[stage.token_slice] for layer, t in rows.items()
-                },
-                engram_mask=mask[stage.token_slice],
-            )
-            for stage in slices
-        )
+        return engram_stage_views(parent, slices)
 
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
         if "engram_lookups" in kwargs and self._engram_inputs is None:

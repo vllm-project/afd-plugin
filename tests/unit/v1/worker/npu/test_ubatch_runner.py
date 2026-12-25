@@ -20,7 +20,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
+from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
 from tests.unit.fakes.async_ffn import load_host_module
 
 np = pytest.importorskip("numpy")
@@ -34,7 +34,7 @@ class _GraphMode(Enum):
 
 @pytest.fixture
 def pa_pair():
-    workers = PAStageThreads(timeout_s=5)
+    workers = V41StageThreads(timeout_s=5)
     ready = Barrier(3, timeout=5)
 
     def park(forward):
@@ -120,7 +120,7 @@ import sys
 from threading import Barrier, Event
 from types import SimpleNamespace
 
-from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
+from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
 
 ready = Barrier(3, timeout=5)
 events = (Event(), Event())
@@ -129,7 +129,7 @@ contexts = [
                     cpu_signal_event=events[1-i])
     for i in (0, 1)
 ]
-workers = PAStageThreads(timeout_s=1)
+workers = V41StageThreads(timeout_s=1)
 started = Event()
 
 def stage(ctx, index):

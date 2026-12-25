@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Worker lifetime for the two eager V4.1 PA microbatches."""
+"""Worker lifetime for the two eager V4.1 microbatches."""
 
 import logging
 import os
@@ -24,7 +24,7 @@ def _peer_error(exc: BaseException) -> bool:
     )
 
 
-class PAStageThreads:
+class V41StageThreads:
     """Own one executor per stage, allocating threads only on a split step."""
 
     def __init__(self, timeout_s: float):
@@ -59,7 +59,7 @@ class PAStageThreads:
 
     def _log(self, state: str) -> None:
         logger.info(
-            "CAM V2 PA DBO threads %s pid=%d steps=%d tids=%s",
+            "V4.1 DBO threads %s pid=%d steps=%d tids=%s",
             state,
             os.getpid(),
             self._steps,
@@ -116,7 +116,7 @@ class PAStageThreads:
         """Start the native contexts and park both before releasing stage zero."""
         self.check_open()
         if len(contexts) != _STAGES or len(inputs) != _STAGES:
-            raise ValueError("V4.1 PA DBO requires two microbatches")
+            raise ValueError("V4.1 DBO requires two microbatches")
         if not self._lanes:
             self._lanes = tuple(
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"ubatch-{i}")

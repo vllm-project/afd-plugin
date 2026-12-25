@@ -17,7 +17,9 @@ internals and the runner holds no per-backend branches.
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
 import torch
@@ -69,6 +71,10 @@ class FFNModel(Protocol):
     def get_experts_layer_indices(self) -> tuple[int, ...]: ...
     def get_ffn_layer_id_limit(self) -> int: ...
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]: ...
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        """Withdraw loaded routed tensors after an irreversible host copy."""
+        ...
+
     def get_mxfp_expert_layers(self) -> dict[int, Any]: ...
     def get_quantized_expert_weights(
         self,
@@ -197,6 +203,80 @@ def merge_expert_weight_bundles(
             )
         merged.update(exported)
     return merged
+
+
+def _upload_persistent_bank(bank_type, keys, geometry, host, device):
+    return bank_type(tuple(keys), *geometry, *(t.to(device) for t in host))
+
+
+def _stage_persistent_bank(model, bundles, pack, args, rank, device):
+    """Transfer exclusive ownership from the loaded FFN to the packed bank.
+
+    Raw and packed MXFP4 banks can exceed available device memory together.
+    Serialize host staging across local workers sharing the same temp directory.
+    No distributed barrier is needed. A failed transfer aborts worker startup.
+    """
+    # Worker-only dependency. Keep CPU-only imports portable.
+    import fcntl
+
+    total = sum(b.num_local_experts for b in bundles.values())
+    with (Path(tempfile.gettempdir()) / "afd-megaffn-pack.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        keys = []
+        offset = 0
+        host: list[torch.Tensor] = []
+        for layer, b in bundles.items():
+            matrices = {layer: (b.w13, b.w2)}
+            if b.w13_scale is None:
+                part = pack(args, matrices, rank_idx=rank)
+            else:
+                part = pack(
+                    args,
+                    matrices,
+                    rank_idx=rank,
+                    scales={layer: (b.w13_scale, b.w2_scale)},
+                )
+            if not host:
+                bank_type = type(part)
+                geometry = part.hidden, part.intermediate
+                host = [
+                    torch.empty((total, *t.shape[1:]), dtype=t.dtype, device="cpu")
+                    for t in part[3:]
+                ]
+            keys.extend(part.group_keys)
+            end = offset + b.num_local_experts
+            for dst, src in zip(host, part[3:], strict=True):
+                dst[offset:end].copy_(src)
+            offset = end
+            del part, src
+        # All blocking D2H copies completed. Only the persistent service can
+        # consume these weights now. Never fall back to the native model.
+        model.release_expert_weight_layers(tuple(bundles))
+        bundles.clear()
+        del b
+        if device.type == "npu":
+            torch.npu.empty_cache()
+        host_bytes = sum(t.nbytes for t in host)
+        free_before = (
+            int(torch.npu.mem_get_info(device)[0]) if device.type == "npu" else None
+        )
+        logger.info(
+            "MegaFFN staged %d groups on host host_bytes=%d device_free_before=%s",
+            total,
+            host_bytes,
+            free_before,
+        )
+        weights = _upload_persistent_bank(bank_type, keys, geometry, host, device)
+        if device.type == "npu" and free_before is not None:
+            free_after = int(torch.npu.mem_get_info(device)[0])
+            logger.info(
+                "MegaFFN bank uploaded device_free_before=%d "
+                "device_free_after=%d device_delta=%d",
+                free_before,
+                free_after,
+                free_before - free_after,
+            )
+        return weights
 
 
 class MegaFFNServiceBackend:
@@ -358,6 +438,9 @@ class MegaFFNServiceBackend:
             )
         first = bundles[min(bundles)]
         local_experts = first.num_local_experts
+        hidden_size = first.hidden_size
+        intermediate_size = first.intermediate_size
+        quant_format = first.quant_format
         total_experts = sum(bundle.num_local_experts for bundle in bundles.values())
         if any(bundle.num_local_experts > local_experts for bundle in bundles.values()):
             raise ValueError("Expert bundle exceeds CAM session expert capacity")
@@ -367,46 +450,71 @@ class MegaFFNServiceBackend:
         # while the service runner addresses the pooled global groups. The old
         # flow mutated one shared args object between the two meanings.
         pack_args = MegaFfnArgs(
-            hidden_size=first.hidden_size,
-            moe_intermediate_size=first.intermediate_size,
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
             n_routed_experts=local_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,
         )
-        matrices = {layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()}
-        scale_map = {
-            layer: (bundle.w13_scale, bundle.w2_scale)
-            for layer, bundle in bundles.items()
-            if bundle.w13_scale is not None
-        }
         logger.info(
             "MegaFFN weight conversion and WeightBank begin "
             "format=%s layers=%s experts=%d device=%s",
-            first.quant_format,
+            quant_format,
             tuple(bundles),
             local_experts,
             self.device,
         )
-        weights = (
-            build_service_weights(
+        # Staging clears the bundle dictionary before upload. Drop the last
+        # loop and metadata references so no raw routed Tensor survives there.
+        del first, bundle
+        if (
+            self._persistent_pd
+            and quant_format == "MXFP4_E8M0"
+            and self.device.type == "npu"
+            and sum(
+                cast(torch.Tensor, t).nbytes
+                for b in bundles.values()
+                for t in (b.w13, b.w2, b.w13_scale, b.w2_scale)
+            )
+            > torch.npu.mem_get_info(self.device)[0]
+        ):
+            weights = _stage_persistent_bank(
+                model,
+                bundles,
+                build_service_weights,
                 pack_args,
-                matrices,
-                rank_idx=connector.topology.role_rank,
-                scales=scale_map,
+                connector.topology.role_rank,
+                self.device,
             )
-            if scale_map
-            else build_service_weights(
-                pack_args, matrices, rank_idx=connector.topology.role_rank
+        else:
+            matrices = {
+                layer: (bundle.w13, bundle.w2) for layer, bundle in bundles.items()
+            }
+            scale_map = {
+                layer: (bundle.w13_scale, bundle.w2_scale)
+                for layer, bundle in bundles.items()
+                if bundle.w13_scale is not None
+            }
+            weights = (
+                build_service_weights(
+                    pack_args,
+                    matrices,
+                    rank_idx=connector.topology.role_rank,
+                    scales=scale_map,
+                )
+                if scale_map
+                else build_service_weights(
+                    pack_args, matrices, rank_idx=connector.topology.role_rank
+                )
             )
-        )
         logger.info(
             "MegaFFN WeightBank ready groups=%d device=%s",
             total_experts,
             self.device,
         )
         service_args = MegaFfnArgs(
-            hidden_size=first.hidden_size,
-            moe_intermediate_size=first.intermediate_size,
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
             n_routed_experts=total_experts,
             num_experts_per_tok=connector.topk,
             routed_scaling_factor=f_side_scaling,

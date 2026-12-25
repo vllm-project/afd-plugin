@@ -9,12 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch")
+import torch  # noqa: E402
+
 pytest.importorskip("vllm")
 
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo  # noqa: E402
+from afd_plugin.compat.npu.forward_context import get_afd_parent_rows  # noqa: E402
+from afd_plugin.compat.patches.npu.v41_dbo import uses_private_engram_dbo  # noqa: E402
 from afd_plugin.model_executor.ffn.npu.expert_weights import (  # noqa: E402
     expert_weight_bundle,
+    release_routed_expert_weights,
 )
 from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     ATTENTION_ROLE,
@@ -23,7 +27,13 @@ from afd_plugin.model_executor.models._weight_utils import (  # noqa: E402
     filter_role_weights,
     layer_weight_path,
 )
+from afd_plugin.model_executor.models.npu.v41_numeric_policy import (  # noqa: E402
+    SHORT_PREFILL_TILE,
+    V41NumericPolicy,
+    supports_stable_v41_routing,
+)
 from tests.unit.fakes.async_ffn import load_host_module  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 
 @pytest.fixture
@@ -138,17 +148,21 @@ def adapter():
         DeepseekV41MoE=torch.nn.Module,
     )
     namespace = dict(
-        allows_v41_dbo=allows_v41_dbo,
+        uses_private_engram_dbo=uses_private_engram_dbo,
         torch=torch,
         nn=torch.nn,
         native=native,
         AscendDeepseekV41ForCausalLM=torch.nn.Module,
         expert_weight_bundle=expert_weight_bundle,
+        release_routed_expert_weights=release_routed_expert_weights,
         layer_weight_path=layer_weight_path,
         filter_role_weights=filter_role_weights,
         ATTENTION_ROLE=ATTENTION_ROLE,
         FFN_ROLE=FFN_ROLE,
         BOTH_ROLES=BOTH_ROLES,
+        get_afd_parent_rows=get_afd_parent_rows,
+        SHORT_PREFILL_TILE=SHORT_PREFILL_TILE,
+        V41NumericPolicy=V41NumericPolicy,
     )
     tree = ast.Module(
         body=[
@@ -161,6 +175,23 @@ def adapter():
     )
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
     return SimpleNamespace(**namespace)
+
+
+@pytest.mark.parametrize(
+    "version, topology", [("v1", None), ("v2", "pa"), ("v2", "mixed")]
+)
+def test_eager_routing_is_independent_of_transport(version, topology):
+    config = npu_v41_dbo_config()
+    extra = config.additional_config["afd"]["connector_extra_config"]
+    extra["cam_version"] = version
+    if topology:
+        extra["attention_topology"] = topology
+    for dbo in (True, False):
+        config.parallel_config.enable_dbo = dbo
+        assert supports_stable_v41_routing(config, torch.bfloat16)
+        assert not supports_stable_v41_routing(config, torch.float16)
+    config.speculative_config = SimpleNamespace(method="dspark")
+    assert not supports_stable_v41_routing(config, torch.bfloat16)
 
 
 @pytest.mark.parametrize("prefix", ["", "model.", "language_model.model."])
@@ -233,6 +264,27 @@ def test_attention_has_no_routed_weight_bundles(export_model):
     ]
     assert export_model.get_experts_layer_indices() == ()
     assert export_model.get_expert_weight_bundles() == {}
+
+
+def test_served_model_retires_only_the_requested_routed_layers(export_model):
+    layers = export_model.language_model.model.layers
+    routes = []
+    for layer_id in (0, 1):
+        routed = SimpleNamespace(
+            w13_weight=torch.ones(2, 4, 8, dtype=torch.bfloat16),
+            w2_weight=torch.ones(2, 8, 4, dtype=torch.bfloat16),
+        )
+        moe = torch.nn.Module()
+        moe.experts = SimpleNamespace(routed_experts=routed)
+        layers.append(SimpleNamespace(layer_idx=layer_id, mlp=moe))
+        routes.append(routed)
+
+    export_model.release_expert_weight_layers((0,))
+
+    assert routes[0].w13_weight is None
+    assert routes[0].w2_weight is None
+    assert routes[1].w13_weight is not None
+    assert routes[1].w2_weight is not None
 
 
 def test_decoder_constructor_does_not_allocate_native_routed_experts(adapter):
@@ -364,7 +416,7 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
     x = torch.ones(3, 8)
     weights = torch.full((3, 2), 0.75)
     ids = torch.tensor([[0, 383]] * 3)
-    calls = []
+    calls: list[tuple[str, dict | None]] = []
     gate_calls = []
 
     def route(*args):
@@ -410,13 +462,15 @@ def test_cam_runner_preserves_routes_and_shared_expert_once(monkeypatch, precomp
             shared_experts=shared,
             attention_routing=(weights, ids) if precomputed else None,
         )
-    layout = calls[0][1]["dispatch_layout"]
+    sent = calls[0][1]
+    assert sent is not None
+    layout = sent["dispatch_layout"]
     assert layout.local_tokens == 3
     assert layout.valid_local_tokens == (0 if precomputed else 3)
     assert len(gate_calls) == (0 if precomputed else 1)
     assert [name for name, _ in calls] == ["send", "shared", "yield", "receive"]
-    assert calls[0][1]["topk_weights"] is weights
-    assert calls[0][1]["topk_ids"] is ids
+    assert sent["topk_weights"] is weights
+    assert sent["topk_ids"] is ids
     torch.testing.assert_close(output, x * 5)
 
 

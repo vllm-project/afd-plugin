@@ -236,6 +236,42 @@ INT8 W8A8 tensor cannot be misread as packed MXFP4.
 """
 
 
+def release_routed_expert_weights(
+    layers: tuple[int, ...],
+    routed_experts: Mapping[int, Any],
+) -> None:
+    """Withdraw ownership of loaded routed tensors after host staging.
+
+    Models call this only after every layer has been copied into a backend's
+    independent representation. Preflight the complete directory before
+    changing any layer so a bad request cannot leave a partially retired model.
+    The caller must not fall back to native expert execution afterwards.
+    """
+    if len(set(layers)) != len(layers):
+        raise ValueError("routed expert retirement requires unique layer IDs")
+    missing = [layer for layer in layers if layer not in routed_experts]
+    if missing:
+        raise ValueError(
+            f"routed expert layers are unavailable for retirement: {missing}"
+        )
+    non_weights = [
+        layer
+        for layer in layers
+        if routed_experts[layer].w13_weight is None
+        or routed_experts[layer].w2_weight is None
+    ]
+    if non_weights:
+        raise RuntimeError(
+            f"routed expert weights were already retired or never loaded: {non_weights}"
+        )
+    for layer in layers:
+        routed = routed_experts[layer]
+        routed.w13_weight = None
+        routed.w2_weight = None
+        routed.w13_weight_scale = None
+        routed.w2_weight_scale = None
+
+
 @dataclass(frozen=True)
 class ExpertWeightBundle:
     """One loaded routed-expert layer exported without model internals.

@@ -25,8 +25,13 @@ from vllm_ascend.worker.v2.attn_utils import (
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
+from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
-from afd_plugin.model_executor.models.npu.v41_pa_threads import PAStageThreads
+from afd_plugin.model_executor.models.npu.v41_microbatch import (
+    engram_stage_views,
+    validate_engram_slices,
+)
+from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
 from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
 
@@ -62,7 +67,7 @@ def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def __init__(self, *args, timeout_s: float, **kwargs):
         super().__init__(*args, timeout_s=timeout_s, **kwargs)
-        self._stages_cpu = PAStageThreads(timeout_s)
+        self._stages_cpu = V41StageThreads(timeout_s)
 
     def _init_stages(self):
         parent = self.model_state
@@ -152,6 +157,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         pcp = parent.pcp_manager
         has_layout = pcp is not None and not input_batch.is_dummy
         global_batch = pcp.global_batch if has_layout else input_batch
+        parent_rows = global_batch.num_tokens_after_padding
         slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
@@ -247,6 +253,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
                     _empty_replay, model, replay.layers
                 )
+        # PCP changes each child's local execution width. Gate and mHC still
+        # consult the unsplit parent extent; PCP>1 remains disabled by policy.
+        set_afd_parent_rows(contexts, parent_rows)
 
         self.local_batches = local_batches
         self.sampling_restore = None
@@ -267,7 +276,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         self, model, model_inputs, ubatch_state, for_capture=False
     ):
         if for_capture:
-            return self._begin_pa(model, model_inputs, ubatch_state, for_capture)
+            return self._begin_stages(model, model_inputs, ubatch_state, for_capture)
         # The parent installs its scoped finish callback at the end of begin.
         # Shutdown must see either that complete step or a fully drained runner.
         workers = self._stages_cpu
@@ -275,7 +284,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             if self._pending_finish is not None:
                 raise RuntimeError("The preceding DBO step is still pending")
             workers.check_open()
-            pending = self._begin_pa(model, model_inputs, ubatch_state, for_capture)
+            pending = self._begin_stages(model, model_inputs, ubatch_state, for_capture)
 
         def finish():
             with workers.lifecycle:
@@ -291,10 +300,10 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         self._stages_cpu.stop(super().abort_pending_run)
 
     # vLLM 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py::begin_capturable_run.
-    # Keep the eager PA stage threads across steps to reuse host tiling. Keep
+    # Keep the eager Attention stage threads across steps to reuse host tiling. Keep
     # context creation, stream handoff, input slicing and output merge per step.
     def _begin_ubatch_execution(self, model, model_inputs, ubatch_state, for_capture):
-        # ### PATCH START: only the V4.1 PA eager runner reuses its stage threads.
+        # ### PATCH START: only the V4.1 eager runner reuses its stage threads.
         if for_capture:
             return super()._begin_ubatch_execution(
                 model, model_inputs, ubatch_state, for_capture
@@ -345,9 +354,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 raise
 
         return finish
-        # ### PATCH END: only the V4.1 PA eager runner reuses its stage threads.
+        # ### PATCH END: only the V4.1 eager runner reuses its stage threads.
 
-    def _begin_pa(self, model, model_inputs, ubatch_state, for_capture):
+    def _begin_stages(self, model, model_inputs, ubatch_state, for_capture):
         parent = self.model_state
         inputs = dict(model_inputs)
         if self.engram_indices:
@@ -366,15 +375,22 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             parent.pcp_manager._hidden_restore_idx = self.sampling_restore
         # Hash against contiguous parent requests and their lookback once. Slice
         # the published buffers as views, retaining the producer's per-layer events.
+        slices = ubatch_state.slices
+        pending = parent._engram_inputs
+        if pending is not None:
+            validate_engram_slices(slices, pending["padded_tokens"])
         inputs.update(parent.prepare_engram())
+        # Dummy runs can publish primed buffers without a pending parent lookup.
+        views = None
+        if "engram_lookups" in inputs:
+            producer = {k: v for k, v in inputs.items() if k.startswith("engram_")}
+            views = engram_stage_views(producer, slices)
+        elif pending is not None:
+            raise RuntimeError("V4.1 parent did not publish Engram lookups")
 
         def forward(**kwargs):
-            part = ubatch_state.slices[get_forward_context().ubatch_idx].token_slice
-            if "engram_lookups" in kwargs:
-                kwargs["engram_lookups"] = {
-                    k: v[part] for k, v in kwargs["engram_lookups"].items()
-                }
-                kwargs["engram_mask"] = kwargs["engram_mask"][part]
+            if views is not None:
+                kwargs.update(views[get_forward_context().ubatch_idx])
             return model(**kwargs)
 
         return super().begin_capturable_run(forward, inputs, ubatch_state, for_capture)

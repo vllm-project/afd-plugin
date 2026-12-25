@@ -35,6 +35,8 @@ SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
     AFD_ASYNC_CONNECTOR,
 )
 
+V41_ARCHITECTURES: Final = ("DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM")
+
 _ALIASES: Final[dict[str, str]] = {
     "afd_connector": "connector",
     "afd_role": "role",
@@ -298,6 +300,44 @@ def connector_extra_config_from_source(source: Any) -> dict[str, Any]:
     return connector_extra_config_from_mapping(afd_raw)
 
 
+def is_v41_attention(config: VllmConfig | None) -> bool:
+    if (
+        config is None
+        or getattr(getattr(config, "model_config", None), "architecture", None)
+        not in V41_ARCHITECTURES
+    ):
+        return False
+    afd = parse_optional_afd_config(config, validate=False)
+    return (
+        afd is not None
+        and afd.is_attention_server
+        and afd.connector == AFD_ASYNC_CONNECTOR
+    )
+
+
+def uses_private_engram(config: VllmConfig) -> bool:
+    """Preserve an explicit rank-local table through Ascend config derivation."""
+    return (
+        is_v41_attention(config)
+        and config.engram_config is not None
+        and config.engram_config.dp_shared_memory is False
+        and not config.engram_config.embedding_across_dp
+        and not getattr(config.engram_config, "disk_offload", False)
+    )
+
+
+def uses_shared_engram(config: VllmConfig) -> bool:
+    """Shared host tables avoid an Engram gather across asynchronous DPs."""
+    engram = config.engram_config
+    # dp_shared_memory is Optional in vLLM; the and-chain would leak None.
+    return bool(
+        engram is not None
+        and engram.cpu_offload
+        and engram.dp_shared_memory
+        and not engram.embedding_across_dp
+    )
+
+
 def uses_v41_dspark_layout(
     vllm_config: VllmConfig, afd_config: AFDConfig, *, dynamic_quant: int
 ) -> bool:
@@ -413,6 +453,10 @@ __all__ = [
     "is_afd_active",
     "parse_afd_config",
     "parse_optional_afd_config",
+    "V41_ARCHITECTURES",
+    "is_v41_attention",
+    "uses_private_engram",
+    "uses_shared_engram",
     "uses_v41_dspark_layout",
     "validate_afd_config",
 ]

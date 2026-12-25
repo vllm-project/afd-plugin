@@ -68,6 +68,35 @@ def test_native_ubatching_normalizes_to_dbo(native_flag):
 
 
 @pytest.mark.parametrize(
+    "pd_role,num_ubatches,expected_dbo",
+    [("da", 3, False), ("pa", 2, True)],
+)
+def test_async_dbo_normalization_does_not_treat_generic_pa_as_da(
+    pd_role, num_ubatches, expected_dbo
+):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            use_ubatching=True,
+            enable_dbo=False,
+            num_ubatches=num_ubatches,
+            dbo_decode_token_threshold=8,
+            dbo_prefill_token_threshold=8,
+        ),
+        additional_config={
+            "afd": {
+                "connector": "CAMAsyncAFDConnector",
+                "role": "attention",
+                "async_dp": True,
+                "connector_extra_config": {"cam_v2_pd_role": pd_role},
+            }
+        },
+    )
+    configure_async_cam_dbo(config)
+    assert config.parallel_config.enable_dbo is expected_dbo
+    assert config.parallel_config.num_ubatches == num_ubatches
+
+
+@pytest.mark.parametrize(
     "role,connector",
     [("ffn", "CAMAsyncAFDConnector"), ("attention", "CAMP2pAFDConnector")],
 )

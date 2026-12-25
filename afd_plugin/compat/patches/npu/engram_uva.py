@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scoped registration of large V4.1 host tables on Ascend 7dcdb690."""
 
 import ctypes
 import os
 import threading
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, suppress
 from multiprocessing import shared_memory
 from unittest.mock import patch
 
@@ -193,17 +195,33 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         self.ptrs = None
         self.registered: list[ctypes.c_void_p] = []
 
+        self._owns_name = False
+        # ### PATCH START: group setup itself may fail after a local registration.
+        self._module_ref = weakref.ref(module)
+        self._ptrs_name = f"{buffer_name}_ptrs"
+        try:
+            self._attach(shape, dtype, device, module, size, rows, row_elements)
+        except BaseException as initialization_error:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                raise npu.HostUvaBufferCleanupError(
+                    self, initialization_error, cleanup_error
+                ) from cleanup_error
+            raise
+        # ### PATCH END
+
+    def _attach(self, shape, dtype, device, module, size, rows, row_elements):
+        group = self.group
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
+                self._owns_name = True
                 payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
-                if self.shm is not None:
-                    self.shm.unlink()
-                    self.shm.close()
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         dist.broadcast_object_list(payload, src=leader, group=cpu_group)
         name = payload[0]
@@ -236,9 +254,9 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
                 dtype=torch.int64,
                 device=device,
             )
-            # Registered here for the same reason as in HostUvaBuffer.__init__:
-            # a level-2 wake restores ``named_buffers()`` only.
-            module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+            # Keep registration inside the vote so peers also see a local
+            # register_buffer failure. A level-2 wake restores named_buffers().
+            module.register_buffer(self._ptrs_name, self.ptrs, persistent=False)
         except Exception as exc:  # noqa: BLE001 - aggregated below
             error = f"{type(exc).__name__}: {exc}"
 
@@ -253,24 +271,31 @@ class AFDSharedUvaBuffer(npu.SharedUvaBuffer):
         dist.barrier(group=cpu_group)
         # Unlink while the leader still owns the SharedMemory handle: close()
         # clears it. Existing mappings remain valid until each rank closes them.
-        if group.rank_in_group == 0:
-            self._unlink()
+        self._unlink_owned_name()
         if failures:
-            initialization_error = RuntimeError(
+            raise RuntimeError(
                 f"Engram shared-memory initialization failed: {failures}"
             )
-            try:
-                self.close()
-            except Exception as cleanup_error:
-                # Construction has not returned an owner to the caller yet.
-                # Keep the mapping alive until unregister/close can be retried.
-                raise npu.HostUvaBufferCleanupError(
-                    self, initialization_error, cleanup_error
-                ) from cleanup_error
-            raise initialization_error
+
+    def _unlink_owned_name(self) -> None:
+        if self._owns_name:
+            with suppress(FileNotFoundError):
+                self.shm.unlink()
+            self._owns_name = False
 
     def close(self) -> None:
-        """Detach only after all registered mappings are drained."""
+        """A local stream fence precedes detach. POSIX frees the last mapping."""
+        # No step or shutdown collective: a failed peer may already be gone.
+        # Withdraw the table before even a partial unregister can invalidate
+        # its entries. A cleanup retry must not delete a replacement table.
+        module = self._module_ref()
+        if (
+            module is not None
+            and self.ptrs is not None
+            and getattr(module, self._ptrs_name, None) is self.ptrs
+        ):
+            delattr(module, self._ptrs_name)
+        self._unlink_owned_name()
         _unregister(self)
         self.tensor = None
         self.ptrs = None

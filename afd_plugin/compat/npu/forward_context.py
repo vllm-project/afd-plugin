@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from operator import index
+from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, cast
 
 if TYPE_CHECKING:
     import torch
@@ -14,6 +15,62 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
 
     from afd_plugin.connectors import AFDForwardContextMetadata
+
+AFD_PARENT_ROWS_KEY = "afd_parent_rows"
+
+
+class _ForwardContextLike(Protocol):
+    additional_kwargs: dict[str, Any]
+
+
+def _row_extent(value: object, *, name: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer row count")
+    try:
+        # Deliberately duck-typed: anything without __index__ raises the
+        # TypeError below, which is the rejection path callers rely on.
+        rows = index(cast("SupportsIndex", value))
+    except TypeError as exc:
+        raise TypeError(f"{name} must be an integer row count") from exc
+    if rows < 0:
+        raise ValueError(f"{name} must be non-negative, got {rows}")
+    return rows
+
+
+def set_afd_parent_rows(
+    contexts: Iterable[_ForwardContextLike],
+    rows: object,
+) -> None:
+    """Publish the unsplit parent execution extent to every child context."""
+    extent = _row_extent(rows, name="afd_parent_rows")
+    for context in contexts:
+        context.additional_kwargs[AFD_PARENT_ROWS_KEY] = extent
+
+
+def get_afd_parent_rows(
+    context: _ForwardContextLike,
+    *,
+    default_rows: object,
+) -> int:
+    """Read the inherited parent extent or use the current unsplit batch."""
+    kwargs = context.additional_kwargs
+    rows = kwargs.get(AFD_PARENT_ROWS_KEY, default_rows)
+    return _row_extent(
+        rows,
+        name=AFD_PARENT_ROWS_KEY,
+    )
+
+
+def inherit_afd_parent_rows(
+    outer: _ForwardContextLike,
+    inner: _ForwardContextLike,
+    *,
+    default_rows: object,
+) -> int:
+    """Preserve the parent extent across a nested forward context."""
+    rows = get_afd_parent_rows(outer, default_rows=default_rows)
+    set_afd_parent_rows((inner,), rows)
+    return rows
 
 
 @contextmanager
@@ -69,4 +126,10 @@ def ascend_forward_context(
         yield forward_context
 
 
-__all__ = ["ascend_forward_context"]
+__all__ = [
+    "AFD_PARENT_ROWS_KEY",
+    "ascend_forward_context",
+    "get_afd_parent_rows",
+    "inherit_afd_parent_rows",
+    "set_afd_parent_rows",
+]

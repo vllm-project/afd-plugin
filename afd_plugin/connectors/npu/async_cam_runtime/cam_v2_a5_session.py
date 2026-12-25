@@ -268,8 +268,16 @@ class CamV2A5Session(RegisteredBufferSession):
         valid_rows: int,
     ) -> None:
         stage = context.metadata.stage_idx
-        window = stage
-        if not 0 <= stage < self.da_window_count or stage in self._da_pending:
+        limits = self.dispatch_limits
+        if limits is None:
+            raise RuntimeError("Source dispatch requires bound window limits")
+        window = 0 if limits.window_count == 1 else stage
+        if (
+            stage < 0
+            or window >= limits.window_count
+            or stage in self._da_pending
+            or len(self._da_pending) >= limits.max_inflight
+        ):
             raise RuntimeError(f"CAM V2 DA window {stage} is unavailable")
         rows = x.size(0)
         if x.shape != (rows, self.hidden) or x.dtype != torch.bfloat16:
@@ -321,6 +329,7 @@ class CamV2A5Session(RegisteredBufferSession):
                 rows,
                 window,
                 wire=wire if self.dispatch_fp8 else None,
+                consumer_stream=current,
             )
             self._da_pending[stage] = pending
             self.sequence = generation
@@ -350,7 +359,8 @@ class CamV2A5Session(RegisteredBufferSession):
         # Same-window successors use the same stream, after CR has retired
         # the device generation. DS scratch and CR inputs were allocated or
         # recorded on that stream and can drop their Python references here.
-        self._submit_attention_return(output)
+        # A peer may submit the receive on behalf of the original consumer.
+        self._submit_attention_return(output, pending.consumer_stream)
         del self._da_pending[stage]
         return output
 

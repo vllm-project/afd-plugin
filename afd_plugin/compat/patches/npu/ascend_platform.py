@@ -11,8 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from afd_plugin.compat.patches.npu.v41_dbo import uses_private_da_engram
-from afd_plugin.config import parse_optional_afd_config
+from afd_plugin.config import parse_optional_afd_config, uses_private_engram
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -32,7 +31,7 @@ class _AFDDBOConfigSnapshot:
     enable_dbo: bool
     ubatch_size: int
     all2all_backend: str
-    private_da_engram: bool
+    private_engram: bool
 
 
 def apply_afd_ascend_dbo_config_patch() -> bool:
@@ -108,7 +107,7 @@ def _snapshot_afd_dbo_config(
         enable_dbo=parallel_config.enable_dbo,
         ubatch_size=parallel_config.ubatch_size,
         all2all_backend=parallel_config.all2all_backend,
-        private_da_engram=uses_private_da_engram(vllm_config),
+        private_engram=uses_private_engram(vllm_config),
     )
 
 
@@ -117,15 +116,15 @@ def _restore_afd_dbo_config(
     saved: _AFDDBOConfigSnapshot,
 ) -> None:
     parallel_config = vllm_config.parallel_config
+    if saved.private_engram:
+        # Ascend 7dcdb690 enables shared CPU tables during platform normalization.
+        # Keep the explicit rank-local policy through worker initialization.
+        vllm_config.engram_config.dp_shared_memory = False
     if not saved.enable_dbo and saved.ubatch_size == 0:
         return
     parallel_config.enable_dbo = saved.enable_dbo
     parallel_config.ubatch_size = saved.ubatch_size
     parallel_config.all2all_backend = saved.all2all_backend
-    if saved.private_da_engram:
-        # Ascend 7dcdb690 enables shared CPU tables during platform normalization.
-        # DA was admitted with rank-local tables. Keep that contract for workers.
-        vllm_config.engram_config.dp_shared_memory = False
 
 
 def _has_valid_afd_config(vllm_config: VllmConfig) -> bool:

@@ -250,6 +250,21 @@ class CAMRoutedModel:
             for layer_index in self.adapter.layer_indices
         }
 
+    def release_expert_weight_layers(self, layers: tuple[int, ...]) -> None:
+        """Withdraw owner tensors after the backend has copied every layer."""
+        from afd_plugin.model_executor.ffn.npu.expert_weights import (
+            release_routed_expert_weights,
+        )
+
+        owner = self.native_owner
+        release_routed_expert_weights(
+            layers,
+            {
+                layer_index: owner.routed_experts(layer_index)
+                for layer_index in self.adapter.layer_indices
+            },
+        )
+
     def compute_ffn_output(
         self,
         hidden_states: torch.Tensor,

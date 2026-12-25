@@ -8,7 +8,7 @@ import os
 import struct
 from typing import TYPE_CHECKING, Final
 
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo
+from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention, v41_ubatch_error
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
@@ -262,7 +262,10 @@ def validate_npu_model_runner_v2_config(
         validate_async_cam_attention_graph(vllm_config)
     uses_dbo = parallel.enable_dbo or parallel.use_ubatching
     if uses_dbo:
-        if configured_da_window_count_enabled(afd_config):
+        if is_v41_attention(vllm_config):
+            if error := v41_ubatch_error(vllm_config):
+                raise RuntimeError(f"V4.1 Async CAM DBO {error}")
+        elif configured_da_window_count_enabled(afd_config):
             if not 1 <= parallel.num_ubatches <= DA_MAX_WINDOWS:
                 raise RuntimeError(
                     f"CAM V2 DA supports up to {DA_MAX_WINDOWS} microbatches"
@@ -271,8 +274,9 @@ def validate_npu_model_runner_v2_config(
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO requires exactly two ubatches"
             )
-        if vllm_config.speculative_config is not None and not allows_v41_dbo(
-            vllm_config
+        if (
+            not is_v41_attention(vllm_config)
+            and vllm_config.speculative_config is not None
         ):
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 DBO does not support speculative decoding"

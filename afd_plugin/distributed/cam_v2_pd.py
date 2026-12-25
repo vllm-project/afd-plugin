@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, AFDConfig, uses_shared_engram
 from afd_plugin.config_utils import (
     cam_dynamic_quant,
     coerce_extra_positive_int,
@@ -54,6 +54,11 @@ class CamV2PDPlacement:
     rank_offset: int
     local_ranks: int
 
+    @property
+    def source_rank_mapping(self) -> range:
+        """Group-local rank to global AFD role rank, before device compaction."""
+        return range(self.rank_offset, self.rank_offset + self.local_ranks)
+
 
 def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
     if role is None:
@@ -70,20 +75,15 @@ def parse_cam_v2_pd_role(role: str | None) -> CamV2PDRole | None:
 
 
 def configured_da_window_count_enabled(afd_config: AFDConfig) -> bool:
+    """Whether the connector accepts a configured DA window count.
+
+    This controls CAM V2 DA transport windows, not generic Attention
+    microbatch admission. In particular, a PA rank must not inherit the DA
+    range merely because it carries a ``cam_v2_pd_role``.
+    """
     return (
         afd_config.connector == AFD_ASYNC_CONNECTOR
         and afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) == "da"
-    )
-
-
-def uses_shared_pa_engram(config: VllmConfig) -> bool:
-    """Shared host tables avoid an Engram gather across asynchronous DPs."""
-    engram = config.engram_config
-    return (
-        engram is not None
-        and engram.cpu_offload
-        and engram.dp_shared_memory
-        and not engram.embedding_across_dp
     )
 
 
@@ -225,7 +225,7 @@ def cam_v2_pd_placement(
         and vllm_config.speculative_config is None
         and cam_dynamic_quant(extra) == 0
     )
-    if needs_shared_engram and not uses_shared_pa_engram(vllm_config):
+    if needs_shared_engram and not uses_shared_engram(vllm_config):
         raise ValueError(
             "CAM V2 V4.1 PA replay requires shared Engram with cpu_offload=true, "
             "dp_shared_memory=true and embedding_across_dp=false"

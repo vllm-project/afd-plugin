@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -29,11 +30,15 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner  # noqa: E402
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
 from afd_plugin.v1.worker.npu import ubatch_runner as npu_ubatch  # noqa: E402
+from afd_plugin.v1.worker.npu.ubatch_runner import (  # noqa: E402
+    _parent_rows_from_slices,
+)
+from tests.unit.fakes.vllm_config import npu_v41_dbo_config  # noqa: E402
 
 Runner = npu_v2.AFDNPUAttentionModelRunnerV2
 
 
-def _runner(*, async_dp=False):
+def _runner(*, async_dp=False, pd_role=None):
     runner = object.__new__(Runner)
     runner.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
@@ -51,6 +56,7 @@ def _runner(*, async_dp=False):
     runner.compilation_config = runner.vllm_config.compilation_config
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.speculator = None
+    runner.kv_connector = native_v2.NO_OP_KV_CONNECTOR
     runner.max_num_tokens = 7
     runner.debugger = None
     runner.afd_config = SimpleNamespace(
@@ -70,6 +76,20 @@ def _runner(*, async_dp=False):
     runner._afd_is_graph_capturing = True
     runner._afd_is_graph_replaying = True
     runner._afd_is_profile = False
+    if pd_role:
+        runner.vllm_config = npu_v41_dbo_config(attention=4, ffn=4)
+        runner.vllm_config.engram_config.dp_shared_memory = True
+        runner.vllm_config.parallel_config.enable_dbo = pd_role == "pa"
+        runner.vllm_config.parallel_config.data_parallel_size = 2
+        afd = runner.vllm_config.additional_config["afd"]
+        afd["ffn_compute_backend"] = "mega_ffn"
+        afd["mega_ffn_execution_mode"] = "persistent"
+        afd["connector_extra_config"].update(
+            cam_version="v2",
+            attention_topology="mixed",
+            cam_v2_pd_role=pd_role,
+            num_pa_dps=2,
+        )
     return runner
 
 
@@ -82,11 +102,26 @@ def test_kv_control_context_does_not_publish_afd_metadata():
     assert context.additional_kwargs == {}
 
 
-@pytest.mark.parametrize("failure", [None, "profiler", "abort", "native"])
+@pytest.mark.parametrize(
+    "role,kv_name",
+    [
+        (None, None),
+        ("pa", None),
+        ("da", "MooncakeConnectorV2"),
+        ("pa", "MooncakeHybridConnector"),
+        ("da", "MooncakeHybridConnector"),
+    ],
+)
+@pytest.mark.parametrize(
+    "failure", [None, "profiler", "abort", "native", "connector", "kv"]
+)
 def test_shutdown_joins_native_children_and_releases_owned_stage_state(
-    monkeypatch, failure
+    monkeypatch, failure, role, kv_name
 ):
-    runner = _runner()
+    runner = _runner(async_dp=role is not None, pd_role=role)
+    if kv_name:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector=kv_name)
+    hybrid = kv_name == "MooncakeHybridConnector"
     calls = []
 
     def call(name):
@@ -98,13 +133,24 @@ def test_shutdown_joins_native_children_and_releases_owned_stage_state(
     runner.connector.close = lambda: call("connector")
     monkeypatch.setattr(npu_v2, "stop_afd_npu_profiler", lambda _: call("profiler"))
     monkeypatch.setattr(NPUModelRunner, "shutdown", lambda _: call("native"))
-    if failure:
+    monkeypatch.setattr(npu_v2.global_te, "unregister_buffer", lambda: call("kv"))
+    if failure and (failure != "kv" or hybrid):
         with pytest.raises(RuntimeError, match=failure):
             runner.shutdown()
     else:
         runner.shutdown()
-    assert calls == ["profiler", "abort", "native", "connector"]
-    assert (runner.ubatch_runner is None) is (failure != "native")
+    # No active stage may publish after CAM closes. Eager V4.1 peers
+    # finish the transport handshake before freeing the Engram tables.
+    teardown = ["connector", "native"] if role else ["native", "connector"]
+    if hybrid:
+        teardown.insert(1, "kv")
+    if failure == "abort":
+        teardown = []
+    elif role and failure in teardown:
+        teardown = teardown[: teardown.index(failure) + 1]
+    assert calls == ["profiler", "abort", *teardown]
+    released = "native" in teardown and failure != "native"
+    assert (runner.ubatch_runner is None) is released
 
 
 @pytest.mark.parametrize("fail_update", [False, True])
@@ -680,7 +726,10 @@ def test_stage_prepare_uses_independent_builders_and_detaches_cache(
 def test_native_child_contexts_preserve_dp_and_own_ascend_kwargs(monkeypatch):
     runner = object.__new__(npu_ubatch.NPUUBatchRunner)
     runner.vllm_config = SimpleNamespace(additional_config={})
-    slices = [SimpleNamespace(num_tokens=4), SimpleNamespace(num_tokens=4)]
+    slices = [
+        SimpleNamespace(num_tokens=4, token_slice=slice(0, 4)),
+        SimpleNamespace(num_tokens=4, token_slice=slice(4, 8)),
+    ]
     dp = [object(), object()]
     contexts = [
         SimpleNamespace(attn_metadata={"stage": i}, dp_metadata=dp[i]) for i in range(2)
@@ -711,8 +760,85 @@ def test_native_child_contexts_preserve_dp_and_own_ascend_kwargs(monkeypatch):
     assert contexts[1].additional_kwargs["num_tokens"] == 4
     assert contexts[1].additional_kwargs["dbo_enabled"]
     assert [ctx.additional_kwargs["ubatch_idx"] for ctx in contexts] == [0, 1]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [8, 8]
     contexts[1].additional_kwargs["mc2_mask"].zero_()
     assert contexts[0].additional_kwargs["mc2_mask"].all()
+
+
+@pytest.mark.parametrize(
+    "actual,padded",
+    [
+        (8, 8),
+        (9, 9),
+        (127, 128),
+        (128, 128),
+        (129, 129),
+        (5, 10),
+        (2048, 2048),
+        (2049, 2049),
+    ],
+)
+def test_native_child_contexts_publish_the_unsplit_padded_parent_rows(
+    monkeypatch, actual, padded
+):
+    batch = _ascend_batch(actual, padded)
+    slices = ubatch_utils.create_ubatch_slices(batch, 2)
+    contexts = [
+        SimpleNamespace(attn_metadata={"stage": stage_idx}, dp_metadata=object())
+        for stage_idx in range(2)
+    ]
+    runner = object.__new__(npu_ubatch.NPUUBatchRunner)
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    monkeypatch.setattr(
+        ubatch_utils.UBatchRunner,
+        "_make_forward_contexts",
+        lambda *args: contexts,
+    )
+    monkeypatch.setattr(
+        npu_ubatch.current_platform,
+        "set_additional_forward_context",
+        lambda *args, **kwargs: {"num_tokens": kwargs["num_tokens"]},
+    )
+
+    returned = runner._make_forward_contexts(slices, [], [], [])
+
+    assert returned == contexts
+    assert [ctx.additional_kwargs["num_tokens"] for ctx in contexts] == [
+        stage.num_tokens for stage in slices
+    ]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [
+        padded,
+        padded,
+    ]
+
+
+@pytest.mark.parametrize(
+    "spans,expected",
+    [
+        ([slice(0, 4), slice(4, 8)], 8),
+        ([slice(0, 7), slice(7, 9)], 9),
+        ([slice(0, 8), slice(8, 8)], 8),
+    ],
+)
+def test_generic_children_recover_the_padded_parent_extent(spans, expected):
+    stages = [SimpleNamespace(token_slice=span) for span in spans]
+    assert _parent_rows_from_slices(stages) == expected
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [],
+        [slice(1, 4)],
+        [slice(0, 4), slice(5, 8)],
+        [slice(0, 4), slice(3, 8)],
+        [slice(0, 8, 2)],
+    ],
+)
+def test_generic_children_reject_incomplete_or_ambiguous_parent_coverage(spans):
+    stages = [SimpleNamespace(token_slice=span) for span in spans]
+    with pytest.raises(ValueError, match="contiguous|at least one"):
+        _parent_rows_from_slices(stages)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
@@ -875,10 +1001,17 @@ def test_async_native_context_creation_without_sp(monkeypatch, dp_size):
     )
     native_metadata = ubatch_utils.DPMetadata
     contexts = runner._make_forward_contexts(
-        [SimpleNamespace(num_tokens=3)] * 2, [None, None], [{}, {}], [None, None]
+        [
+            SimpleNamespace(num_tokens=3, token_slice=slice(0, 3)),
+            SimpleNamespace(num_tokens=3, token_slice=slice(3, 6)),
+        ],
+        [None, None],
+        [{}, {}],
+        [None, None],
     )
     assert all(ctx.dp_metadata is None for ctx in contexts)
     assert [ctx.additional_kwargs["ubatch_idx"] for ctx in contexts] == [0, 1]
+    assert [ctx.additional_kwargs["afd_parent_rows"] for ctx in contexts] == [6, 6]
     assert ubatch_utils.DPMetadata is native_metadata
 
 
@@ -909,3 +1042,117 @@ def test_async_child_metadata_factory_restores_after_failure():
     ):
         raise RuntimeError("injected")
     assert ubatch_utils.DPMetadata is native_metadata
+
+
+def _hybrid_runner(monkeypatch, receiver, calls):
+    runner = _runner(async_dp=True, pd_role="da")
+    runner.vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeHybridConnector"
+    )
+    runner.prof = None
+    runner.connector.close = lambda: calls.append("cam")
+    monkeypatch.setattr(NPUModelRunner, "shutdown", lambda _: calls.append("native"))
+    monkeypatch.setattr(npu_v2, "ActiveKVConnector", SimpleNamespace)
+    runner.kv_connector = SimpleNamespace(
+        kv_connector=SimpleNamespace(
+            connector_worker=SimpleNamespace(kv_recv_thread=receiver)
+        )
+    )
+
+    def unregister():
+        assert receiver.engine is None
+        calls.append("unregister")
+
+    monkeypatch.setattr(npu_v2.global_te, "unregister_buffer", unregister)
+    return runner
+
+
+@pytest.mark.parametrize("failure", [None, "join", "executor"])
+def test_hybrid_receiver_drains_before_unregister(monkeypatch, failure):
+    calls = []
+    engine = object()
+
+    def call(stage, wait=True):
+        assert wait
+        calls.append(stage)
+        if stage == failure:
+            raise RuntimeError(stage)
+
+    receiver = SimpleNamespace(
+        request_queue=SimpleNamespace(join=lambda: call("join")),
+        executor=SimpleNamespace(shutdown=lambda wait: call("executor", wait)),
+        engine=engine,
+    )
+    runner = _hybrid_runner(monkeypatch, receiver, calls)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            runner.shutdown()
+        assert receiver.engine is engine
+        assert calls == (
+            ["cam", "join"] if failure == "join" else ["cam", "join", "executor"]
+        )
+        with pytest.raises(RuntimeError, match="incomplete"):
+            runner.shutdown()
+    else:
+        runner.shutdown()
+        runner.shutdown()
+        assert calls == ["cam", "join", "executor", "unregister", "native"]
+
+
+@pytest.mark.parametrize(
+    "stall,name,daemon,child,backend,fatal",
+    [
+        ("queue", "VllmWorker-0", True, True, "mp", True),
+        ("executor", "EngineCore_DP2", False, True, "uni", True),
+        ("queue", "APIServer-0", True, True, "uni", False),
+        ("executor", "MainProcess", False, False, "uni", False),
+        ("queue", "VllmWorker-2", True, False, "mp", False),
+        ("executor", "EngineCore_DP0", False, True, "mp", False),
+    ],
+)
+def test_hybrid_receiver_stall_preserves_live_buffers(
+    monkeypatch, capfd, stall, name, daemon, child, backend, fatal
+):
+    calls: list[str] = []
+    engine = object()
+    blocked, release, finished = Event(), Event(), Event()
+
+    def wait_for_work(stage):
+        if stage == stall:
+            blocked.set()
+            assert release.wait(timeout=5)
+        if stage == "executor":
+            finished.set()
+
+    def fail_worker(code):
+        assert blocked.wait(timeout=5)
+        raise SystemExit(code)
+
+    receiver = SimpleNamespace(
+        request_queue=SimpleNamespace(join=lambda: wait_for_work("queue")),
+        executor=SimpleNamespace(shutdown=lambda wait: wait_for_work("executor")),
+        engine=engine,
+    )
+    runner = _hybrid_runner(monkeypatch, receiver, calls)
+    runner.vllm_config.parallel_config.distributed_executor_backend = backend
+    processes = SimpleNamespace(
+        current_process=lambda: SimpleNamespace(name=name, daemon=daemon),
+        parent_process=lambda: object() if child else None,
+    )
+    monkeypatch.setattr(npu_v2, "mp", processes)
+    monkeypatch.setattr(npu_v2, "_exit", fail_worker)
+    monkeypatch.setattr(npu_v2, "_HYBRID_DRAIN_TIMEOUT_S", 0)
+    try:
+        if fatal:
+            with pytest.raises(SystemExit) as exit_info:
+                runner.shutdown()
+            assert exit_info.value.code == 70
+            assert "Hybrid KV drain timed out" in capfd.readouterr().err
+        else:
+            with pytest.raises(TimeoutError, match="Hybrid KV drain timed out"):
+                runner.shutdown()
+    finally:
+        release.set()
+    assert finished.wait(timeout=5)
+    assert receiver.engine is engine
+    assert calls == ["cam"]

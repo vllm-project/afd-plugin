@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from copy import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.utils import register_ascend_fla_customop
@@ -24,8 +24,12 @@ from afd_plugin.compat.npu import (
 )
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.compat.npu.runtime_config import configure_async_cam_dbo
-from afd_plugin.compat.patches.npu.v41_dbo import allows_v41_dbo, is_v41_attention
-from afd_plugin.config import AFD_ASYNC_CONNECTOR, is_afd_async_dp
+from afd_plugin.config import (
+    AFD_ASYNC_CONNECTOR,
+    is_afd_async_dp,
+    is_v41_attention,
+    uses_private_engram,
+)
 from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
@@ -39,10 +43,14 @@ from afd_plugin.validation import (
     validate_npu_model_runner_v2_config,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 
 class AFDNPUAttentionWorker(NPUWorker):
     """Attention worker that creates an AFD-aware vLLM-Ascend runner."""
 
+    vllm_config: VllmConfig
     afd_expected_role = "attention"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -59,7 +67,7 @@ class AFDNPUAttentionWorker(NPUWorker):
             and config.parallel_config.tensor_parallel_size == 1
             and is_v41_attention(config)
             and is_afd_async_dp(config)
-            and ((dspark and not engram.cpu_offload) or allows_v41_dbo(config))
+            and ((dspark and not engram.cpu_offload) or uses_private_engram(config))
             and not engram.dp_shared_memory
             and not engram.embedding_across_dp
         ):

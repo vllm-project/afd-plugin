@@ -4,7 +4,7 @@
 
 import logging
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +13,7 @@ from tests.unit.fakes.async_ffn import load_host_module
 
 
 @pytest.fixture
-def cam_v2_attention(monkeypatch):
+def cam_v2_attention(monkeypatch, request):
     torch = pytest.importorskip("torch")
     from tests.unit.fakes.dp_metadata import DPMetadata
 
@@ -35,15 +35,25 @@ def cam_v2_attention(monkeypatch):
     runtime = load_host_module(
         monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session"
     )
+    role, windows, quantum, capacity = getattr(request, "param", ("pa", 1, 32768, 512))
     topology = SimpleNamespace(
-        world_rank=0,
+        world_rank=int(role == "da"),
         world_size=4,
         attn_size=2,
         ffn_size=2,
         expert_per_rank=128,
     )
     session = runtime.CamV2A5PDSession(
-        None, topology, 4096, 6, 512, 1, pd_role="pa", dispatch_dtype="bf16"
+        None,
+        topology,
+        4096,
+        6,
+        capacity,
+        1,
+        pd_role=role,
+        da_window_count=windows,
+        pa_comm_round_tokens=quantum,
+        dispatch_dtype="bf16",
     )
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(
@@ -81,7 +91,12 @@ def cam_v2_attention(monkeypatch):
         afd_async_combine_recv_arch35_v2=lambda *args: (x, None),
     )
     session.owner = SimpleNamespace(last_error=lambda: 7)
-    session._owners["pa"] = session.owner
+    session._owners[role] = session.owner
+    if role == "da":
+        session._da_arenas = tuple(
+            {name: torch.empty_like(value) for name, value in session.arena.items()}
+            for _ in range(windows)
+        )
     return session, context, x, routes, weights
 
 
@@ -113,14 +128,16 @@ def test_source_keeps_send_and_return_ids_paired(
     session.prepare_force_eplb()
     sent = []
     returned = []
+
+    def receive(ids, *args):
+        returned.append(ids.clone())
+        return x.expand(3, -1), None
+
     session.comm_ops = SimpleNamespace(
         afd_async_dispatch_send_arch35_v2=lambda x, sf, ids, weights, *args: (
             sent.append((ids.clone(), weights.clone()))
         ),
-        afd_async_combine_recv_arch35_v2=lambda ids, *args: (
-            x.expand(3, -1),
-            returned.append(ids.clone()),
-        ),
+        afd_async_combine_recv_arch35_v2=receive,
     )
     original = torch.full((3, 6), 33, dtype=torch.int64)
     weights = torch.arange(18, dtype=torch.float32).view(3, 6)
@@ -164,6 +181,102 @@ def test_cam_v2_incomplete_attention_forward_is_rejected(cam_v2_attention):
     assert session.has_pending_attention
 
 
+@pytest.fixture
+def stream_trace(cam_v2_attention, monkeypatch):
+    """Observe stream dependencies at the torch boundary, without a device."""
+    torch = pytest.importorskip("torch")
+    events = []
+
+    def make_stream(name):
+        return SimpleNamespace(
+            name=name,
+            wait_stream=lambda src: events.append(("wait", name, src.name)),
+        )
+
+    consumer = make_stream("consumer")
+    peer = make_stream("peer")
+    cam_v2_attention[0].stream = make_stream("cam")
+    active = consumer
+
+    @contextmanager
+    def use_stream(stream):
+        nonlocal active
+        previous, active = active, stream
+        try:
+            yield
+        finally:
+            active = previous
+
+    def record(tensor, stream):
+        events.append(("record", tensor.data_ptr(), stream.name))
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: active)
+    monkeypatch.setattr(torch.npu, "stream", use_stream)
+    return events, peer
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("pa", 1, 32768, 512), ("da", 1, 32768, 512)], indirect=True
+)
+def test_peer_return_fences_the_original_consumer(cam_v2_attention, stream_trace):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    events, peer = stream_trace
+    result = x.clone()
+
+    def send(*args):
+        events.append(("DS", torch.npu.current_stream(x.device).name))
+
+    def receive(*args):
+        events.append(("CR", torch.npu.current_stream(x.device).name))
+        return result, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(context, x, routes, weights, 1)
+        with torch.npu.stream(peer):
+            output = session.combine(0, context)
+    assert events[0] == ("wait", "cam", "consumer")
+    assert set(events[1:4]) == {
+        ("record", tensor.data_ptr(), "cam") for tensor in (x, routes, weights)
+    }
+    assert events[4:] == [
+        ("DS", "cam"),
+        ("CR", "cam"),
+        ("wait", "consumer", "cam"),
+        ("record", output.data_ptr(), "consumer"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention", [("pa", 1, 32768, 512), ("da", 2, 32768, 512)], indirect=True
+)
+def test_failed_return_blocks_window_reuse_and_owner_release(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+
+    def fail_receive(*args):
+        raise RuntimeError("CR submission failed")
+
+    session.comm_ops.afd_async_combine_recv_arch35_v2 = fail_receive
+    session.owner.close = lambda store: pytest.fail("released outstanding CAM owner")
+    with (
+        pytest.raises(RuntimeError, match="CR submission failed"),
+        session.attention_step(),
+    ):
+        session.dispatch(context, x, routes, weights, 1)
+        session.combine(0, context)
+    assert session.has_pending_attention
+    with pytest.raises(RuntimeError, match="close the session"):
+        session.dispatch(context, x, routes, weights, 1)
+    with pytest.raises(RuntimeError, match="Outstanding CAM V2 PD transaction"):
+        session.prepare_close(initialized=True)
+    assert session.has_pending_attention
+
+
 def test_cam_v2_failed_forward_cannot_reuse_submitted_window(cam_v2_attention):
     session, context, x, routes, weights = cam_v2_attention
     original = ValueError("failed after return submission")
@@ -181,3 +294,100 @@ def test_cam_v2_failed_forward_cannot_reuse_submitted_window(cam_v2_attention):
         session.dispatch(context, x, routes, weights, 1)
     with pytest.raises(RuntimeError, match="device status 7"):
         session.prepare_close(initialized=True)
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("pa", 1, 4096, 10000)], indirect=True)
+def test_round_dispatch_reserves_full_generation_span(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+    publications = []
+    returns = []
+
+    def send(*args):
+        publications.append((args[11], args[12], args[14]))
+
+    def receive(*args):
+        returns.append((args[7], args[9], args[10]))
+        return x.expand(args[7], -1), None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        for rows in (10000, 0):
+            session.dispatch(
+                context,
+                x.expand(rows, -1),
+                routes.expand(rows, -1),
+                weights.expand(rows, -1),
+                rows,
+            )
+            assert session.combine(0, context).shape == (rows, 4096)
+    # The device can consume three rounds, but the next publication reserves
+    # the full eight-generation interval even for an empty batch.
+    assert publications == returns == [(10000, 1, 4096), (0, 9, 4096)]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
+def test_window_returns_match_original_generation_and_context(cam_v2_attention):
+    session, first, x, routes, weights = cam_v2_attention
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    stale = SimpleNamespace(metadata=first.metadata)
+    publications = []
+    returns = []
+
+    def send(*args):
+        publications.append((args[4].data_ptr(), args[12]))
+
+    def receive(*args):
+        returns.append((args[1].data_ptr(), args[9]))
+        return x, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(first, x, routes, weights, 1)
+        session.dispatch(second, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            session.dispatch(stale, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="matching source batch"):
+            session.combine(0, stale)
+        assert session.combine(0, first).equal(x)
+        assert session.combine(1, second).equal(x)
+        session.dispatch(stale, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="matching source batch"):
+            session.combine(0, first)
+        assert session.combine(0, stale).equal(x)
+    assert returns == publications
+    assert [generation for _, generation in publications] == [1, 2, 3]
+    assert publications[0][0] == publications[2][0] != publications[1][0]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_two_stages_can_reuse_one_retired_window(cam_v2_attention):
+    session, first, x, routes, weights = cam_v2_attention
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    sends, returns = [], []
+
+    def send(*args):
+        sends.append((args[4].data_ptr(), args[12]))
+
+    def receive(*args):
+        returns.append((args[1].data_ptr(), args[9]))
+        return x, None
+
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=send,
+        afd_async_combine_recv_arch35_v2=receive,
+    )
+    with session.attention_step():
+        session.dispatch(first, x, routes, weights, 1)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            session.dispatch(second, x, routes, weights, 1)
+        session.combine(0, first)
+        session.dispatch(second, x, routes, weights, 1)
+        session.combine(1, second)
+    assert sends == returns == [(sends[0][0], 1), (sends[0][0], 2)]
+    assert not session.has_pending_attention
