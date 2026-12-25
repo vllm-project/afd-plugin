@@ -149,7 +149,34 @@ DBO on and off across Shared Replay, and runner selection for both Shared
 and Private Engram. The NPU Gate/mHC/router checks use the same policy object;
 they qualify device numerics independently from these propagation contracts.
 
+### Shared and routed expert arithmetic
+
+The Attention rank owns the shared MLP. Its remote routed expert descriptor
+carries no local weight storage, so it cannot supply the native quantization
+decision by itself. At construction time, resolve the routed method from the
+model quantization config using a copy of the descriptor. This keeps the
+remote weight loader intact when ModelSlim installs its own loader.
+
+For BF16 activations with W4A8MXFP routed experts, both projection scales
+and no LoRA, the shared MLP uses the native fused MXFP activation path.
+Other configurations retain the linear path. Shared and routed results
+are added only after the routed response is ready. The selection adds no
+communication round or host synchronization to a forward pass.
+
+A 128-token replay with frozen native inputs and real projection weights
+matched the native shared result elementwise in all 40 layers on 950PR.
+The layer-zero shared mismatch count fell from 549,328 to zero. Combining
+the corrected shared result with the previously captured routed tensor
+still left 156,729 unequal elements at layer zero. Independent layer replay
+does not establish agreement of live routed execution, final logits or EOS.
+
 ### Startup and shutdown failure handling
+
+The output reader stays alive while a request drains. A failed EngineCore
+shutdown still retires the reader, preserving the first exception. The
+adapter retains its runtime helpers during installation because Python may
+disable imports before calling the client finalizer. A stopped loop accepts
+direct cancellation and a closed loop cannot schedule new callbacks.
 
 Host staging trades peak device memory for host capacity and blocking copies.
 A local file lock serializes workers that share a temporary directory. It
