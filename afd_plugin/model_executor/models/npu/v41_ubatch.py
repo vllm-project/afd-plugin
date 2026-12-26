@@ -330,23 +330,24 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 model, model_inputs, ubatch_state, for_capture
             )
         if not self._uses_dbo:
+            used = False
+
             def finish():
-                if self._pending_finish is not finish:
+                nonlocal used
+                if used or self._pending_finish is None:
                     raise RuntimeError("DBO step is not pending")
+                used = True
                 self._pending_finish = None
-                try:
-                    outputs = []
-                    for part, ctx in zip(
-                        ubatch_state.slices, ubatch_state.forward_contexts, strict=True
-                    ):
-                        values = ubatch_utils.slice_model_inputs(
-                            model_inputs, part.token_slice
-                        )
-                        with override_forward_context(ctx):
-                            outputs.append(model(**values))
-                    return ubatch_utils.merge_ubatch_outputs(outputs)
-                finally:
-                    self._pending_finish = None
+                outputs = []
+                for part, ctx in zip(
+                    ubatch_state.slices, ubatch_state.forward_contexts, strict=True
+                ):
+                    values = ubatch_utils.slice_model_inputs(
+                        model_inputs, part.token_slice
+                    )
+                    with override_forward_context(ctx):
+                        outputs.append(model(**values))
+                return ubatch_utils.merge_ubatch_outputs(outputs)
 
             self._pending_finish = finish
             return finish
