@@ -27,6 +27,7 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     Glm54FfnModule,
     build_glm54_execution_plan,
     filter_glm54_role_weights,
+    map_glm54_checkpoint_weight,
 )
 
 if TYPE_CHECKING:
@@ -107,7 +108,7 @@ class Glm54FfnShell(nn.Module):
 
 
 def _load_glm54_native() -> SimpleNamespace:
-    """Import the pinned GLM 0.35 stack only when the adapter is constructed."""
+    """Import the pinned 0.34 GLM backport only when constructing an adapter."""
     from vllm.model_executor.models import deepseek_v2
     from vllm_ascend.models.glm54 import layout, model as glm_model
 
@@ -116,22 +117,6 @@ def _load_glm54_native() -> SimpleNamespace:
         layout=layout,
         glm_model=glm_model,
     )
-
-
-def _routed_scale_mode(native: SimpleNamespace, config: object):
-    """Mirror the target GLM decoder's native MoE scaling selection."""
-    use_mha = config.model_type == "deepseek" or all(
-        (
-            getattr(config, "qk_nope_head_dim", 0) == 0,
-            getattr(config, "qk_rope_head_dim", 0) == 0,
-        )
-    )
-    scale_mode = native.deepseek_v2.RoutedScaleMode
-    if native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled():
-        return scale_mode.ROUTER
-    if use_mha:
-        return scale_mode.OUTPUT
-    return scale_mode.OUTPUT_FP16_GUARD
 
 
 class AFDGlm54SyncFFN(Glm54FfnShell):
@@ -168,7 +153,6 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
             layout,
             first_k_dense_replace=int(text_config.first_k_dense_replace),
         )
-        routed_scale_mode = _routed_scale_mode(native, text_config)
 
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
             return native.deepseek_v2.DeepseekV2MoE(
@@ -176,7 +160,11 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
                 parallel_config=vllm_config.parallel_config,
                 quant_config=vllm_config.quant_config,
                 prefix=descriptor.module_prefix,
-                routed_scale_mode=routed_scale_mode,
+                # 0.34 DeepseekV2MoE applies the routed factor in its output
+                # exactly as the native decoder does.
+                apply_routed_scale_to_output=(
+                    not native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled()
+                ),
             )
 
         super().__init__(plan=plan, build_moe=build_moe)
@@ -205,7 +193,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
 
         def physical_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
-                name, tensor = native.glm_model.map_glm54_checkpoint_weight(
+                name, tensor = map_glm54_checkpoint_weight(
                     name,
                     tensor,
                     quant_config,

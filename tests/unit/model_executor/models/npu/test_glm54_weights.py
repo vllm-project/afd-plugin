@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
@@ -15,6 +17,7 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
     filter_glm54_role_weights,
     glm54_checkpoint_weight_roles,
+    map_glm54_checkpoint_weight,
 )
 from tests.unit.fakes.glm54 import Glm54TestLayout
 
@@ -204,6 +207,42 @@ def test_vision_and_mtp_paths_are_explicitly_unowned(name):
 def test_unknown_checkpoint_paths_are_rejected(name):
     with pytest.raises(ValueError, match="GLM-5.4"):
         glm54_checkpoint_weight_roles(name, routes_on_attention=False)
+
+
+def test_map_checkpoint_weight_normalizes_language_prefix_and_indexer_name():
+    name, tensor = map_glm54_checkpoint_weight(
+        "model.language_model.layers.3.self_attn.indexers_proj.weight",
+        "value",
+        None,
+    )
+
+    assert name == "model.layers.3.self_attn.indexer.weights_proj.weight"
+    assert tensor == "value"
+
+
+def test_map_checkpoint_weight_renames_mxfp8_scale_and_views_e8m0():
+    torch = pytest.importorskip("torch")
+
+    scale = torch.empty(2, 2, dtype=torch.float8_e8m0fnu)
+    name, tensor = map_glm54_checkpoint_weight(
+        "model.layers.3.self_attn.q_proj.weight_scale_inv",
+        scale,
+        SimpleNamespace(get_name=lambda: "mxfp8"),
+    )
+
+    assert name == "model.layers.3.self_attn.q_proj.weight_scale"
+    assert tensor.dtype == torch.uint8
+
+
+def test_map_checkpoint_weight_keeps_non_mxfp8_scale_inv_name():
+    name, tensor = map_glm54_checkpoint_weight(
+        "model.layers.3.mlp.experts.0.w13_weight_scale_inv",
+        "value",
+        None,
+    )
+
+    assert name == "model.layers.3.mlp.experts.0.w13_weight_scale_inv"
+    assert tensor == "value"
 
 
 def test_filter_yields_only_selected_role_weights():

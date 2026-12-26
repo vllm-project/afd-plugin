@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""GLM-5.4 Attention-role AFD adapter for the pinned Ascend GLM stack.
+"""GLM-5.4 Attention-role AFD adapter for the community 0.34 stack.
 
-This module targets the fixed vLLM 0.35 / vLLM-Ascend GLM source.  It keeps the
-native loop, attention, KV and SFA implementation and replaces only the MoE
-allocation with one parameter-free remote proxy per logical slot.
+This module targets vLLM 0.34 plus the backported Ascend GLM-5.4 support.  It
+keeps the native loop, attention, KV and SFA implementation and replaces only
+the MoE allocation with one parameter-free remote proxy per logical slot.
 """
 
 from __future__ import annotations
@@ -29,13 +29,14 @@ from afd_plugin.model_executor.models.model_utils import (
 from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
     filter_glm54_role_weights,
+    map_glm54_checkpoint_weight,
 )
 
 
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
     """Native GLM decoder layer with a remote MoE and local Attention path."""
 
-    # Upstream: vLLM 0.35 DeepseekV2DecoderLayer.__init__.
+    # Upstream: vLLM 0.34 DeepseekV2DecoderLayer.__init__.
     # Patch reason: the native constructor always creates a local MoE.
     # Patch functionality: allocate the native Attention/norm/dense path and a
     # parameter-free remote proxy for a MoE logical slot.
@@ -321,7 +322,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
 
         def physical_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
-                name, tensor = native_glm.map_glm54_checkpoint_weight(
+                name, tensor = map_glm54_checkpoint_weight(
                     name,
                     tensor,
                     getattr(self, "quant_config", None),
