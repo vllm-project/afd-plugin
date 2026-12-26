@@ -362,6 +362,8 @@ Drop `--enforce-eager` and add `--compilation-config '{"cudagraph_mode": "FULL_D
 or ubatching it also requires Attention DP > 1 and exactly two microbatches; any other
 combination is rejected.
 
+For a MiniMax-M3.1-Flash TP1 4A4F launch example, see the
+[MiniMax CAMP2P recipe](../../recipe/npu/CAMP2pAFDConnector/minimax_m3_flash/README.md).
 For model-specific launch and validation cases, see the
 [E2E guide](../../tests/e2e/README.md).
 

@@ -3,7 +3,9 @@
 本文件是交给服务器 agent 执行的自包含 runbook：第 0 节是执行契约（怎么准备、
 何时停止、交什么证据），第 1 节起是逐阶段命令与判据。历史 A5 结果及其版本范围见
 [支持与验证记录](../support.md#validation-limits)。当前代码的设备回归优先执行
-[MiniMax E2E 用例](../../tests/e2e/README.md#minimax-m3-npu-cases-manualperiodic)，
+[MiniMax E2E 用例](../../tests/e2e/README.md#minimax-m3-npu-cases-manualperiodic)；
+当前 TP1 4A4F 启动示例见
+[CAMP2P recipe](../../recipe/npu/CAMP2pAFDConnector/minimax_m3_flash/README.md)，
 下面的逐阶段命令用于定位权重、角色边界和输出差异。
 
 ## 0. 执行契约（先读完再动手）
