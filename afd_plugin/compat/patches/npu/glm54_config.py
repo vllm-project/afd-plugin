@@ -346,6 +346,7 @@ class AFDGlm54ModelConfig:
             verify_and_update=(
                 native_config.Glm54ModelConfig.verify_and_update_model_config
             ),
+            text_only_conditional_generation_available=True,
         )
         validate_glm54_afd_common_config(vllm_config)
         if afd_config.role == "ffn":

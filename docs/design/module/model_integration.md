@@ -225,6 +225,7 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `GlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` (internal CUDA FFN-only alias) |
 | `GlmLoopForCausalLM` (A selection) | `AFDGlmLoopForCausalLM` | `AFDGlm54ForCausalLM` (NPU A role adapter) |
 | `GlmLoopForCausalLM` (F sync selection) | `AFDGlm54SyncFFN` | `AFDGlm54SyncFFN` (internal F-only alias selected by the GLM-5.4 config lifecycle) |
+| `GlmLoopForConditionalGeneration` (A selection, text-only) | `AFDGlm54TextOnlyConditionalGeneration` | `AFDGlm54TextOnlyConditionalGeneration` (A-role wrapper built from the nested text config; skips the vision tower) |
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
 | `Qwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` |

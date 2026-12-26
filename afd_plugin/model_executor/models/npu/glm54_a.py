@@ -349,9 +349,27 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
         return loaded
 
 
+class AFDGlm54TextOnlyConditionalGeneration(AFDGlm54ForCausalLM):
+    """Attention-role text-only wrapper for ConditionalGeneration checkpoints.
+
+    The multimodal checkpoint has a separate text config.  Build the native
+    GLM CausalLM view from that config and skip the vision tower; checkpoint
+    weights keep their outer names and are mapped/filtered by the inherited
+    A-role loader.
+    """
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        text_config = vllm_config.model_config.hf_text_config
+        super().__init__(
+            vllm_config=vllm_config.with_hf_config(text_config),
+            prefix=prefix,
+        )
+
+
 __all__ = [
     "AFDGlm54DecoderLayer",
     "AFDGlm54ForCausalLM",
     "AFDGlm54LaterCycleLayer",
     "AFDGlm54Model",
+    "AFDGlm54TextOnlyConditionalGeneration",
 ]
