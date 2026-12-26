@@ -126,7 +126,10 @@ def mrv2_config(monkeypatch):
     # Isolate that import so deployment policy tests remain CPU/dependency-safe.
     model_utils = ModuleType(MODEL_UTILS_MODULE)
     monkeypatch.setattr(
-        model_utils, "has_afd_model_registration", lambda config: True, raising=False
+        model_utils,
+        "has_afd_model_registration",
+        lambda config, **kwargs: True,
+        raising=False,
     )
     monkeypatch.setitem(sys.modules, model_utils.__name__, model_utils)
 
@@ -897,7 +900,7 @@ def test_npu_v2_validator_rejects_unregistered_model(monkeypatch, mrv2_config):
     monkeypatch.setattr(
         sys.modules[MODEL_UTILS_MODULE],
         "has_afd_model_registration",
-        lambda config: False,
+        lambda config, **kwargs: False,
     )
     config, call = _validator_call(_NPU_SYNC)
     config.model_config.hf_text_config = config.model_config.hf_config
