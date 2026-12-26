@@ -297,8 +297,9 @@ def register_afd() -> None:
 
     for model_arch, model_cls in _MODEL_REGISTRATIONS.items():
         ModelRegistry.register_model(f"AFD{model_arch}", model_cls)
-    for model_alias, model_cls in _GLM54_MODEL_REGISTRATIONS.items():
-        ModelRegistry.register_model(model_alias, model_cls)
+    if device_type == "npu":
+        for model_alias, model_cls in _GLM54_MODEL_REGISTRATIONS.items():
+            ModelRegistry.register_model(model_alias, model_cls)
 
     _registered = True
 

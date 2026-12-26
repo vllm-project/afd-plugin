@@ -60,11 +60,18 @@ def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
     return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
-def has_afd_model_registration(model_config: ModelConfig) -> bool:
+def has_afd_model_registration(
+    model_config: ModelConfig,
+    *,
+    device_type: Literal["cuda", "npu"],
+) -> bool:
     """Return whether the architecture has an AFD registration mapping."""
 
     return any(
-        model_arch in _GLM54_MODEL_REGISTRATIONS
+        (
+            device_type == "npu"
+            and model_arch in _GLM54_MODEL_REGISTRATIONS
+        )
         or model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
         for model_arch in model_config.hf_config.architectures
     )
@@ -79,6 +86,11 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
+        if model_arch in _GLM54_MODEL_REGISTRATIONS and device_type != "npu":
+            raise ValueError(
+                "AFD GLM-5.4 adapters support Ascend NPU execution only; "
+                f"got device_type={device_type!r}",
+            )
         # Preflight accepts the AFD alias too, so resolve both spellings alike.
         native_arch = model_arch.removeprefix("AFD")
         if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":

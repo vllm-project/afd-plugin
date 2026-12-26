@@ -1567,7 +1567,11 @@ def test_glm_ffn_worker_is_rejected_where_the_ffn_service_is_admitted(monkeypatc
     from afd_plugin.model_executor.models import model_utils
 
     # The fake config carries no checkpoint to register.
-    monkeypatch.setattr(model_utils, "has_afd_model_registration", lambda config: True)
+    monkeypatch.setattr(
+        model_utils,
+        "has_afd_model_registration",
+        lambda config, **kwargs: True,
+    )
     worker = _prepare_worker(AFDFFNWorker, _glm_ffn_config())
     monkeypatch.setattr(ffn_worker.Worker, "init_device", _reached_native_init)
     monkeypatch.setattr(

@@ -48,6 +48,24 @@ def test_camp2p_factory_creates_connector():
     assert connector.extra_info.core_num == 12
 
 
+def test_camp2p_connector_reads_nested_text_config():
+    config = _vllm_config(extra_config={"core_num": 12})
+    text_config = config.model_config.hf_text_config
+    config.model_config.hf_config = SimpleNamespace()
+
+    connector = CAMP2pAFDConnector(
+        0,
+        0,
+        config,
+        _afd_config(role="attention"),
+        0,
+    )
+
+    assert connector.hidden_size == text_config.hidden_size
+    assert connector.num_experts_per_tok == text_config.num_experts_per_tok
+    assert connector.num_routed_experts == text_config.n_routed_experts
+
+
 @pytest.mark.parametrize(
     "attention_size,ffn_size,counts,physical",
     [

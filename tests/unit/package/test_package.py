@@ -126,15 +126,23 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDGlmMoeDsaRoutedExperts": (
             "afd_plugin.model_executor.models.deepseek_v32:AFDGlmMoeDsaRoutedExperts"
         ),
-        "AFDGlmLoopForCausalLM": (
-            "afd_plugin.model_executor.models.npu.glm54_a:AFDGlm54ForCausalLM"
-        ),
-        "AFDGlm54SyncFFN": (
-            "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
-        ),
-        "AFDGlm54TextOnlyConditionalGeneration": (
-            "afd_plugin.model_executor.models.npu.glm54_a:"
-            "AFDGlm54TextOnlyConditionalGeneration"
+        **(
+            {
+                "AFDGlmLoopForCausalLM": (
+                    "afd_plugin.model_executor.models.npu.glm54_a:"
+                    "AFDGlm54ForCausalLM"
+                ),
+                "AFDGlm54SyncFFN": (
+                    "afd_plugin.model_executor.models.npu.glm54:"
+                    "AFDGlm54SyncFFN"
+                ),
+                "AFDGlm54TextOnlyConditionalGeneration": (
+                    "afd_plugin.model_executor.models.npu.glm54_a:"
+                    "AFDGlm54TextOnlyConditionalGeneration"
+                ),
+            }
+            if registration.device == "npu"
+            else {}
         ),
         "AFDDeepseekV4ForCausalLM": (
             "afd_plugin.model_executor.models.npu.deepseek_v4:AFDDeepseekV4ForCausalLM"

@@ -21,6 +21,8 @@ from afd_plugin.compat.patches.npu.glm54_config import (
     normalize_glm54_model_config,
     register_glm54_model_configs,
     select_glm54_architecture,
+    validate_glm54_afd_common_config,
+    validate_glm54_afd_effective_config,
 )
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
@@ -496,11 +498,13 @@ def _vllm_config(
     speculative_config=None,
     hisparse_config=None,
     separate_text_config: bool = False,
+    multimodal_config=None,
 ):
     model_config = _model_config(
         architecture,
         separate_text_config=separate_text_config,
     )
+    model_config.multimodal_config = multimodal_config
     additional_config = {"afd": {"role": role, "connector": connector}} if afd else {}
     return SimpleNamespace(
         model_config=model_config,
@@ -566,7 +570,7 @@ def test_config_lifecycle_selects_attention_alias_and_validates(monkeypatch):
     assert vllm_config.model_config.hf_config.architectures == [
         GLM54_AFD_CAUSAL_LM_ARCHITECTURE
     ]
-    assert has_afd_model_registration(vllm_config.model_config)
+    assert has_afd_model_registration(vllm_config.model_config, device_type="npu")
     assert calls == [
         ("model", [GLM54_CAUSAL_LM_ARCHITECTURE]),
         ("config", GLM54_AFD_CAUSAL_LM_ARCHITECTURE),
@@ -585,11 +589,26 @@ def test_config_lifecycle_selects_text_only_conditional_alias(monkeypatch):
     assert vllm_config.model_config.hf_config.architectures == [
         GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE
     ]
-    assert has_afd_model_registration(vllm_config.model_config)
+    assert has_afd_model_registration(vllm_config.model_config, device_type="npu")
     assert calls == [
         ("model", [GLM54_CONDITIONAL_GENERATION_ARCHITECTURE]),
         ("config", GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE),
     ]
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_afd_glm_roles_clear_multimodal_inputs(monkeypatch, role):
+    _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        role=role,
+        separate_text_config=True,
+        multimodal_config=object(),
+    )
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert vllm_config.model_config.multimodal_config is None
 
 
 @pytest.mark.parametrize(
@@ -601,9 +620,8 @@ def test_config_lifecycle_selects_text_only_conditional_alias(monkeypatch):
     ids=["pp", "dbo"],
 )
 def test_ffn_lifecycle_rejects_common_unsupported_configurations(
-    monkeypatch, pipeline_parallel_size, enable_dbo, message
+    pipeline_parallel_size, enable_dbo, message
 ):
-    _install_fake_native(monkeypatch)
     vllm_config = _vllm_config(
         GLM54_CAUSAL_LM_ARCHITECTURE,
         role="ffn",
@@ -612,7 +630,44 @@ def test_ffn_lifecycle_rejects_common_unsupported_configurations(
     )
 
     with pytest.raises(ValueError, match=message):
-        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+        validate_glm54_afd_effective_config(vllm_config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_npu_admission_rejects_effective_sequence_parallel(monkeypatch, role):
+    _install_fake_native(monkeypatch)
+    vllm_config = npu_vllm_config(role=role)
+    hf_config = vllm_config.model_config.hf_config
+    hf_config.architectures = [GLM54_AFD_CAUSAL_LM_ARCHITECTURE]
+    vllm_config.model_config.hf_text_config = hf_config
+    vllm_config.parallel_config.use_sequence_parallel_moe = True
+
+    with pytest.raises(ValueError, match="sequence-parallel MoE"):
+        validate_npu_model_runner_v2_config(
+            vllm_config,
+            expected_role=role,
+            device_type="npu",
+        )
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_npu_admission_rejects_effective_unsupported_quantization(
+    monkeypatch,
+    role,
+):
+    _install_fake_native(monkeypatch)
+    vllm_config = npu_vllm_config(role=role)
+    hf_config = vllm_config.model_config.hf_config
+    hf_config.architectures = [GLM54_AFD_CAUSAL_LM_ARCHITECTURE]
+    vllm_config.model_config.hf_text_config = hf_config
+    vllm_config.quant_config = SimpleNamespace(get_name=lambda: "unsupported")
+
+    with pytest.raises(ValueError, match="FP8/MXFP8 or Ascend"):
+        validate_npu_model_runner_v2_config(
+            vllm_config,
+            expected_role=role,
+            device_type="npu",
+        )
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
@@ -671,7 +726,7 @@ def test_ffn_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
     assert vllm_config.model_config.hf_config.architectures == [
         GLM54_SYNC_FFN_ARCHITECTURE
     ]
-    assert has_afd_model_registration(vllm_config.model_config)
+    assert has_afd_model_registration(vllm_config.model_config, device_type="npu")
     validate_npu_model_runner_v2_config(
         vllm_config,
         expected_role="ffn",
@@ -701,7 +756,7 @@ def test_unregistered_glm_aliases_are_not_admitted(architecture):
         hf_config=SimpleNamespace(architectures=[architecture])
     )
 
-    assert not has_afd_model_registration(model_config)
+    assert not has_afd_model_registration(model_config, device_type="npu")
 
 
 def test_registered_text_only_conditional_alias_is_admitted():
@@ -711,7 +766,7 @@ def test_registered_text_only_conditional_alias_is_admitted():
         )
     )
 
-    assert has_afd_model_registration(model_config)
+    assert has_afd_model_registration(model_config, device_type="npu")
 
     from afd_plugin import _GLM54_MODEL_REGISTRATIONS
 
@@ -725,7 +780,26 @@ def test_registered_attention_alias_is_admitted():
         hf_config=SimpleNamespace(architectures=[GLM54_AFD_CAUSAL_LM_ARCHITECTURE])
     )
 
-    assert has_afd_model_registration(model_config)
+    assert has_afd_model_registration(model_config, device_type="npu")
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
+    ],
+)
+def test_glm54_aliases_are_rejected_on_cuda(architecture):
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture])
+    )
+
+    assert has_afd_model_registration(model_config, device_type="npu")
+    assert not has_afd_model_registration(model_config, device_type="cuda")
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        get_afd_model_config(model_config, device_type="cuda")
 
 
 def test_attention_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
@@ -741,7 +815,7 @@ def test_attention_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
     assert vllm_config.model_config.hf_config.architectures == [
         GLM54_AFD_CAUSAL_LM_ARCHITECTURE
     ]
-    assert has_afd_model_registration(vllm_config.model_config)
+    assert has_afd_model_registration(vllm_config.model_config, device_type="npu")
     validate_npu_model_runner_v2_config(
         vllm_config,
         expected_role="attention",
@@ -755,25 +829,58 @@ def test_attention_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
-@pytest.mark.parametrize(
-    ("moe_layer_freq", "sequence_parallel_moe", "message"),
-    [
-        (2, False, "moe_layer_freq=1"),
-        (1, True, "sequence-parallel MoE"),
-    ],
-    ids=["frequency", "sequence-parallel"],
-)
-def test_afd_glm_rejects_unsupported_common_topologies(
+def test_afd_glm_rejects_unsupported_moe_frequency(monkeypatch, role):
+    _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, role=role)
+    vllm_config.model_config.hf_config.moe_layer_freq = 2
+
+    with pytest.raises(ValueError, match="moe_layer_freq=1"):
+        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_config_lifecycle_defers_sequence_parallel_until_effective_config(
     monkeypatch,
     role,
-    moe_layer_freq,
-    sequence_parallel_moe,
-    message,
 ):
     _install_fake_native(monkeypatch)
     vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, role=role)
-    vllm_config.model_config.hf_config.moe_layer_freq = moe_layer_freq
-    vllm_config.parallel_config.use_sequence_parallel_moe = sequence_parallel_moe
+    vllm_config.parallel_config.use_sequence_parallel_moe = True
 
-    with pytest.raises(ValueError, match=message):
-        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    with pytest.raises(ValueError, match="sequence-parallel MoE"):
+        validate_glm54_afd_common_config(vllm_config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_config_lifecycle_admits_after_platform_disables_sequence_parallel(
+    monkeypatch,
+    role,
+):
+    _install_fake_native(monkeypatch)
+    vllm_config = npu_vllm_config(role=role)
+    hf_config = vllm_config.model_config.hf_config
+    hf_config.architectures = [GLM54_CAUSAL_LM_ARCHITECTURE]
+    vllm_config.model_config.hf_text_config = hf_config
+    vllm_config.quant_config = None
+    vllm_config.parallel_config.use_sequence_parallel_moe = True
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+    vllm_config.parallel_config.use_sequence_parallel_moe = False
+    validate_npu_model_runner_v2_config(
+        vllm_config,
+        expected_role=role,
+        device_type="npu",
+    )
+
+
+def test_config_lifecycle_defers_quantization_until_effective_config(monkeypatch):
+    _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, role="ffn")
+    vllm_config.quant_config = SimpleNamespace(get_name=lambda: "unsupported")
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    with pytest.raises(ValueError, match="FP8/MXFP8 or Ascend"):
+        validate_glm54_afd_effective_config(vllm_config, role="ffn")

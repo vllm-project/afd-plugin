@@ -362,7 +362,10 @@ def test_close_releases_only_after_all_ranks_acknowledge(closing_connector):
 def test_mega_eager_dbo_admits_attention_topology(monkeypatch, dp_size, tp_size):
     model_utils = ModuleType("afd_plugin.model_executor.models.model_utils")
     monkeypatch.setattr(
-        model_utils, "has_afd_model_registration", lambda config: True, raising=False
+        model_utils,
+        "has_afd_model_registration",
+        lambda config, **kwargs: True,
+        raising=False,
     )
     monkeypatch.setitem(sys.modules, model_utils.__name__, model_utils)
     config = npu_async_cam_target_graph_config(

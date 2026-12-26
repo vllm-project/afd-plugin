@@ -77,7 +77,7 @@ class AFDNPUFFNModelRunner:
                 rank, int(device.index), vllm_config, afd_config
             )
         self.connector = connector
-        self.num_layers = int(self.model_config.hf_config.num_hidden_layers)
+        self.num_layers = int(self.model_config.hf_text_config.num_hidden_layers)
         self.use_aclgraph = _use_npu_aclgraph(vllm_config)
         self._acl_graphs: dict[tuple, dict[str, Any]] = {}
         self.graph_pool = (
@@ -513,7 +513,7 @@ def _ffn_layer_indices(runner: AFDNPUFFNModelRunner) -> range | list[int]:
     num_layers = max(int(runner.num_layers or 0), 1)
     if not runner.afd_config.compute_gate_on_attention:
         return range(num_layers)
-    hf_config = runner.model_config.hf_config
+    hf_config = runner.model_config.hf_text_config
     return [
         layer_idx
         for layer_idx in range(num_layers)

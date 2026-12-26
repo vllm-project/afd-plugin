@@ -11,6 +11,7 @@ through the ``Glm54LayoutView`` contract.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
@@ -291,8 +292,10 @@ def map_glm54_checkpoint_weight(
     the native 0.34 loader layout.
     """
 
-    if name.startswith("model.language_model."):
-        name = "model." + name.removeprefix("model.language_model.")
+    for prefix in _LAYER_PREFIXES:
+        if name.startswith(prefix):
+            name = "model." + name.removeprefix(prefix)
+            break
     name = name.replace(
         ".self_attn.indexers_proj.",
         ".self_attn.indexer.weights_proj.",
@@ -383,6 +386,61 @@ def filter_glm54_role_weights(
     )
 
 
+def _flatten_glm54_runtime_quant_name(name: str) -> str:
+    for prefix in (
+        "language_model.model.",
+        "model.language_model.",
+    ):
+        if name.startswith(prefix):
+            return "model." + name.removeprefix(prefix)
+    if name.startswith("language_model."):
+        return name.removeprefix("language_model.")
+    return name
+
+
+def flatten_glm54_runtime_quant_config(
+    quant_config: QuantizationConfig | None,
+) -> QuantizationConfig | None:
+    """Copy a quant config whose exclusions target the flat A/F model prefixes.
+
+    The native conditional wrapper normalizes exclusions under
+    ``language_model.model.*`` for the nested checkpoint.  AFD constructs
+    the A and F models with top-level ``model.*`` / ``lm_head`` modules, so
+    each role needs a private copy with the same exclusions projected onto
+    that flat namespace.
+    """
+    if quant_config is None:
+        return None
+    flattened = copy(quant_config)
+    for attribute in (
+        "exclude_modules",
+        "ignored_layers",
+        "modules_to_not_convert",
+        "ignore",
+    ):
+        value = getattr(quant_config, attribute, None)
+        if isinstance(value, (list, tuple)):
+            setattr(
+                flattened,
+                attribute,
+                type(value)(
+                    _flatten_glm54_runtime_quant_name(name) for name in value
+                ),
+            )
+    for attribute in ("quant_description", "quantized_layers"):
+        value = getattr(quant_config, attribute, None)
+        if isinstance(value, dict):
+            setattr(
+                flattened,
+                attribute,
+                {
+                    _flatten_glm54_runtime_quant_name(name): description
+                    for name, description in value.items()
+                },
+            )
+    return flattened
+
+
 __all__ = [
     "Glm54ExecutionPlan",
     "Glm54FfnCall",
@@ -390,6 +448,7 @@ __all__ = [
     "Glm54LayoutView",
     "build_glm54_execution_plan",
     "filter_glm54_role_weights",
+    "flatten_glm54_runtime_quant_config",
     "glm54_checkpoint_weight_roles",
     "map_glm54_checkpoint_weight",
 ]

@@ -93,6 +93,7 @@ def test_shell_rejects_dense_or_unknown_logical_slots():
 class _BuiltMoE(Protocol):
     prefix: str
     apply_routed_scale_to_output: bool
+    quant_config: object
 
 
 def _fake_native(built: list[_BuiltMoE]) -> SimpleNamespace:
@@ -116,6 +117,7 @@ def _fake_native(built: list[_BuiltMoE]) -> SimpleNamespace:
             super().__init__()
             self.prefix = prefix
             self.apply_routed_scale_to_output = apply_routed_scale_to_output
+            self.quant_config = quant_config
             built.append(self)
 
         def forward(self, hidden_states):
@@ -175,6 +177,48 @@ def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
     assert len(model.get_ffn_execution_plan()) == 103
     hidden = torch.tensor([[1.0]])
     assert model.compute_ffn_output(hidden, layer_idx=54) is hidden
+
+
+def test_sync_ffn_rejects_quantization_only_after_effective_resolution(monkeypatch):
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native([]))
+    config = _sync_ffn_config()
+    config.quant_config = SimpleNamespace(get_name=lambda: "unsupported")
+
+    with pytest.raises(ValueError, match="FP8/MXFP8 or Ascend"):
+        AFDGlm54SyncFFN(vllm_config=config)
+
+
+def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch):
+    built: list[_BuiltMoE] = []
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
+    config = _sync_ffn_config()
+    quant_config = SimpleNamespace(
+        get_name=lambda: "modelopt_mxfp8",
+        exclude_modules=[
+            "language_model.model.layers.3.mlp.experts.0.w2_weight",
+            "language_model.model.layers.104.self_attn.kv_b_proj",
+            "language_model.lm_head.weight",
+        ],
+    )
+    config.quant_config = quant_config
+
+    AFDGlm54SyncFFN(vllm_config=config)
+
+    assert all(
+        module.quant_config.exclude_modules
+        == [
+            "model.layers.3.mlp.experts.0.w2_weight",
+            "model.layers.104.self_attn.kv_b_proj",
+            "lm_head.weight",
+        ]
+        for module in built
+    )
+    assert config.quant_config is quant_config
+    assert quant_config.exclude_modules == [
+        "language_model.model.layers.3.mlp.experts.0.w2_weight",
+        "language_model.model.layers.104.self_attn.kv_b_proj",
+        "language_model.lm_head.weight",
+    ]
 
 
 @pytest.mark.parametrize(

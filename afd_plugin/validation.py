@@ -275,7 +275,10 @@ def validate_gpu_model_runner_v2_config(
         has_afd_model_registration,
     )
 
-    if not has_afd_model_registration(vllm_config.model_config):
+    if not has_afd_model_registration(
+        vllm_config.model_config,
+        device_type=device_type,
+    ):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
 
     return validate_cuda_graph_mode(vllm_config, role=expected_role)
@@ -387,8 +390,27 @@ def validate_npu_model_runner_v2_config(
         has_afd_model_registration,
     )
 
-    if not has_afd_model_registration(vllm_config.model_config):
+    if not has_afd_model_registration(
+        vllm_config.model_config,
+        device_type=device_type,
+    ):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
+
+    from afd_plugin.compat.patches.npu.glm54_config import (
+        is_glm54_afd_architecture,
+        validate_glm54_afd_common_config,
+        validate_glm54_afd_effective_config,
+    )
+
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", ())
+    if any(is_glm54_afd_architecture(architecture) for architecture in architectures):
+        validate_glm54_afd_common_config(vllm_config)
+        validate_glm54_afd_effective_config(
+            vllm_config,
+            role=afd_config.role,
+        )
 
 
 def normalize_qualname(value: str) -> str:

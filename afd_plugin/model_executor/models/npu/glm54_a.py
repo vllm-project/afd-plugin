@@ -10,6 +10,7 @@ the MoE allocation with one parameter-free remote proxy per logical slot.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from copy import copy
 
 import torch
 from torch import nn
@@ -29,6 +30,7 @@ from afd_plugin.model_executor.models.model_utils import (
 from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
     filter_glm54_role_weights,
+    flatten_glm54_runtime_quant_config,
     map_glm54_checkpoint_weight,
 )
 
@@ -358,8 +360,12 @@ class AFDGlm54TextOnlyConditionalGeneration(AFDGlm54ForCausalLM):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         text_config = vllm_config.model_config.hf_text_config
+        text_vllm_config = copy(vllm_config.with_hf_config(text_config))
+        text_vllm_config.quant_config = flatten_glm54_runtime_quant_config(
+            text_vllm_config.quant_config
+        )
         super().__init__(
-            vllm_config=vllm_config.with_hf_config(text_config),
+            vllm_config=text_vllm_config,
             prefix=prefix,
         )
 

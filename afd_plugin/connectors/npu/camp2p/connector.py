@@ -579,7 +579,7 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         extra_info = cast(CAMP2PExtraInfo, self.extra_info)
         self.aiv_num = extra_info.aiv_num_for_role(afd_config.role)
         self.hccl_buffer_size_mb = extra_info.hccl_buffer_size
-        hf_config = vllm_config.model_config.hf_config
+        hf_config = vllm_config.model_config.hf_text_config
         self.hidden_size = hf_config.hidden_size
         self.num_experts_per_tok = hf_config.num_experts_per_tok
         self.max_num_batched_tokens = int(

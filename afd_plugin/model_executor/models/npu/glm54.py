@@ -11,6 +11,7 @@ synchronous FFN runner.  It performs no device execution.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from copy import copy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from torch import nn
 
 from afd_plugin.compat.patches.npu.glm54_config import (
     validate_glm54_afd_common_config,
+    validate_glm54_afd_ffn_effective_config,
 )
 from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
@@ -27,6 +29,7 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     Glm54FfnModule,
     build_glm54_execution_plan,
     filter_glm54_role_weights,
+    flatten_glm54_runtime_quant_config,
     map_glm54_checkpoint_weight,
 )
 
@@ -146,7 +149,12 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
                 "use the Mega F model for async Mega"
             )
         validate_glm54_afd_common_config(vllm_config)
+        validate_glm54_afd_ffn_effective_config(vllm_config)
         del prefix  # The F-only shell is a top-level model with canonical names.
+        role_vllm_config = copy(vllm_config)
+        role_vllm_config.quant_config = flatten_glm54_runtime_quant_config(
+            vllm_config.quant_config
+        )
         text_config = vllm_config.model_config.hf_text_config
         native = _load_glm54_native()
         layout = native.layout.Glm54Layout.from_config(text_config)
@@ -158,8 +166,8 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
             return native.deepseek_v2.DeepseekV2MoE(
                 config=text_config,
-                parallel_config=vllm_config.parallel_config,
-                quant_config=vllm_config.quant_config,
+                parallel_config=role_vllm_config.parallel_config,
+                quant_config=role_vllm_config.quant_config,
                 prefix=descriptor.module_prefix,
                 # 0.34 DeepseekV2MoE applies the routed factor in its output
                 # exactly as the native decoder does.
@@ -169,9 +177,9 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
             )
 
         super().__init__(plan=plan, build_moe=build_moe)
-        self.vllm_config = vllm_config
+        self.vllm_config = role_vllm_config
         self.config = text_config
-        self.quant_config = vllm_config.quant_config
+        self.quant_config = role_vllm_config.quant_config
         self.afd_config = afd_config
         self.use_mha = text_config.model_type == "deepseek" or all(
             (
