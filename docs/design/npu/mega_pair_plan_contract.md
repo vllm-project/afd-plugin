@@ -51,7 +51,8 @@ The test-only 22-value form appends five signed integer values:
 | 21 | Second source sequence, or 0 when unused |
 
 DP values are DP indices, not Attention rank offsets. A DP comprises the
-existing contiguous TP members; its width remains configuration index 11.
+existing contiguous Attention TP × PCP members; its width is the
+connector-negotiated `attn_ranks_per_dp` and remains configuration index 11.
 Adding a second source does not change that width. Sources must use distinct
 DP indices. Each active sequence is in `[1, SPLIT_SEQUENCE_MAX]`; different
 sources may use different sequences. A source DP `d` starts at rank
