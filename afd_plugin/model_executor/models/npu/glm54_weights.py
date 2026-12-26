@@ -283,6 +283,39 @@ def build_glm54_execution_plan(
     )
 
 
+def map_glm54_checkpoint_weight(
+    name: str,
+    tensor: _Weight,
+    quant_config: object | None,
+) -> tuple[str, _Weight]:
+    """Map one checkpoint tensor to the 0.34 GLM loader names.
+
+    The 0.34-era GLM snapshot does not carry the newer
+    ``map_glm54_checkpoint_weight`` helper.  Keep the same name, scale and
+    dtype normalization in the AFD compatibility layer so A/F role filters see
+    the native 0.34 loader layout.
+    """
+
+    if name.startswith("model.language_model."):
+        name = "model." + name.removeprefix("model.language_model.")
+    name = name.replace(
+        ".self_attn.indexers_proj.",
+        ".self_attn.indexer.weights_proj.",
+    )
+    if (
+        name.endswith(".weight_scale_inv")
+        and quant_config is not None
+        and quant_config.get_name() in ("mxfp8", "modelopt_mxfp8")
+    ):
+        name = name.removesuffix("_inv")
+        import torch
+
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is not None and tensor.dtype == e8m0:
+            tensor = tensor.view(torch.uint8)
+    return name, tensor
+
+
 def _normalize_checkpoint_prefix(name: str) -> str:
     for prefix in _LAYER_PREFIXES:
         if name.startswith(prefix):
@@ -363,4 +396,5 @@ __all__ = [
     "build_glm54_execution_plan",
     "filter_glm54_role_weights",
     "glm54_checkpoint_weight_roles",
+    "map_glm54_checkpoint_weight",
 ]
