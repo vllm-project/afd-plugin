@@ -374,6 +374,8 @@ Check Attention at `/health` on its API port and send requests to its
 process groups, API and rendezvous ports and `npu-smi info` before reuse.
 Report any forced worker exit separately from resource cleanup.
 
+For a MiniMax-M3.1-Flash TP1 4A4F launch example, see the
+[MiniMax CAMP2P recipe](../../recipe/npu/CAMP2pAFDConnector/minimax_m3_flash/README.md).
 For model-specific launch and validation cases, see the
 [E2E guide](../../tests/e2e/README.md).
 
