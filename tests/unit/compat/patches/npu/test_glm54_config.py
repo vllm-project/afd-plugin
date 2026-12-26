@@ -10,13 +10,13 @@ import pytest
 
 from afd_plugin.compat.patches.npu import glm54_config
 from afd_plugin.compat.patches.npu.glm54_config import (
-    AFDGlm54ModelConfig,
     GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
     GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
     GLM54_CAUSAL_LM_ARCHITECTURE,
     GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
     GLM54_MEGA_FFN_ARCHITECTURE,
     GLM54_SYNC_FFN_ARCHITECTURE,
+    AFDGlm54ModelConfig,
     native_glm54_architecture,
     normalize_glm54_model_config,
     register_glm54_model_configs,
@@ -355,12 +355,8 @@ def test_repeated_normalization_restores_native_identity(
     assert first.hf_config.index_topk_pattern == "FS"
     if separate_text:
         assert second.hf_text_config is not second.hf_config
-        assert second.hf_text_config.architectures == [
-            GLM54_CAUSAL_LM_ARCHITECTURE
-        ]
-        assert original.hf_text_config.architectures == [
-            GLM54_CAUSAL_LM_ARCHITECTURE
-        ]
+        assert second.hf_text_config.architectures == [GLM54_CAUSAL_LM_ARCHITECTURE]
+        assert original.hf_text_config.architectures == [GLM54_CAUSAL_LM_ARCHITECTURE]
 
 
 def test_already_aliased_attention_restores_native_identity_without_marker():
@@ -505,9 +501,7 @@ def _vllm_config(
         architecture,
         separate_text_config=separate_text_config,
     )
-    additional_config = (
-        {"afd": {"role": role, "connector": connector}} if afd else {}
-    )
+    additional_config = {"afd": {"role": role, "connector": connector}} if afd else {}
     return SimpleNamespace(
         model_config=model_config,
         additional_config=additional_config,
@@ -635,17 +629,12 @@ def test_common_lifecycle_rejects_stage1_excluded_modes(
     monkeypatch, role, mode, message
 ):
     _install_fake_native(monkeypatch)
-    kwargs = {}
-    if mode == "ubatching":
-        kwargs["use_ubatching"] = True
-    elif mode == "mtp":
-        kwargs["speculative_config"] = SimpleNamespace(method="mtp")
-    else:
-        kwargs["hisparse_config"] = object()
     vllm_config = _vllm_config(
         GLM54_CAUSAL_LM_ARCHITECTURE,
         role=role,
-        **kwargs,
+        use_ubatching=mode == "ubatching",
+        speculative_config=SimpleNamespace(method="mtp") if mode == "mtp" else None,
+        hisparse_config=object() if mode == "hisparse" else None,
     )
 
     with pytest.raises(ValueError, match=message):
@@ -653,7 +642,7 @@ def test_common_lifecycle_rejects_stage1_excluded_modes(
 
 
 def test_register_glm54_model_configs_installs_native_and_aliases():
-    model_config_map = {}
+    model_config_map: dict[str, type] = {}
 
     register_glm54_model_configs(model_config_map)
 
@@ -692,9 +681,7 @@ def test_ffn_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
         vllm_config.model_config,
         device_type="npu",
     )
-    assert selected.hf_config.architectures == [
-        GLM54_SYNC_FFN_ARCHITECTURE
-    ]
+    assert selected.hf_config.architectures == [GLM54_SYNC_FFN_ARCHITECTURE]
 
     from afd_plugin import _GLM54_MODEL_REGISTRATIONS
 
@@ -735,9 +722,7 @@ def test_registered_text_only_conditional_alias_is_admitted():
 
 def test_registered_attention_alias_is_admitted():
     model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            architectures=[GLM54_AFD_CAUSAL_LM_ARCHITECTURE]
-        )
+        hf_config=SimpleNamespace(architectures=[GLM54_AFD_CAUSAL_LM_ARCHITECTURE])
     )
 
     assert has_afd_model_registration(model_config)
@@ -766,9 +751,7 @@ def test_attention_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
         vllm_config.model_config,
         device_type="npu",
     )
-    assert selected.hf_config.architectures == [
-        GLM54_AFD_CAUSAL_LM_ARCHITECTURE
-    ]
+    assert selected.hf_config.architectures == [GLM54_AFD_CAUSAL_LM_ARCHITECTURE]
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
@@ -790,9 +773,7 @@ def test_afd_glm_rejects_unsupported_common_topologies(
     _install_fake_native(monkeypatch)
     vllm_config = _vllm_config(GLM54_CAUSAL_LM_ARCHITECTURE, role=role)
     vllm_config.model_config.hf_config.moe_layer_freq = moe_layer_freq
-    vllm_config.parallel_config.use_sequence_parallel_moe = (
-        sequence_parallel_moe
-    )
+    vllm_config.parallel_config.use_sequence_parallel_moe = sequence_parallel_moe
 
     with pytest.raises(ValueError, match=message):
         AFDGlm54ModelConfig.verify_and_update_config(vllm_config)

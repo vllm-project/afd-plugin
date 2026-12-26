@@ -206,15 +206,12 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
             for slot in range(layout.first_loop_end)
         }
         retained = {
-            anchors[slot]
-            for slot in range(layout.start, layout.first_loop_end)
+            anchors[slot] for slot in range(layout.start, layout.first_loop_end)
         }
         if -1 in retained:
-            raise ValueError(
-                "GLM-5.4 loop layers require a preceding full indexer"
-            )
-        sources = {}
-        buffers = {}
+            raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
+        sources: dict[int, AFDGlm54DecoderLayer] = {}
+        buffers: dict[int, torch.Tensor] = {}
         current_buffer = buffer
         attention_config = getattr(vllm_config, "attention_config", None)
         hisparse = getattr(attention_config, "hisparse_config", None) is not None
@@ -258,7 +255,7 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
             prefix=f"{prefix}.layers",
         )
         # A owns no local MoE/experts; the FFN role owns their parameters.
-        self.fused_shared_expert_layers = frozenset()
+        self.fused_shared_expert_layers: frozenset[int] = frozenset()
         self.norm = native_v2.RMSNorm(
             self.hidden_size,
             eps=self.config.rms_norm_eps,
@@ -300,6 +297,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
     """Attention-role GLM-5.4 causal LM for synchronous CAMP2P."""
 
     model_cls = AFDGlm54Model
+    model: AFDGlm54Model
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
