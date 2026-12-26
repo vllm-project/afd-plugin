@@ -47,7 +47,6 @@ validation_paths:
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
-  - "tests/e2e/models/deepseek_v41_flash/test_dspark_metrics.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -301,7 +300,7 @@ DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
 twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
 Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
 which reads `/metrics` before and after the task: every Attention engine must
-draft and accept tokens, and accept no more than it drafted. It sets no
+draft and accept tokens, and accept no more than it drafted. They set no
 acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
@@ -424,8 +423,8 @@ replay. Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
 also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
 pytest entry runs the native control once, and the AFD eager and graph cases
 compare their token logprobs with it, with V4.1's own limits. The DSpark case
-ends with a phase that reads vLLM's speculative-decoding counters: every
-Attention engine must have drafted tokens and kept a minimum share of them.
+wraps GSM8K in `SpeculativeTask` with a minimum acceptance: every Attention
+engine must accept at least 20% of its draft tokens.
 V4.1 has no Hash layers, so there is no Hash-input pairing. See the
 [commands](../../../tests/e2e/README.md#dsv41-flash-cuda-qualification).
 

@@ -51,7 +51,8 @@ DSV41_GPU_DSPARK_ARGS = (
     '{"method":"dspark"}',
     *DSV41_GPU_MOE_ARGS,
 )
-# Every Attention engine must keep at least this share of its draft tokens.
+# Every Attention engine must accept at least this share of its draft tokens: a
+# rank whose drafter missed its experts still drafts, but its drafts are rejected.
 # H100 runs of the DSpark recipe kept 46-47% on GSM8K and 5-6% on random tokens.
 DSV41_GPU_DSPARK_MIN_ACCEPTANCE = 0.2
 

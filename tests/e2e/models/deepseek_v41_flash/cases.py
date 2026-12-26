@@ -18,10 +18,10 @@ from tests.e2e.case import (
     Phase,
     Role,
 )
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.deepseek_v4_flash.config import DSV4_CONCURRENT_REQUESTS
 from tests.e2e.models.deepseek_v41_flash import config, gpu_config
-from tests.e2e.models.deepseek_v41_flash.dspark import DSparkAcceptanceTask
 from tests.e2e.models.deepseek_v41_flash.watch import WatchTask
 
 GPU_IDS = gpu_config.DSV41_GPU_SCENARIOS
@@ -98,23 +98,18 @@ def _gpu_case(case_id: str) -> Case:
         )
         for index in range(gpu_config.DSV41_GPU_CONCURRENT_ROUNDS)
     ]
+    gsm8k = Gsm8kTask(
+        Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
+    )
     phases.append(
         Phase(
             "gsm8k",
-            Gsm8kTask(
-                Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
-            ),
+            SpeculativeTask(gsm8k, ranks, gpu_config.DSV41_GPU_DSPARK_MIN_ACCEPTANCE)
+            if dspark
+            else gsm8k,
             checks,
         )
     )
-    if dspark:
-        # No requests of its own, so no execution checks.
-        phases.append(
-            Phase(
-                "dspark",
-                DSparkAcceptanceTask(ranks, gpu_config.DSV41_GPU_DSPARK_MIN_ACCEPTANCE),
-            )
-        )
     moe_args = gpu_config.DSV41_GPU_MOE_ARGS
     capture_size = (
         gpu_config.DSV41_GPU_DSPARK_CAPTURE_SIZE

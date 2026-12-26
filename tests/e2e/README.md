@@ -380,9 +380,10 @@ the FFN on the standalone FFN service, all with the MXFP4 experts on Marlin.
 Each case runs two rounds of 10 concurrent arithmetic requests, then GSM8K. As
 in the DSV4 DeepEP M2N suite, the AFD eager and graph cases compare every
 generated token's top-20 logprobs with the control's; the DSpark case instead
-requires every Attention engine to keep at least 20% of its draft tokens. To
-run one AFD case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`
-to a finished control run's output path; without it, the case is a debug run.
+requires every Attention engine to keep at least 20% of its GSM8K draft tokens.
+To run one AFD case from the module CLI, set
+`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to a finished control run's output path;
+without it, the case is a debug run.
 
 | Scenario | Shape | Devices |
 | --- | --- | ---: |

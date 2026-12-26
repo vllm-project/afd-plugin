@@ -17,7 +17,7 @@ from tests.e2e.models.glm_5_3 import cases as glm_cases
 
 
 def _metrics(drafted, accepted) -> str:
-    """vLLM's /metrics text; a position in each list is an engine."""
+    """vLLM's /metrics text; a position in each list, or a dict key, is an engine."""
     return "\n".join(
         [f"# TYPE {DRAFTED_TOKENS_METRIC} counter"]
         + [
@@ -28,7 +28,9 @@ def _metrics(drafted, accepted) -> str:
                 ("vllm:spec_decode_num_accepted_tokens_per_pos_total", (999.0, 999.0)),
                 (ACCEPTED_TOKENS_METRIC, accepted),
             )
-            for engine, value in enumerate(values)
+            for engine, value in (
+                values.items() if isinstance(values, dict) else enumerate(values)
+            )
         ]
     )
 
@@ -41,10 +43,12 @@ class _Task:
         return {"accuracy": 0.9}
 
 
-def _run(monkeypatch, tmp_path, before, after):
+def _run(monkeypatch, tmp_path, before, after, minimum_acceptance=0.0):
     snapshots = iter((before, after))
     monkeypatch.setattr(speculative, "read_metrics", lambda url: next(snapshots))
-    task, reasons = SpeculativeTask(_Task(), engines=2).resolve({})
+    task, reasons = SpeculativeTask(
+        _Task(), engines=2, minimum_acceptance=minimum_acceptance
+    ).resolve({})
     assert reasons == ("inner reason",)
     return task.execute(
         base_url="http://host", model_name="m", checkpoint="c", output_path=tmp_path
@@ -76,6 +80,7 @@ def test_counters_are_measured_over_the_task(monkeypatch, tmp_path):
         ((90.0, 90.0), (60.0, 81.0), "0 < accepted <= drafted"),
         ((90.0, 90.0), (60.0,), "must cover 2 engines"),
         ((), (60.0, 60.0), "must cover 2 engines"),
+        ({0: 90.0, 2: 90.0}, {0: 60.0, 2: 60.0}, "must cover 2 engines"),
         ((90.0, 90.0), (60.0, "NaN"), "not finite"),
         (("+Inf", 90.0), (60.0, 60.0), "not finite"),
     ],
@@ -85,6 +90,7 @@ def test_counters_are_measured_over_the_task(monkeypatch, tmp_path):
         "accepted-above-drafted",
         "missing-engine",
         "missing-counter",
+        "other-engine-in-both-counters",
         "nan",
         "inf",
     ],
@@ -98,6 +104,15 @@ def test_a_task_without_live_speculation_fails(
         _run(monkeypatch, tmp_path, before, _metrics(drafted, accepted))
     # The raw counters remain for diagnosis.
     assert json.loads((tmp_path / "speculative.json").read_text())["before"]
+
+
+def test_every_engine_must_reach_the_minimum_acceptance(monkeypatch, tmp_path):
+    """Why: a broken drafter still gets a few of its drafts accepted."""
+    before = _metrics((0.0, 0.0), (0.0, 0.0))
+    after = _metrics((50.0, 50.0), (30.0, 9.0))
+    _run(monkeypatch, tmp_path, before, after, minimum_acceptance=0.1)
+    with pytest.raises(RuntimeError, match="accepted less than 20%"):
+        _run(monkeypatch, tmp_path, before, after, minimum_acceptance=0.2)
 
 
 @pytest.mark.parametrize("case_id", glm_cases.SCENARIOS)
