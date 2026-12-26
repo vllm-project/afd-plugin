@@ -280,7 +280,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                     for part, idx in zip(packed, restore, strict=True)
                 ]
             )
-        return ubatch_utils.UBatchState(packed, contexts)
+        prepared = ubatch_utils.UBatchState(packed, contexts)
+        self._prepared_state = prepared
+        return prepared
 
     def begin_capturable_run(
         self, model, model_inputs, ubatch_state, for_capture=False
@@ -308,9 +310,15 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         # Upstream abort invokes the pending finish. Cancel parked stages before
         # releasing them. An already running pair drains before device teardown.
         if self._stages_cpu is None:
-            super().abort_pending_run()
+            self._pending_finish = None
             return
-        self._stages_cpu.stop(super().abort_pending_run)
+        if self._pending_finish is None:
+            return
+        self._stages_cpu.abort(super().abort_pending_run)
+
+    def shutdown(self) -> None:
+        if self._stages_cpu is not None:
+            self._stages_cpu.stop(super().abort_pending_run)
 
     # vLLM 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py::begin_capturable_run.
     # Keep the eager Attention stage threads across steps to reuse host tiling. Keep
@@ -323,6 +331,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             )
         if not self._uses_dbo:
             def finish():
+                if self._pending_finish is not finish:
+                    raise RuntimeError("DBO step is not pending")
+                self._pending_finish = None
                 try:
                     outputs = []
                     for part, ctx in zip(
@@ -337,6 +348,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 finally:
                     self._pending_finish = None
 
+            self._pending_finish = finish
             return finish
         slices = ubatch_state.slices
         contexts = ubatch_utils.make_ubatch_contexts(

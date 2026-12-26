@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -26,12 +24,26 @@ class ExecutionBackend(str, Enum):
     GRAPH = "graph"
 
 
+# Native vLLM graph modes that map to the internal GRAPH backend.
+_GRAPH_BACKEND_MODES = frozenset(
+    {"FULL", "FULL_DECODE_ONLY", "PIECEWISE", "FULL_AND_PIECEWISE"}
+)
+
+
 @dataclass(frozen=True)
 class ExecutionPlan:
     batch_partition: BatchPartition = BatchPartition.WHOLE_BATCH
     scheduling_policy: SchedulingPolicy = SchedulingPolicy.SERIAL
     execution_backend: ExecutionBackend = ExecutionBackend.EAGER
     num_ubatches: int = 1
+
+    def __post_init__(self) -> None:
+        # Strict positive-int validation: reject bool, float, str, and <= 0.
+        if type(self.num_ubatches) is not int or self.num_ubatches < 1:
+            raise ValueError(
+                "num_ubatches must be a positive integer, got "
+                f"{self.num_ubatches!r} ({type(self.num_ubatches).__name__})"
+            )
 
     @property
     def uses_microbatch(self) -> bool:
@@ -61,70 +73,51 @@ class ExecutionPlan:
             if self.scheduling_policy is SchedulingPolicy.DBO and self.num_ubatches != 2:
                 raise ValueError("dbo scheduling requires num_ubatches == 2")
 
-    @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> ExecutionPlan:
-        if not isinstance(raw, Mapping):
-            raise TypeError(
-                f"execution_plan must be a mapping, got {type(raw).__name__}"
-            )
-        allowed = {"batch_partition", "scheduling_policy", "execution_backend", "num_ubatches"}
-        unknown = set(raw) - allowed
-        if unknown:
-            raise ValueError(f"unknown execution_plan keys: {sorted(unknown)!r}")
 
-        batch_partition = BatchPartition(raw.get("batch_partition", "whole_batch"))
-        scheduling_policy = SchedulingPolicy(raw.get("scheduling_policy", "serial"))
-        execution_backend = ExecutionBackend(raw.get("execution_backend", "eager"))
-        num_ubatches = raw.get("num_ubatches")
-        if num_ubatches is None:
-            num_ubatches = 2 if batch_partition is BatchPartition.MICROBATCH else 1
-        else:
-            num_ubatches = int(num_ubatches)
-
-        plan = cls(
-            batch_partition=batch_partition,
-            scheduling_policy=scheduling_policy,
-            execution_backend=execution_backend,
-            num_ubatches=num_ubatches,
-        )
-        plan.validate()
-        return plan
-
-    def to_mapping(self) -> dict[str, Any]:
-        return {
-            "batch_partition": self.batch_partition.value,
-            "scheduling_policy": self.scheduling_policy.value,
-            "execution_backend": self.execution_backend.value,
-            "num_ubatches": self.num_ubatches,
-        }
+def _native_graph_mode(vllm_config: Any) -> str | None:
+    """Return the native cudagraph mode name, or None when unavailable."""
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    mode = getattr(compilation_config, "cudagraph_mode", None)
+    if mode is None:
+        return None
+    name = getattr(mode, "name", None)
+    if isinstance(name, str):
+        return name
+    text = str(mode)
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text or None
 
 
-def resolve_execution_plan(vllm_config: Any, afd_config: Any | None = None) -> ExecutionPlan:
-    if afd_config is None:
-        from afd_plugin.config import parse_optional_afd_config
+def resolve_execution_plan(vllm_config: Any) -> ExecutionPlan:
+    """Resolve the internal execution plan from native vLLM config only.
 
-        afd_config = parse_optional_afd_config(vllm_config, validate=False)
-
-    if afd_config is not None and afd_config.execution_plan is not None:
-        return ExecutionPlan.from_mapping(afd_config.execution_plan)
-
+    There is no ``afd_config`` override: the public ``execution_plan`` config
+    entry has been removed. Native flags are the single source of truth.
+    """
     parallel = vllm_config.parallel_config
     enable_dbo = bool(getattr(parallel, "enable_dbo", False))
-    ubatch_size = int(getattr(parallel, "ubatch_size", 0) or 0)
-    use_ubatching = bool(
-        getattr(parallel, "use_ubatching", enable_dbo or ubatch_size > 1)
-    )
-    num_ubatches = int(
-        getattr(parallel, "num_ubatches", 2 if enable_dbo else max(1, ubatch_size))
-    )
+    ubatch_size = getattr(parallel, "ubatch_size", 0)
+    if ubatch_size is None:
+        ubatch_size = 0
+    ubatch_size = int(ubatch_size)
+
+    # V4.1 supports only whole-batch (0/1) or two-way microbatch (2).
+    if ubatch_size not in (0, 1, 2):
+        raise ValueError(
+            "V4.1 AFD supports ubatch_size in {0, 1, 2}; got "
+            f"{ubatch_size!r}. Use --ubatch-size 2 for serial microbatch or "
+            "--enable-dbo for DBO."
+        )
 
     if enable_dbo:
         partition = BatchPartition.MICROBATCH
         policy = SchedulingPolicy.DBO
         num_ubatches = 2
-    elif use_ubatching and num_ubatches > 1:
+    elif ubatch_size == 2:
         partition = BatchPartition.MICROBATCH
         policy = SchedulingPolicy.SERIAL
+        num_ubatches = 2
     else:
         partition = BatchPartition.WHOLE_BATCH
         policy = SchedulingPolicy.SERIAL
@@ -133,8 +126,11 @@ def resolve_execution_plan(vllm_config: Any, afd_config: Any | None = None) -> E
     enforce_eager = bool(
         getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True)
     )
-    graph_env = os.getenv("AFD_V41_DECODE_GRAPH") == "1" or os.getenv("AFD_V41_DBO_GRAPH") == "1"
-    backend = ExecutionBackend.GRAPH if (not enforce_eager or graph_env) else ExecutionBackend.EAGER
+    graph_mode = _native_graph_mode(vllm_config)
+    if not enforce_eager and graph_mode in _GRAPH_BACKEND_MODES:
+        backend = ExecutionBackend.GRAPH
+    else:
+        backend = ExecutionBackend.EAGER
 
     plan = ExecutionPlan(
         batch_partition=partition,

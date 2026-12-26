@@ -623,13 +623,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                     if self.extra_info.window_count is not None:
                         count = self.extra_info.window_count
                     else:
-                        afd_cfg = getattr(self, "afd_config", None)
-                        plan = resolve_execution_plan(self.vllm_config, afd_cfg)
-                        if (
-                            afd_cfg is not None
-                            and afd_cfg.execution_plan is not None
-                            and plan.uses_serial_microbatch
-                        ):
+                        plan = resolve_execution_plan(self.vllm_config)
+                        if plan.uses_serial_microbatch:
                             count = 1
                         else:
                             count = stages

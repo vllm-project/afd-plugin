@@ -14,7 +14,6 @@ from afd_plugin.config_utils import cam_version
 from afd_plugin.config_utils import coerce_extra_bool as _coerce_bool
 from afd_plugin.config_utils import coerce_extra_int as _coerce_int
 from afd_plugin.config_utils import coerce_extra_positive_int as _coerce_positive_int
-from afd_plugin.execution_plan import ExecutionPlan
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -80,7 +79,6 @@ class AFDConfig:
     # The right value depends on rank count, placement, and model size, so
     # it is left to the caller (deployment tooling) rather than derived here.
     afd_process_group_timeout_s: int = 120
-    execution_plan: dict[str, Any] | None = None
     connector_extra_config: dict[str, Any] = field(
         default_factory=dict, repr=False, hash=False
     )
@@ -127,12 +125,7 @@ class AFDConfig:
             if self.connector_extra_config
             else ""
         )
-        plan = (
-            json.dumps(self.execution_plan, sort_keys=True)
-            if self.execution_plan is not None
-            else ""
-        )
-        return hashlib.sha256((str(factors) + extra + plan).encode()).hexdigest()
+        return hashlib.sha256((str(factors) + extra).encode()).hexdigest()
 
     def validate(self, *, expected_role: str | None = None) -> None:
         validate_afd_config(self, expected_role=expected_role)
@@ -193,11 +186,6 @@ def _normalize_mapping(
             normalized["compute_gate_on_attention"],
             field_name="compute_gate_on_attention",
         )
-
-    if "execution_plan" in normalized and normalized["execution_plan"] is not None:
-        normalized["execution_plan"] = ExecutionPlan.from_mapping(
-            normalized["execution_plan"]
-        ).to_mapping()
 
     return normalized, connector_extra_config or {}
 
@@ -293,6 +281,13 @@ def parse_afd_config(
 ) -> AFDConfig:
     """Parse required active ``additional_config["afd"]``."""
 
+    afd_raw = _afd_raw_from_source(source)
+    if afd_raw is not None and "execution_plan" in afd_raw:
+        raise ValueError(
+            "the 'execution_plan' AFD config entry has been removed; "
+            "use native vLLM flags (--enable-dbo, --ubatch-size, "
+            "--enforce-eager, cudagraph_mode) instead",
+        )
     config = parse_optional_afd_config(
         source,
         validate=validate,

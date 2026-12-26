@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+pytest.importorskip("vllm_ascend")
 
 from afd_plugin.model_executor.models.npu import v41_microbatch  # noqa: E402
 from afd_plugin.model_executor.models.npu import v41_ubatch  # noqa: E402

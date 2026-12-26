@@ -19,7 +19,6 @@ from tests.unit.fakes.vllm_config import npu_v41_dbo_config, npu_vllm_config
 
 @pytest.fixture
 def config(monkeypatch):
-    monkeypatch.setenv("P2_V41_DBO", "1")
     monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
     monkeypatch.setitem(
         sys.modules,
@@ -31,7 +30,6 @@ def config(monkeypatch):
 
 @pytest.fixture
 def pa_config(config, monkeypatch):
-    monkeypatch.delenv("P2_V41_DBO")
     config.additional_config = npu_vllm_config(
         connector="CAMAsyncAFDConnector",
         async_dp=True,
@@ -200,7 +198,7 @@ def test_standalone_dbo_rejects_incompatible_config(config, monkeypatch, change)
     assert v41_dbo.v41_ubatch_error(config) is None
     afd = config.additional_config["afd"]
     if change == "off":
-        monkeypatch.delenv("P2_V41_DBO")
+        config.parallel_config.enable_dbo = False
     elif change == "ffn":
         afd["role"] = "ffn"
     elif change == "draft":
@@ -218,6 +216,7 @@ def test_standalone_dbo_rejects_incompatible_config(config, monkeypatch, change)
         config.parallel_config.num_ubatches = 3
     elif change == "graph":
         config.model_config.enforce_eager = False
+        config.compilation_config.cudagraph_mode = "FULL"
     elif change == "shared":
         config.engram_config.dp_shared_memory = True
     elif change == "disk":
@@ -311,7 +310,7 @@ def test_dspark_does_not_bypass_dbo_guards(dspark, monkeypatch, change):
     elif change == "mtp":
         dspark.speculative_config.method = "mtp"
     elif change == "disabled":
-        monkeypatch.delenv("P2_V41_DBO")
+        dspark.parallel_config.enable_dbo = False
     elif change == "role":
         dspark.additional_config["afd"]["role"] = "ffn"
     elif change == "quant":
@@ -562,7 +561,6 @@ def test_pa_reader_outlives_last_response_but_retires_before_ipc_close(
 def test_async_cam_retirement_is_independent_of_dbo(
     config, async_llm, monkeypatch, enabled
 ):
-    monkeypatch.delenv("P2_V41_DBO")
     config.parallel_config.enable_dbo = enabled
     v41_shutdown.install_shutdown(config)
     client = async_llm(config)
@@ -602,7 +600,6 @@ def graph_config(monkeypatch):
     monkeypatch.setattr(
         utils, "get_ascend_device_type", lambda: utils.AscendDeviceType.A5
     )
-    monkeypatch.setenv("AFD_V41_DBO_GRAPH", "1")
     return runtime
 
 
@@ -617,15 +614,11 @@ def test_decode_graphs_require_standalone_dbo(
     )
 
     config.lora_config = None
-    assert enable_decode_graphs(config)
+    assert not enable_decode_graphs(config)
     if change == "off":
-        monkeypatch.delenv("AFD_V41_DBO_GRAPH")
+        config.compilation_config.cudagraph_mode = "NONE"
     elif change == "no_dbo":
-        # ExecutionBackend.GRAPH is decoupled from enable_dbo: graph decode
-        # stays enabled even with DBO disabled.
         config.parallel_config.enable_dbo = False
-        assert enable_decode_graphs(config)
-        return
     elif change == "kv":
         config.kv_transfer_config = object()
     elif change == "lora":
@@ -673,7 +666,7 @@ def test_graphs_follow_resolved_overlap(graph_config, config, raw, resolved, eli
         else resolved
     )
     before = deepcopy(config.additional_config)
-    assert enable_decode_graphs(config) is eligible
+    assert not enable_decode_graphs(config)
     assert config.additional_config == before
     assert graph_config.multistream_dsv4_dsa_overlap is not eligible
 
@@ -684,7 +677,6 @@ def test_disabled_graphs_do_not_require_a_runtime(monkeypatch):
         enable_decode_graphs,
     )
 
-    monkeypatch.delenv("AFD_V41_DBO_GRAPH", raising=False)
     assert not enable_decode_graphs(None)
 
 
@@ -728,8 +720,6 @@ def test_platform_preserves_explicit_private_engram(
     config.parallel_config.data_parallel_size = 4
     config.parallel_config.enable_dbo = dbo
     config.parallel_config.ubatch_size = int(dbo)
-    if not dbo:
-        monkeypatch.delenv("P2_V41_DBO")
     config.parallel_config.all2all_backend = "allgather_reducescatter"
     config.engram_config.dp_shared_memory = shared
     afd = config.additional_config["afd"]
@@ -768,8 +758,6 @@ def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
         attn_ranks_per_dp=1,
         dispatch_dtype="bf16",
     )
-    if shared:
-        monkeypatch.delenv("P2_V41_DBO")
     assert v41_dbo.v41_ubatch_error(config) is None
     assert uses_v41_local_replay(config) is shared
     validate_npu_model_runner_v2_config(
@@ -784,7 +772,6 @@ def test_mixed_full_model_engram_admission(config, role, shared, monkeypatch):
 
 @pytest.mark.parametrize("role", ["pa", "da"])
 def test_shared_engram_revalidation_uses_native_single_batch(config, role, monkeypatch):
-    monkeypatch.delenv("P2_V41_DBO")
     parallel = config.parallel_config
     parallel.data_parallel_size = 2
     parallel.ubatch_size = 2

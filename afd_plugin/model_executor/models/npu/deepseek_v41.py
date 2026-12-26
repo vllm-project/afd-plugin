@@ -38,6 +38,7 @@ from afd_plugin.compat.patches.npu.v41_dbo import (
     uses_private_engram_dbo,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config_utils import cam_dynamic_quant, cam_version
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     ExpertWeightBundle,
     expert_weight_bundle,
@@ -65,6 +66,23 @@ from afd_plugin.model_executor.models.npu.v41_shared_experts import (
 
 _SELECT_TOPK_GROUP = 1
 _SQRT_SOFTPLUS = 2
+
+
+def _is_verified_stable_v41_routing_scope(vllm_config: VllmConfig) -> bool:
+    """Gate fused V4.1 routing on the verified rollout compatibility scope.
+
+    Keeps CAM type / PD topology / async_dp / enforce_eager checks out of
+    ``V41NumericPolicy`` so the numeric policy stays orthogonal.
+    """
+    afd = parse_afd_config(vllm_config, validate=False)
+    extra = afd.connector_extra_config or {}
+    return bool(
+        afd.async_dp
+        and cam_version(extra, role="attention") == "v2"
+        and cam_dynamic_quant(extra) == 0
+        and extra.get("attention_topology", "mixed") == "mixed"
+        and vllm_config.model_config.enforce_eager
+    )
 # On arch35, row-dependent K reductions in a short V4.1 Flash prefill
 # can change a close top-k or EOS choice. Keep the native decode and
 # large GEMM paths. The device tests cover the intermediate row sizes.
@@ -120,8 +138,11 @@ class AFDDeepseekV41MoE(nn.Module):
             gate_shape=tuple(self.gate.weight.shape),
             has_vision_bias=self.gate.bias_vl is not None,
             norm_topk_prob=config.norm_topk_prob,
-            hardware_supports_fused_router=get_current_hardware_profile().supports(
-                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            hardware_supports_fused_router=(
+                get_current_hardware_profile().supports(
+                    HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+                )
+                and _is_verified_stable_v41_routing_scope(vllm_config)
             ),
         )
         self.gate.tid2eid = (

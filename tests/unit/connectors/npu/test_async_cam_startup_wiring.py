@@ -991,13 +991,14 @@ def test_engram_group_follows_storage_independently_of_dbo(
     engram_worker, monkeypatch, opt_in, enabled, offload, shared, across_dp
 ):
     worker, observed = engram_worker
-    monkeypatch.setenv("P2_V41_DBO", "1" if opt_in else "0")
+    # DBO opt-in is driven only by the native ``parallel_config`` flags.
     monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd")
     sys.modules["vllm.platforms"].current_platform = SimpleNamespace(device_type="npu")  # type: ignore[attr-defined]
     config = worker.vllm_config = npu_v41_dbo_config(
         attention=2, ffn=4, cpu_offload=offload
     )
-    config.parallel_config.enable_dbo = enabled
+    config.parallel_config.enable_dbo = opt_in and enabled
+    config.parallel_config.ubatch_size = 2 if (opt_in or enabled) else None
     engram = config.engram_config
     engram.dp_shared_memory = shared
     engram.embedding_across_dp = across_dp

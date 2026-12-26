@@ -138,8 +138,19 @@ not the package dependency policy.
 ### Experimental V4.1 Engram microbatching on Ascend
 
 Keep vLLM at `62d4bc3c` and vLLM-Ascend at `7dcdb690`. Include `afd` in
-`VLLM_PLUGINS` before startup. On the Attention side set `P2_V41_DBO=1`
-and pass `--enable-dbo --ubatch-size 2 --enforce-eager`. The opt-in covers
+`VLLM_PLUGINS` before startup. V4.1 execution is selected with vLLM's native
+flags only; no AFD environment variable is part of the opt-in:
+
+| Native flags | Execution plan |
+| --- | --- |
+| (default) | `WHOLE_BATCH` / `SERIAL`, `num_ubatches=1` |
+| `--ubatch-size 2` | `MICROBATCH` / `SERIAL`, `num_ubatches=2` |
+| `--enable-dbo` (implies two ubatches) | `MICROBATCH` / `DBO`, `num_ubatches=2` |
+
+`--enforce-eager` selects the eager backend. Without it, the native
+`compilation_config.cudagraph_mode` (`FULL`, `FULL_DECODE_ONLY`, `PIECEWISE`
+or `FULL_AND_PIECEWISE`) selects the graph backend. On the Attention side pass
+`--enable-dbo --ubatch-size 2 --enforce-eager` for the DBO path below. The opt-in covers
 text-only V4.1 with Engram and persistent Async CAM MegaFFN with Attention
 routing and `dynamicQuant=0`. The model supplies the layer count, Engram layer
 IDs and routed expert count. Use one Attention rank per DP replica (TP=1),
@@ -161,96 +172,15 @@ The parent prepares one lookup and mask. Each child uses its own token
 views, RoPE and sparse indices. The FFN side stays on its normal path.
 Existing guards still reject unsupported combinations.
 
-#### Optional V4.1 DBO decode graphs
+#### Legacy V4.1 self-managed local decode graph (removed)
 
-On the Attention worker, opt into [piecewise NPUGraph
-replay](../../../afd_plugin/model_executor/models/npu/v41_decode_graph.py)
-to reduce repeated host submissions. Keep the V4.1 Engram requirements
-above. Enable MRV2 with `VLLM_USE_V2_MODEL_RUNNER=1`, set
-`P2_V41_DBO=1 AFD_V41_DBO_GRAPH=1` and pass
-`--enforce-eager --enable-dbo --ubatch-size 2 --dbo-decode-token-threshold 2`
-and `--no-enable-prefix-caching`. Merge
-`"multistream_dsv4_dsa_overlap": false` into the **top level** of the
-existing `--additional-config` JSON alongside `afd`. Ascend `7dcdb690`
-defaults to true. Both model and runner check the resolved Ascend setting
-used by DSA and leave it unchanged. A rejected opt-in logs the reason once.
-Unset `AFD_V41_DBO_GRAPH` and restart the worker to restore default eager
-execution. Keep all other settings fixed for a comparison.
-
-Use A5, standalone 1A1F, DP1, TP1, private Engram, inline A5 packed-cache
-builders and SWA/C2 attention. Disable sequence-parallel MoE, speculative
-decoding (including DSpark), LoRA and KV transfer. Only two unpadded,
-non-dummy one-token decode requests split 1+1 are eligible. Each sequence
-length must be at least two. Prefill, mixed batches, profiling dry runs
-and unsupported layouts stay on the original path.
-
-**Ownership and ordering**
-
-- Each runner child warms up eagerly and owns one metadata graph and one
-  prefix graph per layer. Three layers give two plus six graphs. The runner
-  holds their static inputs, outputs and source views until teardown.
-  Metadata replay updates device lengths, positions, RoPE, slots, block
-  tables and plans. The host refreshes CPU fields and compression bounds.
-  Inline builders own their scratch for the stage lifetime. The runner
-  initializes C2 source RoPE when it creates each stage's builders.
-- Each prefix copies current hidden states, delayed mix and IDs, then runs
-  attention HCPre, norm, DSA including KV writes, HCPost, FFN HCPre, norm
-  and routing. The parent Engram lookup, routing balance, expert dispatch,
-  combine and final HCPost stay outside capture. The FFN mix passes to the
-  next layer. Model parameters and topology must stay fixed for the worker
-  lifetime. Restart after a weight or topology change.
-- Each child has a dedicated **capture** stream. The parent submits metadata
-  replay on its current stream. Native `UBatchRunner.begin_capturable_run`
-  passes one compute stream to both children. `NPUUBatchContext` restores
-  it on entry and after handoff. Prefix copies and replay require that
-  same stream, so they follow metadata and previous readers in stream order.
-  The two children have separate storage and share compute submission.
-  DSA still joins auxiliary indexer work with events.
-- Async CAM records input readiness on the producer stream. DispatchSend
-  waits on the send stream and records `sent`. The receive hook enqueues
-  CombineRecv on the current stream after the send dependency. The single
-  window gates the next send on the prior return. Cross-stream reads keep
-  the original stream wait and output lifetime tracking. No new stream
-  synchronization is added to steady replay.
-
-**Fallback and first capture**
-
-Before capture, a change of input storage, stream or builder starts another
-eager warmup for that child. Capture requires a second eligible step with
-the same bindings. Once captured, a change selects eager execution until
-the original bindings return.
-
-Before metadata replay the runner verifies each layer still refers to its
-captured metadata object. It checks device addresses, shapes, strides,
-dtypes and devices and refreshes CPU fields once per distinct object.
-This includes the SWA cosine and sine tensors behind each RoPE proxy.
-A replacement requires a fresh eager build for the current positions
-before attention can read the replacement. The prefix still checks stage,
-stream, layer RoPE, local and source caches (including index scales and
-folded keys), C2 state, TopK, candidates and lengths. Changing tensor
-contents in place is expected. A binding mismatch selects eager execution
-before the affected graph runs. It does not trigger recapture. An exception
-during capture, replay or expert dispatch propagates through the native
-DBO failure path. Never retry the layer after a possible KV write or send.
-Restart the worker group after a failed transaction.
-
-First capture is on the request path. In `torch_npu 2.10.0.post7`,
-`npu/graphs.py:graph.__enter__` synchronizes the device and calls
-`empty_cache()` once per capture, with optional GC. Capturing eight graphs
-can therefore stall the peer and incurs eight such calls. Keep the official
-capture contexts intact. Record first capture separately from warm replay.
-
-**Validation still required on the revised code**
-
-CPU tests cover eligibility, warmup rebinding, shared metadata remapping,
-RoPE fallback, router handoff and failure propagation. Run
-`python3 -m pytest tests/npu/test_mrv2_graph_inputs.py -k v41`
-on an allocated device for the [storage test](../../../tests/npu/test_mrv2_graph_inputs.py).
-Then compare both token streams and CAM transactions on real three-layer
-1A1F with graphs off/on, alternating mixed and pure decode across lengths
-127/128/129. Trace capture and actual replay stream IDs, producer/consumer
-events and eight replays per eligible warm step. Check clean shutdown and
-device release. Measure steady performance separately with tracing off.
+The earlier V4.1 self-managed local decode graph (an AFD opt-in that captured
+piecewise decode graphs inside the V4.1 model) has exited the production path.
+Graph execution now comes only from vLLM's native graph handling: drop
+`--enforce-eager` and select the native `cudagraph_mode`, as described in
+[execution platforms](execution_platforms.md). The legacy implementation and
+its detailed capture contract are kept in git history for reference only and
+are not supported, validated or tested on the current tree.
 
 The optional `P2_ENGRAM_REGISTER_MIB=4096` setting works independently of
 DBO. Private host buffers round down to a whole number of gather chunks.

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -32,42 +31,12 @@ _C2_RATIO = 2
 
 
 def enable_decode_graphs(config: VllmConfig) -> bool:
-    """Narrow the existing eager DBO admission, never bypass it."""
-    if os.getenv("AFD_V41_DBO_GRAPH") != "1" or not is_v41_attention(config):
+    """Legacy self-managed local decode graph is retired from production."""
+    if config is None:
         return False
-
-    # Resolve only in the opted-in worker, after Ascend configuration derivation.
-    from vllm_ascend.ascend_config import get_ascend_config
-    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-
-    if (
-        not config.use_v2_model_runner
-        or not config.model_config.enforce_eager
-        or config.parallel_config.num_ubatches != _CHILDREN
-        or config.additional_config["afd"].get("ffn_compute_backend") != "mega_ffn"
-        or config.additional_config["afd"].get("mega_ffn_execution_mode")
-        != "persistent"
-    ):
-        reason = "requires V4.1 eager MRV2 DBO with Async CAM and persistent MegaFFN"
-    elif (
-        config.parallel_config.data_parallel_size != 1
-        or config.additional_config["afd"].get("num_ffn_ranks") != 1
-        or config.parallel_config.use_sequence_parallel_moe
-    ):
-        reason = "requires standalone 1A1F without sequence parallelism"
-    elif (
-        config.speculative_config is not None
-        or config.kv_transfer_config is not None
-        or config.lora_config is not None
-    ):
-        reason = "speculation, KV transfer and LoRA are unsupported"
-    elif get_ascend_device_type() != AscendDeviceType.A5:
-        reason = "requires Ascend A5"
-    elif get_ascend_config().multistream_dsv4_dsa_overlap:
-        reason = "set multistream_dsv4_dsa_overlap=false in additional_config"
-    else:
-        return True
-    _warn_eager(reason)
+    plan = resolve_execution_plan(config)
+    if plan.execution_backend.value == "eager":
+        return False
     return False
 
 
@@ -75,7 +44,7 @@ def _warn_eager(reason: str) -> None:
     from vllm.logger import init_logger
 
     init_logger(__name__).warning_once(
-        "AFD_V41_DBO_GRAPH falling back to eager execution: %s", reason
+        "falling back to eager execution: %s", reason
     )
 
 

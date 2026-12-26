@@ -39,7 +39,6 @@ def uses_private_engram_dbo(config: VllmConfig) -> bool:
             config.parallel_config.enable_dbo
             or resolve_execution_plan(config).uses_microbatch
         )
-        and os.getenv("P2_V41_DBO") == "1"
     )
 
 
@@ -111,6 +110,11 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
         plan = resolve_execution_plan(config)
     except (TypeError, ValueError) as exc:
         return str(exc)
+    if plan.uses_serial_microbatch and uses_private_engram(config):
+        # Serial microbatch parks two eager stages on the upstream threaded
+        # NPUUBatchRunner; a rank-local Engram table has no per-stage view and
+        # must not leak into that path. DBO owns its own two-way partition.
+        return "rank-local Engram requires DBO, not serial microbatch"
     if not (
         plan.uses_microbatch
         and plan.num_ubatches == _UBATCHES
@@ -135,6 +139,7 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
             mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
         )
         or config.cache_config.enable_prefix_caching
+        or (not bool(getattr(config.model_config, "enforce_eager", False)) and str(getattr(config.compilation_config.cudagraph_mode, "name", config.compilation_config.cudagraph_mode) or "NONE").upper() not in ("NONE", "0"))
     ):
         return "requires text-only eager execution without prefix caching"
     from vllm.platforms import current_platform

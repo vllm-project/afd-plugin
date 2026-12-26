@@ -261,7 +261,7 @@ def validate_npu_model_runner_v2_config(
         and not vllm_config.model_config.enforce_eager
     ):
         validate_async_cam_attention_graph(vllm_config)
-    plan = resolve_execution_plan(vllm_config, afd_config)
+    plan = resolve_execution_plan(vllm_config)
     uses_dbo = bool(
         plan.uses_microbatch or parallel.enable_dbo or parallel.use_ubatching
     )
@@ -291,7 +291,7 @@ def validate_npu_model_runner_v2_config(
             raise RuntimeError("Async CAM requires async DP (async=true)")
         if not afd_config.compute_gate_on_attention:
             raise RuntimeError("Async CAM requires compute_gate_on_attention=true")
-        if plan.uses_microbatch and not afd_config.is_attention_server:
+        if uses_dbo and not afd_config.is_attention_server:
             raise RuntimeError("Async CAM DBO/ubatching requires the Attention role")
         if (
             not vllm_config.model_config.enforce_eager

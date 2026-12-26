@@ -33,30 +33,21 @@ def _make_plan(partition, policy, backend, num_ubatches):
     return plan
 
 
-def _vllm_config(**overrides):
-    base = dict(
-        enable_dbo=False,
-        use_ubatching=False,
-        ubatch_size=None,
-        enforce_eager=True,
-    )
-    base.update(overrides)
+def _vllm_config(enable_dbo=False, ubatch_size=None, enforce_eager=True,
+                 cudagraph_mode=None):
+    """Mirror the native vLLM fields read by ``resolve_execution_plan``.
+
+    ``ubatch_size=None`` is vLLM's default (no ``--ubatch-size`` flag).
+    ``cudagraph_mode`` is ``None`` when no native mode is configured.
+    """
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
-            enable_dbo=base["enable_dbo"],
-            use_ubatching=base["use_ubatching"],
-            ubatch_size=base["ubatch_size"],
+            enable_dbo=enable_dbo,
+            ubatch_size=ubatch_size,
         ),
-        model_config=SimpleNamespace(enforce_eager=base["enforce_eager"]),
+        model_config=SimpleNamespace(enforce_eager=enforce_eager),
+        compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
-
-
-# Backwards-compatible alias used by the resolve tests.
-_parallel_config = _vllm_config
-
-
-def _afd_config(execution_plan=None):
-    return SimpleNamespace(execution_plan=execution_plan)
 
 
 # ---------------------------------------------------------------------------
@@ -173,133 +164,145 @@ def test_dbo_with_num_ubatches_3_invalid():
                    ExecutionBackend.EAGER, 3)
 
 
-def test_from_mapping_unknown_key_raises():
-    with pytest.raises(ValueError):
-        ExecutionPlan.from_mapping({
-            "batch_partition": "whole_batch",
-            "scheduling_policy": "serial",
-            "execution_backend": "eager",
-            "num_ubatches": 1,
-            "unknown_key": 42,
-        })
-
-
-def test_from_mapping_non_mapping_raises_type_error():
-    with pytest.raises(TypeError):
-        ExecutionPlan.from_mapping("not-a-mapping")
-
-
 # ---------------------------------------------------------------------------
-# Roundtrip
+# resolve_execution_plan(vllm_config): native flag mapping
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "partition,policy,backend,num_ubatches",
-    [
-        (BatchPartition.WHOLE_BATCH, SchedulingPolicy.SERIAL,
-         ExecutionBackend.EAGER, 1),
-        (BatchPartition.WHOLE_BATCH, SchedulingPolicy.SERIAL,
-         ExecutionBackend.GRAPH, 1),
-        (BatchPartition.MICROBATCH, SchedulingPolicy.SERIAL,
-         ExecutionBackend.EAGER, 2),
-        (BatchPartition.MICROBATCH, SchedulingPolicy.DBO,
-         ExecutionBackend.GRAPH, 2),
-    ],
-)
-def test_roundtrip(partition, policy, backend, num_ubatches):
-    plan = _make_plan(partition, policy, backend, num_ubatches)
-    assert ExecutionPlan.from_mapping(plan.to_mapping()) == plan
-
-
-# ---------------------------------------------------------------------------
-# resolve_execution_plan
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_explicit_plan_takes_precedence():
-    explicit = _make_plan(BatchPartition.WHOLE_BATCH, SchedulingPolicy.SERIAL,
-                          ExecutionBackend.EAGER, 1)
-    vllm_config = _vllm_config(enable_dbo=True)
-    afd = _afd_config(execution_plan=explicit.to_mapping())
-    assert resolve_execution_plan(vllm_config, afd) == explicit
-
-
-def test_resolve_enable_dbo():
-    vllm_config = _vllm_config(enable_dbo=True)
-    plan = resolve_execution_plan(vllm_config, _afd_config())
-    assert plan.batch_partition == BatchPartition.MICROBATCH
-    assert plan.scheduling_policy == SchedulingPolicy.DBO
-    assert plan.num_ubatches == 2
-
-
-def test_resolve_ubatching_serial():
-    vllm_config = _vllm_config(enable_dbo=False, ubatch_size=2,
-                               use_ubatching=True)
-    plan = resolve_execution_plan(vllm_config, _afd_config())
-    assert plan.batch_partition == BatchPartition.MICROBATCH
-    assert plan.scheduling_policy == SchedulingPolicy.SERIAL
-    assert plan.num_ubatches == 2
-
-
-def test_resolve_default():
-    vllm_config = _vllm_config()
-    plan = resolve_execution_plan(vllm_config, _afd_config())
+def test_resolve_default_whole_batch_serial():
+    plan = resolve_execution_plan(_vllm_config())
     assert plan.batch_partition == BatchPartition.WHOLE_BATCH
     assert plan.scheduling_policy == SchedulingPolicy.SERIAL
     assert plan.execution_backend == ExecutionBackend.EAGER
     assert plan.num_ubatches == 1
+    assert plan.uses_microbatch is False
+    assert plan.uses_dbo is False
 
 
-def test_resolve_not_enforce_eager_uses_graph(monkeypatch):
-    monkeypatch.delenv("AFD_V41_DECODE_GRAPH", raising=False)
-    monkeypatch.delenv("AFD_V41_DBO_GRAPH", raising=False)
-    vllm_config = _vllm_config(enforce_eager=False)
-    plan = resolve_execution_plan(vllm_config, _afd_config())
+@pytest.mark.parametrize("ubatch_size", [0, 1])
+def test_resolve_ubatch_size_0_or_1_is_whole_batch(ubatch_size):
+    plan = resolve_execution_plan(_vllm_config(ubatch_size=ubatch_size))
+    assert plan.batch_partition == BatchPartition.WHOLE_BATCH
+    assert plan.scheduling_policy == SchedulingPolicy.SERIAL
+    assert plan.num_ubatches == 1
+
+
+def test_resolve_ubatch_size_2_serial_microbatch():
+    # Native ``--ubatch-size 2``.
+    plan = resolve_execution_plan(_vllm_config(ubatch_size=2))
+    assert plan.batch_partition == BatchPartition.MICROBATCH
+    assert plan.scheduling_policy == SchedulingPolicy.SERIAL
+    assert plan.execution_backend == ExecutionBackend.EAGER
+    assert plan.num_ubatches == 2
+    assert plan.uses_serial_microbatch is True
+    assert plan.uses_dbo is False
+
+
+def test_resolve_enable_dbo_microbatch_dbo():
+    # Native ``--enable-dbo``: two ubatches, DBO scheduling.
+    plan = resolve_execution_plan(_vllm_config(enable_dbo=True))
+    assert plan.batch_partition == BatchPartition.MICROBATCH
+    assert plan.scheduling_policy == SchedulingPolicy.DBO
+    assert plan.execution_backend == ExecutionBackend.EAGER
+    assert plan.num_ubatches == 2
+    assert plan.uses_dbo is True
+
+
+def test_resolve_enable_dbo_wins_over_ubatch_size():
+    plan = resolve_execution_plan(_vllm_config(enable_dbo=True, ubatch_size=2))
+    assert plan.scheduling_policy == SchedulingPolicy.DBO
+    assert plan.num_ubatches == 2
+
+
+@pytest.mark.parametrize("ubatch_size", [3, 4])
+def test_resolve_unsupported_ubatch_size_raises(ubatch_size):
+    # V4.1 only supports 0/1/2.
+    with pytest.raises(ValueError):
+        resolve_execution_plan(_vllm_config(ubatch_size=ubatch_size))
+
+
+def test_resolve_enforce_eager_keeps_eager_with_graph_mode():
+    plan = resolve_execution_plan(
+        _vllm_config(enforce_eager=True, cudagraph_mode="PIECEWISE"))
+    assert plan.execution_backend == ExecutionBackend.EAGER
+
+
+def test_resolve_not_enforce_eager_without_graph_mode_stays_eager():
+    plan = resolve_execution_plan(
+        _vllm_config(enforce_eager=False, cudagraph_mode=None))
+    assert plan.execution_backend == ExecutionBackend.EAGER
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["FULL", "FULL_DECODE_ONLY", "PIECEWISE", "FULL_AND_PIECEWISE"],
+)
+def test_resolve_native_cudagraph_mode_uses_graph(mode):
+    plan = resolve_execution_plan(
+        _vllm_config(enforce_eager=False, cudagraph_mode=mode))
+    assert plan.execution_backend == ExecutionBackend.GRAPH
+    assert plan.uses_graph is True
+
+
+def test_resolve_native_cudagraph_enum_name_uses_graph():
+    # vLLM passes a ``CUDAGraphMode`` enum; use its ``.name``.
+    plan = resolve_execution_plan(_vllm_config(
+        enforce_eager=False,
+        cudagraph_mode=SimpleNamespace(name="PIECEWISE"),
+    ))
     assert plan.execution_backend == ExecutionBackend.GRAPH
 
 
-def test_resolve_decode_graph_env_uses_graph(monkeypatch):
-    monkeypatch.setenv("AFD_V41_DECODE_GRAPH", "1")
-    monkeypatch.delenv("AFD_V41_DBO_GRAPH", raising=False)
-    vllm_config = _vllm_config(enforce_eager=True)
-    plan = resolve_execution_plan(vllm_config, _afd_config())
-    assert plan.execution_backend == ExecutionBackend.GRAPH
-
-
-def test_resolve_dbo_graph_env_uses_graph(monkeypatch):
-    monkeypatch.delenv("AFD_V41_DECODE_GRAPH", raising=False)
-    monkeypatch.setenv("AFD_V41_DBO_GRAPH", "1")
-    vllm_config = _vllm_config(enforce_eager=True, enable_dbo=True)
-    plan = resolve_execution_plan(vllm_config, _afd_config())
-    assert plan.execution_backend == ExecutionBackend.GRAPH
+def test_resolve_none_mode_falls_back_to_eager():
+    plan = resolve_execution_plan(
+        _vllm_config(enforce_eager=False, cudagraph_mode="NONE"))
+    assert plan.execution_backend == ExecutionBackend.EAGER
 
 
 # ---------------------------------------------------------------------------
-# AFDConfig integration
+# Strict num_ubatches validation
 # ---------------------------------------------------------------------------
 
 
-class TestAFDConfigExecutionPlan:
-    def _make_afd_config_cls(self):
+@pytest.mark.parametrize("bad", [True, False, 2.9, 2.0, "2", 0, -1])
+def test_num_ubatches_rejects_non_positive_int(bad):
+    with pytest.raises(ValueError):
+        ExecutionPlan(
+            batch_partition=BatchPartition.MICROBATCH,
+            scheduling_policy=SchedulingPolicy.SERIAL,
+            execution_backend=ExecutionBackend.EAGER,
+            num_ubatches=bad,
+        )
+
+
+def test_num_ubatches_accepts_positive_int():
+    plan = ExecutionPlan(num_ubatches=1)
+    assert plan.num_ubatches == 1
+    assert type(plan.num_ubatches) is int
+
+
+# ---------------------------------------------------------------------------
+# AFDConfig: public execution_plan entry is removed
+# ---------------------------------------------------------------------------
+
+
+class TestAFDConfigExecutionPlanRemoved:
+    def test_afd_config_rejects_public_execution_plan(self):
         from afd_plugin.config import AFDConfig
-        return AFDConfig
 
-    def test_afd_config_parsing_includes_execution_plan(self):
-        AFDConfig = self._make_afd_config_cls()
-        plan = _make_plan(BatchPartition.MICROBATCH, SchedulingPolicy.DBO,
-                          ExecutionBackend.EAGER, 2)
-        # AFDConfig is a frozen dataclass: construct it with the plan
-        # instead of mutating it after the fact.
-        cfg = AFDConfig(execution_plan=plan.to_mapping())
-        assert ExecutionPlan.from_mapping(cfg.execution_plan) == plan
+        with pytest.raises(TypeError):
+            AFDConfig(execution_plan={
+                "batch_partition": "whole_batch",
+                "scheduling_policy": "serial",
+                "execution_backend": "eager",
+                "num_ubatches": 1,
+            })
 
-    def test_compute_hash_differs_for_different_plans(self):
-        AFDConfig = self._make_afd_config_cls()
-        cfg_a = AFDConfig(execution_plan=_make_plan(
-            BatchPartition.WHOLE_BATCH, SchedulingPolicy.SERIAL,
-            ExecutionBackend.EAGER, 1).to_mapping())
-        cfg_b = AFDConfig(execution_plan=_make_plan(
-            BatchPartition.MICROBATCH, SchedulingPolicy.DBO,
-            ExecutionBackend.EAGER, 2).to_mapping())
-        assert cfg_a.compute_hash() != cfg_b.compute_hash()
+    def test_afd_config_dataclass_has_no_execution_plan_field(self):
+        import dataclasses
+
+        from afd_plugin.config import AFDConfig
+
+        assert "execution_plan" not in {
+            f.name for f in dataclasses.fields(AFDConfig)
+        }

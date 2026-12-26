@@ -58,8 +58,7 @@ def v41_single_batch_config(config: VllmConfig) -> VllmConfig:
 
 def uses_serial_microbatch(vllm_config: VllmConfig) -> bool:
     """Return whether the resolved execution plan selects serial microbatch."""
-    afd_config = parse_afd_config(vllm_config, validate=False)
-    return resolve_execution_plan(vllm_config, afd_config).uses_serial_microbatch
+    return resolve_execution_plan(vllm_config).uses_serial_microbatch
 
 
 def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:
@@ -74,32 +73,11 @@ def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:
     if not parallel.use_ubatching:
         return
 
-    plan = resolve_execution_plan(vllm_config, afd_config)
+    plan = resolve_execution_plan(vllm_config)
 
     if configured_da_window_count_enabled(afd_config) and not plan.uses_dbo:
         # vLLM's explicit DBO mode fixes the width at two. Native ubatching
         # already carries the configured width for the CAM V2 DA connector.
-        return
-
-    if (
-        afd_config.execution_plan is None
-        and parallel.use_ubatching
-        and getattr(parallel, "ubatch_size", 0) == 0
-    ):
-        # Legacy SimpleNamespace callers (e.g. test_runtime_config.py) rely on
-        # the original normalization and threshold validation.
-        parallel.enable_dbo = True
-        if (
-            min(
-                parallel.dbo_decode_token_threshold,
-                parallel.dbo_prefill_token_threshold,
-            )
-            < parallel.num_ubatches
-        ):
-            raise ValueError(
-                "dbo_decode_token_threshold and dbo_prefill_token_threshold must "
-                f"be at least the number of microbatches ({parallel.num_ubatches})."
-            )
         return
 
     if plan.uses_serial_microbatch:
@@ -119,8 +97,7 @@ def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:
         return
 
     if (
-        afd_config.execution_plan is None
-        and not parallel.enable_dbo
+        not parallel.enable_dbo
         and getattr(parallel, "ubatch_size", 0) > 1
     ):
         # Explicit --ubatch-size 2 --no-enable-dbo selects serial microbatch.
