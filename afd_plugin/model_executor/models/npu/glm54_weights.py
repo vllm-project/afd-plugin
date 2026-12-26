@@ -423,9 +423,7 @@ def flatten_glm54_runtime_quant_config(
             setattr(
                 flattened,
                 attribute,
-                type(value)(
-                    _flatten_glm54_runtime_quant_name(name) for name in value
-                ),
+                type(value)(_flatten_glm54_runtime_quant_name(name) for name in value),
             )
     for attribute in ("quant_description", "quantized_layers"):
         value = getattr(quant_config, attribute, None)

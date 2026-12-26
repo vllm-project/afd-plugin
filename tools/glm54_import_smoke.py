@@ -136,7 +136,8 @@ def _probe_admission_helper():
 
     def accepted(architecture: str) -> bool:
         return has_afd_model_registration(
-            SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+            SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture])),
+            device_type="npu",
         )
 
     if not accepted(GLM54_AFD_CAUSAL_LM_ARCHITECTURE):

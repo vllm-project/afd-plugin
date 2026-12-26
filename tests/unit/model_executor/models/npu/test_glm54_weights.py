@@ -269,8 +269,7 @@ def test_both_language_prefixes_reach_native_canonical_layer_remap():
 
         assert name == "model.layers.54.mlp.gate.weight"
         assert (
-            remap_glm54_weight_name(name, layout)
-            == "model.layers.82.mlp.gate.weight"
+            remap_glm54_weight_name(name, layout) == "model.layers.82.mlp.gate.weight"
         )
 
 
@@ -282,9 +281,7 @@ def test_flatten_runtime_quant_config_projects_exclusions_to_flat_model_names():
             "language_model.model.layers.104.mlp.experts.0.w2_weight",
             "language_model.lm_head.weight",
         ],
-        ignored_layers=(
-            "language_model.model.layers.54.mlp.gate.weight",
-        ),
+        ignored_layers=("language_model.model.layers.54.mlp.gate.weight",),
         quant_description={
             "language_model.model.layers.54.mlp.gate.weight": "W8A8",
             "optional": {"format": "mx"},
@@ -299,9 +296,7 @@ def test_flatten_runtime_quant_config_projects_exclusions_to_flat_model_names():
         "model.layers.104.mlp.experts.0.w2_weight",
         "lm_head.weight",
     ]
-    assert flattened.ignored_layers == (
-        "model.layers.54.mlp.gate.weight",
-    )
+    assert flattened.ignored_layers == ("model.layers.54.mlp.gate.weight",)
     assert flattened.quant_description == {
         "model.layers.54.mlp.gate.weight": "W8A8",
         "optional": {"format": "mx"},
@@ -325,6 +320,8 @@ def test_flattened_quant_exclusions_match_modelopt_matcher():
     quant_config = SimpleNamespace(
         exclude_modules=[
             "language_model.model.layers.0.self_attn.kv_b_proj",
+            "language_model.model.layers.3.mlp.shared_experts.gate_proj",
+            "language_model.model.layers.3.mlp.shared_experts.up_proj",
             "language_model.model.layers.54.mlp.experts",
             "language_model.model.layers.104.self_attn.q_b_proj",
             "language_model.lm_head",
@@ -336,7 +333,14 @@ def test_flattened_quant_exclusions_match_modelopt_matcher():
         kv_cache_quant_algo=None,
         exclude_modules=flattened.exclude_modules,
     )
+    fused_shared = "model.layers.3.mlp.shared_experts.gate_up_proj"
+    config.packed_modules_mapping = {}
 
+    assert not config.is_layer_excluded(fused_shared)
+    config.packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    assert config.is_layer_excluded(fused_shared)
     assert config.is_layer_excluded("model.layers.0.self_attn.kv_b_proj")
     assert config.is_layer_excluded("model.layers.54.mlp.experts")
     assert config.is_layer_excluded("model.layers.104.self_attn.q_b_proj")

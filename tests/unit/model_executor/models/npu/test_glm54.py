@@ -188,6 +188,12 @@ def test_sync_ffn_rejects_quantization_only_after_effective_resolution(monkeypat
         AFDGlm54SyncFFN(vllm_config=config)
 
 
+def test_sync_ffn_exposes_native_fused_projection_mapping():
+    assert AFDGlm54SyncFFN.packed_modules_mapping == {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
+
 def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch):
     built: list[_BuiltMoE] = []
     monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
@@ -196,6 +202,8 @@ def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch)
         get_name=lambda: "modelopt_mxfp8",
         exclude_modules=[
             "language_model.model.layers.3.mlp.experts.0.w2_weight",
+            "language_model.model.layers.3.mlp.shared_experts.gate_proj",
+            "language_model.model.layers.3.mlp.shared_experts.up_proj",
             "language_model.model.layers.104.self_attn.kv_b_proj",
             "language_model.lm_head.weight",
         ],
@@ -208,14 +216,24 @@ def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch)
         module.quant_config.exclude_modules
         == [
             "model.layers.3.mlp.experts.0.w2_weight",
+            "model.layers.3.mlp.shared_experts.gate_proj",
+            "model.layers.3.mlp.shared_experts.up_proj",
             "model.layers.104.self_attn.kv_b_proj",
             "lm_head.weight",
         ]
         for module in built
     )
+    assert all(
+        module.quant_config.packed_modules_mapping
+        == AFDGlm54SyncFFN.packed_modules_mapping
+        for module in built
+    )
     assert config.quant_config is quant_config
+    assert not hasattr(quant_config, "packed_modules_mapping")
     assert quant_config.exclude_modules == [
         "language_model.model.layers.3.mlp.experts.0.w2_weight",
+        "language_model.model.layers.3.mlp.shared_experts.gate_proj",
+        "language_model.model.layers.3.mlp.shared_experts.up_proj",
         "language_model.model.layers.104.self_attn.kv_b_proj",
         "language_model.lm_head.weight",
     ]
