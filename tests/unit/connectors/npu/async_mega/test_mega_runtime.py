@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from types import SimpleNamespace
@@ -12,33 +13,58 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-# The runtime module imports the extension at module import time.  Keep this
-# host test independent of a built Ascend extension and torch-npu, then restore
-# the module table so other tests still see the real extension.
-_original_extension = sys.modules.get("afd_plugin._C_afd_async_mega")
-if _original_extension is None:
-    sys.modules["afd_plugin._C_afd_async_mega"] = types.ModuleType(
-        "afd_plugin._C_afd_async_mega"
-    )
-    sys.modules["afd_plugin._C_afd_async_mega"].__dict__.update(
-        SPLIT_SEQUENCE_MAX=32, CommContextManager=object
-    )
-
-from afd_plugin.compat.npu import ops  # noqa: E402
-
-_original_ensure = ops.ensure_mega_ops_available
-ops.ensure_mega_ops_available = lambda: None
-try:
-    from afd_plugin.connectors.npu.async_mega import mega_runtime  # noqa: E402
-finally:
-    ops.ensure_mega_ops_available = _original_ensure
-    if _original_extension is None:
-        sys.modules.pop("afd_plugin._C_afd_async_mega", None)
-    else:
-        sys.modules["afd_plugin._C_afd_async_mega"] = _original_extension
+_MISSING = object()
+_EXTENSION_NAME = "afd_plugin._C_afd_async_mega"
+_RUNTIME_NAME = "afd_plugin.connectors.npu.async_mega.mega_runtime"
+_RUNTIME_PACKAGE = "afd_plugin.connectors.npu.async_mega"
 
 
-def _buffer(rank: int = 2):
+@pytest.fixture
+def mega_runtime():
+    """Import the runtime with a temporary extension, restoring every cache."""
+    afd_package = importlib.import_module("afd_plugin")
+    runtime_package = importlib.import_module(_RUNTIME_PACKAGE)
+    saved_extension = sys.modules.get(_EXTENSION_NAME)
+    saved_runtime = sys.modules.get(_RUNTIME_NAME)
+    saved_extension_attr = getattr(afd_package, "_C_afd_async_mega", _MISSING)
+    saved_runtime_attr = getattr(runtime_package, "mega_runtime", _MISSING)
+
+    sys.modules.pop(_RUNTIME_NAME, None)
+    if saved_runtime_attr is not _MISSING:
+        delattr(runtime_package, "mega_runtime")
+    if saved_extension is None:
+        extension = types.ModuleType(_EXTENSION_NAME)
+        extension.__dict__.update(
+            SPLIT_SEQUENCE_MAX=32, CommContextManager=object
+        )
+        sys.modules[_EXTENSION_NAME] = extension
+    from afd_plugin.compat.npu import ops
+
+    original_ensure = ops.ensure_mega_ops_available
+    ops.ensure_mega_ops_available = lambda: None
+    try:
+        yield importlib.import_module(_RUNTIME_NAME)
+    finally:
+        ops.ensure_mega_ops_available = original_ensure
+        sys.modules.pop(_RUNTIME_NAME, None)
+        if hasattr(runtime_package, "mega_runtime"):
+            delattr(runtime_package, "mega_runtime")
+        if saved_runtime is not None:
+            sys.modules[_RUNTIME_NAME] = saved_runtime
+        if saved_runtime_attr is not _MISSING:
+            runtime_package.mega_runtime = saved_runtime_attr
+        if saved_extension is None:
+            sys.modules.pop(_EXTENSION_NAME, None)
+        else:
+            sys.modules[_EXTENSION_NAME] = saved_extension
+        if saved_extension_attr is _MISSING:
+            if hasattr(afd_package, "_C_afd_async_mega"):
+                delattr(afd_package, "_C_afd_async_mega")
+        else:
+            afd_package._C_afd_async_mega = saved_extension_attr
+
+
+def _buffer(mega_runtime, rank: int = 2):
     buffer = object.__new__(mega_runtime.SplitBuffer)
     buffer.rank = rank
     buffer.layout = SimpleNamespace(
@@ -69,16 +95,18 @@ def _buffer(rank: int = 2):
     return buffer
 
 
-def test_legacy_17_value_path_is_unchanged():
-    buffer = _buffer()
+def test_legacy_17_value_path_is_unchanged(mega_runtime):
+    buffer = _buffer(mega_runtime)
     values = buffer.launch_configuration(1, 32)
     assert len(values) == 17
     assert values[11] == 1 and values[13] == 32 and values[14] == 1
     assert buffer.launch == 1
 
 
-def test_single_source_explicit_plan_uses_sentinels_for_unused_slot():
-    buffer = _buffer()
+def test_single_source_explicit_plan_uses_sentinels_for_unused_slot(
+    mega_runtime,
+):
+    buffer = _buffer(mega_runtime)
     values = buffer.pair_configuration([(1, 7)])
     assert len(values) == 22
     assert values[11] == 1 and values[13] == 32 and values[14] == 1
@@ -86,8 +114,8 @@ def test_single_source_explicit_plan_uses_sentinels_for_unused_slot():
     assert buffer.launch == 1
 
 
-def test_pair_plan_preserves_source_order_and_sequence():
-    buffer = _buffer()
+def test_pair_plan_preserves_source_order_and_sequence(mega_runtime):
+    buffer = _buffer(mega_runtime)
     values = buffer.pair_configuration([(0, 7), (1, 19)])
     assert len(values) == 22
     assert values[17:] == [2, 0, 7, 1, 19]
@@ -106,13 +134,15 @@ def test_pair_plan_preserves_source_order_and_sequence():
         [(True, 1)],
     ],
 )
-def test_invalid_explicit_plans_are_rejected_before_dispatch(sources):
-    buffer = _buffer()
+def test_invalid_explicit_plans_are_rejected_before_dispatch(
+    mega_runtime, sources
+):
+    buffer = _buffer(mega_runtime)
     with pytest.raises(ValueError):
         buffer.pair_configuration(sources)
 
 
-def test_explicit_plan_requires_a_moe_rank():
-    buffer = _buffer(rank=0)
+def test_explicit_plan_requires_a_moe_rank(mega_runtime):
+    buffer = _buffer(mega_runtime, rank=0)
     with pytest.raises(ValueError, match="MoE rank"):
         buffer.pair_configuration([(0, 1)])
