@@ -103,11 +103,11 @@ def _fake_native(built: list[object]) -> SimpleNamespace:
             parallel_config,
             quant_config,
             prefix,
-            routed_scale_mode,
+            apply_routed_scale_to_output,
         ):
             super().__init__()
             self.prefix = prefix
-            self.routed_scale_mode = routed_scale_mode
+            self.apply_routed_scale_to_output = apply_routed_scale_to_output
             built.append(self)
 
         def forward(self, hidden_states):
@@ -118,24 +118,15 @@ def _fake_native(built: list[object]) -> SimpleNamespace:
         def load_weights(_model, weights):
             return {name for name, _ in weights}
 
-    scale_mode = SimpleNamespace(
-        ROUTER="router",
-        OUTPUT="output",
-        OUTPUT_FP16_GUARD="output-fp16-guard",
-    )
     deepseek_v2 = SimpleNamespace(
         DeepseekV2MoE=_MoE,
         DeepseekV2Model=_DeepseekModel,
-        RoutedScaleMode=scale_mode,
         rocm_aiter_ops=SimpleNamespace(is_fused_moe_enabled=lambda: False),
     )
     return SimpleNamespace(
         layout=SimpleNamespace(
             Glm54Layout=_Layout,
             remap_glm54_weight_name=lambda name, _layout: name,
-        ),
-        glm_model=SimpleNamespace(
-            map_glm54_checkpoint_weight=lambda name, tensor, _quant: (name, tensor),
         ),
         deepseek_v2=deepseek_v2,
     )
@@ -172,10 +163,33 @@ def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
     assert {module.prefix for module in built} == {
         f"model.layers.{slot}.mlp" for slot in model.get_experts_layer_indices()
     }
-    assert all(module.routed_scale_mode == "output-fp16-guard" for module in built)
+    assert all(module.apply_routed_scale_to_output for module in built)
     assert len(model.get_ffn_execution_plan()) == 103
     hidden = torch.tensor([[1.0]])
     assert model.compute_ffn_output(hidden, layer_idx=54) is hidden
+
+
+@pytest.mark.parametrize(
+    ("rocm_aiter_enabled", "expected"),
+    [(False, True), (True, False)],
+)
+def test_sync_ffn_matches_034_moe_routed_scale_flag(
+    monkeypatch,
+    rocm_aiter_enabled,
+    expected,
+):
+    built: list[object] = []
+    native = _fake_native(built)
+    native.deepseek_v2.rocm_aiter_ops = SimpleNamespace(
+        is_fused_moe_enabled=lambda: rocm_aiter_enabled
+    )
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: native)
+
+    AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
+    assert built
+    assert all(
+        module.apply_routed_scale_to_output is expected for module in built
+    )
 
 
 def test_sync_ffn_filters_checkpoint_to_ffn_owned_tensors(monkeypatch):
