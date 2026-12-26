@@ -12,6 +12,7 @@ import pytest
 from afd_plugin.validation import (
     ATTENTION_WORKER_FQCN,
     FFN_WORKER_FQCN,
+    M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES,
     NPU_ATTENTION_WORKER_FQCN,
     NPU_FFN_WORKER_FQCN,
     assert_compatible_afd_stack,
@@ -292,6 +293,8 @@ def test_routed_transport_preserves_runner_and_gate_policy(
     [
         ("DeepseekV4ForCausalLM", "DeepSeek-V4"),
         ("AFDDeepseekV4ForCausalLM", "DeepSeek-V4"),
+        ("DeepseekV41ForCausalLM", "DeepSeek-V4.1"),
+        ("AFDDeepseekV41ForCausalLM", "DeepSeek-V4.1"),
         ("Gemma4ForCausalLM", "Gemma 4"),
         ("AFDGemma4ForCausalLM", "Gemma 4"),
         ("GlmMoeDsaForCausalLM", "GLM-5.x"),
@@ -353,6 +356,10 @@ def test_routed_transport_requires_attention_tp1(mrv2_config, architecture, mode
         pytest.param("AFDQwen3_5MoeRoutedExperts", True, id="afd-qwen3-5-moe-routed"),
         pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
         pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
+        pytest.param("DeepseekV41ForCausalLM", True, id="deepseek-v41"),
+        pytest.param("AFDDeepseekV41ForCausalLM", True, id="afd-deepseek-v41"),
+        pytest.param("DeepseekV41RoutedExperts", True, id="deepseek-v41-routed"),
+        pytest.param("AFDDeepseekV41RoutedExperts", True, id="afd-deepseek-v41-routed"),
     ],
 )
 def test_routed_transport_requires_model_that_routes_on_attention(
@@ -362,8 +369,10 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         role=role, connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
     )
     mrv2_config.model_config.hf_config.architectures = [architecture]
-    # GLM-5.x runs its FFN on the standalone FFN service only.
-    ffn_service = role == "ffn" and "GlmMoeDsa" in architecture
+    ffn_service = (
+        role == "ffn"
+        and architecture.removeprefix("AFD") in M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES
+    )
 
     if accepted:
         validate_gpu_model_runner_v2_config(
@@ -379,14 +388,22 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         )
 
 
-_GLM_ARCHITECTURES = {
-    "attention": ("GlmMoeDsaForCausalLM", "AFDGlmMoeDsaForCausalLM"),
+_FFN_SERVICE_ONLY_ARCHITECTURES = {
+    "attention": (
+        "GlmMoeDsaForCausalLM",
+        "AFDGlmMoeDsaForCausalLM",
+        "DeepseekV41ForCausalLM",
+        "AFDDeepseekV41ForCausalLM",
+    ),
     # AFDFFNWorker validates the checkpoint's architecture, the FFN service
     # the FFN-only alias it has already selected.
     "ffn": (
         "GlmMoeDsaForCausalLM",
         "AFDGlmMoeDsaForCausalLM",
         "AFDGlmMoeDsaRoutedExperts",
+        "DeepseekV41ForCausalLM",
+        "AFDDeepseekV41ForCausalLM",
+        "AFDDeepseekV41RoutedExperts",
     ),
 }
 
@@ -395,7 +412,7 @@ _GLM_ARCHITECTURES = {
     "role, architecture",
     [
         pytest.param(role, architecture, id=f"{role}-{architecture}")
-        for role, architectures in _GLM_ARCHITECTURES.items()
+        for role, architectures in _FFN_SERVICE_ONLY_ARCHITECTURES.items()
         for architecture in architectures
     ],
 )
@@ -408,19 +425,19 @@ _GLM_ARCHITECTURES = {
         pytest.param(
             "P2pNcclAFDConnector",
             True,
-            "AFD GLM-5.x on CUDA supports only",
+            "AFD (GLM-5.x|DeepSeek-V4.1) on CUDA supports only",
             id="p2p",
         ),
         pytest.param(
             "DeepEPM2NAFDConnector",
             False,
-            "AFD GLM-5.x runs the FFN on the standalone FFN service",
+            "AFD (GLM-5.x|DeepSeek-V4.1) runs the FFN on the standalone FFN service",
             id="m2n-ffn-worker",
         ),
         pytest.param("DeepEPM2NAFDConnector", True, None, id="m2n-ffn-service"),
     ],
 )
-def test_glm_preflight_admits_only_m2n_with_the_ffn_service(
+def test_preflight_admits_only_m2n_with_the_ffn_service(
     monkeypatch,
     mrv2_config,
     role,

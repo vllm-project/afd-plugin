@@ -144,6 +144,26 @@ on exit. Regressions live in
 [`test_gpu_deepseek_v4_dbo.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v4_dbo.py)
 and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
 
+## Temporary CUDA DeepSeek-V4.1 DSpark drafter fix
+
+[`gpu_deepseek_v41_dspark.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dspark.py)
+replaces `DSparkSpeculator.load_draft_model` on one speculator instance while
+AFD Attention loads its model. vLLM loads V4.1's drafter (the checkpoint's
+`mtp.*` stages) with the target's expert parallelism and EP weight filter: an
+Attention rank would shard the drafter's experts over the Attention DP group,
+and the filter, which takes its expert count from the target's config (384),
+would skip the drafter's own experts (ids 0-127) on every rank but the first.
+The copy builds the drafter's experts whole on the rank
+(`use_local_drafter_experts` in the V4.1 adapter) and loads them with the
+filter off. Both parts stay until vLLM can load a drafter without the target's
+expert parallelism, which nothing upstream offers yet. The filter's wrong
+expert count is [vllm#70841](https://github.com/vllm-project/vllm/issues/70841),
+but its open fixes ([vllm#66045](https://github.com/vllm-project/vllm/pull/66045)
+and [vllm#72728](https://github.com/vllm-project/vllm/pull/72728)) would still
+load only the rank's share of the drafter's experts. Regressions live in
+[`test_gpu_deepseek_v41_dspark.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v41_dspark.py)
+and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
+
 ## Non-patch compatibility adapters
 
 These modules adapt upstream behavior without replacing a global symbol:

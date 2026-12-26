@@ -45,6 +45,8 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
+  - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -82,7 +84,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-91 existing definitions: 70 CUDA and 21 NPU. Stable node IDs and the 19
+102 existing definitions: 81 CUDA and 21 NPU. Stable node IDs and the 19
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -298,7 +300,7 @@ DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
 twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
 Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
 which reads `/metrics` before and after the task: every Attention engine must
-draft and accept tokens, and accept no more than it drafted. It sets no
+draft and accept tokens, and accept no more than it drafted. They set no
 acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
@@ -411,6 +413,20 @@ fails when the cell lists too few of the control's candidates, or when the
 mean logprob gap over the candidates both list is too large; both limits are
 model-local. A cell run without a control
 (`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`) is a debug run and cannot qualify.
+
+CUDA DeepSeek-V4.1-Flash has its own suite in
+`tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
+DP6/EP6 eager control, AFD 2A4F eager/graph over DeepEP M2N with the FFN on
+the standalone service, and the graph case with DSpark on Attention. Both
+paths run the MXFP4 experts on Marlin, text only and without SWA bounded
+replay. Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
+also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
+pytest entry runs the native control once, and the AFD eager and graph cases
+compare their token logprobs with it, with V4.1's own limits. The DSpark case
+wraps GSM8K in `SpeculativeTask` with a minimum acceptance: every Attention
+engine must accept at least 20% of its draft tokens.
+V4.1 has no Hash layers, so there is no Hash-input pairing. See the
+[commands](../../../tests/e2e/README.md#dsv41-flash-cuda-qualification).
 
 The 2A1F cases use three of the four devices (two Attention ranks and one
 FFN rank). DeepSeek-V2-Lite eager/graph remain local-only; its graph+DBO

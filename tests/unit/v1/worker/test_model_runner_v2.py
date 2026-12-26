@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -49,7 +49,10 @@ from tests.unit.fakes.ubatching import (  # noqa: E402
     PreparedNPUUBatchRunner,
     PreparedUBatchRunner,
 )
-from tests.unit.fakes.vllm_config import mrv2_vllm_config  # noqa: E402
+from tests.unit.fakes.vllm_config import (  # noqa: E402
+    mrv2_vllm_config,
+    v41_speculative_config,
+)
 
 TEST_MODEL_MAX_LEN = 163840
 TEST_HIDDEN_SIZE = 2048
@@ -1437,6 +1440,7 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
 
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.connector = Connector()
+    runner.speculative_config = None
     monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
 
     runner.load_model(load_dummy_weights=True, model=injected_model)
@@ -1444,6 +1448,57 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
     assert runner.model is (injected_model if inject_model else native_model)
     assert events == ["native_load:True", "connector_init"]
     assert runner.connector.is_initialized
+
+
+@pytest.mark.parametrize(
+    ("speculative", "scoped"),
+    [
+        ({"revision": "refs/pr/1", "target_revision": "refs/pr/1"}, True),
+        ({"model": "another-org/DeepSeek-V4.1-Flash"}, False),
+    ],
+    ids=["same-pinned-revision", "other-checkpoint"],
+)
+def test_v2_load_model_loads_only_a_v41_dspark_drafter_in_its_scope(
+    monkeypatch, speculative, scoped
+):
+    """Why: on Attention, the target checkpoint's own DSpark drafter must load
+    with all its experts on the rank (the scope binds that load), and no other
+    speculator or checkpoint's drafter may. The startup check's tests cover
+    which drafters count as the target's own."""
+    gpu_dspark = pytest.importorskip(
+        "afd_plugin.compat.patches.gpu_deepseek_v41_dspark"
+    )
+    events: list[str] = []
+    speculator = object()
+
+    @contextmanager
+    def drafter_scope(bound_speculator):
+        assert bound_speculator is speculator
+        events.append("scope_enter")
+        yield
+        events.append("scope_exit")
+
+    class Connector:
+        is_initialized = False
+
+        def init_afd_connector(self):
+            events.append("connector_init")
+            self.is_initialized = True
+
+    def native_load(self, load_dummy_weights=False, *args, model=None, **kwargs):
+        events.append("native_load")
+
+    runner = object.__new__(AFDAttentionModelRunnerV2)
+    runner.connector = Connector()
+    runner.speculator = speculator
+    runner.speculative_config = v41_speculative_config(**speculative)
+    monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
+    monkeypatch.setattr(gpu_dspark, "use_v41_dspark_drafter", drafter_scope)
+
+    runner.load_model()
+
+    loads = ["scope_enter", "native_load", "scope_exit"] if scoped else ["native_load"]
+    assert events == [*loads, "connector_init"]
 
 
 def test_v2_constructor_rejects_missing_control_plane_and_cleans_native(
@@ -1536,6 +1591,26 @@ def test_worker_factory_failure_preserves_native_construction(
         worker.init_device()
 
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
+
+
+def test_worker_rejects_routed_transport_only_model_on_p2p_before_native_init(
+    monkeypatch, gpu_worker_case
+):
+    """Why: vLLM's ``Worker.init_device`` starts distributed communication.
+    DeepSeek-V4.1 checks its connector only when the model is built, after
+    that, so the preflight of both roles must reject P2P first."""
+    worker_module = gpu_worker_case[0]
+    worker = _prepare_gpu_worker_runtime(monkeypatch, gpu_worker_case, _RunnerRecorder)
+    worker.model_config.hf_config.architectures = ["DeepseekV41ForCausalLM"]
+    native_inits: list[object] = []
+    monkeypatch.setattr(
+        worker_module.Worker, "init_device", lambda self: native_inits.append(self)
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek-V4.1 on CUDA supports only"):
+        worker.init_device()
+
+    assert not native_inits
 
 
 def _glm_ffn_config():

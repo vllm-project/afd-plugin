@@ -62,7 +62,8 @@ def test_recipe_sets_are_found() -> None:
 
 @pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
-    pod = commands(recipe)
+    # One layout for every recipe: DeepSeek-V4.1's default is 2A4F.
+    pod = commands(recipe, LAYOUT="2A2F")
     ffn, attention = pod["ffn.log"], pod["attn.log"]
 
     assert ffn.startswith(
