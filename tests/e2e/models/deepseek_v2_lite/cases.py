@@ -80,7 +80,13 @@ NPU_IDS = (
     "afd-graph-dbo-2a1f",
 )
 V2_DBO_COMPARISON_SCENARIOS = frozenset(
-    ("afd-v2-eager-dp2", "afd-v2-eager-dbo-dp2", "afd-v2-graph-dbo-dp2"),
+    (
+        "afd-v2-eager-dp2",
+        "afd-v2-eager-dbo-dp2",
+        "afd-v2-graph-dbo-dp2",
+        "afd-deepep-m2n-nccl-eager-2a2f",
+        "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+    ),
 )
 V2_SINGLE_RANK_SCENARIOS = frozenset(("afd-v2-eager-1a1f", "afd-v2-graph-1a1f"))
 MULTI_POD_IDS = ("afd-graph-2a2f", "afd-graph-dbo-2a2f")
@@ -214,7 +220,8 @@ def _build_case(case_id: str, environment: CaseEnvironment) -> Case:
         compute_gate_on_attention=deepep,
         dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
     )
-    if comparison:
+    # An NCCL case launches as its FFN service twin does.
+    if comparison and not nccl:
         deployment = replace(deployment, max_num_seqs=CAPTURE_SIZE)
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
