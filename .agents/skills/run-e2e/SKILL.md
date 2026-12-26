@@ -122,9 +122,10 @@ export AFD_E2E_DEVICES=0,1,2,3
 ~~~
 
 Device order defines roles: DeepSeek DP2 cases use the first two devices
-for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. GPU TP2 cases use
-DP1/TP2 on both roles. `baseline-graph`
-uses the first four for native DP4/TP1/EP4.
+for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. The P2P TP2 cases
+(`afd-v2-*-tp2`) use DP1/TP2 on both roles. The M2N TP2 case uses DP1/TP2 for
+Attention and DP2/TP1/EP2 for the FFN. `baseline-graph` uses the first four for
+native DP4/TP1/EP4.
 The 2A1F scenarios use the first
 two for Attention and the third for FFN (the gate topology for Qwen3 MoE and Qwen3.6 MoE).
 
