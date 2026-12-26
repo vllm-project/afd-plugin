@@ -53,6 +53,7 @@ from afd_plugin.model_executor.models._weight_utils import (
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
+from afd_plugin.model_executor.models.npu.v41_microbatch import current_ubatch_index
 from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
     SHORT_PREFILL_TILE,
     V41NumericPolicy,
@@ -453,7 +454,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         ):
             context = get_forward_context()
             stage = context.additional_kwargs.get("afd_v41_decode_stage")
-            if stage is not None and dbo_current_ubatch_id() == stage.index:
+            if stage is not None and current_ubatch_index() == stage.index:
                 output = stage.prefix(self, context, hidden_states, pre_mix, input_ids)
                 if output is not None:
                     residual, post, comb, mix, hidden, logits, weights, ids = output
@@ -506,7 +507,10 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             install_pa_compressor()
         if (
             self.uses_local_replay
-            and vllm_config.parallel_config.enable_dbo
+            and (
+                vllm_config.parallel_config.enable_dbo
+                or vllm_config.parallel_config.use_ubatching
+            )
             and vllm_config.cache_config.swa_bounded_replay
         ):
             # Native replay rejects a parent with ubatching. Each child runs
@@ -522,6 +526,9 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
                 )
         self.uses_engram_dbo = uses_private_engram_dbo(vllm_config)
         use_graphs = enable_decode_graphs(vllm_config)
+        for layer in self.layers:
+            if isinstance(layer, AFDDeepseekV41DecoderLayer):
+                layer._use_decode_graphs = use_graphs
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,
@@ -534,7 +541,6 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             for layer in self.layers:
                 if isinstance(layer, AFDDeepseekV41DecoderLayer):
                     layer.self_attn._stage_states = states
-                    layer._use_decode_graphs = use_graphs
 
 
 class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):

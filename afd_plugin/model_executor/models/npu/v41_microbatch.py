@@ -10,6 +10,20 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+
+def current_ubatch_index() -> int:
+    """Return the active microbatch index for both DBO and serial execution."""
+    from vllm.v1.worker.ubatching import dbo_enabled
+
+    if dbo_enabled():
+        return dbo_current_ubatch_id()
+    try:
+        ctx = get_forward_context()
+    except AssertionError:
+        return dbo_current_ubatch_id()
+    idx = getattr(ctx, "ubatch_idx", None)
+    return dbo_current_ubatch_id() if idx is None else int(idx)
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41SharedAttentionState
@@ -47,7 +61,7 @@ class V41AttentionStates:
         self.states = (first, second)
 
     def current(self) -> DeepseekV41SharedAttentionState:
-        index = dbo_current_ubatch_id()
+        index = current_ubatch_index()
         if index not in (0, 1):
             raise IndexError(index)
         return self.states[index]

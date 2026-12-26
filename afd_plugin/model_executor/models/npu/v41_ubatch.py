@@ -16,7 +16,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.ubatch_utils import UBatchSlice
-from vllm.v1.worker.ubatching import dbo_maybe_run_recv_hook, dbo_yield
+from vllm.v1.worker.ubatching import dbo_enabled, dbo_maybe_run_recv_hook, dbo_yield
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -27,7 +27,9 @@ from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
+from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.model_executor.models.npu.v41_microbatch import (
+    current_ubatch_index,
     engram_stage_views,
     validate_engram_slices,
 )
@@ -45,14 +47,17 @@ class _StagePCP(AscendPCPManager):
         )
 
 
-def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
+def _empty_replay(
+    model, layers, hidden, pre_mix, positions, ids, *, use_dbo: bool = True
+):
     if layers.write_batch_kv is not None:
         layers.write_batch_kv(hidden, pre_mix, positions, ids)
     # Only a globally empty PCP stage reaches this path. No source advances
     # its sequence. Preserve the peer receive before handing back the window.
     for _ in range(model.decoder_replay_start, model.end_layer):
-        dbo_maybe_run_recv_hook()
-        dbo_yield()
+        if use_dbo:
+            dbo_maybe_run_recv_hook()
+            dbo_yield()
     return (
         torch.zeros_like(hidden),
         torch.zeros_like(pre_mix),
@@ -67,7 +72,9 @@ def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def __init__(self, *args, timeout_s: float, **kwargs):
         super().__init__(*args, timeout_s=timeout_s, **kwargs)
-        self._stages_cpu = V41StageThreads(timeout_s)
+        self._stages_cpu = (
+            V41StageThreads(timeout_s) if self._uses_dbo else None
+        )
 
     def _init_stages(self):
         parent = self.model_state
@@ -251,7 +258,10 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             if replay is not None and replay.empty_tail:
                 model = parent.model.language_model.model
                 ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
-                    _empty_replay, model, replay.layers
+                    _empty_replay,
+                    model,
+                    replay.layers,
+                    use_dbo=getattr(self, "_uses_dbo", True),
                 )
         # PCP changes each child's local execution width. Gate and mHC still
         # consult the unsplit parent extent; PCP>1 remains disabled by policy.
@@ -275,7 +285,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def begin_capturable_run(
         self, model, model_inputs, ubatch_state, for_capture=False
     ):
-        if for_capture:
+        if for_capture or not self._uses_dbo:
             return self._begin_stages(model, model_inputs, ubatch_state, for_capture)
         # The parent installs its scoped finish callback at the end of begin.
         # Shutdown must see either that complete step or a fully drained runner.
@@ -297,6 +307,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def abort_pending_run(self) -> None:
         # Upstream abort invokes the pending finish. Cancel parked stages before
         # releasing them. An already running pair drains before device teardown.
+        if self._stages_cpu is None:
+            super().abort_pending_run()
+            return
         self._stages_cpu.stop(super().abort_pending_run)
 
     # vLLM 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py::begin_capturable_run.
@@ -308,6 +321,23 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             return super()._begin_ubatch_execution(
                 model, model_inputs, ubatch_state, for_capture
             )
+        if not self._uses_dbo:
+            def finish():
+                try:
+                    outputs = []
+                    for part, ctx in zip(
+                        ubatch_state.slices, ubatch_state.forward_contexts, strict=True
+                    ):
+                        values = ubatch_utils.slice_model_inputs(
+                            model_inputs, part.token_slice
+                        )
+                        with override_forward_context(ctx):
+                            outputs.append(model(**values))
+                    return ubatch_utils.merge_ubatch_outputs(outputs)
+                finally:
+                    self._pending_finish = None
+
+            return finish
         slices = ubatch_state.slices
         contexts = ubatch_utils.make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,

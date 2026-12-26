@@ -621,7 +621,11 @@ def test_decode_graphs_require_standalone_dbo(
     if change == "off":
         monkeypatch.delenv("AFD_V41_DBO_GRAPH")
     elif change == "no_dbo":
-        monkeypatch.delenv("P2_V41_DBO")
+        # ExecutionBackend.GRAPH is decoupled from enable_dbo: graph decode
+        # stays enabled even with DBO disabled.
+        config.parallel_config.enable_dbo = False
+        assert enable_decode_graphs(config)
+        return
     elif change == "kv":
         config.kv_transfer_config = object()
     elif change == "lora":

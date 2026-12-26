@@ -35,6 +35,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
+from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_child_dp_metadata,
     use_npu_input_batch_slicing,
@@ -87,6 +88,8 @@ class NPUUBatchRunner(UBatchRunner):
         super().__init__(
             vllm_config, device, model_state, attn_groups, kv_cache_config, max_num_reqs
         )
+        self._execution_plan = resolve_execution_plan(vllm_config)
+        self._uses_dbo = self._execution_plan.uses_dbo
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1, timeout=timeout_s)
         self._prepared_state: UBatchState | None = None
         hf_config = vllm_config.model_config.hf_text_config
@@ -358,7 +361,9 @@ class NPUUBatchRunner(UBatchRunner):
                 ubatch_slices=ubatch_slices,
             )
             context.additional_kwargs.update(
-                ubatch_idx=stage_idx, num_ubatches=len(ubatch_slices), dbo_enabled=True
+                ubatch_idx=stage_idx,
+                num_ubatches=len(ubatch_slices),
+                dbo_enabled=getattr(self, "_uses_dbo", True),
             )
             # CAMP2P's opaque compiled send/receive ops resolve their HCCL
             # group from this context field at execution time. Python connector
@@ -423,7 +428,11 @@ class NPUUBatchRunner(UBatchRunner):
 
         def forward(**inputs):
             if views is not None:
-                inputs.update(views[ubatching.dbo_current_ubatch_id()])
+                from afd_plugin.model_executor.models.npu.v41_microbatch import (
+                    current_ubatch_index,
+                )
+
+                inputs.update(views[current_ubatch_index()])
             with (
                 use_ubatch_capture_graph(capture_graph)
                 if capture_graph is not None
