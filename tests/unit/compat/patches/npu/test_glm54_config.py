@@ -499,8 +499,12 @@ def _vllm_config(
     use_ubatching: bool = False,
     speculative_config=None,
     hisparse_config=None,
+    separate_text_config: bool = False,
 ):
-    model_config = _model_config(architecture)
+    model_config = _model_config(
+        architecture,
+        separate_text_config=separate_text_config,
+    )
     additional_config = (
         {"afd": {"role": role, "connector": connector}} if afd else {}
     )
@@ -572,6 +576,25 @@ def test_config_lifecycle_selects_attention_alias_and_validates(monkeypatch):
     assert calls == [
         ("model", [GLM54_CAUSAL_LM_ARCHITECTURE]),
         ("config", GLM54_AFD_CAUSAL_LM_ARCHITECTURE),
+    ]
+
+
+def test_config_lifecycle_selects_text_only_conditional_alias(monkeypatch):
+    calls = _install_fake_native(monkeypatch)
+    vllm_config = _vllm_config(
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        separate_text_config=True,
+    )
+
+    AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+    assert vllm_config.model_config.hf_config.architectures == [
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE
+    ]
+    assert has_afd_model_registration(vllm_config.model_config)
+    assert calls == [
+        ("model", [GLM54_CONDITIONAL_GENERATION_ARCHITECTURE]),
+        ("config", GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE),
     ]
 
 
@@ -683,7 +706,6 @@ def test_ffn_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
 @pytest.mark.parametrize(
     "architecture",
     [
-        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
         GLM54_MEGA_FFN_ARCHITECTURE,
     ],
 )
@@ -693,6 +715,22 @@ def test_unregistered_glm_aliases_are_not_admitted(architecture):
     )
 
     assert not has_afd_model_registration(model_config)
+
+
+def test_registered_text_only_conditional_alias_is_admitted():
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            architectures=[GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE]
+        )
+    )
+
+    assert has_afd_model_registration(model_config)
+
+    from afd_plugin import _GLM54_MODEL_REGISTRATIONS
+
+    assert _GLM54_MODEL_REGISTRATIONS[
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE
+    ].endswith(":AFDGlm54TextOnlyConditionalGeneration")
 
 
 def test_registered_attention_alias_is_admitted():
