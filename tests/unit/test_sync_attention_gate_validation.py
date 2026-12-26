@@ -75,11 +75,7 @@ def sync_gate_afd_config(monkeypatch, role):
         ("afd_plugin.model_executor.models", {}),
         (
             "afd_plugin.model_executor.models.model_utils",
-            {
-                "has_afd_model_registration": (
-                    lambda _model_config, **kwargs: True
-                )
-            },
+            {"has_afd_model_registration": (lambda _model_config, **kwargs: True)},
         ),
     ):
         module = ModuleType(name)

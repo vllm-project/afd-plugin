@@ -68,10 +68,7 @@ def has_afd_model_registration(
     """Return whether the architecture has an AFD registration mapping."""
 
     return any(
-        (
-            device_type == "npu"
-            and model_arch in _GLM54_MODEL_REGISTRATIONS
-        )
+        (device_type == "npu" and model_arch in _GLM54_MODEL_REGISTRATIONS)
         or model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
         for model_arch in model_config.hf_config.architectures
     )

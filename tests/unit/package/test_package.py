@@ -35,8 +35,11 @@ def test_models_metadata_compat_export(monkeypatch):
     assert models.get_afd_metadata_from_forward_context is metadata_reader
 
 
-@pytest.fixture(params=["cuda", "npu"])
+@pytest.fixture(params=["cuda", "npu", "npu-without-ascend"])
 def registration(monkeypatch, request):
+    device_type = "npu" if request.param.startswith("npu") else "cuda"
+    ascend_available = request.param != "npu-without-ascend" and device_type == "npu"
+    config_map: dict[str, object] = {}
     native = {
         name: object()
         for name in (
@@ -59,12 +62,14 @@ def registration(monkeypatch, request):
     ] = {
         "vllm": {"__spec__": ModuleSpec("vllm", loader=None), "__path__": []},
         "vllm.platforms": {
-            "current_platform": SimpleNamespace(device_type=request.param)
+            "current_platform": SimpleNamespace(device_type=device_type)
         },
         "vllm.model_executor": {"__path__": []},
         "vllm.model_executor.models": {
-            "ModelRegistry": SimpleNamespace(register_model=register_model)
+            "__path__": [],
+            "ModelRegistry": SimpleNamespace(register_model=register_model),
         },
+        "vllm.model_executor.models.config": {"MODELS_CONFIG_MAP": config_map},
         "afd_plugin.model_executor.routing_simulator": {
             "register_afd_balanced_routing_strategy": lambda: None
         },
@@ -87,15 +92,15 @@ def registration(monkeypatch, request):
     installed_version = "0.34.0"
     monkeypatch.setattr(compat, "get_installed_vllm_version", lambda: installed_version)
     find_spec = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, *args, **kw: (
-            (ModuleSpec(name, loader=None) if request.param == "npu" else None)
-            if name == "torch_npu"
-            else find_spec(name, *args, **kw)
-        ),
-    )
+
+    def controlled_find_spec(name, *args, **kwargs):
+        if name == "torch_npu":
+            return ModuleSpec(name, loader=None) if device_type == "npu" else None
+        if name == "vllm_ascend":
+            return ModuleSpec(name, loader=None) if ascend_available else None
+        return find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", controlled_find_spec)
     monkeypatch.delenv("AFD_FORCE_SPAWN_MULTIPROCESSING", raising=False)
     # A fresh module isolates registration state from test order without
     # asserting or changing the real package's private registration flag.
@@ -106,7 +111,13 @@ def registration(monkeypatch, request):
     plugin = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plugin)
     return SimpleNamespace(
-        plugin=plugin, models=models, native=native, sent=sent, device=request.param
+        plugin=plugin,
+        models=models,
+        native=native,
+        sent=sent,
+        device=device_type,
+        ascend_available=ascend_available,
+        config_map=config_map,
     )
 
 
@@ -129,12 +140,10 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         **(
             {
                 "AFDGlmLoopForCausalLM": (
-                    "afd_plugin.model_executor.models.npu.glm54_a:"
-                    "AFDGlm54ForCausalLM"
+                    "afd_plugin.model_executor.models.npu.glm54_a:AFDGlm54ForCausalLM"
                 ),
                 "AFDGlm54SyncFFN": (
-                    "afd_plugin.model_executor.models.npu.glm54:"
-                    "AFDGlm54SyncFFN"
+                    "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
                 ),
                 "AFDGlm54TextOnlyConditionalGeneration": (
                     "afd_plugin.model_executor.models.npu.glm54_a:"
@@ -184,6 +193,34 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
     # ModelRegistry is the external registration seam; compare requests without
     # requiring the implementation's iteration order.
     assert sorted(registration.sent) == sorted(expected.items())
+
+
+def test_register_glm_configs_tracks_ascend_dependency(registration):
+    from afd_plugin.compat.patches.npu.glm54_config import (
+        GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+        GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+        GLM54_MEGA_FFN_ARCHITECTURE,
+        GLM54_SYNC_FFN_ARCHITECTURE,
+    )
+
+    expected = (
+        {
+            GLM54_CAUSAL_LM_ARCHITECTURE,
+            GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
+            GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
+            GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
+            GLM54_SYNC_FFN_ARCHITECTURE,
+            GLM54_MEGA_FFN_ARCHITECTURE,
+        }
+        if registration.ascend_available
+        else set()
+    )
+
+    registration.plugin.register_afd()
+
+    assert set(registration.config_map) == expected
 
 
 def test_register_afd_accepts_active_backend_pin(registration, recwarn):
