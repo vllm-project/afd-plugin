@@ -277,7 +277,7 @@ def validate_gpu_model_runner_v2_config(
 
     if not has_afd_model_registration(
         vllm_config.model_config,
-        device_type=device_type,
+        device_type="cuda",
     ):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
 
@@ -392,7 +392,7 @@ def validate_npu_model_runner_v2_config(
 
     if not has_afd_model_registration(
         vllm_config.model_config,
-        device_type=device_type,
+        device_type="npu",
     ):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
 

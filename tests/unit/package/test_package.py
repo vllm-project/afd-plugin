@@ -58,7 +58,15 @@ def registration(monkeypatch, request):
         models[name] = path
 
     modules: dict[
-        str, dict[str, ModuleSpec | list[str] | SimpleNamespace | Callable[..., None]]
+        str,
+        dict[
+            str,
+            ModuleSpec
+            | list[str]
+            | SimpleNamespace
+            | Callable[..., None]
+            | dict[str, object],
+        ],
     ] = {
         "vllm": {"__spec__": ModuleSpec("vllm", loader=None), "__path__": []},
         "vllm.platforms": {
