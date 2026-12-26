@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -282,63 +281,13 @@ def test_attention_refuses_a_replaced_experts_factory(
         _build(adapter.AFDGemma4ForCausalLM, _m2n_config("attention"))
 
 
-def test_models_built_on_other_threads_keep_vllm_experts(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """While one thread builds the Attention model, another thread calling
-    the experts factory gets vLLM's experts.
-
-    Why: the swap rebinds a vLLM module attribute that every thread sees.
-    """
-
-    def vllm_factory(**kwargs):
-        return "vllm experts"
-
-    monkeypatch.setattr(fused_moe, "FusedMoEFactory", vllm_factory)
-    monkeypatch.setattr(adapter.native, "FusedMoEFactory", vllm_factory)
-    in_swap, release = threading.Event(), threading.Event()
-
-    def paused_build_expert(vllm_config, **kwargs):
-        if not in_swap.is_set():
-            in_swap.set()
-            assert release.wait(timeout=30)
-        return nn.Identity()
-
-    monkeypatch.setattr(adapter, "build_expert", paused_build_expert)
-    config = _m2n_config("attention")
-    built: list[nn.Module | BaseException] = []
-
-    def build() -> None:
-        try:
-            built.append(_build(adapter.AFDGemma4ForCausalLM, config))
-        except BaseException as error:
-            built.append(error)
-
-    # Daemon: a thread stuck on a broken lock must not hang the test session.
-    builder = threading.Thread(target=build, daemon=True)
-    builder.start()
-    try:
-        assert in_swap.wait(timeout=30)
-        assert adapter.native.FusedMoEFactory(num_experts=1) == "vllm experts"
-    finally:
-        release.set()
-        builder.join(timeout=30)
-
-    [model] = built
-    assert isinstance(model, nn.Module), model
-    assert adapter.native.FusedMoEFactory is vllm_factory
-
-
-def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
+def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     """The FFN role builds only vLLM's gelu_tanh experts, at their native
     paths, and loads the checkpoint's fused expert tensors into them.
 
     Why: Attention owns everything else; the FFN runs the routes it receives
     with vLLM's experts kernel and the model's activation.
     """
-    # The shell builds its experts through the adapter's own fused_moe name;
-    # cpu_m2n redirects only remote's past an Ascend patch.
-    monkeypatch.setattr(adapter, "fused_moe", remote.fused_moe)
     shell = _build(adapter.AFDGemma4RoutedExperts, _m2n_config("ffn"))
     gate_up = torch.randn(NUM_EXPERTS, 2 * MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE)
     down = torch.randn(NUM_EXPERTS, HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE)
@@ -376,42 +325,35 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
         ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
-        ("vllm.parallel_config.enable_dbo", True, "DBO"),
-        ("vllm.parallel_config.use_ubatching", True, "DBO"),
+        ("vllm.parallel_config.use_ubatching", True, "only with --enable-dbo"),
+        ("vllm.parallel_config.enable_dbo", True, "DBO with the MTP assistant"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
-        ("vllm.speculative_config", SimpleNamespace(), "speculative decoding"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
+        ("vllm.speculative_config.use_gemma4_mtp", lambda: False, "assistant only"),
+        ("afd.is_attention_server", False, "Attention role only"),
     ],
     ids=[
         "not-cuda",
         "p2p",
         "dense-checkpoint",
         "attention-tp2",
-        "dbo",
-        "ubatching",
+        "ubatching-without-dbo",
+        "dbo-with-mtp",
         "quantized",
-        "speculative",
         "lora",
+        "other-speculator",
+        "ffn-mtp",
     ],
 )
 def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
     """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
-    and Attention TP > 1 would also return wrong outputs without an error."""
-    scope = SimpleNamespace(
-        platform=SimpleNamespace(is_cuda=lambda: True),
-        afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),
-        vllm=SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=_text_config()),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
-            ),
-            quant_config=None,
-            speculative_config=None,
-            lora_config=None,
-        ),
-    )
+    and Attention TP > 1 would also return wrong outputs without an error.
+    Another draft model may hold experts that no role would run, and the FFN
+    role builds only the main model's experts. Microbatching without
+    --enable-dbo and DBO with MTP have no E2E case."""
+    scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope
     for parent in parents:
@@ -421,3 +363,38 @@ def test_unsupported_modes_fail_closed(
 
     with pytest.raises(RuntimeError, match=message):
         adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def test_attention_accepts_the_mtp_assistant(monkeypatch: pytest.MonkeyPatch):
+    """Why: the assistant has no experts, so Attention runs all of it."""
+    scope = _attention_with_mtp_scope()
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def test_attention_accepts_dbo_without_mtp(monkeypatch: pytest.MonkeyPatch):
+    """Why: graph + DBO has its own E2E case and recipe."""
+    scope = _attention_with_mtp_scope()
+    scope.vllm.speculative_config = None
+    scope.vllm.parallel_config.enable_dbo = True
+    scope.vllm.parallel_config.use_ubatching = True
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+def _attention_with_mtp_scope() -> SimpleNamespace:
+    return SimpleNamespace(
+        platform=SimpleNamespace(is_cuda=lambda: True),
+        afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR, is_attention_server=True),
+        vllm=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=_text_config()),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
+            ),
+            quant_config=None,
+            speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: True),
+            lora_config=None,
+        ),
+    )

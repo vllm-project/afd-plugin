@@ -242,8 +242,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 34 recipes,
-81 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 35 recipes,
+83 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -285,10 +285,13 @@ table marks service cases.
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
-| Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
+| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
 
-Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
-Attention TP2 rows because its adapter rejects both.
+Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
+Attention TP2 row because its adapter rejects Attention TP2. Its graph
+recipe, listed in the first Gemma 4 row, runs the MTP row when
+`MTP_MODEL_PATH` is set.
 The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
 experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
 SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and

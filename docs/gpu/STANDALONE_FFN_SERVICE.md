@@ -34,7 +34,7 @@ Routing, shared experts and dense layers run on Attention.
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
 | `DeepseekV41ForCausalLM` (text-only, service only, `--moe-backend marlin` for MXFP4 experts) | `AFDDeepseekV41RoutedExperts`, an FFN-only shell | `model.layers.<i>.ffn.experts` only: routed experts |
-| `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
+| `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
 | `GlmMoeDsaForCausalLM` (GLM-5.x, service only; validated with GLM-5.3 MXFP4xFP8 on GB200) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
 DeepSeek-V4 F holds the gate and shared experts of vLLM's native block but

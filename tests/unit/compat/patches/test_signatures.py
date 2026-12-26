@@ -190,6 +190,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="dbo-dispatch",
         ),
         pytest.param(
+            "vllm.v1.worker.gpu.spec_decode.gemma4.speculator",
+            "Gemma4Speculator",
+            "_create_draft_vllm_config",
+            "gpu_gemma4_mtp",
+            None,
+            id="gemma4-assistant-config",
+        ),
+        pytest.param(
             GPU_DP,
             None,
             "sync_cudagraph_and_dp_padding",
@@ -357,7 +365,7 @@ def test_patch_preserves_upstream_signature(
     ):
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
-        adapter_module == "gpu_mrv2_ubatching"
+        adapter_module in {"gpu_mrv2_ubatching", "gpu_gemma4_mtp"}
         or scope_name
         in {
             "fullgraph-replay",

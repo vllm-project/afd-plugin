@@ -84,7 +84,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-102 existing definitions: 81 CUDA and 21 NPU. Stable node IDs and the 19
+104 existing definitions: 83 CUDA and 21 NPU. Stable node IDs and the 19
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -288,8 +288,8 @@ FFN service and NCCL-transport IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the eight-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
-controls and two GPU-only standalone FFN service cases, with no `vllm serve`
-M2N case. Every DeepEP M2N case has a standalone FFN
+controls and four GPU-only standalone FFN service cases (one with the MTP
+assistant on Attention), with no `vllm serve` M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
 ([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
@@ -301,7 +301,8 @@ twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
 Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
 which reads `/metrics` before and after the task: every Attention engine must
 draft and accept tokens, and accept no more than it drafted. They set no
-acceptance-rate or throughput threshold.
+acceptance-rate or throughput threshold. Gemma 4's MTP case uses it the same
+way.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank

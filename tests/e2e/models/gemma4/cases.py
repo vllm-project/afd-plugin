@@ -5,17 +5,20 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 
 from tests.e2e.case import (
     Case,
     CaseEnvironment,
+    DboConfig,
     FfnService,
     Gsm8kSettings,
     Gsm8kTask,
     Mrv2Check,
     Phase,
 )
+from tests.e2e.checks.speculative import SpeculativeTask
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 # Native vLLM controls.
@@ -28,18 +31,30 @@ SCENARIOS = (
 DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-2a2f",
     "afd-deepep-m2n-faas-graph-2a2f",
+    "afd-deepep-m2n-faas-graph-dbo-2a2f",
 )
+# Attention also drafts with the Gemma 4 MTP assistant, a second checkpoint
+# (google/gemma-4-26B-A4B-it-assistant) named by MTP_MODEL_ENV.
+DEEPEP_M2N_MTP_SCENARIOS = ("afd-deepep-m2n-faas-graph-mtp-2a2f",)
+MTP_MODEL_ENV = "AFD_GPU_E2E_MTP_MODEL"
+MTP_SPECULATIVE_TOKENS = 3
+# With the assistant, vLLM's default H100 attention backend allows only
+# piecewise CUDA graphs, and AFD's Attention needs full decode graphs.
+MTP_ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The checkpoint names the multimodal class; every role serves the text model.
 TEXT_ONLY_ARGS = (
     "--hf-overrides",
     json.dumps({"architectures": ["Gemma4ForCausalLM"]}, separators=(",", ":")),
 )
-# On H100, vLLM 0.34 picks FA4 for Gemma 4, which corrupts its output even
-# without AFD (native GSM8K 1/7); Triton attention is correct.
-ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
-GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
+# Every case runs 24 questions, 12 at a time: on the first 7 the model gets 1
+# to 4 right on either attention backend, too close to the gate, and 12
+# requests keep both Attention engines busy in the DBO and MTP cases.
+GSM8K_CONCURRENCY = 12
+GSM8K_SAMPLES = 2 * GSM8K_CONCURRENCY
+DBO_DECODE_THRESHOLD = 2
+DBO_PREFILL_THRESHOLD = 8
 CAPTURE_SIZE = 8
 MAX_MODEL_LEN = 4096
 
@@ -47,14 +62,16 @@ MAX_MODEL_LEN = 4096
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     if environment.device_backend != "gpu":
         raise ValueError("Gemma 4 CUDA E2E requires the gpu backend")
-    # baseline, graph, Attention DP, FFN ranks
+    # baseline, graph, DBO, MTP, Attention DP, FFN ranks
     profiles = {
-        "baseline-eager": (True, False, 4, 0),
-        "baseline-graph": (True, True, 4, 0),
-        "afd-deepep-m2n-faas-eager-2a2f": (False, False, 2, 2),
-        "afd-deepep-m2n-faas-graph-2a2f": (False, True, 2, 2),
+        "baseline-eager": (True, False, False, False, 4, 0),
+        "baseline-graph": (True, True, False, False, 4, 0),
+        "afd-deepep-m2n-faas-eager-2a2f": (False, False, False, False, 2, 2),
+        "afd-deepep-m2n-faas-graph-2a2f": (False, True, False, False, 2, 2),
+        "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, False, 2, 2),
+        "afd-deepep-m2n-faas-graph-mtp-2a2f": (False, True, False, True, 2, 2),
     }
-    baseline, graph, attention_dp, ffn_ranks = profiles[case_id]
+    baseline, graph, dbo, mtp, attention_dp, ffn_ranks = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     deployment = execution.deployment(
         backend="gpu",
@@ -62,6 +79,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         ffn=None if baseline else (ffn_ranks, 1),
         connector=None if baseline else "DeepEPM2NAFDConnector",
         compute_gate_on_attention=not baseline,
+        dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
         capture_size=CAPTURE_SIZE,
     )
     if baseline:
@@ -77,6 +95,37 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             ffn=replace(deployment.ffn, vllm_args=TEXT_ONLY_ARGS),
             ffn_service=FfnService(FFN_SERVICE_BACKEND),
         )
+    if mtp:
+        assistant = os.environ.get(MTP_MODEL_ENV)
+        if not assistant:
+            raise ValueError(f"{MTP_MODEL_ENV} must name the MTP assistant")
+        speculative_config = {
+            "method": "mtp",
+            "model": assistant,
+            "num_speculative_tokens": MTP_SPECULATIVE_TOKENS,
+        }
+        # The assistant has no experts, so only Attention gets it. A decode
+        # step verifies 1 + MTP_SPECULATIVE_TOKENS tokens per request.
+        deployment = replace(
+            deployment,
+            attention=replace(
+                deployment.attention,
+                vllm_args=(
+                    "--speculative-config",
+                    json.dumps(speculative_config, separators=(",", ":")),
+                    *MTP_ATTENTION_BACKEND_ARGS,
+                ),
+            ),
+            cudagraph_capture_size=CAPTURE_SIZE * (1 + MTP_SPECULATIVE_TOKENS),
+        )
+    gsm8k = Gsm8kTask(
+        Gsm8kSettings(
+            sample_limit=GSM8K_SAMPLES,
+            threshold=GSM8K_THRESHOLD,
+            num_concurrent=GSM8K_CONCURRENCY,
+            minimum_samples=GSM8K_SAMPLES,
+        )
+    )
     return Case(
         id=case_id,
         model="Gemma 4 26B-A4B",
@@ -85,18 +134,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         common_vllm_args=(
             f"--max-model-len={MAX_MODEL_LEN}",
             *TEXT_ONLY_ARGS,
-            *ATTENTION_BACKEND_ARGS,
         ),
         phases=(
             Phase(
                 "evaluation",
-                Gsm8kTask(
-                    Gsm8kSettings(
-                        sample_limit=GSM8K_SAMPLES,
-                        threshold=GSM8K_THRESHOLD,
-                    )
-                ),
-                (Mrv2Check(("attention", "ffn"), graph=True),)
+                SpeculativeTask(gsm8k, engines=attention_dp) if mtp else gsm8k,
+                (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if not baseline and graph
                 else (),
             ),
@@ -108,5 +151,12 @@ if __name__ == "__main__":
     from tests.e2e.runner import case_main
 
     raise SystemExit(
-        case_main(build_case, (*SCENARIOS, *DEEPEP_M2N_FFN_SERVICE_SCENARIOS))
+        case_main(
+            build_case,
+            (
+                *SCENARIOS,
+                *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+                *DEEPEP_M2N_MTP_SCENARIOS,
+            ),
+        )
     )
