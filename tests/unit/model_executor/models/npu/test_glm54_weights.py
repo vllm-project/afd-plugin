@@ -16,6 +16,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
     filter_glm54_role_weights,
+    flatten_glm54_runtime_quant_config,
     glm54_checkpoint_weight_roles,
     map_glm54_checkpoint_weight,
 )
@@ -214,6 +215,18 @@ def test_map_checkpoint_weight_normalizes_language_prefix_and_indexer_name():
     assert tensor == "value"
 
 
+def test_map_checkpoint_weight_normalizes_both_language_prefixes():
+    for prefix in ("model.language_model.", "language_model.model."):
+        name, tensor = map_glm54_checkpoint_weight(
+            f"{prefix}layers.54.mlp.gate.weight",
+            "value",
+            None,
+        )
+
+        assert name == "model.layers.54.mlp.gate.weight"
+        assert tensor == "value"
+
+
 def test_map_checkpoint_weight_renames_mxfp8_scale_and_views_e8m0():
     torch = pytest.importorskip("torch")
 
@@ -237,6 +250,98 @@ def test_map_checkpoint_weight_keeps_non_mxfp8_scale_inv_name():
 
     assert name == "model.layers.3.mlp.experts.0.w13_weight_scale_inv"
     assert tensor == "value"
+
+
+def test_both_language_prefixes_reach_native_canonical_layer_remap():
+    pytest.importorskip("vllm_ascend")
+    from vllm_ascend.models.glm54.layout import (
+        Glm54Layout,
+        remap_glm54_weight_name,
+    )
+
+    layout = Glm54Layout(26, 28, 2, 78)
+    for prefix in ("model.language_model.", "language_model.model."):
+        name, _ = map_glm54_checkpoint_weight(
+            f"{prefix}layers.54.mlp.gate.weight",
+            "value",
+            None,
+        )
+
+        assert name == "model.layers.54.mlp.gate.weight"
+        assert (
+            remap_glm54_weight_name(name, layout)
+            == "model.layers.82.mlp.gate.weight"
+        )
+
+
+def test_flatten_runtime_quant_config_projects_exclusions_to_flat_model_names():
+    quant_config = SimpleNamespace(
+        get_name=lambda: "modelopt_mxfp8",
+        exclude_modules=[
+            "language_model.model.layers.0.self_attn.kv_b_proj",
+            "language_model.model.layers.104.mlp.experts.0.w2_weight",
+            "language_model.lm_head.weight",
+        ],
+        ignored_layers=(
+            "language_model.model.layers.54.mlp.gate.weight",
+        ),
+        quant_description={
+            "language_model.model.layers.54.mlp.gate.weight": "W8A8",
+            "optional": {"format": "mx"},
+        },
+    )
+
+    flattened = flatten_glm54_runtime_quant_config(quant_config)
+
+    assert flattened is not quant_config
+    assert flattened.exclude_modules == [
+        "model.layers.0.self_attn.kv_b_proj",
+        "model.layers.104.mlp.experts.0.w2_weight",
+        "lm_head.weight",
+    ]
+    assert flattened.ignored_layers == (
+        "model.layers.54.mlp.gate.weight",
+    )
+    assert flattened.quant_description == {
+        "model.layers.54.mlp.gate.weight": "W8A8",
+        "optional": {"format": "mx"},
+    }
+    assert quant_config.exclude_modules == [
+        "language_model.model.layers.0.self_attn.kv_b_proj",
+        "language_model.model.layers.104.mlp.experts.0.w2_weight",
+        "language_model.lm_head.weight",
+    ]
+    assert quant_config.ignored_layers == (
+        "language_model.model.layers.54.mlp.gate.weight",
+    )
+
+
+def test_flattened_quant_exclusions_match_modelopt_matcher():
+    pytest.importorskip("vllm")
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMxFp8Config,
+    )
+
+    quant_config = SimpleNamespace(
+        exclude_modules=[
+            "language_model.model.layers.0.self_attn.kv_b_proj",
+            "language_model.model.layers.54.mlp.experts",
+            "language_model.model.layers.104.self_attn.q_b_proj",
+            "language_model.lm_head",
+        ],
+    )
+    flattened = flatten_glm54_runtime_quant_config(quant_config)
+    config = ModelOptMxFp8Config(
+        is_checkpoint_mxfp8_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=flattened.exclude_modules,
+    )
+
+    assert config.is_layer_excluded("model.layers.0.self_attn.kv_b_proj")
+    assert config.is_layer_excluded("model.layers.54.mlp.experts")
+    assert config.is_layer_excluded("model.layers.104.self_attn.q_b_proj")
+    assert config.is_layer_excluded("lm_head")
+    assert not config.is_layer_excluded("model.layers.0.self_attn.q_b_proj")
 
 
 def test_filter_yields_only_selected_role_weights():

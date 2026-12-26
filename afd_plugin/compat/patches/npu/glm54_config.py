@@ -41,6 +41,10 @@ _GLM54_NATIVE_ARCHITECTURES: Final[frozenset[str]] = frozenset(
         GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
     )
 )
+def is_glm54_afd_architecture(architecture: str) -> bool:
+    return architecture in _GLM54_KNOWN_ARCHITECTURES
+
+
 _GLM54_F_ALIASES: Final[dict[str, str]] = {
     GLM54_SYNC_FFN_ARCHITECTURE: CAMP2P_CONNECTOR,
     GLM54_MEGA_FFN_ARCHITECTURE: MEGA_CONNECTOR,
@@ -254,7 +258,11 @@ def _native_glm54_config_module() -> ModuleType:
     return config
 
 
-def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
+def validate_glm54_afd_common_config(
+    vllm_config: VllmConfig,
+    *,
+    check_sequence_parallel: bool = True,
+) -> None:
     """Reject AFD GLM topologies that need a different invocation contract."""
     text_config = vllm_config.model_config.hf_text_config
     if getattr(text_config, "moe_layer_freq", 1) != 1:
@@ -263,7 +271,10 @@ def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
             "non-contiguous MoE layers need a shared A/F layer-kind plan"
         )
     parallel_config = vllm_config.parallel_config
-    if parallel_config.use_sequence_parallel_moe:
+    if (
+        check_sequence_parallel
+        and parallel_config.use_sequence_parallel_moe
+    ):
         raise ValueError("GLM-5.4 AFD does not support sequence-parallel MoE")
     if getattr(parallel_config, "enable_dbo", False) or getattr(
         parallel_config, "use_ubatching", False
@@ -278,17 +289,14 @@ def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
         raise ValueError("GLM-5.4 AFD does not support HiSparse in stage 1")
 
 
-def _validate_glm54_ffn_config(
+def validate_glm54_afd_effective_config(
     vllm_config: VllmConfig,
-    native_config: ModuleType,
+    *,
+    role: str = "ffn",
 ) -> None:
-    """Run the F-only GLM checks without A SFA/attention/KV/Graph gates."""
-    model_config = vllm_config.model_config
-    text_config = model_config.hf_text_config
-    native_config.LoopConfig.from_hf_config(text_config)
-
+    """Check constraints that are only final after platform config resolves."""
     parallel_config = vllm_config.parallel_config
-    if parallel_config.pipeline_parallel_size != 1:
+    if getattr(parallel_config, "pipeline_parallel_size", 1) != 1:
         raise ValueError("GLM-5.4 currently requires PP=1")
     if getattr(parallel_config, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
@@ -301,12 +309,18 @@ def _validate_glm54_ffn_config(
     ):
         raise ValueError("GLM-5.4 supports native FP8/MXFP8 or Ascend quantization")
 
+    model_config = vllm_config.model_config
     dtype = getattr(model_config, "dtype", None)
     if dtype is not None:
         import torch
 
         if dtype != torch.bfloat16:
-            raise ValueError("GLM-5.4 FFN requires BF16")
+            raise ValueError(f"GLM-5.4 {role} requires BF16")
+
+
+def validate_glm54_afd_ffn_effective_config(vllm_config: VllmConfig) -> None:
+    """Compatibility wrapper for the F-side effective config check."""
+    validate_glm54_afd_effective_config(vllm_config, role="ffn")
 
 
 class AFDGlm54ModelConfig:
@@ -325,7 +339,7 @@ class AFDGlm54ModelConfig:
             native_config.Glm54ModelConfig.verify_and_update_config(vllm_config)
             return
 
-        vllm_config.model_config = normalize_glm54_model_config(
+        model_config = normalize_glm54_model_config(
             vllm_config.model_config,
             role=afd_config.role,
             connector=afd_config.connector,
@@ -334,9 +348,17 @@ class AFDGlm54ModelConfig:
             ),
             text_only_conditional_generation_available=True,
         )
-        validate_glm54_afd_common_config(vllm_config)
+        if afd_config.role in ("attention", "ffn"):
+            model_config.multimodal_config = None
+        vllm_config.model_config = model_config
+        validate_glm54_afd_common_config(
+            vllm_config,
+            check_sequence_parallel=False,
+        )
         if afd_config.role == "ffn":
-            _validate_glm54_ffn_config(vllm_config, native_config)
+            native_config.LoopConfig.from_hf_config(
+                vllm_config.model_config.hf_text_config
+            )
         else:
             native_config.Glm54ModelConfig.verify_and_update_config(vllm_config)
 
@@ -361,9 +383,12 @@ __all__ = [
     "GLM54_CONDITIONAL_GENERATION_ARCHITECTURE",
     "GLM54_MEGA_FFN_ARCHITECTURE",
     "GLM54_SYNC_FFN_ARCHITECTURE",
+    "is_glm54_afd_architecture",
     "native_glm54_architecture",
     "normalize_glm54_model_config",
     "register_glm54_model_configs",
     "select_glm54_architecture",
     "validate_glm54_afd_common_config",
+    "validate_glm54_afd_effective_config",
+    "validate_glm54_afd_ffn_effective_config",
 ]
