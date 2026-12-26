@@ -171,12 +171,8 @@ def test_manifest_requires_at_least_two_loop_cycles():
 def test_checkpoint_roles_encode_sync_and_async_placement(
     name, sync_roles, async_roles
 ):
-    assert glm54_checkpoint_weight_roles(
-        name, routes_on_attention=False
-    ) == sync_roles
-    assert glm54_checkpoint_weight_roles(
-        name, routes_on_attention=True
-    ) == async_roles
+    assert glm54_checkpoint_weight_roles(name, routes_on_attention=False) == sync_roles
+    assert glm54_checkpoint_weight_roles(name, routes_on_attention=True) == async_roles
 
 
 @pytest.mark.parametrize(
@@ -189,9 +185,7 @@ def test_checkpoint_roles_encode_sync_and_async_placement(
     ],
 )
 def test_vision_and_mtp_paths_are_explicitly_unowned(name):
-    assert glm54_checkpoint_weight_roles(
-        name, routes_on_attention=True
-    ) == frozenset()
+    assert glm54_checkpoint_weight_roles(name, routes_on_attention=True) == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -304,9 +298,7 @@ def test_ffn_modules_deduplicate_physical_banks_with_canonical_prefixes():
     assert [module.canonical_module_slot for module in modules] == list(
         plan.canonical_modules
     )
-    assert [module.physical_bank for module in modules] == list(
-        plan.physical_banks
-    )
+    assert [module.physical_bank for module in modules] == list(plan.physical_banks)
     coda = next(module for module in modules if module.canonical_module_slot == 82)
     assert coda.physical_bank == 54
     assert coda.native_moe_index == 51

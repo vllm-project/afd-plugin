@@ -1077,18 +1077,14 @@ def test_glm_execution_plan_keeps_logical_wire_and_canonical_moe_index():
         update_connector_state=False,
     )
 
-    expected = [
-        (stage, call.logical_slot)
-        for call in plan.calls
-        for stage in (0, 1)
-    ]
+    expected = [(stage, call.logical_slot) for call in plan.calls for stage in (0, 1)]
     assert connector.recv == expected
     assert len(connector.recv) == 206
     assert forwarded == [
         call.canonical_module_slot for call in plan.calls for _ in (0, 1)
     ]
     assert built == list(plan.canonical_modules)
-    index_by_logical = {}
+    index_by_logical: dict[int, int] = {}
     for (_, logical), context in zip(connector.recv, contexts, strict=True):
         assert context.moe_layer_index is not None
         index_by_logical.setdefault(logical, context.moe_layer_index)

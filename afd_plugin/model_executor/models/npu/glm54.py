@@ -110,7 +110,8 @@ class Glm54FfnShell(nn.Module):
 def _load_glm54_native() -> SimpleNamespace:
     """Import the pinned 0.34 GLM backport only when constructing an adapter."""
     from vllm.model_executor.models import deepseek_v2
-    from vllm_ascend.models.glm54 import layout, model as glm_model
+    from vllm_ascend.models.glm54 import layout
+    from vllm_ascend.models.glm54 import model as glm_model
 
     return SimpleNamespace(
         deepseek_v2=deepseek_v2,
@@ -178,7 +179,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
                 getattr(text_config, "qk_rope_head_dim", 0) == 0,
             )
         )
-        self.fused_shared_expert_layers = frozenset()
+        self.fused_shared_expert_layers: frozenset[int] = frozenset()
         self.num_redundant_experts = int(
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )

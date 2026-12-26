@@ -115,9 +115,7 @@ def select_glm54_architecture(
             f"CAMAsyncMegaAFDConnector, got {connector!r}"
         )
     if architecture not in _GLM54_KNOWN_ARCHITECTURES:
-        raise ValueError(
-            f"Unsupported GLM-5.4 architecture alias: {architecture!r}"
-        )
+        raise ValueError(f"Unsupported GLM-5.4 architecture alias: {architecture!r}")
 
     if architecture in _GLM54_F_ALIASES:
         if role != "ffn":
@@ -266,24 +264,18 @@ def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
         )
     parallel_config = vllm_config.parallel_config
     if parallel_config.use_sequence_parallel_moe:
-        raise ValueError(
-            "GLM-5.4 AFD does not support sequence-parallel MoE"
-        )
+        raise ValueError("GLM-5.4 AFD does not support sequence-parallel MoE")
     if getattr(parallel_config, "enable_dbo", False) or getattr(
         parallel_config, "use_ubatching", False
     ):
-        raise ValueError(
-            "GLM-5.4 AFD does not support DBO or micro-batching"
-        )
+        raise ValueError("GLM-5.4 AFD does not support DBO or micro-batching")
     if getattr(vllm_config, "speculative_config", None) is not None:
         raise ValueError(
             "GLM-5.4 AFD does not support MTP/speculative decoding in stage 1"
         )
     attention_config = getattr(vllm_config, "attention_config", None)
     if getattr(attention_config, "hisparse_config", None) is not None:
-        raise ValueError(
-            "GLM-5.4 AFD does not support HiSparse in stage 1"
-        )
+        raise ValueError("GLM-5.4 AFD does not support HiSparse in stage 1")
 
 
 def _validate_glm54_ffn_config(
@@ -307,9 +299,7 @@ def _validate_glm54_ffn_config(
         and getattr(quant_config, "get_name", lambda: "")()
         not in _GLM54_SUPPORTED_QUANTIZATION
     ):
-        raise ValueError(
-            "GLM-5.4 supports native FP8/MXFP8 or Ascend quantization"
-        )
+        raise ValueError("GLM-5.4 supports native FP8/MXFP8 or Ascend quantization")
 
     dtype = getattr(model_config, "dtype", None)
     if dtype is not None:
@@ -325,18 +315,14 @@ class AFDGlm54ModelConfig:
     @staticmethod
     def verify_and_update_model_config(model_config) -> None:
         native_config = _native_glm54_config_module()
-        native_config.Glm54ModelConfig.verify_and_update_model_config(
-            model_config
-        )
+        native_config.Glm54ModelConfig.verify_and_update_model_config(model_config)
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         afd_config = parse_optional_afd_config(vllm_config, validate=False)
         native_config = _native_glm54_config_module()
         if afd_config is None:
-            native_config.Glm54ModelConfig.verify_and_update_config(
-                vllm_config
-            )
+            native_config.Glm54ModelConfig.verify_and_update_config(vllm_config)
             return
 
         vllm_config.model_config = normalize_glm54_model_config(
@@ -352,9 +338,7 @@ class AFDGlm54ModelConfig:
         if afd_config.role == "ffn":
             _validate_glm54_ffn_config(vllm_config, native_config)
         else:
-            native_config.Glm54ModelConfig.verify_and_update_config(
-                vllm_config
-            )
+            native_config.Glm54ModelConfig.verify_and_update_config(vllm_config)
 
 
 def register_glm54_model_configs(

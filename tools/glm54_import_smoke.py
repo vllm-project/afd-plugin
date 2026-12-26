@@ -37,7 +37,6 @@ def _probe_environment():
     import torch_npu
     import vllm
     import vllm_ascend
-
     from vllm.platforms import current_platform
 
     print(
@@ -82,13 +81,13 @@ def _probe_config_map():
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     from afd_plugin.compat.patches.npu.glm54_config import (
-        AFDGlm54ModelConfig,
         GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
         GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
         GLM54_CAUSAL_LM_ARCHITECTURE,
         GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
         GLM54_MEGA_FFN_ARCHITECTURE,
         GLM54_SYNC_FFN_ARCHITECTURE,
+        AFDGlm54ModelConfig,
     )
 
     architectures = (
@@ -137,20 +136,18 @@ def _probe_admission_helper():
 
     def accepted(architecture: str) -> bool:
         return has_afd_model_registration(
-            SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=[architecture])
-            )
+            SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
         )
 
     if not accepted(GLM54_AFD_CAUSAL_LM_ARCHITECTURE):
         raise AssertionError("A alias is not admitted")
     if not accepted(GLM54_SYNC_FFN_ARCHITECTURE):
         raise AssertionError("F alias is not admitted")
-    if accepted(GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE):
-        raise AssertionError("unimplemented conditional alias is admitted")
+    if not accepted(GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE):
+        raise AssertionError("text-only conditional alias is not admitted")
     if accepted(GLM54_MEGA_FFN_ARCHITECTURE):
         raise AssertionError("unimplemented Mega alias is admitted")
-    return "F/A admitted; conditional/Mega rejected"
+    return "F/A and text-only conditional admitted; Mega rejected"
 
 
 def main() -> int:
@@ -164,16 +161,9 @@ def main() -> int:
     )
     for name, probe in stages:
         if not _stage(name, probe):
-            print(
-                "RESULT: "
-                f"task=glm54-stage1-import-smoke "
-                f"stage={name} status=FAIL"
-            )
+            print(f"RESULT: task=glm54-stage1-import-smoke stage={name} status=FAIL")
             return 1
-    print(
-        "RESULT: "
-        f"task=glm54-stage1-import-smoke stage=all status=PASS"
-    )
+    print("RESULT: task=glm54-stage1-import-smoke stage=all status=PASS")
     return 0
 
 

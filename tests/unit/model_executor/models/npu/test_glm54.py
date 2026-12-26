@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Protocol
 
 import pytest
 
 torch = pytest.importorskip("torch")
+
+from torch import nn  # noqa: E402
 
 from afd_plugin.config import CAMP2P_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall  # noqa: E402
@@ -87,7 +90,12 @@ def test_shell_rejects_dense_or_unknown_logical_slots():
         shell.compute_ffn_output(torch.tensor([[1.0]]), layer_idx=0)
 
 
-def _fake_native(built: list[object]) -> SimpleNamespace:
+class _BuiltMoE(Protocol):
+    prefix: str
+    apply_routed_scale_to_output: bool
+
+
+def _fake_native(built: list[_BuiltMoE]) -> SimpleNamespace:
     class _Layout:
         @staticmethod
         def from_config(_config):
@@ -95,7 +103,7 @@ def _fake_native(built: list[object]) -> SimpleNamespace:
                 start=26, loop_layers=28, cycles=2, physical_layers=78
             )
 
-    class _MoE(torch.nn.Module):
+    class _MoE(nn.Module):
         def __init__(
             self,
             *,
@@ -152,7 +160,7 @@ def _sync_ffn_config(*, role: str = "ffn", connector: str = CAMP2P_CONNECTOR):
 
 
 def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
-    built: list[object] = []
+    built: list[_BuiltMoE] = []
     monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
 
     model = AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
@@ -178,7 +186,7 @@ def test_sync_ffn_matches_034_moe_routed_scale_flag(
     rocm_aiter_enabled,
     expected,
 ):
-    built: list[object] = []
+    built: list[_BuiltMoE] = []
     native = _fake_native(built)
     native.deepseek_v2.rocm_aiter_ops = SimpleNamespace(
         is_fused_moe_enabled=lambda: rocm_aiter_enabled
@@ -187,9 +195,7 @@ def test_sync_ffn_matches_034_moe_routed_scale_flag(
 
     AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
     assert built
-    assert all(
-        module.apply_routed_scale_to_output is expected for module in built
-    )
+    assert all(module.apply_routed_scale_to_output is expected for module in built)
 
 
 def test_sync_ffn_filters_checkpoint_to_ffn_owned_tensors(monkeypatch):

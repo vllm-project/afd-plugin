@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Final, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 from afd_plugin.model_executor.models._weight_utils import (
@@ -21,6 +21,10 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
+
+if TYPE_CHECKING:
+    import torch
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 _Weight = TypeVar("_Weight")
 
@@ -144,9 +148,7 @@ class Glm54ExecutionPlan:
         for call in self.calls:
             previous = by_canonical.get(call.canonical_module_slot)
             if previous is not None and previous.physical_bank != call.physical_bank:
-                raise ValueError(
-                    "GLM-5.4 canonical module has multiple physical banks"
-                )
+                raise ValueError("GLM-5.4 canonical module has multiple physical banks")
             if previous is None:
                 by_canonical[call.canonical_module_slot] = call
         return tuple(
@@ -185,8 +187,7 @@ def _effective_slot_order(
     physical_layers: int,
 ) -> Iterator[int]:
     first_loop_end = start + loop_layers
-    for slot in range(start):
-        yield slot
+    yield from range(start)
     for cycle in range(cycles):
         offset = cycle * loop_layers
         yield from range(start + offset, first_loop_end + offset)
@@ -247,19 +248,13 @@ def build_glm54_execution_plan(
             (logical_slot, physical_bank, canonical_by_physical[physical_bank])
         )
 
-    physical_banks = tuple(
-        sorted({physical_bank for _, physical_bank, _ in pending})
-    )
-    canonical_modules = tuple(
-        sorted({canonical for _, _, canonical in pending})
-    )
+    physical_banks = tuple(sorted({physical_bank for _, physical_bank, _ in pending}))
+    canonical_modules = tuple(sorted({canonical for _, _, canonical in pending}))
     wire_bank_slots = {
-        physical_bank: slot
-        for slot, physical_bank in enumerate(physical_banks)
+        physical_bank: slot for slot, physical_bank in enumerate(physical_banks)
     }
     native_moe_indices = {
-        canonical: index
-        for index, canonical in enumerate(canonical_modules)
+        canonical: index for index, canonical in enumerate(canonical_modules)
     }
     calls = tuple(
         Glm54FfnCall(
@@ -285,9 +280,9 @@ def build_glm54_execution_plan(
 
 def map_glm54_checkpoint_weight(
     name: str,
-    tensor: _Weight,
-    quant_config: object | None,
-) -> tuple[str, _Weight]:
+    tensor: torch.Tensor,
+    quant_config: QuantizationConfig | None,
+) -> tuple[str, torch.Tensor]:
     """Map one checkpoint tensor to the 0.34 GLM loader names.
 
     The 0.34-era GLM snapshot does not carry the newer
