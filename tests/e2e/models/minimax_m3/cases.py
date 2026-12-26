@@ -14,12 +14,11 @@ from tests.e2e.case import (
     Case,
     CaseEnvironment,
     Deployment,
-    Gsm8kSettings,
-    Gsm8kTask,
     Mrv2Check,
     Phase,
     Role,
 )
+from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 
 MODEL_NAME = "MiniMax-M3.1-Flash"
 SCENARIOS = {
@@ -33,10 +32,6 @@ NATIVE_PLUGINS = (
     "ascend,ascend_model,ascend_model_loader,ascend_kv_connector,"
     "ascend_service_profiling"
 )
-GSM8K_SAMPLES = 100
-GSM8K_THRESHOLD = 0.90
-GSM8K_CONCURRENCY = 4
-GSM8K_OUTPUT_TOKENS = 2048
 MAX_MODEL_LEN = 9216
 MAX_NUM_SEQS = 16
 MAX_NUM_BATCHED_TOKENS = 3072
@@ -98,15 +93,11 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         common_vllm_args=common_args,
         phases=(
             Phase(
-                "gsm8k",
-                Gsm8kTask(
-                    Gsm8kSettings(
-                        sample_limit=GSM8K_SAMPLES,
-                        threshold=GSM8K_THRESHOLD,
-                        num_concurrent=GSM8K_CONCURRENCY,
-                        max_gen_toks=GSM8K_OUTPUT_TOKENS,
-                        minimum_samples=GSM8K_SAMPLES,
-                    )
+                "lifecycle",
+                CompletionTask(
+                    check_answer=False,
+                    num_requests=4,
+                    max_tokens=128,
                 ),
                 (Mrv2Check(("attention", "ffn"), graph=True),) if graph else (),
             ),

@@ -23,7 +23,7 @@
 | batch token budget | 3072 | 未覆盖，使用运行栈默认 |
 | KV cache dtype | native `auto`，未覆盖 CLI | native `auto`，未覆盖 CLI |
 | HTTP / rendezvous | 默认 8000、8001 / 1239 | 18000、18001 / 6239 |
-| 判据 | GSM8K-100 >= 0.90；Graph 检查两角色 replay；strict cleanup | 16 条 greedy 输出一致及分阶段诊断 |
+| 判据 | 4 条并发非空 chat；Graph 检查两角色 replay；strict cleanup；精度另用 AISBench 0-shot chat GSM8K-100 >= 0.90 | 16 条 greedy 输出一致及分阶段诊断 |
 
 12-03 的历史 A5 4A4F 报告明确记录了 FP8 KV；该证据属于当时的构建。
 本轮 E2E 保持 native `auto` 默认，先验证角色拆分。若另测 FP8 KV，单独记录

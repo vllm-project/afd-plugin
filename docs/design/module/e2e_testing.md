@@ -386,6 +386,16 @@ of four chat requests and verifies repeated non-empty answers, service liveness,
 and strict cleanup. It does not check answer correctness or qualify graph
 replay, and it is outside the four-device PR gate and the CI selections.
 
+MiniMax-M3 has five manual/periodic NPU cases in
+`tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py`: a four-device native
+control, four-device 2A2F eager/graph and eight-device 4A4F eager/graph.
+Each is a lifecycle/chat-liveness case with strict cleanup; graph cases also
+require Attention/FFN replay evidence. Accuracy for the model is measured
+separately with AISBench 0-shot chat, not by this E2E task. Checkpoint
+capacity must match the selected layout. These cases are not added to the
+four-device CUDA PR selections, and the historical eight-device manual report
+does not stand in for executing the four-device cases.
+
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
 native MRV2
