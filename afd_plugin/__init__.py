@@ -189,6 +189,21 @@ _MODEL_REGISTRATIONS = MappingProxyType(
     }
 )
 
+_GLM54_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "AFDGlmLoopForCausalLM": (
+            "afd_plugin.model_executor.models.npu.glm54_a:AFDGlm54ForCausalLM"
+        ),
+        "AFDGlm54SyncFFN": (
+            "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
+        ),
+        "AFDGlm54TextOnlyConditionalGeneration": (
+            "afd_plugin.model_executor.models.npu.glm54_a:"
+            "AFDGlm54TextOnlyConditionalGeneration"
+        ),
+    }
+)
+
 
 def register_afd() -> None:
     """Entry point for ``vllm.general_plugins``.
@@ -265,11 +280,26 @@ def register_afd() -> None:
         )
 
         apply_afd_ascend_config_patch()
+        if importlib.util.find_spec("vllm_ascend") is not None:
+            try:
+                from afd_plugin.compat.patches.npu.glm54_config import (
+                    register_glm54_model_configs,
+                )
+            except ImportError:
+                _logger.debug(
+                    "AFD plugin: GLM-5.4 config registration skipped",
+                    exc_info=True,
+                )
+            else:
+                register_glm54_model_configs()
 
     from vllm.model_executor.models import ModelRegistry
 
     for model_arch, model_cls in _MODEL_REGISTRATIONS.items():
         ModelRegistry.register_model(f"AFD{model_arch}", model_cls)
+    if device_type == "npu":
+        for model_alias, model_cls in _GLM54_MODEL_REGISTRATIONS.items():
+            ModelRegistry.register_model(model_alias, model_cls)
 
     _registered = True
 
@@ -288,6 +318,7 @@ __all__ = [
     "_DEEPSEEK_MODEL_REGISTRATIONS",
     "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
     "_GEMMA4_MODEL_REGISTRATIONS",
+    "_GLM54_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",

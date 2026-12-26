@@ -30,6 +30,21 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from afd_plugin.model_executor.ffn.execution import (  # noqa: E402
+    FfnExecutionCall,
+    resolve_ffn_execution_plan,
+)
+from afd_plugin.model_executor.models.npu.glm54 import (  # noqa: E402
+    Glm54FfnShell,
+)
+from afd_plugin.model_executor.models.npu.glm54_weights import (  # noqa: E402
+    build_glm54_execution_plan,
+)
+from afd_plugin.v1.worker.ffn_metadata import (  # noqa: E402
+    _set_moe_layer_index as _real_set_moe_layer_index,
+)
+from tests.unit.fakes.glm54 import Glm54TestLayout  # noqa: E402
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _MODULE_PATH = (
     _REPO_ROOT
@@ -777,13 +792,20 @@ _FFN_RUNNER_PATH = (
 )
 
 
-def _load_ffn_forward():
+def _load_ffn_forward(
+    *,
+    set_moe_layer_index=None,
+    all_moe_layers=None,
+    contexts=None,
+    ffn_layer_indices=None,
+):
     """Execute the real ``_ffn_forward`` from the NPU FFN runner source.
 
     Importing the runner pulls in vLLM and the Ascend runtime, so the method is
-    executed against stand-ins for the six helpers it calls. Everything that
-    decides which keywords reach the model -- the payload read and the
-    ``recv_routing`` branch -- is the code from the file.
+    executed against stand-ins for the helpers it calls. Everything that
+    decides which keywords reach the model -- the payload read, the
+    ``recv_routing`` branch and the execution-plan path -- is the code from the
+    file.
     """
     tree = ast.parse(_FFN_RUNNER_PATH.read_text(encoding="utf-8"))
     runner = next(
@@ -807,7 +829,14 @@ def _load_ffn_forward():
 
     @contextlib.contextmanager
     def ascend_forward_context(**_kwargs):
-        yield types.SimpleNamespace(additional_kwargs={})
+        context = types.SimpleNamespace(
+            additional_kwargs={},
+            all_moe_layers=all_moe_layers if all_moe_layers is not None else (),
+            moe_layer_index=None,
+        )
+        if contexts is not None:
+            contexts.append(context)
+        yield context
 
     namespace: dict[str, Any] = {
         "torch": torch,
@@ -816,12 +845,22 @@ def _load_ffn_forward():
         "_ffn_token_counts_across_ranks": lambda *args, **kwargs: torch.tensor([4]),
         "_ffn_token_count_for_rank": lambda *args, **kwargs: 4,
         "_to_dp_level_token_counts": lambda counts, **kwargs: counts,
-        "_ffn_layer_indices": lambda _runner: [0],
+        "_ffn_layer_indices": (
+            ffn_layer_indices
+            if ffn_layer_indices is not None
+            else (lambda _runner: [0])
+        ),
         "ascend_forward_context": ascend_forward_context,
-        "_set_moe_layer_index": lambda *args, **kwargs: None,
+        "_set_moe_layer_index": (
+            set_moe_layer_index
+            if set_moe_layer_index is not None
+            else (lambda *args, **kwargs: None)
+        ),
         "_send_ffn_output": lambda connector, output, context, **kwargs: (
             connector.send_ffn_output(output, context)
         ),
+        "FfnExecutionCall": FfnExecutionCall,
+        "resolve_ffn_execution_plan": resolve_ffn_execution_plan,
     }
     exec(  # noqa: S102 - source is this repository's own file
         compile(ast.Module(body=[forward], type_ignores=[]), "<ffn-forward>", "exec"),
@@ -961,3 +1000,136 @@ def test_a_transported_pair_reaches_experts_that_take_an_fp8_activation(loaded):
     )
 
     assert experts.seen, "the routed experts never ran"
+
+
+class _PlanConnector:
+    """Return one payload per (logical call, stage) and record wire identity."""
+
+    def __init__(self):
+        self.recv: list[tuple[int, int]] = []
+        self.sent: list[tuple[int, int]] = []
+
+    def recv_attn_output(self, **kwargs):
+        self.recv.append((kwargs["ubatch_idx"], kwargs["layer_idx"]))
+        return types.SimpleNamespace(
+            hidden_states=object(),
+            context=types.SimpleNamespace(
+                metadata=types.SimpleNamespace(layer_idx=None, stage_idx=None),
+                states=object(),
+            ),
+            input_ids=None,
+            topk_ids=None,
+            topk_weights=None,
+            activation_scale=None,
+        )
+
+    def send_ffn_output(self, _output, context):
+        metadata = context.metadata
+        self.sent.append((metadata.layer_idx, metadata.stage_idx))
+
+
+def _plan_runner(model):
+    connector = _PlanConnector()
+    runner = types.SimpleNamespace(
+        model=model,
+        connector=connector,
+        max_num_tokens=4,
+        vllm_config=types.SimpleNamespace(
+            parallel_config=types.SimpleNamespace(data_parallel_size=1),
+        ),
+    )
+    return runner, connector
+
+
+def test_glm_execution_plan_keeps_logical_wire_and_canonical_moe_index():
+    """The real runner and MoE index helper preserve both GLM identities."""
+
+    plan = build_glm54_execution_plan(
+        Glm54TestLayout(start=26, loop_layers=28, cycles=2, physical_layers=78),
+        first_k_dense_replace=3,
+    )
+    built: list[int] = []
+    forwarded: list[int] = []
+
+    def build_moe(descriptor):
+        built.append(descriptor.canonical_module_slot)
+
+        class _MoE(torch.nn.Module):
+            def forward(self, hidden_states):
+                forwarded.append(descriptor.canonical_module_slot)
+                return hidden_states
+
+        return _MoE()
+
+    shell = Glm54FfnShell(plan=plan, build_moe=build_moe)
+    all_moe_layers = [
+        f"model.layers.{slot}.mlp.experts" for slot in plan.canonical_modules
+    ]
+    contexts: list[types.SimpleNamespace] = []
+    runner, connector = _plan_runner(shell)
+    _load_ffn_forward(
+        set_moe_layer_index=_real_set_moe_layer_index,
+        all_moe_layers=all_moe_layers,
+        contexts=contexts,
+    )(
+        runner,
+        dp_metadata_list={0: object(), 1: object()},
+        update_connector_state=False,
+    )
+
+    expected = [(stage, call.logical_slot) for call in plan.calls for stage in (0, 1)]
+    assert connector.recv == expected
+    assert len(connector.recv) == 206
+    assert forwarded == [
+        call.canonical_module_slot for call in plan.calls for _ in (0, 1)
+    ]
+    assert built == list(plan.canonical_modules)
+    index_by_logical: dict[int, int] = {}
+    for (_, logical), context in zip(connector.recv, contexts, strict=True):
+        assert context.moe_layer_index is not None
+        index_by_logical.setdefault(logical, context.moe_layer_index)
+        assert index_by_logical[logical] == context.moe_layer_index
+    assert index_by_logical[26] == 23
+    assert index_by_logical[54] == 23
+    assert index_by_logical[82] == 51
+    assert connector.sent == [
+        (call.logical_slot, stage) for call in plan.calls for stage in (0, 1)
+    ]
+
+
+def test_runner_without_execution_plan_keeps_physical_fallback():
+    """Models without the opt-in plan still run the legacy layer sequence."""
+
+    class _NoPlanModel:
+        afd_requires_input_ids = False
+        afd_requires_attention_routing = False
+
+        def __init__(self):
+            self.calls: list[int] = []
+
+        def compute_ffn_output(self, hidden_states, *, layer_idx, **_kwargs):
+            self.calls.append(layer_idx)
+            return hidden_states
+
+    model = _NoPlanModel()
+    runner, connector = _plan_runner(model)
+    contexts: list[types.SimpleNamespace] = []
+    all_moe_layers = [
+        "model.layers.0.mlp.experts",
+        "model.layers.2.mlp.experts",
+    ]
+    _load_ffn_forward(
+        set_moe_layer_index=_real_set_moe_layer_index,
+        all_moe_layers=all_moe_layers,
+        contexts=contexts,
+        ffn_layer_indices=lambda _runner: [0, 2],
+    )(
+        runner,
+        dp_metadata_list={0: object()},
+        update_connector_state=False,
+    )
+
+    assert connector.recv == [(0, 0), (0, 2)]
+    assert model.calls == [0, 2]
+    assert [context.moe_layer_index for context in contexts] == [0, 1]
+    assert connector.sent == [(0, 0), (2, 0)]

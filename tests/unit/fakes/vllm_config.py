@@ -12,6 +12,12 @@ def camp2p_config(
     n_shared_experts: int = 0,
     extra_config=None,
 ):
+    hf_config = SimpleNamespace(
+        hidden_size=16,
+        num_experts_per_tok=2,
+        n_routed_experts=4,
+        n_shared_experts=n_shared_experts,
+    )
     return SimpleNamespace(
         additional_config={"afd": {"connector_extra_config": extra_config or {}}},
         parallel_config=SimpleNamespace(
@@ -23,12 +29,8 @@ def camp2p_config(
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=16),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(
-                hidden_size=16,
-                num_experts_per_tok=2,
-                n_routed_experts=4,
-                n_shared_experts=n_shared_experts,
-            ),
+            hf_config=hf_config,
+            hf_text_config=hf_config,
         ),
     )
 

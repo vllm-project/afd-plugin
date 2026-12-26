@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
     _DEEPSEEK_V41_MODEL_REGISTRATIONS,
+    _GLM54_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -17,6 +18,7 @@ from afd_plugin.config import (
     DEEPEP_M2N_CONNECTORS,
     parse_afd_config,
 )
+from afd_plugin.model_executor.ffn.execution import FfnExecutionCall
 
 if TYPE_CHECKING:
     import torch
@@ -58,11 +60,16 @@ def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
     return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
-def has_afd_model_registration(model_config: ModelConfig) -> bool:
+def has_afd_model_registration(
+    model_config: ModelConfig,
+    *,
+    device_type: Literal["cuda", "npu"],
+) -> bool:
     """Return whether the architecture has an AFD registration mapping."""
 
     return any(
-        model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
+        (device_type == "npu" and model_arch in _GLM54_MODEL_REGISTRATIONS)
+        or model_arch.removeprefix("AFD") in _MODEL_REGISTRATIONS
         for model_arch in model_config.hf_config.architectures
     )
 
@@ -76,6 +83,11 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
+        if model_arch in _GLM54_MODEL_REGISTRATIONS and device_type != "npu":
+            raise ValueError(
+                "AFD GLM-5.4 adapters support Ascend NPU execution only; "
+                f"got device_type={device_type!r}",
+            )
         # Preflight accepts the AFD alias too, so resolve both spellings alike.
         native_arch = model_arch.removeprefix("AFD")
         if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":
@@ -175,6 +187,16 @@ class AFDModelHooks:
         """Return the MoE layer indices; every AFD model overrides this."""
         raise NotImplementedError("AFD model must declare its MoE layer inventory")
 
+    def get_ffn_execution_plan(self) -> tuple[FfnExecutionCall, ...] | None:
+        """Return one logical FFN call per wire invocation, if not physical order.
+
+        The default keeps the legacy runner behavior: execute the model's
+        physical MoE indices (or every layer when the gate is on FFN).  A
+        looped model overrides this to keep logical wire identity separate from
+        the canonical module that owns the weights.
+        """
+        return None
+
 
 class AFDRoutedExpertsModelHooks(AFDModelHooks):
     """Inner-model hooks for adapters that serve a routed-experts connector.
@@ -258,6 +280,9 @@ class AFDCausalLMHooks:
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return self.afd_inner_model().get_experts_layer_indices()
+
+    def get_ffn_execution_plan(self) -> tuple[FfnExecutionCall, ...] | None:
+        return self.afd_inner_model().get_ffn_execution_plan()
 
 
 class AFDRoutedExpertsCausalLMHooks(AFDCausalLMHooks):

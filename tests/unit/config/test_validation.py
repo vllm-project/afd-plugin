@@ -125,7 +125,10 @@ def mrv2_config(monkeypatch):
     # Isolate that import so deployment policy tests remain CPU/dependency-safe.
     model_utils = ModuleType(MODEL_UTILS_MODULE)
     monkeypatch.setattr(
-        model_utils, "has_afd_model_registration", lambda config: True, raising=False
+        model_utils,
+        "has_afd_model_registration",
+        lambda config, **kwargs: True,
+        raising=False,
     )
     monkeypatch.setitem(sys.modules, model_utils.__name__, model_utils)
 
@@ -749,7 +752,7 @@ def test_gpu_v2_validator_outcome(mrv2_config, monkeypatch, overrides, error):
         monkeypatch.setattr(
             sys.modules[MODEL_UTILS_MODULE],
             "has_afd_model_registration",
-            lambda config: False,
+            lambda config, **kwargs: False,
         )
     config, call = _validator_call(overrides)
     with _expect(error):

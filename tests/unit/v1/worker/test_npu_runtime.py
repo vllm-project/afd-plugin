@@ -155,14 +155,40 @@ def _new_ffn_runner():
     # _ffn_layer_indices reads these; production runs with the gate on the
     # Attention side, so every layer index is a MoE FFN layer here.
     runner.afd_config = SimpleNamespace(compute_gate_on_attention=True)
+    hf_config = SimpleNamespace(
+        n_routed_experts=8,
+        first_k_dense_replace=0,
+        moe_layer_freq=1,
+    )
     runner.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            n_routed_experts=8,
-            first_k_dense_replace=0,
-            moe_layer_freq=1,
-        ),
+        hf_config=hf_config,
+        hf_text_config=hf_config,
     )
     return runner
+
+
+def test_npu_ffn_runner_constructor_reads_nested_text_config(monkeypatch):
+    _require_npu_runtime()
+    from afd_plugin.v1.worker.npu import ffn_model_runner
+
+    config = _vllm_config(role="ffn")
+    text_config = config.model_config.hf_text_config
+    text_config.num_hidden_layers = 78
+    config.model_config.hf_config = SimpleNamespace()
+    monkeypatch.setattr(ffn_model_runner, "_use_npu_aclgraph", lambda _: False)
+    monkeypatch.setattr(
+        ffn_model_runner,
+        "create_afd_npu_profiler",
+        lambda _role: None,
+    )
+
+    runner = ffn_model_runner.AFDNPUFFNModelRunner(
+        config,
+        SimpleNamespace(index=0, type="npu"),
+        _FakeFFNConnector(),
+    )
+
+    assert runner.num_layers == 78
 
 
 def test_npu_ffn_runner_executes_eager_ffn_step(monkeypatch):
