@@ -153,9 +153,7 @@ class SplitBuffer:
         values[11], values[13], values[14] = sequence_or_dp_width, tokens, self.launch
         return values
 
-    def pair_configuration(
-        self, sources: Sequence[tuple[int, int]]
-    ) -> list[int]:
+    def pair_configuration(self, sources: Sequence[tuple[int, int]]) -> list[int]:
         """Return the test-only 22-value F configuration for an explicit plan.
 
         ``sources`` carries one or two ``(dp_index, sequence)`` pairs.  The
@@ -203,9 +201,7 @@ class SplitBuffer:
         values[11] = self.layout.attn_ranks_per_dp
         values[13] = self.layout.capacity
         values[14] = self.launch
-        values.extend(
-            (len(normalized), first[0], first[1], second[0], second[1])
-        )
+        values.extend((len(normalized), first[0], first[1], second[0], second[1]))
         return values
 
     def destroy(self) -> None:

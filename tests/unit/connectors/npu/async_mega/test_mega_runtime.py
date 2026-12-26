@@ -17,9 +17,11 @@ torch = pytest.importorskip("torch")
 # the module table so other tests still see the real extension.
 _original_extension = sys.modules.get("afd_plugin._C_afd_async_mega")
 if _original_extension is None:
-    sys.modules["afd_plugin._C_afd_async_mega"] = types.SimpleNamespace(
-        SPLIT_SEQUENCE_MAX=32,
-        CommContextManager=object,
+    sys.modules["afd_plugin._C_afd_async_mega"] = types.ModuleType(
+        "afd_plugin._C_afd_async_mega"
+    )
+    sys.modules["afd_plugin._C_afd_async_mega"].__dict__.update(
+        SPLIT_SEQUENCE_MAX=32, CommContextManager=object
     )
 
 from afd_plugin.compat.npu import ops  # noqa: E402

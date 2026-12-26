@@ -110,6 +110,7 @@ module document without duplicating primary production ownership:
 | --- | --- | --- |
 | [Async FFN runtime](../npu/async_ffn_runtime.md) | [FFN runtime](ffn_runtime.md), [Connector contracts](connector_contracts.md) | MRV2 Async CAM FFN eager/FULL capture, Push/Pull sessions, and shutdown |
 | [Routed CAM operators](../npu/cam_async_routed_ops.md) | [Execution platforms](execution_platforms.md), [Connector contracts](connector_contracts.md) | Ascend 910C routed-only CAM compact protocol and native operator contract |
+| [Mega multi-source plan host contract](../npu/mega_pair_plan_contract.md) | [Connector contracts](connector_contracts.md), [Execution platforms](execution_platforms.md) | Test-only 17/22-value plan parsing, host validation, capacity checks, and pre-launch execution guards; no multi-source device support |
 
 ## Document status
 
