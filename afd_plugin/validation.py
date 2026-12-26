@@ -63,12 +63,16 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5MoeRoutedExperts",
     "DeepseekV4ForCausalLM",
+    "DeepseekV41ForCausalLM",
+    "DeepseekV41RoutedExperts",
 )
-# Routing models whose MoE block has no sequence-parallel split under AFD (AFD
-# pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
-# send all the tokens: Attention must run TP1. Values name the model in errors.
+# Routing models that run only at Attention TP1. DeepSeek-V4 (AFD pins its
+# sequence-parallel MoE split off) and Gemma 4 (it has none) would send all the
+# tokens from every Attention TP rank; DeepSeek-V4.1 is unvalidated at TP > 1.
+# Values name the model in errors.
 ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
     "Gemma4ForCausalLM": "Gemma 4",
     # The native DSA layer all-reduces the MoE output in the next layer's norm.
     "GlmMoeDsaForCausalLM": "GLM-5.x",
@@ -77,6 +81,8 @@ ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
 # standalone FFN service, not on the vllm serve FFN Worker. Values name the
 # model in errors.
 M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
+    "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
     "GlmMoeDsaForCausalLM": "GLM-5.x",
     "GlmMoeDsaRoutedExperts": "GLM-5.x",
 }
@@ -242,7 +248,7 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
-        # The models check this too, but only after distributed init.
+        # All but V4.1 check this too, but only after distributed init.
         for architecture in architectures:
             model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
                 architecture.removeprefix("AFD")

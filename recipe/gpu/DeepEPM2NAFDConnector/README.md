@@ -14,7 +14,8 @@ lists only its defaults and model-specific notes.
 
 Recipe names encode their layout, DP/TP shape, and mode. DeepSeek-V2-Lite and
 Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
-`2a2f_eager_dp1tp2.sh`. DeepSeek-V2-Lite also provides
+`2a2f_eager_dp1tp2.sh`; DeepSeek-V4.1-Flash provides
+`2a4f_{eager,graph,graph_dspark}_dp2tp1.sh` on six GPUs. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash provides
 `2a2f_{eager,graph}_dp2tp1.sh`, and Gemma 4 26B-A4B provides
@@ -27,6 +28,7 @@ its exact filenames and defaults.
 .
 ├── deepseek_v2_lite/       # BF16 payload
 ├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
+├── deepseek_v41_flash/     # BF16 payload, MXFP4 experts on Marlin
 ├── gemma4_26b_a4b/         # BF16 payload, text model
 ├── glm_5_3/                # FP8 experts, multi-pod prefill/decode
 └── qwen3_30b_a3b/          # BF16 payload

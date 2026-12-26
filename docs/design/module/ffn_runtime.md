@@ -187,11 +187,13 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
-  DeepSeek-V2, Gemma 4 and Qwen3.5/3.6 use the shared `AFDFFNExpertsModel`
-  FFN-only shell (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts`,
+  DeepSeek-V2, DeepSeek-V4.1, Gemma 4 and Qwen3.5/3.6 use the shared
+  `AFDFFNExpertsModel` FFN-only shell (`AFDQwen3MoeRoutedExperts`,
+  `AFDDeepseekV2RoutedExperts`, `AFDDeepseekV41RoutedExperts`,
   `AFDGemma4RoutedExperts` and `AFDQwen3_5MoeRoutedExperts`) for both standalone
   `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell builds only the
-  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (Gemma 4: only the
+  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (DeepSeek-V4.1: only
+  the experts, at `model.layers.<i>.ffn.experts`; Gemma 4: only the
   experts, at `model.layers.<i>.experts`; Qwen3.5/3.6: only the experts, at
   `model.layers.<i>.mlp.experts`). It leaves dense layers empty, omits shared
   experts, embedding, final norm and LM head, and loads through vLLM's
@@ -240,8 +242,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 32 recipes,
-79 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 35 recipes,
+83 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -281,6 +283,8 @@ table marks service cases.
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
 | GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
 
@@ -296,8 +300,8 @@ both) pass on two GB200 trays. The cases pass Attention
 linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
 ones.
 The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
-Attention, which this matrix has no column for. GLM-5.x runs its FFN on the service
-only; the `vllm serve` FFN Worker is rejected.
+Attention, which this matrix has no column for. GLM-5.x and DeepSeek-V4.1 run
+their FFN on the service only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
 
@@ -332,6 +336,7 @@ Runs without AFD, kept as references.
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
+| DeepSeek-V4.1-Flash | DP6 | eager | `baseline-dsv41-flash-eager-dp6` |
 | GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
 | GLM-5.3 (block-128 FP8) | P/D: DP8 instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
 

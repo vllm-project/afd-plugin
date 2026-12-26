@@ -48,12 +48,13 @@ def engine_counters(metrics: str, name: str, engines: int) -> dict[str, float]:
 
 
 def speculative_token_deltas(
-    before: str, after: str, engines: int
+    before: str, after: str, engines: int, minimum_acceptance: float = 0.0
 ) -> dict[str, dict[str, float]]:
     """Return drafted and accepted tokens per engine between two snapshots.
 
-    Every engine must draft and accept at least one token, and accept no more
-    than it drafted. There is no acceptance-rate or throughput threshold.
+    Every engine must draft and accept at least one token, accept no more than
+    it drafted, and accept at least the ``minimum_acceptance`` share of it.
+    There is no throughput threshold.
     """
     deltas: dict[str, dict[str, float]] = {str(engine): {} for engine in range(engines)}
     for key, name in (
@@ -69,6 +70,14 @@ def speculative_token_deltas(
             "speculative decoding needs 0 < accepted <= drafted tokens on every "
             f"engine: {deltas}"
         )
+    if any(
+        item["accepted"] < minimum_acceptance * item["drafted"]
+        for item in deltas.values()
+    ):
+        raise RuntimeError(
+            f"an engine accepted less than {minimum_acceptance:.0%} of its draft "
+            f"tokens: {deltas}"
+        )
     return deltas
 
 
@@ -76,11 +85,13 @@ def speculative_token_deltas(
 class SpeculativeTask:
     """Run ``task`` and require speculative decoding on all ``engines``.
 
-    ``engines`` is the DP size of the role that serves the API.
+    ``engines`` is the DP size of the role that serves the API, and
+    ``minimum_acceptance`` the share of its drafts each engine must accept.
     """
 
     task: Task
     engines: int
+    minimum_acceptance: float = 0.0
 
     def resolve(
         self, environment: Mapping[str, str]
@@ -107,5 +118,7 @@ class SpeculativeTask:
         }
         output_path.mkdir(parents=True, exist_ok=True)
         (output_path / "speculative.json").write_text(json.dumps(raw, indent=2) + "\n")
-        deltas = speculative_token_deltas(before, after, self.engines)
+        deltas = speculative_token_deltas(
+            before, after, self.engines, self.minimum_acceptance
+        )
         return {**result, "speculative_tokens": {**deltas}}
