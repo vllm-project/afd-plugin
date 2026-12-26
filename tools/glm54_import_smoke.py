@@ -154,20 +154,27 @@ def _probe_admission_helper():
 
 
 def main() -> int:
-    results = [
-        _stage("environment", _probe_environment),
-        _stage("imports", _probe_imports),
-        _stage("registration", _probe_registration),
-        _stage("config_map", _probe_config_map),
-        _stage("registry_classes", _probe_registry_classes),
-        _stage("admission_helper", _probe_admission_helper),
-    ]
+    stages = (
+        ("environment", _probe_environment),
+        ("imports", _probe_imports),
+        ("registration", _probe_registration),
+        ("config_map", _probe_config_map),
+        ("registry_classes", _probe_registry_classes),
+        ("admission_helper", _probe_admission_helper),
+    )
+    for name, probe in stages:
+        if not _stage(name, probe):
+            print(
+                "RESULT: "
+                f"task=glm54-stage1-import-smoke "
+                f"stage={name} status=FAIL"
+            )
+            return 1
     print(
         "RESULT: "
-        f"task=glm54-stage1-import-smoke "
-        f"status={'PASS' if all(results) else 'FAIL'}"
+        f"task=glm54-stage1-import-smoke stage=all status=PASS"
     )
-    return 0 if all(results) else 1
+    return 0
 
 
 if __name__ == "__main__":
