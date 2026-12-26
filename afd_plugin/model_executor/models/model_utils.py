@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
     _DEEPSEEK_V41_MODEL_REGISTRATIONS,
+    _MINIMAX_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -89,6 +90,11 @@ def get_afd_model_config(
                 f"got device_type={device_type!r}",
             )
         if native_arch in _MODEL_REGISTRATIONS:
+            if native_arch in _MINIMAX_MODEL_REGISTRATIONS and device_type != "npu":
+                raise ValueError(
+                    "AFD MiniMax-M3 supports Ascend NPU execution only; "
+                    f"got device_type={device_type!r}",
+                )
             if native_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
             # deepcopy preserves aliasing within the copied object graph, so

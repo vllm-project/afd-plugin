@@ -45,6 +45,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -81,9 +82,9 @@ operator tests, benchmarks, and performance tests are outside this scope.
 
 ## Structure
 
-Single-deployment pytest entries use model-local `cases.py` builders for all
-91 existing definitions: 70 CUDA and 21 NPU. Stable node IDs and the 19
-existing CI selections stay unchanged. Collection reads IDs only. Builders
+Single-deployment pytest entries use model-local `cases.py` builders.
+MiniMax-M3 adds five manual/periodic NPU definitions; existing node IDs and
+CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
 
@@ -360,6 +361,16 @@ Engram only on Attention, and a full-decode graph launch. It sends three rounds
 of four chat requests and verifies repeated non-empty answers, service liveness,
 and strict cleanup. It does not check answer correctness or qualify graph
 replay, and it is outside the four-device PR gate and the 16 CI selections.
+
+MiniMax-M3 has five manual/periodic NPU cases in
+`tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py`: a four-device native
+control, four-device 2A2F eager/graph and eight-device 4A4F eager/graph.
+Each is a lifecycle/chat-liveness case with strict cleanup; graph cases also
+require Attention/FFN replay evidence. Accuracy for the model is measured
+separately with AISBench 0-shot chat, not by this E2E task. Checkpoint
+capacity must match the selected layout. These cases are not added to the
+four-device CUDA PR selections, and the historical eight-device manual report
+does not stand in for executing the four-device cases.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair

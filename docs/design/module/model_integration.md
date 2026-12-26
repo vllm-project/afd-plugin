@@ -30,6 +30,7 @@ upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
+  - "NPU MiniMax-M3: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
   - "vLLM vllm.models.deepseek_v32.nvidia.model"
   - "vLLM vllm.model_executor.models.qwen3_moe"
@@ -46,6 +47,7 @@ verified_platform_refs:
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
+  - "MiniMax text/VL construction and checkpoint ownership have CPU coverage; historical A5 evidence is scoped in docs/support.md"
 related_issues:
   - "#86"
   - "#88"
@@ -217,6 +219,8 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `DeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` |
 | `DSparkDraftModel` | Unsupported | `AFDDSparkDeepseekV4ForCausalLM` (Async CAM: eager/native decode Graph A, eager/FULL F) |
 | `DeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` (NPU framework implementation) |
+| `MiniMaxM3SparseForCausalLM` | `AFDMiniMaxM3SparseForCausalLM` | `AFDMiniMaxM3SparseForCausalLM` (NPU only) |
+| `MiniMaxM3SparseForConditionalGeneration` | `AFDMiniMaxM3SparseForConditionalGeneration` | `AFDMiniMaxM3SparseForConditionalGeneration` (NPU, text only) |
 | `Gemma4ForCausalLM` (through `--hf-overrides`) | `AFDGemma4ForCausalLM` | `AFDGemma4ForCausalLM` |
 | `Gemma4RoutedExperts` | `AFDGemma4RoutedExperts` | `AFDGemma4RoutedExperts` (internal FFN-only alias) |
 | `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` (CUDA: NVIDIA DSA wrapper, Attention role; NPU: DeepSeek V2-derived) |
@@ -238,10 +242,10 @@ full model wrapper.
 
 The DeepSeek and DeepSeek V2/V3/V3.2 aliases, and the GLM alias on NPU, share
 the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, DeepSeek
-V4.1, Qwen3 MoE, Qwen3.5/3.6 and Gemma 4 each have a separate wrapper around
+V4.1, MiniMax-M3, Qwen3 MoE, Qwen3.5/3.6 and Gemma 4 each have a separate wrapper around
 their matching native architecture. These aliases express known compatible
 architecture families; they do not make any wrapper a generic MoE model API.
-DeepSeek V4.1 has no native CUDA implementation, so its alias resolves only on
+DeepSeek V4.1 and MiniMax-M3 have no native CUDA implementation, so their aliases resolve only on
 Ascend NPU and model-config resolution rejects other device types before model
 loading.
 
@@ -568,6 +572,42 @@ This path is CUDA-only and DeepEP M2N only, with Attention TP1: the native MoE
 branch has no sequence-parallel split. It rejects P2P, DBO and ubatching,
 quantized checkpoints, the dense Gemma 4 sizes, speculative decoding and LoRA
 during construction.
+
+### MiniMax-M3 Ascend boundary
+
+[`npu/minimax_m3.py`](../../../afd_plugin/model_executor/models/npu/minimax_m3.py)
+injects role-aware decoder layers into the native MiniMax text/VL constructors.
+Attention owns attention, layer norms, embeddings, final norm and LM head. Its
+FFN slots are parameter-free `RemoteFFNProxy` instances. FFN constructs only
+the native dense MLP or MoE blocks; embedding, final norm and LM head are
+`PPMissingLayer` even at PP1. Eager, warmup and graph execution on FFN enter
+the per-layer hook, so they do not need vocabulary parameters.
+
+Both wrappers filter the checkpoint iterator before calling the native loader.
+The shared `_weight_utils` path parser handles text and `language_model.`
+prefixes. Non-layer vocabulary/finalization weights load only on Attention;
+attention and decoder norms load on Attention, dense/MoE weights on FFN.
+Vision and MTP paths are dropped; unknown decoder stages fail explicitly.
+The VL alias requires `--language-model-only`. Attention retains native
+tower staging; FFN replaces the vision tower with `PPMissingLayer` rather
+than constructing vision parameters. The native text-only forward and FFN
+compute hook consume the language model, not the tower.
+
+The admitted path is synchronous CAMP2P with FFN-side routing and mode 0.
+DBO/ubatching, sequence-parallel MoE, EPLB, PP, speculative decoding and
+LoRA are rejected. DBO/ubatching rejection occurs at Worker admission and
+again in both model wrappers before allocation.
+Async CAM/Mega are outside this adapter's qualification.
+
+Host tests in
+[`test_minimax_m3.py`](../../../tests/unit/model_executor/models/npu/test_minimax_m3.py)
+execute the real AFD constructors, loading and shared proxy with isolated
+native/transport dependencies; they require neither vLLM nor vLLM-Ascend.
+The [NPU E2E cases](../../../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
+cover four- and eight-device launches, GSM8K, graph replay and strict cleanup.
+They are manual/periodic cases; adding them does not qualify hardware or
+replace the existing four-device PR gate. Recorded A5 evidence and limits
+are owned by [support](../../support.md).
 
 ## Forward-context contract
 

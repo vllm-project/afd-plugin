@@ -73,6 +73,8 @@ Each guide owns its extra fields, topology rules and launch examples:
 
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
+The synchronous MiniMax-M3 adapter rejects `enable_dbo` / `use_ubatching`
+at NPU Worker admission and model construction.
 
 ## Environment variables
 

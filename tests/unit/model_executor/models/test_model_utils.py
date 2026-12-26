@@ -152,6 +152,8 @@ def test_router_logits_hooks_are_opt_in(model_utils):
         ("Qwen3MoeForCausalLM", "cuda"),
         ("Qwen3MoeForCausalLM", "npu"),
         ("Qwen3_5MoeForConditionalGeneration", "cuda"),
+        ("MiniMaxM3SparseForCausalLM", "npu"),
+        ("MiniMaxM3SparseForConditionalGeneration", "npu"),
     ],
 )
 def test_model_config_rewrites_architecture_in_private_copy(
@@ -347,3 +349,23 @@ def test_model_config_rejects_deepseek_v41_outside_npu(model_utils, device_type,
             SimpleNamespace(hf_config=hf_config), device_type=device_type
         )
     assert hf_config.architectures == [arch]
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "cpu"])
+@pytest.mark.parametrize("prefix", ["", "AFD"])
+@pytest.mark.parametrize(
+    "architecture",
+    ["MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"],
+)
+def test_model_config_rejects_minimax_outside_npu_without_mutation(
+    model_utils, device_type, prefix, architecture
+):
+    alias = prefix + architecture
+    hf_config = SimpleNamespace(architectures=[alias])
+    with pytest.raises(
+        ValueError, match="MiniMax-M3 supports Ascend NPU execution only"
+    ):
+        model_utils.get_afd_model_config(
+            SimpleNamespace(hf_config=hf_config), device_type=device_type
+        )
+    assert hf_config.architectures == [alias]

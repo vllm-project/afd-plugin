@@ -179,6 +179,19 @@ _DEEPSEEK_V41_MODEL_REGISTRATIONS = MappingProxyType(
     }
 )
 
+_MINIMAX_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "MiniMaxM3SparseForCausalLM": (
+            "afd_plugin.model_executor.models.npu.minimax_m3:"
+            "AFDMiniMaxM3SparseForCausalLM"
+        ),
+        "MiniMaxM3SparseForConditionalGeneration": (
+            "afd_plugin.model_executor.models.npu.minimax_m3:"
+            "AFDMiniMaxM3SparseForConditionalGeneration"
+        ),
+    }
+)
+
 _MODEL_REGISTRATIONS = MappingProxyType(
     {
         **_DEEPSEEK_MODEL_REGISTRATIONS,
@@ -186,6 +199,7 @@ _MODEL_REGISTRATIONS = MappingProxyType(
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
         **_DEEPSEEK_V41_MODEL_REGISTRATIONS,
+        **_MINIMAX_MODEL_REGISTRATIONS,
     }
 )
 
@@ -288,6 +302,7 @@ __all__ = [
     "_DEEPSEEK_MODEL_REGISTRATIONS",
     "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
     "_GEMMA4_MODEL_REGISTRATIONS",
+    "_MINIMAX_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",

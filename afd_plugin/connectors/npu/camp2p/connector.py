@@ -50,7 +50,7 @@ from afd_plugin.connectors.metadata import (
     recv_control_payload,
     send_control_payload,
 )
-from afd_plugin.connectors.npu.camp2p import mxfp8_transport
+from afd_plugin.connectors.npu.camp2p import model_dims, mxfp8_transport
 from afd_plugin.distributed import (
     create_hccl_process_group_options,
     init_afd_process_group,
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 
 _CAMP2P_CUSTOM_OPS_REGISTERED = False
 logger = init_logger(__name__)
+
 
 _CAMP2P_EXTRA_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -579,13 +580,23 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         extra_info = cast(CAMP2PExtraInfo, self.extra_info)
         self.aiv_num = extra_info.aiv_num_for_role(afd_config.role)
         self.hccl_buffer_size_mb = extra_info.hccl_buffer_size
-        hf_config = vllm_config.model_config.hf_config
-        self.hidden_size = hf_config.hidden_size
-        self.num_experts_per_tok = hf_config.num_experts_per_tok
+        connector_config = model_dims.text_config(vllm_config.model_config)
+        self.hidden_size = model_dims.required_int(connector_config, "hidden_size")
+        self.num_experts_per_tok = model_dims.required_int(
+            connector_config,
+            "num_experts_per_tok",
+            "num_experts_per_token",
+            "top_k",
+        )
         self.max_num_batched_tokens = int(
             vllm_config.scheduler_config.max_num_batched_tokens
         )
-        self.num_routed_experts = hf_config.n_routed_experts
+        self.num_routed_experts = model_dims.required_int(
+            connector_config,
+            "n_routed_experts",
+            "num_local_experts",
+            "num_experts",
+        )
         self.quant_mode = extra_info.quant_mode
         self._fail_if_mxfp8_transport_unsupported(afd_config)
         self.control_plane = CAMP2pAFDControlPlane(self)

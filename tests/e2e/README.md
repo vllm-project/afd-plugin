@@ -1,13 +1,11 @@
 # End-to-End Tests
 
-Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 91
-single-deployment definitions (70 CUDA: 27 V2-Lite, 19 Qwen3 MoE, 9 Qwen3.6
-MoE, 4 Gemma 4, 11 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4
-Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod
-entries use model-local Case builders; CI selects 19 existing node IDs across
-ready/merge (8) and weekly (11) gates, while the DSV4.1 watch is a
-manual/periodic gate.
+Hardware E2E suites use model-local Case builders for single-deployment and
+multi-pod entries. The model directories contain CUDA and NPU cases;
+CI selects explicit pytest node IDs in the ready/merge and weekly pipelines.
+The [E2E inventory](../../docs/design/module/e2e_testing.md) records the gate
+structure. DeepSeek-V4.1 watch and MiniMax NPU cases are manual/periodic
+selections outside the existing four-device CUDA PR gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -212,6 +210,47 @@ python -m pytest -q -s \
 ```
 
 Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.
+
+## MiniMax-M3 NPU cases (manual/periodic)
+
+`tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py` uses the common managed
+Case lifecycle and strict cleanup. The native control is stopped and reaped
+before a subsequent AFD case starts; a leftover listener fails preflight.
+
+| Scenario | Layout | Devices |
+| --- | --- | ---: |
+| `baseline-minimax-m3-eager-4` | Native DP4/TP1/EP | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-2a2f` | Attention DP2/TP1, FFN DP2/TP1 | 4 |
+| `afd-minimax-m3-sync-camp2p-{eager,graph}-4a4f` | Attention DP4/TP1, FFN DP4/TP1 | 8 |
+
+Select a local MiniMax-M3 text or VL checkpoint that fits the layout; the
+case adds `--language-model-only` only for the VL architecture. The E2E cases
+check four concurrent chat responses for non-empty content, service liveness
+and strict cleanup; they do not run GSM8K. Accuracy for MiniMax is measured
+separately with AISBench 0-shot chat (GSM8K-100, threshold 0.90). Graph cases
+require replay evidence from both roles. DBO is disabled, the gate stays on
+FFN and transport mode is 0. KV cache uses the native `auto` default; the cases
+do not force FP8 KV. The retained manual TP2 diagnostic commands use different
+placement, budgets and ports, as detailed in the
+[configuration comparison](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md#01-当前-e2e-与保留的-tp2-诊断命令).
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3
+export AFD_NPU_E2E_MODEL=/path/to/MiniMax-M3.1-Flash
+python -m pytest -q -s \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[baseline-minimax-m3-eager-4]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-eager-2a2f]" \
+  "tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py::test_minimax_m3_sync_camp2p[afd-minimax-m3-sync-camp2p-graph-2a2f]"
+```
+
+For 4A4F select eight devices and the corresponding node IDs. A capacity
+failure on four devices is a failed prerequisite, not permission to relabel
+an eight-device run as the four-device case. These NPU cases remain outside
+the current four-device CUDA PR gate; actual NPU execution is required before
+claiming qualification. Historical manual results are in
+[support](../../docs/support.md#validation-limits); optional token-parity
+steps and the native-to-AFD process handoff are in the
+[MiniMax runbook](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md).
 
 ## DSV4 Flash CUDA qualification
 

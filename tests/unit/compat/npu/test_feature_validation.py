@@ -49,6 +49,28 @@ TWO_UBATCH_DBO = dict(
 ASYNC_CAM = dict(connector="CAMAsyncAFDConnector", async_dp=True)
 
 
+@pytest.mark.parametrize("role", ("attention", "ffn"))
+@pytest.mark.parametrize("prefix", ("", "AFD"))
+@pytest.mark.parametrize(
+    "architecture",
+    ("MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"),
+)
+@pytest.mark.parametrize("flag", ("enable_dbo", "use_ubatching"))
+def test_minimax_rejects_dbo_at_admission(role, prefix, architecture, flag):
+    config = _vllm_config(
+        role=role,
+        data_parallel_size=2,
+        num_ubatches=2,
+        ubatch_size=2,
+        dbo_decode_token_threshold=2,
+        dbo_prefill_token_threshold=12,
+        **{flag: True},
+    )
+    config.model_config.hf_config.architectures = [prefix + architecture]
+    with pytest.raises(RuntimeError, match="does not support DBO or ubatching"):
+        _admit(config)
+
+
 @pytest.mark.parametrize(
     "role,draft_eager,target_eager,model_type,error",
     [
