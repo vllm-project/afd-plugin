@@ -224,13 +224,14 @@ before a subsequent AFD case starts; a leftover listener fails preflight.
 | `afd-minimax-m3-sync-camp2p-{eager,graph}-4a4f` | Attention DP4/TP1, FFN DP4/TP1 | 8 |
 
 Select a local MiniMax-M3 text or VL checkpoint that fits the layout; the
-case adds `--language-model-only` only for the VL architecture. The default
-evaluation is GSM8K-100 at accuracy >= 0.90, four concurrent requests and
-2048 output tokens. Graph cases require replay evidence from both roles.
-DBO is disabled, the gate stays on FFN and transport mode is 0.
-KV cache uses the native `auto` default; the cases do not force FP8 KV.
-The retained manual TP2 diagnostic commands use different placement, budgets
-and ports, as detailed in the
+case adds `--language-model-only` only for the VL architecture. The E2E cases
+check four concurrent chat responses for non-empty content, service liveness
+and strict cleanup; they do not run GSM8K. Accuracy for MiniMax is measured
+separately with AISBench 0-shot chat (GSM8K-100, threshold 0.90). Graph cases
+require replay evidence from both roles. DBO is disabled, the gate stays on
+FFN and transport mode is 0. KV cache uses the native `auto` default; the cases
+do not force FP8 KV. The retained manual TP2 diagnostic commands use different
+placement, budgets and ports, as detailed in the
 [configuration comparison](../../docs/npu/MINIMAX_M3_AFD_TEST_CHECKLIST.md#01-当前-e2e-与保留的-tp2-诊断命令).
 
 ```bash

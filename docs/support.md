@@ -65,10 +65,13 @@ MiniMax-M3.1-Flash, FP8 KV, vLLM 0.34.0 / vLLM-Ascend `7dcdb690`, eager/graph
 generation and graph GSM8K 94.39 on 2026-12-03. That record retains its
 original build scope. The new [MiniMax E2E definitions](../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
 provide a four-device native control, eager/graph 2A2F and eight-device
-eager/graph 4A4F cases using native `auto` KV defaults; device execution of
-these definitions is pending.
-They require a checkpoint that fits the selected topology and do not replace
-the existing four-device CUDA PR gate.
+eager/graph 4A4F cases using native `auto` KV defaults; they are lifecycle and
+chat-liveness checks, not GSM8K gates. Accuracy is measured separately with
+AISBench 0-shot chat: the current-revision native auto-KV control scored 96.00
+on GSM8K-100. Device execution of the 2A2F/4A4F cases is pending; 2A2F eager
+hit an FFN W4A4 OOM and strict cleanup still failed. They require a checkpoint
+that fits the selected topology and do not replace the existing four-device
+CUDA PR gate.
 
 - GPU accuracy evidence covers selected first-300 GSM8K comparisons, not
   full-dataset accuracy, numerical equivalence, or performance improvement.
