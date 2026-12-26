@@ -90,10 +90,15 @@ def test_shell_rejects_dense_or_unknown_logical_slots():
         shell.compute_ffn_output(torch.tensor([[1.0]]), layer_idx=0)
 
 
+class _QuantConfig(Protocol):
+    exclude_modules: list[str]
+    packed_modules_mapping: dict[str, list[str]]
+
+
 class _BuiltMoE(Protocol):
     prefix: str
     apply_routed_scale_to_output: bool
-    quant_config: object
+    quant_config: _QuantConfig
 
 
 def _fake_native(built: list[_BuiltMoE]) -> SimpleNamespace:
@@ -263,12 +268,13 @@ def test_sync_ffn_matches_034_moe_routed_scale_flag(
 def test_sync_ffn_filters_checkpoint_to_ffn_owned_tensors(monkeypatch):
     monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native([]))
     model = AFDGlm54SyncFFN(vllm_config=_sync_ffn_config())
+    placeholder = torch.tensor(0.0)
     weights = [
-        ("model.layers.3.self_attn.q_proj.weight", "attn"),
-        ("model.layers.3.mlp.gate.weight", "gate"),
-        ("model.layers.3.mlp.shared_experts.down_proj.weight", "shared"),
-        ("model.layers.3.mlp.experts.0.w13_weight", "routed"),
-        ("model.visual.blocks.0.weight", "vision"),
+        ("model.layers.3.self_attn.q_proj.weight", placeholder),
+        ("model.layers.3.mlp.gate.weight", placeholder),
+        ("model.layers.3.mlp.shared_experts.down_proj.weight", placeholder),
+        ("model.layers.3.mlp.experts.0.w13_weight", placeholder),
+        ("model.visual.blocks.0.weight", placeholder),
     ]
 
     loaded = model.load_weights(iter(weights))
