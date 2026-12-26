@@ -345,7 +345,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
             self,
             filtered,
         )
-        native_glm.check_cycle_gate_weights(loaded, layout.cycles)
+        native_glm.check_cycle_gate_weights(loaded)
         return loaded
 
 
