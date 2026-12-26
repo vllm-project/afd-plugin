@@ -161,6 +161,9 @@ _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
         "Qwen3_5MoeForConditionalGeneration": (
             "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeForConditionalGeneration"
         ),
+        "Qwen3_5MoeRoutedExperts": (
+            "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeRoutedExperts"
+        ),
     }
 )
 

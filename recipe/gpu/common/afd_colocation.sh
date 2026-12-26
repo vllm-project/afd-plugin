@@ -87,7 +87,35 @@ launch() {
         echo "CUDA_VISIBLE_DEVICES=$devices $(printf '%q ' "$@")> $log"
     else
         CUDA_VISIBLE_DEVICES=$devices "$@" > "$log" 2>&1 &
+        SERVER_PIDS+=($!)
     fi
+}
+
+# wait_servers PID...: wait for every server of this pod and return the first
+# failure's exit status. A server that fails takes the others down: they would
+# wait for it forever. One that exits with 0 was stopped on purpose, and the
+# others keep running until they are stopped too. It polls, because `wait -n`
+# needs bash 4.3 and a trapped signal ends `wait` early.
+wait_servers() {
+    local pid status failed=0 running=("$@") left
+    while ((${#running[@]})); do
+        left=()
+        for pid in "${running[@]}"; do
+            if kill -0 "$pid" 2> /dev/null; then
+                left+=("$pid")
+                continue
+            fi
+            status=0
+            wait "$pid" || status=$?
+            ((status == 0 || failed)) && continue
+            failed=$status
+            echo "server process $pid failed with status $status; stopping this pod" >&2
+            kill -TERM "$@" 2> /dev/null
+        done
+        running=("${left[@]}")
+        ((${#running[@]})) && sleep 1
+    done
+    return "$failed"
 }
 
 # afd_colocation_commands "$@" -> FFN_CMD and ATTN_CMD, this pod's commands.
@@ -188,7 +216,8 @@ afd_colocation_serve() {
     afd_colocation_commands "$@"
     # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
     local F=${NUM_F[K]} A=${NUM_A[K]}
+    SERVER_PIDS=()
     ((F)) && launch ffn.log 0 "$F" "${FFN_CMD[@]}"
     ((A)) && launch attn.log "$F" "$A" "${ATTN_CMD[@]}"
-    wait
+    wait_servers "${SERVER_PIDS[@]}"
 }
