@@ -133,6 +133,9 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
     """
 
     fall_back_to_pt_during_load = False
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
 
     def __init__(
         self,
@@ -155,6 +158,10 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
         role_vllm_config.quant_config = flatten_glm54_runtime_quant_config(
             vllm_config.quant_config
         )
+        if role_vllm_config.quant_config is not None:
+            role_vllm_config.quant_config.packed_modules_mapping = (
+                self.packed_modules_mapping
+            )
         text_config = vllm_config.model_config.hf_text_config
         native = _load_glm54_native()
         layout = native.layout.Glm54Layout.from_config(text_config)

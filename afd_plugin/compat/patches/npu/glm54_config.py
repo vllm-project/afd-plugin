@@ -41,6 +41,8 @@ _GLM54_NATIVE_ARCHITECTURES: Final[frozenset[str]] = frozenset(
         GLM54_CONDITIONAL_GENERATION_ARCHITECTURE,
     )
 )
+
+
 def is_glm54_afd_architecture(architecture: str) -> bool:
     return architecture in _GLM54_KNOWN_ARCHITECTURES
 
@@ -271,10 +273,7 @@ def validate_glm54_afd_common_config(
             "non-contiguous MoE layers need a shared A/F layer-kind plan"
         )
     parallel_config = vllm_config.parallel_config
-    if (
-        check_sequence_parallel
-        and parallel_config.use_sequence_parallel_moe
-    ):
+    if check_sequence_parallel and parallel_config.use_sequence_parallel_moe:
         raise ValueError("GLM-5.4 AFD does not support sequence-parallel MoE")
     if getattr(parallel_config, "enable_dbo", False) or getattr(
         parallel_config, "use_ubatching", False
