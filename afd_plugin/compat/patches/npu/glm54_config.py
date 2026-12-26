@@ -264,9 +264,25 @@ def validate_glm54_afd_common_config(vllm_config: VllmConfig) -> None:
             "GLM-5.4 AFD requires moe_layer_freq=1; "
             "non-contiguous MoE layers need a shared A/F layer-kind plan"
         )
-    if vllm_config.parallel_config.use_sequence_parallel_moe:
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.use_sequence_parallel_moe:
         raise ValueError(
             "GLM-5.4 AFD does not support sequence-parallel MoE"
+        )
+    if getattr(parallel_config, "enable_dbo", False) or getattr(
+        parallel_config, "use_ubatching", False
+    ):
+        raise ValueError(
+            "GLM-5.4 AFD does not support DBO or micro-batching"
+        )
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        raise ValueError(
+            "GLM-5.4 AFD does not support MTP/speculative decoding in stage 1"
+        )
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if getattr(attention_config, "hisparse_config", None) is not None:
+        raise ValueError(
+            "GLM-5.4 AFD does not support HiSparse in stage 1"
         )
 
 

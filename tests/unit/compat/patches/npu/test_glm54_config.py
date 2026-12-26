@@ -496,6 +496,9 @@ def _vllm_config(
     afd: bool = True,
     pipeline_parallel_size: int = 1,
     enable_dbo: bool = False,
+    use_ubatching: bool = False,
+    speculative_config=None,
+    hisparse_config=None,
 ):
     model_config = _model_config(architecture)
     additional_config = (
@@ -507,8 +510,11 @@ def _vllm_config(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pipeline_parallel_size,
             enable_dbo=enable_dbo,
+            use_ubatching=use_ubatching,
             use_sequence_parallel_moe=False,
         ),
+        attention_config=SimpleNamespace(hisparse_config=hisparse_config),
+        speculative_config=speculative_config,
         quant_config=None,
     )
 
@@ -586,6 +592,37 @@ def test_ffn_lifecycle_rejects_common_unsupported_configurations(
         role="ffn",
         pipeline_parallel_size=pipeline_parallel_size,
         enable_dbo=enable_dbo,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        AFDGlm54ModelConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("ubatching", "does not support DBO or micro-batching"),
+        ("mtp", "does not support MTP/speculative decoding"),
+        ("hisparse", "does not support HiSparse"),
+    ],
+    ids=["ubatching", "mtp", "hisparse"],
+)
+def test_common_lifecycle_rejects_stage1_excluded_modes(
+    monkeypatch, role, mode, message
+):
+    _install_fake_native(monkeypatch)
+    kwargs = {}
+    if mode == "ubatching":
+        kwargs["use_ubatching"] = True
+    elif mode == "mtp":
+        kwargs["speculative_config"] = SimpleNamespace(method="mtp")
+    else:
+        kwargs["hisparse_config"] = object()
+    vllm_config = _vllm_config(
+        GLM54_CAUSAL_LM_ARCHITECTURE,
+        role=role,
+        **kwargs,
     )
 
     with pytest.raises(ValueError, match=message):
