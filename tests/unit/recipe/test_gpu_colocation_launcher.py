@@ -145,16 +145,18 @@ def test_gemma4_graph_recipe_adds_mtp_on_attention_only() -> None:
     """MTP_MODEL_PATH turns MTP on. The assistant has no experts, so the FFN
     service's command does not change. A decode step verifies 1 + K tokens per
     request, which sizes the graphs: 64 requests of 3 tokens here. Attention
-    then runs Triton attention, which keeps full decode graphs with MTP."""
+    then runs Triton attention, which keeps full decode graphs with MTP. A
+    space in the assistant's path must not split the JSON."""
+    assistant = "/models/Gemma 4/assistant"
     without = commands(GEMMA4_GRAPH, NUM_SPECULATIVE_TOKENS="2")
     with_mtp = commands(
-        GEMMA4_GRAPH, MTP_MODEL_PATH="/models/mtp", NUM_SPECULATIVE_TOKENS="2"
+        GEMMA4_GRAPH, MTP_MODEL_PATH=assistant, NUM_SPECULATIVE_TOKENS="2"
     )
     attention = shlex.split(with_mtp["attn.log"])
 
     assert json.loads(attention[attention.index("--speculative-config") + 1]) == {
         "method": "mtp",
-        "model": "/models/mtp",
+        "model": assistant,
         "num_speculative_tokens": 2,
     }
     assert attention[attention.index("--max-cudagraph-capture-size") + 1] == "192"

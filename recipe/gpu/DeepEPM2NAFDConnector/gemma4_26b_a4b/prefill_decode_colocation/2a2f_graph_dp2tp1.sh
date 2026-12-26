@@ -29,9 +29,11 @@ SERVE_ARGS=(--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'
 # The MTP assistant has no experts, so only Attention loads and runs it. With
 # the assistant, vLLM's default H100 attention backend allows only piecewise
 # CUDA graphs, and AFD's Attention needs full decode graphs, so MTP runs on
-# Triton attention. Arguments in ATTN_ARGS override these.
+# Triton attention. Arguments in ATTN_ARGS override these. The launcher splits
+# ATTN_ARGS on whitespace, so a space in the path becomes JSON's \u0020.
 if [[ -n "$MTP_MODEL_PATH" ]]; then
-  ATTN_ARGS="--speculative-config {\"method\":\"mtp\",\"model\":\"${MTP_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}} --attention-backend TRITON_ATTN ${ATTN_ARGS:-}"
+  MTP_MODEL_JSON=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]).replace(" ", "\\u0020"))' "$MTP_MODEL_PATH") || exit 1
+  ATTN_ARGS="--speculative-config {\"method\":\"mtp\",\"model\":${MTP_MODEL_JSON},\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}} --attention-backend TRITON_ATTN ${ATTN_ARGS:-}"
 fi
 
 source "${AFD_RECIPE_LIB:-$(dirname "${BASH_SOURCE[0]}")/../../../common/afd_colocation.sh}"
