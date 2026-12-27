@@ -333,6 +333,40 @@ def test_async_dp_engine_patch_preserves_moe_dp_without_afd_config(monkeypatch):
     assert engine.kind == "dp"
 
 
+@pytest.mark.parametrize(
+    "additional_config, kind",
+    [(None, "engine"), ({}, "dp")],
+    ids=["afd-async-attention", "ordinary-moe-dp"],
+)
+def test_engine_failure_is_reported_and_shuts_the_engine_down(
+    monkeypatch, additional_config, kind
+):
+    patch = _load_patch_module(monkeypatch)
+    core_module = sys.modules["vllm.v1.engine.core"]
+    config = _config()
+    if additional_config is not None:
+        config.additional_config = additional_config
+    order = []
+
+    def failing_loop(_self):
+        raise RuntimeError("engine failed")
+
+    engine_class = core_module.EngineCoreProc
+    monkeypatch.setattr(engine_class, "run_busy_loop", failing_loop)
+    monkeypatch.setattr(
+        engine_class, "_send_engine_dead", lambda _self: order.append("engine dead")
+    )
+    monkeypatch.setattr(
+        engine_class, "shutdown", lambda _self: order.append("shutdown")
+    )
+
+    with pytest.raises(RuntimeError, match="engine failed"):
+        patch.run_engine_core(vllm_config=config, dp_rank=1)
+
+    assert core_module.last_engine.kind == kind
+    assert order == ["engine dead", "shutdown"]
+
+
 def test_async_dp_engine_patch_rebinds_after_backend_override(monkeypatch):
     patch_module = _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -373,8 +407,10 @@ def test_non_afd_launch_keeps_upstream_wave_coordination(monkeypatch):
     utils_module = sys.modules["vllm.v1.engine.utils"]
 
     addresses = SimpleNamespace()
+    config = _config()
+    config.additional_config = {}
     with utils_module.launch_core_engines(
-        _config(async_dp=False),
+        config,
         object,
         False,
         addresses,
@@ -447,6 +483,8 @@ def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
     utils_module = sys.modules["vllm.v1.engine.utils"]
     native_coordinator = utils_module.DPCoordinator
     args = (object, False)
+    ordinary = _config()
+    ordinary.additional_config = {}
     during = []
 
     class ManagerWithAnOverlap(utils_module.CoreEngineProcManager):
@@ -454,9 +492,8 @@ def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
             super().__init__(**kwargs)
             if not during:
                 during.append(None)
-                other = _config(async_dp=False)
                 with patch.launch_core_engines(
-                    other, *args, SimpleNamespace()
+                    ordinary, *args, SimpleNamespace()
                 ) as launch:
                     during[0] = launch.coordinator
 
@@ -464,9 +501,7 @@ def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
 
     with patch.launch_core_engines(_config(), *args, SimpleNamespace()) as afd:
         assert utils_module.DPCoordinator is native_coordinator
-        with patch.launch_core_engines(
-            _config(async_dp=False), *args, SimpleNamespace()
-        ) as after:
+        with patch.launch_core_engines(ordinary, *args, SimpleNamespace()) as after:
             assert after.coordinator.enable_wave_coordination is True
         assert afd.coordinator.enable_wave_coordination is False
     assert during[0].enable_wave_coordination is True

@@ -56,9 +56,10 @@ The cases ran on the plugin code of AFD commit `ebbf1879`, except:
 - The DeepSeek-V2-Lite four-pod cases ran on an earlier commit of this upgrade.
 
 The async-DP launch and engine shutdown patches changed after those commits.
-With that change, the unit suite and four DeepSeek-V2-Lite cases ran again: P2P
-2A1F eager and graph + DBO, and DeepEP M2N `afdep` 2A2F graph on the FFN Worker
-and the FFN service.
+The plugin code of `584cd9a8`, which has that change, ran the unit suite and
+these DeepSeek-V2-Lite cases again: P2P 2A1F eager and graph + DBO, P2P 2A2F TP2
+graph + DBO, and DeepEP M2N `afdep` 2A2F graph on the FFN Worker and the FFN
+service.
 
 | Model | Connector | Layout and modes |
 | --- | --- | --- |
