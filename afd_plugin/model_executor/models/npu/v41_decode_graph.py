@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention
 from afd_plugin.execution_plan import resolve_execution_plan
 
 if TYPE_CHECKING:

@@ -102,22 +102,17 @@ def resolve_execution_plan(vllm_config: Any) -> ExecutionPlan:
         ubatch_size = 0
     ubatch_size = int(ubatch_size)
 
-    # V4.1 supports only whole-batch (0/1) or two-way microbatch (2).
-    if ubatch_size not in (0, 1, 2):
-        raise ValueError(
-            "V4.1 AFD supports ubatch_size in {0, 1, 2}; got "
-            f"{ubatch_size!r}. Use --ubatch-size 2 for serial microbatch or "
-            "--enable-dbo for DBO."
-        )
+    if ubatch_size < 0:
+        raise ValueError(f"ubatch_size must be non-negative, got {ubatch_size!r}")
 
     if enable_dbo:
         partition = BatchPartition.MICROBATCH
         policy = SchedulingPolicy.DBO
         num_ubatches = 2
-    elif ubatch_size == 2:
+    elif ubatch_size > 1:
         partition = BatchPartition.MICROBATCH
         policy = SchedulingPolicy.SERIAL
-        num_ubatches = 2
+        num_ubatches = ubatch_size
     else:
         partition = BatchPartition.WHOLE_BATCH
         policy = SchedulingPolicy.SERIAL
