@@ -359,7 +359,6 @@ def test_full_row_bound_precedes_hccl_creation(
         hccl_buffer_size_mb=256,
         local_rank=0,
         vllm_config=SimpleNamespace(
-            use_v2_model_runner=True,
             parallel_config=SimpleNamespace(enable_dbo=False, use_ubatching=False),
         ),
         graph_startup=AsyncCAMGraphStartup(rank, tp, tp + 1),
@@ -684,7 +683,6 @@ def npu_worker(request, ffn_owners, monkeypatch):
 @pytest.mark.parametrize(
     "invalid,error",
     [
-        ("v1", "requires ModelRunnerV2"),
         ("pp", "does not support PP or CP"),
         ("world", "ranks must match DP"),
         ("ep", "static expert parallelism"),
@@ -696,9 +694,7 @@ def test_worker_rejects_deployment_before_device_initialization(
     npu_worker, invalid, error
 ):
     config = npu_worker.worker.vllm_config
-    if invalid == "v1":
-        config.use_v2_model_runner = False
-    elif invalid == "pp":
+    if invalid == "pp":
         config.parallel_config.pipeline_parallel_size = 2
     elif invalid == "world":
         config.parallel_config.data_parallel_size += 1

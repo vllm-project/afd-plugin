@@ -101,7 +101,6 @@ def test_role_sizes_and_tiling_limits(validate, a, f, role, dp, valid, tp, pcp):
         scheduler_config=obj(max_num_batched_tokens=1024),
         additional_config={},
         parallel_config=parallel,
-        use_v2_model_runner=True,
         speculative_config=None,
     )
     afd = obj(

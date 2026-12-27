@@ -257,7 +257,6 @@ def test_camp2p_admission_after_connector_preloaded(monkeypatch):
         pytest.param(
             _config_with(
                 compute_gate_on_attention=True,
-                use_v2_model_runner=True,
                 use_mla=True,
                 tensor_parallel_size=2,
                 num_attention_ranks=2,
@@ -407,7 +406,6 @@ def test_npu_async_feature_validation_checks_receive_capacity(
         async_dp=True,
         compute_gate_on_attention=True,
         use_mla=True,
-        use_v2_model_runner=True,
         num_attention_ranks=2,
         tensor_parallel_size=2 if role == "attention" else 1,
         extra_config={
@@ -455,7 +453,6 @@ def test_npu_async_mrv2_feature_boundaries(
         connector="CAMAsyncAFDConnector",
         async_dp=True,
         compute_gate_on_attention=True,
-        use_v2_model_runner=True,
         use_mla=use_mla,
         extra_config={"dynamicQuant": 1, **extra_config},
     )
@@ -492,7 +489,6 @@ def test_npu_async_mrv2_features_allow_model_layouts(
         connector="CAMAsyncAFDConnector",
         async_dp=True,
         compute_gate_on_attention=True,
-        use_v2_model_runner=True,
         use_mla=use_mla,
         tensor_parallel_size=tp_size,
         use_sequence_parallel_moe=use_sp,

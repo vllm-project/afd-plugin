@@ -135,7 +135,6 @@ def validate_mega_config(
         )
     if (
         not config.model_config.enforce_eager
-        or not config.use_v2_model_runner
         or config.speculative_config is not None
         or not afd.compute_gate_on_attention
         or not afd.async_dp
