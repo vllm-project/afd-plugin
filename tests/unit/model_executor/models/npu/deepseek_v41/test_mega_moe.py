@@ -115,6 +115,18 @@ def test_mega_dbo_failed_replay_setup_releases_engram(contract, monkeypatch):
     assert config.engram_config.offload_pool.closed
 
 
+def test_dummy_hash_gate_has_distinct_valid_experts_for_every_token(contract):
+    config = config_for_role(small=True)
+    model = contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
+    table = model.state_dict()["model.layers.0.mlp.gate.tid2eid"]
+    text = config.model_config.hf_config
+    assert table.shape == (text.vocab_size, text.num_experts_per_tok)
+    assert table.dtype == torch.int32
+    assert (table >= 0).all() and (table < text.n_routed_experts).all()
+    sorted_ids = table.sort(dim=1).values
+    assert (sorted_ids[:, 1:] > sorted_ids[:, :-1]).all()
+
+
 def test_mega_admits_v41_flash_with_its_own_geometry():
     from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
         get_mega_model_spec,
