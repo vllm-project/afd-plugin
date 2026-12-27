@@ -35,6 +35,32 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
 )
 
 
+def _kv_b_proj_bf16_quant_config(quant_config):
+    """Keep the SFA-absorbed kv_b_proj unquantized for the A role.
+
+    GLM-5.4's SFA absorbs ``kv_b_proj`` into W_UK/W_UV and requires its
+    checkpoint weight to remain dense BF16.  The vLLM 0.34 MLA attention
+    forwards the parent quant config to that projection, unlike the native
+    GLM5Next attention.  Use a role-private config view so only ``kv_b_proj``
+    takes the unquantized path; every other linear keeps its checkpoint
+    quant method and the shared quant config is not mutated.
+    """
+    if quant_config is None:
+        return None
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    attention_quant_config = copy(quant_config)
+    get_quant_method = quant_config.get_quant_method
+
+    def get_attention_quant_method(layer, prefix):
+        if prefix.rsplit(".", 1)[-1] == "kv_b_proj":
+            return UnquantizedLinearMethod()
+        return get_quant_method(layer, prefix)
+
+    attention_quant_config.get_quant_method = get_attention_quant_method
+    return attention_quant_config
+
+
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
     """Native GLM decoder layer with a remote MoE and local Attention path."""
 
@@ -100,6 +126,11 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             if attn_cls is native_v2.DeepseekV2MLAAttention
             else {}
         )
+        attention_quant_config = (
+            _kv_b_proj_bf16_quant_config(quant_config)
+            if attn_cls is native_v2.DeepseekV2MLAAttention
+            else quant_config
+        )
         self.self_attn = attn_cls(
             vllm_config=vllm_config,
             config=config,
@@ -112,7 +143,7 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             kv_lora_rank=kv_lora_rank,
             max_position_embeddings=max_position_embeddings,
             cache_config=cache_config,
-            quant_config=quant_config,
+            quant_config=attention_quant_config,
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.use_sequence_parallel_moe,
