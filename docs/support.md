@@ -49,15 +49,16 @@ pins):
 
 | Model | P2P | DeepEP M2N |
 | --- | --- | --- |
-| DeepSeek-V2-Lite | 2A1F, DP2 and TP2, eager and graph; DBO; 2A2F across nodes | 2A2F, `nccl` and `afdep` |
-| Qwen3-30B-A3B | 2A1F eager, graph, graph + DBO | 2A2F, `nccl` |
-| Qwen3.6-35B-A3B | 2A1F eager, graph | Not run |
-| DeepSeek-V4-Flash | 2A2F eager and graph, with and without DBO | 2A2F graph on the FFN service |
+| DeepSeek-V2-Lite | 1A1F, 2A1F, DP2 and TP2, eager and graph; DBO; 2A2F across nodes | 2A2F, `nccl` and `afdep`, DBO, TP2 |
+| Qwen3-30B-A3B | 2A1F eager, graph, graph + DBO | 2A2F, `nccl` and `afdep`, DBO, TP2, FP8 experts; `afdep` across nodes over RDMA |
+| Qwen3.6-35B-A3B | 2A1F eager, graph | 2A2F eager, graph, graph TP2, `afdep` |
+| DeepSeek-V4-Flash | 2A2F eager and graph, with and without DBO | 2A2F eager, graph on the FFN service |
 | Gemma 4 26B-A4B | Rejected | 2A2F eager, graph on the FFN service |
 
 GSM8K on 200 questions, native / graph / graph + DBO: 0.345 / 0.360 / 0.335 for
-DeepSeek-V2-Lite and 0.930 / 0.930 / 0.935 for Qwen3-30B-A3B. The other cases
-used 7 to 128 questions and show that the path works, not its accuracy.
+DeepSeek-V2-Lite and 0.930 / 0.930 / 0.935 for Qwen3-30B-A3B. On 100 questions
+with the chat template, Gemma 4 scores 0.97 native, eager and graph. The other
+cases used 7 to 128 questions and show that the path works, not its accuracy.
 
 `transport: nixl_afd` and the model families not listed here have not run on
 0.36. The Ascend paths are not ported to it.
