@@ -20,14 +20,14 @@ To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
 `resources/k8-multi-pod.md`.
 
-DeepSeek-V2-Lite on GPU has eight gate scenarios:
+DeepSeek-V2-Lite on GPU has eleven gate scenarios:
 
 - `baseline-graph`
 - `afd-v2-eager-dp2` and `afd-v2-graph-dp2`
 - `afd-v2-eager-tp2` and `afd-v2-graph-tp2`
 - `afd-v2-eager-dbo-dp2` and `afd-v2-graph-dbo-dp2`
-- `afd-deepep-m2n-nccl-graph-dbo-2a2f` (`test_deepseek_v2_lite_deepep_m2n_nccl`,
-  DeepEP M2N on the NCCL transport)
+- `afd-deepep-m2n-nccl-{eager,graph,graph-dbo,graph-tp2}-2a2f`
+  (`test_deepseek_v2_lite_deepep_m2n_nccl`, DeepEP M2N on the NCCL transport)
 
 The V2 DP2 cases replace the duplicate GPU 2A2F cases. NPU retains its four
 DeepSeek gate cases: `baseline-graph`, `afd-eager-2a2f`, `afd-graph-2a2f`,
@@ -38,7 +38,8 @@ plus AFD eager and graph on 2A1F. Qwen3.5/3.6 GDN DBO is unsupported.
 Ordinary cases evaluate the first 7 GSM8K samples, with the existing
 24-sample minimum for DBO and for every Gemma 4 case. GPU `afd-v2-eager-dp2`, `afd-v2-eager-dbo-dp2`
 and `afd-v2-graph-dbo-dp2` retain 128 samples, concurrency 12,
-`max_num_seqs=8` and the 0.27 accuracy threshold. GPU cases check accuracy,
+`max_num_seqs=8` and the 0.27 accuracy threshold; the NCCL eager and graph DBO
+cases use the same samples, concurrency and threshold. GPU cases check accuracy,
 service liveness and cleanup. AFD GPU graph/DBO cases also use a test-only
 worker extension: after readiness, native collective RPC resets Attention
 counters and a shared marker arms FFN at its next call entry. Attention reports
@@ -121,9 +122,10 @@ export AFD_E2E_DEVICES=0,1,2,3
 ~~~
 
 Device order defines roles: DeepSeek DP2 cases use the first two devices
-for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. GPU TP2 cases use
-DP1/TP2 on both roles. `baseline-graph`
-uses the first four for native DP4/TP1/EP4.
+for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. The P2P TP2 cases
+(`afd-v2-*-tp2`) use DP1/TP2 on both roles. The M2N TP2 case uses DP1/TP2 for
+Attention and DP2/TP1/EP2 for the FFN. `baseline-graph` uses the first four for
+native DP4/TP1/EP4.
 The 2A1F scenarios use the first
 two for Attention and the third for FFN (the gate topology for Qwen3 MoE and Qwen3.6 MoE).
 
@@ -141,7 +143,10 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]"
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-tp2-2a2f]"
 ~~~
 
 For the existing NPU DeepSeek gate (`AFD_E2E_BACKEND=npu`):
@@ -219,7 +224,7 @@ On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 ### 5. Report
 
-Success means all selected cases pass with zero skips: seven for the GPU
+Success means all selected cases pass with zero skips: eleven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate or GPU Qwen3 MoE suite;
 three for the GPU Qwen3.6 MoE suite; for Gemma 4, two native, three on the
 FFN service and one with MTP.

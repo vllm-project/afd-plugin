@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from tests.e2e.case import (
+    AUTOTUNE_CONNECTOR_CONFIG,
     CLEANUP_PROFILE_STRICT,
     EXECUTION_EAGER,
     EXECUTION_FULL_DECODE_GRAPH,
@@ -110,7 +111,6 @@ def _gpu_case(case_id: str) -> Case:
             checks,
         )
     )
-    moe_args = gpu_config.DSV41_GPU_MOE_ARGS
     capture_size = (
         gpu_config.DSV41_GPU_DSPARK_CAPTURE_SIZE
         if dspark
@@ -125,17 +125,12 @@ def _gpu_case(case_id: str) -> Case:
             attention=Role(
                 ranks,
                 execution=execution,
-                vllm_args=moe_args
-                if native
-                else gpu_config.DSV41_GPU_DSPARK_ARGS
-                if dspark
-                else (),
+                vllm_args=gpu_config.DSV41_GPU_DSPARK_ARGS if dspark else (),
             ),
-            ffn=None
-            if native
-            else Role(ffn_ranks, execution=execution, vllm_args=moe_args),
+            ffn=None if native else Role(ffn_ranks, execution=execution),
             connector=None if native else "DeepEPM2NAFDConnector",
             compute_gate_on_attention=not native,
+            connector_extra_config=() if native else AUTOTUNE_CONNECTOR_CONFIG,
             ffn_service=None
             if native
             else FfnService(

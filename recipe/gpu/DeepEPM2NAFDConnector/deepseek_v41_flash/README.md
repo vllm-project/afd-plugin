@@ -28,8 +28,8 @@ prefill_decode_colocation/
 The DeepEP M2N E2E cases
 (`afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f` in
 [`tests/e2e`](../../../../tests/e2e/README.md#dsv41-flash-cuda-qualification))
-run the same deployment with a smaller budget: 8 sequences, 1024 batched
-tokens and one 8-token graph.
+run the same deployment with a smaller budget (8 sequences, 1024 batched
+tokens and one 8-token graph) and on the experts kernel vLLM's `auto` picks.
 
 ## Notes
 
@@ -44,6 +44,8 @@ tokens and one 8-token graph.
 - Attention runs text only (`--language-model-only`), without SWA bounded
   replay; the AFD V4.1 Attention model rejects the rest.
 - The FFN runs the experts and their SwiGLU clamp on vLLM's Marlin kernel.
+  `FFN_ARGS="--moe-backend auto"` leaves the choice to vLLM: Humming on Hopper,
+  which needs humming-kernels.
 - Use the DeepGEMM bundled in the vLLM wheel. An installed external
   `deep_gemm` takes precedence, and older builds fail V4.1's indexer during
   CUDA graph profiling.
@@ -67,8 +69,9 @@ tokens, as plain vLLM with DSpark does. They did not use the defaults above:
 each Attention rank ran 128 sequences (`--max-num-seqs 128` and one more graph
 size, 768), with prefix caching and a 256K context. The E2E case
 `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f` runs the same deployment
-with the E2E budget (8 sequences, one 48-token graph) and checks that every
-Attention rank keeps a share of its drafts
+with the E2E budget (8 sequences, one 48-token graph) on the experts kernels
+vLLM's `auto` picks, and checks that every Attention rank keeps a share of its
+drafts
 ([`tests/e2e`](../../../../tests/e2e/README.md#dsv41-flash-cuda-qualification)).
 
 ## Limitations

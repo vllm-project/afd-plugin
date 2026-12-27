@@ -84,7 +84,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-104 existing definitions: 83 CUDA and 21 NPU. Stable node IDs and the 19
+104 existing definitions: 83 CUDA and 21 NPU. Stable node IDs and the 21
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -100,8 +100,8 @@ configuration does not generate a common scenario matrix across all models.
 The DSV4.1 manual watch uses the same Case path for the 4A4F synchronous
 CAMP2P deployment: three rounds of four chat requests exercise repeated
 generation, with Engram only on Attention. It is a liveness/plumbing and
-lifecycle gate, not an accuracy or graph-replay qualification, and it is not
-one of the 16 CI selections.
+lifecycle gate, not an accuracy or graph-replay qualification, and CI does not
+select it.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
@@ -235,10 +235,9 @@ cleanup. Production code does not depend on the E2E harness.
   AFD gate topology **MUST** match the selected suite: DeepSeek-V2-Lite
   defaults use 2A2F; Qwen3 MoE and Qwen3.6 MoE use 2A1F; Gemma 4 MoE, DeepEP
   M2N only, uses 2A2F. Weekly CI also
-  selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case, the Qwen3
+  selects the existing DeepSeek-V2-Lite 2A1F Graph + DBO case and the Qwen3
   MoE DeepEP M2N 2A2F Graph + DBO case, with the FFN role on `vllm serve` and
-  on the standalone FFN service, and the DeepSeek-V2-Lite DeepEP M2N
-  NCCL-transport 2A2F Graph case.
+  on the standalone FFN service.
 - `E2E-INV-003` — Cases sharing devices or ports **MUST** run sequentially,
   remain order-independent, and release owned process groups before the next
   case.
@@ -271,12 +270,16 @@ cleanup. Production code does not depend on the E2E harness.
 | `afd-v2-graph-tp2` | CUDA ModelRunnerV2 graph, Attention TP2 + FFN TP2 | 4 | V2 tensor-parallel full-decode graph path. |
 | `afd-v2-eager-dbo-dp2` | CUDA ModelRunnerV2 eager DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with eager DBO enabled. |
 | `afd-v2-graph-dbo-dp2` | CUDA ModelRunnerV2 graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
+| `afd-deepep-m2n-nccl-eager-2a2f` | CUDA DeepEP M2N over NCCL, eager, Attention DP2 + FFN DP2 | 4 | Data-parallel lifecycle and accuracy. |
+| `afd-deepep-m2n-nccl-graph-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention DP2 + FFN DP2 | 4 | Data-parallel full-decode graph path. |
+| `afd-deepep-m2n-nccl-graph-dbo-2a2f` | CUDA DeepEP M2N over NCCL, graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
+| `afd-deepep-m2n-nccl-graph-tp2-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention TP2 + FFN DP2 | 4 | Attention tensor-parallel full-decode graph path. |
 
-CUDA ready/merge CI selects eight DeepSeek-V2-Lite cases: the native baseline,
-the six DP2/TP2/DBO V2 cases, and the DeepEP M2N NCCL-transport Graph + DBO
-case `afd-deepep-m2n-nccl-graph-dbo-2a2f`. The V2 DP2 cases replace the three duplicate
-GPU 2A2F cases; the eager/DBO comparison retains 128 samples, concurrency 12
-and the 0.27 accuracy threshold. The backend-neutral 2A2F IDs remain available
+CUDA ready/merge CI selects eleven DeepSeek-V2-Lite cases: the native baseline,
+the six DP2/TP2/DBO V2 cases, and the four DeepEP M2N NCCL-transport cases
+above. The V2 DP2 cases replace the three duplicate GPU 2A2F cases; the
+eager/DBO comparison and the NCCL eager and Graph + DBO cases use 128 samples,
+concurrency 12 and the 0.27 accuracy threshold. The backend-neutral 2A2F IDs remain available
 for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 1A1F, 2A1F and the local-only `afd-v2-graph-dbo-tp2`; its NPU selection
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
@@ -285,7 +288,7 @@ cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
 five each. The DeepEP M2N NCCL-transport entries add four GPU-only cases for
 DeepSeek and three for Qwen3 MoE. Unfiltered DeepSeek module collection includes its fourteen DeepEP,
 FFN service and NCCL-transport IDs even on NPU; NPU runs select the P2P entry or
-explicit node IDs. The local-only TP2 Graph + DBO case is outside the eight-case
+explicit node IDs. The local-only TP2 Graph + DBO case is outside the eleven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
 controls and four GPU-only standalone FFN service cases (one with the MTP
@@ -311,7 +314,7 @@ or two-stage execution; dummy/profile/capture work does not qualify. Pure
 eager and native baseline cases, and performance comparisons, omit the probe.
 NPU DBO retains its live split check from existing runtime logs.
 CUDA ready/merge CI runs the seven P2P and baseline cases in one 80-minute job
-and the NCCL-transport case in a 40-minute job. Put slower coverage in a
+and the four NCCL-transport cases in a 40-minute job. Put slower coverage in a
 scheduled job.
 
 Prefer graph coverage. Keep one eager smoke test unless a feature cannot run in
@@ -362,7 +365,7 @@ watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
 Engram only on Attention, and a full-decode graph launch. It sends three rounds
 of four chat requests and verifies repeated non-empty answers, service liveness,
 and strict cleanup. It does not check answer correctness or qualify graph
-replay, and it is outside the four-device PR gate and the 16 CI selections.
+replay, and it is outside the four-device PR gate and the CI selections.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
@@ -407,8 +410,8 @@ standalone FFN service. Over M2N the FFN receives routes, not token IDs, so
 there is no A/F Hash input to pair. Each concurrent round instead records
 the top candidates' logprobs of every generated token and compares them with
 the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
-runs once before the cells. The control uses the FFN's experts kernel, and
-DP4/EP4 to fit 80 GB devices.
+runs once before the cells. The control and the FFN both run the experts
+kernel vLLM picks for the device; the control uses DP4/EP4 to fit 80 GB devices.
 Both runs pass the exact-answer check, so their tokens align. The phase
 fails when the cell lists too few of the control's candidates, or when the
 mean logprob gap over the candidates both list is too large; both limits are
@@ -418,9 +421,9 @@ model-local. A cell run without a control
 CUDA DeepSeek-V4.1-Flash has its own suite in
 `tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
 DP6/EP6 eager control, AFD 2A4F eager/graph over DeepEP M2N with the FFN on
-the standalone service, and the graph case with DSpark on Attention. Both
-paths run the MXFP4 experts on Marlin, text only and without SWA bounded
-replay. Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
+the standalone service, and the graph case with DSpark on Attention. All run
+the experts kernel vLLM picks, text only and without SWA bounded replay.
+Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
 also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
 pytest entry runs the native control once, and the AFD eager and graph cases
 compare their token logprobs with it, with V4.1's own limits. The DSpark case
@@ -469,10 +472,10 @@ entries (Humming, Marlin) skip until they have run on it.
 | Task | GSM8K | GSM8K |
 | Few-shot examples | 8 | 8 |
 | Generated-token limit | 512 | 512 |
-| Samples | first 7 for ordinary cases; default DBO floors at 24; V2 DP2 eager/DBO comparison defaults to 128 | first 7; all DBO cases floor at 24 |
+| Samples | first 7 for ordinary cases; default DBO floors at 24; V2 DP2 eager/DBO comparison and NCCL eager/graph-DBO cases default to 128 | first 7; all DBO cases floor at 24 |
 | Metric | GSM8K exact match | GSM8K exact match |
 | Minimum accuracy | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 |
-| Cases | seven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f`, and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` and `afd-deepep-m2n-faas-graph-dbo-2a2f` |
+| Cases | eleven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f`, and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` and `afd-deepep-m2n-faas-graph-dbo-2a2f` |
 
 An accuracy of `0.27` requires at least 2 correct answers out of 7, 7 out of
 24, or 35 out of 128. The DeepSeek smoke threshold of `0.25` requires 6 out

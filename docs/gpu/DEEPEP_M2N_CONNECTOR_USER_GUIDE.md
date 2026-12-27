@@ -51,21 +51,21 @@ Supported models:
   `--language-model-only` and without DBO. Attention runs the shared expert.
 - DeepSeek-V4 (`DeepseekV4ForCausalLM`) at Attention TP 1. Attention runs the
   gate, including the hash layers' routing by token ID, and the shared
-  experts. On the FFN, set `--moe-backend marlin`, which runs V4-Flash's MXFP4
-  experts with their SwiGLU clamp (`auto` picks Humming on Hopper, which no
-  E2E case runs). Attention warms up for minutes, so raise
+  experts. The FFN runs V4-Flash's MXFP4 experts, with their SwiGLU clamp, on
+  the kernel `--moe-backend auto` picks (Humming on Hopper, which needs
+  humming-kernels) or on `marlin`. Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. See the
   [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
 - DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), text-only with
   `--language-model-only` and `--no-swa-bounded-replay`, at Attention TP 1 and
   without DBO. Attention runs the gate, the shared experts and Engram; the FFN
-  builds only the routed experts. On the FFN, set `--moe-backend marlin` for
-  the MXFP4 experts. Attention keeps the Engram tables (about 190 GiB) in
-  host memory. DSpark speculative decoding (`{"method":"dspark"}`) runs on
-  Attention alone, with the drafter's experts whole on each Attention rank;
-  set `--moe-backend marlin` on Attention too, for those experts. The drafter
-  must be the target checkpoint's own: a speculative config with another
-  `model` or `revision` is rejected. See the
+  builds only the routed experts, MXFP4 on the same kernels as V4-Flash's.
+  Attention keeps the Engram tables (about 190 GiB) in host memory. DSpark
+  speculative decoding (`{"method":"dspark"}`) runs on Attention alone, with
+  the drafter's experts whole on each Attention rank, on the kernel
+  Attention's own `--moe-backend` selects. The drafter must be the target
+  checkpoint's own: a speculative config with another `model` or `revision` is
+  rejected. See the
   [recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md)
   and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through
@@ -446,7 +446,7 @@ follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 | `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning. |
 | `expert_num_sms` | `int` | `0` | SMs for vLLM's DeepGEMM kernels on the FFN; must be even, needs DeepGEMM. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
 | `combine_sm_handoff` | `bool` | `false` | Experimental. FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass after the first waits until every block of the other lane's preceding combine has started, so the combine can get its SMs before the experts kernel takes them all. It helps when the FFN waits for Attention: the combine back to Attention is then on the critical path, so starting it sooner shortens the step. When the FFN is the bottleneck, the gate only delays the expert pass. CUDA treats this trigger as best effort, so the expert pass may instead wait for the combine to finish. Measure per deployment, and compare against `expert_num_sms`. Elsewhere (one lane, several NVLink domains, or the `nccl` or `nixl_afd` transport) it stays off with a warning. |
-| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. `nccl` ignores it, with a warning. |
+| `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. Raise it (the DeepSeek-V4 and V4.1 E2E cases use 360) when vLLM tunes kernels for longer during Attention's warm-up. `nccl` ignores it, with a warning. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. `nccl` ignores it, with a warning. |
 | `network` | `object` | see below | Fabric settings. `afdep` only: `nccl` and `nixl_afd` ignore it, with a warning, and use the defaults, so its value need not match across ranks. |
 
@@ -476,7 +476,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN (and Attention for a V4.1 DSpark drafter's local experts) | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's and V4.1-Flash's MXFP4 experts also run on Marlin, over BF16 activations (both GPU-tested on the `standard` wire; V4.1-Flash at `95c3d1f9`). |
+| `--moe-backend` | FFN (and Attention for a V4.1 DSpark drafter's local experts) | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's and V4.1-Flash's MXFP4 experts also run on Humming on SM90 (FP8 payload, both GPU-tested at `f33ca30`) and on Marlin, over BF16 activations (both GPU-tested on the `standard` wire; V4.1-Flash at `95c3d1f9`). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
@@ -628,9 +628,9 @@ the DeepSeek-V2-Lite
   DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
   DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager, graph, graph +
   DBO and graph + MTP cases on the standalone FFN service only.
-- CI: ready runs the DeepSeek-V2-Lite `afd-deepep-m2n-nccl-graph-dbo-2a2f`
-  case on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
-  H100, and the `nccl` device tests and DeepSeek-V2-Lite graph case on L4.
+- CI: ready and merge run the four DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
+  cases on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
+  H100, and the `nccl` device tests on L4.
 
 ## Requirements and limitations
 
