@@ -13,8 +13,8 @@ from afd_plugin.compat import vllm as compat
 @pytest.mark.parametrize(
     ("version", "compatible"),
     [
-        ("0.34.0", True),
-        ("0.34.0.dev42+g62d4bc3c", True),
+        ("0.36.0", True),
+        ("0.36.0.dev42+g770a0d5e", True),
         ("0.32.0", False),
         ("0.32.0.dev42+g5df63a7", False),
         ("0.34.1", False),
@@ -38,7 +38,7 @@ def test_version_error_reports_target_pin(monkeypatch, installed_version):
     with pytest.raises(RuntimeError) as error:
         compat.assert_vllm_version_supported()
     assert str(error.value) == (
-        "AFD plugin currently supports exactly vLLM 0.34.0; "
+        "AFD plugin currently supports exactly vLLM 0.36.0; "
         f"installed vLLM version is {installed_version or 'not installed'}"
     )
 
@@ -50,7 +50,7 @@ def test_version_warning_reports_target_pin(monkeypatch, installed_version):
     with pytest.warns(RuntimeWarning) as recorded:
         compat.assert_vllm_version_supported(strict=False)
     assert str(recorded[0].message) == (
-        "AFD plugin currently supports exactly vLLM 0.34.0; "
+        "AFD plugin currently supports exactly vLLM 0.36.0; "
         f"installed vLLM version is {installed_version or 'not installed'}"
     )
 

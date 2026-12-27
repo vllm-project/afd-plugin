@@ -45,7 +45,7 @@ def _module_frontmatter(
         "depends_on: []\n"
         f"validation_paths:{val_val}\n"
         "upstream_refs:\n"
-        '  - "vLLM 0.34.0"\n'
+        '  - "vLLM 0.36.0"\n'
         "verified_platform_refs:\n"
         '  - "CPU unit"\n'
         "last_reviewed: 2026-12-07\n"
