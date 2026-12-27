@@ -175,8 +175,9 @@ def _prepare_late_loaded_ffn_engine_core(
 
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     if scheduler_config is not None:
-        with suppress(Exception):
-            scheduler_config.enable_chunked_prefill = False
+        # Leave chunked prefill as configured. vLLM validates the config again
+        # after the handshake and, with it off, rejects a step budget below
+        # max_model_len, which an FFN engine never schedules against.
         with suppress(Exception):
             scheduler_config.get_scheduler_cls = lambda: _AFDFFNNoopScheduler
 

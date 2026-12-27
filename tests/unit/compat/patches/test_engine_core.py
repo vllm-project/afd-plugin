@@ -354,7 +354,8 @@ def test_late_loaded_ffn_returns_empty_kv_without_executor(monkeypatch, device_t
     assert config.cache_config.num_gpu_blocks == 0
     assert config.cache_config.num_cpu_blocks == 0
     assert config.cache_config.enable_prefix_caching is False
-    assert config.scheduler_config.enable_chunked_prefill is False
+    # vLLM rejects a small step budget after the handshake if this is off.
+    assert config.scheduler_config.enable_chunked_prefill is True
     scheduler = config.scheduler_config.get_scheduler_cls()()
     assert scheduler.get_kv_connector() is None
     assert scheduler.get_ec_connector() is None
