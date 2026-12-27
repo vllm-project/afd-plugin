@@ -157,6 +157,7 @@ class AFDNPUFFNModelRunner:
     def profile_run(self, randomize_inputs: bool = False) -> None:
         return None
 
+    @torch.inference_mode()
     def execute_ffn_step(
         self,
         *,
@@ -251,6 +252,7 @@ class AFDNPUFFNModelRunner:
             graph_key.append((int(stage_idx), tuple(token_counts.tolist())))
         return tuple(graph_key)
 
+    @torch.inference_mode()
     def _ffn_forward(
         self,
         *,

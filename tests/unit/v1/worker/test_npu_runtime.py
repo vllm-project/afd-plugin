@@ -997,3 +997,35 @@ def test_npu_attention_runner_load_model_initializes_connector_after_weights(
 
     assert events == ["model_load", "connector_init"]
     assert connector.is_initialized is True
+
+
+def test_npu_ffn_step_runs_model_forward_in_inference_mode(monkeypatch):
+    _require_npu_runtime()
+    from afd_plugin.v1.worker.npu import ffn_model_runner
+
+    inference_modes: list[bool] = []
+
+    class _InferenceModeModel(_FakeModel):
+        def compute_ffn_output(self, hidden_states, layer_idx, **kwargs):
+            inference_modes.append(ffn_model_runner.torch.is_inference_mode_enabled())
+            return super().compute_ffn_output(hidden_states, layer_idx, **kwargs)
+
+    _patch_ffn_forward_context(monkeypatch)
+    runner = _new_ffn_runner()
+    runner.vllm_config = _vllm_config(role="ffn")
+    runner.connector = _FakeFFNConnector()
+    runner.model = _InferenceModeModel()
+    runner.num_layers = 1
+    runner.max_num_tokens = 1
+    runner.use_aclgraph = False
+    runner._acl_graphs = {}
+    metadata = AFDTransferMetadata.create_attention_metadata(
+        layer_idx=0,
+        stage_idx=0,
+        seq_len=1,
+    )
+    runner.connector.attn_outputs.append(("hidden", metadata))
+
+    runner.execute_ffn_step(dp_metadata_list={0: _FakeDPMetadata([1])})
+
+    assert inference_modes == [True]
