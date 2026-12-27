@@ -306,3 +306,33 @@ def test_sync_ffn_rejects_unsupported_common_topologies():
     config.parallel_config.use_sequence_parallel_moe = True
     with pytest.raises(ValueError, match="sequence-parallel MoE"):
         AFDGlm54SyncFFN(vllm_config=config)
+
+
+def test_attention_quant_config_keeps_kv_b_proj_bf16():
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_ascend")
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from afd_plugin.model_executor.models.npu.glm54_a import (
+        _kv_b_proj_bf16_quant_config,
+    )
+
+    class _QuantConfig:
+        def get_quant_method(self, layer, prefix):
+            return ("quantized", prefix)
+
+    original = _QuantConfig()
+    scoped = _kv_b_proj_bf16_quant_config(original)
+    kv_prefix = "model.layers.3.self_attn.kv_b_proj"
+    q_prefix = "model.layers.3.self_attn.q_b_proj"
+
+    assert scoped is not original
+    assert type(scoped) is _QuantConfig
+    assert isinstance(
+        scoped.get_quant_method(object(), kv_prefix), UnquantizedLinearMethod
+    )
+    assert scoped.get_quant_method(object(), q_prefix) == ("quantized", q_prefix)
+    assert original.get_quant_method(object(), kv_prefix) == (
+        "quantized",
+        kv_prefix,
+    )
