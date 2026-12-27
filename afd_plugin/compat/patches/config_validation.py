@@ -47,8 +47,8 @@ _original_vllm_config_post_init: Callable[..., Any] | None = None
 # selects a generic worker before AFD can bind its NPU child lifecycle.
 # Patch functionality: install the Ascend config shim before validation, use a
 # temporary backend only for AFD GPU validation (restoring it on the target and
-# an expert-parallel draft), resolve the "auto" all2all
-# backend to the one AFD runs with, select the role worker when
+# an expert-parallel draft), choose the connector handoff schedule on both
+# platforms, resolve GPU "auto" all2all, select the role worker when
 # worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
 # EngineCore hooks after the full config exists.
 # Removal plan: remove when vLLM supports connector-owned ubatching and
@@ -69,7 +69,7 @@ def create_engine_config(
     is_afd_npu = _apply_afd_npu_config_patches(self)
     if not is_afd_npu:
         _select_afd_all2all_backend(self)
-        _select_afd_dbo_schedule(self)
+    _select_afd_dbo_schedule(self)
     needs_engine_args_bypass = not is_afd_npu and _should_relax_engine_args_backend(
         self
     )
