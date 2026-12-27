@@ -430,6 +430,7 @@ def configure_mega_scenario(args: argparse.Namespace) -> None:
         max_num_batched_tokens=DSV4_SYNC_MAX_NUM_BATCHED_TOKENS,
         memory_utilization=None,
         multithread_load=False,
+        indexer_kv_dtype="fp8",
     )
 
 
