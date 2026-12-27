@@ -36,4 +36,3 @@ Native control without AFD:
   layer's RMSNorm).
 - DBO splits decode steps only; micro-batched GLM prefill is not correct yet.
   With MTP, verification steps split on request boundaries.
-- No P2P connector.

@@ -105,8 +105,7 @@ INPUT_PATTERN = (43, 32)
     ],
 )
 def test_attention_moe_runner_matches_native_moe_bit_for_bit(tmp_path, routing):
-    """The split Attention MoE returns the native MoE's output bit for bit,
-    for both gate placements and for DeepEP M2N routes.
+    """The split Attention MoE returns the native MoE's output bit for bit.
 
     Why: splitting the MoE between the roles must not change any output.
     """
@@ -116,8 +115,7 @@ def test_attention_moe_runner_matches_native_moe_bit_for_bit(tmp_path, routing):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native MoE needs CUDA")
 @pytest.mark.parametrize("renormalize", [True, False])
 def test_qwen3_attention_moe_matches_native_moe_bit_for_bit(tmp_path, renormalize):
-    """Qwen3's split MoE matches the native block bit for bit, for P2P and
-    DeepEP M2N.
+    """Qwen3's split MoE matches the native block bit for bit.
 
     Why: splitting the MoE between the roles must not change any output.
     """
@@ -127,7 +125,7 @@ def test_qwen3_attention_moe_matches_native_moe_bit_for_bit(tmp_path, renormaliz
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native MoE needs CUDA")
 def test_qwen3_5_attention_moe_matches_native_moe_bit_for_bit(tmp_path):
     """Qwen3.5's split MoE, gated shared expert included, matches the native
-    block bit for bit, for P2P and DeepEP M2N.
+    block bit for bit.
 
     Why: splitting the MoE between the roles must not change any output.
     """
@@ -136,8 +134,8 @@ def test_qwen3_5_attention_moe_matches_native_moe_bit_for_bit(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native MoE needs CUDA")
 def test_deepseek_v4_attention_moe_matches_native_moe_bit_for_bit(tmp_path):
-    """DeepSeek V4's block under DeepEP M2N, which routes the hash and the
-    gated layers on Attention, matches the native block bit for bit.
+    """DeepSeek V4's block, which routes the hash and the gated layers on
+    Attention, matches the native block bit for bit.
 
     Why: splitting the MoE between the roles must not change any output.
     """
@@ -161,42 +159,23 @@ def _run_parity_child(tmp_path: Path, function: str, argument: object) -> None:
 
 
 class _LoopbackFFN:
-    """Runs the FFN role's native MoE in-process on what Attention sends."""
+    """Runs the FFN role's routed experts in-process on what Attention sends."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        internal_router_moe: nn.Module,
-        external_router_moe: nn.Module,
-    ) -> None:
+    def __init__(self, vllm_config: VllmConfig, native_moe: nn.Module) -> None:
         self.vllm_config = vllm_config
-        self.internal_router_moe = internal_router_moe
-        self.external_router_moe = external_router_moe
-        self.expected_payload: set[str] = set()
+        self.routed_experts = native_moe.experts.routed_experts
         self.output: torch.Tensor | None = None
 
-    def send_attn_output(self, hidden_states, context, **payload) -> None:
-        assert set(payload) == self.expected_payload
+    def send_attn_output(
+        self, hidden_states, context, *, topk_weights, topk_ids
+    ) -> None:
         num_tokens = hidden_states.shape[0]
         with set_forward_context(None, self.vllm_config, num_tokens=num_tokens):
-            if "topk_ids" in payload:
-                # As the DeepEP M2N FFN, run only the routed experts on the
-                # routes Attention selected.
-                routed_experts = self.external_router_moe.experts.routed_experts
-                output = routed_experts.forward_modular(
-                    x=hidden_states,
-                    topk_weights=payload["topk_weights"],
-                    topk_ids=payload["topk_ids"],
-                )
-                assert isinstance(output, torch.Tensor)
-                self.output = output.clone()
-            elif payload:
-                self.output = self.external_router_moe.experts(
-                    hidden_states=hidden_states,
-                    router_logits=payload["router_logits"],
-                ).clone()
-            else:
-                self.output = self.internal_router_moe(hidden_states).clone()
+            output = self.routed_experts.forward_modular(
+                x=hidden_states, topk_weights=topk_weights, topk_ids=topk_ids
+            )
+        assert isinstance(output, torch.Tensor)
+        self.output = output.clone()
 
     def recv_ffn_output(self, *, ref_tensor, ubatch_idx) -> torch.Tensor:
         assert self.output is not None
@@ -243,52 +222,31 @@ def _check_attention_moe_parity(
     vllm_config: VllmConfig,
     hf_config: DeepseekV2Config,
 ) -> None:
-    def native_moe(layer_idx: int) -> nn.Module:
-        return _built_native_moe(
-            partial(
-                native.DeepseekV2MoE,
-                config=hf_config,
-                parallel_config=vllm_config.parallel_config,
-                prefix=f"model.layers.{layer_idx}.mlp",
-                # As the FFN role builds it on CUDA.
-                apply_routed_scale_to_output=True,
-            ),
-            vllm_config,
-        )
-
-    internal_router_moe = native_moe(0)
-    external_router_moe = native_moe(1)
-    # As the FFN role builds it when Attention computes the gate.
-    external_router_moe.experts.gate = None
-    loopback = _LoopbackFFN(vllm_config, internal_router_moe, external_router_moe)
-    attention_context = _attention_context(vllm_config, loopback)
-    for layer_idx, connector, gate_on_attention, payload in (
-        (2, "P2pNcclAFDConnector", False, set()),
-        (3, "P2pNcclAFDConnector", True, {"router_logits"}),
-        (4, DEEPEP_M2N_CONNECTOR, True, {"topk_ids", "topk_weights"}),
-    ):
-        vllm_config.additional_config["afd"] = {
-            "role": "attention",
-            "connector": connector,
-            "compute_gate_on_attention": gate_on_attention,
-        }
-        # Equal shapes get equal values, so the gate and the shared experts
-        # match the native ones.
-        attention_moe = _built_moe(
-            partial(
-                adapter.AFDDeepseekV2RemoteExpertsMoE,
-                config=hf_config,
-                vllm_config=vllm_config,
-                prefix=f"model.layers.{layer_idx}.mlp",
-                compute_gate_on_attention=gate_on_attention,
-                sends_routes=connector == DEEPEP_M2N_CONNECTOR,
-            ),
-            vllm_config,
-        )
-        loopback.expected_payload = payload
-        _assert_matches_native(
-            attention_moe, internal_router_moe, attention_context, vllm_config
-        )
+    native_moe = _built_native_moe(
+        partial(
+            native.DeepseekV2MoE,
+            config=hf_config,
+            parallel_config=vllm_config.parallel_config,
+            prefix="model.layers.0.mlp",
+            # As the FFN role builds it on CUDA.
+            apply_routed_scale_to_output=True,
+        ),
+        vllm_config,
+    )
+    # Equal shapes get equal values, so the gate and the shared experts match
+    # the native ones.
+    attention_moe = _built_moe(
+        partial(
+            adapter.AFDDeepseekV2RemoteExpertsMoE,
+            config=hf_config,
+            vllm_config=vllm_config,
+            prefix="model.layers.1.mlp",
+            compute_gate_on_attention=True,
+            sends_routes=True,
+        ),
+        vllm_config,
+    )
+    _assert_matches_native(attention_moe, native_moe, vllm_config)
 
 
 def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
@@ -300,31 +258,16 @@ def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
         ),
         vllm_config,
     )
-    # FFN runs the whole block, or under DeepEP M2N only its routed experts.
-    loopback = _LoopbackFFN(vllm_config, native_moe, native_moe)
-    attention_context = _attention_context(vllm_config, loopback)
-    for layer_idx, connector, gate_on_attention, payload in (
-        (1, "P2pNcclAFDConnector", False, set()),
-        (2, DEEPEP_M2N_CONNECTOR, True, {"topk_ids", "topk_weights"}),
-    ):
-        vllm_config.additional_config["afd"] = {
-            "role": "attention",
-            "connector": connector,
-            "compute_gate_on_attention": gate_on_attention,
-        }
-        # Equal shapes get equal values, so the gate matches the native one.
-        attention_layer = _built_moe(
-            partial(
-                qwen3_adapter.AFDQwen3MoeDecoderLayer,
-                vllm_config=vllm_config,
-                prefix=f"model.layers.{layer_idx}",
-            ),
-            vllm_config,
-        )
-        loopback.expected_payload = payload
-        _assert_matches_native(
-            attention_layer.mlp, native_moe, attention_context, vllm_config
-        )
+    # Equal shapes get equal values, so the gate matches the native one.
+    attention_layer = _built_moe(
+        partial(
+            qwen3_adapter.AFDQwen3MoeDecoderLayer,
+            vllm_config=vllm_config,
+            prefix="model.layers.1",
+        ),
+        vllm_config,
+    )
+    _assert_matches_native(attention_layer.mlp, native_moe, vllm_config)
 
 
 def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
@@ -336,35 +279,20 @@ def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
         ),
         vllm_config,
     )
-    # FFN runs the whole block, or under DeepEP M2N only its routed experts.
-    loopback = _LoopbackFFN(vllm_config, native_moe, native_moe)
-    attention_context = _attention_context(vllm_config, loopback)
     # The parity covers the MoE block, not the gated delta-net Attention.
     qwen3_5_adapter.native.QwenGatedDeltaNetAttention = lambda **_kwargs: nn.Identity()
-    for layer_idx, connector, gate_on_attention, payload in (
-        (1, "P2pNcclAFDConnector", False, set()),
-        (2, DEEPEP_M2N_CONNECTOR, True, {"topk_ids", "topk_weights"}),
-    ):
-        vllm_config.additional_config["afd"] = {
-            "role": "attention",
-            "connector": connector,
-            "compute_gate_on_attention": gate_on_attention,
-        }
-        # Equal shapes get equal values, so the gate and the shared expert
-        # match the native ones.
-        attention_layer = _built_moe(
-            partial(
-                qwen3_5_adapter.AFDQwen3_5DecoderLayer,
-                vllm_config,
-                layer_type="linear_attention",
-                prefix=f"model.layers.{layer_idx}",
-            ),
+    # Equal shapes get equal values, so the gate and the shared expert match
+    # the native ones.
+    attention_layer = _built_moe(
+        partial(
+            qwen3_5_adapter.AFDQwen3_5DecoderLayer,
             vllm_config,
-        )
-        loopback.expected_payload = payload
-        _assert_matches_native(
-            attention_layer.mlp, native_moe, attention_context, vllm_config
-        )
+            layer_type="linear_attention",
+            prefix="model.layers.1",
+        ),
+        vllm_config,
+    )
+    _assert_matches_native(attention_layer.mlp, native_moe, vllm_config)
 
 
 def _with_hash_table(moe: nn.Module) -> nn.Module:
@@ -383,11 +311,6 @@ def _check_deepseek_v4_attention_moe_parity(vllm_config: VllmConfig) -> None:
     # V4's FlashMLA attention needs SM90; the parity covers the MoE block.
     deepseek_v4_native._select_dsv4_attn_cls = lambda _config: nn.Identity
     deepseek_v4_adapter.afd_v4_attention_cls = lambda attn_cls: attn_cls
-    vllm_config.additional_config["afd"] = {
-        "role": "attention",
-        "connector": DEEPEP_M2N_CONNECTOR,
-        "compute_gate_on_attention": True,
-    }
     # A hash layer, then a gated layer, each against a native layer of its kind.
     for native_layer, attention_layer in ((0, 1), (2, 3)):
         native_moe = _with_hash_table(
@@ -401,9 +324,6 @@ def _check_deepseek_v4_attention_moe_parity(vllm_config: VllmConfig) -> None:
                 vllm_config,
             )
         )
-        # As the DeepEP M2N FFN, run only the native routed experts.
-        loopback = _LoopbackFFN(vllm_config, native_moe, native_moe)
-        loopback.expected_payload = {"topk_ids", "topk_weights"}
         # Equal shapes get equal values, so the gate and the shared experts
         # match the native ones.
         layer = _built_moe(
@@ -417,7 +337,6 @@ def _check_deepseek_v4_attention_moe_parity(vllm_config: VllmConfig) -> None:
         _assert_matches_native(
             _with_hash_table(layer.ffn),
             native_moe,
-            _attention_context(vllm_config, loopback),
             vllm_config,
             with_input_ids=True,
         )
@@ -447,11 +366,12 @@ def _attention_context(
 def _assert_matches_native(
     attention_moe: nn.Module,
     native_moe: nn.Module,
-    attention_context: ForwardContext,
     vllm_config: VllmConfig,
     *,
     with_input_ids: bool = False,
 ) -> None:
+    loopback = _LoopbackFFN(vllm_config, native_moe)
+    attention_context = _attention_context(vllm_config, loopback)
     for num_tokens in PARITY_TOKEN_COUNTS:
         hidden_states = _pattern(num_tokens * PARITY_HIDDEN_SIZE, INPUT_PATTERN)
         hidden_states = hidden_states.view(num_tokens, -1).to(torch.bfloat16)
@@ -581,6 +501,11 @@ def _run_in_vllm_rank(
         max_model_len=PARITY_MODEL_LEN,
         max_num_batched_tokens=PARITY_MODEL_LEN,
     ).create_engine_config()
+    vllm_config.additional_config["afd"] = {
+        "role": "attention",
+        "connector": DEEPEP_M2N_CONNECTOR,
+        "compute_gate_on_attention": True,
+    }
     device = torch.device("cuda", PARITY_RANK)
     torch.cuda.set_device(device)
     try:

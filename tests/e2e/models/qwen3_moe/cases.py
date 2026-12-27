@@ -20,12 +20,7 @@ from tests.e2e.case import (
 )
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
-SCENARIOS = (
-    "baseline-graph",
-    "afd-eager-2a1f",
-    "afd-graph-2a1f",
-    "afd-graph-dbo-2a1f",
-)
+SCENARIOS = ("baseline-graph",)
 DEEPEP_M2N_SCENARIOS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -127,9 +122,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         raise ValueError("Qwen3 MoE CUDA E2E requires the gpu backend")
     profiles = {
         "baseline-graph": (True, True, False, 4, 1, 0, 1),
-        "afd-eager-2a1f": (False, False, False, 2, 1, 1, 1),
-        "afd-graph-2a1f": (False, True, False, 2, 1, 1, 1),
-        "afd-graph-dbo-2a1f": (False, True, True, 2, 1, 1, 1),
         "afd-deepep-m2n-eager-2a2f": (False, False, False, 2, 1, 2, 1),
         "afd-deepep-m2n-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
@@ -157,17 +149,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         or case_id in DEEPEP_M2N_FP8_SCENARIOS
         or nccl
     )
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service or nccl
     deployment = execution.deployment(
         backend="gpu",
         attention=(a_dp, a_tp),
         ffn=None if baseline else (f_dp, f_tp),
-        connector=None
-        if baseline
-        else "DeepEPM2NAFDConnector"
-        if deepep
-        else "P2pNcclAFDConnector",
-        compute_gate_on_attention=deepep,
+        connector=None if baseline else "DeepEPM2NAFDConnector",
+        compute_gate_on_attention=not baseline,
         dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
         capture_size=CAPTURE_SIZE,
     )
@@ -196,7 +183,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     # The switch picks the transport of the other DeepEP M2N cases; the NCCL
     # cases always run `transport: nccl`.
     if (
-        deepep
+        not baseline
         and not nccl
         and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT"))
     ):

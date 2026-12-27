@@ -362,7 +362,7 @@ def test_role_dbo_reaches_service_cli_before_requiring_device_evidence(
 ):  # long-test: exercise configuration through launched service CLIs and the probe RPC
     environment = host_case_runtime
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
-    source = v2_cases.build_case("afd-v2-eager-dp2", environment)
+    source = v2_cases.build_case("afd-deepep-m2n-eager-2a2f", environment)
     case = replace(
         source,
         deployment=replace(
@@ -446,7 +446,11 @@ def test_case_runs_public_clis_and_records_qualification(
         monkeypatch.setenv("AFD_GSM8K_LIMIT", limit)
     if threshold is not None:
         monkeypatch.setenv("AFD_GSM8K_THRESHOLD", threshold)
-    source_id = "afd-v2-eager-dp2" if outcome == "startup-failure" else "baseline-graph"
+    source_id = (
+        "afd-deepep-m2n-eager-2a2f"
+        if outcome == "startup-failure"
+        else "baseline-graph"
+    )
     source = v2_cases.build_case(source_id, environment)
     case = replace(
         source,
@@ -488,9 +492,12 @@ def test_case_comparison_debug_preserves_floor_without_qualifying(
     """Exercise the published evaluator CLI with the existing debug policy."""
     monkeypatch.setenv("AFD_GSM8K_LIMIT", "7")
     environment = host_case_runtime
+    source = v2_cases.build_case("afd-deepep-m2n-nccl-eager-2a2f", environment)
+    # The stub stands in for `vllm serve`, not for the FFN service.
     case = replace(
-        v2_cases.build_case("afd-v2-eager-dp2", environment),
+        source,
         id="host-comparison-debug",
+        deployment=replace(source.deployment, ffn_service=None),
     )
     record = runner.run_case(case, environment)
     canonical = record["canonical"]["phases"][0]["task"]["settings"]
@@ -677,7 +684,7 @@ def test_dsv4_native_parity_fails_when_the_other_candidates_differ(
 def multi_pod_runtime(host_case_runtime, tmp_path):
     """Real TCPStore peers and owned service/evaluator CLIs; no device simulation."""
 
-    def run(model, scenario, layout, outcome):
+    def run(layout, outcome):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             store_port = listener.getsockname()[1]
@@ -687,7 +694,7 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
         lines: list[list[str]] = [[], []]
         waiting = threading.Event()
         other_run = None
-        if model == "deepseek_v2_lite" and layout == "2A0F,0A2F" and outcome == "pass":
+        if layout == "2A0F,0A2F" and outcome == "pass":
             # A different marker is not proof of a stale process or ownership
             # of this deployment's devices/ports on a shared host.
             other_run = subprocess.Popen(
@@ -717,10 +724,10 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
                 command = [
                     sys.executable,
                     "-m",
-                    f"tests.e2e.models.{model}.cases",
+                    "tests.e2e.models.qwen3_moe.cases",
                     "multi-pod",
                     "--scenario",
-                    scenario,
+                    "afd-deepep-m2n-graph-2a2f",
                     "--model",
                     environment.model,
                     "--vllm-bin",
@@ -806,28 +813,20 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "model,scenario,layout,outcome,samples",
+    "layout,outcome,samples",
     [
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "pass", 7),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "1A1F,1A1F", "pass", 7),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "2A0F,0A2F", "pass", 100),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "1A1F,1A1F", "pass", 100),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "debug", 3),
-        (
-            "deepseek_v2_lite",
-            "afd-graph-2a2f",
-            "1A1F,1A1F",
-            "peer-startup-failure",
-            None,
-        ),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "evaluator-error", None),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "cancel", None),
+        ("2A0F,0A2F", "pass", 100),
+        ("1A1F,1A1F", "pass", 100),
+        ("2A0F,0A2F", "debug", 3),
+        ("1A1F,1A1F", "peer-startup-failure", None),
+        ("2A0F,0A2F", "evaluator-error", None),
+        ("2A0F,0A2F", "cancel", None),
     ],
 )
 def test_multi_pod_case_coordinates_workload_and_owned_cleanup(
-    multi_pod_runtime, model, scenario, layout, outcome, samples
+    multi_pod_runtime, layout, outcome, samples
 ):
-    children, records, lines = multi_pod_runtime(model, scenario, layout, outcome)
+    children, records, lines = multi_pod_runtime(layout, outcome)
     succeeded = samples is not None
     for child, record, log in zip(children, records, lines, strict=True):
         assert (child.returncode == 0) is succeeded, "".join(log)

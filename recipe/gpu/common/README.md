@@ -1,9 +1,8 @@
 # Shared launchers for the GPU recipes
 
-Every GPU `prefill_decode_colocation` recipe (`DeepEPM2NAFDConnector` and
-`P2pNcclAFDConnector`) is a short script that states a model, a connector, a
-default layout and its `vllm serve` flags, and then hands over to
-[`afd_colocation.sh`](afd_colocation.sh). The launcher owns everything the
+Every GPU `prefill_decode_colocation` recipe is a short script that states a
+model, a connector, a default layout and its `vllm serve` flags, and then hands
+over to [`afd_colocation.sh`](afd_colocation.sh). The launcher owns everything the
 recipes share: the placement (`LAYOUT` and `POD` to GPUs and data-parallel
 flags), the `afd` additional config, the decode-only benchmark hook, the
 override variables, and the two role processes (see [FFN launch](#ffn-launch)).
@@ -41,7 +40,7 @@ afd_colocation_serve "$@"
 
 | Recipe variable | Meaning |
 | --- | --- |
-| `AFD_CONNECTOR` | Connector class. `P2pNcclAFDConnector` routes on the FFN and drops `CONNECTOR_CONFIG`; any other connector computes the gate on Attention. |
+| `AFD_CONNECTOR` | Connector class. |
 | `LAYOUT` | Default placement; see [Layout](#layout). |
 | `MODEL_PATH` | Default weights directory or HF id. |
 | `MODE` | `graph` (`FULL_DECODE_ONLY` CUDA graphs of `CUDAGRAPH_CAPTURE_SIZES`, the largest being the maximum capture size) or `eager` (`--enforce-eager`). |
@@ -91,8 +90,7 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `POD` | `AFD_0` | This pod's entry in `LAYOUT`, `AFD_<k>`. |
 | `ATTN_TP` / `FFN_TP` | recipe | TP size of the Attention / FFN role. |
 | `CUDAGRAPH_CAPTURE_SIZES` | recipe | Ascending decode graph sizes (graph recipes). |
-| `AFD_CONNECTOR` | recipe | Connector class, for example `P2pNcclAFDConnector` to run an M2N recipe on NCCL P2P. |
-| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
+| `FFN_LAUNCH` | `faas` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
 | `VLLM_ARGS` | empty | Extra engine flags for both roles. |
 | `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |
@@ -105,9 +103,9 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `AFD_RECIPE_LIB` | next to the recipe in the repository | Path of `afd_colocation.sh`, for a recipe copied out of the repository. |
 | `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
 
-Each personalized recipe encodes the DP/TP shape named in its filename. The
-`ATTN_TP` and `FFN_TP` defaults are therefore recipe-specific rather than
-always `1`; set them only when intentionally changing that shape.
+Each recipe encodes the DP/TP shape named in its filename. The `ATTN_TP`
+default is therefore recipe-specific rather than always `1`; set it only when
+intentionally changing that shape.
 
 `VLLM_ARGS`, `ATTN_ARGS`, `FFN_ARGS` and any arguments after the script name
 come after the recipe's flags, so a repeated flag overrides its default. They
@@ -120,13 +118,12 @@ VLLM_ARGS="--max-num-seqs 512" ATTN_ARGS="--no-enable-prefix-caching" \
 
 ## FFN launch
 
-`FFN_LAUNCH=faas`, the default for `DeepEPM2NAFDConnector`, starts the FFN on
-the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
+`FFN_LAUNCH=faas`, the default, starts the FFN on the
+[standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`, one
 `torchrun` node per pod with FFN GPUs). `FFN_LAUNCH=worker` starts
-`vllm serve`, the default for other connectors. The service runs FFN TP 1
-only, so `faas` with another connector or `FFN_TP` other than 1 stops with an
-error.
+`vllm serve`. The service runs FFN TP 1 only, so `faas` with `FFN_TP` other
+than 1 stops with an error.
 
 The service takes the same engine flags as `vllm serve`, except Attention's
 request shaping: it plans every step and graph capture from Attention's

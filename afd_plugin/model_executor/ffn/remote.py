@@ -286,13 +286,8 @@ class AFDRemoteMoERunner(MoERunner):
 
     The runner keeps the native layer registration but runs no local routing
     or expert kernel: it sends this layer's hidden states through the AFD
-    connector, yields for DBO, and returns the FFN output. Without a gate,
-    the FFN role runs its native internal-router MoE. When the runner holds
-    the model's gate (``compute_gate_on_attention``), it applies the gate as
-    native ``MoERunner._forward_impl`` does, ignoring its ``router_logits``
-    argument, and sends the logits with the hidden states; the FFN role runs
-    its external-router experts. The runner sends ``input_ids`` when the
-    native block passes them.
+    connector, yields for DBO, and returns the FFN output; the FFN role runs
+    its native internal-router MoE. The Ascend runners build on it.
     """
 
     def __init__(
@@ -337,19 +332,8 @@ class AFDRemoteMoERunner(MoERunner):
             raise NotImplementedError(
                 "Attention remote MoE has no local shared experts",
             )
-        send_kwargs: dict[str, torch.Tensor] = {}
-        if input_ids is not None:
-            # A hash-routed model (DeepSeek V4): the FFN role's router needs
-            # the token ids.
-            send_kwargs["input_ids"] = input_ids
-        if self.gate is not None:
-            router_logits, _ = self.gate(hidden_states)
-            send_kwargs["router_logits"] = router_logits
         stage_idx = _send_attention_output(
-            _current_afd_metadata(),
-            hidden_states,
-            layer_idx=self.layer_idx,
-            **send_kwargs,
+            _current_afd_metadata(), hidden_states, layer_idx=self.layer_idx
         )
         hidden_states = maybe_apply_dbo_yield(hidden_states, role="attention")
         return _current_afd_metadata().connector.recv_ffn_output(
@@ -424,9 +408,8 @@ def build_expert(
     runner then applies it. A model whose native block computes the router
     logits itself and passes them to the runner (Gemma 4, under DeepEP M2N)
     sets ``model_computes_router_logits`` and passes no gate: the runner
-    routes from those logits. That needs ``compute_gate_on_attention`` and a
-    connector whose runner routes on Attention. Pass the shared experts when
-    Attention runs them (DeepEP M2N). By default vLLM's runner scales the
+    routes from those logits. Pass the shared experts when Attention runs
+    them (DeepEP M2N). By default vLLM's runner scales the
     combined routed output, as native DeepSeek-V2 does; a model whose router
     scales the top-k weights passes ``apply_routed_scale_to_output=False``.
     The configured connector's registration names the runner class, imported
@@ -455,17 +438,6 @@ def build_expert(
             "compute_gate_on_attention is set and the model does not compute "
             "its own router logits",
         )
-    # Only vLLM's routing runner reads the model's logits. The P2P runner
-    # sends the experts' input, or its own gate's logits, so the FFN role
-    # would route from the wrong tensor.
-    if model_computes_router_logits and not (
-        afd_config.compute_gate_on_attention
-        and issubclass(runner_cls, AFDRoutedExpertsMoERunner)
-    ):
-        raise ValueError(
-            "model_computes_router_logits requires compute_gate_on_attention "
-            "and a connector whose Attention runner routes (DeepEP M2N)",
-        )
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_eplb:
         raise RuntimeError(
@@ -484,8 +456,7 @@ def build_expert(
     ):
         raise ValueError("routed_scaling_factor must be finite")
     # A parameter-free container: no local quantized weights, transforms or
-    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. The P2P runner
-    # returns the FFN output, which the FFN role has already scaled.
+    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding.
     factory_kwargs: dict[str, Any] = {
         "gate": gate,
         "quant_config": None,

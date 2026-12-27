@@ -27,7 +27,6 @@ AFDRole = Literal["attention", "ffn"]
 
 SUPPORTED_AFD_ROLES: Final[tuple[str, ...]] = ("attention", "ffn")
 SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
-    "P2pNcclAFDConnector",
     DEEPEP_M2N_CONNECTOR,
     CAMP2P_CONNECTOR,
     MEGA_CONNECTOR,
@@ -54,7 +53,7 @@ class AFDConfig:
     """
 
     # Connector implementation name used to create the backend data path.
-    connector: str = "P2pNcclAFDConnector"
+    connector: str = DEEPEP_M2N_CONNECTOR
     # Whether AFD owns async data-parallel runtime patches for this process.
     async_dp: bool = False
     # Role owned by this process: Attention sends hidden states; FFN receives.
@@ -340,10 +339,6 @@ def validate_afd_config(
         raise ValueError(
             "AFD async mode requires CAMAsyncAFDConnector or CAMAsyncMegaAFDConnector",
         )
-    if config.connector == "P2pNcclAFDConnector":
-        from afd_plugin.distributed import validate_p2p_topology
-
-        validate_p2p_topology(config)
     if not config.host:
         raise ValueError("AFD host must be non-empty")
     if not 0 < config.port < 65536:

@@ -83,12 +83,11 @@ worker for the active platform when `worker_cls="auto"`.
 
 | Platform | Worker | Model runner | Current connectors |
 | --- | --- | --- | --- |
-| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector` |
+| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `AFDAttentionModelRunnerV2` (native V2 only) | `DeepEPM2NAFDConnector` |
 | NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `AFDNPUAttentionModelRunnerV2` (native V2 only) | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
 Common `--additional-config` fields, launch examples, and connector options
 live in the [configuration reference](../../configuration.md) and the
-[NCCL P2P](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
 [DeepEP M2N](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and
@@ -256,9 +255,8 @@ transfer. The payload contains a stage-indexed DP metadata map plus
 - The control plane updates its owning connector's local state before sending
   the payload.
 
-`P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, and `CAMP2pAFDConnector`
-install `P2pNcclAFDControlPlane`, `DeepEPM2NAFDControlPlane`, and
-`CAMP2pAFDControlPlane`, respectively.
+`DeepEPM2NAFDConnector` and `CAMP2pAFDConnector` install
+`DeepEPM2NAFDControlPlane` and `CAMP2pAFDControlPlane`, respectively.
 `CAMAsyncAFDConnector.control_plane` and
 `CAMAsyncMegaAFDConnector.control_plane` remain `None`, so the Attention runner
 skips DP metadata coordination; CAM dispatch payloads carry the routing and

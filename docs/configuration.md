@@ -14,14 +14,14 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 {
   "afd": {
     "role": "attention",
-    "connector": "P2pNcclAFDConnector",
+    "connector": "DeepEPM2NAFDConnector",
     "async_dp": false,
     "host": "127.0.0.1",
     "port": 1239,
     "afd_process_group_timeout_s": 120,
     "num_attention_ranks": 2,
     "num_ffn_ranks": 1,
-    "compute_gate_on_attention": false,
+    "compute_gate_on_attention": true,
     "connector_extra_config": {}
   }
 }
@@ -30,14 +30,14 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `connector` | `DeepEPM2NAFDConnector` | One of the four connectors linked below. |
 | `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
 | `num_attention_ranks` | `1` | Positive total Attention worker count, including DP/TP ranks. |
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
-| `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
+| `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. The default connector requires `true`. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
 The example describes Attention in a 2A1F deployment. Set `role` to `ffn` on
@@ -56,8 +56,6 @@ put connector-specific settings under `connector_extra_config`.
 
 Each guide owns its extra fields, topology rules and launch examples:
 
-- [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
-  extra config must be empty.
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   Attention-side routing and FFN TP1; `transport` selects afdEP-comm (`afdep`,
   default), NCCL point-to-point only (`nccl`, SM80+, any placement) or NIXL

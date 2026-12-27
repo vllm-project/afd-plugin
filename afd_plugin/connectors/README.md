@@ -3,7 +3,6 @@
 AFD connector implementations are grouped by backend:
 
 - `gpu/`: GPU-only connector implementations.
-    - `P2pNcclAFDConnector` is implemented by `afd_plugin.connectors.gpu.p2p`.
     - `DeepEPM2NAFDConnector` is implemented by the
       `afd_plugin.connectors.gpu.deepep_m2n` package:
         - `connector.py`: the connector, its `connector_extra_config` schema,
@@ -44,7 +43,6 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
 - `factory.py`: connector registration and construction.
 
 User guides:
-[NCCL P2P](../../docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
 [DeepEP M2N](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P](../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async](../../docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and

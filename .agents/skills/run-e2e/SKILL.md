@@ -20,26 +20,21 @@ To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
 `resources/k8-multi-pod.md`.
 
-DeepSeek-V2-Lite on GPU has eleven gate scenarios:
+DeepSeek-V2-Lite on GPU has five gate scenarios:
 
 - `baseline-graph`
-- `afd-v2-eager-dp2` and `afd-v2-graph-dp2`
-- `afd-v2-eager-tp2` and `afd-v2-graph-tp2`
-- `afd-v2-eager-dbo-dp2` and `afd-v2-graph-dbo-dp2`
 - `afd-deepep-m2n-nccl-{eager,graph,graph-dbo,graph-tp2}-2a2f`
   (`test_deepseek_v2_lite_deepep_m2n_nccl`, DeepEP M2N on the NCCL transport)
 
-The V2 DP2 cases replace the duplicate GPU 2A2F cases. NPU retains its four
-DeepSeek gate cases: `baseline-graph`, `afd-eager-2a2f`, `afd-graph-2a2f`,
-and `afd-graph-dbo-2a2f`. Qwen3 MoE retains four GPU cases: baseline plus
-AFD eager, graph, and graph+DBO on 2A1F. Qwen3.6 MoE retains three: baseline
-plus AFD eager and graph on 2A1F. Qwen3.5/3.6 GDN DBO is unsupported.
+NPU retains its four DeepSeek gate cases: `baseline-graph`, `afd-eager-2a2f`,
+`afd-graph-2a2f`, and `afd-graph-dbo-2a2f`. Weekly CI runs Qwen3 MoE and
+Qwen3.6 MoE; see
+[Weekly GSM8K](../../../tests/e2e/README.md#weekly-gsm8k). Qwen3.5/3.6 GDN DBO
+is unsupported.
 
 Ordinary cases evaluate the first 7 GSM8K samples, with the existing
-24-sample minimum for DBO. GPU `afd-v2-eager-dp2`, `afd-v2-eager-dbo-dp2`
-and `afd-v2-graph-dbo-dp2` retain 128 samples, concurrency 12,
-`max_num_seqs=8` and the 0.27 accuracy threshold; the NCCL eager and graph DBO
-cases use the same samples, concurrency and threshold. GPU cases check accuracy,
+24-sample minimum for DBO. The V2-Lite NCCL eager and graph DBO cases keep 128
+samples, concurrency 12 and the 0.27 accuracy threshold. GPU cases check accuracy,
 service liveness and cleanup. AFD GPU graph/DBO cases also use a test-only
 worker extension: after readiness, native collective RPC resets Attention
 counters and a shared marker arms FFN at its next call entry. Attention reports
@@ -54,12 +49,10 @@ Pure eager and native baseline cases do not load the probe,
 and performance comparisons omit it. No per-step logging or runner identity
 checks are used. NPU DBO retains its existing live split check.
 
-DeepSeek 2A2F cases use 2 Attention ranks and 2 FFN ranks.
-`baseline-graph` uses native DP4/TP1/EP4. The 2A1F cases (`afd-eager-2a1f`,
-`afd-graph-2a1f`, `afd-graph-dbo-2a1f`) use 2 Attention ranks and 1 FFN rank.
-DeepSeek-V2-Lite 2A1F eager/graph are local-only; its Graph + DBO case
-also runs in weekly CI. All Qwen3 MoE and Qwen3.6 MoE 2A1F scenarios are
-suite gate scenarios.
+2A2F cases use 2 Attention ranks and 2 FFN ranks. `baseline-graph` uses native
+DP4/TP1/EP4. The 2A1F cases (`afd-eager-2a1f`, `afd-graph-2a1f`,
+`afd-graph-dbo-2a1f`) use 2 Attention ranks and 1 FFN rank; they are local-only
+NPU cases of DeepSeek-V2-Lite.
 
 ## Workflow
 
@@ -121,13 +114,10 @@ export AFD_E2E_DEVICES=0,1,2,3
 # Optional: export AFD_NPU_E2E_VLLM_BIN=/path/to/vllm
 ~~~
 
-Device order defines roles: DeepSeek DP2 cases use the first two devices
-for Attention DP2/TP1 and the last two for FFN DP2/TP1/EP2. The P2P TP2 cases
-(`afd-v2-*-tp2`) use DP1/TP2 on both roles. The M2N TP2 case uses DP1/TP2 for
-Attention and DP2/TP1/EP2 for the FFN. `baseline-graph` uses the first four for
-native DP4/TP1/EP4.
-The 2A1F scenarios use the first
-two for Attention and the third for FFN (the gate topology for Qwen3 MoE and Qwen3.6 MoE).
+Device order defines roles: 2A2F cases use the first two devices for Attention
+(DP2/TP1, or DP1/TP2 in the TP2 cases) and the last two for FFN DP2/TP1/EP2.
+`baseline-graph` uses the first four for native DP4/TP1/EP4. The 2A1F cases use
+the first two for Attention and the third for FFN.
 
 ### 4. Run
 
@@ -137,12 +127,6 @@ DeepSeek-V2-Lite gate (`AFD_E2E_BACKEND=gpu`):
 ~~~bash
 python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-tp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-tp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-eager-dbo-dp2]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-v2-graph-dbo-dp2]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]" \
@@ -159,21 +143,24 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-graph-dbo-2a2f]"
 ~~~
 
-For Qwen3 MoE on GPU, run:
+For Qwen3 MoE on GPU, run the native baseline, then the DeepEP M2N cases, which
+need four SM90 or newer GPUs and afdEP-comm:
 
 ~~~bash
 python -m pytest -q -s \
-  tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe
+  tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe \
+  tests/e2e/models/qwen3_moe/test_qwen3_moe.py::test_qwen3_moe_deepep_m2n_ffn_service
 ~~~
 
-For the Qwen3.6 MoE P2P cases on CUDA, run:
+For Qwen3.6 MoE on CUDA, likewise:
 
 ~~~bash
 export AFD_E2E_BACKEND=gpu
 export AFD_E2E_DEVICES=0,1,2,3
 export AFD_GPU_E2E_MODEL=/path/to/Qwen3.6-35B-A3B
 python -m pytest -q -s \
-  tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6
+  tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6 \
+  tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
 ~~~
 
 The Qwen3.6 suite uses `Qwen/Qwen3.6-35B-A3B` and selects native vLLM V2
@@ -184,11 +171,10 @@ DBO and recurrent-state/CUDA Graph parity results describe the removed
 adapter and are historical evidence only. The suite passes
 `--language-model-only` to every runner invocation. It is CUDA-only and
 text-only: `baseline-graph` is native DP4/TP1/EP4, while the AFD scenarios are
-synchronous 2A1F with Attention on the first two devices and FFN on the third.
-Multimodal, NPU, asynchronous, pipeline-parallel, and multi-node execution are
-not covered; quantization is unverified. DeepEP M2N 2A2F runs in the separate
-`test_qwen3_6_deepep_m2n` and `test_qwen3_6_deepep_m2n_ffn_service` entries,
-which need four SM90 or newer GPUs and afdEP-comm.
+2A2F. Multimodal, NPU, asynchronous, pipeline-parallel, and multi-node
+execution are not covered; quantization is unverified. The
+`test_qwen3_moe_deepep_m2n` and `test_qwen3_6_deepep_m2n` entries run the same
+DeepEP M2N cases with the FFN role on `vllm serve`.
 
 For Gemma 4 on CUDA, run the native controls, then the DeepEP M2N cases,
 which need four SM90 or newer GPUs and afdEP-comm:
@@ -213,20 +199,19 @@ no DBO and no Attention TP2.
 
 Do not add backend markers or run scenarios in parallel; they share devices.
 
-For the local DeepSeek-V2-Lite 2A1F cases, run the same pytest entrypoint with
+For the local NPU 2A1F cases, run the DeepSeek-V2-Lite NPU entrypoint with
 `[afd-eager-2a1f]`, `[afd-graph-2a1f]`, or `[afd-graph-dbo-2a1f]`.
 
 On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 ### 5. Report
 
-Success means all selected cases pass with zero skips: eleven for the GPU
-DeepSeek gate; four for the NPU DeepSeek gate or GPU Qwen3 MoE suite;
-three for the GPU Qwen3.6 MoE suite; two for each Gemma 4 entry.
-The DeepSeek P2P entry collects 13 cases on GPU or seven on NPU. Its separate
-DeepEP M2N and FFN service entries, `test_deepseek_v2_lite_deepep_m2n` and
-`test_deepseek_v2_lite_deepep_m2n_ffn_service`, add ten GPU-only IDs (five
-each) even to an unfiltered NPU collection; select the intended entry or
+Success means all selected cases pass with zero skips: five for the GPU
+DeepSeek gate; four for the NPU DeepSeek gate; six for Qwen3 MoE and four for
+Qwen3.6 MoE with the commands above; two for each Gemma 4 entry.
+The `test_deepseek_v2_lite` entry collects one case on GPU or seven on NPU. The
+module's DeepEP M2N entries (`test_deepseek_v2_lite_deepep_m2n*`) add fourteen
+GPU-only IDs even to an unfiltered NPU collection; select the intended entry or
 node IDs rather than running an unfiltered module.
 GPU multi-pod entries now invoke the model module's `multi-pod` subcommand;
 follow the linked Kubernetes walkthrough for local checkpoint paths, per-pod

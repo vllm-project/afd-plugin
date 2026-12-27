@@ -58,9 +58,7 @@ FFN rank receives every token.
 
 ## Prefill/decode disaggregation
 
-`prefill_decode_disaggregation/` holds the
-[P2pNcclAFDConnector 2P1A1F recipes](../../P2pNcclAFDConnector/deepseek_v2_lite/README.md)
-on this connector, with the same settings (`--max-num-seqs 64`,
+`prefill_decode_disaggregation/` holds the 2P1A1F recipes (`--max-num-seqs 64`,
 `--max-num-batched-tokens 64`, graph capture size 64, DBO thresholds 2 and 12).
 They run on the shared
 [disaggregation launcher](../../common/README.md#prefilldecode-disaggregation),

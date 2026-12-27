@@ -17,11 +17,9 @@ vLLM settings, supported layouts, and operational limits.
 
 Use this connector for CUDA decode deployments of a supported MoE model on
 Hopper (SM90) or newer GPUs (Ampere (SM80) or newer with the `nccl`
-transport), when Attention and FFN run as separate vLLM processes. Unlike
-`P2pNcclAFDConnector`, which moves every token's hidden
-state to one FFN rank, this connector computes the gate and top-k on Attention
-and dispatches only the routed copies of each token to the FFN ranks that hold
-those experts. FFN ranks run only routed experts and send the weighted rows
+transport), when Attention and FFN run as separate processes. The connector
+computes the gate and top-k on Attention and dispatches only the routed copies
+of each token to the FFN ranks that hold those experts. FFN ranks run only routed experts and send the weighted rows
 back; Attention sums each token's top-k contributions in combine.
 
 Supported models:
@@ -81,8 +79,7 @@ Let `A = num_attention_ranks` and `F = num_ffn_ranks`.
 
 ### AFD world
 
-The connector joins one AFD world of size `F + A` ordered FFN-first, as the
-P2P connector does:
+The connector joins one AFD world of size `F + A` ordered FFN-first:
 
 ```text
 world rank:   0    1   ...  F-1   F    F+1  ...  F+A-1
@@ -628,8 +625,9 @@ the DeepSeek-V2-Lite
   DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
   on the standalone FFN service only.
 - CI: ready and merge run the four DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
-  cases on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
-  H100, and the `nccl` device tests on L4.
+  cases on 4x L4. Weekly runs, on H100, the Qwen3 MoE and Qwen3.6 MoE eager and
+  graph cases on the FFN service and the Qwen3 MoE graph + DBO case both ways,
+  and the `nccl` device tests on L4.
 
 ## Requirements and limitations
 
