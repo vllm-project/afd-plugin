@@ -34,7 +34,9 @@
       "afd_ffn_piece_plan_v2",
       "afd_ffn_queue_audit_v2",
       "cam_afd_ffn_poll_timestamp_v2",
-      "cam_afd_ffn_reference_scheduler_v2"
+      "cam_afd_ffn_reference_scheduler_v2",
+      "afd_cam_v2_dispatch_send_graph_arch35",
+      "afd_cam_v2_combine_recv_graph_arch35"
     ]
   },
   "operator_meta": {
@@ -120,6 +122,14 @@
       "experimental": true
     },
     "afd_ffn_queue_audit_v2": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_cam_v2_dispatch_send_graph": {
+      "requires_shmem": false,
+      "experimental": true
+    },
+    "afd_cam_v2_combine_recv_graph": {
       "requires_shmem": false,
       "experimental": true
     }

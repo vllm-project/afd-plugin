@@ -142,6 +142,14 @@ foreach (combine_dir IN ITEMS send recv)
             -I${CMAKE_CURRENT_SOURCE_DIR}/native_afd_combine ${combine_options})
     endif()
 endforeach()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_cam_v2_dispatch_send_graph.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdCamV2DispatchSendGraph OPTIONS ${NATIVE_AFD_COMPILE_OPTS}
+        -I${CMAKE_CURRENT_SOURCE_DIR}/native_afd_send)
+endif()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/afd_cam_v2_combine_recv_graph.cpp")
+    npu_op_kernel_options(ascendc_kernels AfdCamV2CombineRecvGraph OPTIONS ${NATIVE_AFD_COMPILE_OPTS}
+        -I${CMAKE_CURRENT_SOURCE_DIR}/native_afd_combine)
+endif()
 
 # Compile AscendC kernels and link with tiling library
 npu_op_kernel_library(ascendc_kernels
