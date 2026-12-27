@@ -45,6 +45,11 @@ in the connector guide.
 
 ## Ascend NPU installation
 
+> [!WARNING]
+> This revision targets vLLM 0.36.0 and does not run on the Ascend stack below:
+> AFD skips its patches on vLLM 0.34.0, and its MoE adapters import names that
+> 0.34.0 lacks. Use an AFD revision that targets 0.34.0 until the Ascend port.
+
 Use the pinned source pair and tested stack below. Install a compatible driver
 and firmware, then confirm device visibility with `npu-smi info`.
 
