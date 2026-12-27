@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Eager V4.1 DBO. Slice scheduler requests before applying the PCP layout."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -14,6 +18,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.ubatch_utils import UBatchSlice
+from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -25,10 +30,24 @@ from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
 from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.ubatch_utils import UBatchState
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
 
 class _StagePCP(AscendPCPManager):
-    def build_attention_context(self, *args, **kwargs):
-        ctx = super().build_attention_context(*args, **kwargs)
+    # Keep each stage's global block tables valid through the other stage's gather.
+    def build_attention_context(
+        self,
+        input_batch: AscendInputBatch | None = None,
+        block_tables: tuple[torch.Tensor, ...] | None = None,
+        slot_mappings: torch.Tensor | None = None,
+    ) -> AscendPCPAttentionContext:
+        ctx = super().build_attention_context(input_batch, block_tables, slot_mappings)
         # BlockTables.gather_block_tables reuses its global destination on the
         # next call. Local tables and slot mappings already belong to this PCP manager.
         return replace(
@@ -36,22 +55,15 @@ class _StagePCP(AscendPCPManager):
         )
 
 
-def _empty_replay(model, layers, hidden, pre_mix, positions, ids):
-    if layers.write_batch_kv is not None:
-        layers.write_batch_kv(hidden, pre_mix, positions, ids)
-    # Every stage must reach every Mega handoff, including an empty stage.
-    empty = hidden.new_empty((0, hidden.shape[-1]))
-    for i in range(model.decoder_replay_start, model.end_layer):
-        model.layers[i].mlp(empty, input_ids=None if ids is None else ids[:0])
-    return (
-        torch.zeros_like(hidden),
-        torch.zeros_like(pre_mix),
-        *(
-            hidden.new_zeros((positions.shape[0], hidden.shape[-1]))
-            for i in model.aux_hidden_state_layers
-            if model.decoder_replay_start <= i < model.end_layer
-        ),
-    )
+def _write_stage_kv(model, layers, write_batch_kv, hidden, pre_mix, positions, ids):
+    if write_batch_kv is not None:
+        write_batch_kv(hidden, pre_mix, positions, ids)
+    if layers.skip_decoder:
+        # Native replay produces the empty outputs. Every Mega layer must
+        # still yield to its peer even when this stage precedes the suffix.
+        empty = hidden.new_empty((0, hidden.shape[-1]))
+        for i in range(model.decoder_replay_start, model.end_layer):
+            model.layers[i].mlp(empty, input_ids=None if ids is None else ids[:0])
 
 
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
@@ -85,7 +97,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             if pcp is not None:
                 initialize_kernel_block_table_buffers(
                     (group for cache_group in groups for group in cache_group),
-                    pcp.max_num_local_reqs + 1,
+                    pcp.input_buffers.max_num_reqs + 1,
                     [table.gpu.shape[1] for table in pcp._block_tables.block_tables],
                 )
                 stage.pcp_manager = _StagePCP(
@@ -103,18 +115,26 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
 
             mapping = {}
             replacements = {}
+            shared = model.shared_attention_state
             if idx:
-                shared = copy(model.shared_attention_state)
+                shared = copy(shared)
                 for name, buffer in vars(shared).items():
                     if isinstance(buffer, torch.Tensor):
                         replacements[id(buffer)] = torch.empty_like(buffer)
                         setattr(shared, name, replacements[id(buffer)])
+                    elif isinstance(buffer, dict):
+                        # FlashMLA resets and rebuilds its plans per forward.
+                        setattr(shared, name, {})
                 for layer in model.layers:
                     attn = copy(layer.self_attn)
                     attn.shared_state = shared
                     mapping[attn.v41_layer_name] = attn
+            stage.shared_attention_state = shared
             if parent.decoder_replay_state is not None:
                 layers = copy(model.decoder_replay_layers)
+                layers.write_batch_kv = partial(
+                    _write_stage_kv, model, layers, layers.write_batch_kv
+                )
                 layers.row_buffers = [
                     replacements.get(id(buf), buf) for buf in layers.row_buffers
                 ]
@@ -124,19 +144,23 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 stage.decoder_replay_state.keeps_rows = (
                     parent.decoder_replay_state.keeps_rows
                 )
-                mapping[model.decoder_replay_layer_name] = layers
+                stage.decoder_replay_state.has_mm_req = (
+                    parent.decoder_replay_state.has_mm_req
+                )
             self.layer_maps.append(mapping)
             self.stages.append(stage)
 
+    # V4.1 splits the global scheduler batch before PCP partitioning and
+    # keeps per-stage metadata alive through native DBO handoffs.
     def prepare(
         self,
-        input_batch,
-        block_tables,
-        slot_mappings,
-        batch_desc,
-        dp_sync_state=None,
-        for_capture=False,
-    ):
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        batch_desc: BatchExecutionDescriptor,
+        dp_sync_state: DPSyncState | None = None,
+        for_capture: bool = False,
+    ) -> UBatchState:
         if not hasattr(self, "stages"):
             self._init_stages()
         parent = self.model_state
@@ -152,7 +176,16 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         )
         starts = None
         if parent.decoder_replay_state is not None and not input_batch.is_dummy:
-            starts = parent.decoder_replay_state.stage_replay_starts(global_batch)
+            starts = parent.decoder_replay_state.stage_replay_starts(
+                DecoderReplayInputs(
+                    input_batch,
+                    block_tables,
+                    slot_mappings,
+                    self.attn_groups,
+                    parent._replay_start.gpu,
+                    parent.pcp_context,
+                )
+            )
 
         local_batches, packed, metadata, mappings, restore = [], [], [], [], []
         self.engram_indices = []
@@ -205,6 +238,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 slots,
                 self.stage_attn_groups[i],
                 self.kv_cache_config,
+                for_capture=for_capture,
             )
             # CP builders own separate RoPE buffers. Native PCP1 decode otherwise
             # points both stages at the last stage's process-wide RoPE workspace.
@@ -232,12 +266,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         ):
             ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
             ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
-            replay = stage.decoder_replay_state
-            if replay is not None and replay.empty_tail:
-                model = parent.model.model
-                ctx.no_compile_layers[model.decoder_replay_layer_name] = partial(
-                    _empty_replay, model, replay.layers
-                )
+            ctx.additional_kwargs["afd_v41_stage"] = stage
 
         self.local_batches = local_batches
         self.sampling_restore = None
@@ -254,14 +283,20 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             )
         return ubatch_utils.UBatchState(packed, contexts)
 
+    # Hash once on the parent before the native runner executes both stages.
+    # Stage-local lookup views must preserve the producer's layer events.
     def begin_capturable_run(
-        self, model, model_inputs, ubatch_state, for_capture=False
-    ):
+        self,
+        model: Any,
+        model_inputs: dict[str, Any],
+        ubatch_state: UBatchState,
+        for_capture: bool = False,
+    ) -> Callable[[], Any]:
         parent = self.model_state
         inputs = dict(model_inputs)
         if self.engram_indices:
             indices = torch.cat(self.engram_indices)
-            if parent._engram_inputs is not None:
+            if parent.has_pending_engram:
                 parent._engram_inputs.update(
                     token_indices=indices, padded_tokens=indices.numel()
                 )
@@ -275,13 +310,15 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             parent.pcp_manager._hidden_restore_idx = self.sampling_restore
         # Hash against contiguous parent requests and their lookback once. Slice
         # the published buffers as views, retaining the producer's per-layer events.
-        inputs.update(parent.prepare_engram())
+        if parent.has_pending_engram:
+            inputs.update(parent.prepare_engram())
 
         def forward(**kwargs):
             part = ubatch_state.slices[get_forward_context().ubatch_idx].token_slice
             if "engram_lookups" in kwargs:
                 kwargs["engram_lookups"] = {
-                    k: v[part] for k, v in kwargs["engram_lookups"].items()
+                    k: tuple(t[part] for t in v) if isinstance(v, tuple) else v[part]
+                    for k, v in kwargs["engram_lookups"].items()
                 }
                 kwargs["engram_mask"] = kwargs["engram_mask"][part]
             return model(**kwargs)

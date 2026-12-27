@@ -73,6 +73,10 @@ def runtime(monkeypatch):
         UBatchState=namedtuple("UBatchState", ["slices", "contexts"]),
     )
     stub("vllm.forward_context", get_forward_context=lambda: current)
+    stub(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_state",
+        DecoderReplayInputs=SimpleNamespace,
+    )
     stub("vllm.v1.utils", CpuGpuBuffer=CpuGpuBuffer)
     stub("vllm.v1.worker.gpu", ubatch_utils=utils)
     stub(
@@ -112,7 +116,7 @@ def runtime(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=2)
     )
 
-    def prepare_attn(batch, *_):
+    def prepare_attn(batch, *_, for_capture=False):
         rows = cached[: len(batch.positions)]
         rows.copy_(batch.positions)
         return {"layer": SimpleNamespace(cos=rows, sin=rows, num_prefills=0)}
@@ -140,15 +144,19 @@ def pcp_run(runtime):
     parent.pcp_manager = SimpleNamespace(
         global_batch=batch, build_attention_context=lambda *args: None
     )
+    parent.has_pending_engram = True
     parent._engram_inputs = {}
-    parent.prepare_engram = lambda: {
-        "engram_lookups": {
-            "layer": batch.positions[parent._engram_inputs["token_indices"]]
-        },
-        "engram_mask": torch.ones(
-            parent._engram_inputs["padded_tokens"], dtype=torch.bool
-        ),
-    }
+
+    def prepare_engram():
+        rows = batch.positions[parent._engram_inputs["token_indices"]]
+        return {
+            "engram_lookups": {"layer": rows, "packed": (rows, rows + 10)},
+            "engram_mask": torch.ones(
+                parent._engram_inputs["padded_tokens"], dtype=torch.bool
+            ),
+        }
+
+    parent.prepare_engram = prepare_engram
     runner.stages = []
     # Native per-stage layout on rank 0: first/last token of stage 0;
     # first and last two tokens of stage 1. Rank 1 owns the intervening tokens.
@@ -176,7 +184,7 @@ def pcp_run(runtime):
     runner.layer_maps = [{}, {}]
     state = runner.prepare(batch, (), None, SimpleNamespace(cg_mode=None))
     lookups = runner.begin_capturable_run(
-        lambda engram_lookups, **kwargs: engram_lookups["layer"], {}, state
+        lambda engram_lookups, **kwargs: engram_lookups, {}, state
     )
     return parent.pcp_manager, lookups
 
@@ -189,66 +197,93 @@ def test_sampling_restores_rank_major_outputs_to_global_token_order(pcp_run):
 
 def test_engram_lookups_use_parent_token_offsets_for_each_stage(pcp_run):
     _, lookups = pcp_run
-    assert [rows.tolist() for rows in lookups] == [[0, 3], [4, 8, 9]]
+    assert [item["layer"].tolist() for item in lookups] == [[0, 3], [4, 8, 9]]
+    for item in lookups:
+        torch.testing.assert_close(item["packed"], (item["layer"], item["layer"] + 10))
 
 
-@pytest.mark.parametrize("has_ids", [False, True])
-def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(runtime, has_ids):
-    module, _ = runtime
-    messages = []
-    hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
-    positions = torch.arange(3)
-    ids = positions if has_ids else None
-
-    def handoff(layer):
-        return lambda x, input_ids: messages.append(
-            (layer, x.shape, None if input_ids is None else input_ids.shape)
-        )
-
-    model = SimpleNamespace(
-        decoder_replay_start=1,
-        end_layer=3,
-        aux_hidden_state_layers=(0, 2),
-        layers=[SimpleNamespace(mlp=handoff(i)) for i in range(3)],
-    )
-    layers = SimpleNamespace(
-        write_batch_kv=lambda *args: messages.append(("kv", *args))
-    )
-    result = module._empty_replay(model, layers, hidden, pre_mix, positions, ids)
-    id_shape = (0,) if has_ids else None
-    kv, *handoffs = messages
-    assert kv[0] == "kv"
-    torch.testing.assert_close(kv[1:], (hidden, pre_mix, positions, ids))
-    assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
-    assert [x.shape for x in result] == [hidden.shape, pre_mix.shape, (3, 4)]
-    assert all(x.count_nonzero() == 0 for x in result)
-
-
-def test_stage_one_replay_and_attention_share_only_their_own_rows(runtime):
+@pytest.fixture
+def staged_replay(runtime):
     _, runner = runtime
     rows = torch.tensor([11])
-    shared = SimpleNamespace(rows=rows)
-    attn = SimpleNamespace(v41_layer_name="attn", shared_state=shared)
-    layers = SimpleNamespace(row_buffers=[rows])
+    shared = SimpleNamespace(rows=rows, flashmla_prefill_plans={"parent": 1})
+    messages = []
+
+    def layer(index):
+        def handoff(hidden, input_ids):
+            messages.append(
+                (index, hidden.shape, None if input_ids is None else input_ids.shape)
+            )
+
+        attn = SimpleNamespace(v41_layer_name=f"attn{index}", shared_state=shared)
+        return SimpleNamespace(mlp=handoff, self_attn=attn)
+
+    layers = SimpleNamespace(
+        row_buffers=[rows], write_batch_kv=lambda *args: messages.append(("kv", *args))
+    )
     model = SimpleNamespace(
         shared_attention_state=shared,
-        layers=[SimpleNamespace(self_attn=attn)],
-        decoder_replay_layer_name="replay",
+        decoder_replay_start=1,
+        end_layer=3,
+        layers=[layer(i) for i in range(3)],
         decoder_replay_layers=layers,
     )
     parent = runner.model_state
     parent.model = SimpleNamespace(model=model)
     parent.decoder_replay_state = ReplayState(runner.vllm_config, layers, runner.device)
     runner._init_stages()
-    stage0, stage1 = runner.layer_maps
+    return runner, shared, messages
+
+
+@pytest.mark.parametrize("has_ids", [False, True])
+def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(
+    staged_replay, has_ids
+):
+    runner, _, messages = staged_replay
+    hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
+    positions = torch.arange(3)
+    ids = positions if has_ids else None
+    layers = runner.stages[0].decoder_replay_state.layers
+    layers.skip_decoder = True
+    layers.write_batch_kv(hidden, pre_mix, positions, ids)
+    id_shape = (0,) if has_ids else None
+    kv, *handoffs = messages
+    assert kv[0] == "kv"
+    torch.testing.assert_close(kv[1:], (hidden, pre_mix, positions, ids))
+    assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
+
+
+def test_stage_one_replay_and_attention_share_only_their_own_rows(staged_replay):
+    runner, shared, _ = staged_replay
+    _, stage1 = runner.layer_maps
     first, second = (stage.decoder_replay_state for stage in runner.stages)
-    assert type(second) is type(first) is type(parent.decoder_replay_state)
-    assert first is not second
-    parent.decoder_replay_state.keeps_rows[0] = True
+    runner.model_state.decoder_replay_state.keeps_rows[0] = True
     assert first.keeps_rows[0] and second.keeps_rows[0]
-    stage1["attn"].shared_state.rows.fill_(22)
-    assert stage1["replay"].row_buffers[0].item() == 22
-    assert stage0["replay"].row_buffers[0].item() == attn.shared_state.rows.item() == 11
+    stage1["attn0"].shared_state.rows.fill_(22)
+    stage1["attn0"].shared_state.flashmla_prefill_plans.clear()
+    assert shared.flashmla_prefill_plans == {"parent": 1}
+    assert second.layers.row_buffers[0].item() == 22
+    assert first.layers.row_buffers[0].item() == shared.rows.item() == 11
+
+
+def test_ubatches_without_pending_engram_do_not_require_lookups(runtime):
+    _, runner = runtime
+
+    def prepare_engram():
+        assert runner.model_state.has_pending_engram, "no pending lookup"
+
+    runner.model_state.has_pending_engram = False
+    runner.model_state.prepare_engram = prepare_engram
+    runner.engram_indices = []
+    positions = torch.arange(2)
+    slices = [Slice(slice(i, i + 1), slice(i, i + 1)) for i in range(2)]
+    state = SimpleNamespace(slices=slices)
+    outputs = runner.begin_capturable_run(
+        lambda positions: positions, {"positions": positions}, state
+    )
+    assert len(outputs) == 2
+    for result in outputs:
+        torch.testing.assert_close(result, positions)
 
 
 def test_pcp1_decode_preserves_rope_positions_across_stages(runtime):
