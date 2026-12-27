@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import time
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
@@ -151,19 +150,31 @@ class AsyncNPUFFNModelRunner:
                 ),
             )
             if speculative_config is not None and speculative_config.method == "dspark":
+                from vllm.config import replace
+                from vllm.model_executor.model_loader import get_model
+                from vllm.model_executor.model_loader.utils import get_draft_load_config
                 from vllm.model_executor.models.utils import get_draft_quant_config
+                from vllm_ascend.ascend_config import draft_config_context
 
-                # F has no draft attention or embedding/head to share. Use the
-                # native quantization/weight loader with its role-local model.
-                draft_config = replace(self.vllm_config)
-                draft_config.quant_config = get_draft_quant_config(self.vllm_config)
-                self.draft_model = cast(
-                    FFNModel,
-                    loader.load_model(
-                        vllm_config=draft_config,
-                        model_config=speculative_config.draft_model_config,
-                    ),
-                )
+                # FFN has no draft head or embeddings to share. Match Ascend's
+                # V4 DSpark loader without publishing the draft as the target.
+                draft_model = speculative_config.draft_model_config
+                with draft_config_context():
+                    draft_config = speculative_config.apply_draft_overrides(
+                        replace(
+                            self.vllm_config,
+                            load_config=get_draft_load_config(self.vllm_config),
+                        )
+                    )
+                    draft_config.quant_config = (
+                        self.vllm_config.quant_config
+                        if draft_model.model == self.model_config.model
+                        else get_draft_quant_config(self.vllm_config)
+                    )
+                    self.draft_model = cast(
+                        FFNModel,
+                        get_model(vllm_config=draft_config, model_config=draft_model),
+                    )
         self.model_memory_usage = profiler.consumed_memory
 
     def get_model(self) -> torch.nn.Module:

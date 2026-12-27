@@ -1039,14 +1039,21 @@ def ffn_load_environment(monkeypatch, ffn_owners):
 
     def load_model(*, vllm_config, model_config):
         return SimpleNamespace(
-            pool=state.pool, capacity=state.capacity, mask_ready=state.mask_ready
+            pool=state.pool,
+            capacity=state.capacity,
+            mask_ready=state.mask_ready,
+            config=vllm_config,
+            checkpoint=model_config,
         )
 
     def get_loader(load_config):
         return SimpleNamespace(load_model=load_model)
 
     for name, attrs in (
-        ("vllm.model_executor.model_loader", {"get_model_loader": get_loader}),
+        (
+            "vllm.model_executor.model_loader",
+            {"get_model_loader": get_loader, "get_model": load_model},
+        ),
         (
             "vllm.utils.mem_utils",
             {
@@ -1115,6 +1122,81 @@ def test_ffn_runner_loads_model_and_rejects_second_load(
     assert runner.model_memory_usage == 1234
     with pytest.raises(RuntimeError, match="already loaded"):
         runner.load_model()
+
+
+@pytest.fixture
+def dspark_load_environment(ffn_load_environment, monkeypatch):
+    env = ffn_load_environment
+    config = npu_dspark_config(role="ffn")
+    config.model_config.model = "target"
+    config.quant_config = "target-quantizer"
+    config.uniform_decode_query_len = (
+        1 + config.speculative_config.num_speculative_tokens
+    )
+    spec = config.speculative_config
+    spec.draft_load_config = "draft-source"
+    config.kernel_config = SimpleNamespace(moe_backend="target-backend")
+    spec.apply_draft_overrides = lambda draft: replace(
+        draft, kernel_config=SimpleNamespace(moe_backend="draft-backend")
+    )
+    env.state.target = config
+    env.state.draft = False
+
+    @contextmanager
+    def draft_context():
+        env.state.draft = True
+        try:
+            yield
+        finally:
+            env.state.draft = False
+
+    def replace(config, **updates):
+        new = SimpleNamespace(**(vars(config) | updates))
+        if not env.state.draft:
+            env.state.target = new
+        return new
+
+    monkeypatch.setitem(vars(sys.modules["vllm.config"]), "replace", replace)
+    monkeypatch.setitem(
+        vars(sys.modules["vllm_ascend.ascend_config"]),
+        "draft_config_context",
+        draft_context,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.utils",
+        SimpleNamespace(
+            get_draft_load_config=lambda cfg: cfg.speculative_config.draft_load_config
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.utils",
+        SimpleNamespace(get_draft_quant_config=lambda cfg: "separate-quantizer"),
+    )
+    return env, config
+
+
+@pytest.mark.parametrize(
+    "checkpoint,quantizer",
+    [("target", "target-quantizer"), ("separate", "separate-quantizer")],
+)
+def test_dspark_ffn_load_keeps_target_config_and_resolves_draft_weights(
+    dspark_load_environment, checkpoint, quantizer
+):
+    env, config = dspark_load_environment
+    config.speculative_config.draft_model_config.model = checkpoint
+    runner = env.make_runner(config, async_connector=True)
+    runner.load_model(weights_allocation_context=env.allocation("weights"))
+
+    assert env.state.target is config and not env.state.draft
+    assert runner.get_model().config.quant_config == "target-quantizer"
+    assert runner.draft_model.checkpoint.model == checkpoint
+    assert runner.draft_model.config.quant_config == quantizer
+    assert runner.draft_model.config.load_config == "draft-source"
+    assert runner.draft_model.config.kernel_config.moe_backend == "draft-backend"
+    assert runner.get_model().config.kernel_config.moe_backend == "target-backend"
+    assert runner.draft_model.pool == "weights"
 
 
 @pytest.fixture
