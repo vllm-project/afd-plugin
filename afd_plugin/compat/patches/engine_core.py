@@ -36,6 +36,46 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
+# vllm/v1/engine/core.py::EngineCore.shutdown.
+# Patch reason: FFN daemon engines skip scheduler/KV setup, so the native
+# shutdown can touch attributes that were intentionally not initialized.
+# Patch functionality: for that role, stop the connector worker loop, then shut
+# down the model executor; keep the upstream shutdown for every other engine.
+# Removal plan: use an upstream connector-daemon engine mode when available.
+# Signature: matches upstream; no added parameters.
+def shutdown(self):
+    # ### PATCH START: AFD FFN EngineCore shutdown
+    if _is_afd_ffn_engine(self):
+        _stop_ffn_worker_loop(self)
+        model_executor = getattr(self, "model_executor", None)
+        if model_executor is not None:
+            model_executor.shutdown()
+        with suppress(Exception):
+            gc.unfreeze()
+        core_module.cleanup_dist_env_and_memory()
+        return
+    # ### PATCH END: AFD FFN EngineCore shutdown
+    core_module.logger.debug_once("[shutdown] EngineCore: tearing down local resources")
+    self.structured_output_manager.clear_backend()
+    if self.model_executor:
+        self.model_executor.shutdown()
+    if self.scheduler:
+        self.scheduler.shutdown()
+
+    # Undo the gc.freeze() from __init__ so that the objects allocated
+    # during engine startup (model weights, KV caches, etc.) become
+    # visible to the garbage collector again. Without this, deleting
+    # the engine in-process (e.g. unit tests) leaks GPU memory.
+    gc.unfreeze()
+    # Tear down distributed state initialized in this EngineCore process
+    # before it exits and release cached memory.
+    core_module.cleanup_dist_env_and_memory()
+    core_module.logger.debug_once(
+        "[shutdown] EngineCore: local resource teardown complete"
+    )
+
+
 class _AFDFFNKVCacheConfig:
     kv_cache_groups: list[Any] = []
 
@@ -319,8 +359,10 @@ def _with_ffn_kv_cache_bypass(
     # Patch reason: an FFN engine whose patches load during the native
     # constructor (a cold child process) must not set up a KV cache.
     # Patch functionality: return an empty KV cache config for that role.
-    # Expansion exception: the FFN decision precedes all native work, so
-    # delegate to vLLM for every other config instead of copying the method.
+    # Expansion exception: the native method is large (about 150 lines of KV
+    # cache planning and warmup) and AFD changes none of it. The FFN decision
+    # returns before the first native line, so a copy would hold no AFD
+    # difference to review. Delegate to vLLM for every other config.
     # Removal plan: delete once vLLM exposes a pre-KV-init hook per engine.
     # Signature: matches upstream; no added parameters.
     @wraps(native_initialize, assigned=("__doc__",))
@@ -335,34 +377,6 @@ def _with_ffn_kv_cache_bypass(
     return _initialize_kv_caches
 
 
-def _with_ffn_shutdown(native_shutdown: Callable[..., None]) -> Callable[..., None]:
-    # Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
-    # vllm/v1/engine/core.py::EngineCore.shutdown.
-    # Patch reason: FFN daemon engines skip scheduler/KV setup, so the native
-    # shutdown can touch attributes that were intentionally not initialized.
-    # Patch functionality: stop the connector worker loop, then shut down the
-    # model executor, for that role.
-    # Expansion exception: delegate to vLLM for every other config.
-    # Removal plan: use an upstream connector-daemon engine mode when available.
-    # Signature: matches upstream; no added parameters.
-    @wraps(native_shutdown, assigned=("__doc__",))
-    def shutdown(self):
-        # ### PATCH START: AFD FFN EngineCore shutdown
-        if _is_afd_ffn_engine(self):
-            _stop_ffn_worker_loop(self)
-            model_executor = getattr(self, "model_executor", None)
-            if model_executor is not None:
-                model_executor.shutdown()
-            with suppress(Exception):
-                gc.unfreeze()
-            core_module.cleanup_dist_env_and_memory()
-            return
-        # ### PATCH END: AFD FFN EngineCore shutdown
-        native_shutdown(self)
-
-    return shutdown
-
-
 def _with_ffn_busy_loop(
     native_busy_loop: Callable[[core_module.EngineCoreProc], None],
 ) -> Callable[[core_module.EngineCoreProc], None]:
@@ -374,9 +388,11 @@ def _with_ffn_busy_loop(
     # vllm/v1/engine/core.py::EngineCoreProc/DPEngineCoreProc.run_busy_loop.
     # Patch reason: FFN engines use a connector loop in place of the scheduler.
     # Patch functionality: select the fault-tolerant FFN loop for that role.
-    # Expansion exception: delegate the long native DP loop and the base loop
-    # to their corresponding already-decorated methods. Each path enters
-    # fault tolerance once and vLLM retains elastic-EP scheduling.
+    # Expansion exception: this one wrapper serves two different native loops,
+    # and the DP loop is large (about 90 lines of wave and elastic-EP
+    # scheduling). AFD changes neither: the FFN decision returns before the
+    # first native line. Both native methods are already decorated, so
+    # delegating also enters fault tolerance only once.
     # Removal plan: use an upstream connector-daemon engine mode when available.
     # Signature: matches upstream; no added parameters.
     @wraps(native_busy_loop, assigned=("__doc__",))
@@ -405,9 +421,7 @@ if _is_target_vllm_compatible():
         core_module.EngineCore._initialize_kv_caches = _with_ffn_kv_cache_bypass(
             core_module.EngineCore._initialize_kv_caches
         )
-        core_module.EngineCore.shutdown = _with_ffn_shutdown(
-            core_module.EngineCore.shutdown
-        )
+    core_module.EngineCore.shutdown = shutdown
     core_module.logger.debug("AFD EngineCore patch applied")
 else:
     core_module.logger.warning(
