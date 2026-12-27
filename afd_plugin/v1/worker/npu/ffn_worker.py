@@ -299,10 +299,10 @@ class AFDNPUFFNWorker(NPUWorker):
             self._ffn_shutdown_event = None
             return
         if isinstance(self.model_runner, MegaNPUFFNModelRunner):
-            # The fused operator may still be running on device. Let the loop
-            # leave the step first; closing a window under an in-flight step is
-            # what the connector's bounded close has to reject.
-            if event is not None:
+            # SIGTERM reaches both roles together. Keep the daemon serving
+            # the last decode before waking idle device polls and joining it.
+            if event is not None and not event.is_set():
+                self.model_runner.mega_connector.stop_after_attention()
                 event.set()
             thread = self._ffn_thread
             if thread is not None:

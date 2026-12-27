@@ -172,6 +172,7 @@ def connector_class():
         "CLOSE_LOCK_TIMEOUT_SECONDS": 5,
         "CLOSE_DEVICE_TIMEOUT_SECONDS": 5,
         "CLOSE_PEER_TIMEOUT_SECONDS": 5,
+        "ATTENTION_DRAIN_TIMEOUT_SECONDS": 30,
         "dist": SimpleNamespace(destroy_process_group=lambda group: group.destroy()),
         "torch": SimpleNamespace(npu=npu),
         "time": SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(clock)),
@@ -283,7 +284,8 @@ class _ShutdownStore:
         self.messages[key] = value
 
     def wait(self, keys, timeout):
-        assert 0 < timeout.total_seconds() <= 5
+        self.wait_seconds = timeout.total_seconds()
+        assert 0 < self.wait_seconds <= 45
         self.waited.append(keys)
         if any(key not in self.messages for key in keys):
             raise TimeoutError("peer absent")
@@ -301,6 +303,7 @@ def closing_connector(connector_class):
         connector._closed = False
         connector._shutdown_store = store
         connector.world_rank = rank
+        connector.ubatch_tickets = []
         connector.attn_size = connector.ffn_size = 1
         connector.layer_ids = [0]
         connector.layer_slots = {0: 0}
@@ -347,13 +350,19 @@ def test_failed_local_drain_leaves_peer_wait_bounded(closing_connector):
     assert store.messages == {"drained/0": "1"}
 
 
-def test_close_releases_only_after_all_ranks_acknowledge(closing_connector):
-    store = _ShutdownStore(peers=(1,))
-    connector, released = closing_connector(store)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_close_releases_only_after_all_ranks_acknowledge(closing_connector, rank):
+    store = _ShutdownStore(peers=(1 - rank,))
+    connector, released = closing_connector(store, rank=rank)
     connector.close()
     connector.close()  # Already closed: no second destruction or handshake.
     assert store.messages == {"drained/0": "1", "drained/1": "1"}
     assert store.waited == [["drained/0", "drained/1"]]
+    if rank == 0:
+        # An early Attention rank must cover the other producers' drain.
+        assert 30 < store.wait_seconds <= 45
+    else:
+        assert 0 < store.wait_seconds <= 5
     assert released == ["window", "group"]
 
 

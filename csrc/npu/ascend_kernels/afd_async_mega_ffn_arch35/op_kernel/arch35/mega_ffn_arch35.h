@@ -515,6 +515,13 @@ __aicore__ inline void MegaFusedMoe<TemplateMegaFusedMoeTypeFunc>::ProcessWave(D
     SyncAll<false>();
     // A single stream owns the window: the DP before the new cursor is this call's claim.
     uint32_t next = ReadGmByPassDCache(claims);
+    // ### PATCH START: uniform exit for unclaimed FFN launches
+    // The existing mixed-core barrier keeps the terminal branch uniform.
+    if (next == dpCount) {
+        SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(originalOverflow);
+        return;
+    }
+    // ### PATCH END: uniform exit for unclaimed FFN launches
     uint32_t dp = next == 0 ? dpCount - 1 : next - 1;
     td->splitDpStart = dp * td->splitDpSize;
     td->splitSequence = ReadGmByPassDCache(claims + 1 + dp);
