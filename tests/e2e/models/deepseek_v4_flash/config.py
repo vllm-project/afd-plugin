@@ -126,10 +126,8 @@ class DSV4SyncShape(NamedTuple):
     multithread_load: bool = True
     connector_extra_config: dict[str, int] | None = DSV4_SYNC_CONNECTOR_EXTRA_CONFIG
     quantization_from_checkpoint: bool = True
-    # A profile whose host does not return reliable answers yet sets this false:
-    # the concurrent oracle then checks that the ten requests were served
-    # together and finished, without comparing the answer. The exact check stays
-    # on for the asynchronous case, which is the one host that answers it.
+    # 2A2F and 8A8F check concurrent completion only. The MXFP8 4A4F
+    # profile also requires exact answers.
     check_answer: bool = True
     # A profile whose host launch script is the validated deployment emits only
     # the flags that script passes, instead of the case's extra deployment

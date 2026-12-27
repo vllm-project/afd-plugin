@@ -9,19 +9,21 @@ carries the token-count metadata needed to size each transfer.
 
 Use this connector when Attention and FFN workers run as separate synchronous
 Ascend services. Use `P2pNcclAFDConnector` for CUDA deployments and
-`CAMAsyncAFDConnector` for the asynchronous Ascend path.
+`CAMAsyncAFDConnector` for asynchronous 910C deployments. On 950DT see
+[Async Mega](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md) for asynchronous serving.
 
 `CAMP2pAFDConnector` supports prefill and decode in eager mode. The V2 path
 also accepts graph execution and native DBO with exactly two microbatches
 and Attention DP > 1. Plain MLA graph+DBO requires `FULL_DECODE_ONLY`.
-The [0.34 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
-covers the A3 V2-Lite Graph + DBO cases. See the
-[runtime matrix](../support.md#tested-runtime-matrix) for qualification limits
-and historical validation.
+The [950DT results](../support.md#ascend-950dt-results) cover V2-Lite
+2A2F and 2A1F plus V4-Flash 2A2F with the gate on FFN. The earlier
+[0.34 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
+covers A3. Run the [four-card E2E cases](../../tests/e2e/README.md#four-card-ascend-950dt)
+to reproduce the tested layouts.
 
 ## Prerequisites
 
-- The [pinned Ascend A3 environment](../installation.md#ascend-npu-installation)
+- The [pinned Ascend environment](../installation.md#ascend-npu-installation)
   with AFD Ascend custom operators built and available at runtime.
 - HCCL connectivity for the data path and Gloo connectivity for DP metadata.
 - Identical model hidden size, model dtype, AFD topology, rendezvous address,
@@ -53,7 +55,7 @@ The connector creates these communication groups:
 
 ## DBO and ubatching
 
-Set `VLLM_USE_V2_MODEL_RUNNER=1` on both roles. Attention extends native
+Attention extends native
 Ascend MRV2; synchronous FFN is an independent connector-driven runner.
 There is no MRV1 execution or fallback. Without DBO, the runner accepts
 eager, `FULL`, or `FULL_DECODE_ONLY`. Plain MLA graph+DBO requires
@@ -150,6 +152,9 @@ the FFN machine's reachable IP as `host`.
 
 The per-domain setting avoids increasing buffers for unrelated TP, DP, or EP
 process groups. `HCCL_BUFFSIZE` remains a process-wide fallback.
+The V4-Flash 950DT 2A2F E2E configuration defaults to 512 MiB per buffer
+to leave room for the two FFN ranks' expert weights and workspace. An
+inherited value overrides that test default.
 
 ### MXFP8 transport (`quant_mode=4`)
 
@@ -208,13 +213,15 @@ forwards the scale with `quant_mode=0` instead of quantizing again.
 This example uses six NPUs on one host. It is a configuration template: replace
 `/path/to/model` and add any model-specific vLLM options required by the model.
 
-This graph + DBO template selects native ModelRunnerV2 and loads both the
-Ascend and AFD plugins on each role.
+This graph + DBO template uses native ModelRunnerV2 and loads both the
+Ascend and AFD plugins on each role. Start FFN first, then start Attention
+in a second shell before waiting for readiness. Each role needs its peer
+to complete initialization.
 
 The FFN service uses devices `4,5`:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=4,5 VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 \
+ASCEND_RT_VISIBLE_DEVICES=4,5 VLLM_PLUGINS=ascend,afd \
 vllm serve /path/to/model \
   --host 127.0.0.1 \
   --port 8001 \
@@ -252,7 +259,7 @@ vllm serve /path/to/model \
 The Attention service uses devices `0,1,2,3`:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 VLLM_PLUGINS=ascend,afd \
 vllm serve /path/to/model \
   --host 127.0.0.1 \
   --port 8000 \
@@ -289,7 +296,7 @@ vllm serve /path/to/model \
 
 ## Single-node `4A4F` synchronous gate-on-Attention example (DeepSeek-V4, TP=1)
 
-This is the supported Attention-side gate deployment: synchronous CAMP2P, DeepSeek-V4, TP=1,
+This unverified eight-card template uses synchronous CAMP2P, DeepSeek-V4, TP=1,
 BF16 transport (`quant_mode: 0`), no DBO and no ubatching, four Attention ranks on devices `0-3`
 and four FFN ranks on devices `4-7`.
 
@@ -300,7 +307,7 @@ compatibility with older configurations and does not control routing.
 The FFN service uses devices `4,5,6,7` and starts first:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 VLLM_PLUGINS=ascend,afd \
 vllm serve /path/to/DeepSeek-V4 \
   --host 127.0.0.1 \
   --port 18010 \
@@ -330,7 +337,7 @@ vllm serve /path/to/DeepSeek-V4 \
 The Attention service uses devices `0,1,2,3`:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 VLLM_PLUGINS=ascend,afd VLLM_USE_V2_MODEL_RUNNER=1 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 VLLM_PLUGINS=ascend,afd \
 vllm serve /path/to/DeepSeek-V4 \
   --host 127.0.0.1 \
   --port 18000 \
@@ -361,6 +368,11 @@ Drop `--enforce-eager` and add `--compilation-config '{"cudagraph_mode": "FULL_D
 `compute_gate_on_attention=true` requires `CAMP2pAFDConnector`, DeepSeek-V4 and TP 1. With DBO
 or ubatching it also requires Attention DP > 1 and exactly two microbatches; any other
 combination is rejected.
+
+Check Attention at `/health` on its API port and send requests to its
+`/v1/completions` endpoint. On shutdown, stop both services and check both
+process groups, API and rendezvous ports and `npu-smi info` before reuse.
+Report any forced worker exit separately from resource cleanup.
 
 For model-specific launch and validation cases, see the
 [E2E guide](../../tests/e2e/README.md).

@@ -208,9 +208,13 @@ headers in `op_kernel`. Host tiling also requires
 `op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
 directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
 the required entry headers and reports missing components before OPC runs.
+It resolves `quantize_functions.h` within that same SDK tree, preferring
+`common/op_kernel` and accepting `common/moe/op_kernel` on CANN 9.3. Keep
+the extension and the three operators together when changing their protocol.
 The split operators and `_C_afd_async_mega` extension share the same flat utility
-directory. SDK header/interface compatibility still requires an A5 build and
-runtime check; header discovery alone does not establish compatibility.
+directory. See the [950DT record](../../docs/support.md#ascend-950dt-results)
+for the built and exercised configurations. Other SDKs need their own
+build and device checks.
 
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
 compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).
