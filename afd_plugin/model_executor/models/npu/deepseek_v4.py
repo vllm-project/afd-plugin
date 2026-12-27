@@ -54,8 +54,8 @@ except ImportError as exc:  # pragma: no cover - only reachable off Ascend.
     ) from exc
 
 if TYPE_CHECKING:
+    from transformers import DeepseekV4Config
     from transformers.modeling_rope_utils import RopeParameters
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
     from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
     from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
@@ -137,7 +137,7 @@ class AFDDeepseekV4MoE(nn.Module):
         super().__init__()
         self.gate: ReplicatedLinear | None = None
         self.shared_experts: nn.Module | None = None
-        routing_args = {}
+        routing_args: dict[str, Any] = {}
         if compute_gate_on_attention:
             routing_args = {
                 "scoring_func": getattr(config, "scoring_func", "softmax"),
@@ -170,7 +170,7 @@ class AFDDeepseekV4MoE(nn.Module):
                 prefix=f"{prefix}.gate",
             )
             self.gate.precast_fp32_weight = True
-            # Match DeepseekV4MoE in Ascend 7dcdb690. Transformers may place Hash
+            # Match DeepseekV4MoE in Ascend 86f638ed. Transformers may place Hash
             # MoE at nonconsecutive layers and omits the legacy count.
             if is_draft_layer:
                 uses_hash = False
@@ -250,7 +250,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
     boundary. FFN workers call ``compute_ffn_output`` directly.
     """
 
-    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream source: vllm-ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # vllm_ascend/models/deepseek_v4/model.py::DeepseekV4DecoderLayer.__init__.
     # Patch reason: allocate Attention and FFN weights only on their AFD role.
     # Patch functionality: keep target HC/SP attributes and native layer forward,
@@ -496,13 +496,12 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         )
 
 
-@native.support_torch_compile
 class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
     """DSV4 model with role-local Attention/FFN allocations."""
 
     fall_back_to_pt_during_load = False
 
-    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream source: vllm-ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # vllm_ascend/models/deepseek_v4/model.py::DeepseekV4Model.__init__.
     # Patch reason: construct role-local decoder layers and retain AFD metadata.
     # Patch functionality: initialize the target SP/PP/HC/MTP model contract
@@ -641,9 +640,12 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
         spec_config = vllm_config.speculative_config
         self._mtp_hidden_buffer: torch.Tensor | None = None
         if (
-            native.get_pp_group().is_last_rank
+            # ### PATCH START: only Attention proposes draft tokens
+            afd_config.role == "attention"
+            # ### PATCH END: only Attention proposes draft tokens
+            and native.get_pp_group().is_last_rank
             and spec_config is not None
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+            and native.speculator_uses_target_hidden_states(spec_config)
         ):
             # Bind the buffer before compilation: lazy allocation in forward
             # can leave FULL graph replay writing a different tensor from the

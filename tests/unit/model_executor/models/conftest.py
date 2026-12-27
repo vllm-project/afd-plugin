@@ -35,7 +35,6 @@ def ascend_v4_model(cam_factory_on_cpu, monkeypatch):
         DeepseekV4DecoderLayer=nn.Module,
         DeepseekV4Model=nn.Module,
         AscendDeepseekV4ForCausalLM=nn.Module,
-        support_torch_compile=lambda cls: cls,
         DeepseekV4Attention=nn.Identity,
         RMSNorm=nn.Identity,
     )
