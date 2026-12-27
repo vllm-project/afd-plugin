@@ -32,6 +32,7 @@ from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 NATIVE_MOE = adapter.native.DeepseekV2MoE
+NATIVE_MLP = adapter.native.DeepseekV2MLP
 
 
 @pytest.fixture
@@ -327,6 +328,31 @@ def test_cuda_ffn_gate_shell_owns_no_mlp_parameters(
     assert list(moe.mlp.buffers()) == []
 
 
+@pytest.mark.parametrize(
+    "attention_gate", [False, True], ids=["gate-on-ffn", "gate-on-attention"]
+)
+def test_p2p_attention_reports_the_shared_experts_the_ffn_runs(
+    monkeypatch, cuda_construction_env, attention_gate
+):
+    """Over P2P, vLLM's MoE metadata keeps the shared-expert count, though
+    Attention builds none.
+
+    Why: vLLM copies the count from the block, which is built without them.
+    """
+    block = _make_layer(
+        monkeypatch,
+        role="attention",
+        layer_idx=1,
+        attention_gate=attention_gate,
+        vllm_config=cuda_construction_env,
+    ).mlp
+    model = object.__new__(adapter.native.DeepseekV2MixtureOfExperts)
+    model.extract_moe_parameters(block)
+
+    assert block.shared_experts is None
+    assert model.num_shared_experts == 1
+
+
 def test_deepep_m2n_attention_owns_gate_and_shared_experts(
     monkeypatch,
     cuda_construction_env,
@@ -382,6 +408,35 @@ def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
     )
 
     assert layer.mlp.is_sequence_parallel is sequence_parallel
+
+
+def test_m2n_attention_tp2_builds_the_shared_experts_whole(
+    monkeypatch, cuda_construction_env
+):
+    """Under DeepEP M2N at Attention TP 2, Attention builds the shared experts
+    whole, not split across the TP pair.
+
+    Why: each TP rank runs them on its own slice of the tokens, and no TP
+    reduction completes split ones.
+    """
+    monkeypatch.setattr(adapter.native, "DeepseekV2MLP", NATIVE_MLP)
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=2)
+    )
+    cuda_construction_env.parallel_config.tensor_parallel_size = 2
+
+    shared_experts = _make_layer(
+        monkeypatch,
+        role="attention",
+        layer_idx=1,
+        attention_gate=True,
+        vllm_config=cuda_construction_env,
+        connector=DEEPEP_M2N_CONNECTOR,
+    ).mlp.shared_experts
+
+    # Hidden size and shared-expert width are 8; gate_up_proj fuses two layers.
+    assert shared_experts.gate_up_proj.weight.shape == (2 * 8, 8)
+    assert shared_experts.down_proj.weight.shape == (8, 8)
 
 
 def test_ffn_constructs_no_real_attention(

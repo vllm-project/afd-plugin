@@ -328,6 +328,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                             not native.rocm_aiter_ops.is_fused_moe_enabled()
                         ),
                     )
+                # The model reports this count; P2P's config copy has none.
+                self.mlp.n_shared_experts = config.n_shared_experts
                 if not self.compute_gate_on_attention:
                     self.mlp.gate = None
             elif self.is_moe_layer and uses_camp2p_moe_runner:
