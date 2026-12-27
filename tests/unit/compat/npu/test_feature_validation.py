@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -350,6 +351,7 @@ def test_async_cam_target_graph_feature_admission(monkeypatch, dp_size, tp_size)
     "method,uses_draft,error",
     [
         ("mtp", True, "native draft models or MTP"),
+        ("draft_model", True, "native draft models or MTP"),
         ("ngram", False, None),
     ],
 )
@@ -358,10 +360,21 @@ def test_async_cam_target_graph_feature_preserves_draft_model_boundary(
 ):
     monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0")
     config = npu_async_cam_target_graph_config()
+
+    class DraftModelSpeculatorConfig:
+        """Marker shared by MTP and checkpoint-based speculators."""
+
+    class CheckpointSpeculator(DraftModelSpeculatorConfig):
+        """Upstream uses a concrete subclass for each method."""
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.gpu.spec_decode.speculator_config",
+        SimpleNamespace(DraftModelSpeculatorConfig=DraftModelSpeculatorConfig),
+    )
     config.speculative_config = SimpleNamespace(
         method=method,
-        use_eagle=lambda: False,
-        uses_draft_model=lambda: uses_draft,
+        speculator_config=CheckpointSpeculator() if uses_draft else object(),
     )
     with pytest.raises(RuntimeError, match=error) if error else nullcontext():
         fail_if_unsupported_npu_afd_features(config)
