@@ -439,12 +439,50 @@ def flatten_glm54_runtime_quant_config(
     return flattened
 
 
+def dequantize_glm54_mxfp8_kv_b_proj(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """Expand an MXFP8 kv_b_proj into dense BF16 for SFA absorption.
+
+    SFA splits the absorbed projection into W_UK/W_UV while it is dense.  The
+    checkpoint stores the projection as E4M3 values with one UE8M0 scale per
+    1x32 block, so the loader must decode the exponent bytes and multiply the
+    block before handing the tensor to the unquantized linear method.
+    """
+    import torch
+
+    if weight.ndim != 2:
+        raise ValueError(f"Expected a 2D kv_b_proj weight, got {tuple(weight.shape)}")
+    if weight.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"Expected an E4M3 kv_b_proj weight, got {weight.dtype}")
+    if scale.ndim != 2 or scale.shape[0] != weight.shape[0]:
+        raise ValueError(
+            "kv_b_proj scale shape does not match weight rows: "
+            f"{tuple(scale.shape)} vs {tuple(weight.shape)}"
+        )
+    if scale.dtype != torch.uint8:
+        scale = scale.view(torch.uint8)
+    scale_columns = (weight.shape[1] + 31) // 32
+    if scale.shape[1] != scale_columns:
+        raise ValueError(
+            "kv_b_proj scale columns do not match the 1x32 MXFP8 groups: "
+            f"{tuple(scale.shape)} vs ({scale.shape[0]}, {scale_columns})"
+        )
+
+    scale = scale.to(device=weight.device)
+    scale_fp32 = torch.exp2(scale.to(torch.float32) - 127.0)
+    expanded = scale_fp32.repeat_interleave(32, dim=1)[:, : weight.shape[1]]
+    return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
+
+
 __all__ = [
     "Glm54ExecutionPlan",
     "Glm54FfnCall",
     "Glm54FfnModule",
     "Glm54LayoutView",
     "build_glm54_execution_plan",
+    "dequantize_glm54_mxfp8_kv_b_proj",
     "filter_glm54_role_weights",
     "flatten_glm54_runtime_quant_config",
     "glm54_checkpoint_weight_roles",

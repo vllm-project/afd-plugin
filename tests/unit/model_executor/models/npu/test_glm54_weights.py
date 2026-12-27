@@ -15,6 +15,7 @@ from afd_plugin.model_executor.models._weight_utils import (
 )
 from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
+    dequantize_glm54_mxfp8_kv_b_proj,
     filter_glm54_role_weights,
     flatten_glm54_runtime_quant_config,
     glm54_checkpoint_weight_roles,
@@ -309,6 +310,19 @@ def test_flatten_runtime_quant_config_projects_exclusions_to_flat_model_names():
     assert quant_config.ignored_layers == (
         "language_model.model.layers.54.mlp.gate.weight",
     )
+
+
+def test_dequantize_mxfp8_kv_b_proj_expands_ue8m0_block_scales():
+    torch = pytest.importorskip("torch")
+    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
+    scale = torch.tensor([[127, 128], [127, 127]], dtype=torch.uint8)
+
+    result = dequantize_glm54_mxfp8_kv_b_proj(weight, scale)
+
+    expected = torch.ones(2, 64, dtype=torch.bfloat16)
+    expected[0, 32:] = 2
+    assert result.dtype == torch.bfloat16
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_flattened_quant_exclusions_match_modelopt_matcher():
