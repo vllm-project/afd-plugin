@@ -627,9 +627,9 @@ the DeepSeek-V2-Lite
   DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
   DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
   on the standalone FFN service only.
-- CI: ready runs the DeepSeek-V2-Lite `afd-deepep-m2n-nccl-graph-dbo-2a2f`
-  case on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
-  H100, and the `nccl` device tests and DeepSeek-V2-Lite graph case on L4.
+- CI: ready and merge run the four DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
+  cases on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
+  H100, and the `nccl` device tests on L4.
 
 ## Requirements and limitations
 
