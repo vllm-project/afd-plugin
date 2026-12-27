@@ -43,22 +43,45 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
-Validation on the current CUDA target, `vLLM 0.36.0`, on H100 80 GB with
-synchronous connectors (see [installation](installation.md) for exact stack
-pins):
+Validation on the current CUDA target, `vLLM 0.36.0`, on H100 80 GB (see
+[installation](installation.md) for exact stack pins). `xAyF` counts Attention
+and FFN GPUs, one DP rank each. TP2 cases run Attention as DP1/TP2, and the FFN
+as DP1/TP2 on P2P and DP2/TP1 on M2N.
 
-| Model | P2P | DeepEP M2N |
+The cases ran on the plugin code of AFD commit `ebbf1879`, except:
+
+- DeepSeek-V2-Lite P2P 2A2F eager, graph and TP2 graph + DBO, its four `nccl`
+  cases, and Qwen3-30B-A3B P2P 2A1F eager ran on `eca1e529`, as did the unit
+  suite.
+- The DeepSeek-V2-Lite four-pod cases ran on an earlier commit of this upgrade.
+
+| Model | Connector | Layout and modes |
 | --- | --- | --- |
-| DeepSeek-V2-Lite | 1A1F, 2A1F, DP2 and TP2, eager and graph; DBO; 2A2F across nodes | 2A2F, `nccl` and `afdep`, DBO, TP2 |
-| Qwen3-30B-A3B | 2A1F eager, graph, graph + DBO | 2A2F, `nccl` and `afdep`, DBO, TP2, FP8 experts; `afdep` across nodes over RDMA |
-| Qwen3.6-35B-A3B | 2A1F eager, graph | 2A2F eager, graph, graph TP2, `afdep` |
-| DeepSeek-V4-Flash | 2A2F eager and graph, with and without DBO | 2A2F eager, graph on the FFN service |
-| Gemma 4 26B-A4B | Rejected | 2A2F eager, graph on the FFN service |
+| DeepSeek-V2-Lite | P2P | 1A1F eager, graph; 2A1F eager, graph, graph + DBO; 2A2F eager, graph, each with and without DBO; 2A2F TP2 eager, graph, graph + DBO |
+| DeepSeek-V2-Lite | P2P, four pods | 2A2F graph, graph + DBO |
+| DeepSeek-V2-Lite | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO, eager TP2, graph TP2; FFN Worker and FFN service |
+| DeepSeek-V2-Lite | DeepEP M2N, `nccl` | 2A2F eager, graph, graph + DBO, graph TP2 on the FFN service |
+| Qwen3-30B-A3B | P2P | 2A1F eager, graph, graph + DBO |
+| Qwen3-30B-A3B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO, eager TP2, graph TP2; FFN Worker and FFN service; FP8 experts on the service |
+| Qwen3-30B-A3B | DeepEP M2N, `afdep`, two nodes | 2A2F eager, graph, graph + DBO; FFN Worker and FFN service |
+| Qwen3-30B-A3B | DeepEP M2N, `nccl` | 2A2F eager, graph, graph + DBO on the FFN service |
+| Qwen3.6-35B-A3B | P2P | 2A1F eager, graph |
+| Qwen3.6-35B-A3B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph TP2; FFN Worker and FFN service |
+| DeepSeek-V4-Flash | P2P | 2A2F eager, graph, each with and without DBO |
+| DeepSeek-V4-Flash | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
+| Gemma 4 26B-A4B | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
 
-GSM8K on 200 questions, native / graph / graph + DBO: 0.345 / 0.360 / 0.335 for
-DeepSeek-V2-Lite and 0.930 / 0.930 / 0.935 for Qwen3-30B-A3B. On 100 questions
-with the chat template, Gemma 4 scores 0.97 native, eager and graph. The other
-cases used 7 to 128 questions and show that the path works, not its accuracy.
+These cases used 7 to 128 GSM8K questions and show that the path works, not its
+accuracy. Accuracy was measured separately:
+
+| Model | Questions | Native, one GPU | AFD graph | AFD graph + DBO |
+| --- | --- | --- | --- | --- |
+| DeepSeek-V2-Lite, P2P 2A1F | 1319 | 0.369 | 0.378 | 0.372 |
+| Qwen3-30B-A3B, P2P 2A1F | 1319 | 0.917 | 0.917 | 0.922 |
+| Gemma 4, M2N 2A2F, chat template | 100 | 0.97 | 0.97 | Not run |
+
+For the 1319-question runs, native and AFD both serve 8 sequences per rank with
+decode-only graphs.
 
 `transport: nixl_afd` and the model families not listed here have not run on
 0.36. The Ascend paths are not ported to it.
