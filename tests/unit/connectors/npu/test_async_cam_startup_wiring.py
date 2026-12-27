@@ -91,10 +91,8 @@ def test_async_startup_requires_dynamic_quantization_for_v4(
             fail_if_unsupported_npu_afd_features(config)
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v2", "deepseek_v3"])
-def test_sync_camp2p_does_not_require_layered_async_weights(
-    modules, monkeypatch, model_type
-):
+@pytest.fixture
+def camp2p_config_parser(modules, monkeypatch):
     class CAMP2PExtraInfo:
         def validate_supported(self):
             pass
@@ -107,6 +105,12 @@ def test_sync_camp2p_does_not_require_layered_async_weights(
     )
     monkeypatch.setitem(sys.modules, connector.__name__, connector)
     monkeypatch.setitem(sys.modules, factory.__name__, factory)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v2", "deepseek_v3"])
+def test_sync_camp2p_does_not_require_layered_async_weights(
+    camp2p_config_parser, model_type
+):
     config = npu_vllm_config(connector="CAMP2pAFDConnector", use_mla=True)
     config.model_config.hf_text_config.model_type = model_type
 
@@ -618,11 +622,14 @@ def npu_worker(request, ffn_owners, monkeypatch):
     _, _, ffn_module = ffn_owners
     role = request.param
     events = []
+
+    def create_runner(config, device):
+        events.append("runner")
+        return SimpleNamespace(pool=worker.pool)
+
     if role == "attention":
         runner_module = ModuleType("afd_plugin.v1.worker.npu.attention_model_runner_v2")
-        runner_module.__dict__["AFDNPUAttentionModelRunnerV2"] = lambda *args: (
-            events.append("runner")
-        )
+        runner_module.__dict__["AFDNPUAttentionModelRunnerV2"] = create_runner
         monkeypatch.setitem(sys.modules, runner_module.__name__, runner_module)
         module = load_host_module(
             monkeypatch, "afd_plugin.v1.worker.npu.attention_worker"
@@ -631,9 +638,7 @@ def npu_worker(request, ffn_owners, monkeypatch):
     else:
         module = ffn_module
         worker_class = module.AFDNPUFFNWorker
-        monkeypatch.setattr(
-            module, "create_npu_ffn_model_runner", lambda *args: events.append("runner")
-        )
+        monkeypatch.setattr(module, "create_npu_ffn_model_runner", create_runner)
         module.get_ascend_device_type.return_value = module.AscendDeviceType.A3
     config = npu_vllm_config(
         role=role,
@@ -659,9 +664,34 @@ def npu_worker(request, ffn_owners, monkeypatch):
     worker = worker_class.__new__(worker_class)
     worker.vllm_config = config
     worker.model_config = config.model_config
+    compilation = SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
     harness = SimpleNamespace(
-        worker=worker, module=module, events=events, fail_ops=False
+        worker=worker,
+        module=module,
+        events=events,
+        fail_ops=False,
+        compilation=compilation,
     )
+    ascend_config = sys.modules["vllm_ascend.ascend_config"].get_ascend_config()
+    ascend_config.ascend_compilation_config = compilation
+    kernel = sys.modules["vllm_ascend.compilation.static_kernel"]
+    kernel.initialize_static_kernel_runtime.side_effect = lambda config, *, capture: (
+        events.append("capture" if capture else "compile")
+    )
+    worker._release_static_kernel_runtime = lambda: events.append("release")
+
+    def init_workspace(device, num_ubatches, num_lanes=1, alloc_context=nullcontext):
+        events.append("workspace")
+
+        def scratch_pool():
+            with alloc_context():
+                return worker.pool
+
+        harness.workspaces = {
+            (stage, lane): scratch_pool
+            for stage in range(num_ubatches)
+            for lane in range(num_lanes)
+        }
 
     def initialize_device():
         events.append("device")
@@ -674,9 +704,7 @@ def npu_worker(request, ffn_owners, monkeypatch):
 
     worker._init_device = initialize_device
     monkeypatch.setattr(module, "ensure_afd_async_ops_available", load_ops)
-    monkeypatch.setattr(
-        module, "init_workspace_manager", lambda *args: events.append("workspace")
-    )
+    monkeypatch.setattr(module, "init_workspace_manager", init_workspace)
     return harness
 
 
@@ -718,6 +746,72 @@ def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     parallel = worker.vllm_config.parallel_config
     assert parallel.enable_dbo == (worker.afd_expected_role == "attention")
     assert parallel.all2all_backend == "flashinfer_all2allv"
+
+
+def test_worker_separates_runner_storage_and_late_workspace_growth(npu_worker):
+    worker = npu_worker.worker
+    worker.init_device()
+    assert worker.model_runner.pool == "runtime"
+    assert worker.pool == "default"
+    stages = 2 if worker.afd_expected_role == "attention" else 1
+    assert [grow() for grow in npu_worker.workspaces.values()] == ["workspace"] * stages
+    assert worker.pool == "default"
+
+
+def test_dspark_keeps_a_separate_workspace_only_on_attention(npu_worker):
+    worker = npu_worker.worker
+    config = npu_dspark_config(role=worker.afd_expected_role)
+    config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+    config.parallel_config.worker_cls = worker.vllm_config.parallel_config.worker_cls
+    config.parallel_config.all2all_backend = "native-default"
+    config.speculative_config.uses_separate_workspace_lane = True
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.init_device()
+
+    assert npu_worker.workspaces[0, 0]() == "workspace"
+    if worker.afd_expected_role == "attention":
+        assert npu_worker.workspaces[0, 1]() == "workspace"
+    else:
+        assert (0, 1) not in npu_worker.workspaces
+
+
+def test_sync_workers_retain_explicit_ubatches_without_dbo(
+    npu_worker, camp2p_config_parser
+):
+    worker = npu_worker.worker
+    worker.vllm_config = npu_vllm_config(
+        role=worker.afd_expected_role,
+        worker_cls=worker.vllm_config.parallel_config.worker_cls,
+        all2all_backend="native-default",
+        data_parallel_size=2,
+        use_ubatching=True,
+        ubatch_size=2,
+        num_ubatches=2,
+    )
+    worker.model_config = worker.vllm_config.model_config
+    worker.init_device()
+    assert not worker.vllm_config.parallel_config.enable_dbo
+    assert [grow() for grow in npu_worker.workspaces.values()] == [
+        "workspace",
+        "workspace",
+    ]
+
+
+@pytest.mark.parametrize("npugraph_ex", [False, True])
+def test_only_attention_owns_static_kernel_capture_outside_npugraph_ex(
+    npu_worker, npugraph_ex
+):
+    worker = npu_worker.worker
+    npu_worker.compilation.enable_static_kernel = True
+    npu_worker.compilation.enable_npugraph_ex = npugraph_ex
+    worker.init_device()
+    expected = ["ops", "device", "workspace", "runner"]
+    if worker.afd_expected_role == "attention":
+        worker.shutdown()
+        if not npugraph_ex:
+            expected.extend(["capture", "release"])
+    assert npu_worker.events == expected
 
 
 @pytest.mark.parametrize("npu_worker", ["attention"], indirect=True)

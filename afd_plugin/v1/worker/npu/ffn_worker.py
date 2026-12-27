@@ -23,7 +23,6 @@ from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.utils import (
     AscendDeviceType,
     get_ascend_device_type,
-    register_ascend_fla_customop,
 )
 from vllm_ascend.worker.worker import NPUWorker
 
@@ -117,14 +116,23 @@ class AFDNPUFFNWorker(NPUWorker):
             if get_ascend_device_type() != AscendDeviceType.A3:
                 raise ValueError("layered GMM requires Ascend 910C/A3")
             ensure_afd_async_ops_available()
-        self.device = self._init_device()
-        # FLA registration needs the selected device, before Runner construction.
-        register_ascend_fla_customop()
+        super().init_device()
+
+    # vLLM 770a0d5e Worker._init_workspace_and_model_runner only counts DBO.
+    # Keep one FFN lane per AFD stage. Draft and target experts share the
+    # connector-driven executor. Only Attention owns static graph kernels.
+    def _init_workspace_and_model_runner(self) -> None:
+        # ### PATCH START: connector-driven FFN workspaces and runner
         init_workspace_manager(
             self.device,
             npu_afd_num_ubatches(self.vllm_config),
+            alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
         )
-        self.model_runner = create_npu_ffn_model_runner(self.vllm_config, self.device)
+        with self._maybe_get_memory_pool_context(tag="runtime"):
+            self.model_runner = create_npu_ffn_model_runner(
+                self.vllm_config, self.device
+            )
+        # ### PATCH END: connector-driven FFN workspaces and runner
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
