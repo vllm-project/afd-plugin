@@ -51,6 +51,12 @@ def _install_fake_vllm_config(monkeypatch):
             if self.parallel_config.worker_cls == "auto":
                 self.parallel_config.worker_cls = self.platform_worker_cls
             self.post_init_backend = self.parallel_config.all2all_backend
+            self._sync_draft_all2all_backend()
+
+        def _sync_draft_all2all_backend(self):
+            draft = getattr(self, "draft_parallel_config", None)
+            if draft is not None:
+                draft.all2all_backend = self.parallel_config.all2all_backend
 
     class EngineArgs:
         enable_dbo: bool
@@ -72,6 +78,9 @@ def _install_fake_vllm_config(monkeypatch):
                 }, "native all2all backend assertion"
             cfg = VllmConfig()
             cfg.additional_config = self.additional_config
+            cfg.draft_parallel_config = SimpleNamespace(
+                all2all_backend=self.all2all_backend
+            )
             cfg.parallel_config = SimpleNamespace(
                 use_ubatching=self.enable_dbo or self.ubatch_size > 1,
                 all2all_backend=self.all2all_backend,
@@ -442,6 +451,24 @@ def test_afd_resolves_the_auto_all2all_backend(
     config = arg_utils_module.EngineArgs.create_engine_config(args)
 
     assert config.parallel_config.all2all_backend == backend
+
+
+@pytest.mark.parametrize("revalidate", [False, True])
+def test_moe_draft_keeps_the_afd_backend_with_dbo(monkeypatch, revalidate):
+    """A draft that shares the EP communicator never keeps the temporary backend.
+
+    Why: vLLM copies the target's backend to the draft during validation, while
+    AFD presents DeepEP there.
+    """
+    arg_utils_module, _ = _install_fake_vllm_config(monkeypatch)
+    _load_patch_module()
+
+    config = arg_utils_module.EngineArgs.create_engine_config(_engine_args(active=True))
+    if revalidate:
+        config.__post_init__()
+
+    assert config.post_init_backend == "deepep_low_latency"
+    assert config.draft_parallel_config.all2all_backend == "allgather_reducescatter"
 
 
 def _npu_case(case_id, *, worker, keeps_dbo, dbo=True, revalidate=False, **kwargs):

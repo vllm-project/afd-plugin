@@ -33,8 +33,9 @@ Future plan:
 from __future__ import annotations
 
 import sys
+import threading
 from collections.abc import Callable, Generator, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -102,7 +103,8 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
 # Patch reason: vLLM enables MoE DP wave coordination when launching DP cores,
 # while AFD async-DP only needs coordinator stats.
 # Patch functionality: for AFD async Attention configs, the native function
-# starts its DP coordinator with wave coordination disabled.
+# starts its DP coordinator with wave coordination disabled. The override ends
+# when native startup returns and ignores the coordinators of other launches.
 # Expansion exception: only that argument differs, so the native launch flow is
 # delegated to, not copied.
 # Removal plan: remove when vLLM makes wave coordination configurable.
@@ -116,29 +118,40 @@ def launch_core_engines(
 ) -> Generator[CoreEngineLaunch]:
     """Launch engine and DP coordinator processes as needed."""
     # ### PATCH START: AFD async-DP coordinator wave mode
-    coordinator: AbstractContextManager[None] = nullcontext()
-    if _is_afd_async_attention_config(vllm_config):
-        native_coordinator = engine_utils_module.DPCoordinator
-
-        def without_waves(*args: Any, **kwargs: Any) -> DPCoordinator:
-            kwargs["enable_wave_coordination"] = False
-            return native_coordinator(*args, **kwargs)
-
-        coordinator = _scoped_attribute(
-            engine_utils_module, "DPCoordinator", without_waves
-        )
-    with (
-        coordinator,
-        _native_launch_core_engines(
-            vllm_config, executor_class, collect_stats, addresses
-        ) as launch,
-    ):
+    native_launch = _native_launch_core_engines(
+        vllm_config, executor_class, collect_stats, addresses
+    )
+    with ExitStack() as stack:
+        if _is_afd_async_attention_config(vllm_config):
+            with _without_waves(vllm_config):
+                launch = stack.enter_context(native_launch)
+        else:
+            launch = stack.enter_context(native_launch)
         yield launch
     # ### PATCH END: AFD async-DP coordinator wave mode
 
 
 run_engine_core._afd_native = _native_run_engine_core
 launch_core_engines._afd_native = _native_launch_core_engines
+
+
+_coordinator_override_lock = threading.Lock()
+
+
+@contextmanager
+def _without_waves(vllm_config: VllmConfig) -> Iterator[None]:
+    """Start this config's DP coordinator without wave coordination."""
+    # Overlapping AFD launches would restore each other's override.
+    with _coordinator_override_lock:
+        native_coordinator = engine_utils_module.DPCoordinator
+
+        def start(parallel_config: Any, *args: Any, **kwargs: Any) -> DPCoordinator:
+            if parallel_config is vllm_config.parallel_config:
+                kwargs["enable_wave_coordination"] = False
+            return native_coordinator(parallel_config, *args, **kwargs)
+
+        with _scoped_attribute(engine_utils_module, "DPCoordinator", start):
+            yield
 
 
 @contextmanager

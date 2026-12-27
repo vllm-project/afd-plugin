@@ -46,7 +46,8 @@ _original_vllm_config_post_init: Callable[..., Any] | None = None
 # Patch reason: vLLM validates native ubatching against DeepEP backends and
 # selects a generic worker before AFD can bind its NPU child lifecycle.
 # Patch functionality: install the Ascend config shim before validation, use a
-# temporary backend only for AFD GPU validation, resolve the "auto" all2all
+# temporary backend only for AFD GPU validation (restoring it on the target and
+# an expert-parallel draft), resolve the "auto" all2all
 # backend to the one AFD runs with, select the role worker when
 # worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
 # EngineCore hooks after the full config exists.
@@ -96,6 +97,8 @@ def create_engine_config(
         finally:
             self.all2all_backend = original_backend
         config.parallel_config.all2all_backend = original_backend
+        # An expert-parallel draft copied the temporary backend.
+        config._sync_draft_all2all_backend()
         # ### PATCH END: AFD ubatching all2all backend validation
 
     # ### PATCH START: AFD post-config setup
@@ -128,7 +131,8 @@ def create_engine_config(
 # Patch reason: EngineCore handshakes explicitly rerun VllmConfig.__post_init__
 # after the config's actual AFD all2all backend has been restored.
 # Patch functionality: temporarily presents a validation-safe backend during
-# explicit AFD ubatching revalidation, then restores the actual backend.
+# explicit AFD ubatching revalidation, then restores the actual backend on the
+# target and an expert-parallel draft.
 # NPU platform normalization sees the real backend, including cached Ascend
 # config revalidation, so SP graph filtering cannot observe temporary DeepEP.
 # Install Ascend patches before fresh child-process validation, even in eager mode.
@@ -221,6 +225,7 @@ def _validate_backend(self, is_afd_npu):
         parallel_config.all2all_backend = original_backend
         if is_afd_npu:
             del self._afd_all2all_validation
+    self._sync_draft_all2all_backend()
     # ### PATCH END: AFD repeated ubatching backend validation
     return result
 

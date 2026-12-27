@@ -313,6 +313,63 @@ def test_launch_selects_wave_coordination_and_restores_the_coordinator(
     assert sys.modules["vllm.v1.engine.utils"].DPCoordinator is type(launch.coordinator)
 
 
+def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
+    """Only the AFD launch loses waves, during its startup and afterwards.
+
+    Why: the coordinator class is replaced module-wide, so another engine that
+    starts in the same process would otherwise get the AFD setting.
+    """
+    _install_fake_vllm_engine(monkeypatch)
+    utils_module = sys.modules["vllm.v1.engine.utils"]
+    native_launch = utils_module.launch_core_engines
+    native_coordinator = utils_module.DPCoordinator
+    other = _config(async_dp=False)
+    during = []
+
+    @contextmanager
+    def launch_with_an_overlap(config, *args):
+        if config is not other:
+            with native_launch(other, *args) as launch:
+                during.append(launch.coordinator)
+        with native_launch(config, *args) as launch:
+            yield launch
+
+    utils_module.launch_core_engines = launch_with_an_overlap
+    patch = _import_patch_module()
+
+    args = (object, False, SimpleNamespace())
+    with patch.launch_core_engines(_config(), *args) as afd:
+        assert utils_module.DPCoordinator is native_coordinator
+        with patch.launch_core_engines(other, *args) as after:
+            assert after.coordinator.enable_wave_coordination is True
+        assert afd.coordinator.enable_wave_coordination is False
+    assert during[0].enable_wave_coordination is True
+
+
+def test_launch_error_reaches_the_native_launcher(monkeypatch):
+    _install_fake_vllm_engine(monkeypatch)
+    utils_module = sys.modules["vllm.v1.engine.utils"]
+    seen = []
+
+    @contextmanager
+    def native(*_args):
+        try:
+            yield "launch"
+        except RuntimeError as error:
+            seen.append(error)
+            raise
+
+    utils_module.launch_core_engines = native
+    patch = _import_patch_module()
+
+    with (
+        pytest.raises(RuntimeError, match="client failed"),
+        patch.launch_core_engines(_config(), object, False, SimpleNamespace()),
+    ):
+        raise RuntimeError("client failed")
+    assert len(seen) == 1
+
+
 @pytest.mark.parametrize("version", ["0.32.0", "0.29.0"])
 def test_non_target_vllm_release_keeps_native_engine_bindings(monkeypatch, version):
     core_module, utils_module, client_module = _install_fake_vllm_engine(monkeypatch)
