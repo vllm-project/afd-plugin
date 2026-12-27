@@ -35,8 +35,7 @@ from __future__ import annotations
 import sys
 import threading
 from collections.abc import Callable, Generator, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from functools import partial
+from contextlib import ExitStack, contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
@@ -76,7 +75,8 @@ _native_launch_core_engines = _capture_native(
 # Patch reason: vLLM's MoE DP engine process uses DPEngineCoreProc, but AFD
 # async Attention ranks are connector-driven and must not run DP wave logic.
 # Patch functionality: for AFD async Attention configs, the native function
-# builds EngineCoreProc where it names DPEngineCoreProc.
+# builds EngineCoreProc where it names DPEngineCoreProc. Restore the DP class
+# before construction so late Ascend imports can subclass it during handshakes.
 # Expansion exception: only that class choice differs, so the native startup,
 # signal and shutdown flow is delegated to, not copied.
 # Removal plan: remove when vLLM lets a config select the engine class.
@@ -84,14 +84,23 @@ _native_launch_core_engines = _capture_native(
 def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     """Launch EngineCore busy loop in background process."""
     # ### PATCH START: AFD async-DP Attention engine selection
-    engine_class: AbstractContextManager[None] = nullcontext()
-    if _is_afd_async_attention_config(kwargs["vllm_config"]):
-        engine_class = _scoped_attribute(
-            engine_core_module,
-            "DPEngineCoreProc",
-            partial(EngineCoreProc, engine_index=dp_rank),
-        )
-    with engine_class:
+    vllm_config = kwargs["vllm_config"]
+    with ExitStack() as selection:
+        if (
+            _is_afd_async_attention_config(vllm_config)
+            and (vllm_config.parallel_config.data_parallel_size > 1 or dp_rank > 0)
+            and vllm_config.model_config.is_moe
+        ):
+
+            def start_independent_engine(*args, **kwargs) -> EngineCoreProc:
+                selection.close()
+                return EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+
+            selection.enter_context(
+                _scoped_attribute(
+                    engine_core_module, "DPEngineCoreProc", start_independent_engine
+                )
+            )
         _native_run_engine_core(
             *args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs
         )

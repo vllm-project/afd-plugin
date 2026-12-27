@@ -78,7 +78,9 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
         def run_engine_core(*args, dp_rank=0, local_dp_rank=0, **kwargs):
             # As upstream, resolve the engine class when the process starts.
             del local_dp_rank
-            if kwargs["vllm_config"].model_config.is_moe:
+            config = kwargs["vllm_config"]
+            data_parallel = config.parallel_config.data_parallel_size > 1 or dp_rank > 0
+            if data_parallel and config.model_config.is_moe:
                 engine = core_module.DPEngineCoreProc(*args, **kwargs)
             else:
                 engine = core_module.EngineCoreProc(
@@ -189,6 +191,32 @@ def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
     assert engine.shutdown_called is True
 
 
+@pytest.mark.parametrize(
+    "dp_size, dp_rank, is_moe",
+    [(2, 1, True), (1, 0, True), (2, 1, False)],
+)
+def test_async_attention_allows_platform_dp_subclasses_during_init(
+    monkeypatch, dp_size, dp_rank, is_moe
+):
+    _load_patch_module(monkeypatch)
+    core_module = sys.modules["vllm.v1.engine.core"]
+    native_dp = core_module.DPEngineCoreProc
+    native_init = core_module.EngineCoreProc.__init__
+
+    def init_with_platform(self, *args, **kwargs):
+        # Ascend imports the balance scheduler during config revalidation.
+        core_module.BalanceDPEngineCoreProc = types.new_class(
+            "BalanceDPEngineCoreProc", (core_module.DPEngineCoreProc,)
+        )
+        native_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(core_module.EngineCoreProc, "__init__", init_with_platform)
+    config = _config(data_parallel_size=dp_size, is_moe=is_moe)
+    core_module.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=dp_rank)
+
+    assert issubclass(core_module.BalanceDPEngineCoreProc, native_dp)
+
+
 def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -252,7 +280,6 @@ def test_async_dp_engine_class_is_restored_when_the_engine_fails(monkeypatch):
     native_class = core_module.DPEngineCoreProc
 
     def failing_loop(_self):
-        assert core_module.DPEngineCoreProc is not native_class
         raise RuntimeError("engine failed")
 
     monkeypatch.setattr(core_module.EngineCoreProc, "run_busy_loop", failing_loop)
