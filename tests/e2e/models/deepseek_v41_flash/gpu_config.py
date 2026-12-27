@@ -31,9 +31,9 @@ DSV41_GPU_ANSWER_REPETITIONS = 8
 # The AFD eager and graph cases compare every generated token's top candidates
 # with the native control's: the smallest share of the control's candidates a
 # case must list too, and the largest mean logprob gap over the shared ones.
-# Set on H100, on Marlin experts, between correct runs (0.86 to 0.90 shared, 0.37
-# to 0.47 apart) and a run with one MoE layer's routed experts zeroed (0.78 to
-# 0.80, 0.73 to 0.77).
+# Set on H100 between correct runs (0.86 to 0.90 shared; 0.37 to 0.47 apart on
+# Marlin, 0.42 to 0.49 on Humming) and a run on Marlin with one MoE layer's
+# routed experts zeroed (0.78 to 0.80, 0.73 to 0.77).
 DSV41_GPU_TOP_LOGPROBS = 20
 DSV41_GPU_CANDIDATE_OVERLAP = 0.84
 DSV41_GPU_LOGPROB_TOLERANCE = 0.6
