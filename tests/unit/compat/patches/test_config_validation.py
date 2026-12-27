@@ -418,6 +418,32 @@ def test_config_validation_outcome(
     assert args.all2all_backend == "allgather_reducescatter"
 
 
+@pytest.mark.parametrize(
+    ("active", "enable_dbo", "backend"),
+    [
+        (True, False, "allgather_reducescatter"),
+        (True, True, "allgather_reducescatter"),
+        (False, False, "auto"),
+    ],
+)
+def test_afd_resolves_the_auto_all2all_backend(
+    monkeypatch, active, enable_dbo, backend
+):
+    """AFD never leaves ``auto`` to vLLM; other deployments still do.
+
+    Why: vLLM resolves ``auto`` to a one-sided backend on B200 and GB200, and
+    workers reject an ``auto`` restored after DBO validation.
+    """
+    arg_utils_module, _ = _install_fake_vllm_config(monkeypatch)
+    _load_patch_module()
+    args = _engine_args(active=active, enable_dbo=enable_dbo)
+    args.all2all_backend = "auto"
+
+    config = arg_utils_module.EngineArgs.create_engine_config(args)
+
+    assert config.parallel_config.all2all_backend == backend
+
+
 def _npu_case(case_id, *, worker, keeps_dbo, dbo=True, revalidate=False, **kwargs):
     kwargs.setdefault("active", True)
     kwargs.update(enable_dbo=dbo, ubatch_size=2 if dbo else 0)

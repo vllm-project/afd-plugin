@@ -36,6 +36,7 @@ _ORIGINAL_CREATE_ENGINE_CONFIG_ATTR = "_afd_plugin_original_create_engine_config
 _ORIGINAL_VLLM_CONFIG_POST_INIT_ATTR = "_afd_plugin_original_vllm_config_post_init"
 _AFD_TEMP_BACKEND = "deepep_low_latency"
 _AFD_DBO_SCHEDULE = "dispatch-combine-overlap"
+_AFD_ALL2ALL_BACKEND = "allgather_reducescatter"
 _original_create_engine_config: Callable[..., Any] | None = None
 _original_vllm_config_post_init: Callable[..., Any] | None = None
 
@@ -45,7 +46,8 @@ _original_vllm_config_post_init: Callable[..., Any] | None = None
 # Patch reason: vLLM validates native ubatching against DeepEP backends and
 # selects a generic worker before AFD can bind its NPU child lifecycle.
 # Patch functionality: install the Ascend config shim before validation, use a
-# temporary backend only for AFD GPU validation, select the role worker when
+# temporary backend only for AFD GPU validation, resolve the "auto" all2all
+# backend to the one AFD runs with, select the role worker when
 # worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
 # EngineCore hooks after the full config exists.
 # Removal plan: remove when vLLM supports connector-owned ubatching and
@@ -64,11 +66,12 @@ def create_engine_config(
     # ### PATCH START: AFD config preflight
     worker_cls_was_auto = _uses_auto_worker_value(self.worker_cls)
     is_afd_npu = _apply_afd_npu_config_patches(self)
+    if not is_afd_npu:
+        _select_afd_all2all_backend(self)
+        _select_afd_dbo_schedule(self)
     needs_engine_args_bypass = not is_afd_npu and _should_relax_engine_args_backend(
         self
     )
-    if not is_afd_npu:
-        _select_afd_dbo_schedule(self)
     # ### PATCH END: AFD config preflight
     if not needs_engine_args_bypass:
         config = _original_create_engine_config(
@@ -262,6 +265,22 @@ def _select_afd_worker_for_auto(vllm_config: VllmConfig) -> None:
     )
 
 
+def _select_afd_all2all_backend(engine_args: EngineArgs) -> None:
+    """Resolve ``auto`` to the all2all backend AFD deployments run with.
+
+    vLLM resolves ``auto`` per platform, to a one-sided NVLink backend on B200
+    and GB200. AFD connectors move the MoE rows themselves and leave vLLM's
+    all2all on ``allgather_reducescatter``. Resolving it here also keeps the
+    temporary DBO validation backend from putting ``auto`` back afterwards.
+    """
+    if not _is_target_vllm_compatible():
+        return
+    if parse_optional_afd_config(engine_args.additional_config) is None:
+        return
+    if engine_args.all2all_backend == "auto":
+        engine_args.all2all_backend = _AFD_ALL2ALL_BACKEND
+
+
 def _select_afd_dbo_schedule(engine_args: EngineArgs) -> None:
     """Keep AFD microbatches on the schedule its connectors yield for.
 
@@ -298,6 +317,7 @@ def _should_relax_engine_args_backend(engine_args: EngineArgs) -> bool:
         "deepep_low_latency",
         "deepep_high_throughput",
         "nixl_ep",
+        "mooncake_ep",
     }
 
 
@@ -316,6 +336,7 @@ def _should_relax_vllm_config_backend(vllm_config: VllmConfig) -> bool:
         "deepep_low_latency",
         "deepep_high_throughput",
         "nixl_ep",
+        "mooncake_ep",
     }
 
 
