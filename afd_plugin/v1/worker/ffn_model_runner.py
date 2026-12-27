@@ -19,6 +19,7 @@ from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_utils import DeviceMemoryProfiler
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.workspace import reset_workspace_manager
 
 from afd_plugin.compat.profiler import (
@@ -105,6 +106,8 @@ class GPUFFNModelRunner:
         # nothing for a single pipeline stage, the only layout AFD accepts.
         self.intermediate_tensors: IntermediateTensors | None = None
         self.pp_handler = None
+        # A multiprocess worker polls this between RPCs. FFN moves no KV cache.
+        self.kv_connector = NO_OP_KV_CONNECTOR
 
     @staticmethod
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:

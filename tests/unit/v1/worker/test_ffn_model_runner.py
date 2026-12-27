@@ -163,6 +163,39 @@ def test_ffn_worker_releases_native_resources_while_reporting_loop_failure(
         assert worker.model_runner.model is None
 
 
+def test_native_worker_finds_no_kv_transfer_to_poll_on_an_ffn_runner(monkeypatch):
+    """The native worker's KV transfer polls find nothing to do on FFN.
+
+    Why: vLLM's multiprocess worker asks the runner's KV connector for the next
+    poll before every RPC, so a runner without one kills each FFN rank.
+    """
+    monkeypatch.setattr(ffn_model_runner_module, "_resolve_world_ranks", lambda: (0, 0))
+    monkeypatch.setattr(
+        ffn_model_runner_module, "create_afd_gpu_profiler", lambda _role: None
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module.AFDConnectorFactory,
+        "create_connector",
+        lambda *_args: SimpleNamespace(control_plane=object()),
+    )
+    worker = object.__new__(AFDFFNWorker)
+    worker.model_runner = GPUFFNModelRunner(
+        SimpleNamespace(
+            additional_config={"afd": {"role": "ffn"}},
+            load_config=None,
+            model_config=SimpleNamespace(
+                dtype=torch.bfloat16,
+                hf_text_config=SimpleNamespace(num_hidden_layers=1),
+            ),
+        ),
+        torch.device("cpu"),
+        afd_cudagraph_policy=SimpleNamespace(enable_ffn_graph_cache=False),
+    )
+
+    assert worker.next_kv_transfer_poll_time() is None
+    worker.poll_kv_transfers()
+
+
 def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
     events = []
     worker = object.__new__(AFDFFNWorker)
