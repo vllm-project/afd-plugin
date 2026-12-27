@@ -215,10 +215,18 @@ def test_resolve_enable_dbo_wins_over_ubatch_size():
 
 
 @pytest.mark.parametrize("ubatch_size", [3, 4])
-def test_resolve_unsupported_ubatch_size_raises(ubatch_size):
-    # V4.1 only supports 0/1/2.
-    with pytest.raises(ValueError):
-        resolve_execution_plan(_vllm_config(ubatch_size=ubatch_size))
+def test_resolve_generic_ubatch_size_preserves_width(ubatch_size):
+    # Generic resolver preserves multi-window widths (e.g. CAM V2 DA 3-window).
+    # V4.1 == 2 is enforced strictly inside v41_ubatch_error().
+    plan = resolve_execution_plan(_vllm_config(ubatch_size=ubatch_size))
+    assert plan.batch_partition == BatchPartition.MICROBATCH
+    assert plan.scheduling_policy == SchedulingPolicy.SERIAL
+    assert plan.num_ubatches == ubatch_size
+
+
+def test_resolve_negative_ubatch_size_raises():
+    with pytest.raises(ValueError, match="non-negative"):
+        resolve_execution_plan(_vllm_config(ubatch_size=-1))
 
 
 def test_resolve_enforce_eager_keeps_eager_with_graph_mode():
