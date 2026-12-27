@@ -369,10 +369,12 @@ replay, and it is outside the four-device PR gate and the CI selections.
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
 native MRV2
-eager/graph (DP2/TP1/EP2) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
+eager/graph (DP2/TP2/EP4) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
 role), using at most four devices. Four independent DBO cells pair the same
-native and AFD eager/graph modes. Native DBO requires a compatible upstream
-communication backend; the harness preserves configuration rejection. The native
+native and AFD eager/graph modes. Native DBO runs on the `deepep_low_latency`
+backend, since vLLM rejects its default one. Both native DBO cells are strict
+expected failures on vLLM 0.36, whose V4 compressor rejects the misaligned
+second stage; AFD aligns it. The native
 probe observes request-time microbatch slices and counts only successful
 parent execution with real tokens in both children; AFD probes observe both
 roles. Graph+DBO requires consecutive matching-layout replays.

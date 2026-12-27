@@ -331,7 +331,7 @@ Runs without AFD, kept as references.
 | Qwen3-30B-A3B | DP4 | graph | `baseline-graph` |
 | Qwen3.6-35B-A3B | DP4 | graph | `baseline-graph` |
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
-| DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
+| DeepSeek-V4-Flash | DP2/TP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
 | DeepSeek-V4.1-Flash | DP6 | eager | `baseline-dsv41-flash-eager-dp6` |
 | GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
