@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Per-micro-batch DSA top-k indices for CUDA GLM-5.x DBO on vLLM 0.34.0.
+"""Per-micro-batch DSA top-k indices for CUDA GLM-5.x DBO on vLLM 0.36.0.
 
-Upstream pin: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+Upstream pin: 770a0d5eab903ce8c34f7fd24334cb190dabae94.
 
 GLM-5.x runs its lightning indexer on one decoder layer in four
 (``index_topk_freq``); the following layers reuse that layer's top-k. The
@@ -12,7 +12,7 @@ one ``SparseMLAIndexGroup`` per indexer layer (physical indices, valid counts,
 a side stream and two events). Every DBO micro-batch writes those same rows,
 and the routed-experts connector yields between consecutive decoder layers, so
 the other micro-batch would overwrite the top-k a reusing layer still has to
-read. vLLM 0.34 keeps no per-micro-batch copy, and native DBO has the same gap.
+read. vLLM 0.36 keeps no per-micro-batch copy, and native DBO has the same gap.
 
 ``install_per_ubatch_topk_indices`` gives each micro-batch its own buffer and
 group copies. Each object that holds them (model, DSA attention, indexer,
@@ -27,9 +27,7 @@ per-micro-batch sparse-index state.
 """
 
 from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import replace
-from types import MethodType
 
 import torch
 from torch import nn
@@ -37,11 +35,6 @@ from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroup,
 )
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.dp_utils import DPSyncState
-from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner, UBatchState
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 TOPK_INDICES_ATTRIBUTE = "topk_indices_buffer"
@@ -168,72 +161,4 @@ def install_per_ubatch_topk_indices(model: nn.Module, num_ubatches: int) -> None
             )
 
 
-@contextmanager
-def use_dsa_indexer_sm_budget(ubatch_runner: UBatchRunner) -> Iterator[None]:
-    """Plan the DSA indexer for the micro-batch compute SM budget under DBO.
-
-    The native indexer metadata builder plans its kernels for every physical
-    SM. Under DBO the routed-experts connector's dispatch/combine kernels of
-    the other micro-batch need SMs at the same time, and an indexer planned
-    for the whole GPU can keep them from running: one Attention rank never
-    dispatches and the AFD world deadlocks (observed on GLM-5.3 4A4F DBO).
-    The CUDA DeepSeek-V4 DBO path leases the same budget
-    (``gpu_deepseek_v4_dbo``); upstream fix https://github.com/vllm-project/vllm/pull/60732.
-    """
-    state = vars(ubatch_runner)
-    had_override = "prepare" in state
-    previous_override = state.get("prepare")
-    original_prepare = ubatch_runner.prepare
-
-    # Patch reason: native preparation plans the DSA indexer for every
-    # physical SM while DBO reserves SMs for communication.
-    # Patch functionality: lease the UBatchRunner compute SM budget to the
-    # native indexer builders during preparation and restore it on exit.
-    # Signature: matches UBatchRunner.prepare in
-    # vllm/v1/worker/gpu/ubatch_utils.py at vLLM v0.34.0
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca. Delegation keeps native slicing
-    # and metadata construction. Remove when the pin contains #60732.
-    def prepare(
-        self,
-        input_batch: InputBatch,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        batch_desc: BatchExecutionDescriptor,
-        dp_sync_state: DPSyncState | None = None,
-        for_capture: bool = False,
-    ) -> UBatchState:
-        # ### PATCH START: lease the compute SM budget to the DSA indexer.
-        budgets: list[tuple[DeepseekV32IndexerMetadataBuilder, int]] = []
-        try:
-            for groups in self.attn_groups:
-                for group in groups:
-                    for stage in range(self.num_ubatches):
-                        builder = group.get_metadata_builder(stage)
-                        if isinstance(builder, DeepseekV32IndexerMetadataBuilder):
-                            budgets.append((builder, builder.num_sms))
-                            builder.num_sms = self.sm_control.compute_sms
-            return original_prepare(
-                input_batch,
-                block_tables,
-                slot_mappings,
-                batch_desc,
-                dp_sync_state,
-                for_capture,
-            )
-        finally:
-            # Reverse order also restores correctly if groups share a builder.
-            for builder, num_sms in reversed(budgets):
-                builder.num_sms = num_sms
-        # ### PATCH END: lease the compute SM budget to the DSA indexer.
-
-    ubatch_runner.prepare = MethodType(prepare, ubatch_runner)
-    try:
-        yield
-    finally:
-        if had_override:
-            ubatch_runner.prepare = previous_override
-        else:
-            del ubatch_runner.prepare
-
-
-__all__ = ["install_per_ubatch_topk_indices", "use_dsa_indexer_sm_budget"]
+__all__ = ["install_per_ubatch_topk_indices"]
