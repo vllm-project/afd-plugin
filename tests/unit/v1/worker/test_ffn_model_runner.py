@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -780,6 +780,46 @@ def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
     assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
 
 
+def test_ffn_runner_loads_weights_inside_the_worker_allocation_scope(monkeypatch):
+    """Weights load inside the scope ``Worker.load_model`` passes for them.
+
+    Why: vLLM places and accounts for weights (sleep mode) through that scope;
+    the FFN runner builds no runtime state for the second scope.
+    """
+    runner = _runner_with_connector_and_model(None)
+    runner.load_config = SimpleNamespace()
+    runner.model_config = SimpleNamespace()
+    events = []
+
+    @contextmanager
+    def scope(name):
+        events.append(f"enter {name}")
+        yield
+        events.append(f"exit {name}")
+
+    def load(**_kwargs):
+        events.append("load")
+        return _FakeModel()
+
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "get_model_loader",
+        lambda _config: SimpleNamespace(load_model=load),
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+
+    runner.load_model(
+        weights_allocation_context=scope("weights"),
+        runtime_allocation_context=scope("runtime"),
+    )
+
+    assert events == ["enter weights", "load", "exit weights"]
+
+
 def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
     runner = _runner_with_connector_and_model(_FakeModel())
     runner.prof = _StepProfiler()
@@ -795,8 +835,27 @@ def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
         "reset_workspace_manager",
         lambda: workspace_resets.append(True),
     )
+    model = runner.model
+    unhooked, cublas_clears = [], []
+    monkeypatch.setattr(
+        ffn_model_runner_module, "remove_bytecode_hooks", unhooked.append
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "current_platform",
+        SimpleNamespace(is_cuda=lambda: True),
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module.torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: cublas_clears.append(True),
+        raising=False,
+    )
 
     runner.shutdown()
+
+    assert unhooked == [model]
+    assert cublas_clears == [True]
 
     assert graph.reset_count == 1
     assert runner.vllm_config.compilation_config.static_forward_context == {}
