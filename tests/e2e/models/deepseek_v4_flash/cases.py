@@ -13,6 +13,7 @@ import argparse
 import json
 
 from tests.e2e.case import (
+    AUTOTUNE_CONNECTOR_CONFIG,
     CLEANUP_PROFILE_NPU_ASYNC_CAM_LEGACY,
     CLEANUP_PROFILE_STRICT,
     DEFAULT_SHUTDOWN_TIMEOUT_S,
@@ -171,26 +172,15 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
         served_model_name_prefix="dsv4-flash-gpu",
         deployment=Deployment(
             backend="gpu",
-            attention=Role(
-                attention_ranks,
-                execution=execution,
-                vllm_args=gpu_config.DSV4_GPU_NATIVE_REFERENCE_ARGS
-                if case_id == GPU_NATIVE_REFERENCE_ID
-                else (),
-            ),
-            ffn=None
-            if baseline
-            else Role(
-                ffn_ranks,
-                execution=execution,
-                vllm_args=gpu_config.DSV4_GPU_DEEPEP_M2N_FFN_ARGS if deepep_m2n else (),
-            ),
+            attention=Role(attention_ranks, execution=execution),
+            ffn=None if baseline else Role(ffn_ranks, execution=execution),
             connector=None
             if baseline
             else "DeepEPM2NAFDConnector"
             if deepep_m2n
             else "P2pNcclAFDConnector",
             compute_gate_on_attention=deepep_m2n,
+            connector_extra_config=AUTOTUNE_CONNECTOR_CONFIG if deepep_m2n else (),
             ffn_service=FfnService(gpu_config.DSV4_GPU_FFN_SERVICE_BACKEND)
             if deepep_m2n
             else None,

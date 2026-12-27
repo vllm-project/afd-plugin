@@ -409,8 +409,8 @@ standalone FFN service. Over M2N the FFN receives routes, not token IDs, so
 there is no A/F Hash input to pair. Each concurrent round instead records
 the top candidates' logprobs of every generated token and compares them with
 the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
-runs once before the cells. The control uses the FFN's experts kernel, and
-DP4/EP4 to fit 80 GB devices.
+runs once before the cells. The control and the FFN both run the experts
+kernel vLLM picks for the device; the control uses DP4/EP4 to fit 80 GB devices.
 Both runs pass the exact-answer check, so their tokens align. The phase
 fails when the cell lists too few of the control's candidates, or when the
 mean logprob gap over the candidates both list is too large; both limits are
@@ -420,9 +420,9 @@ model-local. A cell run without a control
 CUDA DeepSeek-V4.1-Flash has its own suite in
 `tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
 DP6/EP6 eager control, AFD 2A4F eager/graph over DeepEP M2N with the FFN on
-the standalone service, and the graph case with DSpark on Attention. Both
-paths run the MXFP4 experts on Marlin, text only and without SWA bounded
-replay. Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
+the standalone service, and the graph case with DSpark on Attention. All run
+the experts kernel vLLM picks, text only and without SWA bounded replay.
+Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
 also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
 pytest entry runs the native control once, and the AFD eager and graph cases
 compare their token logprobs with it, with V4.1's own limits. The DSpark case

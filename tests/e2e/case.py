@@ -40,6 +40,10 @@ NPU_ASYNC_TERMINATION_TIMEOUT_S = 120
 FFN_SERVICE_AFD_TIMEOUT_S = 600
 FFN_SERVICE_RECEIVER_SHUTDOWN_TIMEOUT_S = 10
 FFN_SERVICE_STOP_TIMEOUT_S = 120
+# DeepEP M2N cases that leave the kernels to vLLM: it can tune them during
+# Attention's warm-up, while the FFN's host waits for rows, for longer than the
+# connector's default of 120 s.
+AUTOTUNE_CONNECTOR_CONFIG = (("cpu_timeout_s", 360),)
 
 
 @dataclass(frozen=True)

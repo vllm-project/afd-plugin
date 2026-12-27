@@ -240,9 +240,11 @@ python -m pytest -q -s tests/e2e/models/deepseek_v4_flash/test_gpu.py::test_deep
 
 The DeepEP M2N suite runs the same workload over `DeepEPM2NAFDConnector`
 with the gate on Attention and the FFN on the
-[standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md) with
-`--moe-backend marlin`. It needs four SM90+ GPUs and `afdEP-comm`. The FFN
-receives routes, not token IDs, so these cases have no Hash input check.
+[standalone GPU FFN service](../../docs/gpu/STANDALONE_FFN_SERVICE.md). It
+needs four SM90+ GPUs and `afdEP-comm`. The FFN and the native control run
+the experts kernel vLLM picks for the GPU: Humming on SM90, which needs
+humming-kernels in the image, and TRT-LLM on SM100. The FFN receives routes,
+not token IDs, so these cases have no Hash input check.
 Instead, the entry first runs the native control
 `baseline-dsv4-flash-eager-dp4`, and each case's two concurrent rounds are
 compared with the control's over the top 20 candidates of every generated
@@ -252,8 +254,7 @@ within 1.0; a candidate only one run lists counts against the first limit
 alone. On H100, native and correct AFD runs share 0.86 to 0.90 of the
 candidates at 0.55 to 0.72 apart, and one Hash layer routed with another
 token's routes shares 0.82 at 1.2 apart. The control runs DP4/EP4 to fit 80 GB
-GPUs; the DP2/EP2 baselines hold about 77 GiB of weights per GPU. Like the
-FFN, the control runs `--moe-backend marlin`. To run one
+GPUs; the DP2/EP2 baselines hold about 77 GiB of weights per GPU. To run one
 case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
 output path of a finished control run; without it the case is a debug run.
 
@@ -375,9 +376,9 @@ via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 `tests/e2e/models/deepseek_v41_flash/test_gpu.py` runs DeepSeek-V4.1-Flash
 text-only on six CUDA GPUs (settings in `gpu_config.py`): a native DP6/EP6
 control, then 2A4F over `DeepEPM2NAFDConnector` with the gate on Attention and
-the FFN on the standalone FFN service, all with the MXFP4 experts on Marlin.
-Each case runs two rounds of 10 concurrent arithmetic requests, then GSM8K. As
-in the DSV4 DeepEP M2N suite, the AFD eager and graph cases compare every
+the FFN on the standalone FFN service. Each case runs two rounds of 10
+concurrent arithmetic requests, then GSM8K. As in the DSV4 DeepEP M2N suite,
+vLLM picks the experts kernel, and the AFD eager and graph cases compare every
 generated token's top-20 logprobs with the control's; the DSpark case instead
 requires every Attention engine to keep at least 20% of its GSM8K draft tokens.
 To run one AFD case from the module CLI, set

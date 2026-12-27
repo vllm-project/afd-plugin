@@ -27,8 +27,8 @@ prefill_decode_colocation/
 The DeepEP M2N E2E cases
 (`afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f` in
 [`tests/e2e`](../../../../tests/e2e/README.md#dsv4-flash-cuda-qualification))
-run the same deployment with a smaller budget: 8 sequences, 1024 batched
-tokens and one 8-token graph.
+run the same deployment with a smaller budget (8 sequences, 1024 batched
+tokens and one 8-token graph) and on the experts kernel vLLM's `auto` picks.
 
 ## Notes
 
@@ -39,7 +39,8 @@ tokens and one 8-token graph.
   FFN memory to spare: each FFN GPU has about 75 GiB in use. The FFN count
   must divide the 256 experts.
 - The FFN runs the experts and their SwiGLU clamp on vLLM's Marlin kernel.
-  `--moe-backend auto` picks Humming on Hopper.
+  `FFN_ARGS="--moe-backend auto"` leaves the choice to vLLM: Humming on Hopper,
+  which needs humming-kernels.
 
 ## Limitations
 
