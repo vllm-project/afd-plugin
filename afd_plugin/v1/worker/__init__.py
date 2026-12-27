@@ -8,7 +8,6 @@ _RUNTIME_EXPORTS = {
     "AFDAttentionModelRunnerV2": "afd_plugin.v1.worker.attention_model_runner_v2",
     "AFDAttentionWorker": "afd_plugin.v1.worker.attention_worker",
     "AFDFFNWorker": "afd_plugin.v1.worker.ffn_worker",
-    "GPUFFNModelRunner": "afd_plugin.v1.worker.ffn_model_runner",
     "GPUFFNRoutedExpertsModelRunner": (
         "afd_plugin.v1.worker.ffn_routed_experts_model_runner"
     ),
@@ -29,6 +28,5 @@ __all__ = [
     "AFDAttentionModelRunnerV2",
     "AFDAttentionWorker",
     "AFDFFNWorker",
-    "GPUFFNModelRunner",
     "GPUFFNRoutedExpertsModelRunner",
 ]

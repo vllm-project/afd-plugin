@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""AFD distributed helpers for P2P topology and process-group setup."""
+"""AFD process-group helpers."""
 
 from __future__ import annotations
 

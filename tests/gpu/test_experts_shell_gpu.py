@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Compare ``AFDFFNExpertsModel`` expert views with role-aware FFN CausalLM
-models, bit for bit, when loaded through vLLM's ``DefaultModelLoader``."""
+"""Compare the experts an ``AFDFFNExpertsModel`` loads through vLLM's
+``DefaultModelLoader`` with the checkpoint, bit for bit."""
 
 from __future__ import annotations
 
@@ -54,20 +54,14 @@ from afd_plugin.model_executor.ffn.experts_shell import (  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
     decomposed_routed_experts,
 )
-from afd_plugin.model_executor.models.deepseek_v2 import (  # noqa: E402
-    AFDDeepseekV2ForCausalLM,
-)
 from afd_plugin.model_executor.models.model_utils import (  # noqa: E402
     get_afd_model_config,
-)
-from afd_plugin.model_executor.models.qwen3_moe import (  # noqa: E402
-    AFDQwen3MoeForCausalLM,
 )
 from tests.conftest import REPO_ROOT  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
-# The child process initializes vLLM distributed state and loads both models.
+# The child process initializes vLLM distributed state and loads the shell.
 PARITY_TIMEOUT_S: Final[int] = 600
 PARITY_RANK: Final[int] = 0
 PARITY_VOCAB_SIZE: Final[int] = 128
@@ -80,7 +74,6 @@ PARITY_NUM_EXPERTS: Final[int] = 4
 PARITY_TOP_K: Final[int] = 2
 
 QWEN3_NUM_LAYERS: Final[int] = 2
-QWEN3_HEAD_DIM: Final[int] = PARITY_HIDDEN_SIZE // PARITY_NUM_HEADS
 DEEPSEEK_NUM_LAYERS: Final[int] = 3
 DEEPSEEK_FIRST_K_DENSE: Final[int] = 1
 DEEPSEEK_NUM_SHARED_EXPERTS: Final[int] = 1
@@ -88,10 +81,6 @@ DEEPSEEK_KV_LORA_RANK: Final[int] = 64
 DEEPSEEK_QK_NOPE_HEAD_DIM: Final[int] = 32
 DEEPSEEK_QK_ROPE_HEAD_DIM: Final[int] = 32
 DEEPSEEK_V_HEAD_DIM: Final[int] = 32
-DEEPSEEK_QK_HEAD_DIM: Final[int] = DEEPSEEK_QK_NOPE_HEAD_DIM + DEEPSEEK_QK_ROPE_HEAD_DIM
-DEEPSEEK_KV_PROJ_OUT: Final[int] = PARITY_NUM_HEADS * (
-    DEEPSEEK_QK_NOPE_HEAD_DIM + DEEPSEEK_V_HEAD_DIM
-)
 DEEPSEEK_ROUTED_SCALING_FACTOR: Final[float] = 2.5
 
 # Deterministic BF16/FP32 weight pattern with per-tensor seed offsets so no
@@ -113,30 +102,6 @@ FORBIDDEN_SHELL_TOKENS: Final[tuple[str, ...]] = (
     "self_attn",
 )
 
-_ATTN_PROJECTIONS: Final[dict[str, tuple[tuple[str, tuple[int, ...]], ...]]] = {
-    "qwen3_moe": (
-        ("q_proj", (PARITY_HIDDEN_SIZE, PARITY_HIDDEN_SIZE)),
-        ("k_proj", (PARITY_HIDDEN_SIZE, PARITY_HIDDEN_SIZE)),
-        ("v_proj", (PARITY_HIDDEN_SIZE, PARITY_HIDDEN_SIZE)),
-        ("o_proj", (PARITY_HIDDEN_SIZE, PARITY_HIDDEN_SIZE)),
-        ("q_norm", (QWEN3_HEAD_DIM,)),
-        ("k_norm", (QWEN3_HEAD_DIM,)),
-    ),
-    "deepseek_v2": (
-        ("q_proj", (PARITY_NUM_HEADS * DEEPSEEK_QK_HEAD_DIM, PARITY_HIDDEN_SIZE)),
-        (
-            "kv_a_proj_with_mqa",
-            (
-                DEEPSEEK_KV_LORA_RANK + DEEPSEEK_QK_ROPE_HEAD_DIM,
-                PARITY_HIDDEN_SIZE,
-            ),
-        ),
-        ("kv_a_layernorm", (DEEPSEEK_KV_LORA_RANK,)),
-        ("kv_b_proj", (DEEPSEEK_KV_PROJ_OUT, DEEPSEEK_KV_LORA_RANK)),
-        ("o_proj", (PARITY_HIDDEN_SIZE, PARITY_NUM_HEADS * DEEPSEEK_V_HEAD_DIM)),
-    ),
-}
-
 RoutingParams = dict[str, str | int | bool]
 ParityCase = tuple[str, RoutingParams]
 
@@ -146,7 +111,6 @@ class _ParityCaseSpec:
     family: str
     hf_config: Qwen3MoeConfig | DeepseekV2Config
     expected_shell_cls: str
-    expected_full_cls: str
     moe_layers: tuple[int, ...]
     dense_layers: tuple[int, ...]
     has_correction_bias: bool
@@ -184,15 +148,13 @@ class _ParityCaseSpec:
         ),
     ],
 )
-def test_routed_experts_shell_matches_role_aware_ffn_bitwise(
+def test_routed_experts_shell_matches_checkpoint_bitwise(
     tmp_path: Path,
     family: str,
     routing: RoutingParams,
 ) -> None:
-    """``AFDFFNExpertsModel`` subclasses produce bitwise-identical
-    routed-expert weights to their role-aware FFN CausalLM models when both
-    load through vLLM's ``DefaultModelLoader`` from the same sharded
-    safetensors checkpoint.
+    """``AFDFFNExpertsModel`` subclasses load a sharded checkpoint's routed
+    experts bit for bit, and none of its other weights.
     """
     _run_parity_child(tmp_path, "_run_experts_shell_parity", (family, routing))
 
@@ -284,7 +246,6 @@ def _build_parity_spec(family: str, routing: RoutingParams) -> _ParityCaseSpec:
             family=family,
             hf_config=_build_qwen3_config(),
             expected_shell_cls="AFDQwen3MoeRoutedExperts",
-            expected_full_cls="AFDQwen3MoeForCausalLM",
             moe_layers=tuple(range(QWEN3_NUM_LAYERS)),
             dense_layers=(),
             has_correction_bias=False,
@@ -294,7 +255,6 @@ def _build_parity_spec(family: str, routing: RoutingParams) -> _ParityCaseSpec:
             family=family,
             hf_config=_build_deepseek_v2_config(routing),
             expected_shell_cls="AFDDeepseekV2RoutedExperts",
-            expected_full_cls="AFDDeepseekV2ForCausalLM",
             moe_layers=tuple(range(DEEPSEEK_FIRST_K_DENSE, DEEPSEEK_NUM_LAYERS)),
             dense_layers=tuple(range(DEEPSEEK_FIRST_K_DENSE)),
             has_correction_bias=routing.get("topk_method") == "noaux_tc",
@@ -308,67 +268,22 @@ def _write_synthetic_checkpoint(
 ) -> tuple[Path, Path, dict[int, torch.Tensor], dict[int, torch.Tensor]]:
     """Write a two-shard safetensors checkpoint plus its index file.
 
-    Shard 1 holds all non-routed weights needed by the full role-aware FFN
-    model (embeddings, norms, lm_head, attention, dense MLP, and shared
-    experts). Shard 2 holds only the MoE layers' routed experts and gates.
+    Shard 1 holds placeholders for the weights the shell must skip (embeddings,
+    norms, lm_head, attention, dense MLP, and shared experts). Shard 2 holds
+    only the MoE layers' routed experts and gates.
     """
     spec.hf_config.save_pretrained(str(checkpoint_dir))
-    non_routed: dict[str, torch.Tensor] = {
-        "model.embed_tokens.weight": _pattern_tensor(
-            (PARITY_VOCAB_SIZE, PARITY_HIDDEN_SIZE), seed=1
-        ),
-        "model.norm.weight": _pattern_tensor((PARITY_HIDDEN_SIZE,), seed=2),
-        "lm_head.weight": _pattern_tensor(
-            (PARITY_VOCAB_SIZE, PARITY_HIDDEN_SIZE), seed=3
-        ),
-    }
+    skipped = ["model.embed_tokens", "model.norm", "lm_head"]
+    for layer_idx in (*spec.dense_layers, *spec.moe_layers):
+        prefix = f"model.layers.{layer_idx}"
+        skipped += [f"{prefix}.input_layernorm", f"{prefix}.self_attn.q_proj"]
+        if layer_idx in spec.dense_layers:
+            skipped.append(f"{prefix}.mlp.gate_proj")
+        elif spec.family == "deepseek_v2":
+            skipped.append(f"{prefix}.mlp.shared_experts.gate_proj")
+    non_routed = {f"{name}.weight": torch.zeros(1) for name in skipped}
 
     seed = 10
-    num_layers = int(spec.hf_config.num_hidden_layers)
-    attn_projections = _ATTN_PROJECTIONS[spec.family]
-    for layer_idx in range(num_layers):
-        prefix = f"model.layers.{layer_idx}"
-        non_routed[f"{prefix}.input_layernorm.weight"] = _pattern_tensor(
-            (PARITY_HIDDEN_SIZE,), seed=seed
-        )
-        non_routed[f"{prefix}.post_attention_layernorm.weight"] = _pattern_tensor(
-            (PARITY_HIDDEN_SIZE,), seed=seed + 1
-        )
-        seed += 2
-        for proj_name, shape in attn_projections:
-            non_routed[f"{prefix}.self_attn.{proj_name}.weight"] = _pattern_tensor(
-                shape, seed=seed
-            )
-            seed += 1
-
-    for layer_idx in spec.dense_layers:
-        mlp_prefix = f"model.layers.{layer_idx}.mlp"
-        for proj_name, shape in (
-            ("gate_proj", (PARITY_INTERMEDIATE_SIZE, PARITY_HIDDEN_SIZE)),
-            ("up_proj", (PARITY_INTERMEDIATE_SIZE, PARITY_HIDDEN_SIZE)),
-            ("down_proj", (PARITY_HIDDEN_SIZE, PARITY_INTERMEDIATE_SIZE)),
-        ):
-            non_routed[f"{mlp_prefix}.{proj_name}.weight"] = _pattern_tensor(
-                shape, seed=seed
-            )
-            seed += 1
-
-    if isinstance(spec.hf_config, DeepseekV2Config) and spec.hf_config.n_shared_experts:
-        shared_intermediate = (
-            PARITY_MOE_INTERMEDIATE_SIZE * spec.hf_config.n_shared_experts
-        )
-        for layer_idx in spec.moe_layers:
-            shared_prefix = f"model.layers.{layer_idx}.mlp.shared_experts"
-            for proj_name, shape in (
-                ("gate_proj", (shared_intermediate, PARITY_HIDDEN_SIZE)),
-                ("up_proj", (shared_intermediate, PARITY_HIDDEN_SIZE)),
-                ("down_proj", (PARITY_HIDDEN_SIZE, shared_intermediate)),
-            ):
-                non_routed[f"{shared_prefix}.{proj_name}.weight"] = _pattern_tensor(
-                    shape, seed=seed
-                )
-                seed += 1
-
     routed: dict[str, torch.Tensor] = {}
     expected_w13: dict[int, torch.Tensor] = {}
     expected_w2: dict[int, torch.Tensor] = {}
@@ -451,16 +366,12 @@ def _build_ffn_vllm_config(model_dir: str) -> VllmConfig:
     ).create_engine_config()
 
 
-def _load_ffn_model(
-    model_dir: str,
-    *,
-    routed_experts_connector: bool,
-) -> nn.Module:
+def _load_shell(model_dir: str) -> nn.Module:
     load_vllm_config = _build_ffn_vllm_config(model_dir)
     afd_model_config = get_afd_model_config(
         load_vllm_config.model_config,
         device_type="cuda",
-        routed_experts_connector=routed_experts_connector,
+        routed_experts_connector=True,
     )
     load_vllm_config.model_config = afd_model_config
     loader = DefaultModelLoader(load_vllm_config.load_config)
@@ -476,54 +387,23 @@ def _assert_shell_parity(
     *,
     spec: _ParityCaseSpec,
     shell: nn.Module,
-    full_model: nn.Module,
     expected_w13: dict[int, torch.Tensor],
     expected_w2: dict[int, torch.Tensor],
     shard_paths: list[str],
     routed_shard_path: str,
 ) -> None:
     assert type(shell).__name__ == spec.expected_shell_cls
-    assert type(full_model).__name__ == spec.expected_full_cls
     assert isinstance(shell, AFDFFNExpertsModel)
-    assert isinstance(full_model, (AFDQwen3MoeForCausalLM, AFDDeepseekV2ForCausalLM))
 
     assert shell.get_experts_layer_indices() == spec.moe_layers
-    assert shell.get_experts_layer_indices() == full_model.get_experts_layer_indices()
 
-    for layer_idx in shell.get_experts_layer_indices():
-        shell_routed = shell.get_routed_experts(layer_idx)
-        full_routed = full_model.get_routed_experts(layer_idx)
-        shell_params = {
-            (name, tuple(param.shape), param.dtype)
-            for name, param in shell_routed.named_parameters()
-        }
-        full_params = {
-            (name, tuple(param.shape), param.dtype)
-            for name, param in full_routed.named_parameters()
-        }
-        assert shell_params == full_params
-
-        shell_map = shell_routed.expert_map_manager.expert_map
-        full_map = full_routed.expert_map_manager.expert_map
-        assert (shell_map is None) == (full_map is None)
-        if shell_map is not None:
-            assert torch.equal(shell_map, full_map)
+    for layer_idx in spec.moe_layers:
+        routed = shell.get_routed_experts(layer_idx)
         # BF16 on --moe-backend triton keeps vLLM's FusedMoE [gate; up] layout.
-        shell_w13 = shell_routed.w13_weight.data
-        shell_w2 = shell_routed.w2_weight.data
-        assert torch.equal(shell_w13, full_routed.w13_weight.data)
-        assert torch.equal(shell_w2, full_routed.w2_weight.data)
-
-        # Verify against the written checkpoint directly so a silent no-op load
-        # or [gate; up] swap on both models cannot pass parity.
-        assert torch.equal(shell_w13.cpu(), expected_w13[layer_idx])
-        assert torch.equal(shell_w2.cpu(), expected_w2[layer_idx])
+        assert torch.equal(routed.w13_weight.data.cpu(), expected_w13[layer_idx])
+        assert torch.equal(routed.w2_weight.data.cpu(), expected_w2[layer_idx])
 
     shell_param_names = {name for name, _ in shell.named_parameters()}
-    full_param_names = {name for name, _ in full_model.named_parameters()}
-    assert any("embed_tokens" in name for name in full_param_names)
-    assert any("lm_head" in name for name in full_param_names)
-
     forbidden_tokens = (
         *FORBIDDEN_SHELL_TOKENS,
         *(f"layers.{layer_idx}." for layer_idx in spec.dense_layers),
@@ -543,7 +423,7 @@ def _assert_shell_parity(
 
 
 def _run_experts_shell_parity(model_dir: str, case: ParityCase) -> None:
-    """Child-process body verifying shell vs role-aware FFN expert parity."""
+    """Child-process body verifying shell vs checkpoint expert parity."""
     family, routing = case
     spec = _build_parity_spec(family, routing)
 
@@ -569,12 +449,9 @@ def _run_experts_shell_parity(model_dir: str, case: ParityCase) -> None:
             )
             init_workspace_manager(device)
 
-        full_model = _load_ffn_model(model_dir, routed_experts_connector=False)
-        shell = _load_ffn_model(model_dir, routed_experts_connector=True)
         _assert_shell_parity(
             spec=spec,
-            shell=shell,
-            full_model=full_model,
+            shell=_load_shell(model_dir),
             expected_w13=expected_w13,
             expected_w2=expected_w2,
             shard_paths=[str(shard1_path), str(shard2_path)],

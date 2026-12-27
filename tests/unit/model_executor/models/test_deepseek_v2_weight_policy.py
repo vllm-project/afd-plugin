@@ -43,25 +43,36 @@ WEIGHT_ROLE_GROUPS = (
     (
         FFN_ROLES,
         ATTENTION_ROLES,
-        (("dense-gate-projection", "model.layers.0.mlp.gate_proj.weight"),),
-    ),
-    (FFN_ROLES, BOTH_ROLES, (("moe-gate", "model.layers.3.mlp.gate.weight"),)),
-    (
-        FFN_ROLES,
-        FFN_ROLES,
         (
-            ("moe-expert-projection", "model.layers.3.mlp.experts.0.gate_proj.weight"),
+            ("dense-gate-projection", "model.layers.0.mlp.gate_proj.weight"),
+            ("moe-gate", "model.layers.3.mlp.gate.weight"),
             (
                 "shared-expert-projection",
                 "model.layers.3.mlp.shared_experts.gate_proj.weight",
             ),
         ),
     ),
+    (
+        FFN_ROLES,
+        FFN_ROLES,
+        (("moe-expert-projection", "model.layers.3.mlp.experts.0.gate_proj.weight"),),
+    ),
 )
 WEIGHT_ROLE_CASES = tuple(
     (case_id, checkpoint_name, standard_roles, attention_gate_roles)
     for standard_roles, attention_gate_roles, cases in WEIGHT_ROLE_GROUPS
     for case_id, checkpoint_name in cases
+)
+
+
+NAMES = (
+    "model.embed_tokens.weight",
+    "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.mlp.gate_proj.weight",
+    "model.layers.3.mlp.gate.weight",
+    "model.layers.3.mlp.shared_experts.gate_proj.weight",
+    "model.layers.3.mlp.experts.0.down_proj.weight",
+    "model.layers.3.mlp.experts.0.down_proj.weight_scale_inv",
 )
 
 
@@ -104,29 +115,27 @@ def test_weight_role_policy(
     )
 
 
-@pytest.mark.parametrize("connector", ["P2pNcclAFDConnector", "CAMP2pAFDConnector"])
+@pytest.mark.parametrize(
+    ("role", "compute_gate_on_attention", "expected"),
+    [
+        ("attention", False, NAMES[:2]),
+        ("attention", True, NAMES[:5]),
+        ("ffn", False, (NAMES[0], *NAMES[2:])),
+    ],
+    ids=["gate-on-ffn", "gate-on-attention", "ffn-role"],
+)
 def test_load_weights_passes_one_shot_generator_to_native_loader(
     monkeypatch: pytest.MonkeyPatch,
-    connector: str,
+    role: str,
+    compute_gate_on_attention: bool,
+    expected: tuple[str, ...],
 ) -> None:
-    """Attention forwards only its own weights, once, to the native loader,
-    for the P2P connector as for CAMP2P.
+    """Each role forwards only its own weights, once, to the native loader.
 
-    Why: with P2P on CUDA the Attention MoE is a native runner without expert
-    parameters, so an FFN-owned gate, expert or shared-expert weight that
-    reached the native loader would fail the load. The P2P case fails if P2P
-    is ever classified as a connector whose Attention owns shared experts.
+    Why: the Attention MoE has no expert parameters, so an expert weight that
+    reached the native loader would fail the load.
     """
-    names = [
-        "model.embed_tokens.weight",
-        "model.layers.0.self_attn.q_proj.weight",
-        "model.layers.0.mlp.gate_proj.weight",
-        "model.layers.3.mlp.experts.0.down_proj.weight",
-        "model.layers.3.mlp.experts.0.down_proj.weight_scale_inv",
-        "model.layers.3.mlp.gate.weight",
-        "model.layers.3.mlp.shared_experts.gate_proj.weight",
-    ]
-    weights = _OneShotWeights(names)
+    weights = _OneShotWeights(list(NAMES))
     seen: list[str] = []
     native_result = {"native.loaded_params"}
 
@@ -141,62 +150,16 @@ def test_load_weights_passes_one_shot_generator_to_native_loader(
         fake_native_loader,
     )
     model = object.__new__(AFDDeepseekV2ForCausalLM)
-    object.__setattr__(model, "afd_role", "attention")
+    object.__setattr__(model, "afd_role", role)
     object.__setattr__(
         model,
         "afd_config",
-        SimpleNamespace(compute_gate_on_attention=False, connector=connector),
+        SimpleNamespace(compute_gate_on_attention=compute_gate_on_attention),
     )
     object.__setattr__(model, "config", _config())
 
     result = model.load_weights(weights)
 
     assert result is native_result
-    assert seen == names[:2]
-    assert weights.iterations == 1
-
-
-M2N_CHECKPOINT_NAMES = (
-    "model.layers.0.mlp.gate_proj.weight",
-    "model.layers.3.mlp.gate.weight",
-    "model.layers.3.mlp.shared_experts.gate_proj.weight",
-    "model.layers.3.mlp.experts.0.down_proj.weight",
-)
-
-
-@pytest.mark.parametrize(
-    ("role", "expected"),
-    [
-        ("attention", M2N_CHECKPOINT_NAMES[:3]),
-        ("ffn", M2N_CHECKPOINT_NAMES[1:2] + M2N_CHECKPOINT_NAMES[3:]),
-    ],
-)
-def test_deepep_m2n_loads_shared_experts_on_attention(
-    monkeypatch: pytest.MonkeyPatch, role: str, expected: tuple[str, ...]
-) -> None:
-    """Under DeepEP M2N, Attention loads the dense MLP, the gate and the
-    shared experts; the FFN loads the gate and the routed experts only.
-
-    Why: the DeepEP M2N FFN runs routed experts only, and Attention adds the
-    shared experts' output to the combined routed output.
-    """
-    seen: list[str] = []
-    monkeypatch.setattr(
-        native.DeepseekV2ForCausalLM,
-        "load_weights",
-        lambda self, weights: seen.extend(name for name, _ in weights),
-    )
-    model = object.__new__(AFDDeepseekV2ForCausalLM)
-    object.__setattr__(model, "afd_role", role)
-    object.__setattr__(
-        model,
-        "afd_config",
-        SimpleNamespace(
-            compute_gate_on_attention=True, connector="DeepEPM2NAFDConnector"
-        ),
-    )
-    object.__setattr__(model, "config", _config())
-
-    model.load_weights(_OneShotWeights(list(M2N_CHECKPOINT_NAMES)))
-
     assert tuple(seen) == expected
+    assert weights.iterations == 1

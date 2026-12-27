@@ -213,7 +213,7 @@ def test_non_target_vllm_keeps_native_forward_context_bindings(monkeypatch):
 
     with forward_module.set_forward_context(
         attn_metadata=object(),
-        vllm_config=_config(connector="P2pNcclAFDConnector", async_dp=False),
+        vllm_config=_config(connector="DeepEPM2NAFDConnector", async_dp=False),
         num_tokens=4,
     ):
         assert forward_module.current_forward_context is None

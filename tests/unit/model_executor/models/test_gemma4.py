@@ -373,7 +373,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
     ("setting", "value", "message"),
     [
         ("platform.is_cuda", lambda: False, "CUDA only"),
-        ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
         ("vllm.parallel_config.enable_dbo", True, "DBO"),
@@ -384,7 +383,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
     ],
     ids=[
         "not-cuda",
-        "p2p",
         "dense-checkpoint",
         "attention-tp2",
         "dbo",
@@ -397,8 +395,8 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n, monkeypatch):
 def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
-    """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
-    and Attention TP > 1 would also return wrong outputs without an error."""
+    """Why: these modes are outside the validated scope; Attention TP > 1 would
+    also return wrong outputs without an error."""
     scope = SimpleNamespace(
         platform=SimpleNamespace(is_cuda=lambda: True),
         afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),

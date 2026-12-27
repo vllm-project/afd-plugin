@@ -55,49 +55,6 @@ def receive_control_payload(monkeypatch):
     return run, payload
 
 
-@pytest.mark.parametrize(
-    "sp_size, context_options, expected",
-    [
-        pytest.param(2, {}, [2, 2, 3, 3], id="legacy-one-argument"),
-        pytest.param(
-            2, {"pcp_size": 1, "use_ep": True}, [2, 2, 3, 3], id="gpu-pcp1-ep"
-        ),
-        pytest.param(
-            2, {"pcp_size": 2, "use_ep": False}, [3, 3, 5, 5], id="pcp-without-ep"
-        ),
-        pytest.param(
-            2,
-            {"pcp_size": 2, "use_ep": True},
-            [2, 2, 2, 2, 3, 3, 3, 3],
-            id="pcp-with-ep",
-        ),
-    ],
-)
-def test_sp_local_sizes_preserves_native_token_layout(
-    sp_size, context_options, expected
-):
-    metadata = AFDDPMetadata(torch.tensor([3, 5]))
-
-    with metadata.sp_local_sizes(sp_size, **context_options) as local_sizes:
-        assert local_sizes == expected
-        assert metadata.get_chunk_sizes_across_dp_rank() == expected
-
-    assert metadata.get_chunk_sizes_across_dp_rank() is None
-    assert metadata.num_tokens_across_dp_cpu.tolist() == [3, 5]
-
-
-def test_sp_local_sizes_clears_chunk_sizes_after_forward_failure():
-    metadata = AFDDPMetadata(torch.tensor([3, 5]))
-
-    with (
-        pytest.raises(RuntimeError, match="forward failed"),
-        metadata.sp_local_sizes(2, pcp_size=1, use_ep=True),
-    ):
-        raise RuntimeError("forward failed")
-
-    assert metadata.get_chunk_sizes_across_dp_rank() is None
-
-
 def test_control_payload_receive_keeps_default_codec_contract(receive_control_payload):
     receive, expected = receive_control_payload
 
@@ -206,7 +163,7 @@ def _tolist(value):
     return list(value)
 
 
-def test_p2p_dp_metadata_serialization_uses_json_payload():
+def test_dp_metadata_serialization_uses_json_payload():
     metadata = AFDDPMetadata(num_tokens_across_dp_cpu=[3, 5])
 
     payload = encode_control_payload(
@@ -226,9 +183,6 @@ def test_p2p_dp_metadata_serialization_uses_json_payload():
     assert isinstance(decoded[7], AFDDPMetadata)
     assert _tolist(decoded[7].num_tokens_across_dp_cpu) == [3, 5]
     assert int(decoded[7].max_tokens_across_dp_cpu) == 5
-    with decoded[7].sp_local_sizes(sequence_parallel_size=1):
-        assert decoded[7].get_chunk_sizes_across_dp_rank() == [3, 5]
-    assert _tolist(decoded[7].cu_tokens_across_sp(1)) == [3, 8]
     assert decoded_payload.quant_mode == 4
     assert decoded_payload.is_graph_capturing is True
     assert decoded_payload.is_warmup is False

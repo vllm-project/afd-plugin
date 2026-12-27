@@ -243,7 +243,6 @@ def _check_attention_moe_parity(
             vllm_config=vllm_config,
             prefix="model.layers.1.mlp",
             compute_gate_on_attention=True,
-            sends_routes=True,
         ),
         vllm_config,
     )

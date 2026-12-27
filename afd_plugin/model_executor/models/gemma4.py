@@ -23,7 +23,7 @@ from vllm.model_executor.models import gemma4 as native
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
+from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
@@ -55,17 +55,11 @@ def _is_moe_layer(config: Gemma4TextConfig, _layer_idx: int) -> bool:
 
 def _validate_supported_config(
     vllm_config: VllmConfig,
-    afd_config: AFDConfig,
+    _afd_config: AFDConfig,
 ) -> None:
     """Reject Gemma 4 modes outside the first CUDA contract."""
     if not current_platform.is_cuda():
         raise RuntimeError("AFD Gemma 4 currently supports CUDA only")
-    # The native layer routes on Attention, which a routed-experts connector
-    # serves; the FFN role then runs only the experts.
-    if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
-        raise RuntimeError(
-            f"AFD Gemma 4 requires {' or '.join(DEEPEP_M2N_CONNECTORS)}",
-        )
     if not _is_moe_layer(vllm_config.model_config.hf_text_config, 0):
         raise RuntimeError("AFD Gemma 4 requires a MoE checkpoint (num_experts)")
     parallel_config = vllm_config.parallel_config

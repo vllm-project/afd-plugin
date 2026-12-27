@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -92,33 +92,15 @@ def cudagraph_mode_name(vllm_config: VllmConfig) -> str | None:
 
 def make_ffn_graph_key(
     dp_metadata_list: Mapping[int, object],
-    *,
-    attention_size: int | None = None,
-    ffn_size: int | None = None,
-    fallback: int = 1,
 ) -> tuple[tuple[int, tuple], ...]:
     """Extract the AFD FFN graph hashable key from DP metadata."""
 
     key_parts: list[tuple[int, tuple]] = []
     for stage_idx, metadata in sorted(dp_metadata_list.items()):
-        values_tuple: tuple
         values = getattr(metadata, "num_tokens_across_dp_cpu", None)
-        if values is None:
-            if _use_ffn_aggregated_key(attention_size, ffn_size):
-                values_tuple = tuple(
-                    max(1, int(fallback)) for _ in range(int(cast(int, ffn_size)))
-                )
-            else:
-                values_tuple = (repr(metadata),)
-        else:
-            values_tuple = _metadata_values_tuple(values)
-            if _use_ffn_aggregated_key(attention_size, ffn_size):
-                values_tuple = _aggregate_ffn_values_tuple(
-                    values_tuple,
-                    attention_size=int(cast(int, attention_size)),
-                    ffn_size=int(cast(int, ffn_size)),
-                    fallback=int(fallback),
-                )
+        values_tuple = (
+            (repr(metadata),) if values is None else _metadata_values_tuple(values)
+        )
         key_parts.append((int(stage_idx), values_tuple))
     return tuple(key_parts)
 
@@ -150,43 +132,6 @@ def _metadata_values_tuple(values: Any) -> tuple[int, ...]:
         return tuple(int(value) for value in values)
     except TypeError:
         return (int(values),)
-
-
-def _use_ffn_aggregated_key(
-    attention_size: int | None,
-    ffn_size: int | None,
-) -> bool:
-    return (
-        attention_size is not None
-        and ffn_size is not None
-        and int(attention_size) >= int(ffn_size)
-        and int(attention_size) % int(ffn_size) == 0
-    )
-
-
-def _aggregate_ffn_values_tuple(
-    values: tuple[int, ...],
-    *,
-    attention_size: int,
-    ffn_size: int,
-    fallback: int,
-) -> tuple[int, ...]:
-    # Expand DP-level values to AFD-level when TP > 1.
-    # With TP > 1, attention_size = num_attention_ranks includes TP workers
-    # but values only has dp_size entries (from num_tokens_across_dp_cpu).
-    # Each DP rank's count is replicated tp_size times because all TP workers
-    # within the same DP rank process the same tokens.
-    expanded = values
-    if len(values) < attention_size and attention_size % len(values) == 0:
-        tp_size = attention_size // len(values)
-        expanded = tuple(values[i // tp_size] for i in range(attention_size))
-    if len(expanded) < attention_size:
-        return tuple(max(1, int(fallback)) for _ in range(ffn_size))
-    group_size = attention_size // ffn_size
-    return tuple(
-        max(1, sum(expanded[idx * group_size : (idx + 1) * group_size]))
-        for idx in range(ffn_size)
-    )
 
 
 __all__ = [

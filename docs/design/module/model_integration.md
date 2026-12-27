@@ -137,50 +137,26 @@ SFA/MLA/DSA-specific handling stays explicit inside that worker-side module.
 
 The AFD workers call a small set of hooks on the object returned by
 `ModelRunner.get_model()`. Mixins in `models/model_utils.py` declare that
-contract once. A base pair carries the hooks every adapter serves, and two
-opt-in pairs carry the hooks only some connector paths use:
+contract once:
 
 - `AFDModelHooks` is mixed into the inner model, the class that owns
   `self.layers`. It forwards per-layer hooks to the target decoder layer.
 - `AFDCausalLMHooks` is mixed into the outer class returned by `get_model()`.
   It forwards every hook to `afd_inner_model()` and declares the transport
-  flags the FFN runners read.
-- `AFDRoutedExpertsModelHooks` and `AFDRoutedExpertsCausalLMHooks` add
-  `get_routed_experts` for routed-experts connectors.
-- `AFDRouterLogitsModelHooks` and `AFDRouterLogitsCausalLMHooks` add
-  `compute_experts_output` and `get_experts_routing_spec` for a non-routed
-  connector with `compute_gate_on_attention`, where Attention sends router
-  logits.
+  flags the Ascend FFN runner reads.
 
-The router-logits pair, `input_ids` on CUDA V4 and the gate-on-FFN branches of
-the CUDA adapters served the removed GPU P2P connector. No supported
-configuration reaches them; a follow-up deletes them.
-
-| Hook | Pair | Purpose |
-| --- | --- | --- |
-| `compute_ffn_output(hidden_states, layer_idx, **ffn_inputs)` | Base | Run one layer's FFN stage on the FFN role. `ffn_inputs` carries transport-specific tensors (`input_ids` on CUDA V4, `topk_ids`/`topk_weights` on NPU Attention-side routing, plus `activation_scale` for MXFP8 payloads); the mixin passes them through unchanged and each layer validates its own payload. |
-| `get_experts_layer_indices()` | Base | List the MoE layers. Every inner model overrides it; Gemma 4 keeps vLLM's inner model and overrides it on the CausalLM. |
-| `get_routed_experts(layer_idx)` | Routed experts | Return one layer's vLLM `RoutedExperts` module, read by the routed-experts FFN runner. |
-| `compute_experts_output(hidden_states, layer_idx, router_logits)` | Router logits | Run one layer's routed experts from router logits sent by Attention, called by the GPU FFN runner. |
-| `get_experts_routing_spec(layer_idx)` | Router logits | Return the static router width and dtype the GPU FFN runner uses to size the router-logits receive. Each opting-in model implements it. |
+| Hook | Purpose |
+| --- | --- |
+| `compute_ffn_output(hidden_states, layer_idx, **ffn_inputs)` | Run one layer's FFN stage on the Ascend FFN role. `ffn_inputs` carries transport-specific tensors (`topk_ids`/`topk_weights` on Attention-side routing, plus `activation_scale` for MXFP8 payloads); the mixin passes them through unchanged and each layer validates its own payload. |
+| `get_experts_layer_indices()` | List the MoE layers. Every inner model overrides it; Gemma 4 keeps vLLM's inner model and overrides it on the CausalLM. |
+| `get_routed_experts(layer_idx)` | Return one layer's vLLM `RoutedExperts` module, read by the CUDA FFN runner. Only the models that runner loads define it: the experts-only shells and CUDA DeepSeek V4. |
 
 `AFDCausalLMHooks` also declares `afd_requires_input_ids = False` and
 `afd_requires_attention_routing = False`. A model that needs the transport to
-carry a tensor overrides the flag, and the GPU and NPU FFN runners read it as a
+carry a tensor overrides the flag, and the Ascend FFN runner reads it as a
 plain attribute instead of probing with `getattr`.
 
-| Adapter | Pairs | Why |
-| --- | --- | --- |
-| DeepSeek V2 family | Base, routed experts, router logits | Serves routed-experts connectors; the router-logits pair is unused. |
-| Qwen3 MoE | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
-| Qwen3.5/3.6 | Base | With DeepEP M2N, the FFN role is the experts-only shell, which serves the routed experts itself. |
-| Gemma 4 | Base, on the CausalLM | DeepEP M2N only; Attention keeps vLLM's inner model, and the FFN role is the experts-only shell, which serves the routed experts itself. |
-| CUDA DeepSeek V4 | Base, routed experts | Gate on Attention only with DeepEP M2N. Its MoE sits under `layer.ffn`, so its inner model overrides `get_routed_experts`. |
-| Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
-
-Each adapter keeps only model-specific hooks (`get_experts_layer_indices`, a
-native `get_experts_routing_spec`, a layer-specific `compute_experts_output`,
-or CUDA V4's `get_routed_experts` for `layer.ffn`). NPU DSpark retains its own
+Each adapter keeps only model-specific hooks. NPU DSpark retains its own
 hook implementations and router payload.
 
 ## Implementation evidence
@@ -265,7 +241,7 @@ needed by the split execution.
 | MoE with `compute_gate_on_attention=false` (Ascend) | DeepSeek V2 constructs the native MoE shell without a gate; its experts are a `FusedMoEFactory` runner without expert weights that sends the hidden states. The other models of this family send through `RemoteFFNProxy`. | Native gate and experts are constructed and executed from connector input. |
 | MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, only the routed experts for Qwen3.5/3.6 (`AFDQwen3_5MoeRoutedExperts`), or the full native block of DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
 | Dense MLP, normal mode | Not constructed; output is sent after post-Attention normalization. | Constructed and executed from connector input. |
-| Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed and a dense-layer FFN compute request is rejected. |
+| Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed. |
 | Embedding, final norm, pipeline placeholders | Created according to the pinned pipeline-rank rules. | Same wrapper lifecycle rules; only role-required parameters are loaded. |
 
 CUDA MoE splits at the remote-experts boundary. Attention keeps native
@@ -325,10 +301,9 @@ allocated on the FFN. The FFN runs on the standalone FFN service only: the
 executor, since a torchrun Worker also runs under `external_launcher`; only
 the service tells the preflight it is the service (`ffn_service=True`).
 
-The wrapper requires `DeepEPM2NAFDConnector` with
-`compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
-layer would all-reduce the connector's complete rows TP times), PP and
-sequence-parallel MoE. The GPU worker preflight
+The wrapper requires `compute_gate_on_attention=true` and rejects Attention
+TP > 1 (the native layer would all-reduce the connector's complete rows TP
+times), PP and sequence-parallel MoE. The GPU worker preflight
 (`validate_gpu_model_runner_v2_config`) rejects Attention TP > 1 and the
 FFN Worker before distributed init, so both roles fail together; the models
 repeat these checks at construction. MTP runs natively on the Attention ranks with the
@@ -554,15 +529,14 @@ per-layer exchange.
 
 ### Qwen3 MoE CUDA boundary
 
-`AFDQwen3MoeModel` uses the native `decoder_layer_type` injection hook. The
-Attention role constructs native Qwen Attention and normalization modules, and
-for MoE layers vLLM's own `Qwen3MoeSparseMoeBlock`, built from a config view
-without the shared expert under `use_remote_experts_factory()`, as for
-DeepSeek V4. Attention owns gate/top-k and FFN runs routed experts only; every
-layer must be MoE, without a shared expert. With Attention TP > 1 the block is
-sequence-parallel, as in DeepSeek's M2N row: each TP rank sends its slice of
-the tokens, with the padding rows unrouted, and the TP group then all-gathers
-the output. Native weight loading follows role-based filtering.
+`AFDQwen3MoeModel` runs on Attention only and uses the native
+`decoder_layer_type` injection hook. Its layers are vLLM's own decoder layers,
+built under `use_remote_experts_factory()` as for DeepSeek V4: Attention owns
+gate/top-k and the FFN shell (`AFDQwen3MoeRoutedExperts`) runs the routed
+experts. Every layer must be MoE, without a shared expert. With Attention TP >
+1 the block is sequence-parallel, as in DeepSeek's M2N row: each TP rank sends
+its slice of the tokens, with the padding rows unrouted, and the TP group then
+all-gathers the output. Native weight loading follows role-based filtering.
 
 The adapter is CUDA-only and rejects speculative decoding and LoRA during
 construction. The GPU validator rejects the `use_sequence_parallel_moe` config
@@ -659,7 +633,7 @@ sequenceDiagram
     AttentionLayer->>AttentionLayer: Attention and post-Attention normalization
     opt compute_gate_on_attention
         AttentionLayer->>Gate: Compute routing
-        Gate-->>AttentionLayer: top-k weights/ids and optional router logits
+        Gate-->>AttentionLayer: top-k weights/ids
     end
     AttentionLayer->>Connector: Hidden states, AFDTransferMetadata, routing payload
     Connector->>FFNLayer: compute_ffn_output(layer_idx)

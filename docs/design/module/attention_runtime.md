@@ -280,8 +280,8 @@ without loading FFN expert/MLP components on this role.
 
 The documented `CAMAsyncAFDConnector` configuration uses
 `compute_gate_on_attention=true`. Attention computes MoE routing data and sends
-hidden states together with `topk_weights`, `topk_ids`, and optional
-`router_logits`. Native DBO receive hooks reclaim CAM's single window before a
+hidden states together with `topk_weights` and `topk_ids`.
+Native DBO receive hooks reclaim CAM's single window before a
 peer dispatch and let the resumed owner consume its result. Dense layers remain local to the
 Attention model path.
 

@@ -14,7 +14,6 @@ from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.config.multimodal import MultiModalConfig  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.model_executor.layers import fused_moe  # noqa: E402
-from vllm.model_executor.models import qwen3_5 as native  # noqa: E402
 from vllm.model_executor.models import utils as native_utils  # noqa: E402
 from vllm.model_executor.models.utils import StageMissingLayer  # noqa: E402
 
@@ -33,9 +32,6 @@ QWEN_LAYER_PREFIX = f"model.layers.{QWEN_LAYER_IDX}"
 QWEN_HIDDEN_SIZE = 8
 QWEN_NUM_EXPERTS = 4
 QWEN_SHARED_EXPERT_SIZE = 16
-# ``ProxyConnector.recv_ffn_output`` returns the reference rows times this.
-FFN_OUTPUT_SCALE = 0.25
-P2P_CONNECTOR = "P2pNcclAFDConnector"
 NATIVE_SHARED_EXPERT_MLP = adapter.next_native.Qwen3NextMLP
 
 
@@ -49,8 +45,8 @@ class _StandInLayer(nn.Module):
 
 @pytest.fixture
 def build_attention_qwen_layer(monkeypatch):
-    """Builds a CUDA Attention-role Qwen3.5 decoder layer for a connector and
-    an Attention TP size; DeepEP M2N computes the gate on Attention."""
+    """Builds a CUDA Attention-role Qwen3.5 decoder layer for an Attention TP
+    size."""
     use_cpu_moe_factory(monkeypatch)
     text_config = SimpleNamespace(
         model_type="qwen3_5_moe_text",
@@ -75,17 +71,9 @@ def build_attention_qwen_layer(monkeypatch):
         adapter.native, "Qwen3NextAttention", lambda *_args, **_kwargs: nn.Identity()
     )
 
-    def build(
-        connector: str = DEEPEP_M2N_CONNECTOR,
-        tp_size: int = 1,
-        shared_expert_size: int = QWEN_SHARED_EXPERT_SIZE,
-    ) -> SimpleNamespace:
-        text_config.shared_expert_intermediate_size = shared_expert_size
+    def build(tp_size: int = 1) -> adapter.AFDQwen3_5DecoderLayer:
         config = attention_moe_vllm_config(
-            connector=connector,
-            compute_gate_on_attention=connector == DEEPEP_M2N_CONNECTOR,
-            hf_text_config=text_config,
-            multimodal_config=None,
+            hf_text_config=text_config, multimodal_config=None
         )
         config.parallel_config.tensor_parallel_size = tp_size
         monkeypatch.setattr(
@@ -94,25 +82,23 @@ def build_attention_qwen_layer(monkeypatch):
             lambda: tp_size,
         )
         with set_current_vllm_config(config):
-            layer = adapter.AFDQwen3_5DecoderLayer(
+            return adapter.AFDQwen3_5DecoderLayer(
                 config, layer_type="full_attention", prefix=QWEN_LAYER_PREFIX
             )
-        return SimpleNamespace(layer=layer, config=config)
 
     return build
 
 
-def test_attention_moe_with_routes_owns_gate_and_gated_shared_expert(
+def test_attention_moe_owns_gate_and_gated_shared_expert(
     build_attention_qwen_layer,
 ):
-    """Under DeepEP M2N, Attention owns the native gate and the gated shared
-    expert, at their checkpoint names, and the runner gets that same gate and
-    shared expert.
+    """Attention owns the native gate and the gated shared expert, at their
+    checkpoint names, and the runner gets that same gate and shared expert.
 
     Why: Attention routes with the checkpoint's gate and runs the shared
     expert; the FFN runs only the routed experts.
     """
-    moe = build_attention_qwen_layer(connector=DEEPEP_M2N_CONNECTOR).layer.mlp
+    moe = build_attention_qwen_layer().mlp
 
     assert set(dict(moe.named_parameters())) == {
         "gate.weight",
@@ -124,11 +110,11 @@ def test_attention_moe_with_routes_owns_gate_and_gated_shared_expert(
     assert list(moe.experts.buffers()) == []
 
 
-def test_m2n_attention_rejects_a_shared_expert_fused_into_the_experts(
+def test_attention_rejects_a_shared_expert_fused_into_the_experts(
     monkeypatch, build_attention_qwen_layer
 ):
-    """Under DeepEP M2N, Attention refuses a shared expert that vLLM fuses
-    into the experts kernel.
+    """Attention refuses a shared expert that vLLM fuses into the experts
+    kernel.
 
     Why: the runner runs only the shared expert it is given, so a fused one
     would run nowhere and the layer would lose its output.
@@ -140,25 +126,20 @@ def test_m2n_attention_rejects_a_shared_expert_fused_into_the_experts(
     )
 
     with pytest.raises(RuntimeError, match="fused into the experts kernel"):
-        build_attention_qwen_layer(connector=DEEPEP_M2N_CONNECTOR)
+        build_attention_qwen_layer()
 
 
 @pytest.mark.parametrize(
-    ("connector", "tp_size", "sequence_parallel"),
-    [
-        (DEEPEP_M2N_CONNECTOR, 1, False),
-        (DEEPEP_M2N_CONNECTOR, 2, True),
-    ],
-    ids=["m2n-tp1", "m2n-tp2"],
+    ("tp_size", "sequence_parallel"), [(1, False), (2, True)], ids=["tp1", "tp2"]
 )
-def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
-    build_attention_qwen_layer, connector, tp_size, sequence_parallel
+def test_attention_tp_ranks_send_their_own_slice(
+    build_attention_qwen_layer, tp_size, sequence_parallel
 ):
-    """Only with routes and Attention TP > 1 is the MoE block sequence-parallel.
+    """At Attention TP > 1 the MoE block is sequence-parallel.
 
     Why: TP peers hold the same tokens, so each must send a disjoint slice.
     """
-    layer = build_attention_qwen_layer(connector=connector, tp_size=tp_size).layer
+    layer = build_attention_qwen_layer(tp_size)
 
     assert layer.mlp.is_sequence_parallel is sequence_parallel
 
@@ -183,34 +164,27 @@ def test_attention_moe_restores_vllm_experts_factory(
     Why: models built later in the process need vLLM's experts.
     """
     with outcome:
-        build_attention_qwen_layer(tp_size=tp_size)
+        build_attention_qwen_layer(tp_size)
 
     assert adapter.next_native.FusedMoEFactory is fused_moe.FusedMoEFactory
 
 
-@pytest.fixture
-def build_with_vllm_shared_expert(monkeypatch, build_attention_qwen_layer):
-    """Builds the layer with vLLM's shared-expert MLP, as Attention TP rank 0
-    of 2 constructs it."""
-    monkeypatch.setattr(adapter.next_native, "Qwen3NextMLP", NATIVE_SHARED_EXPERT_MLP)
-    monkeypatch.setattr(
-        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=0)
-    )
-    return build_attention_qwen_layer
-
-
-def test_m2n_attention_tp2_builds_the_shared_expert_whole(
-    build_with_vllm_shared_expert,
+def test_attention_tp2_builds_the_shared_expert_whole(
+    monkeypatch, build_attention_qwen_layer
 ):
-    """Under DeepEP M2N at Attention TP 2, Attention builds the gated shared
-    expert whole, not split across the TP pair.
+    """At Attention TP 2, Attention builds the gated shared expert whole, not
+    split across the TP pair.
 
     Why: each TP rank runs it on its own slice of the tokens, and no TP
     reduction completes a split one.
     """
-    moe = build_with_vllm_shared_expert(
-        connector=DEEPEP_M2N_CONNECTOR, tp_size=2
-    ).layer.mlp
+    monkeypatch.setattr(adapter.next_native, "Qwen3NextMLP", NATIVE_SHARED_EXPERT_MLP)
+    # Attention rank 0 of TP 2, as vLLM's linear layers see it.
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=0)
+    )
+
+    moe = build_attention_qwen_layer(tp_size=2).mlp
 
     assert moe.shared_expert.gate_up_proj.weight.shape == (
         2 * QWEN_SHARED_EXPERT_SIZE,
@@ -249,7 +223,7 @@ def _token_routes(tokens):
 def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
     monkeypatch, build_attention_qwen_layer
 ):
-    """With routes and Attention TP 2, three tokens reach the connector as
+    """At Attention TP 2, three tokens reach the connector as
     rank 0's tokens 1-2 and rank 1's token 3 plus one padding row. Across the
     two ranks each token is sent once with its own routes, and the padding
     row's top-k IDs are all ``UNROUTED_EXPERT_ID``.
@@ -261,9 +235,7 @@ def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
     num_tokens, tp_size = 3, 2
     monkeypatch.setattr(adapter.next_native, "GateLinear", _GateStandIn)
     monkeypatch.setattr(adapter.next_native, "Qwen3NextMLP", _ZeroSharedExpert)
-    moe = build_attention_qwen_layer(
-        connector=DEEPEP_M2N_CONNECTOR, tp_size=tp_size
-    ).layer.mlp
+    moe = build_attention_qwen_layer(tp_size).mlp
     runner = moe.experts
     # Without DP metadata (Attention DP1, as in the TP2 E2E case), routed by
     # token number. The token split stays vLLM's sequence_parallel_chunk.
@@ -319,92 +291,32 @@ def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
     assert padding_rows == 1
 
 
-def test_ffn_compute_ffn_output_calls_native_internal_router():
-    calls = []
-
-    class FakeInternalMoe(native.Qwen3NextSparseMoeBlock):
-        def forward(self, hidden_states):
-            calls.append(hidden_states)
-            return hidden_states + 1
-
-    moe = object.__new__(FakeInternalMoe)
-    nn.Module.__init__(moe)
-    moe.experts = type("Experts", (), {"gate": object()})()
-    layer = object.__new__(adapter.AFDQwen3_5DecoderLayer)
-    nn.Module.__init__(layer)
-    layer.afd_role = "ffn"
-    layer.mlp = moe
-    hidden_states = torch.zeros(2, 4)
-
-    output = layer.compute_ffn_output(hidden_states)
-
-    assert torch.equal(output, hidden_states + 1)
-
-
-def test_ffn_compute_ffn_output_rejects_external_router():
-    moe = object.__new__(native.Qwen3NextSparseMoeBlock)
-    nn.Module.__init__(moe)
-    moe.experts = type("Experts", (), {"gate": None})()
-    layer = object.__new__(adapter.AFDQwen3_5DecoderLayer)
-    nn.Module.__init__(layer)
-    layer.afd_role = "ffn"
-    layer.mlp = moe
-
-    with pytest.raises(RuntimeError, match="must use its local router"):
-        layer.compute_ffn_output(torch.zeros(2, 4))
-
-
 def _bare_module(cls):
     module = object.__new__(cls)
     nn.Module.__init__(module)
     return module
 
 
-def test_conditional_generation_routes_ffn_compute_to_text_model_layer():
-    """The checkpoint wrapper reaches the text model's decoder layer.
+def test_conditional_generation_reports_the_text_models_moe_layers():
+    """The checkpoint wrapper reports the text model's MoE layers.
 
-    Why: the FFN runner calls the hooks on the object ``get_model()`` returns,
-    which is the multimodal wrapper; its ``afd_inner_model`` override must pick
+    Why: the Attention runner asks the object ``get_model()`` returns, which is
+    the multimodal wrapper; its ``afd_inner_model`` override must pick
     ``language_model.model``, not the wrapper or the causal LM.
     """
-
-    class OffsetInternalMoe(native.Qwen3NextSparseMoeBlock):
-        def forward(self, hidden_states):
-            return hidden_states + self.offset
-
-    layers = []
-    for offset in (1.0, 2.0):
-        moe = _bare_module(OffsetInternalMoe)
-        moe.experts = type("Experts", (), {"gate": object()})()
-        moe.offset = offset
-        layer = _bare_module(adapter.AFDQwen3_5DecoderLayer)
-        layer.afd_role = "ffn"
-        layer.mlp = moe
-        layers.append(layer)
     text_model = _bare_module(adapter.AFDQwen3_5Model)
-    text_model.layers = nn.ModuleList(layers)
-    text_model.start_layer, text_model.end_layer = 0, len(layers)
+    text_model.start_layer, text_model.end_layer = 0, 2
     causal_lm = _bare_module(adapter.AFDQwen3_5MoeForCausalLM)
     causal_lm.model = text_model
     wrapper = _bare_module(adapter.AFDQwen3_5MoeForConditionalGeneration)
     wrapper.language_model = causal_lm
-    hidden_states = torch.zeros(2, 4)
 
     assert wrapper.afd_inner_model() is text_model
     assert wrapper.get_experts_layer_indices() == (0, 1)
-    assert torch.equal(wrapper.compute_ffn_output(hidden_states, 1), hidden_states + 2)
-    assert torch.equal(
-        causal_lm.compute_ffn_output(hidden_states, 0), hidden_states + 1
-    )
 
 
-@pytest.mark.parametrize(
-    ("connector", "gate_on_attention"),
-    [(P2P_CONNECTOR, False), (DEEPEP_M2N_CONNECTOR, True)],
-    ids=["p2p", "deepep-m2n"],
-)
 def test_qwen_text_only_uses_upstream_missing_vision_tower_stage(
-    monkeypatch, connector, gate_on_attention
+    monkeypatch,
 ):  # long-test: native multimodal constructor consumes the text-only AFD wrapper
     class FakeCausalLM(nn.Module):
         def __init__(self):
@@ -444,11 +356,7 @@ def test_qwen_text_only_uses_upstream_missing_vision_tower_stage(
     monkeypatch.setattr(
         adapter,
         "parse_optional_afd_config",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            role="attention",
-            connector=connector,
-            compute_gate_on_attention=gate_on_attention,
-        ),
+        lambda *_args, **_kwargs: SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),
     )
     monkeypatch.setattr(adapter.native, "Qwen3_VisionTransformer", FakeVisionTower)
     monkeypatch.setattr(
@@ -485,13 +393,12 @@ def test_qwen_text_only_uses_upstream_missing_vision_tower_stage(
 
 @pytest.fixture
 def conditional_config(monkeypatch):
-    afd = SimpleNamespace(
-        role="attention", connector=P2P_CONNECTOR, compute_gate_on_attention=False
-    )
+    afd = SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR)
     config = SimpleNamespace(
         lora_config=None,
         speculative_config=None,
         model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(shared_expert_intermediate_size=16),
             multimodal_config=SimpleNamespace(language_model_only=True),
         ),
         parallel_config=SimpleNamespace(
@@ -506,24 +413,27 @@ def conditional_config(monkeypatch):
         "Qwen3_VisionTransformer",
         lambda *a, **kw: pytest.fail("visual path was constructed"),
     )
-    return SimpleNamespace(afd=afd, config=config)
+    return config
 
 
 @pytest.mark.parametrize(
     "path,value,message",
     [
-        ("afd.compute_gate_on_attention", True, "compute_gate_on_attention=true with"),
-        ("afd.connector", DEEPEP_M2N_CONNECTOR, "compute_gate_on_attention=true with"),
         (
-            "config.speculative_config",
+            "speculative_config",
             SimpleNamespace(),
             "Qwen3.5/3.6 does not support speculative decoding",
         ),
-        ("config.lora_config", SimpleNamespace(), "Qwen3.5/3.6 does not support LoRA"),
+        ("lora_config", SimpleNamespace(), "Qwen3.5/3.6 does not support LoRA"),
         (
-            "config.model_config.multimodal_config.language_model_only",
+            "model_config.multimodal_config.language_model_only",
             False,
             "pass --language-model-only",
+        ),
+        (
+            "model_config.hf_text_config.shared_expert_intermediate_size",
+            0,
+            "requires a shared expert",
         ),
     ],
 )
@@ -537,19 +447,4 @@ def test_qwen_rejects_unsupported_configuration_before_construction(
     setattr(target, field, value)
 
     with pytest.raises(RuntimeError, match=message):
-        adapter.AFDQwen3_5MoeForConditionalGeneration(
-            vllm_config=conditional_config.config
-        )
-
-
-def test_qwen_m2n_rejects_config_without_shared_expert(conditional_config):
-    conditional_config.afd.connector = DEEPEP_M2N_CONNECTOR
-    conditional_config.afd.compute_gate_on_attention = True
-    conditional_config.config.model_config.hf_text_config = SimpleNamespace(
-        shared_expert_intermediate_size=0
-    )
-
-    with pytest.raises(RuntimeError, match="requires a shared expert"):
-        adapter.AFDQwen3_5MoeForConditionalGeneration(
-            vllm_config=conditional_config.config
-        )
+        adapter.AFDQwen3_5MoeForConditionalGeneration(vllm_config=conditional_config)

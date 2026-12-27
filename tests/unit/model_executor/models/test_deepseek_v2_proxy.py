@@ -87,7 +87,6 @@ def test_ffn_compute_applies_dense_fp16_scaling_once(
     monkeypatch.setattr(adapter.native, "DeepseekV2MLP", FakeDenseMLP)
     layer = object.__new__(adapter.AFDDeepseekV2DecoderLayer)
     nn.Module.__init__(layer)
-    layer.compute_gate_on_attention = False
     layer.routed_scaling_factor = 4.0
     layer.mlp = FakeDenseMLP() if mlp_type == "dense" else FakeMoE()
     hidden_states = torch.full((2, 4), 8.0, dtype=torch.float16)
