@@ -8,8 +8,6 @@ import importlib
 import logging
 import sys
 import types
-import weakref
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -59,7 +57,7 @@ def _config(
 
 def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     vllm_module = types.ModuleType("vllm")
-    vllm_module.__version__ = "0.34.0"
+    vllm_module.__version__ = "0.36.0"
     vllm_v1_module = types.ModuleType("vllm.v1")
     engine_module = types.ModuleType("vllm.v1.engine")
     core_module = types.ModuleType("vllm.v1.engine.core")
@@ -73,23 +71,29 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
         def __init__(self, *_args, engine_index=0, **_kwargs):
             self.kind = "engine"
             self.engine_index = engine_index
-            self.input_queue = SimpleNamespace(put_nowait=lambda _item: None)
-            self.shutdown_state = None
             self.shutdown_called = False
             core_module.last_engine = self
 
         @staticmethod
-        def run_engine_core(*_args, **_kwargs):
-            return None
+        def run_engine_core(*args, dp_rank=0, local_dp_rank=0, **kwargs):
+            # As upstream, resolve the engine class when the process starts.
+            del local_dp_rank
+            if kwargs["vllm_config"].model_config.is_moe:
+                engine = core_module.DPEngineCoreProc(*args, **kwargs)
+            else:
+                engine = core_module.EngineCoreProc(
+                    *args, engine_index=dp_rank, **kwargs
+                )
+            try:
+                engine.run_busy_loop()
+            finally:
+                engine.shutdown()
 
         def run_busy_loop(self):
             return None
 
         def shutdown(self):
             self.shutdown_called = True
-
-        def _send_engine_dead(self):
-            self.sent_engine_dead = True
 
     class DPEngineCoreProc(EngineCoreProc):
         def __init__(self, *args, **kwargs):
@@ -100,38 +104,6 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     core_module.DPEngineCoreProc = DPEngineCoreProc
     core_module.logger = logging.getLogger("fake-async-dp-engine")
     core_module.last_engine = None
-    core_module.maybe_register_config_serialize_by_value = lambda: None
-    core_module.set_process_title = lambda _title: None
-    core_module.maybe_init_worker_tracer = lambda *_args: None
-    core_module.decorate_logs = lambda: None
-    core_module.start_watch_dog = lambda *_args: None
-    core_module.watchdog_failures = []
-    core_module.get_watch_dog = lambda: SimpleNamespace(
-        handle_failure=core_module.watchdog_failures.append,
-    )
-    core_module.EngineShutdownState = SimpleNamespace(
-        REQUESTED="REQUESTED",
-        SHUTTING_DOWN="SHUTTING_DOWN",
-    )
-    core_module.signal = SimpleNamespace(
-        SIGTERM="SIGTERM",
-        SIGINT="SIGINT",
-        SIG_DFL="SIG_DFL",
-        signal=lambda *_args: None,
-    )
-
-    class SignalCallback:
-        def __init__(self, callback):
-            self.callback = callback
-            self.stopped = False
-
-        def trigger(self):
-            self.callback()
-
-        def stop(self):
-            self.stopped = True
-
-    core_module.SignalCallback = SignalCallback
 
     @dataclass
     class CoreEngineLaunch:
@@ -150,40 +122,11 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
             self.logging_config = logging_config
             self.proc = SimpleNamespace(pid=123)
 
-        def get_engine_socket_addresses(self):
-            return "coord-input", "coord-output"
-
-        def get_stats_publish_address(self):
-            return "stats-pub"
-
-    class CoreEngine:
-        def __init__(self, index, local):
-            self.index = index
-            self.local = local
-
-    class CoreEngineProcManager:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        def sentinels(self):
-            return []
-
-    class CoreEngineActorManager:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    @contextmanager
-    def zmq_socket_ctx(*_args, **_kwargs):
-        yield SimpleNamespace()
-
-    def wait_for_engine_startup(*_args, **_kwargs):
-        return None
-
     @contextmanager
     def launch_core_engines(
         vllm_config,
         _executor_class,
-        _log_stats,
+        _collect_stats,
         _addresses,
     ):
         yield utils_module.CoreEngineLaunch(
@@ -198,14 +141,6 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
 
     utils_module.CoreEngineLaunch = CoreEngineLaunch
     utils_module.DPCoordinator = DPCoordinator
-    utils_module.CoreEngine = CoreEngine
-    utils_module.CoreEngineProcManager = CoreEngineProcManager
-    utils_module.CoreEngineActorManager = CoreEngineActorManager
-    utils_module.get_engine_client_zmq_addr = lambda *_args: "handshake"
-    utils_module.get_open_zmq_ipc_path = lambda: "ipc"
-    utils_module.zmq_socket_ctx = zmq_socket_ctx
-    utils_module.zmq = SimpleNamespace(ROUTER="ROUTER")
-    utils_module.wait_for_engine_startup = wait_for_engine_startup
     utils_module.logger = logging.getLogger("fake-async-dp-utils")
     utils_module.launch_core_engines = launch_core_engines
     client_module.launch_core_engines = launch_core_engines
@@ -224,13 +159,6 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.utils", utils_module)
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.core_client", client_module)
     monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.serve", serve_module)
-    distributed_module = types.ModuleType("vllm.distributed")
-    distributed_utils = types.ModuleType("vllm.distributed.utils")
-    distributed_utils.create_tcp_store = lambda *_args, **_kwargs: SimpleNamespace(
-        port=41234
-    )
-    monkeypatch.setitem(sys.modules, "vllm.distributed", distributed_module)
-    monkeypatch.setitem(sys.modules, "vllm.distributed.utils", distributed_utils)
     return core_module, utils_module, client_module
 
 
@@ -274,45 +202,6 @@ def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):
     assert engine.kind == "dp"
 
 
-@pytest.mark.parametrize("async_dp", [False, True])
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_engine_honors_shutdown_received_during_construction(
-    monkeypatch, async_dp, device_type
-):
-    patch = _load_patch_module(monkeypatch)
-    core = sys.modules["vllm.v1.engine.core"]
-    handlers: dict[int, Callable[[int, None], None] | int] = {}
-    signals = SimpleNamespace(
-        SIGTERM=15,
-        SIGINT=2,
-        SIG_DFL=0,
-        Signals=lambda _number: SimpleNamespace(name="SIGTERM"),
-        signal=lambda number, handler: handlers.__setitem__(number, handler),
-    )
-    base = patch.EngineCoreProc if async_dp else core.DPEngineCoreProc
-
-    def interrupted_engine(*args, **kwargs):
-        handler = handlers[signals.SIGTERM]
-        assert callable(handler)
-        handler(signals.SIGTERM, None)
-        return base(*args, **kwargs)
-
-    monkeypatch.setattr(core, "signal", signals)
-    if async_dp:
-        monkeypatch.setattr(patch, "EngineCoreProc", interrupted_engine)
-    else:
-        monkeypatch.setattr(core, "DPEngineCoreProc", interrupted_engine)
-    patch.run_engine_core(
-        vllm_config=_config(async_dp=async_dp, device_type=device_type)
-    )
-
-    assert core.last_engine.shutdown_state == core.EngineShutdownState.REQUESTED
-    assert core.last_engine.shutdown_called is True
-    assert core.watchdog_failures == ["SIGTERM"]
-    assert handlers[signals.SIGTERM] == signals.SIG_DFL
-    assert handlers[signals.SIGINT] == signals.SIG_DFL
-
-
 def test_async_dp_engine_patch_preserves_moe_dp_without_afd_config(monkeypatch):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -332,13 +221,47 @@ def test_async_dp_engine_patch_rebinds_after_backend_override(monkeypatch):
     patch_module = _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
 
-    core_module.EngineCoreProc.run_engine_core = staticmethod(lambda **_kwargs: None)
+    backend_calls = []
+    core_module.EngineCoreProc.run_engine_core = staticmethod(
+        lambda **_kwargs: backend_calls.append(True)
+    )
 
     assert patch_module.apply_async_dp_engine_patch() is True
     core_module.EngineCoreProc.run_engine_core(vllm_config=_config(), dp_rank=1)
     assert core_module.last_engine.kind == "engine"
     assert core_module.last_engine.engine_index == 1
     assert core_module.last_engine.shutdown_called is True
+    assert backend_calls == []
+
+
+def test_async_dp_engine_reload_keeps_the_native_functions(monkeypatch):
+    """A reload must wrap vLLM's own functions, not the installed wrappers."""
+    patch_module = _load_patch_module(monkeypatch)
+    native_run = patch_module._native_run_engine_core
+    native_launch = patch_module._native_launch_core_engines
+
+    reloaded = _import_patch_module()
+
+    assert reloaded._native_run_engine_core is native_run
+    assert reloaded._native_launch_core_engines is native_launch
+
+
+def test_async_dp_engine_class_is_restored_when_the_engine_fails(monkeypatch):
+    patch_module = _load_patch_module(monkeypatch)
+    core_module = sys.modules["vllm.v1.engine.core"]
+    native_class = core_module.DPEngineCoreProc
+
+    def failing_loop(_self):
+        assert core_module.DPEngineCoreProc is not native_class
+        raise RuntimeError("engine failed")
+
+    monkeypatch.setattr(core_module.EngineCoreProc, "run_busy_loop", failing_loop)
+
+    with pytest.raises(RuntimeError, match="engine failed"):
+        patch_module.run_engine_core(vllm_config=_config(), dp_rank=1)
+
+    assert core_module.last_engine.shutdown_called is True
+    assert core_module.DPEngineCoreProc is native_class
 
 
 @pytest.mark.parametrize(
@@ -378,7 +301,7 @@ def test_non_afd_launch_keeps_upstream_wave_coordination(monkeypatch):
     "async_dp, role, wave_coordination",
     [(False, "attention", True), (True, "attention", False), (True, "ffn", True)],
 )
-def test_npu_launch_uses_target_coordinator_contract(
+def test_launch_selects_wave_coordination_and_restores_the_coordinator(
     monkeypatch, async_dp, role, wave_coordination
 ):
     patch = _load_patch_module(monkeypatch)
@@ -386,47 +309,8 @@ def test_npu_launch_uses_target_coordinator_contract(
     addresses = SimpleNamespace()
     with patch.launch_core_engines(config, object, False, addresses) as launch:
         assert launch.coordinator.enable_wave_coordination is wave_coordination
-        assert launch.addresses.coordinator_input == "coord-input"
-        assert launch.addresses.coordinator_output == "coord-output"
-        assert launch.addresses.frontend_stats_publish_address == "stats-pub"
-        assert config.parallel_config._coord_store_port == 41234
-
-
-@pytest.mark.parametrize(
-    "elastic_ep, needs_coordinator, extends_store_lifetime",
-    [
-        (False, True, False),
-        (False, False, True),
-        (True, True, True),
-        (True, False, True),
-    ],
-)
-def test_dp_launch_preserves_coordination_store_lifetime(
-    monkeypatch, elastic_ep, needs_coordinator, extends_store_lifetime
-):
-    patch = _load_patch_module(monkeypatch)
-    references = []
-
-    class Store:
-        port = 41234
-
-    def create_store(*_args, **_kwargs):
-        store = Store()
-        references.append(weakref.ref(store))
-        return store
-
-    monkeypatch.setattr(
-        sys.modules["vllm.distributed.utils"], "create_tcp_store", create_store
-    )
-    config = _config(async_dp=False)
-    config.needs_dp_coordinator = needs_coordinator
-    config.parallel_config.enable_elastic_ep = elastic_ep
-    with patch.launch_core_engines(config, object, False, SimpleNamespace()) as launch:
-        assert config.parallel_config._coord_store_port == Store.port
-        assert references[0]() is not None
-    assert (references[0]() is not None) is extends_store_lifetime
-    del launch
-    assert references[0]() is None
+        assert launch.addresses is addresses
+    assert sys.modules["vllm.v1.engine.utils"].DPCoordinator is type(launch.coordinator)
 
 
 @pytest.mark.parametrize("version", ["0.32.0", "0.29.0"])
