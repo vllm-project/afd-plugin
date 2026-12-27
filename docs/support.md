@@ -110,6 +110,11 @@ Validation records on `vLLM 0.34.0`:
   full-dataset accuracy, numerical equivalence, or performance improvement.
 - DeepSeek-V2-Lite TP2 Graph + DBO and DP2 eager DBO can require force
   killing during shutdown; inference success does not imply graceful exit.
+- On CUDA, a stopping FFN can log `Collective WorkNCCL(... OpType=RECV ...)
+  raised the following async exception: NCCL error: unhandled system error`.
+  This is harmless during FFN shutdown: the FFN aborts its idle control receive,
+  and PyTorch's NCCL watchdog can report that abort as an error. At any other
+  time, treat the message as a real failure.
 - On H20, native V4 DBO controls on vLLM 0.34 failed during warmup due to an
   unaligned positions tensor in the CUDA CuTeDSL compressor; passing native V4
   controls use eager and Graph without DBO.
