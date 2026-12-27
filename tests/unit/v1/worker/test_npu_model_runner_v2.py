@@ -16,6 +16,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
+import vllm.envs as envs  # noqa: E402
 from vllm.config import CUDAGraphMode  # noqa: E402
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination  # noqa: E402
 from vllm.v1.worker.gpu import cudagraph_utils, dp_utils, ubatch_utils  # noqa: E402
@@ -25,6 +26,7 @@ from vllm_ascend.worker.v2.input_batch import (  # noqa: E402
     AscendInputBuffers,
 )
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner  # noqa: E402
+from vllm_ascend.worker.v2.model_states.default import AscendModelState  # noqa: E402
 
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
@@ -108,12 +110,7 @@ def test_shutdown_joins_native_children_and_releases_owned_stage_state(
 
 
 @pytest.mark.parametrize("fail_update", [False, True])
-def test_ubatch_replay_supplies_fresh_stages_and_keeps_native_cleanup(
-    monkeypatch, fail_update
-):
-    from vllm_ascend.attention import mla_v1
-    from vllm_ascend.worker.v2 import aclgraph_utils
-
+def test_ubatch_replay_supplies_fresh_stages_and_keeps_native_cleanup(fail_update):
     runner = object.__new__(npu_ubatch.NPUUBatchRunner)
     runner._prepared_state = SimpleNamespace(
         slices=[SimpleNamespace(num_tokens=4), SimpleNamespace(num_tokens=4)],
@@ -127,7 +124,6 @@ def test_ubatch_replay_supplies_fresh_stages_and_keeps_native_cleanup(
     manager.vllm_config = object()
     manager.update_stream = object()
     manager.model_runner = SimpleNamespace(
-        attn_groups=[[SimpleNamespace(backend=mla_v1.AscendMLABackend)]],
         model_state=SimpleNamespace(
             attn_metadata={"layer": "parent"},
             device_metadata=SimpleNamespace(
@@ -138,9 +134,8 @@ def test_ubatch_replay_supplies_fresh_stages_and_keeps_native_cleanup(
     desc = cudagraph_utils.BatchExecutionDescriptor(
         CUDAGraphMode.FULL, num_tokens=8, num_reqs=8, num_ubatches=2
     )
-    monkeypatch.setattr(aclgraph_utils, "set_current_vllm_config", nullcontext)
-    # This fixture supplies the ordinary MLA backend without a live vLLM config.
-    monkeypatch.setattr(mla_v1, "is_dcp_enabled", lambda: False, raising=False)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
+    manager.recovery_replayed_graphs = None
 
     def replay(descriptor, metadata):
         assert descriptor is desc
@@ -176,7 +171,11 @@ def test_kv_initialization_sizes_each_stage_from_the_native_manager_table(
 
     def init_native(self, *_args):
         self.max_num_reqs = 4
-        self.pcp_manager = SimpleNamespace(max_num_local_reqs=8) if use_pcp else None
+        self.pcp_manager = (
+            SimpleNamespace(input_buffers=SimpleNamespace(max_num_reqs=8))
+            if use_pcp
+            else None
+        )
         self.block_tables = SimpleNamespace(
             block_tables=[SimpleNamespace(gpu=torch.empty(4, 6))],
         )
@@ -193,6 +192,13 @@ def test_kv_initialization_sizes_each_stage_from_the_native_manager_table(
     assert stages[0].kernel_block_table.data_ptr() != (
         stages[1].kernel_block_table.data_ptr()
     )
+
+
+def test_capture_rejects_shared_warmup_before_publishing_afd_control(monkeypatch):
+    runner = _runner()
+    monkeypatch.setattr(envs, "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", True)
+    with pytest.raises(RuntimeError, match="VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME"):
+        runner.capture_model()
 
 
 @pytest.mark.parametrize("profile_only", [False, True])
@@ -556,10 +562,15 @@ def test_full_graph_prepares_metadata_for_padded_tail_stage(
         "vllm_ascend.worker.v2.input_batch.update_cos_sin", lambda _: None
     )
     batch = _ascend_batch(real)
+    batch.is_prefilling_np = np.array([True])
+    batch.prefill_runs_as_decode_np = np.array([True])
+    batch.max_query_len = 8
     slices = ubatch_utils.create_ubatch_slices(batch, 2)
     runner = object.__new__(npu_ubatch.NPUUBatchRunner)
     runner.stage_attn_groups = [object(), object()]
-    runner.model_state = SimpleNamespace(max_model_len=128)
+    runner.model_state = object.__new__(AscendModelState)
+    runner.model_state.model_config = SimpleNamespace(max_model_len=128)
+    runner.model_state.is_runtime_idle_dp_run = True
     runner.parallel_config = object()
     runner.vllm_config = SimpleNamespace(
         additional_config={},
@@ -567,11 +578,9 @@ def test_full_graph_prepares_metadata_for_padded_tail_stage(
     )
     runner._shares_mla_block_tables = True
     runner._stage_rope_buffers = [{}, {}]
-    calls = []
 
     def build(**kwargs):
-        calls.append(kwargs)
-        return {"layer": object()}
+        return {"layer": SimpleNamespace(**kwargs)}
 
     def unexpected_state(*args):
         pytest.fail("FULL must retain the parent's native decode state")
@@ -600,15 +609,20 @@ def test_full_graph_prepares_metadata_for_padded_tail_stage(
                 None,
                 ubatch_idx=stage_index,
             )
-            assert metadata is not None
-    assert [call["num_actual_tokens"] for call in calls] == [
-        min(real, 4),
-        max(0, real - 4),
-    ]
-    assert [call["num_input_tokens"] for call in calls] == [4, 4]
-    assert [call["num_tokens"] for call in calls] == [4, 4]
-    assert all(call["attn_state"] == batch.attn_state for call in calls)
-    assert all(not call["for_cudagraph_capture"] for call in calls)
+            layer = metadata["layer"]
+            assert (
+                layer.num_actual_tokens == (min(real, 4), max(0, real - 4))[stage_index]
+            )
+            assert layer.num_input_tokens == layer.num_tokens == 4
+            assert layer.attn_state == batch.attn_state
+            assert not layer.for_cudagraph_capture
+            extra = layer.model_specific_attn_metadata.get_extra_attn_kwargs(
+                SimpleNamespace(supports_idle_dp_metadata=True), layer.num_reqs
+            )
+            assert extra["is_runtime_idle_dp"] is True
+            assert layer.max_query_len == 8
+            assert layer.is_prefilling.tolist() == [False]
+    assert batch.is_prefilling_np.tolist() == [True]
 
 
 def test_stage_prepare_uses_independent_builders_and_detaches_cache(
@@ -620,7 +634,8 @@ def test_stage_prepare_uses_independent_builders_and_detaches_cache(
     batch = _ascend_batch()
     runner = object.__new__(npu_ubatch.NPUUBatchRunner)
     runner.stage_attn_groups = [object(), object()]
-    runner.model_state = SimpleNamespace(max_model_len=128)
+    runner.model_state = object.__new__(AscendModelState)
+    runner.model_state.model_config = SimpleNamespace(max_model_len=128)
     runner.parallel_config = object()
     runner.vllm_config = SimpleNamespace(additional_config={})
     runner._shares_mla_block_tables = False
@@ -673,7 +688,7 @@ def test_stage_prepare_uses_independent_builders_and_detaches_cache(
             None,
             ubatch_idx=1,
         )
-        is None
+        == {}
     )
 
 
@@ -685,7 +700,7 @@ def test_native_child_contexts_preserve_dp_and_own_ascend_kwargs(monkeypatch):
     contexts = [
         SimpleNamespace(attn_metadata={"stage": i}, dp_metadata=dp[i]) for i in range(2)
     ]
-    contexts[1].attn_metadata = None
+    contexts[1].attn_metadata = {}
     monkeypatch.setattr(
         ubatch_utils.UBatchRunner, "_make_forward_contexts", lambda *args: contexts
     )
@@ -725,6 +740,7 @@ def test_async_dbo_dispatch_preserves_thresholds_and_falls_back_locally(
     parallel = SimpleNamespace(
         use_ubatching=True,
         enable_dbo=True,
+        dbo_schedule="dispatch-combine-overlap",
         enable_fault_tolerance=False,
         num_ubatches=2,
         dbo_decode_token_threshold=threshold,
@@ -875,7 +891,7 @@ def test_async_native_context_creation_without_sp(monkeypatch, dp_size):
     )
     native_metadata = ubatch_utils.DPMetadata
     contexts = runner._make_forward_contexts(
-        [SimpleNamespace(num_tokens=3)] * 2, [None, None], [{}, {}], [None, None]
+        [SimpleNamespace(num_tokens=3)] * 2, [{}, {}], [{}, {}], [None, None]
     )
     assert all(ctx.dp_metadata is None for ctx in contexts)
     assert [ctx.additional_kwargs["ubatch_idx"] for ctx in contexts] == [0, 1]

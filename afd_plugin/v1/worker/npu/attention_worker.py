@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.utils import register_ascend_fla_customop
 from vllm_ascend.worker.worker import NPUWorker
@@ -74,9 +75,12 @@ class AFDNPUAttentionWorker(NPUWorker):
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.
         register_ascend_fla_customop()
+        # Match vLLM's target/draft workspace isolation while keeping one
+        # workspace per AFD stage even for explicit ubatch_size.
         init_workspace_manager(
             self.device,
             npu_afd_num_ubatches(self.vllm_config),
+            _num_workspace_lanes(self.vllm_config),
         )
         self.model_runner = AFDNPUAttentionModelRunnerV2(
             self.vllm_config,
