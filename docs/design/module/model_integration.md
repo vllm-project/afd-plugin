@@ -205,7 +205,7 @@ hook implementations and router payload.
 | Ascend stage metadata and RoPE ownership | [`worker/npu/attention_metadata.py`](../../../afd_plugin/v1/worker/npu/attention_metadata.py) | [`test_attention_metadata.py`](../../../tests/unit/v1/worker/npu/test_attention_metadata.py) |
 | Ascend external-routing MoE execution | [`npu/deepseek_v4_external_routing_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4_external_routing_moe.py) | [`test_deepseek_v4_external_routing_moe_cpu.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_external_routing_moe_cpu.py) |
 | Ascend CAM orchestration | [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py), [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py) | [CAMP2P runner](../../../tests/unit/model_executor/models/test_camp2p_moe_runner.py), [Async CAM runner](../../../tests/unit/model_executor/models/test_deepseek_v4_cam_layout.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
-| MiniMax-M3 Ascend role boundary | [`npu/minimax_m3.py`](../../../afd_plugin/model_executor/models/npu/minimax_m3.py) | [`test_minimax_m3_weight_policy.py`](../../../tests/unit/model_executor/models/test_minimax_m3_weight_policy.py) |
+| MiniMax-M3 Ascend role boundary | [`npu/minimax_m3.py`](../../../afd_plugin/model_executor/models/npu/minimax_m3.py) | [`test_minimax_m3.py`](../../../tests/unit/model_executor/models/npu/test_minimax_m3.py) |
 
 ## Model registration
 
