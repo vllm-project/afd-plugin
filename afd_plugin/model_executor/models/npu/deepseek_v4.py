@@ -710,33 +710,6 @@ class AFDDeepseekV4ForCausalLM(
         )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-    # vLLM 62d4bc3c model_loader/weight_utils.py invokes this hook after quant
-    # finalize. AFD's CAM GMM path still needs the scale that native MegaMoE drops.
-    def process_weights_after_loading(self) -> None:
-        # ### PATCH START: retain FFN gate-on-A W8A8 scales after quant finalize
-        if (
-            native.current_platform.device_type != "npu"
-            or self.afd_role != "ffn"
-            or not self.afd_config.compute_gate_on_attention
-        ):
-            return
-        from vllm_ascend.quantization.quant_type import QuantType
-
-        for module in self.model.layers:
-            layer = cast(AFDDeepseekV4DecoderLayer, module)
-            if not layer.is_moe_layer:
-                continue
-            experts = cast("AscendMoERunner", layer.mlp.experts)
-            if experts.quant_type != QuantType.W8A8:
-                continue
-            owner = cast("AscendRoutedExperts", experts.routed_experts)
-            if owner.dynamic_eplb or "w13_weight_scale_fp32" in owner.__dict__:
-                continue
-            owner.w13_weight_scale_fp32 = cast(
-                torch.Tensor, owner.w13_weight_scale
-            ).data.to(torch.float32)
-        # ### PATCH END: retain FFN gate-on-A W8A8 scales after quant finalize
-
     def get_mega_expert_weights(self, rank: int) -> dict[int, "LayerWeights"]:
         from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
             extract_mega_expert_weights,
@@ -795,9 +768,9 @@ def _extract_quantized_expert_weights(
         moe = cast("native.DeepseekV4MoE", layer.mlp)
         experts = cast("AscendMoERunner", moe.experts)
         owner = cast("AscendRoutedExperts", experts.routed_experts)
-        if owner.dynamic_eplb:
+        if owner.moe_config.moe_parallel_config.enable_eplb:
             raise ValueError(
-                f"layered GMM layer {layer.layer_idx}: dynamic EPLB is unsupported"
+                f"layered GMM layer {layer.layer_idx}: EPLB is unsupported"
             )
         if experts.activation != MoEActivation.SILU:
             raise ValueError(
