@@ -137,7 +137,7 @@ def _install_fake_vllm_forward_context(monkeypatch: pytest.MonkeyPatch, version:
     return forward_module, dp_utils_module, CUDAGraphMode
 
 
-def _load_patch_module(monkeypatch: pytest.MonkeyPatch, *, version: str = "0.34.0"):
+def _load_patch_module(monkeypatch: pytest.MonkeyPatch, *, version: str = "0.36.0"):
     forward_module, _, _ = _install_fake_vllm_forward_context(monkeypatch, version)
     # Keep fake forward contexts out of real consumers and the adapter cache.
     for name in (

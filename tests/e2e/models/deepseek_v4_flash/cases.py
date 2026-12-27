@@ -104,7 +104,16 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
     baseline, graph, dbo, attention_ranks, ffn_ranks = (
         gpu_config.DSV4_GPU_SCENARIO_SETTINGS[case_id]
     )
+    attention_tp = (
+        gpu_config.DSV4_GPU_DEVICE_COUNT // attention_ranks if baseline else 1
+    )
     args = _profile_arguments(case_id, environment)
+    attention_environment: tuple[tuple[str, str], ...] = ()
+    if baseline and dbo:
+        # Native DBO rejects the backend vLLM picks by default. DeepEP needs an
+        # NVSHMEM queue of at least 2 * (max_num_batched_tokens + 1) entries.
+        args.common_vllm_arg += ["--all2all-backend", "deepep_low_latency"]
+        attention_environment = (("NVSHMEM_QP_DEPTH", "4096"),)
     max_num_seqs = _budget(args.common_vllm_arg, "--max-num-seqs")
     max_num_batched_tokens = _budget(args.common_vllm_arg, "--max-num-batched-tokens")
     execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
@@ -172,7 +181,12 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
         served_model_name_prefix="dsv4-flash-gpu",
         deployment=Deployment(
             backend="gpu",
-            attention=Role(attention_ranks, execution=execution),
+            attention=Role(
+                attention_ranks,
+                attention_tp,
+                execution=execution,
+                environment=attention_environment,
+            ),
             ffn=None if baseline else Role(ffn_ranks, execution=execution),
             connector=None
             if baseline

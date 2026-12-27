@@ -66,6 +66,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         import torch
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
+        from vllm.utils.torch_utils import current_stream
 
         from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NConfig
         from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
@@ -92,6 +93,9 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
                 f"SM{need_major}{need_minor} or newer, got SM{major}{minor}"
             )
         torch.accelerator.set_device_index(device)
+        # As vLLM's GPU Worker.init_device: move to the per-process stream
+        # before any work, so streams cached later are the one the model uses.
+        current_stream()
         self._device = device
 
     def build_config(self, args: Namespace) -> VllmConfig:

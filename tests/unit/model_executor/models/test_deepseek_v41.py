@@ -113,6 +113,11 @@ class _Attention(nn.Module):
         self.swa_cache_layer = SimpleNamespace(bounded_replay=False)
 
 
+class _Vision(nn.Module):
+    def enable_mm_device_normalize(self) -> None:
+        pass
+
+
 @pytest.fixture
 def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
     """Build vLLM's DeepSeek-V4.1 modules on CPU as one CUDA DeepEP M2N rank."""
@@ -134,7 +139,7 @@ def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
     # vLLM's model keeps CUDA side streams, and its vision tower, which
     # --language-model-only stubs out, picks a GPU attention backend.
     monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: object())
-    monkeypatch.setattr(adapter.native_vl, "DeepseekV4ViT", lambda _: nn.Module())
+    monkeypatch.setattr(adapter.native_vl, "DeepseekV4ViT", lambda _: _Vision())
     monkeypatch.setattr(adapter.native_vl, "DeepseekV4Aligner", lambda _: nn.Module())
 
 
