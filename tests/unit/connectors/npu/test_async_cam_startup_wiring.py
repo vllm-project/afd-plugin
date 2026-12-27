@@ -10,9 +10,9 @@ import json
 import sys
 import threading
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -928,66 +928,101 @@ def test_worker_selects_runner_for_connector(ffn_owners, monkeypatch, async_conn
     assert worker.create_npu_ffn_model_runner(config, device) is selected.return_value
 
 
-@pytest.mark.parametrize("async_connector", [False, True])
-@pytest.mark.parametrize("speculative_tokens", [None, 3])
-def test_ffn_runner_loads_model_and_rejects_second_load(
-    ffn_owners, monkeypatch, async_connector, speculative_tokens
-):  # long-test: loader setup
+@pytest.fixture
+def ffn_load_environment(monkeypatch, ffn_owners):
     sync_runtime, async_runtime, _ = ffn_owners
-    runtime = async_runtime if async_connector else sync_runtime
-    calls = MagicMock()
-    monkeypatch.setattr(runtime, "create_afd_npu_profiler", lambda role: None)
-    connector = SimpleNamespace(
-        ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
-    )
-    device, model = SimpleNamespace(type="npu"), object()
-    connector_name = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
-    config = npu_vllm_config(role="ffn", connector=connector_name)
-    config.model_config.enforce_eager = False
-    config.model_config.hf_config = SimpleNamespace(num_hidden_layers=43)
-    config.scheduler_config.max_num_seqs = 6
-    config.load_config = object()
-    if speculative_tokens is not None:
-        config.speculative_config = SimpleNamespace(
-            method="mtp", num_speculative_tokens=speculative_tokens
+    state = SimpleNamespace(pool="default", capacity=0, mask_ready=False)
+
+    @contextmanager
+    def allocation(pool):
+        previous, state.pool = state.pool, pool
+        try:
+            yield
+        finally:
+            state.pool = previous
+
+    def reserve(config, max_seqs, width):
+        state.capacity = max_seqs * width
+
+    def build_mask(config, device):
+        state.mask_ready = True
+
+    def load_model(*, vllm_config, model_config):
+        return SimpleNamespace(
+            pool=state.pool, capacity=state.capacity, mask_ready=state.mask_ready
         )
-    monkeypatch.setattr(
-        sync_runtime.current_platform, "get_global_graph_pool", calls.pool
-    )
-    owner = (
-        runtime.AsyncNPUFFNModelRunner
-        if async_connector
-        else runtime.AFDNPUFFNModelRunner
-    )
-    runner = owner(config, device, connector)
 
     def get_loader(load_config):
-        assert load_config is config.load_config
-        assert calls.mock_calls[-2:] == [
-            call.capacity(config, 6, 1 + (speculative_tokens or 0)),
-            call.mask(config, device),
-        ]
-        return SimpleNamespace(load_model=calls.load)
+        return SimpleNamespace(load_model=load_model)
 
-    calls.load.return_value = model
-    profiler = MagicMock()
-    profiler.__enter__.return_value.consumed_memory = 1234
     for name, attrs in (
         ("vllm.model_executor.model_loader", {"get_model_loader": get_loader}),
-        ("vllm.utils.mem_utils", {"DeviceMemoryProfiler": lambda: profiler}),
+        (
+            "vllm.utils.mem_utils",
+            {
+                "DeviceMemoryProfiler": lambda: nullcontext(
+                    SimpleNamespace(consumed_memory=1234)
+                )
+            },
+        ),
         (
             "vllm_ascend.ascend_forward_context",
-            {"set_mc2_tokens_capacity": calls.capacity, "set_mc2_mask": calls.mask},
+            {"set_mc2_tokens_capacity": reserve, "set_mc2_mask": build_mask},
         ),
     ):
         module = ModuleType(name)
         module.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
-    runner.load_model()
-    calls.load.assert_called_once_with(
-        vllm_config=config, model_config=config.model_config
+    monkeypatch.setattr(async_runtime, "create_afd_npu_profiler", lambda role: None)
+    monkeypatch.setattr(
+        sync_runtime.current_platform, "get_global_graph_pool", lambda: None
     )
-    assert runner.get_model() is model and runner.model_memory_usage == 1234
+
+    def make_runner(config, *, async_connector):
+        owner = (
+            async_runtime.AsyncNPUFFNModelRunner
+            if async_connector
+            else sync_runtime.AFDNPUFFNModelRunner
+        )
+        connector = SimpleNamespace(
+            ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
+        )
+        config.model_config.hf_config.num_hidden_layers = 43
+        config.scheduler_config.max_num_seqs = 6
+        config.load_config = object()
+        return owner(config, SimpleNamespace(type="npu"), connector)
+
+    return SimpleNamespace(state=state, allocation=allocation, make_runner=make_runner)
+
+
+@pytest.mark.parametrize("async_connector", [False, True])
+@pytest.mark.parametrize("width,scoped", [(1, False), (4, True), (1, True)])
+def test_ffn_runner_loads_model_and_rejects_second_load(
+    ffn_load_environment, async_connector, width, scoped
+):
+    env = ffn_load_environment
+    connector = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
+    config = npu_vllm_config(role="ffn", connector=connector)
+    config.uniform_decode_query_len = width
+    if scoped:
+        config.speculative_config = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=width == 1,
+        )
+    runner = env.make_runner(config, async_connector=async_connector)
+    if scoped:
+        runner.load_model(
+            weights_allocation_context=env.allocation("weights"),
+            runtime_allocation_context=env.allocation("runtime"),
+        )
+    else:
+        runner.load_model()
+    assert env.state.pool == "default"
+    assert runner.get_model().pool == ("weights" if scoped else "default")
+    assert runner.get_model().mask_ready
+    assert runner.get_model().capacity == config.scheduler_config.max_num_seqs * width
+    assert runner.model_memory_usage == 1234
     with pytest.raises(RuntimeError, match="already loaded"):
         runner.load_model()
 

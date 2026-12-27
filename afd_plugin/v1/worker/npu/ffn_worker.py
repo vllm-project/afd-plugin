@@ -52,7 +52,7 @@ from afd_plugin.validation import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 logger = logging.getLogger(__name__)
@@ -126,7 +126,7 @@ class AFDNPUFFNWorker(NPUWorker):
         )
         self.model_runner = create_npu_ffn_model_runner(self.vllm_config, self.device)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:

@@ -45,6 +45,8 @@ def load_async_modules(monkeypatch):
         "vllm.utils.torch_utils",
         "vllm_ascend.utils",
         "vllm.v1.worker.gpu.shutdown",
+        "vllm.v1.worker.gpu.kv_connector",
+        "vllm.v1.worker.gpu_worker",
         "afd_plugin.compat.npu.ops",
         "afd_plugin.compat.npu.forward_context",
         "afd_plugin.compat.npu.profiler",
