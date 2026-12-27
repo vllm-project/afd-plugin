@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
@@ -26,6 +26,7 @@ from afd_plugin.model_executor.ffn.experts_shell import (
 )
 from afd_plugin.model_executor.ffn.remote import (
     BUILD_EXPERT_FIXED_ARGS,
+    TokenSplitMoEParallelConfig,
     build_expert,
     use_remote_experts_factory,
 )
@@ -109,25 +110,6 @@ _SHARED_EXPERT_FACTORY_ARGS = (
     "fuse_shared_experts",
     "shared_expert_gate",
 )
-
-
-class _TokenSplitMoEParallelConfig:
-    """vLLM's parallel config with the MoE token split on.
-
-    The GPU validator rejects ``use_sequence_parallel_moe``, so vLLM never
-    splits Attention's tokens itself. Under DeepEP M2N at Attention TP > 1,
-    each TP rank sends only its slice of the tokens, so the block splits them
-    and, as vLLM does then, builds the shared expert unsplit.
-    """
-
-    use_sequence_parallel_moe = True
-
-    def __init__(self, parallel_config: ParallelConfig) -> None:
-        self._parallel_config = parallel_config
-
-    def __getattr__(self, name: str) -> Any:
-        # Every other field is vLLM's.
-        return getattr(self._parallel_config, name)
 
 
 class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
@@ -217,7 +199,7 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
                 block_config.model_config = copy.copy(model_config)
                 block_config.model_config.hf_text_config = text_config
             elif next_native.get_tensor_model_parallel_world_size() > 1:
-                block_config.parallel_config = _TokenSplitMoEParallelConfig(
+                block_config.parallel_config = TokenSplitMoEParallelConfig(
                     parallel_config
                 )
 

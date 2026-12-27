@@ -262,6 +262,8 @@ def _check_attention_moe_parity(
     external_router_moe.experts.gate = None
     loopback = _LoopbackFFN(vllm_config, internal_router_moe, external_router_moe)
     attention_context = _attention_context(vllm_config, loopback)
+    # The parity covers the MoE block, not the MLA Attention.
+    native.DeepseekV2MLAAttention = lambda **_kwargs: nn.Identity()
     for layer_idx, connector, gate_on_attention, payload in (
         (2, "P2pNcclAFDConnector", False, set()),
         (3, "P2pNcclAFDConnector", True, {"router_logits"}),
@@ -274,20 +276,17 @@ def _check_attention_moe_parity(
         }
         # Equal shapes get equal values, so the gate and the shared experts
         # match the native ones.
-        attention_moe = _built_moe(
+        attention_layer = _built_moe(
             partial(
-                adapter.AFDDeepseekV2RemoteExpertsMoE,
-                config=hf_config,
-                vllm_config=vllm_config,
-                prefix=f"model.layers.{layer_idx}.mlp",
-                compute_gate_on_attention=gate_on_attention,
-                sends_routes=connector == DEEPEP_M2N_CONNECTOR,
+                adapter.AFDDeepseekV2DecoderLayer,
+                vllm_config,
+                prefix=f"model.layers.{layer_idx}",
             ),
             vllm_config,
         )
         loopback.expected_payload = payload
         _assert_matches_native(
-            attention_moe, internal_router_moe, attention_context, vllm_config
+            attention_layer.mlp, internal_router_moe, attention_context, vllm_config
         )
 
 

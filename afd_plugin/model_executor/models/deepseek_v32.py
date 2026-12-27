@@ -26,16 +26,13 @@ and runs together with MTP through vLLM's native DBO with speculative
 decoding (#61464, in vLLM 0.34). Other deployments fail at construction.
 """
 
-import threading
 from collections.abc import Iterable
-from copy import copy
 from functools import partial
 from typing import Any
 
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import deepseek_v2 as native_v2
 from vllm.models.deepseek_v32.nvidia import model as native
 
@@ -49,25 +46,18 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import BUILD_EXPERT_FIXED_ARGS, build_expert
+from afd_plugin.model_executor.ffn.remote import use_remote_experts_factory
 from afd_plugin.model_executor.models._weight_utils import filter_role_weights
 from afd_plugin.model_executor.models.deepseek_v2 import (
     _checkpoint_weight_roles,
     _is_moe_layer,
+    _remote_experts,
+    _without_shared_experts,
 )
 
 _ATTENTION_ROLE = "attention"
 _FFN_ROLE = "ffn"
 MTP_METHOD = "mtp"
-# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
-_FACTORY_SWAP_LOCK = threading.RLock()
-# Native DeepseekV2MoE factory arguments that build_expert() reserves: it
-# builds parameter-free remote experts and takes the shared experts unfused.
-_RESERVED_FACTORY_ARGS = (
-    *BUILD_EXPERT_FIXED_ARGS,
-    "n_shared_experts",
-    "fuse_shared_experts",
-)
 
 
 def _checkpoint_roles(config, name: str) -> frozenset[str]:
@@ -194,9 +184,9 @@ class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
 
     # Patch reason: vLLM's DeepseekV2MoE builds its routed experts locally,
     # through DeepSeek-V2's FusedMoEFactory name.
-    # Patch functionality: while vLLM's constructor runs, that name builds
-    # remote experts with build_expert() for this thread only, with the
-    # block's gate and shared experts. The DSA layer passes
+    # Patch functionality: while vLLM's constructor runs,
+    # use_remote_experts_factory() sends that name's calls to build_expert(),
+    # with the block's gate and shared experts. The DSA layer passes
     # apply_routed_scale_to_output=False, as natively: its router scales the
     # top-k weights.
     # Signature: matches upstream; no added parameters.
@@ -205,33 +195,10 @@ class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         require_supported_deployment(vllm_config, afd_config)
-        # This constructor owns the swap from reading vLLM's factory until
-        # restoring it; other constructors wait.
-        with _FACTORY_SWAP_LOCK:
-            native_factory = native_v2.FusedMoEFactory
-            if native_factory is not fused_moe.FusedMoEFactory:
-                raise RuntimeError("deepseek_v2.FusedMoEFactory is already replaced")
-            owner = threading.get_ident()
-
-            def remote_experts(**kwargs: Any) -> nn.Module:
-                # Models built on other threads keep vLLM's experts.
-                if threading.get_ident() != owner:
-                    return native_factory(**kwargs)
-                # Fused shared experts would live in the routed experts, which
-                # run on the FFN; the remote runner needs them as a module.
-                if kwargs.get("fuse_shared_experts"):
-                    raise RuntimeError(
-                        "AFD GLM-5.x does not support fused shared experts"
-                    )
-                for name in _RESERVED_FACTORY_ARGS:
-                    kwargs.pop(name, None)
-                return build_expert(vllm_config, **kwargs)
-
-            native_v2.FusedMoEFactory = remote_experts
-            try:
-                super().__init__(vllm_config=vllm_config, prefix=prefix)
-            finally:
-                native_v2.FusedMoEFactory = native_factory
+        with use_remote_experts_factory(
+            native_v2, partial(_remote_experts, vllm_config)
+        ):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.afd_config = afd_config
         # The native model shares one indexer top-k buffer across DBO
         # micro-batches; give each micro-batch its own DSA top-k state.
@@ -261,12 +228,8 @@ def _build_routed_experts(
     """vLLM's ``DeepseekV2MoE`` without the shared experts, which Attention
     runs. The FFN runs the routes Attention sends; its runner binds the
     block's modular experts kernel and never runs the block's forward."""
-    moe_config = copy(vllm_config.model_config.hf_text_config)
-    # HF validates this public field as int, but native MoE omits shared
-    # construction only for None; apply it to a private copy of the config.
-    object.__setattr__(moe_config, "n_shared_experts", None)
     return native_v2.DeepseekV2MoE(
-        config=moe_config,
+        config=_without_shared_experts(vllm_config.model_config.hf_text_config),
         parallel_config=vllm_config.parallel_config,
         quant_config=vllm_config.quant_config,
         reduce_results=False,
