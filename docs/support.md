@@ -43,8 +43,26 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
-Current `vLLM 0.34.0` validation records (see [installation](installation.md)
-for exact stack pins):
+Validation on the current CUDA target, `vLLM 0.36.0`, on H100 80 GB with
+synchronous connectors (see [installation](installation.md) for exact stack
+pins):
+
+| Model | P2P | DeepEP M2N |
+| --- | --- | --- |
+| DeepSeek-V2-Lite | 2A1F, DP2 and TP2, eager and graph; DBO; 2A2F across nodes | 2A2F, `nccl` and `afdep` |
+| Qwen3-30B-A3B | 2A1F eager, graph, graph + DBO | 2A2F, `nccl` |
+| Qwen3.6-35B-A3B | 2A1F eager, graph | Not run |
+| DeepSeek-V4-Flash | 2A2F eager and graph, with and without DBO | 2A2F graph on the FFN service |
+| Gemma 4 26B-A4B | Rejected | 2A2F eager, graph on the FFN service |
+
+GSM8K on 200 questions, native / graph / graph + DBO: 0.345 / 0.360 / 0.335 for
+DeepSeek-V2-Lite and 0.930 / 0.930 / 0.935 for Qwen3-30B-A3B. The other cases
+used 7 to 128 questions and show that the path works, not its accuracy.
+
+`transport: nixl_afd` and the model families not listed here have not run on
+0.36. The Ascend paths are not ported to it.
+
+Validation records on `vLLM 0.34.0`:
 
 - **CUDA**: single-node H20-3e 300-sample GSM8K runs covering V4 Flash AFD
   eager/graph DBO and five DeepEP M2N scenarios each for DeepSeek-V2-Lite and

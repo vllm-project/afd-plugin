@@ -57,7 +57,7 @@ validation_paths:
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
   - "tests/e2e/models/gemma4/test_gemma4.py"
 upstream_refs:
-  - "vLLM 0.34.0 CUDA serving, MRV2 execution and shutdown interfaces"
+  - "vLLM 0.36.0 CUDA serving, MRV2 execution and shutdown interfaces"
   - "vLLM 0.34.0 Ascend serving and shutdown interfaces"
   - "lm-evaluation-harness GSM8K task and local-completions API"
   - "pytest parameterized test IDs"
@@ -67,7 +67,7 @@ verified_platform_refs:
   - "CUDA Qwen3 MoE"
   - "CUDA Qwen3.6 MoE"
 related_issues: []
-last_reviewed: 2026-11-17
+last_reviewed: 2026-12-27
 ---
 
 # E2E testing

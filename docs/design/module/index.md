@@ -17,7 +17,7 @@ validation_paths:
   - "tests/unit/**"
   - "tests/e2e/**"
 upstream_refs:
-  - "GPU target vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU target vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
   - "NPU target vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
 verified_platform_refs:
@@ -25,7 +25,7 @@ verified_platform_refs:
   - "Ascend: current target in docs/installation.md; V2-Lite and DSV4 Flash W4A8 evidence in docs/support.md; older environments remain historical"
 related_issues:
   - "#129"
-last_reviewed: 2026-12-07
+last_reviewed: 2026-12-27
 ---
 
 # AFD module design

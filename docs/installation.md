@@ -1,6 +1,6 @@
 # Installation
 
-Requires Python **3.11-3.13** and [uv](https://docs.astral.sh/uv/).
+Requires Python **3.11-3.14** and [uv](https://docs.astral.sh/uv/).
 
 ## Source setup
 
@@ -22,7 +22,7 @@ command:
 uv sync --group dev --extra vllm
 ```
 
-The optional GPU extra pins `vllm==0.34.0`.
+The optional GPU extra pins `vllm==0.36.0`.
 
 `DeepEPM2NAFDConnector` with its default transport (`afdep`, SM90+) also
 needs the `afdep` extra (afdEP-comm):
@@ -50,7 +50,7 @@ and firmware, then confirm device visibility with `npu-smi info`.
 
 | Component | Version |
 | --- | --- |
-| Python | Package range `3.11–3.13`; tested `3.12.13` |
+| Python | Package range `3.11–3.14`; tested `3.12.13` |
 | vLLM | `0.34.0`, commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` |
 | vLLM-Ascend | commit [`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20) |
 | Tested CANN / torch / torch-npu | `9.3.0` / `2.10.0+cpu` / `2.10.0.post7` |

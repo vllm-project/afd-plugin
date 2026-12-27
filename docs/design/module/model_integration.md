@@ -27,7 +27,7 @@ validation_paths:
   - "tests/e2e/models/**"
   - "tests/e2e/accuracy/**"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
@@ -54,7 +54,7 @@ related_issues:
   - "#129"
   - "#225"
   - "#638"
-last_reviewed: 2026-11-26
+last_reviewed: 2026-12-27
 ---
 
 # Model integration
@@ -336,8 +336,7 @@ native draft model and its local experts. Under DBO,
 [`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py)
 gives each micro-batch its own DSA top-k buffer and index groups (the
 layers that reuse an indexer layer's top-k would otherwise read the other
-micro-batch's) and leases the micro-batch compute SM budget to the indexer
-planner. DBO is limited to decode-only micro-batching, so micro-batched
+micro-batch's). DBO is limited to decode-only micro-batching, so micro-batched
 prefill fails at construction. With CUDA graphs,
 [`gpu_mrv2_ubatching.py`](../../../afd_plugin/compat/patches/gpu_mrv2_ubatching.py)
 falls back to an eager micro-batched step whenever a rank's trailing

@@ -2,7 +2,7 @@
 
 Launch scripts for running Attention-FFN Disaggregation (AFD) with
 `DeepEPM2NAFDConnector`, the expert-routed M2N connector for Hopper (SM90) and
-newer GPUs, with vLLM `v0.34.0`. See
+newer GPUs, with vLLM `v0.36.0`. See
 [`docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md`](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md)
 for installation, the configuration contract, the required vLLM settings, and
 the placements the connector accepts.
@@ -53,7 +53,7 @@ default; `FFN_LAUNCH=worker` runs it as `vllm serve` instead. See
 - SM90 or newer GPUs; recipes ending in `_nccl` use the NCCL transport
   (`transport: nccl`) and run on SM80 or newer. The default `2A2F` layout
   uses 4 GPUs on one host; see the model README for memory needs.
-- vLLM `v0.34.0` and the plugin installed in one environment, plus
+- vLLM `v0.36.0` and the plugin installed in one environment, plus
   afdEP-comm (the `afdep` extra) for every recipe except the `_nccl` ones.
   Block-FP8 checkpoints use the DeepGEMM in the vLLM wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).

@@ -10,7 +10,6 @@ Removal tracking:
 * Padding-only attention: no complete upstream fix. Related
   https://github.com/vllm-project/vllm/pull/63823 changes FULL-graph slicing,
   not the eager consumer; keep the empty-stage guard.
-* Indexer SM budget: https://github.com/vllm-project/vllm/pull/60732.
 * Workspace reservation: https://github.com/vllm-project/vllm/pull/61584 provides
   all-slot reservation, but V4 must also reserve its FlashMLA workspace there.
 

@@ -261,7 +261,7 @@ step 1.
    ```
 
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
-   checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
+   checkpoints). Every vLLM `v0.36.0` CUDA build ships it, including the
    `vllm/vllm-openai` image. It compiles its kernels on first use, so the
    first start on a host is slower.
 
@@ -474,7 +474,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--enable-expert-parallel` | Both | Required. FFN EP size equals `num_ffn_ranks`. |
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
-| `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
+| `--all2all-backend` | FFN | `allgather_reducescatter`, which AFD selects when the option is unset (vLLM's `auto`). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
 | `--moe-backend` | FFN (and Attention for a V4.1 DSpark drafter's local experts) | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's and V4.1-Flash's MXFP4 experts also run on Humming on SM90 (FP8 payload, both GPU-tested at `f33ca30`) and on Marlin, over BF16 activations (both GPU-tested on the `standard` wire; V4.1-Flash at `95c3d1f9`). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |

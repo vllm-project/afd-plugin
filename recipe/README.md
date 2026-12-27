@@ -1,7 +1,7 @@
 # AFD Recipes
 
 This directory contains deployment and benchmark recipes for AFD connectors.
-Both GPU and Ascend target vLLM 0.34.0. See the
+GPU targets vLLM 0.36.0 and Ascend vLLM 0.34.0. See the
 [installation guide](../docs/installation.md) for the runtime pins and the
 [Ascend upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
 for A3 validation.
