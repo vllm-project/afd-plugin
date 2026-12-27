@@ -52,10 +52,7 @@ else
   exec_args=(--enforce-eager)
 fi
 
-afd='{"afd":{"role":"ROLE","connector":"CAMP2pAFDConnector",
-  "host":"127.0.0.1","port":6239,"num_attention_ranks":4,"num_ffn_ranks":4,
-  "compute_gate_on_attention":false,
-  "connector_extra_config":{"quant_mode":0}}}'
+afd=$(printf '{"afd":{"role":"ROLE","connector":"CAMP2pAFDConnector","host":"%s","port":%s,"num_attention_ranks":4,"num_ffn_ranks":4,"compute_gate_on_attention":false,"connector_extra_config":{"quant_mode":0}}}' "$HOST" "$AFD_PORT")
 ```
 
 Start FFN in the first terminal:
