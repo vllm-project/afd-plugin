@@ -145,7 +145,7 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
     model = config.model_config
     mm = getattr(model, "multimodal_config", None)
     if (
-        not model.enforce_eager
+        (not model.enforce_eager and not plan.uses_graph)
         or model.is_encoder_decoder
         or model.enable_prompt_embeds
         or (mm is None and model.supports_multimodal_inputs)

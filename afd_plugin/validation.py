@@ -124,10 +124,14 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
     # Ascend exposes the MRV2 selection through its VllmConfig platform patch.
     if (
         not vllm_config.use_v2_model_runner
-        or model.hf_text_config.model_type != "deepseek_v4"
+        or model.hf_text_config.model_type not in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text")
     ):
         raise RuntimeError("Async CAM Attention graph requires MRV2 DeepSeek-V4")
-    if parallel.enable_dbo or parallel.use_ubatching:
+    if (
+        (parallel.enable_dbo or parallel.use_ubatching)
+        and model.hf_text_config.model_type
+        not in ("deepseek_v41", "deepseek_v41_text")
+    ):
         raise RuntimeError("Async CAM Attention graph does not support DBO/ubatching")
     if (
         parallel.pipeline_parallel_size,

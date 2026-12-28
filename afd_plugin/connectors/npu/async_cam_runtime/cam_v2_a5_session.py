@@ -102,8 +102,14 @@ class CamV2A5Session(RegisteredBufferSession):
         backend_rows: int,
         *,
         role_sources: int | None = None,
+        use_graph_cam_ops: bool = False,
     ) -> None:
         super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
+        self._graph_cam_ops = bool(use_graph_cam_ops)
+        self._graph_issue_domain: torch.Tensor | None = None
+        self._graph_txn_cells: list[torch.Tensor] = []
+        self._graph_valid_tokens: torch.Tensor | None = None
+        self.ops: Any = None
         self.routed_experts = topology.expert_per_rank * topology.ffn_size
         if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
             raise ValueError("CAM V2 requires fewer than 512 routed experts")
@@ -137,6 +143,28 @@ class CamV2A5Session(RegisteredBufferSession):
     @property
     def has_pending_attention(self) -> bool:
         return self._cam_v2_pending is not None or bool(self._da_pending)
+
+    def _use_graph_cam_ops(self) -> bool:
+        return self._graph_cam_ops
+
+    def ensure_graph_txn_state(self, device: torch.device, num_windows: int = 1) -> None:
+        if self._graph_issue_domain is not None and len(self._graph_txn_cells) >= num_windows:
+            return
+        if self._graph_issue_domain is None:
+            self._graph_issue_domain = torch.zeros(128, dtype=torch.uint8, device=device)
+            self._graph_issue_domain.view(torch.int64)[0] = 1
+        while len(self._graph_txn_cells) < num_windows:
+            self._graph_txn_cells.append(torch.zeros(128, dtype=torch.uint8, device=device))
+        if self._graph_valid_tokens is None:
+            self._graph_valid_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def set_graph_valid_tokens(self, valid_tokens: int) -> None:
+        if not self._use_graph_cam_ops():
+            return
+        self.ensure_graph_txn_state(self.device, num_windows=max(1, self.dispatch_limits.window_count if self.dispatch_limits else 1))
+        assert self._graph_valid_tokens is not None
+        if not torch.npu.is_current_stream_capturing():
+            self._graph_valid_tokens.fill_(int(valid_tokens))
 
     def _bind_da_arenas(
         self, owner, first: dict[str, torch.Tensor], audit: dict
@@ -292,70 +320,139 @@ class CamV2A5Session(RegisteredBufferSession):
             for tensor in (x, indices, weights):
                 tensor.record_stream(self.stream)
         with torch.npu.stream(self.stream):
-            if valid_rows:
-                x_input = x[:valid_rows].contiguous()
-                topk = self.dispatch_ids(indices[:valid_rows], valid_rows)
-                topk_weights = weights[:valid_rows].contiguous()
+            if self._use_graph_cam_ops():
+                if self.dispatch_fp8:
+                    raise RuntimeError("CAM V2 graph ops currently require BF16 dispatch")
+                self.ensure_graph_txn_state(self.device, num_windows=limits.window_count)
+                x_input = x.contiguous()
+                topk = indices.contiguous()
+                topk_weights = weights.contiguous()
+                if not torch.npu.is_current_stream_capturing():
+                    self._graph_valid_tokens.fill_(int(valid_rows))
+                dispatch_op = getattr(self.ops, "afd_cam_v2_dispatch_send_graph", None)
+                if dispatch_op is None:
+                    raise RuntimeError("afd_cam_v2_dispatch_send_graph is not loaded")
+                arena = self._da_arenas[window]
+                scratch = dispatch_op(
+                    x_input,
+                    self.sf,
+                    topk,
+                    topk_weights,
+                    arena["buffer"],
+                    arena["workspace"],
+                    arena["device_context"],
+                    arena["control"],
+                    self._graph_issue_domain,
+                    self._graph_txn_cells[window],
+                    self._graph_valid_tokens,
+                    self.transport_ranks,
+                    self.transport_rank,
+                    rows,
+                    0,
+                    0,
+                    0,
+                    self.layer_slot[context.metadata.layer_idx],
+                    0,
+                )
+                pending = CamV2Source(
+                    context,
+                    x_input,
+                    topk,
+                    topk_weights,
+                    scratch,
+                    0,
+                    valid_rows,
+                    rows,
+                    window,
+                    wire=None,
+                    consumer_stream=current,
+                )
+                self._da_pending[stage] = pending
             else:
-                x_input = x.new_zeros((1, self.hidden))
-                topk = indices.new_full((1, self.topk), -1)
-                topk_weights = weights.new_zeros((1, self.topk))
-            arena = self._da_arenas[window]
-            generation = self.sequence + 1
-            wire = self.dispatch_operands(x_input)
-            scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
-                *wire,
-                topk,
-                topk_weights,
-                arena["buffer"],
-                arena["workspace"],
-                arena["device_context"],
-                arena["control"],
-                None,
-                self.transport_ranks,
-                self.transport_rank,
-                valid_rows,
-                generation,
-                self.layer_slot[context.metadata.layer_idx],
-            )
-            pending = CamV2Source(
-                context,
-                x_input,
-                topk,
-                topk_weights,
-                scratch,
-                generation,
-                valid_rows,
-                rows,
-                window,
-                wire=wire if self.dispatch_fp8 else None,
-                consumer_stream=current,
-            )
-            self._da_pending[stage] = pending
-            self.sequence = generation
+                if valid_rows:
+                    x_input = x[:valid_rows].contiguous()
+                    topk = self.dispatch_ids(indices[:valid_rows], valid_rows)
+                    topk_weights = weights[:valid_rows].contiguous()
+                else:
+                    x_input = x.new_zeros((1, self.hidden))
+                    topk = indices.new_full((1, self.topk), -1)
+                    topk_weights = weights.new_zeros((1, self.topk))
+                arena = self._da_arenas[window]
+                generation = self.sequence + 1
+                wire = self.dispatch_operands(x_input)
+                scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
+                    *wire,
+                    topk,
+                    topk_weights,
+                    arena["buffer"],
+                    arena["workspace"],
+                    arena["device_context"],
+                    arena["control"],
+                    None,
+                    self.transport_ranks,
+                    self.transport_rank,
+                    valid_rows,
+                    generation,
+                    self.layer_slot[context.metadata.layer_idx],
+                )
+                pending = CamV2Source(
+                    context,
+                    x_input,
+                    topk,
+                    topk_weights,
+                    scratch,
+                    generation,
+                    valid_rows,
+                    rows,
+                    window,
+                    wire=wire if self.dispatch_fp8 else None,
+                    consumer_stream=current,
+                )
+                self._da_pending[stage] = pending
+                self.sequence = generation
 
     def combine(self, stage: int, context: AFDTransferContext | None) -> torch.Tensor:
         pending = self._source_for_combine(stage, context)
         t = self.topology
         arena = self._da_arenas[pending.window]
         with torch.npu.stream(self.stream):
-            values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
-                pending.indices,
-                arena["buffer"],
-                arena["device_context"],
-                arena["return_control"],
-                None,
-                self.transport_ranks,
-                self.transport_rank,
-                pending.logical_rows,
-                (1 << t.ffn_size) - 1,
-                pending.generation,
-            )
-            if pending.logical_rows == pending.output_rows:
+            if self._use_graph_cam_ops():
+                self.ensure_graph_txn_state(self.device, num_windows=pending.window + 1)
+                combine_op = getattr(self.ops, "afd_cam_v2_combine_recv_graph", None)
+                if combine_op is None:
+                    raise RuntimeError("afd_cam_v2_combine_recv_graph is not loaded")
+                values, _ = combine_op(
+                    pending.indices,
+                    arena["buffer"],
+                    arena["device_context"],
+                    arena["return_control"],
+                    self._graph_txn_cells[pending.window],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.output_rows,
+                    (1 << t.ffn_size) - 1,
+                    0,
+                    0,
+                )
                 output = values[: pending.output_rows]
             else:
-                output = values.new_zeros((pending.output_rows, self.hidden))
-                output[: pending.logical_rows].copy_(values[: pending.logical_rows])
+                values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
+                    pending.indices,
+                    arena["buffer"],
+                    arena["device_context"],
+                    arena["return_control"],
+                    None,
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.logical_rows,
+                    (1 << t.ffn_size) - 1,
+                    pending.generation,
+                )
+                if pending.logical_rows == pending.output_rows:
+                    output = values[: pending.output_rows]
+                else:
+                    output = values.new_zeros((pending.output_rows, self.hidden))
+                    output[: pending.logical_rows].copy_(values[: pending.logical_rows])
         # Same-window successors use the same stream, after CR has retired
         # the device generation. DS scratch and CR inputs were allocated or
         # recorded on that stream and can drop their Python references here.

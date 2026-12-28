@@ -459,6 +459,19 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 )
             from .async_cam_runtime.cam_v2_a5_pd_session import CamV2A5PDSession
 
+            cudagraph_mode = getattr(
+                getattr(self.vllm_config, "compilation_config", None),
+                "cudagraph_mode",
+                None,
+            )
+            cudagraph_mode_name = str(
+                getattr(cudagraph_mode, "name", cudagraph_mode) or "NONE"
+            ).upper()
+            use_graph_cam_ops = (
+                extra_info.cam_v2_pd_role == "da"
+                and not self.vllm_config.model_config.enforce_eager
+                and cudagraph_mode_name in ("FULL", "FULL_DECODE_ONLY")
+            )
             return CamV2A5PDSession(
                 self.graph_startup,
                 self.topology,
@@ -473,6 +486,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
                 attention_topology=extra_info.attention_topology,
                 num_pa_dps=extra_info.num_pa_dps,
+                use_graph_cam_ops=use_graph_cam_ops,
             )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:

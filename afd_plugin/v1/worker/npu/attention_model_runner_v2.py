@@ -187,6 +187,10 @@ def _use_afd_fullgraph_replay_hook(
                     runner.build_capture_dp_metadata(padded_tokens),
                     None,
                 )
+            session = getattr(runner.connector, "_session", None)
+            set_valid = getattr(session, "set_graph_valid_tokens", None)
+            if callable(set_valid):
+                set_valid(real_tokens)
             result = original_run_fullgraph(desc)
         finally:
             runner._afd_is_graph_replaying = previous_is_graph_replaying

@@ -138,6 +138,7 @@ class CamV2A5PDSession(CamV2A5Session):
         num_pa_dps: int | None = None,
         dispatch_dtype: str = "mxfp8",
         pa_comm_round_tokens: int = PA_ROUND_LIMIT,
+        use_graph_cam_ops: bool = False,
     ) -> None:
         if not 1 <= da_window_count <= DA_MAX_WINDOWS:
             raise ValueError(
@@ -181,6 +182,7 @@ class CamV2A5PDSession(CamV2A5Session):
             tp,
             self.pa_rows,
             role_sources=max(pa_mask.bit_count(), da_mask.bit_count()),
+            use_graph_cam_ops=use_graph_cam_ops,
         )
         # Keep global rank IDs for startup and teardown. Independent role
         # owners may compact the DA sources into their own communication
@@ -211,9 +213,6 @@ class CamV2A5PDSession(CamV2A5Session):
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
         self._poll_timestamps: torch.Tensor | None = None
-        self._graph_issue_domain: torch.Tensor | None = None
-        self._graph_txn_cells: list[torch.Tensor] = []
-        self._graph_valid_tokens: torch.Tensor | None = None
 
     def _bind_source_limits(self) -> None:
         # Only the protocol adapter knows which wire layout owns this source.
@@ -264,24 +263,6 @@ class CamV2A5PDSession(CamV2A5Session):
             *(("persistent_pd",) if self.persistent_pd else ()),
             "mxfp8" if self.dispatch_fp8 else "bf16",
         )
-
-    def _use_graph_cam_ops(self) -> bool:
-        """Return True when graph capture/replay CAM operators are active."""
-        return self.startup.mode.lower() in ("full", "full_decode_only", "graph")
-
-    def ensure_graph_txn_state(self, device: torch.device, num_windows: int = 1) -> None:
-        """Allocate graph transaction state once with stable addresses."""
-        if self._graph_issue_domain is not None:
-            return
-        self._graph_issue_domain = torch.zeros(
-            128, dtype=torch.uint8, device=device
-        )
-        self._graph_issue_domain.view(torch.int64)[0] = 1
-        self._graph_txn_cells = [
-            torch.zeros(128, dtype=torch.uint8, device=device)
-            for _ in range(num_windows)
-        ]
-        self._graph_valid_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 
     def initialize(self, device: str, group_name: str) -> None:
         mode = self.startup.mode.lower()
