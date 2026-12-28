@@ -1084,7 +1084,7 @@ def ffn_load_environment(monkeypatch, ffn_owners):
         connector = SimpleNamespace(
             ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
         )
-        config.model_config.hf_config.num_hidden_layers = 43
+        config.model_config.hf_text_config.num_hidden_layers = 43
         config.scheduler_config.max_num_seqs = 6
         config.load_config = object()
         return owner(config, SimpleNamespace(type="npu"), connector)
