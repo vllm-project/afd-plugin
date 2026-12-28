@@ -135,7 +135,7 @@ Then one cell per fresh deployment (cold caches), from a pod that reaches the
 deployment's client endpoint and its engines:
 
 ```bash
-PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 \
+PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
 CONFIG=tools/benchmarks/agentx/configs/pd-low.env HW=gb200 \
 AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home \
 URL=http://glm-proxy:18305 TOKENIZER=/models/GLM-5.3 \
@@ -148,7 +148,7 @@ METRICS_DECODE="http://glm-decode-0-0.glm-decode-0:18303" \
 For two prefill instances and an AFD 4A4F decode, the first two lines become:
 
 ```bash
-PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 \
+PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
 PREFILL_INSTANCES=2 PREFILL_GPUS=16 DECODE_EP=4 \
 CONFIG=tools/benchmarks/agentx/configs/afd-low.env HW=gb200 \
 ```

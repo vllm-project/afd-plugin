@@ -1,8 +1,8 @@
 # AgentX client Job (CPU only). Render with envsubst, e.g.
-#   NAME=agentx-gb200-pd-low IMAGE=vllm/vllm-openai:v0.34.0 AFD_REPO=/models/afd-plugin \
+#   NAME=agentx-gb200-pd-low IMAGE=vllm/vllm-openai:v0.36.0 AFD_REPO=/models/afd-plugin \
 #   MODELS_PVC=<weights pvc> ARTIFACTS_PVC=<artifacts pvc> AGENTX_STEP=run \
 #   PRESET=inferencex-fast CONFIG=configs/pd-low.env HW=gb200 URL=http://glm-proxy:18305 \
-#   SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 \
+#   SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
 #   METRICS_PREFILL="..." METRICS_DECODE="..." RUN_ID=gb200-pd-low \
 #     envsubst < agentx-job.yaml | kubectl apply -f -
 # A variable left out renders empty, and the scripts then use their default. A 2P

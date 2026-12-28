@@ -8,7 +8,7 @@
 # /metrics, and summarize. See tools/benchmarks/agentx/README.md.
 #
 # Usage:
-#   PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.34.0 \
+#   PRESET=inferencex-fast SPEC_DECODING=mtp SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
 #   CONFIG=tools/benchmarks/agentx/configs/pd-low.env HW=gb200 \
 #   URL=http://proxy:18305 TOKENIZER=/models/GLM-5.3 \
 #   METRICS_PREFILL="http://p0:18301" METRICS_DECODE="http://d0:18303" \
