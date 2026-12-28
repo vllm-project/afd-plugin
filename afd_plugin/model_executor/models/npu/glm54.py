@@ -31,6 +31,7 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     filter_glm54_role_weights,
     flatten_glm54_runtime_quant_config,
     map_glm54_checkpoint_weight,
+    validate_glm54_routed_expert_exclusions,
 )
 
 if TYPE_CHECKING:
@@ -158,6 +159,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
         role_vllm_config.quant_config = flatten_glm54_runtime_quant_config(
             vllm_config.quant_config
         )
+        validate_glm54_routed_expert_exclusions(role_vllm_config.quant_config)
         if role_vllm_config.quant_config is not None:
             role_vllm_config.quant_config.packed_modules_mapping = (
                 self.packed_modules_mapping

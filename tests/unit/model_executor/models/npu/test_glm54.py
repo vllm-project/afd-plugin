@@ -206,7 +206,7 @@ def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch)
     quant_config = SimpleNamespace(
         get_name=lambda: "modelopt_mxfp8",
         exclude_modules=[
-            "language_model.model.layers.3.mlp.experts.0.w2_weight",
+            "language_model.model.layers.3.mlp.experts",
             "language_model.model.layers.3.mlp.shared_experts.gate_proj",
             "language_model.model.layers.3.mlp.shared_experts.up_proj",
             "language_model.model.layers.104.self_attn.kv_b_proj",
@@ -220,7 +220,7 @@ def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch)
     assert all(
         module.quant_config.exclude_modules
         == [
-            "model.layers.3.mlp.experts.0.w2_weight",
+            "model.layers.3.mlp.experts",
             "model.layers.3.mlp.shared_experts.gate_proj",
             "model.layers.3.mlp.shared_experts.up_proj",
             "model.layers.104.self_attn.kv_b_proj",
@@ -236,7 +236,7 @@ def test_sync_ffn_projects_quant_exclusions_to_flat_module_prefixes(monkeypatch)
     assert config.quant_config is quant_config
     assert not hasattr(quant_config, "packed_modules_mapping")
     assert quant_config.exclude_modules == [
-        "language_model.model.layers.3.mlp.experts.0.w2_weight",
+        "language_model.model.layers.3.mlp.experts",
         "language_model.model.layers.3.mlp.shared_experts.gate_proj",
         "language_model.model.layers.3.mlp.shared_experts.up_proj",
         "language_model.model.layers.104.self_attn.kv_b_proj",
@@ -336,3 +336,121 @@ def test_attention_quant_config_keeps_kv_b_proj_bf16():
         "quantized",
         kv_prefix,
     )
+
+
+def test_sync_ffn_rejects_partial_routed_expert_exclusion(monkeypatch):
+    built: list[_BuiltMoE] = []
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
+    config = _sync_ffn_config()
+    config.quant_config = SimpleNamespace(
+        get_name=lambda: "modelopt_mxfp8",
+        exclude_modules=["model.layers.3.mlp.experts.0.w2_weight"],
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"partial routed-expert.*experts\.0\.w2_weight",
+    ):
+        AFDGlm54SyncFFN(vllm_config=config)
+
+    assert built == []
+
+
+@pytest.mark.parametrize(
+    "exclude_modules",
+    [
+        [],
+        ["model.layers.3.mlp.experts"],
+    ],
+)
+def test_sync_ffn_allows_whole_bank_or_no_expert_exclusions(
+    monkeypatch,
+    exclude_modules,
+):
+    built: list[_BuiltMoE] = []
+    monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
+    config = _sync_ffn_config()
+    config.quant_config = SimpleNamespace(
+        get_name=lambda: "modelopt_mxfp8",
+        exclude_modules=list(exclude_modules),
+    )
+
+    AFDGlm54SyncFFN(vllm_config=config)
+
+    assert len(built) == 75
+
+
+def _load_glm54_a_weights(monkeypatch, weights):
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_ascend")
+    from afd_plugin.model_executor.models.npu import glm54_a
+
+    seen: list[tuple[str, torch.Tensor]] = []
+
+    def fake_load_weights(_self, stream):
+        seen.extend(stream)
+        return {name for name, _ in seen}
+
+    monkeypatch.setattr(
+        glm54_a.native_glm,
+        "remap_glm54_weight_name",
+        lambda name, _layout: name,
+    )
+    monkeypatch.setattr(
+        glm54_a.native_glm.AscendGlmMoeDsaForCausalLM,
+        "load_weights",
+        fake_load_weights,
+    )
+    monkeypatch.setattr(
+        glm54_a.native_glm,
+        "check_cycle_gate_weights",
+        lambda loaded: None,
+    )
+    fake_self = SimpleNamespace(
+        model=SimpleNamespace(loop_layout=object()),
+        quant_config=None,
+    )
+    loaded = glm54_a.AFDGlm54ForCausalLM.load_weights(fake_self, weights)
+    return seen, loaded
+
+
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_glm54_a_load_weights_dequantizes_kv_b_proj(monkeypatch, scale_first):
+    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
+    scale = torch.tensor([[127, 128], [127, 127]], dtype=torch.uint8)
+    weight_item = ("model.layers.0.self_attn.kv_b_proj.weight", weight)
+    scale_item = ("model.layers.0.self_attn.kv_b_proj.weight_scale_inv", scale)
+    weights = [scale_item, weight_item] if scale_first else [weight_item, scale_item]
+
+    seen, _ = _load_glm54_a_weights(monkeypatch, weights)
+
+    assert [name for name, _ in seen] == [weight_item[0]]
+    expected = torch.ones(2, 64, dtype=torch.bfloat16)
+    expected[0, 32:] = 2
+    assert seen[0][1].dtype == torch.bfloat16
+    torch.testing.assert_close(seen[0][1], expected, rtol=0, atol=0)
+
+
+def test_glm54_a_load_weights_rejects_unpaired_quantized_kv_b_proj(monkeypatch):
+    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
+    weights = [("language_model.model.layers.0.self_attn.kv_b_proj.weight", weight)]
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"model\.layers\.0\.self_attn\.kv_b_proj\.weight.*"
+            r"weight_scale is missing"
+        ),
+    ):
+        _load_glm54_a_weights(monkeypatch, weights)
+
+
+def test_glm54_a_load_weights_accepts_unpaired_dense_bf16_kv_b_proj(monkeypatch):
+    weight = torch.ones(2, 64, dtype=torch.bfloat16)
+    weights = [("model.layers.0.self_attn.kv_b_proj.weight", weight)]
+
+    seen, _ = _load_glm54_a_weights(monkeypatch, weights)
+
+    assert [name for name, _ in seen] == [weights[0][0]]
+    assert seen[0][1].dtype == torch.bfloat16
+    torch.testing.assert_close(seen[0][1], weight, rtol=0, atol=0)

@@ -439,6 +439,38 @@ def flatten_glm54_runtime_quant_config(
     return flattened
 
 
+def validate_glm54_routed_expert_exclusions(quant_config) -> None:
+    """Reject partial routed-expert exclusions before F-role construction.
+
+    Pinned vLLM's fused-expert fallback treats any child exclusion under
+    ``mlp.experts`` as excluding the whole expert bank.  The AFD F shell has no
+    per-expert quant config seam, so a mixed exclusion would silently change
+    all experts.  Require the entire bank to be excluded or not excluded at all.
+    """
+    if quant_config is None:
+        return
+    for attribute in (
+        "exclude_modules",
+        "ignored_layers",
+        "modules_to_not_convert",
+        "ignore",
+    ):
+        exclusions = getattr(quant_config, attribute, None)
+        if not isinstance(exclusions, (list, tuple)):
+            continue
+        for name in exclusions:
+            marker = ".mlp.experts"
+            index = name.find(marker)
+            if index < 0:
+                continue
+            suffix = name[index + len(marker) :]
+            if suffix not in ("", "*", ".*"):
+                raise ValueError(
+                    "GLM-5.4 F role cannot use partial routed-expert quantization "
+                    f"exclusions; exclude the whole .mlp.experts bank or none: {name}"
+                )
+
+
 def dequantize_glm54_mxfp8_kv_b_proj(
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -487,4 +519,5 @@ __all__ = [
     "flatten_glm54_runtime_quant_config",
     "glm54_checkpoint_weight_roles",
     "map_glm54_checkpoint_weight",
+    "validate_glm54_routed_expert_exclusions",
 ]
