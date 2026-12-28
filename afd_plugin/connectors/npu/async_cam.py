@@ -793,13 +793,14 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 f"hidden_states shape {hidden_states.shape!r} does not match "
                 f"AFD async metadata token count {metadata.total_tokens}",
             )
-        states = AFDAsyncTransferState(
-            batch_size=metadata.total_tokens,
-            hidden_size=self.hidden_size,
-            topk=self.topk,
-            layer_idx=metadata.layer_idx,
-        )
-        context.states = states
+        batch_size = metadata.total_tokens
+        if getattr(self._session, "requires_attention_transfer_state", True):
+            context.states = AFDAsyncTransferState(
+                batch_size=batch_size,
+                hidden_size=self.hidden_size,
+                topk=self.topk,
+                layer_idx=metadata.layer_idx,
+            )
         if topk_ids is None or topk_weights is None:
             raise RuntimeError(
                 "CAMAsyncAFDConnector send_attn_output requires topk_ids/topk_weights",
@@ -809,10 +810,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         _validate_topk_payload(
             topk_ids,
             topk_weights,
-            batch_size=states.batch_size,
+            batch_size=batch_size,
             topk=self._routing_topk(metadata.layer_idx),
         )
-        if states.batch_size > self.max_num_batched_tokens // self.tp_size:
+        if batch_size > self.max_num_batched_tokens // self.tp_size:
             raise ValueError(
                 "Async CAM batch exceeds max_num_batched_tokens / TP capacity"
             )

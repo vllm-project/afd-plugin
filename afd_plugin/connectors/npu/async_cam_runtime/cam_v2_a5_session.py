@@ -82,6 +82,8 @@ class CamV2A5Session(RegisteredBufferSession):
     """Shared Attention submission, DA windows and receiver shutdown."""
 
     requires_drain = True
+    # A5 owns per-window state. The FFN attaches its own CamV2Slice.
+    requires_attention_transfer_state = False
     # Native allocates fixed-size source windows. PA and DA can have different
     # vLLM scheduling limits while their registered allocation agrees.
     shares_scheduler_batch_limit = False

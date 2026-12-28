@@ -255,12 +255,23 @@ class AFDAsyncCAMMoERunner(AFDRemoteMoERunner):
             topk_ids=dispatch_payload.topk_ids,
             dispatch_layout=layout,
         )
+        extra = get_forward_context().additional_kwargs
+        ordered_da = extra.get("afd_ordered_da", False)
+        if ordered_da and afd_metadata.after_cam_dispatch is not None:
+            afd_metadata.after_cam_dispatch(afd_metadata.stage_idx, self.layer_idx)
         shared_output = (
             shared_experts(hidden_states)
             if shared_experts is not None and hidden_states.shape[0]
             else None
         )
-        maybe_apply_dbo_yield(hidden_states, role="attention")
+        # This handoff is outside both piecewise graphs. Keep the registered
+        # op for compiled paths and ordinary threaded DBO.
+        if ordered_da:
+            from vllm.v1.worker.ubatching import dbo_yield
+
+            dbo_yield()
+        elif not extra.get("afd_single_da", False):
+            maybe_apply_dbo_yield(hidden_states, role="attention")
         output = receive()
         output = restore_cam_dispatch_output(output, dispatch_payload.layout)
         if shared_output is not None:

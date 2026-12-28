@@ -69,7 +69,8 @@ class NPUUBatchContext(ubatching.UBatchContext):
     def update_stream(self, stream):
         # ### PATCH START: NPU stream and native TLS agree.
         self.current_stream = stream
-        torch.npu.set_stream(stream)
+        if torch.npu.current_stream() != stream:
+            torch.npu.set_stream(stream)
         torch_utils._current_stream_tls.value = stream
         # ### PATCH END: NPU stream and native TLS agree.
 
@@ -322,12 +323,14 @@ def use_npu_input_batch_slicing() -> Iterator[None]:
 
 
 @contextmanager
-def use_npu_ubatch_contexts() -> Iterator[None]:
+def use_npu_ubatch_contexts(
+    context_type: type[NPUUBatchContext] = NPUUBatchContext,
+) -> Iterator[None]:
     original_context = ubatching.UBatchContext
     original_stream = ubatching.current_stream
     original_runner_stream = ubatch_utils.current_stream
     try:
-        ubatching.UBatchContext = NPUUBatchContext
+        ubatching.UBatchContext = context_type
         ubatching.current_stream = torch.npu.current_stream
         ubatch_utils.current_stream = torch.npu.current_stream
         yield

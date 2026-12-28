@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from copy import copy
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -35,12 +35,12 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
-from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_child_dp_metadata,
     use_npu_input_batch_slicing,
     use_npu_ubatch_contexts,
 )
+from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.model_executor.models.npu.v41_decode_graph import (
     V41DecodeStage,
     enable_decode_graphs,
@@ -54,6 +54,9 @@ from afd_plugin.v1.worker.npu.mla_graph import (
     use_ubatch_graph_registration,
     use_ubatch_replay_metadata,
 )
+
+if TYPE_CHECKING:
+    from afd_plugin.model_executor.models.npu.v41_pd_graph import V41PDDecodeStage
 
 
 def _parent_rows_from_slices(ubatch_slices: UBatchSlices) -> int:
@@ -70,7 +73,8 @@ def _parent_rows_from_slices(ubatch_slices: UBatchSlices) -> int:
 
 
 class NPUUBatchRunner(UBatchRunner):
-    _decode_stages: tuple[V41DecodeStage, ...] = ()
+    _pending_exit_stack: ExitStack | None
+    _decode_stages: tuple["V41DecodeStage | V41PDDecodeStage", ...] = ()
     _decode_pair = False
 
     def __init__(
@@ -235,7 +239,7 @@ class NPUUBatchRunner(UBatchRunner):
                 for buffer, table in zip(buffers, block_tables, strict=True)
             )
         extra = None
-        if hasattr(self.model_state, "prepare_ubatch_views"):
+        if self._decode_pair or hasattr(self.model_state, "prepare_ubatch_views"):
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41StageMetadata,
             )
@@ -488,7 +492,7 @@ class NPUUBatchRunner(UBatchRunner):
                     self._pending_exit_stack = None
                 stack.close()
 
-        self._pending_exit_stack: ExitStack | None = stack
+        self._pending_exit_stack = stack
         self._pending_finish: Callable[[], Any] | None = finish
         return finish
         # ### PATCH END: NPU scopes also cover parked capture threads.

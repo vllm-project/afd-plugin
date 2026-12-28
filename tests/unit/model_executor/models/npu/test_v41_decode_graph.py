@@ -94,7 +94,7 @@ def decoder(monkeypatch):
 
     ctx = SimpleNamespace(additional_kwargs={})
     monkeypatch.setattr(model, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(model, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(model, "current_ubatch_index", lambda: 0)
     return Decoder(), ctx
 
 
@@ -556,3 +556,83 @@ def test_no_retry_after_side_effects(child, failure):
         child.forward()
     assert child.events == (["submit", "cam"] if failure == "cam" else [failure])
     assert not child.layer.mlp.requests
+
+
+@pytest.mark.parametrize(
+    "rows, changes, eligible",
+    [
+        (2, {}, True),
+        (7, {}, True),
+        (8, {}, True),
+        (9, {}, False),
+        (1, {}, False),
+        (2, {"is_dummy": True}, False),
+        (2, {"num_scheduled_tokens": [2, 0]}, False),
+        (2, {"num_tokens_after_padding": 4}, False),
+        (2, {"seq_lens_np": [1, 12]}, False),
+        (2, {"is_prefilling_np": [False, True]}, False),
+    ],
+)
+def test_pd_graph_preserves_eager_for_unsupported_parents(rows, changes, eligible):
+    from afd_plugin.model_executor.models.npu.v41_pd_graph import eligible_pd_decode
+
+    batch = dict(
+        num_reqs=rows,
+        num_reqs_after_padding=rows,
+        num_tokens=rows,
+        num_tokens_after_padding=rows,
+        is_dummy=False,
+        num_scheduled_tokens=[1] * rows,
+        is_prefilling_np=[False] * rows,
+        seq_lens_np=[32] * rows,
+    )
+    assert eligible_pd_decode(SimpleNamespace(**(batch | changes))) is eligible
+
+
+def test_pd_mix_handoff_requires_adjacent_live_producer():
+    from afd_plugin.model_executor.models.npu.v41_pd_graph import _MixHandoff
+
+    a, b = _MixHandoff(), _MixHandoff()
+    mix = torch.arange(3)
+    a.publish(3, mix)
+    assert not b.take(4, mix)
+    assert a.take(4, mix)
+    assert not a.take(4, mix)
+    a.publish(3, mix)
+    assert not a.take(5, mix)
+    assert not a.take(4, mix)
+    a.publish(3, mix)
+    a.reset()
+    assert not a.take(4, mix)
+    a.publish(3, mix)
+    assert not a.take(4, mix.view_as(mix))
+
+
+def test_pd_borrowed_mix_rejects_new_tensor_or_rebound_storage():
+    from afd_plugin.model_executor.models.npu.v41_pd_graph import _Prefix
+
+    mix = torch.arange(3)
+    source = mix.clone()
+    prefix = _Prefix((), None, (None, mix, None), ())
+    assert prefix.accepts_mix(source, False)
+    prefix.borrowed_mix_ptr = mix.data_ptr()
+    assert prefix.accepts_mix(mix, True)
+    assert not prefix.accepts_mix(mix, False)
+    assert not prefix.accepts_mix(mix.view_as(mix), True)
+    assert not prefix.accepts_mix(source, True)
+    mix.set_(source)
+    assert not prefix.accepts_mix(mix, True)
+
+
+@pytest.mark.parametrize("dspark, dbo", [(True, True), (False, False)])
+def test_pd_opt_in_preserves_speculative_and_serial_schedules(monkeypatch, dspark, dbo):
+    from afd_plugin.model_executor.models.npu.v41_pd_graph import enable_pd_graphs
+
+    monkeypatch.setenv("AFD_V41_PD_GRAPH", "1")
+    monkeypatch.setenv("AFD_V41_P27_ORDERED_SUBMIT", "1")
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark") if dspark else None,
+        parallel_config=SimpleNamespace(enable_dbo=dbo, num_ubatches=2),
+        model_config=SimpleNamespace(enforce_eager=True),
+    )
+    assert not enable_pd_graphs(config)

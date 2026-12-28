@@ -5,16 +5,23 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
-def _afd_in_profile_run() -> bool:
-    """Read the flag at execution time; never snapshot it at import time."""
+@cache
+def _profile_context():
+    """Cache the context, never the per-forward value."""
     # Lazy: vllm_ascend is unavailable on hosts that only collect unit tests.
     from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-    return bool(_EXTRA_CTX.in_profile_run)
+    return _EXTRA_CTX
+
+
+def _afd_in_profile_run() -> bool:
+    return bool(_profile_context().in_profile_run)
 
 
 def _force_balanced_topk_ids(
