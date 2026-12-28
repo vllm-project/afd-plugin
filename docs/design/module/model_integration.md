@@ -48,7 +48,7 @@ verified_platform_refs:
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
-  - "MiniMax-M3 Ascend boundary has CPU contract coverage only; no hardware E2E run yet"
+  - "MiniMax-M3 Ascend A5 4A4F at a0c1c9a5: generation and all-rank graph replay; strict cleanup failed"
 related_issues:
   - "#86"
   - "#88"
@@ -668,10 +668,14 @@ Host tests in
 execute the real AFD constructors, loading and shared proxy with isolated
 native/transport dependencies; they require neither vLLM nor vLLM-Ascend.
 The [NPU E2E cases](../../../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
-cover four- and eight-device launches, GSM8K, graph replay and strict cleanup.
-They are manual/periodic cases; adding them does not qualify hardware or
-replace the existing four-device PR gate. Recorded A5 evidence and limits
-are owned by [support](../../support.md).
+cover four- and eight-device launches, four concurrent non-empty chat
+responses, graph replay and strict cleanup. Their
+`CompletionTask(check_answer=False)` checks liveness; GSM8K accuracy is
+evaluated separately with AISBench.
+They are manual/periodic cases and do not replace the existing four-device
+PR gate. Source-scoped 4A4F results, independent accuracy evidence, cleanup
+status and the 2A2F capacity limit are recorded in
+[MiniMax-M3 Ascend A5 evidence](../../support.md#minimax-m3-ascend-a5-evidence).
 
 ## Forward-context contract
 

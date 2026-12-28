@@ -153,21 +153,49 @@ The following records apply to `vLLM 0.34.0`.
   full NPU E2E/accuracy qualification tracked in
   [RFC #613](https://github.com/vllm-project/afd-plugin/issues/613)).
 
-## Validation limits
+## MiniMax-M3 Ascend A5 evidence
 
-MiniMax has a historical manual A5 4A4F report in
-[PR 694](https://github.com/vllm-project/afd-plugin/pull/694): W4A4 MXFP4
-MiniMax-M3.1-Flash, FP8 KV, vLLM 0.34.0 / vLLM-Ascend `7dcdb690`, eager/graph
-generation and graph GSM8K 94.39 on 2026-12-03. That record retains its
-original build scope. The new [MiniMax E2E definitions](../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
-provide a four-device native control, eager/graph 2A2F and eight-device
-eager/graph 4A4F cases using native `auto` KV defaults; they are lifecycle and
-chat-liveness checks, not GSM8K gates. Accuracy is measured separately with
-AISBench 0-shot chat: the current-revision native auto-KV control scored 96.00
-on GSM8K-100. Device execution of the 2A2F/4A4F cases is pending; 2A2F eager
-hit an FFN W4A4 OOM and strict cleanup still failed. They require a checkpoint
-that fits the selected topology and do not replace the existing four-device
-CUDA PR gate.
+The [2026-12-27 author report](https://github.com/vllm-project/afd-plugin/pull/694#issuecomment-8113530585)
+records eight-A5 4A4F execution at `a0c1c9a5`: Attention DP4/TP1 and FFN
+DP4/TP1, `Minimax-M3.1-Flash-w4a4-1028_0`, FFN-side routing, mode 0, DBO off
+and native `auto` KV without an explicit `--kv-cache-dtype` override.
+
+The managed [MiniMax E2E cases](../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
+use `CompletionTask(check_answer=False)` for four concurrent non-empty chat
+responses, a graph probe for graph cases, and strict cleanup. They do not run
+GSM8K or check answer correctness.
+
+| 4A4F case | Startup / chat | Graph replay | Strict cleanup | `acceptance_passed` |
+| --- | --- | --- | --- | --- |
+| Eager | Passed; 4/4 non-empty responses | Not applicable | Failed; forced SIGKILL after the 20 s SIGTERM timeout | `false` |
+| `FULL_DECODE_ONLY` graph | Passed; 4/4 non-empty responses | Recorded on all four Attention and all four FFN DP ranks | Failed; forced SIGKILL after the 20 s SIGTERM timeout | `false` |
+
+**Device qualification: HOLD.** Both cases required forced stop and retain
+`acceptance_passed=false`; generation and graph replay do not establish a
+strict-cleanup pass.
+
+The author separately reports AISBench `vllm_api_general_chat`, 0-shot CoT chat
+GSM8K-100 at **96.00%**, with 100/100 responses and zero request failures.
+This is independent accuracy evidence, not a GSM8K result from the managed
+E2E cases. The recorded native auto-KV control also scored 96.00% and showed
+the same main-PID SIGTERM shutdown behavior.
+
+The four-device 2A2F eager run failed while loading FFN experts; its graph
+case was not started. For this checkpoint, FFN EP2 assigns 64 experts per
+rank across 57 MoE layers: routed weights alone require **96.1875 GiB per
+FFN rank**, exceeding the **91.75 GiB** reported device capacity, before
+scales, shared/dense weights and runtime buffers. Reducing the batch or KV
+budget does not remove this weight-capacity limit; see the
+[capacity calculation and observed OOM](https://github.com/vllm-project/afd-plugin/pull/694#discussion_r5059354398).
+These manual/periodic cases require a checkpoint that fits their topology;
+the eight-device result does not replace the four-device cases or the
+existing four-device CUDA PR gate.
+
+The [2026-12-03 manual 4A4F report](https://github.com/vllm-project/afd-plugin/pull/694#issuecomment-7384112728)
+at `2f0b0271` used FP8 KV and recorded graph GSM8K 94.39%. It retains its
+original build scope.
+
+## Validation limits
 
 - The earlier H20-3e comparisons used the first 300 GSM8K questions.
   They do not establish full-dataset accuracy, numerical equivalence or
