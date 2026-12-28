@@ -248,9 +248,28 @@ mirror_hardwares:
       queue: mithril-h100-pool
     plugins:
       - kubernetes:
+          # Match the isolated H100 pool in vllm-project/ci-infra's
+          # buildkite/pipeline_generator/plugin/k8s_plugin.py.
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            dnsPolicy: ClusterFirst
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: h100-isolated
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 4
@@ -259,11 +278,6 @@ mirror_hardwares:
                     mountPath: /dev/shm
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
-                  # Kernel JIT caches (afdEP-comm, DeepEP, DeepGEMM); the
-                  # DeepEP M2N steps point their cache env vars here
-                  # (.buildkite/cuda/scripts/m2n-test-env.sh).
-                  - name: afd-jit-cache
-                    mountPath: /root/.cache/afd-jit
                 env:
                   - name: HF_HOME
                     value: /root/.cache/huggingface
@@ -272,19 +286,14 @@ mirror_hardwares:
                   - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
-            nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+                        optional: true
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # Keep large checkpoint downloads off the node's root disk.
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
-                  type: DirectoryOrCreate
-              - name: afd-jit-cache
-                hostPath:
-                  path: /mnt/afd-jit-cache
-                  type: DirectoryOrCreate
+                emptyDir:
+                  medium: Memory
