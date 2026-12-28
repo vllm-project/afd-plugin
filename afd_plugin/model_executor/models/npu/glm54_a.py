@@ -409,7 +409,15 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
 
             for canonical, entry in pending_kv.items():
                 if "weight" in entry and "scale" not in entry:
-                    yield canonical, entry["weight"]
+                    weight = entry["weight"]
+                    if weight.dtype != torch.bfloat16:
+                        raise ValueError(
+                            "GLM-5.4 kv_b_proj weight "
+                            f"{canonical} is {weight.dtype} but its weight_scale is "
+                            "missing; only dense torch.bfloat16 may omit the "
+                            "MXFP8 scale"
+                        )
+                    yield canonical, weight
                     continue
                 raise ValueError(
                     "Unpaired GLM-5.4 kv_b_proj checkpoint tensors for "
