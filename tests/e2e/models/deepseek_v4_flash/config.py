@@ -35,8 +35,10 @@ DSV4_ATTENTION_TP_SIZE = 4
 
 
 DSV4_SYNC_CAMP2P_CONNECTOR = "CAMP2pAFDConnector"
-# CAMP2P sizes its AFD HCCL domains through this override; the A5 and A3 runs
-# used 2048 MB. The BF16 profiles keep quant_mode 0; the MXFP8 profile sets 4.
+# Each 2A2F FFN holds half the experts. Leave room on 950DT for FP4 weight
+# conversion and the connector's own communication domains.
+DSV4_2A2F_HCCL_BUFFER_SIZE_MB = 512
+# Larger CAMP2P profiles keep their original domain budget.
 DSV4_SYNC_HCCL_BUFFER_SIZE_MB = 2048
 DSV4_SYNC_QUANT_MODE = 0
 DSV4_ASCEND_QUANTIZATION = "ascend"
@@ -89,7 +91,7 @@ DSV4_SYNC_CONNECTOR_EXTRA_CONFIG = {
 #   capture over 16 decodes, and the script's 4096 context, but without the
 #   script's native DBO, with prefix caching off, and with the case's 128-token
 #   block. It omits `--quantization`, `connector_extra_config`,
-#   and the multithread loader, and exports HCCL_BUFFSIZE=2048 itself.
+#   and the multithread loader. Both roles share the 2A2F HCCL budget.
 # - A3 runs 8A8F on sixteen dies with the parallelism its recorded deployment
 #   uses — Attention DP2/TP4 and FFN DP8/TP1 with expert parallelism — eager,
 #   with the 8192/1024 budget. Eight dies do not fit the checkpoint there.
@@ -102,11 +104,9 @@ class DSV4SyncShape(NamedTuple):
     # multiprocessing so workers re-initialize the device in a fresh process, and
     # the A5 script relies on the platform default instead.
     force_spawn: bool = True
-    # CAMP2P sizes its own AFD domains, so an inherited global HCCL_BUFFSIZE must
-    # not leak in; A5 exports one instead of sizing per domain. The recorded A3
-    # rendezvous uses the caller's address and so requires the NIC variables,
-    # while the A5 script starts both roles on 127.0.0.1.
-    keep_hccl_buffsize: bool = False
+    # A5 uses a process-wide default. A3 sizes each domain separately and
+    # removes any global HCCL_BUFFSIZE inherited from the caller.
+    hccl_buffer_size_mb: int | None = None
     npu_alloc_conf: str = DSV4_SYNC_ALLOC_CONF_EXPANDABLE
     nic_env_required: bool = True
     # Tensor-parallel size of each role; the remaining ranks of a role shard by
@@ -126,10 +126,8 @@ class DSV4SyncShape(NamedTuple):
     multithread_load: bool = True
     connector_extra_config: dict[str, int] | None = DSV4_SYNC_CONNECTOR_EXTRA_CONFIG
     quantization_from_checkpoint: bool = True
-    # A profile whose host does not return reliable answers yet sets this false:
-    # the concurrent oracle then checks that the ten requests were served
-    # together and finished, without comparing the answer. The exact check stays
-    # on for the asynchronous case, which is the one host that answers it.
+    # 2A2F and 8A8F check concurrent completion only. The MXFP8 4A4F
+    # profile also requires exact answers.
     check_answer: bool = True
     # A profile whose host launch script is the validated deployment emits only
     # the flags that script passes, instead of the case's extra deployment
@@ -188,7 +186,7 @@ DSV4_SYNC_SHAPES = {
         # multiprocessing start method, and exports its own HCCL_BUFFSIZE.
         nic_env_required=False,
         force_spawn=False,
-        keep_hccl_buffsize=True,
+        hccl_buffer_size_mb=DSV4_2A2F_HCCL_BUFFER_SIZE_MB,
         npu_alloc_conf=DSV4_SYNC_ALLOC_CONF_PLAIN,
         indexer_kv_dtype="fp8",
     ),
@@ -223,7 +221,7 @@ DSV4_SYNC_SHAPES = {
         check_answer=True,
         nic_env_required=False,
         force_spawn=False,
-        keep_hccl_buffsize=True,
+        hccl_buffer_size_mb=DSV4_SYNC_HCCL_BUFFER_SIZE_MB,
         npu_alloc_conf=DSV4_SYNC_ALLOC_CONF_PLAIN,
         indexer_kv_dtype="fp8",
     ),
@@ -430,6 +428,7 @@ def configure_mega_scenario(args: argparse.Namespace) -> None:
         max_num_batched_tokens=DSV4_SYNC_MAX_NUM_BATCHED_TOKENS,
         memory_utilization=None,
         multithread_load=False,
+        indexer_kv_dtype="fp8",
     )
 
 

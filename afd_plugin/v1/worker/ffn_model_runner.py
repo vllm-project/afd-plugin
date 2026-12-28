@@ -6,17 +6,20 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config import update_config as update_vllm_config
 from vllm.distributed.parallel_state import get_world_group, graph_capture
 from vllm.forward_context import DPMetadata, get_forward_context, set_forward_context
 from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 from vllm.model_executor.model_loader import get_model_loader
+from vllm.platforms import current_platform
 from vllm.utils.mem_utils import DeviceMemoryProfiler
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.workspace import reset_workspace_manager
 
 from afd_plugin.compat.profiler import (
@@ -47,7 +50,7 @@ from afd_plugin.v1.worker.ffn_metadata import (
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +102,12 @@ class GPUFFNModelRunner:
         self._cuda_graphs: dict[tuple, dict[str, Any]] = {}
         self._graph_memory_pool: Any | None = None
         self.prof = create_afd_gpu_profiler("ffn")
+        # Worker.load_model hands both to create_pp_transport, which builds
+        # nothing for a single pipeline stage, the only layout AFD accepts.
+        self.intermediate_tensors: IntermediateTensors | None = None
+        self.pp_handler = None
+        # A multiprocess worker polls this between RPCs. FFN moves no KV cache.
+        self.kv_connector = NO_OP_KV_CONNECTOR
 
     @staticmethod
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:
@@ -110,11 +119,24 @@ class GPUFFNModelRunner:
     def initialize_afd_connector(self) -> None:
         self.connector.init_afd_connector()
 
-    def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
-        """Load the vLLM model."""
+    def load_model(
+        self,
+        *,
+        load_dummy_weights: bool = False,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Load the vLLM model.
+
+        ``Worker.load_model`` passes the allocation scopes of the weights and
+        of the state built after them. The FFN runner builds no such state, so
+        ``runtime_allocation_context`` is accepted and never entered.
+        """
 
         model_loader = get_model_loader(self.load_config)
-        with DeviceMemoryProfiler() as profiler:
+        weights_context = weights_allocation_context or nullcontext()
+        with weights_context, DeviceMemoryProfiler() as profiler:
             if self.model is None:
                 self.model = model_loader.load_model(
                     vllm_config=self.vllm_config,
@@ -130,7 +152,7 @@ class GPUFFNModelRunner:
     def profile_run(self) -> None:
         pass
 
-    # Patch reason: vLLM 0.34.0 Worker.determine_available_memory calls
+    # Patch reason: vLLM 0.36.0 Worker.determine_available_memory calls
     # ``self.model_runner.profile_cudagraph_memory()`` on CUDA when the compile
     # config enables CUDA graphs (gpu_worker.py), and GPUFFNModelRunner does
     # not inherit that method from any native runner.
@@ -138,11 +160,11 @@ class GPUFFNModelRunner:
     # engine's memory planning is unchanged. The FFN runner captures its graphs
     # lazily from the connector loop after memory profiling, into its own
     # graph pool, so no graph memory belongs in the profiling estimate.
-    # Signature: matches vLLM v0.34.0 GPUModelRunner.profile_cudagraph_memory
+    # Signature: matches vLLM v0.36.0 GPUModelRunner.profile_cudagraph_memory
     # exactly: (self) -> int; 0 mirrors the upstream NONE-mode early return.
-    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py,
+    # Upstream: vLLM v0.36.0, vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.profile_cudagraph_memory; commit
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 770a0d5eab903ce8c34f7fd24334cb190dabae94.
     def profile_cudagraph_memory(self) -> int:
         return 0
 
@@ -154,7 +176,7 @@ class GPUFFNModelRunner:
         """
         return None
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
@@ -526,8 +548,9 @@ class GPUFFNModelRunner:
     def list_loras(self) -> set[int]:
         return set()
 
-    def reset_lora_state(self) -> None:
-        """Keep the native weight-update hook; FFN owns no LoRA state."""
+    def on_target_weights_replaced(self) -> None:
+        """Keep the native weight-update hook; the FFN has no draft model whose
+        weights derive from the target's."""
 
     @property
     def lora_config(self) -> None:
@@ -546,8 +569,8 @@ class GPUFFNModelRunner:
     # portable subset; the FFN runner owns no KV caches or attention groups)
     # and then close AFD-owned profiler and connector resources.
     # Signature: matches GPUModelRunner.shutdown; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/v1/worker/gpu/model_runner.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def shutdown(self) -> None:
         # ### PATCH START: release native-equivalent and AFD-owned GPU state.
         stop_afd_gpu_profiler(self.prof)
@@ -555,7 +578,13 @@ class GPUFFNModelRunner:
             self._reset_cuda_graphs()
             self._graph_memory_pool = None
             self.vllm_config.compilation_config.static_forward_context.clear()
+            # Compiled modules' global bytecode hooks would keep them alive.
+            if self.model is not None:
+                remove_bytecode_hooks(self.model)
             self.model = None
+            # cuBLAS workspaces created during capture keep the graph pool.
+            if current_platform.is_cuda():
+                torch._C._cuda_clearCublasWorkspaces()
             _ROPE_DICT.clear()
             reset_workspace_manager()
         finally:

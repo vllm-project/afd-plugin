@@ -26,7 +26,6 @@ def _runner_config(*, enable_dbo=False, use_ubatching=False):
     """
 
     return SimpleNamespace(
-        use_v2_model_runner=True,
         model_config=SimpleNamespace(enforce_eager=True),
         speculative_config=None,
         parallel_config=SimpleNamespace(

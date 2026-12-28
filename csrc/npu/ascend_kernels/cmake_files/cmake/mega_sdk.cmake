@@ -24,7 +24,7 @@ find_path(MEGA_TRANSFORMER_COMMON_DIR
     NO_DEFAULT_PATH)
 if(NOT MEGA_TRANSFORMER_COMMON_DIR)
     message(FATAL_ERROR
-        "Split Mega requires CANN 9.2 ops-transformer source headers. "
+        "Split Mega requires CANN ops-transformer source headers. "
         "Set ASCEND_CANN_PACKAGE_PATH or MEGA_TRANSFORMER_COMMON_DIR "
         "to the installed ascendc/common directory.")
 endif()
@@ -33,7 +33,7 @@ endif()
 # Do not silently mix the removed vendored headers with a different SDK copy.
 foreach(header
     op_kernel/mc2_moe_context.h op_kernel/mc2_kernel_utils.h
-    op_kernel/quantize_functions.h op_kernel/mc2_exception_dump.h
+    op_kernel/mc2_exception_dump.h
     op_kernel/math_util.h
     blaze/gemm/block/block_mmad_qbmm_mx.h blaze/gemm/utils/layout_struct.h
     blaze/gemm/tile/copy_weight_ub_to_l1.h blaze/gemm/tile/shift_w4_to_w8.h
@@ -63,7 +63,17 @@ set(MEGA_KERNEL_SDK_INCLUDES
     "${MEGA_TRANSFORMER_COMMON_DIR}"
     "${MEGA_TRANSFORMER_COMMON_DIR}/op_kernel"
     "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api/include"
-    "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api"
-    "${MEGA_OPBASE_INCLUDE_DIR}")
+    "${MEGA_TRANSFORMER_COMMON_DIR}/tensor_api")
+
+# CANN 9.3 moved quantize_functions.h into the MoE subdirectory. Resolve
+# the bare include from the same ops-transformer tree as the MC2 headers.
+if(NOT EXISTS "${MEGA_TRANSFORMER_COMMON_DIR}/op_kernel/quantize_functions.h")
+    if(NOT EXISTS "${MEGA_TRANSFORMER_COMMON_DIR}/moe/op_kernel/quantize_functions.h")
+        message(FATAL_ERROR "Split Mega SDK header missing: quantize_functions.h under ${MEGA_TRANSFORMER_COMMON_DIR}")
+    endif()
+    list(APPEND MEGA_KERNEL_SDK_INCLUDES "${MEGA_TRANSFORMER_COMMON_DIR}/moe/op_kernel")
+endif()
+list(APPEND MEGA_KERNEL_SDK_INCLUDES "${MEGA_OPBASE_INCLUDE_DIR}")
+
 message(STATUS "Split Mega SDK common headers: ${MEGA_TRANSFORMER_COMMON_DIR}")
 message(STATUS "Split Mega SDK OpBase headers: ${MEGA_OPBASE_INCLUDE_DIR}")

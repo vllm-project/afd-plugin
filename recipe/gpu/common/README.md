@@ -7,9 +7,12 @@ default layout and its `vllm serve` flags, and then hands over to
 recipes share: the placement (`LAYOUT` and `POD` to GPUs and data-parallel
 flags), the `afd` additional config, the decode-only benchmark hook, the
 override variables, and the two role processes (see [FFN launch](#ffn-launch)).
-The `prefill_decode_disaggregation` recipes hand over to
+The single-host `prefill_decode_disaggregation` recipes hand over to
 [`afd_disaggregation.sh`](afd_disaggregation.sh) the same way; see
-[Prefill/decode disaggregation](#prefilldecode-disaggregation).
+[Prefill/decode disaggregation](#prefilldecode-disaggregation). The GLM-5.3
+recipes that place one role per pod hand over to
+[`pd_multipod.sh`](pd_multipod.sh); see
+[Multi-pod prefill/decode](#multi-pod-prefilldecode).
 
 ## Writing a recipe
 
@@ -150,7 +153,8 @@ bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a
 ```
 
 The script starts the FFN and Attention servers in the background, writes
-`ffn.log` and `attn.log`, and waits. Send traffic to port `18000` once
+`ffn.log` and `attn.log`, and waits. If one server fails, the script stops the
+other and exits with the failure's status. Send traffic to port `18000` once
 `attn.log` prints `Application startup complete`. To see what a pod would
 run without starting anything:
 
@@ -209,3 +213,50 @@ Ctrl-C, SIGTERM, or any process exiting stops the rest in this order: `POST
 FFN stops with it), the prefill servers, the proxy. Each step waits up to
 `STOP_TIMEOUT_S` seconds (default 60). A process still running after that gets
 SIGKILL, and the script names it and exits 1.
+
+## Multi-pod prefill/decode
+
+[`pd_multipod.sh`](pd_multipod.sh) runs prefill/decode disaggregation over
+several pods, one role per pod, for models too large for one host. The GLM-5.3
+FP8 recipes use it:
+[native](../baseline/glm_5_3/prefill_decode_disaggregation/README.md) and
+[AFD decode](../DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md).
+`ROLE` selects the pod's process:
+
+| `ROLE` | Process | HTTP port |
+| --- | --- | ---: |
+| `prefill` | a pod of a native prefill instance, NIXL `kv_producer` | 18301 |
+| `decode` | a pod of a native decode instance, NIXL `kv_consumer` | 18303 |
+| `afd` | the `LAYOUT` entry `AFD_<POD_INDEX>` of an AFD decode, built by `afd_colocation.sh`; Attention is the NIXL `kv_consumer` and gets `--served-model-name`, the FFN gets neither | 18000 (Attention) |
+| `proxy` | vLLM's NIXL proxy (`tools/proxy_server.py`), the client endpoint | 18305 |
+
+A native *instance* is one engine over `PODS_PER_INSTANCE` pods of
+`GPUS_PER_POD` GPUs (DP × `TP`, expert parallel). Its pod 0 serves the API and
+leads data parallelism on port 13365; pod `k` runs `--headless` from DP start
+rank `k × GPUS_PER_POD / TP`. Every engine pod exports
+`VLLM_NIXL_SIDE_CHANNEL_HOST=$NIXL_HOST` with side-channel port 5601 (vLLM adds
+the DP rank).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ROLE` | required | One of the recipe's roles. |
+| `POD_INDEX` | `0` | This pod's index in its instance (`prefill`, `decode`) or in `LAYOUT` (`afd`). |
+| `PODS_PER_INSTANCE` / `GPUS_PER_POD` | recipe | Native instance shape. |
+| `TP` | `1` | TP size of a native instance. |
+| `LEADER_HOST` | required with several pods | Address of the instance's pod 0. |
+| `NIXL_HOST` | `hostname -i` | This pod's address as the KV peers reach it; never loopback. |
+| `UCX_TLS` | unset | NIXL transports; leave unset to let UCX pick NVLink or RDMA. |
+| `PREFILL_HOSTS` / `DECODE_HOSTS` | required for `proxy` | Instance leaders, `host` or `host:port`; the decoder port defaults to the recipe's (18303, or 18000 for an AFD decode). |
+| `PREFILL_INSTANCES` | recipe | Prefill instance count a recipe fixes (`multipod_2p_afd_mtp_fp8.sh`: 2); the proxy stops unless `PREFILL_HOSTS` lists exactly that many leaders. |
+| `PROXY_ARGS` | empty | Extra proxy flags, for example `--workers 4`. |
+| `VLLM_ARGS` | empty | Extra flags of a native instance (`ATTN_ARGS`, `FFN_ARGS` and `VLLM_ARGS` for `afd`, as in [Settings](#settings)). |
+| `SERVE_HOST` | `0.0.0.0` | Bind address of the API servers and the proxy. |
+| `AFD_REPO` | the repository holding the launcher | Root that holds `tools/proxy_server.py`. |
+| `PD_RECIPE_LIB` | next to the recipe in the repository | Path of `pd_multipod.sh`, for a recipe copied out of the repository; `afd_colocation.sh` must sit next to it. |
+| `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
+
+To run a recipe copied out of the repository, keep `pd_multipod.sh` and
+`afd_colocation.sh` together and point `PD_RECIPE_LIB` at that
+`pd_multipod.sh`. Each engine pod writes `<role>.log` (`attn.log` and
+`ffn.log` for `afd`) in its working directory and exits when its process does,
+with its status; SIGTERM to the launcher stops its servers.

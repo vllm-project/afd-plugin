@@ -11,7 +11,7 @@ combined output of every layer against the harness's dense MoE reference:
 that covers the FFN-only model, vLLM's loader and EP weight filter, expert
 placement, the M2N handshake, eager steps and a captured CUDA graph. The
 ``graph-fp8`` case stores the experts in block FP8 (Qwen's FP8 checkpoint
-layout), runs them on DeepGEMM and sends the FP8 payload.
+layout) and runs the kernel vLLM's ``auto`` picks.
 
 Teardown: a ``/stop`` on an idle FFN service cancels its control receive;
 the service releases its DeepEP lanes together with Attention (a lane's
@@ -72,10 +72,6 @@ EAGER_STEPS = 2
 GRAPH_REPLAYS = 3
 HOST = "127.0.0.1"
 EXTRA_CONFIG = {"capacity_tokens_per_rank": CAPACITY}
-FP8_PAYLOAD = "fp8_block128_fp32"
-# The FP8 case pins DeepGEMM, as the M2N guide does for block-FP8 checkpoints;
-# the FFN then reports the FP8 payload, since DeepGEMM takes FP8 input.
-FP8_MOE_BACKEND = "deep_gemm"
 # Short DeepEP and rendezvous timeouts for the Attention-first failure case.
 PEER_EXIT_EXTRA_CONFIG = {**EXTRA_CONFIG, "cpu_timeout_s": 10, "gpu_timeout_s": 10}
 PEER_EXIT_AFD_TIMEOUT_S = 30
@@ -200,9 +196,9 @@ def attention_scenario(connector: Any, args: dict[str, Any]) -> dict[str, Any]:
     warmup payload run eagerly, a capture payload captured into a CUDA graph
     on both sides, and replays with fresh inputs. Every step runs all
     ``NUM_LAYERS`` MoE layers, as the FFN service runs every layer per
-    payload. Returns the checker's worst errors and the payload count.
+    payload. Returns the worst errors, payload count and agreed wire format.
     """
-    checker = Checker(connector)
+    checker = Checker(connector, fp8=args["fp8"])
     tokens = (BUCKET,) * TOPOLOGY.attn_size
     rank = connector.role_rank
     payloads = 0
@@ -250,7 +246,11 @@ def attention_scenario(connector: Any, args: dict[str, Any]) -> dict[str, Any]:
             payloads += 1
             for (x, ids, w), out in zip(statics, outs, strict=True):
                 checker.check_combined(out, x, ids, w)
-    return {**checker.finish(), "control_payloads": payloads}
+    return {
+        **checker.finish(),
+        "control_payloads": payloads,
+        "payload_format": connector.payload_format,
+    }
 
 
 def _attention_rank_main(
@@ -298,7 +298,9 @@ def _attention_rank_main(
     except Exception:
         result["ok"] = False
         result["error"] = traceback.format_exc()
-        (out / f"scenario{role_rank}").write_text("{}")
+        (out / f"scenario{role_rank}").write_text(
+            json.dumps({"error": result["error"]})
+        )
     finally:
         if connector is not None:
             try:
@@ -357,13 +359,8 @@ def _start_ffn_service(
     graph: bool,
     extra_config: dict[str, Any],
     afd_timeout_s: int,
-    moe_backend: str | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Launch both FFN service ranks with torchrun, as an operator would.
-
-    ``moe_backend`` is passed as ``--moe-backend``; ``None`` leaves vLLM's
-    default (``auto``).
-    """
+    """Launch both FFN service ranks with torchrun, as an operator would."""
     env = {
         **os.environ,
         "CUDA_VISIBLE_DEVICES": _ffn_devices(),
@@ -420,7 +417,6 @@ def _start_ffn_service(
             if graph
             else ["--enforce-eager"]
         ),
-        *(["--moe-backend", moe_backend] if moe_backend else []),
     ]
     with log_path.open("wb") as log:
         return subprocess.Popen(
@@ -518,9 +514,12 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
     request, tmp_path, graph, fp8
 ):
     checkpoint = request.getfixturevalue("fp8_checkpoint" if fp8 else "checkpoint")
-    # The FP8 checkpoint's DeepGEMM experts take the FP8 wire.
-    extra_config: dict[str, Any] = EXTRA_CONFIG
-    attention_args = {"eager_steps": EAGER_STEPS, "graph": graph, "exit_early": False}
+    attention_args = {
+        "eager_steps": EAGER_STEPS,
+        "graph": graph,
+        "fp8": fp8,
+        "exit_early": False,
+    }
     group_port, afd_port, master_port = free_ports(3)
     status_file = tmp_path / "ffn.json"
     log_path = tmp_path / "ffn.log"
@@ -531,12 +530,11 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
         status_file=status_file,
         log_path=log_path,
         graph=graph,
-        extra_config=extra_config,
+        extra_config=EXTRA_CONFIG,
         afd_timeout_s=STARTUP_TIMEOUT_S,
-        moe_backend=FP8_MOE_BACKEND if fp8 else None,
     )
     attention = _start_attention(
-        attention_args, extra_config, (group_port, afd_port), tmp_path
+        attention_args, EXTRA_CONFIG, (group_port, afd_port), tmp_path
     )
     try:
         _wait_for(
@@ -553,11 +551,8 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
             json.loads((tmp_path / f"scenario{rank}").read_text())
             for rank in range(TOPOLOGY.attn_size)
         ]
-        assert all("control_payloads" in rank_metrics for rank_metrics in metrics), (
-            (tmp_path / "rank0.json").read_text()
-            if (tmp_path / "rank0.json").exists()
-            else metrics
-        )
+        errors = [ranked["error"] for ranked in metrics if "error" in ranked]
+        assert not errors, "\n".join(errors)
         payloads = metrics[0]["control_payloads"]
         ports = _management_ports(log_path)
         assert sorted(ports) == list(range(TOPOLOGY.ffn_size))
@@ -576,7 +571,8 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
             status = _status(port)
             assert status["phase"] == "ready"
             assert status["m2n_paired"] is True
-            assert status["payload_format"] == (FP8_PAYLOAD if fp8 else "bf16")
+            assert status["payload_format"] == metrics[0]["payload_format"]
+            assert status["experts_kernel"]
             assert status["compute_ep_world_size"] == TOPOLOGY.ffn_size
             assert status["capacity_tokens_per_rank"] == CAPACITY
             assert status["attn_tp_size"] == 1
@@ -610,7 +606,12 @@ def test_ffn_service_serves_and_stops_cleanly(  # long-test: two launchers
 
 
 def test_ffn_service_fails_when_attention_dies_first(checkpoint, tmp_path):
-    attention_args = {"eager_steps": 1, "graph": False, "exit_early": True}
+    attention_args = {
+        "eager_steps": 1,
+        "graph": False,
+        "fp8": False,
+        "exit_early": True,
+    }
     group_port, afd_port, master_port = free_ports(3)
     status_file = tmp_path / "ffn.json"
     log_path = tmp_path / "ffn.log"

@@ -3,7 +3,7 @@
 """Scoped DBO seams for the pinned native GPU ModelRunnerV2.
 
 The native UBatchRunner owns input slicing, Attention preparation, threads and
-CUDA graphs. AFD extends DP1 eligibility, dispatch and child-context metadata.
+CUDA graphs and stage contexts. AFD extends DP1 eligibility and dispatch.
 Bindings are limited to AFD Attention initialization/execution and restored on
 exit; worker initialization and dispatch run synchronously in each process.
 """
@@ -13,23 +13,23 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from types import MethodType
-from typing import Any
 
 import torch
+import torch.distributed as dist
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
-from vllm.forward_context import DPMetadata, ForwardContext, create_forward_context
+from vllm.config.fault_tolerance import ft_tp_barrier_required
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState, sync_cudagraph_and_dp_padding
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner, logger
 from vllm.v1.worker.ubatch_utils import (
-    UBatchSlices,
     check_ubatch_thresholds,
     get_num_ubatches,
 )
@@ -38,11 +38,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 # Patch reason: the native factory excludes DP1, although AFD schedules its two
 # stages locally and sends their complete metadata to the FFN control plane.
-# Patch functionality: construct the native UBatchRunner at DP1 and bind only its
-# DP1 child-context metadata factory.
+# Patch functionality: construct the native UBatchRunner at DP1 too. Its stage
+# contexts carry no DP metadata there, and AFD reads its own stage metadata.
 # Signature: matches maybe_build_ubatch_runner exactly at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/ubatch_utils.py, maybe_build_ubatch_runner;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94 (vLLM 0.36.0).
 # Removal plan: remove when native GPU DBO supports DP1.
 def maybe_build_ubatch_runner(
     vllm_config: VllmConfig,
@@ -63,56 +63,9 @@ def maybe_build_ubatch_runner(
     # ### PATCH END: permit local DP1 DBO.
 
     logger.info_once("Dual batch overlap is enabled.")
-    # ### PATCH START: bind native DP1 child metadata on this instance.
-    runner = UBatchRunner(
+    return UBatchRunner(
         vllm_config, device, model_state, attn_groups, kv_cache_config, max_num_reqs
     )
-    if parallel_config.data_parallel_size == 1:
-        runner._make_forward_contexts = MethodType(_make_forward_contexts, runner)
-    # ### PATCH END: bind native DP1 child metadata on this instance.
-    return runner
-
-
-# Patch reason: DPMetadata.make asserts DP>1 or SP; AFD DP1 uses neither.
-# Patch functionality: build the same native DPMetadata directly for this DP1
-# runner instance. Native context fields, token counts and SP methods are kept.
-# Signature: matches UBatchRunner._make_forward_contexts at the pinned commit.
-# Upstream: vllm/v1/worker/gpu/ubatch_utils.py, UBatchRunner._make_forward_contexts;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
-# Removal plan: remove when native child contexts support DP1 metadata.
-def _make_forward_contexts(
-    self,
-    ubatch_slices: UBatchSlices,
-    attn_metadata: list[dict[str, Any]],
-    slot_mappings_by_layer: list[dict[str, torch.Tensor]],
-    is_padding: list[torch.Tensor | None],
-) -> list[ForwardContext]:
-    """Build one forward context per microbatch.
-
-    The expert all-to-all runs once per microbatch, so each context's DP
-    metadata carries that microbatch's token count. Microbatching pads every
-    DP rank alike, so each rank can assume that count for the others too.
-    """
-    dp_size = self.parallel_config.data_parallel_size
-    forward_contexts = []
-    for i, ubatch_slice in enumerate(ubatch_slices):
-        num_tokens = ubatch_slice.num_tokens
-        num_tokens_across_dp = torch.full(
-            (dp_size,), num_tokens, dtype=torch.int32, device="cpu"
-        )
-        forward_contexts.append(
-            create_forward_context(
-                attn_metadata[i],
-                self.vllm_config,
-                # ### PATCH START: native metadata without the DP>1 assertion.
-                dp_metadata=DPMetadata(num_tokens_across_dp),
-                # ### PATCH END: native metadata without the DP>1 assertion.
-                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                slot_mapping=slot_mappings_by_layer[i],
-                is_padding=is_padding[i],
-            )
-        )
-    return forward_contexts
 
 
 # Patch reason: native DP1 dispatch returns before its DBO threshold decision.
@@ -120,8 +73,8 @@ def _make_forward_contexts(
 # retain native DP>1 coordination and native descriptor selection.
 # Signature: matches dispatch_cg_and_sync_dp exactly at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/dp_utils.py, dispatch_cg_and_sync_dp;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
-# 0.34 added `allow_skip_drafts`: the native call site passes it
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94 (vLLM 0.36.0).
+# `allow_skip_drafts`: the native call site passes it
 # unconditionally, so it must be accepted here. AFD's DP1 branch returns before
 # any cross-rank agreement exists (its sync is None), which makes the flag
 # irrelevant there; the DP>1 path forwards it to the native helper.
@@ -160,17 +113,22 @@ def dispatch_cg_and_sync_dp(
         dp_size: Data-parallel world size. 1 skips all cross-rank work.
         dp_rank: This rank's index in the DP group.
         max_query_len: Upper bound on per-request query length, for selecting
-            varlen decode graphs. None, as for a batch with a prefill, keeps
-            the batch out of graphs that constrain it.
+            varlen decode graphs. None, as for a batch that is not decode-graph
+            eligible, keeps the batch out of graphs that constrain it. Reusing a
+            sync replaces this with `dp_sync_state.max_query_len`, including
+            when it is None.
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
-        parallel_config: Only needed to decide whether to microbatch, so
-            callers that never do (`allow_ubatching=False`) can leave it out.
+        parallel_config: Only needed for FT coordination and to decide whether
+            to microbatch, so callers that do neither can leave it out.
         allow_ubatching: Whether this rank's batch may be split into
             microbatches. Agreed across ranks before it takes effect.
         uniform_decode: Whether this rank's batch is a uniform decode, used
             to pick the microbatching split.
+        allow_skip_drafts: Whether this rank allows skipping drafts, because
+            none of its requests can use this step's drafts. Agreed across ranks
+            (all must allow it) into `DPSyncState.skip_drafts`.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -201,7 +159,9 @@ def dispatch_cg_and_sync_dp(
             num_tokens,
             dp_sync_state.uniform_token_count if dp_sync_state else uniform_token_count,
             num_active_loras=num_active_loras,
-            max_query_len=max_query_len,
+            max_query_len=(
+                dp_sync_state.max_query_len if dp_sync_state else max_query_len
+            ),
         )
 
     if dp_size == 1:
@@ -223,8 +183,13 @@ def dispatch_cg_and_sync_dp(
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
                 )
-                if num_ubatches * num_tokens < ubatch_desc.num_tokens:
-                    # Match the native DP>1 guard against an empty trailing stage.
+                if (
+                    ubatch_desc.cg_mode == CUDAGraphMode.NONE
+                    or _trailing_ubatch_is_padding(
+                        num_tokens, ubatch_desc.num_tokens, num_ubatches
+                    )
+                ):
+                    # Same guard as the DP>1 copy below: no padding-only stage.
                     ubatch_desc = None
             if ubatch_desc is None:
                 ubatch_desc = BatchExecutionDescriptor(
@@ -271,6 +236,223 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+    )
+
+
+def _trailing_ubatch_is_padding(
+    min_num_tokens: int, padded_num_tokens: int, num_ubatches: int
+) -> bool:
+    """Whether the last midpoint-split microbatch holds only padding.
+
+    `maybe_create_ubatch_slices` starts the last microbatch at
+    `(num_ubatches - 1) * (padded // num_ubatches)`. A rank whose real tokens
+    end at or before that point replays a FULL graph over a microbatch of
+    zero-length requests, which the sparse MLA FP8 builder rejects. A
+    request-aligned split never starts the last microbatch later, so the check
+    also covers it.
+    """
+    last_start = (num_ubatches - 1) * (padded_num_tokens // num_ubatches)
+    return min_num_tokens <= last_start
+
+
+# Patch reason: the native "empty second microbatch" guard is off by one. It
+# falls back to eager only when 2 * min(tokens) < padded tokens, so a rank with
+# exactly half the padded tokens replays a FULL microbatched graph whose second
+# microbatch is padding only, and FlashMLASparse's FP8 decode builder asserts
+# `decode_query_len > 0` (GLM-5.x graph DBO).
+# Patch functionality: identical DP agreement and descriptor selection; the
+# microbatched graph is rejected whenever the trailing microbatch is padding.
+# Signature: matches sync_cudagraph_and_dp_padding exactly at the pinned commit.
+# Upstream: vllm/v1/worker/gpu/dp_utils.py, sync_cudagraph_and_dp_padding;
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94 (vLLM 0.36.0).
+# Removal plan: remove when the native guard rejects a padding-only microbatch
+# (https://github.com/vllm-project/vllm/pull/65128).
+def sync_cudagraph_and_dp_padding(
+    cudagraph_manager: CudaGraphManager | None,
+    desired_batch_desc: BatchExecutionDescriptor,
+    num_tokens: int,
+    num_reqs: int,
+    uniform_token_count: int | None,
+    dp_size: int,
+    dp_rank: int,
+    max_query_len: int | None = None,
+    num_active_loras: int = 0,
+    parallel_config: ParallelConfig | None = None,
+    allow_ubatching: bool = False,
+    uniform_decode: bool = False,
+    allow_skip_drafts: bool = False,
+) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
+    """Coordinates the batch descriptor and DP padding across all ranks.
+
+    Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
+    """
+    assert dp_size > 1, "DP size must be greater than 1"
+    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor[0][dp_rank] = num_tokens
+    tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
+    tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
+    tensor[3][dp_rank] = max_query_len or -1  # (-1 means None)
+    tensor[4][dp_rank] = int(allow_ubatching)
+    tensor[5][dp_rank] = num_reqs
+    tensor[6][dp_rank] = int(allow_skip_drafts)
+    if should_skip_dp_coordination():
+        tensor[:] = tensor[:, dp_rank, None].clone()
+    else:
+        get_dp_group().cpu_all_reduce_(tensor)
+
+    # Full width, dead slots included: returned in DPSyncState, whose
+    # consumers index it by original dp_rank.
+    num_tokens_across_dp_full = tensor[0]
+
+    if parallel_config is not None and parallel_config.enable_fault_tolerance:
+        # Per-step barrier over the TP cpu group: a faulted sibling stops
+        # arriving, so survivors fail here on the host instead of leaving
+        # an orphaned TP collective running on device.
+        if ft_tp_barrier_required(parallel_config):
+            dist.barrier(group=get_tp_group().cpu_group)
+
+        if dead_dp_ranks := get_dp_group().dead_dp_ranks:
+            # Drop the failed ranks' columns so the min / all(==1) agreements
+            # below only see ranks that are still running.
+            tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
+
+    # With dead DP ranks (FT), the dead ranks' columns were dropped above:
+    # dim 1 (per-rank) of these rows covers live ranks only.
+    num_tokens_across_dp = tensor[0]
+    cg_mode_across_dp = tensor[1]
+    uniform_token_counts_across_dp = tensor[2]
+    max_query_lens_across_dp = tensor[3]
+    allow_ubatching_across_dp = tensor[4]
+    num_reqs_across_dp = tensor[5]
+    allow_skip_drafts_across_dp = tensor[6]
+    skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
+
+    # If ranks disagree on the uniform token count, or its 0 (means None) set to None
+    synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
+    if synced_uniform_token_count == 0 or not torch.all(
+        uniform_token_counts_across_dp == synced_uniform_token_count
+    ):
+        synced_uniform_token_count = None
+
+    # Varlen decode graphs need the same query-length bound on every rank.
+    synced_max_query_len: int | None = None
+    if bool(torch.all(max_query_lens_across_dp != -1)):
+        synced_max_query_len = int(max_query_lens_across_dp.max())
+
+    if torch.all(num_tokens_across_dp == 0).item():
+        synced_desc = BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
+        )
+        return synced_desc, None
+
+    synced_num_reqs = int(num_reqs_across_dp.max())
+    if torch.all(allow_ubatching_across_dp == 1):
+        # This rank voted too, so its caller passed a config.
+        assert parallel_config is not None
+        # A uniform decode only if every rank runs the same uniform query
+        # length, so every rank reaches the same answer here.
+        uniform_decode_across_dp = uniform_decode and torch.all(
+            uniform_token_counts_across_dp == (uniform_token_count or 0)
+        )
+        if check_ubatch_thresholds(
+            parallel_config,
+            # Thresholds only grow with the token count, so holding the smallest
+            # rank to them holds every rank to them.
+            int(num_tokens_across_dp.min()),
+            uniform_decode=uniform_decode_across_dp,
+        ):
+            # Expert all-to-all requires every rank to split and pad equally.
+            # Empty microbatches run as dummy batches.
+            ubatch_num_tokens = int(num_tokens_across_dp.max())
+            num_ubatches = get_num_ubatches(parallel_config)
+            ubatch_desc = None
+            if cudagraph_manager is not None:
+                # Match a FULL microbatched CUDA graph, falling back to an eager
+                # descriptor if no graph matches.
+                ubatch_desc = cudagraph_manager.dispatch(
+                    synced_num_reqs,
+                    ubatch_num_tokens,
+                    synced_uniform_token_count,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
+                # ### PATCH START: reject a padding-only trailing microbatch.
+                if (
+                    ubatch_desc.cg_mode == CUDAGraphMode.NONE
+                    or _trailing_ubatch_is_padding(
+                        int(num_tokens_across_dp.min()),
+                        ubatch_desc.num_tokens,
+                        num_ubatches,
+                    )
+                ):
+                    # ### PATCH END: reject a padding-only trailing microbatch.
+                    # If no graph matches or one rank has an empty second
+                    # microbatch, run eager with this rank's own requests.
+                    ubatch_desc = None
+            if ubatch_desc is None:
+                ubatch_desc = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=ubatch_num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=desired_batch_desc.num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
+            # Refresh the token count to include CUDA graph padding.
+            ubatch_num_tokens = ubatch_desc.num_tokens
+            return ubatch_desc, DPSyncState(
+                num_tokens_across_dp=torch.full_like(
+                    num_tokens_across_dp_full, ubatch_num_tokens
+                ),
+                uniform_token_count=synced_uniform_token_count,
+                max_query_len=synced_max_query_len,
+                eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
+                num_reqs=synced_num_reqs,
+                skip_drafts=skip_drafts,
+            )
+
+    synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
+    if synced_cg_mode != CUDAGraphMode.NONE:
+        assert cudagraph_manager is not None, (
+            "cudagraph_manager should only be None during profile run, "
+            "where synced_cg_mode must be NONE across all DP ranks"
+        )
+        # Every rank needs the same token padding for EP.
+        # PIECEWISE descriptors still have no request padding.
+        # num_active_loras is per-rank and doesn't need cross-rank agreement.
+        synced_desc = cudagraph_manager.dispatch(
+            synced_num_reqs,
+            int(num_tokens_across_dp.max()),
+            synced_uniform_token_count,
+            num_active_loras=num_active_loras,
+            max_query_len=synced_max_query_len,
+        )
+        if synced_desc.cg_mode != CUDAGraphMode.NONE:
+            num_tokens_across_dp_full[:] = synced_desc.num_tokens
+            return synced_desc, DPSyncState(
+                num_tokens_across_dp=num_tokens_across_dp_full,
+                uniform_token_count=synced_uniform_token_count,
+                max_query_len=synced_max_query_len,
+                eager=False,
+                num_reqs=synced_num_reqs,
+                skip_drafts=skip_drafts,
+            )
+
+    # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    return (
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desired_batch_desc.num_active_loras,
+        ),
+        DPSyncState(
+            num_tokens_across_dp=num_tokens_across_dp_full,
+            uniform_token_count=synced_uniform_token_count,
+            max_query_len=synced_max_query_len,
+            eager=True,
+            num_reqs=synced_num_reqs,
+            skip_drafts=skip_drafts,
+        ),
     )
 
 

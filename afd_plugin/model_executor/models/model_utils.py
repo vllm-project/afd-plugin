@@ -8,7 +8,6 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
-    _DEEPSEEK_V41_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -21,7 +20,7 @@ from afd_plugin.config import (
 if TYPE_CHECKING:
     import torch
     from torch import nn
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     from afd_plugin.config import AFDConfig
@@ -30,9 +29,16 @@ if TYPE_CHECKING:
 
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
+    "DeepseekV41ForCausalLM": "AFDDeepseekV41RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration": "AFDQwen3_5MoeRoutedExperts",
+    "GlmMoeDsaForCausalLM": "AFDGlmMoeDsaRoutedExperts",
 }
+
+# vLLM's architecture for DeepSeek-V4.1's own DSpark drafter, which the
+# checkpoint ships.
+V41_DSPARK_DRAFT_ARCHITECTURE: Final = "DSparkV41DraftModel"
 
 # No PP, EPLB or SP MoE here: the GPU validator rejects them for every model.
 UnsupportedFeature = Literal["speculative decoding", "LoRA"]
@@ -49,6 +55,21 @@ def reject_unsupported_features(
         raise RuntimeError(f"AFD {model_name} does not support speculative decoding")
     if "LoRA" in unsupported and vllm_config.lora_config is not None:
         raise RuntimeError(f"AFD {model_name} does not support LoRA")
+
+
+def has_v41_dspark_drafter(speculative_config: SpeculativeConfig | None) -> bool:
+    """Whether DSpark runs with the drafter of the DeepSeek-V4.1 target checkpoint."""
+    if speculative_config is None or not speculative_config.use_dspark():
+        return False
+    draft = speculative_config.draft_model_config
+    target = speculative_config.target_model_config
+    # vLLM names this architecture after the target's model type, also for a
+    # draft that the speculative config loads from another model or revision.
+    return (
+        V41_DSPARK_DRAFT_ARCHITECTURE in (draft.hf_config.architectures or ())
+        and draft.model == target.model
+        and draft.revision == target.revision
+    )
 
 
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
@@ -74,25 +95,15 @@ def get_afd_model_config(
     """Return a model config that resolves to an AFD model implementation."""
 
     for model_arch in model_config.hf_config.architectures:
-        # Check the AFD alias too; it skips the registration lookup below.
-        if (
-            model_arch.removeprefix("AFD") in _QWEN3_5_MODEL_REGISTRATIONS
-            and device_type != "cuda"
-        ):
+        # Preflight accepts the AFD alias too, so resolve both spellings alike.
+        native_arch = model_arch.removeprefix("AFD")
+        if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":
             raise ValueError(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "
                 f"got device_type={device_type!r}",
             )
-        if (
-            model_arch.removeprefix("AFD") in _DEEPSEEK_V41_MODEL_REGISTRATIONS
-            and device_type != "npu"
-        ):
-            raise ValueError(
-                "AFD DeepSeek-V4.1 supports Ascend NPU execution only; "
-                f"got device_type={device_type!r}",
-            )
-        if model_arch in _MODEL_REGISTRATIONS:
-            if model_arch == "DSparkDraftModel" and device_type != "npu":
+        if native_arch in _MODEL_REGISTRATIONS:
+            if native_arch == "DSparkDraftModel" and device_type != "npu":
                 raise ValueError("AFD DSpark currently supports only the NPU backend")
             # deepcopy preserves aliasing within the copied object graph, so
             # the pure-text identity hf_text_config is hf_config is retained
@@ -100,12 +111,12 @@ def get_afd_model_config(
             # text models from multimodal models.
             afd_model_config = deepcopy(model_config)
             routed_architecture = (
-                _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(model_arch)
+                _ROUTED_EXPERTS_MODEL_ARCHITECTURES.get(native_arch)
                 if routed_experts_connector and device_type == "cuda"
                 else None
             )
             afd_model_config.hf_config.architectures = [
-                routed_architecture or f"AFD{model_arch}"
+                routed_architecture or f"AFD{native_arch}"
             ]
             return afd_model_config
     return model_config
@@ -183,9 +194,9 @@ class AFDRoutedExpertsModelHooks(AFDModelHooks):
     """Inner-model hooks for adapters that serve a routed-experts connector.
 
     Adapters whose MoE layers keep vLLM's ``RoutedExperts`` at
-    ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family, Qwen3 MoE
-    and Qwen3.5/3.6). CUDA DeepSeek V4 opts in too and overrides the lookup,
-    because its MoE block is ``layer.ffn``. Others do not expose the accessor,
+    ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family and Qwen3
+    MoE). CUDA DeepSeek V4 opts in too and overrides the lookup, because its MoE
+    block is ``layer.ffn``. Others do not expose the accessor,
     so a routed-experts runner fails at the attribute lookup instead of walking
     a layer that has no such module.
     """

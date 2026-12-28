@@ -28,22 +28,23 @@ validation_paths:
   - "tests/gpu/**"
   - "tests/npu/test_async_cam_connector.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.forward_context.DPMetadata"
   - "vLLM vllm.distributed.parallel_state"
   - "PyTorch torch.distributed process-group APIs used by the pinned runtime"
 verified_platform_refs:
   - "P2pNcclAFDConnector GPU unit and E2E paths"
   - "DeepEPM2NAFDConnector GPU unit, device, Qwen3 MoE, Qwen3.6 MoE, DeepSeek-V2-Lite and Gemma 4 E2E paths"
-  - "CAMP2pAFDConnector and CAMAsyncAFDConnector Ascend unit and E2E paths"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#88"
   - "#89"
   - "#105"
   - "#107"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # Connector contracts
@@ -72,11 +73,11 @@ native vLLM DBO retains scheduling and microbatch ownership.
 | Base surface and lazy factory | [`base.py`](../../../afd_plugin/connectors/base.py), [`factory.py`](../../../afd_plugin/connectors/factory.py) | [P2P factory and construction tests](../../../tests/unit/connectors/test_p2p_connector.py), [metadata contracts](../../../tests/unit/connectors/test_metadata.py) |
 | Payloads and control-plane codec | [`metadata.py`](../../../afd_plugin/connectors/metadata.py) | Connector unit tests and [`test_forward_context.py`](../../../tests/unit/test_forward_context.py) |
 | CUDA P2P | [`gpu/p2p.py`](../../../afd_plugin/connectors/gpu/p2p.py), [`topology.py`](../../../afd_plugin/distributed/topology.py) | [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
-| CUDA DeepEP M2N | [`gpu/deepep_m2n/`](../../../afd_plugin/connectors/gpu/deepep_m2n/), `AFDRoutedExpertsConnector` in [`base.py`](../../../afd_plugin/connectors/base.py) | [`test_deepep_m2n_connector.py`](../../../tests/unit/connectors/test_deepep_m2n_connector.py), [GPU device tests](../../../tests/gpu/README.md), [Qwen3 MoE E2E](../../../tests/e2e/models/qwen3_moe/test_qwen3_moe.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) (`test_deepseek_v2_lite_deepep_m2n`) |
+| CUDA DeepEP M2N | [`gpu/deepep_m2n/`](../../../afd_plugin/connectors/gpu/deepep_m2n/), `AFDRoutedExpertsConnector` in [`base.py`](../../../afd_plugin/connectors/base.py) | [`test_deepep_m2n_connector.py`](../../../tests/unit/connectors/test_deepep_m2n_connector.py), [`test_deepep_m2n_nccl.py`](../../../tests/unit/connectors/test_deepep_m2n_nccl.py), [`test_deepep_m2n_nixl_afd.py`](../../../tests/unit/connectors/test_deepep_m2n_nixl_afd.py), [GPU device tests](../../../tests/gpu/README.md), [Qwen3 MoE E2E](../../../tests/e2e/models/qwen3_moe/test_qwen3_moe.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) (`test_deepseek_v2_lite_deepep_m2n`) |
 | CUDA async NVSHMEM (staged) | [`gpu/async_nvshmem/`](../../../afd_plugin/connectors/gpu/async_nvshmem/) (`GpuAsyncAFDConnector`, not yet factory-registered) | [Unit tests](../../../tests/unit/connectors/gpu/async_nvshmem/test_connector.py), [GPU device tests](../../../tests/gpu/test_async_gpu.py) |
 | Ascend CAMP2P | [`npu/camp2p/connector.py`](../../../afd_plugin/connectors/npu/camp2p/connector.py) | [`test_camp2p_connector.py`](../../../tests/unit/connectors/test_camp2p_connector.py), [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py), [`test_external_routing.py`](../../../tests/unit/connectors/test_external_routing.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
 | Ascend CAM async | [`npu/async_cam.py`](../../../afd_plugin/connectors/npu/async_cam.py), [`Push/Pull sessions`](../../../afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py) | [Connector unit tests](../../../tests/unit/connectors/test_async_cam_connector.py), [CAM host contracts](../../../tests/unit/connectors/npu/test_async_cam.py), [fused routing device test](../../../tests/npu/test_async_cam_connector.py), [`test_async_cam_npu.py`](../../../tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py) |
-| Ascend Mega (A5) | [`npu/async_mega/`](../../../afd_plugin/connectors/npu/async_mega/) | [`test_connector.py`](../../../tests/unit/connectors/npu/async_mega/test_connector.py), [`test_dispatch.py`](../../../tests/unit/connectors/npu/async_mega/test_dispatch.py), [`test_mega_remote.py`](../../../tests/unit/connectors/npu/async_mega/test_mega_remote.py), [`test_mega_topology.py`](../../../tests/unit/connectors/npu/test_mega_topology.py) |
+| Ascend Mega (A5) | [`npu/async_mega/`](../../../afd_plugin/connectors/npu/async_mega/) | [`test_connector.py`](../../../tests/unit/connectors/npu/async_mega/test_connector.py), [`test_dispatch.py`](../../../tests/unit/connectors/npu/async_mega/test_dispatch.py), [`test_mega_remote.py`](../../../tests/unit/connectors/npu/async_mega/test_mega_remote.py), [`test_mega_topology.py`](../../../tests/unit/connectors/npu/test_mega_topology.py), [Mega E2E](../../../tests/e2e/models/deepseek_v4_flash/test_mega_npu.py) |
 | Process-group construction | [`afd_process_group.py`](../../../afd_plugin/distributed/afd_process_group.py) | Connector initialization tests plus platform E2E paths |
 
 ## Factory and construction
@@ -109,7 +110,7 @@ Unknown fields fail in the selected connector parser.
 | Connector | Accepted connector-specific fields |
 | --- | --- |
 | `P2pNcclAFDConnector` | None; the mapping must be empty. |
-| `DeepEPM2NAFDConnector` | `transport` (default `afdep`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
+| `DeepEPM2NAFDConnector` | `transport` (default `afdep`, `nccl` or `nixl_afd`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
 | `CAMP2pAFDConnector` | `core_num`, optional `attn_core_num` / `ffn_core_num`, `compute_gate_on_attention`, `quant_mode`, and optional positive `hccl_buffer_size`. Core counts must be positive. Gate placement follows the common `afd.compute_gate_on_attention` field; the connector-local copy is kept for compatibility and does not select the mode. `true` requires DeepSeek-V4 at TP=1; DBO/ubatching also needs Attention DP > 1 with exactly two microbatches. `quant_mode` accepts `0` (BF16 activation) and `4` (E4M3 activation with its E8M0 MX scale); `4` additionally requires the common gate field to be `true`, equal Attention and FFN rank counts between 1 and 32 per side, at least three AIV cores, and an `a2e` operator whose schema takes `x_scale` and `quant_mode`. |
 | `CAMAsyncAFDConnector` | `dynamicQuant`, `ffn_mega_moe`, `attn_ranks_per_dp`, and optional positive `hccl_buffer_size`. Attention microbatching uses native DBO configuration. |
 | `CAMAsyncMegaAFDConnector` | Optional `attn_ranks_per_dp` (number of Attention ranks per DP replica, TP x PCP). Experimental Ascend A5 eager connector; requires `async_dp=true`, `compute_gate_on_attention=true`, and `enable_fused_mc2=0`. |
@@ -341,9 +342,29 @@ metadata is present.
 | Connector | Connector-owned resources | Topology constraints and mapping |
 | --- | --- | --- |
 | CUDA P2P | AFD process group, PyNccl data communicators, separate NCCL metadata group, compiled custom-op communicator registry, and graph-oriented receive buffers/state. | Requires `A >= F`. One FFN rank is grouped with a consecutive block of Attention ranks in FFN-first ordering; the blocks differ in size by at most one, and hold `A/F` ranks each when `F` divides `A`. |
-| CUDA DeepEP M2N | AFD process group, a CPU bootstrap group for the handshake, a CPU transport group when the physical rank order differs from the role order, the connector's NCCL control group, transport buffers (one per lane), and compiled dispatch/combine kernels per bucket. | FFN-first role ordering, any `A/F`, `num_experts % F == 0`, FFN TP 1. Every NVLink domain must hold the same number of ranks, and either the FFN ranks fill the first domains (afdEP-comm FFN prefix) or every domain holds the same number of FFN ranks (afdEP-comm per-domain mode); the transport sees the ranks domain by domain, FFN first in each. The startup handshake checks payload format, model shapes, lanes, network settings, SM90+, and the FFN expert deployment on every rank before buffers are allocated. |
+| CUDA DeepEP M2N | AFD process group, a CPU bootstrap group for the handshake, a CPU transport group when the physical rank order differs from the role order, the connector's NCCL control group, and per lane an afdEP-comm transport buffer with compiled dispatch/combine kernels per bucket (`afdep`), a vLLM `PyNcclCommunicator` over the role world (`nccl`), or a NIXL AFD `ElasticBuffer` (`nixl_afd`). | FFN-first role ordering, any `A/F`, `num_experts % F == 0`, FFN TP 1. With `afdep` and `nixl_afd`, every NVLink domain must hold the same number of ranks, and either the FFN ranks fill the first domains (afdEP-comm FFN prefix) or every domain holds the same number of FFN ranks (afdEP-comm per-domain mode); the transport sees the ranks domain by domain, FFN first in each. With `nccl`, any placement; the lanes see the role world and the FFN receives token-major rows. The startup handshake checks payload format, model shapes, lanes, network settings, the transport's GPU generation (SM90+ for `afdep` and `nixl_afd`, SM80+ for `nccl`), and the FFN expert deployment on every rank before buffers are allocated. Before any communicator exists, `nccl` also gathers every rank's PyNCCL availability and whether its allocator runs with `expandable_segments:True`; a rank that cannot run the transport then fails its peers instead of leaving them blocked. |
 | Ascend CAMP2P | AFD process group, one HCCL communication group per ubatch, FFN HCCL state, Gloo metadata group, custom-op state and transfer handles. | FFN-first ordering and `A >= F`; group construction derives each FFN/Attention mapping. |
 | Ascend CAM async | Attention-first HCCL group, plugin-owned routed-only CAM operator state, per-stage pending Attention payload queues, and connector work-item state. | Role ranks map into a combined Attention-first world; Compact metadata determines the actual layer and expert interval; counts.sum() gives this chunk’s routed token count. |
+| Ascend Async Mega | One shared window and HCCL group per rank, Attention tickets and one fused FFN queue. | Attention-first ordering, static experts, sequential claims across microbatches. |
+
+### Ascend 950 Async Mega shutdown
+
+The Attention rank rejects a close with an outstanding receive. Once the
+device is idle it publishes `drained/<world_rank>`. FFN keeps its daemon
+active until every Attention rank has published. A failed wait is final,
+including on a repeated stop request.
+
+The FFN host then sets a stop word in the first non-Attention slot of its
+local control region. Only the claim leader writes the terminal device
+cursor, after a final sweep of every DP finds no work. An empty route
+can still be pending when Attention finishes. The existing barrier lets all
+cores retire the same unclaimed call and queued calls observe the terminal
+cursor. After the worker joins, device drain and peer acknowledgement
+precede window destruction. A timeout retains the resources. See the
+[Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol)
+for the timeouts and rebuild requirement.
+
+### Ascend 910C Async CAM sessions
 
 `CAMAsyncAFDConnector` owns configuration, topology, the HCCL group, startup,
 payload validation and final cleanup decisions. It selects one session at

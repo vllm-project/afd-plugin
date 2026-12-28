@@ -24,10 +24,10 @@ allocates it on the caller's stream instead.
 Grouped rows (``RoutedRows.expert_ends``) on a DeepGEMM FP8 layer run vLLM's
 grouped GEMM on the connector's layout in place instead of ``apply``'s
 permute and gather, with the routing weight folded into the second GEMM's
-fp32 input scales. vLLM v0.34.0's DeepGEMM kernel cannot take grouped input;
-revise once the supported vLLM has vllm#68224
-(``ExpertTokensMetadata.expert_input_alignment``): pass the groups to
-``DeepGemmExperts`` through the kernel instead.
+fp32 input scales. vLLM v0.36.0's DeepGEMM kernel also takes grouped input
+(``ExpertTokensMetadata.expert_input_alignment``, vllm#68224), but gathers the
+output in a separate pass. Moving to it needs an FP8 performance and output
+check on a device first.
 """
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ class DecomposedRoutedExperts(RoutedExperts):
     # RoutedExperts.__init__ selects the kernel; the rest is vLLM's own
     # constructor.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/layers/fused_moe/routed_experts.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/model_executor/layers/fused_moe/routed_experts.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def __init__(
         self,
         layer_name: str,
@@ -298,7 +298,7 @@ class _BoundLayer:
         rows = torch.empty((num_rows, self.hidden_size), device="meta")
         ids = torch.empty((num_rows, top_k), dtype=torch.int32, device="meta")
         _, _, n, k, _ = self.fused_experts.moe_problem_size(rows, self.w1, self.w2, ids)
-        # vLLM private API (v0.34.0 and main), like the steps _run calls.
+        # vLLM private API (v0.36.0), like the steps _run calls.
         self.impl._allocate_buffers(
             out_dtype=self.act_dtype,
             device=self.w1.device,
@@ -334,7 +334,7 @@ def _reads_grouped_rows(
         isinstance(fused_experts, TritonOrDeepGemmExperts)
         and not is_deep_gemm_e8m0_used()
     ):
-        # vLLM private API (v0.34.0 and main), probed with one aligned block
+        # vLLM private API (v0.36.0), probed with one aligned block
         # of rows: the receive pads every group to the alignment.
         rows = torch.empty((alignment, hidden), dtype=FP8_DTYPE, device="meta")
         if not _valid_deep_gemm(hidden_states=rows, w1=w1, w2=w2):
@@ -609,7 +609,7 @@ class FFNRoutedExperts:
         assert self._no_routes is not None
         no_weights, no_ids = self._no_routes
         impl = layer.impl
-        # vLLM private API (v0.34.0 and main): FusedMoEKernelModularImpl's
+        # vLLM private API (v0.36.0): FusedMoEKernelModularImpl's
         # _prepare, _fused_experts and _finalize are FusedMoEKernel.apply's
         # steps. Called one by one so the kernel's output is ``out``, which
         # the connector allocated in the lane's memory pool; apply would

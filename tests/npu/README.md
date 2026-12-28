@@ -40,7 +40,9 @@ connector, model weights, or shared-expert tensors.
 
 The bundled A5 Mega qualification uses its own harness and model E2E matrix.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for precision
-budgets, rank layouts, timing boundaries and reservation commands.
+budgets, rank layouts, timing boundaries and reservation commands. The
+[950DT results](../../docs/support.md#ascend-950dt-results) apply to model
+E2E runs. Standalone operator precision and timing require separate evidence.
 
 The second group covers the layered routed-expert operators,
 `gmm_swiglu_quant_v2_layered` (W13) and `grouped_matmul_layered` (W2), which

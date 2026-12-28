@@ -22,6 +22,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.layout import (  # noqa: E402
     plan_transport_layout,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
+    NIXL_AFD_TRANSPORT_TRAITS,
     LaneBuildContext,
     load_transport,
 )
@@ -220,6 +221,17 @@ def _layout(hosts: str) -> TransportLayout:
         ],
         ffn_size=2,
     )
+
+
+def test_transport_is_registered_with_its_traits(transport):
+    """Purpose: ``transport: nixl_afd`` should load a transport with its own
+    traits: SM90, NVLink placement, both receive layouts, and ``num_sms``,
+    ``num_qps`` and ``network`` ignored."""
+    assert transport.traits is NIXL_AFD_TRANSPORT_TRAITS
+    assert transport.traits.min_compute_capability == (9, 0)
+    assert transport.traits.nvlink_placement
+    assert transport.traits.expert_major_receive
+    assert transport.traits.ignored_options == {"num_sms", "num_qps", "network"}
 
 
 @pytest.mark.parametrize(

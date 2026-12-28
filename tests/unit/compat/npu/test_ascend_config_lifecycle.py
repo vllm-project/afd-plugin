@@ -54,6 +54,8 @@ def factory_namespace() -> Iterator[
             {
                 "native_option",
                 "enable_force_eplb",
+                "eplb_config",
+                "enable_fused_mc2",
                 "enable_shared_expert_dp",
                 "quantized_all_reduce_config",
                 "scheduler_config",
@@ -70,6 +72,7 @@ def factory_namespace() -> Iterator[
             unknown = set(kwargs) - self.__dataclass_fields__.keys()
             if unknown:
                 raise ValueError(f"unknown keys: {sorted(unknown)}")
+            self.eplb_config = kwargs.get("eplb_config")
             self.native_option = kwargs.get("native_option", 0)
             self.enable_force_eplb = kwargs.get("enable_force_eplb", False)
             self.enable_shared_expert_dp = kwargs.get("enable_shared_expert_dp", False)
@@ -129,6 +132,8 @@ def factory_namespace() -> Iterator[
 
     utils.__dict__["enable_sp"] = enable_sp
     utils.__dict__["clear_enable_sp"] = enable_sp.cache_clear
+    platform = types.ModuleType("vllm_ascend.platform")
+    platform.__dict__["apply_ascend_breakable_cudagraph_allowlist"] = lambda: None
     runtime_module = types.ModuleType("vllm_ascend.observability.runtime_config")
     runtime_module.__dict__["ADDITIONAL_CONFIG_STRIP_KEYS"] = frozenset(
         {
@@ -149,6 +154,10 @@ def factory_namespace() -> Iterator[
     ns: dict[str, Any] = {
         "ascend_config": native,
         "AscendConfig": NativeConfig,
+        "EplbConfig": SimpleNamespace(
+            from_additional_config=lambda options: SimpleNamespace(**options)
+        ),
+        "is_deepgemm_mega_moe_requested": lambda config: False,
         "SchedulerConfig": SimpleNamespace(
             from_additional_config=lambda config: config
         ),
@@ -170,7 +179,11 @@ def factory_namespace() -> Iterator[
     load_functions(FACTORY_PATH, ns, {"init_ascend_config"})
     with patch.dict(
         sys.modules,
-        {utils.__name__: utils, runtime_module.__name__: runtime_module},
+        {
+            utils.__name__: utils,
+            platform.__name__: platform,
+            runtime_module.__name__: runtime_module,
+        },
     ):
         yield ns, native, utils
 
@@ -180,6 +193,7 @@ class AscendConfigLifecycleTests(unittest.TestCase):
         additional = {
             "afd": {"role": "attention"},
             "enable_force_eplb": True,
+            "eplb_config": {"mode": "static"},
             "gdn_prefill_backend": "flashinfer",
             "kda_prefill_backend": "triton",
             "native_option": 1,
@@ -194,6 +208,7 @@ class AscendConfigLifecycleTests(unittest.TestCase):
             self.assertIs(config.additional_config, additional)
             self.assertEqual(additional, before)
             self.assertTrue(result.enable_force_eplb)
+            self.assertEqual(result.eplb_config.mode, "static")
             self.assertTrue(utils.enable_sp())
             for unknown_key in ("typo", "profiling_chunk_config"):
                 config.additional_config = {
@@ -210,6 +225,17 @@ class AscendConfigLifecycleTests(unittest.TestCase):
             self.assertIsNot(refreshed, result)
             self.assertIs(native.get_ascend_config(), refreshed)
             self.assertFalse(utils.enable_sp())
+
+    def test_retired_expert_pool_is_rejected_even_on_cache_hit(self):
+        config = SimpleNamespace(additional_config={"afd": {"role": "attention"}})
+        with factory_namespace() as (ns, native, _):
+            first = ns["init_ascend_config"](config)
+            config.additional_config["expert_offload_config"] = {
+                "dspark_expert_pool": {}
+            }
+            with self.assertRaisesRegex(ValueError, "dspark_expert_pool"):
+                ns["init_ascend_config"](config)
+            self.assertIs(native.get_ascend_config(), first)
 
     def test_different_vllm_config_identity_replaces_cached_runtime(self):
         config = SimpleNamespace(additional_config={})
@@ -293,6 +319,7 @@ class AscendConfigLifecycleTests(unittest.TestCase):
             for name in (
                 "vllm_ascend.patch.platform.patch_engine_core",
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler",
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.scheduler",
             )
         }
         with patch.dict(sys.modules, loaded):

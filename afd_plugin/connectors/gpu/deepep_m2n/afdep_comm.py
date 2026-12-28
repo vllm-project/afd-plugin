@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from afdep import Config, Lanes
 
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
+    AFDEP_TRANSPORT_TRAITS,
     LaneBuildContext,
     M2NLanes,
     M2NTransport,
@@ -40,6 +41,8 @@ AFDEP_FP8_PAYLOAD: Final[AfdepPayload] = "fp8"
 
 class AfdepCommTransport(M2NTransport):
     """One afdEP-comm ``Buffer`` per lane on the transport group."""
+
+    traits = AFDEP_TRANSPORT_TRAITS
 
     def build_lanes(self, context: LaneBuildContext) -> M2NLanes[DispatchHandle]:
         config = Config(

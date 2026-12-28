@@ -8,7 +8,7 @@ P2pNcclAFDConnector (implemented with vLLM's PyNcclCommunicator) is a GPU-backed
 
 Use this connector for CUDA deployments that disaggregate Attention and FFN
 workers and exchange hidden states synchronously through NCCL point-to-point
-communication. On the GPU target vLLM 0.34.0, DeepSeek MoE layers keep the native MoE forward
+communication. On the GPU target vLLM 0.36.0, DeepSeek MoE layers keep the native MoE forward
 contract and build their experts through vLLM's `FusedMoEFactory` with an AFD
 runner that sends them to the FFN role and allocates no expert weights.
 The MoE gate may run on Attention or FFN.
@@ -110,12 +110,8 @@ Examples:
 
 ## Minimal launch shape
 
-Select native ModelRunnerV2 before starting either GPU role. Attention uses
-the native V2 runner; FFN remains connector-driven. GPU V1 is unavailable.
-
-```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
-```
+Attention uses the native V2 runner. FFN remains connector-driven. See
+[the runtime settings](../configuration.md#runtime-and-execution).
 
 The commands below illustrate a DP1/TP1 launch. See the
 [runtime matrix](../support.md#tested-runtime-matrix)
@@ -161,7 +157,6 @@ and `recipe/gpu/P2pNcclAFDConnector/deepseek_v2_lite`.
 
 ## ModelRunnerV2
 
-Set `VLLM_USE_V2_MODEL_RUNNER=1` on both roles to select the V2 pairing.
 Only Attention uses the native V2 runner; FFN remains connector-driven.
 Current validation requires model-specific gate placement, static EP, PP=PCP=DCP=1,
 role-rank totals equal to DP x TP, and a registered AFD architecture. Elastic

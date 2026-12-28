@@ -373,34 +373,6 @@ def test_attention_tp2_sends_each_token_once_and_padding_unrouted(
     assert padding_rows == 1
 
 
-def test_ffn_model_hands_each_layer_routed_experts_to_the_runner():
-    """The FFN model returns each MoE layer's local experts, through the
-    conditional-generation and causal-LM shells.
-
-    Why: under DeepEP M2N the FFN runs only these experts, from the native
-    block vLLM loaded.
-    """
-    routed = [object(), object()]
-    layers = []
-    for routed_experts in routed:
-        layer = nn.Module()
-        layer.mlp = nn.Module()
-        layer.mlp.experts = nn.Module()
-        layer.mlp.experts.routed_experts = routed_experts
-        layers.append(layer)
-    model = object.__new__(adapter.AFDQwen3_5Model)
-    nn.Module.__init__(model)
-    model.layers = nn.ModuleList(layers)
-    language_model = object.__new__(adapter.AFDQwen3_5MoeForCausalLM)
-    nn.Module.__init__(language_model)
-    language_model.model = model
-    conditional = object.__new__(adapter.AFDQwen3_5MoeForConditionalGeneration)
-    nn.Module.__init__(conditional)
-    conditional.language_model = language_model
-
-    assert conditional.get_routed_experts(1) is routed[1]
-
-
 def test_ffn_compute_ffn_output_calls_native_internal_router():
     calls = []
 
@@ -478,22 +450,6 @@ def test_conditional_generation_routes_ffn_compute_to_text_model_layer():
     assert torch.equal(
         causal_lm.compute_ffn_output(hidden_states, 0), hidden_states + 1
     )
-
-
-def test_qwen_causal_model_retains_afd_aligned_cache_scope(monkeypatch):
-    monkeypatch.setattr(
-        adapter,
-        "parse_optional_afd_config",
-        lambda *_args, **_kwargs: SimpleNamespace(role="attention"),
-    )
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(mamba_cache_mode="all"),
-        scheduler_config=None,
-    )
-
-    with pytest.raises(NotImplementedError, match="AFD Qwen3.5/3.6 requires"):
-        adapter.AFDQwen3_5MoeForCausalLM(vllm_config=vllm_config)
 
 
 @pytest.mark.parametrize(

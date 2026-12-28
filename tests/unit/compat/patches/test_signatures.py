@@ -174,20 +174,20 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="dbo-factory",
         ),
         pytest.param(
-            GPU_UBATCH,
-            "UBatchRunner",
-            "_make_forward_contexts",
-            "gpu_mrv2_ubatching",
-            None,
-            id="dbo-contexts",
-        ),
-        pytest.param(
             GPU_DP,
             None,
             "dispatch_cg_and_sync_dp",
             "gpu_mrv2_ubatching",
             None,
             id="dbo-dispatch",
+        ),
+        pytest.param(
+            GPU_DP,
+            None,
+            "sync_cudagraph_and_dp_padding",
+            "gpu_mrv2_ubatching",
+            None,
+            id="dbo-padding-sync",
         ),
         pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
@@ -212,6 +212,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             None,
             "v4-workspace-slot",
             id="v4-workspace-slot",
+        ),
+        pytest.param(
+            "vllm.v1.worker.gpu.spec_decode.dspark.speculator",
+            "DSparkSpeculator",
+            "load_draft_model",
+            None,
+            "v41-dspark-drafter",
+            id="v41-dspark-drafter",
         ),
         pytest.param(
             GPU_UBATCH,
@@ -286,8 +294,8 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="npu-dbo-slicing",
         ),
         pytest.param(
-            "vllm.v1.worker.gpu.cudagraph_utils",
-            "ModelCudaGraphManager",
+            "vllm_ascend.worker.v2.aclgraph_utils",
+            "ModelAclGraphManager",
             "run_fullgraph",
             None,
             "npu-fullgraph-replay",
@@ -334,14 +342,19 @@ def test_patch_preserves_upstream_signature(
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
         adapter_module == "gpu_mrv2_ubatching"
-        or scope_name in {"fullgraph-replay", "v4-workspace-slot"}
+        or scope_name
+        in {
+            "fullgraph-replay",
+            "v4-workspace-slot",
+            "v41-dspark-drafter",
+        }
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
     # None at runtime. Resolve the source annotation against its real class.
     from vllm.config import VllmConfig  # noqa: F401
 
-    # 0.34 annotates UBatchRunner.prepare lazily; resolving that string needs
+    # vLLM annotates UBatchRunner.prepare lazily; resolving that string needs
     # the names in this frame's namespace.
     from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: F401
         BatchExecutionDescriptor,
@@ -413,6 +426,12 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter._use_flashmla_workspace_slot(binding, 0)
+    elif scope_name == "v41-dspark-drafter":
+        from afd_plugin.compat.patches import gpu_deepseek_v41_dspark as adapter
+
+        native_class = getattr(target, owner)
+        binding = native_class.__new__(native_class)
+        scope = adapter.use_v41_dspark_drafter(binding)
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

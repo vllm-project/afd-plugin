@@ -27,8 +27,9 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.v1.engine.core.EngineCore and EngineCoreProc"
   - "vLLM vllm.v1.engine.core_client.DPAsyncMPClient"
   - "vLLM vllm.forward_context.set_forward_context"
@@ -37,11 +38,11 @@ upstream_refs:
   - "vLLM-Ascend platform and fused-MoE symbols referenced by NPU patches"
 verified_platform_refs:
   - "CPU/runtime compatibility tests in tests/unit/compat"
-  - "Ascend patch evidence in NPU unit and E2E paths"
+  - "Ascend 950DT: shared and Ascend signature tests, V2-Lite and V4-Flash E2E at 401ef2544977"
 related_issues:
   - "#86"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # Compatibility and patches
@@ -86,28 +87,27 @@ pinned vLLM-Ascend commit and container image.
 
 ## Patch application lifecycle
 
-The vLLM plugin entry point applies compatibility in this order:
+The [registration lifecycle](plugin_boundary.md#registration-lifecycle)
+publishes the available A5 vendor before resolving the platform. The shared
+best-effort block imports `async_dp_engine` and `async_dp_forward_context`
+only on NPU, then `config_validation` and `engine_core` on both platforms.
+After the routing strategy and DBO yield registration steps, NPU requires
+the Ascend config factory **before** model registration. An error installing
+the factory propagates. Early installation covers direct scheduler calls
+and already imported aliases.
 
-1. perform the non-strict vLLM version check;
-2. import `async_dp_engine`, `async_dp_forward_context`, `config_validation`,
-   and `engine_core` in one best-effort block;
-3. register the plugin-owned CUDA benchmark routing strategy as a required
-   step;
-4. register the plugin-owned DBO yield operator in a best-effort block;
-5. register model mappings, which is required for registration to complete.
+AFD NPU configuration rechecks the factory and installs the platform
+wrapper. The factory excludes `afd` from the native constructor while
+keeping the original mapping. Synchronous Attention and FFN DP children
+install the factory before native config validation. Async Attention keeps
+its own engine entry point. Worker startup registers the routing ID op and
+rechecks the config patches. The ubatch runner scopes MLA task resolution
+to the active graph or manager instance during capture and replay.
 
-After Ascend platform initialization, AFD config normalization installs the
-Ascend config factory and platform-config wrapper. The factory keeps the AFD
-namespace out of native constructor arguments without changing the shared
-source mapping. Synchronous Attention and FFN DP child entry points install
-that factory before Ascend validates their config; async Attention keeps its
-AFD engine entry point. NPU worker startup verifies those config patches and
-installs the MLA graph resolver. CUDA-only plugin registration does not import
-vLLM-Ascend.
-
-To force-balance FFN-side experts, configure vLLM-Ascend's native
-`additional_config.enable_force_eplb`. The native policy cycles through all
-local routed experts. The Attention-side Async CAM `AFD_FORCE_BALANCED_TOPK_IDS`
+For synthetic FFN routing in performance tests, configure vLLM-Ascend's
+native `additional_config.enable_force_eplb`. By default it distributes
+routes across EP ranks. `force_eplb_peak_to_mean` can request a skewed
+distribution. The Attention-side Async CAM `AFD_FORCE_BALANCED_TOPK_IDS`
 switch is a separate AFD routing path.
 
 Python module import provides process-level one-time execution in the ordinary
@@ -124,24 +124,44 @@ not the package dependency policy.
 
 | Patch and upstream symbols | AFD delta and non-AFD path | Application, guard, and idempotence | Validation | Removal or upstream plan |
 | --- | --- | --- | --- | --- |
-| [`async_dp_engine.py`](../../../afd_plugin/compat/patches/async_dp_engine.py): `EngineCoreProc.run_engine_core` and `vllm.v1.engine.utils.launch_core_engines` with its imported aliases | Async-DP Attention selects regular `EngineCoreProc`. The copied launch disables DP wave coordination for AFD async Attention and retains coordinator statistics. The request client uses upstream behavior. | Imported by `register_afd`; the installer keeps the target/dev guard. Its plugin-owned process target reapplies the engine-core loop in spawn children, and the Ascend late re-apply is scoped to AFD async Attention so vLLM-Ascend's own `run_engine_core` wrap is overridden only there. | [`test_async_dp_engine.py`](../../../tests/unit/compat/patches/test_async_dp_engine.py) covers async-DP Attention process selection, non-AFD MoE DP preservation, wave-coordination gating, target-version isolation, backend-override rebinding, and reload idempotence. | Remove when vLLM exposes role-selectable async-DP engine scheduling and wave policy. |
-| [`async_dp_forward_context.py`](../../../afd_plugin/compat/patches/async_dp_forward_context.py): `vllm.forward_context.set_forward_context` plus already-imported worker aliases | Skips native `DPMetadata` construction/coordination only for AFD async-DP; otherwise uses the copied upstream flow. | Imported by `register_afd`; same target/dev/unknown guard. Rebinds known already-imported aliases so callers do not retain the old function. | [`test_async_dp_forward_context.py`](../../../tests/unit/compat/patches/test_async_dp_forward_context.py) covers async skip and non-async coordination. | Remove when vLLM supports a per-engine-role opt-out from native MoE DP metadata coordination. |
-| [`config_validation.py`](../../../afd_plugin/compat/patches/config_validation.py): `EngineArgs.create_engine_config`, `VllmConfig.__post_init__` | For AFD-owned ubatching with a non-DeepEP backend, temporarily presents `deepep_low_latency` during upstream validation and restores the configured backend. After upstream platform normalization, maps an initial `worker_cls="auto"` to the role-specific CUDA or standard Ascend AFD worker. Native hybrid/multimodal DBO rejection remains intact, including Qwen3.5/3.6 GDN models. | Imported by `register_afd`; accepts the target version, development versions, or missing version metadata. Saves originals on upstream modules under AFD-specific attributes before installing wrappers. Explicit worker paths and non-AFD configs are not remapped. | [`test_config_validation.py`](../../../tests/unit/compat/patches/test_config_validation.py) covers backend relaxation, four role/platform mappings, explicit and non-AFD preservation, repeated validation, unsupported platforms, and dev versions. | Remove the backend branch when upstream validation distinguishes plugin-owned ubatching; remove worker mapping when vLLM offers plugin-owned role-aware worker selection. |
-| [`engine_core.py`](../../../afd_plugin/compat/patches/engine_core.py): `EngineCore.__init__`, `_initialize_kv_caches`, `shutdown`; `EngineCoreProc.run_busy_loop`; `DPEngineCoreProc.run_busy_loop` | AFD FFN becomes a connector daemon: construct executor, skip scheduler/KV setup, return an empty KV-shaped result on late paths, start/monitor/stop the FFN worker loop, and use FFN-safe shutdown. Non-FFN branches copy pinned upstream behavior. | Imported by `register_afd`; Installs under the target/dev compatibility check (also permitting missing version metadata); no saved-original sentinel. Direct class assignment remains tied to the pinned upstream implementation. | [`test_engine_core.py`](../../../tests/unit/compat/patches/test_engine_core.py) covers FFN initialization, non-FFN behavior, and daemon start/stop; role runtime tests cover error propagation. | Remove when vLLM offers a headless connector-daemon engine lifecycle or an executor mode that does not require scheduler/KV ownership. |
+| [`async_dp_engine.py`](../../../afd_plugin/compat/patches/async_dp_engine.py): `EngineCoreProc.run_engine_core` and `vllm.v1.engine.utils.launch_core_engines` with its imported aliases | The pinned vLLM copies select `EngineCoreProc` for async-DP Attention and disable wave coordination while retaining coordinator statistics. They leave `DPEngineCoreProc` available for late Ascend subclasses. DP1, non-MoE and ordinary DP launches retain upstream selection. | On NPU, `register_afd` installs the launch aliases under the target/dev guard and preserves any existing backend process entry point. Only async Attention rebinds the process target after Ascend configuration. | [`test_async_dp_engine.py`](../../../tests/unit/compat/patches/test_async_dp_engine.py) covers both registration orders, late subclassing, engine selection, overlapping launches, coordinator statistics and store lifetime, failure notification, shutdown during construction and version isolation. | Remove when vLLM exposes role-selectable async-DP engine scheduling and wave policy. |
+| [`async_dp_forward_context.py`](../../../afd_plugin/compat/patches/async_dp_forward_context.py): `vllm.forward_context.set_forward_context` plus already-imported worker aliases | Skips native `DPMetadata` construction/coordination only for AFD async-DP; otherwise uses the copied upstream flow. | Imported by `register_afd` on NPU with the same target/dev/unknown guard. Rebinds known already-imported aliases so callers do not retain the old function. | [`test_async_dp_forward_context.py`](../../../tests/unit/compat/patches/test_async_dp_forward_context.py) covers async skip and non-async coordination. | Remove when vLLM supports a per-engine-role opt-out from native MoE DP metadata coordination. |
+| [`config_validation.py`](../../../afd_plugin/compat/patches/config_validation.py): `EngineArgs.create_engine_config`, `VllmConfig.__post_init__` | For AFD-owned ubatching with a non-DeepEP backend, temporarily presents `deepep_low_latency` during upstream validation and restores the configured backend, also on an expert-parallel draft. CUDA resolves `all2all_backend="auto"` to `allgather_reducescatter` to avoid a one-sided backend on B200 and GB200. Ascend preserves native SP derivation. AFD selects `dispatch-combine-overlap` for DBO and explicit ubatching on both platforms and rejects other schedules. After upstream platform normalization, maps an initial `worker_cls="auto"` to the role-specific CUDA or standard Ascend AFD worker. The text-only V4.1 Mega path filters the PCP and multimodal DBO checks. Qwen3.5/3.6 GDN rejection remains intact. | Imported by `register_afd`; accepts the target version, development versions, or missing version metadata. Saves originals on upstream modules under AFD-specific attributes before installing wrappers. Explicit worker paths and non-AFD configs are not remapped. | [`test_config_validation.py`](../../../tests/unit/compat/patches/test_config_validation.py) covers schedule selection and rejection, backend relaxation, four role/platform mappings, explicit and non-AFD preservation, repeated validation, unsupported platforms, and dev versions. | Remove the backend branch when upstream validation distinguishes plugin-owned ubatching; retire schedule selection when upstream supports connector-specific handoffs and remove worker mapping when vLLM offers role-aware worker selection. |
+| [`engine_core.py`](../../../afd_plugin/compat/patches/engine_core.py): `EngineCore.__init__`, `_initialize_kv_caches`, `shutdown`; `EngineCoreProc.run_busy_loop`; `DPEngineCoreProc.run_busy_loop` | AFD FFN becomes a connector daemon: construct executor, skip scheduler/KV setup, return an empty KV-shaped result on late paths, start/monitor/stop the FFN worker loop, and use FFN-safe shutdown. For every non-FFN engine, `shutdown` is a copy of the pinned upstream source and the other wrappers call the native method. | Installed by `register_afd` for target/dev versions or missing version metadata. Reloads retain the native method wrappers and rebind the shutdown copy. | [`test_engine_core.py`](../../../tests/unit/compat/patches/test_engine_core.py) covers FFN initialization, non-FFN behavior, and daemon start/stop; role runtime tests cover error propagation. | Remove when vLLM offers a headless connector-daemon engine lifecycle or an executor mode that does not require scheduler/KV ownership. |
 | [`npu/ascend_platform.py`](../../../afd_plugin/compat/patches/npu/ascend_platform.py): `NPUPlatform.check_and_update_config` | Snapshots AFD DBO state, runs upstream normalization, and restores configured `enable_dbo`, `ubatch_size`, and `all2all_backend` in `finally`; non-AFD behavior is unchanged. | Installed through the config facade during AFD NPU normalization and verified again by the worker runtime facade; no version guard. Saves the original on the class and uses a class sentinel. The runtime facade caches success only after the wrapper is installed, so an early missing vLLM-Ascend import remains retryable. | [`test_runtime.py`](../../../tests/unit/compat/test_runtime.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py). | Remove when vLLM-Ascend recognizes plugin-owned DBO workers or no longer clears these fields. |
-| [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves config identity, validation, singleton publication, and cache refresh. DP children install the factory before native Ascend initialization. | Installed by the NPU config facade; rebinds already-loaded aliases. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
+| [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves KV and retired-option checks before cache hits, typed EPLB resolution, config identity, singleton publication and cache refresh. DP children install the factory before native Ascend initialization. | Installed at NPU registration and rechecked by the config facade. Rebinds loaded aliases including the Mooncake SFA scheduler. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
 | [`v1/worker/npu/mla_graph.py`](../../../afd_plugin/v1/worker/npu/mla_graph.py): `UpdatableGraph.register_task` and `ModelAclGraphManager._updatable_graph_replay` | Capture tags each native provider with its ubatch ID. Replay supplies live per-ubatch Attention metadata to native task resolution. Ascend owns task handles, events, workspaces, and update order. | Bind the active graph instance during capture and the graph manager instance during replay. Each scope restores the prior method binding on exit. | [`test_npu_mla_graph.py`](../../../tests/unit/v1/worker/test_npu_mla_graph.py) covers equal-shape ubatches and restoration after a replay error. [Lite Graph + DBO E2E](../../../tests/npu/README.md) checks live two-stage replays on each A/F rank. | Remove when native capture and replay accept ubatch IDs and separate per-ubatch metadata. |
 | [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 
 [`gpu_deepseek_v4_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v4_dbo.py)
-records the pinned source, four workarounds, upstream PRs and removal conditions.
-The CUDA runner scopes input/indexer preparation and reserves workspace before
+records the pinned source, three workarounds, upstream PRs and removal conditions.
+The CUDA runner scopes input preparation and reserves workspace before
 profiling; on Attention, each V4 layer uses an AFD subclass of the selected
 attention class that applies the padding guard. Instance bindings are restored
 on exit. Regressions live in
 [`test_gpu_deepseek_v4_dbo.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v4_dbo.py)
+and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
+
+## Temporary CUDA DeepSeek-V4.1 DSpark drafter fix
+
+[`gpu_deepseek_v41_dspark.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dspark.py)
+replaces `DSparkSpeculator.load_draft_model` on one speculator instance while
+AFD Attention loads its model. vLLM loads V4.1's drafter (the checkpoint's
+`mtp.*` stages) with the target's expert parallelism and EP weight filter: an
+Attention rank would shard the drafter's experts over the Attention DP group,
+and the filter, which takes its expert count from the target's config (384),
+would skip the drafter's own experts (ids 0-127) on every rank but the first.
+The copy builds the drafter's experts whole on the rank
+(`use_local_drafter_experts` in the V4.1 adapter) and loads them with the
+filter off. Both parts stay until vLLM can load a drafter without the target's
+expert parallelism, which nothing upstream offers yet. The filter's wrong
+expert count is [vllm#70841](https://github.com/vllm-project/vllm/issues/70841),
+but its open fixes ([vllm#66045](https://github.com/vllm-project/vllm/pull/66045)
+and [vllm#72728](https://github.com/vllm-project/vllm/pull/72728)) would still
+load only the rank's share of the drafter's experts. Regressions live in
+[`test_gpu_deepseek_v41_dspark.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v41_dspark.py)
 and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
 
 ## Non-patch compatibility adapters
@@ -155,7 +175,7 @@ These modules adapt upstream behavior without replacing a global symbol:
 | [`compat/npu/feature_validation.py`](../../../afd_plugin/compat/npu/feature_validation.py) | Runs after common Worker admission; parses connector extras and checks additional DSV4/DSpark, quantization, plain MLA graph, topology and capacity restrictions. |
 | [`compat/npu/routing_ids.py`](../../../afd_plugin/compat/npu/routing_ids.py) | Registers the opaque `afd_balance_routing_ids_` custom op. It reads Ascend's live profile flag inside the op and balances logical expert IDs in place during profiling or when forced. NPU worker construction registers it before the first Attention-side gate; standalone scripts must import the module after device initialization and before using the op. |
 | [`compat/npu/forward_context.py`](../../../afd_plugin/compat/npu/forward_context.py) | Uses native `set_forward_context` and the Ascend MRV2 profile override for connector-driven FFN compute, installing AFD metadata and the model instance in `additional_kwargs`. |
-| [`compat/npu/ops.py`](../../../afd_plugin/compat/npu/ops.py) | Discovers plugin-owned CAMP2P and routed-only async CAM operators with explicit missing-runtime errors; operator build/runtime ownership is documented in [execution platforms](execution_platforms.md). |
+| [`compat/npu/ops.py`](../../../afd_plugin/compat/npu/ops.py) | Discovers plugin-owned CAMP2P, routed-only Async CAM and Async Mega operators with explicit missing-runtime errors; operator build/runtime ownership is documented in [execution platforms](execution_platforms.md). |
 
 Several scoped upstream adaptations live with their semantic owners rather
 than this patch directory. Model dummy runs and V2 execution temporarily wrap
@@ -273,8 +293,7 @@ path.
 The inventory covers current production patch files, but the document remains
 **draft** because:
 
-- `engine_core` has a target/dev version check but no saved-original
-  idempotence sentinel; scoped native DBO adapters rely on pinned private APIs;
+- scoped native DBO adapters rely on pinned private APIs;
 - best-effort grouped imports can produce a partially applied patch set;
 - the exact vLLM-Ascend source commit is documented but not pinned as package metadata;
 - owners have not approved the candidate invariants as normative contracts.

@@ -46,6 +46,8 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
+  - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/gpu_config.py"
   - "tests/e2e/environment.py"
@@ -56,17 +58,18 @@ validation_paths:
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
   - "tests/e2e/models/gemma4/test_gemma4.py"
 upstream_refs:
-  - "vLLM 0.34.0 CUDA serving, MRV2 execution and shutdown interfaces"
-  - "vLLM 0.34.0 Ascend serving and shutdown interfaces"
+  - "vLLM 0.36.0 CUDA serving, MRV2 execution and shutdown interfaces"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "lm-evaluation-harness GSM8K task and local-completions API"
   - "pytest parameterized test IDs"
 verified_platform_refs:
   - "CUDA DeepSeek-V2-Lite"
-  - "Ascend NPU DeepSeek-V2-Lite"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "CUDA Qwen3 MoE"
   - "CUDA Qwen3.6 MoE"
 related_issues: []
-last_reviewed: 2026-11-17
+last_reviewed: 2026-12-28
 ---
 
 # E2E testing
@@ -83,7 +86,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-84 existing definitions: 63 CUDA and 21 NPU. Stable node IDs and the 16
+102 existing definitions: 81 CUDA and 21 NPU. Stable node IDs and the 21
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -99,13 +102,14 @@ configuration does not generate a common scenario matrix across all models.
 The DSV4.1 manual watch uses the same Case path for the 4A4F synchronous
 CAMP2P deployment: three rounds of four chat requests exercise repeated
 generation, with Engram only on Attention. It is a liveness/plumbing and
-lifecycle gate, not an accuracy or graph-replay qualification, and it is not
-one of the 16 CI selections.
+lifecycle gate, not an accuracy or graph-replay qualification, and CI does not
+select it.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
 executes declared phases through the serializable Task interface and writes
-`run.json` after cleanup. GSM8K is shared; DSV4's concurrent answer/plumbing
+`run.json` after cleanup; `run.json.ffn_service` records each FFN service rank's
+experts kernel and wire format. GSM8K is shared; DSV4's concurrent answer/plumbing
 semantics remain model-local. Its two concurrent rounds and GSM8K are phases,
 including their existing sample, repetition and concurrency requirements.
 
@@ -119,8 +123,9 @@ The shared capabilities needed by existing DSV4 profiles are explicit:
 per-role arguments/additional configuration and native DBO, connector extra
 configuration, a pinned Attention rendezvous address, exact compilation
 configuration, and `cleanup_profile`. Sync connectors start FFN then Attention;
-async CAM starts Attention then FFN. The NPU async profile alone keeps its
-scoped FFN process-ownership cleanup exception; other profiles are strict.
+Async CAM and Async Mega start Attention then FFN. Only the legacy Async CAM
+profile keeps its scoped FFN process-ownership cleanup exception. The A5
+Mega pytest profiles require graceful shutdown.
 `Deployment.ffn_service` replaces the FFN role's `vllm serve` with the
 standalone FFN service, one `torchrun` node per host or pod holding FFN ranks.
 On one host, readiness adds every rank's `/ready`; multi-pod relies on the
@@ -134,7 +139,8 @@ sweeps FFN processes by run environment.
 `Deployment.dbo_for_role()` resolves this rule for commands, probe validation
 and role logging. A DBO check requires it on every named role, so Attention-only
 native DBO does not imply FFN DBO.
-NPU async CAM declares 60-second worker, 90-second service and 120-second runner
+NPU Async CAM and the A5 Mega pytest cases declare 60-second worker,
+90-second service and 120-second runner
 shutdown budgets. The worker budget is an environment default, independent of
 the service CLI timeout. Existing worker environment overrides are retained and
 recorded in the effective configuration. Other profiles keep their declared
@@ -213,6 +219,7 @@ tests/e2e/
 ├── runner.py                # Case phase execution; remaining legacy entries
 ├── deployment.py            # Case commands, service startup and cleanup
 ├── checks/mrv2.py           # Host probe preparation and phase windows
+├── checks/speculative.py    # Per-engine drafted and accepted token counters
 ├── mrv2_evidence.py         # Worker-side probe
 ├── ffn_service_evidence.py  # Same probe for the standalone FFN service
 ├── accuracy/<task>.py       # Shared workload and result validation
@@ -267,34 +274,52 @@ cleanup. Production code does not depend on the E2E harness.
 | `afd-v2-graph-tp2` | CUDA ModelRunnerV2 graph, Attention TP2 + FFN TP2 | 4 | V2 tensor-parallel full-decode graph path. |
 | `afd-v2-eager-dbo-dp2` | CUDA ModelRunnerV2 eager DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with eager DBO enabled. |
 | `afd-v2-graph-dbo-dp2` | CUDA ModelRunnerV2 graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
+| `afd-deepep-m2n-nccl-eager-2a2f` | CUDA DeepEP M2N over NCCL, eager, Attention DP2 + FFN DP2 | 4 | Data-parallel lifecycle and accuracy. |
+| `afd-deepep-m2n-nccl-graph-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention DP2 + FFN DP2 | 4 | Data-parallel full-decode graph path. |
+| `afd-deepep-m2n-nccl-graph-dbo-2a2f` | CUDA DeepEP M2N over NCCL, graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
+| `afd-deepep-m2n-nccl-graph-tp2-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention TP2 + FFN DP2 | 4 | Attention tensor-parallel full-decode graph path. |
 
-CUDA ready/merge CI selects seven DeepSeek-V2-Lite cases: the native baseline
-and the six DP2/TP2/DBO V2 cases. The V2 DP2 cases replace the three duplicate
-GPU 2A2F cases; the eager/DBO comparison retains 128 samples, concurrency 12
-and the 0.27 accuracy threshold. The backend-neutral 2A2F IDs remain available
+CUDA ready/merge CI selects eleven DeepSeek-V2-Lite cases: the native baseline,
+the six DP2/TP2/DBO V2 cases, and the four DeepEP M2N NCCL-transport cases
+above. The V2 DP2 cases replace the three duplicate GPU 2A2F cases; the
+eager/DBO comparison and the NCCL eager and Graph + DBO cases use 128 samples,
+concurrency 12 and the 0.27 accuracy threshold. The backend-neutral 2A2F IDs remain available
 for NPU. The `test_deepseek_v2_lite` entry collects 13 GPU cases, including
 1A1F, 2A1F and the local-only `afd-v2-graph-dbo-tp2`; its NPU selection
 collects seven. The P2P entries across DeepSeek, Qwen3 MoE and Qwen3.6 MoE
 contain 20 CUDA cases (13 + 4 + 3). Separate DeepEP M2N entries add five GPU-only
 cases each for DeepSeek and Qwen3 MoE, and standalone FFN service entries add
-five each. Unfiltered DeepSeek module collection includes its ten DeepEP and
-FFN service IDs even on NPU; NPU runs select the P2P entry or
-explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
+five each. The DeepEP M2N NCCL-transport entries add four GPU-only cases for
+DeepSeek and three for Qwen3 MoE. Unfiltered DeepSeek module collection includes its fourteen DeepEP,
+FFN service and NCCL-transport IDs even on NPU; NPU runs select the P2P entry or
+explicit node IDs. The local-only TP2 Graph + DBO case is outside the eleven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
 controls and two GPU-only standalone FFN service cases, with no `vllm serve`
 M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
-([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
+GLM-5.3 entry (`tests/e2e/models/glm_5_3`, 8 GPUs, outside CI) runs its AFD
+cases on the FFN service only
+(`afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f`;
+DBO micro-batches decode only, MTP runs on Attention), with no `vllm serve`
+twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
+Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
+which reads `/metrics` before and after the task: every Attention engine must
+draft and accept tokens, and accept no more than it drafted. They set no
+acceptance-rate or throughput threshold.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
 execution summaries after evaluation. The summaries must prove actual replay
 or two-stage execution; dummy/profile/capture work does not qualify. Pure
 eager and native baseline cases, and performance comparisons, omit the probe.
-NPU DBO retains its live split check from existing runtime logs.
-CUDA ready/merge CI runs in one 80-minute job. Put slower coverage in a
+The NPU V2-Lite graph and DBO profiles also use the worker extension on
+both roles. The Mega DBO check covers Attention because the FFN executor
+uses a single lane.
+CUDA ready/merge CI runs the seven P2P and baseline cases in one 80-minute job
+and the four NCCL-transport cases in a 40-minute job. Put slower coverage in a
 scheduled job.
 
 Prefer graph coverage. Keep one eager smoke test unless a feature cannot run in
@@ -334,26 +359,43 @@ FFN-side gating. A5 uses four devices, Attention/FFN DP2/TP1, ACL graph, and
 execution, and the 8192/1024 budget. Plugin a2e/e2a operators transfer
 activations and Hash-layer token IDs without a CAM vendor package. These
 profiles check ten concurrent, nonempty, finished responses and service
-liveness; they do not check answer correctness. A5 keeps DBO off and still
-produces incorrect concurrent answers. A3 answer correctness remains
-unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
-the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
-The async case retains its exact-answer check.
+liveness. Earlier A5 failures with DBO disabled are recorded in the
+[profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
+These profiles do not gate answer correctness. The eight-device MXFP8
+4A4F profile and the async concurrent completion tests check exact answers.
+
+The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
+adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite
+pytest IDs, one V4-Flash sync graph ID and two Mega TP1 IDs. The standalone
+V2-Lite eager DBO and V4-Flash eager Mega CLI scenarios are additional
+runs. On NPU, split V2-Lite graph cases reserve MLA prefill headroom by
+setting Attention memory utilization to `0.85`. V4-Flash 2A2F uses 512 MiB
+global HCCL buffers and the A5 FP8 indexer cache.
+
+For A5 Mega, the reservation guard verifies device ownership and cleanup.
+Each pytest case checks 1 + 32 + 32 decode answers, GSM8K at the default
+300 questions with a 0.85 threshold and a 64-request prefill phase.
+DBO requires live two-stage execution on every Attention rank in both
+concurrent decode rounds and prefill. The CLI checks ten simultaneous
+answers. The [support record](../../support.md#ascend-950dt-results)
+distinguishes command cleanup from graceful internal worker termination.
 
 `afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
 watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
 Engram only on Attention, and a full-decode graph launch. It sends three rounds
 of four chat requests and verifies repeated non-empty answers, service liveness,
 and strict cleanup. It does not check answer correctness or qualify graph
-replay, and it is outside the four-device PR gate and the 16 CI selections.
+replay, and it is outside the four-device PR gate and the CI selections.
 
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
 native MRV2
-eager/graph (DP2/TP1/EP2) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
+eager/graph (DP2/TP2/EP4) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
 role), using at most four devices. Four independent DBO cells pair the same
-native and AFD eager/graph modes. Native DBO requires a compatible upstream
-communication backend; the harness preserves configuration rejection. The native
+native and AFD eager/graph modes. Native DBO runs on the `deepep_low_latency`
+backend, since vLLM rejects its default one. Both native DBO cells are strict
+expected failures on vLLM 0.36, whose V4 compressor rejects the misaligned
+second stage; AFD aligns it. The native
 probe observes request-time microbatch slices and counts only successful
 parent execution with real tokens in both children; AFD probes observe both
 roles. Graph+DBO requires consecutive matching-layout replays.
@@ -390,22 +432,36 @@ standalone FFN service. Over M2N the FFN receives routes, not token IDs, so
 there is no A/F Hash input to pair. Each concurrent round instead records
 the top candidates' logprobs of every generated token and compares them with
 the native control `baseline-dsv4-flash-eager-dp4`, which the pytest entry
-runs once before the cells. The control uses the FFN's experts kernel, and
-DP4/EP4 to fit 80 GB devices.
+runs once before the cells. The control and the FFN both run the experts
+kernel vLLM picks for the device; the control uses DP4/EP4 to fit 80 GB devices.
 Both runs pass the exact-answer check, so their tokens align. The phase
 fails when the cell lists too few of the control's candidates, or when the
 mean logprob gap over the candidates both list is too large; both limits are
 model-local. A cell run without a control
 (`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE`) is a debug run and cannot qualify.
 
+CUDA DeepSeek-V4.1-Flash has its own suite in
+`tests/e2e/models/deepseek_v41_flash/test_gpu.py`, on six devices: a native
+DP6/EP6 eager control, AFD 2A4F eager/graph over DeepEP M2N with the FFN on
+the standalone service, and the graph case with DSpark on Attention. All run
+the experts kernel vLLM picks, text only and without SWA bounded replay.
+Each case runs the CUDA V4 concurrent rounds and GSM8K; the AFD cases
+also check graph execution on both roles. As for the V4 DeepEP M2N cells, the
+pytest entry runs the native control once, and the AFD eager and graph cases
+compare their token logprobs with it, with V4.1's own limits. The DSpark case
+wraps GSM8K in `SpeculativeTask` with a minimum acceptance: every Attention
+engine must accept at least 20% of its draft tokens.
+V4.1 has no Hash layers, so there is no Hash-input pairing. See the
+[commands](../../../tests/e2e/README.md#dsv41-flash-cuda-qualification).
+
 The 2A1F cases use three of the four devices (two Attention ranks and one
 FFN rank). DeepSeek-V2-Lite eager/graph remain local-only; its graph+DBO
 case and all Qwen3/Qwen3.6 suite scenarios run in weekly CI.
 
-The ModelRunnerV2 matrix is CUDA-only in the current E2E harness. Its local
+The `afd-v2-*` scenario names are CUDA-only in the current E2E harness. Its local
 1A1F cases are `afd-v2-eager-1a1f` and `afd-v2-graph-1a1f`; CI selects the four
 DP2/TP2 and two DBO cases by exact node ID on `l4_4`. Ascend ModelRunnerV2
-has separate V2-Lite hardware evidence recorded in [PR #425](https://github.com/vllm-project/afd-plugin/pull/425#issuecomment-6063910923);
+has [950DT evidence](../../support.md#ascend-950dt-results) and historical V2-Lite results in [PR #425](https://github.com/vllm-project/afd-plugin/pull/425#issuecomment-6063910923);
 the generic V2 scenario entry points remain CUDA-only.
 
 The Qwen3.5/3.6 adapter-family suite uses `Qwen/Qwen3.6-35B-A3B`, the native
@@ -427,7 +483,8 @@ Separate local-only DeepEP M2N entries run `compute_gate_on_attention=true` on
 standalone FFN service. Multimodal, NPU, pipeline-parallel, asynchronous, and
 multi-node execution are outside this case; quantization is unverified.
 `AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
-transport of the Qwen3 MoE DeepEP M2N entries; with `nixl_afd`, the FP8-experts
+transport of the Qwen3 MoE DeepEP M2N entries other than the `nccl` ones,
+which always run `nccl`; with `nixl_afd`, the FP8-experts
 entries (Humming, Marlin) skip until they have run on it.
 
 ## Accuracy gate
@@ -437,10 +494,10 @@ entries (Humming, Marlin) skip until they have run on it.
 | Task | GSM8K | GSM8K |
 | Few-shot examples | 8 | 8 |
 | Generated-token limit | 512 | 512 |
-| Samples | first 7 for ordinary cases; default DBO floors at 24; V2 DP2 eager/DBO comparison defaults to 128 | first 7; all DBO cases floor at 24 |
+| Samples | first 7 for ordinary cases; default DBO floors at 24; V2 DP2 eager/DBO comparison and NCCL eager/graph-DBO cases default to 128 | first 7; all DBO cases floor at 24 |
 | Metric | GSM8K exact match | GSM8K exact match |
 | Minimum accuracy | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 |
-| Cases | seven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f`, and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` and `afd-deepep-m2n-faas-graph-dbo-2a2f` |
+| Cases | eleven CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | seven Qwen3 MoE / Qwen3.6 MoE cases plus DeepSeek-V2-Lite `afd-graph-dbo-2a1f`, and Qwen3 MoE `afd-deepep-m2n-graph-dbo-2a2f` and `afd-deepep-m2n-faas-graph-dbo-2a2f` |
 
 An accuracy of `0.27` requires at least 2 correct answers out of 7, 7 out of
 24, or 35 out of 128. The DeepSeek smoke threshold of `0.25` requires 6 out
@@ -454,7 +511,7 @@ of 24; the lower threshold applies only at sample counts up to 24.
 - PR and weekly CI leave `AFD_GSM8K_LIMIT` unset.
 - Set `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample run.
 - Other limits are for local debugging, not CI gates.
-- DBO scenarios (`--enable-dbo`) run GSM8K with 12 concurrent requests and
+- V2-Lite DBO scenarios (`--enable-dbo`) run GSM8K with 12 concurrent requests and
   floor the sample count at 24: a sequential client never satisfies the
   DP-wide split agreement, so live requests would never run as two ubatches
   and only warmup/capture would exercise the split path. The NPU gate asserts

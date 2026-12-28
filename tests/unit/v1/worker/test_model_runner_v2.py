@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchState  # noqa: E402
 from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
 from afd_plugin import forward_context as afd_forward_context  # noqa: E402
-from afd_plugin.config import AFDConfig  # noqa: E402
+from afd_plugin.config import AFDConfig, parse_afd_config  # noqa: E402
 from afd_plugin.v1.worker import (  # noqa: E402
     attention_model_runner_v2 as v2_runner_module,
 )
@@ -42,14 +42,15 @@ from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
 from tests.unit.fakes.deepseek_v4 import WorkspaceCase  # noqa: E402
 from tests.unit.fakes.profiler import StepProfiler as _StepProfiler  # noqa: E402
 from tests.unit.fakes.ubatching import (  # noqa: E402
-    TEST_COMPUTE_SMS,
-    TEST_PHYSICAL_SMS,
     AttentionMetadataState,
     NPUAttentionMetadataState,
     PreparedNPUUBatchRunner,
     PreparedUBatchRunner,
 )
-from tests.unit.fakes.vllm_config import mrv2_vllm_config  # noqa: E402
+from tests.unit.fakes.vllm_config import (  # noqa: E402
+    mrv2_vllm_config,
+    v41_speculative_config,
+)
 
 TEST_MODEL_MAX_LEN = 163840
 TEST_HIDDEN_SIZE = 2048
@@ -1065,7 +1066,9 @@ def test_dummy_profile_preserves_randomization(
     runner = _runner_for_metadata(events)
     runner.max_num_reqs = 2
     runner.max_num_tokens = 7
+    runner.max_model_len = 7
     runner.speculator = None
+    runner.num_speculative_steps = 0
     runner.lora_config = None
     runner.is_first_pp_rank = True
     runner.is_last_pp_rank = False
@@ -1200,6 +1203,11 @@ def _active_native_kv_connector(runner, loaded_contexts):
     connector.vllm_config = runner.vllm_config
     connector._disabled = False
     connector._pending_load_kwargs = None
+    connector.kv_checksum_worker = None
+    connector._kv_checksums = None
+    connector._mrope_position_deltas = {}
+    connector._polls = False
+    connector._poll_error = None
     connector.kv_connector = SimpleNamespace(
         handle_preemptions=lambda _metadata: None,
         bind_connector_metadata=lambda _metadata: None,
@@ -1232,6 +1240,7 @@ def test_v2_idle_native_kv_helper_context_does_not_publish_afd_control(
         total_num_scheduled_tokens=0,
         kv_connector_metadata=object(),
         has_sync_kv_loads=has_sync_kv_loads,
+        has_pending_kv_transfers=True,
         finished_req_ids=set(),
     )
 
@@ -1273,6 +1282,7 @@ def test_v2_eager_native_kv_helper_context_preserves_pending_afd_transaction():
         total_num_scheduled_tokens=7,
         kv_connector_metadata=object(),
         has_sync_kv_loads=False,
+        has_pending_kv_transfers=True,
         finished_req_ids=set(),
     )
 
@@ -1437,6 +1447,7 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
 
     runner = object.__new__(AFDAttentionModelRunnerV2)
     runner.connector = Connector()
+    runner.speculative_config = None
     monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
 
     runner.load_model(load_dummy_weights=True, model=injected_model)
@@ -1444,6 +1455,57 @@ def test_v2_load_model_preserves_native_model_and_connects_after_load(
     assert runner.model is (injected_model if inject_model else native_model)
     assert events == ["native_load:True", "connector_init"]
     assert runner.connector.is_initialized
+
+
+@pytest.mark.parametrize(
+    ("speculative", "scoped"),
+    [
+        ({"revision": "refs/pr/1", "target_revision": "refs/pr/1"}, True),
+        ({"model": "another-org/DeepSeek-V4.1-Flash"}, False),
+    ],
+    ids=["same-pinned-revision", "other-checkpoint"],
+)
+def test_v2_load_model_loads_only_a_v41_dspark_drafter_in_its_scope(
+    monkeypatch, speculative, scoped
+):
+    """Why: on Attention, the target checkpoint's own DSpark drafter must load
+    with all its experts on the rank (the scope binds that load), and no other
+    speculator or checkpoint's drafter may. The startup check's tests cover
+    which drafters count as the target's own."""
+    gpu_dspark = pytest.importorskip(
+        "afd_plugin.compat.patches.gpu_deepseek_v41_dspark"
+    )
+    events: list[str] = []
+    speculator = object()
+
+    @contextmanager
+    def drafter_scope(bound_speculator):
+        assert bound_speculator is speculator
+        events.append("scope_enter")
+        yield
+        events.append("scope_exit")
+
+    class Connector:
+        is_initialized = False
+
+        def init_afd_connector(self):
+            events.append("connector_init")
+            self.is_initialized = True
+
+    def native_load(self, load_dummy_weights=False, *args, model=None, **kwargs):
+        events.append("native_load")
+
+    runner = object.__new__(AFDAttentionModelRunnerV2)
+    runner.connector = Connector()
+    runner.speculator = speculator
+    runner.speculative_config = v41_speculative_config(**speculative)
+    monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
+    monkeypatch.setattr(gpu_dspark, "use_v41_dspark_drafter", drafter_scope)
+
+    runner.load_model()
+
+    loads = ["scope_enter", "native_load", "scope_exit"] if scoped else ["native_load"]
+    assert events == [*loads, "connector_init"]
 
 
 def test_v2_constructor_rejects_missing_control_plane_and_cleans_native(
@@ -1538,6 +1600,77 @@ def test_worker_factory_failure_preserves_native_construction(
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
 
 
+def test_worker_rejects_routed_transport_only_model_on_p2p_before_native_init(
+    monkeypatch, gpu_worker_case
+):
+    """Why: vLLM's ``Worker.init_device`` starts distributed communication.
+    DeepSeek-V4.1 checks its connector only when the model is built, after
+    that, so the preflight of both roles must reject P2P first."""
+    worker_module = gpu_worker_case[0]
+    worker = _prepare_gpu_worker_runtime(monkeypatch, gpu_worker_case, _RunnerRecorder)
+    worker.model_config.hf_config.architectures = ["DeepseekV41ForCausalLM"]
+    native_inits: list[object] = []
+    monkeypatch.setattr(
+        worker_module.Worker, "init_device", lambda self: native_inits.append(self)
+    )
+
+    with pytest.raises(RuntimeError, match="DeepSeek-V4.1 on CUDA supports only"):
+        worker.init_device()
+
+    assert not native_inits
+
+
+def _glm_ffn_config():
+    config = _v2_config(role="ffn", architecture="GlmMoeDsaForCausalLM")
+    config.additional_config["afd"].update(
+        connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
+    )
+    # torchrun: the executor both FFN hosts share.
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    return config
+
+
+class _ReachedNativeInitError(Exception):
+    pass
+
+
+def _reached_native_init(*args, **kwargs):
+    raise _ReachedNativeInitError
+
+
+def test_glm_ffn_worker_is_rejected_where_the_ffn_service_is_admitted(monkeypatch):
+    """With the same executor, AFDFFNWorker rejects GLM-5.x before native
+    initialization, and the standalone FFN service admits it.
+
+    Why: a torchrun ``vllm serve`` FFN Worker also runs under
+    ``external_launcher``, so only the caller can tell the hosts apart.
+    """
+    from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
+    from afd_plugin.model_executor.models import model_utils
+
+    # The fake config carries no checkpoint to register.
+    monkeypatch.setattr(model_utils, "has_afd_model_registration", lambda config: True)
+    worker = _prepare_worker(AFDFFNWorker, _glm_ffn_config())
+    monkeypatch.setattr(ffn_worker.Worker, "init_device", _reached_native_init)
+    monkeypatch.setattr(
+        ffn_worker,
+        "assert_compatible_afd_stack",
+        lambda config, **kwargs: parse_afd_config(config, expected_role="ffn"),
+    )
+    with pytest.raises(RuntimeError, match="standalone FFN service"):
+        worker.init_device()
+
+    backend = object.__new__(DeepEPM2NFFNBackend)
+    backend.args = None
+    backend.environment = SimpleNamespace(
+        build_config=lambda args: _glm_ffn_config(),
+        # Admitted: the service goes on to select its GPU.
+        initialize_device=_reached_native_init,
+    )
+    with pytest.raises(_ReachedNativeInitError):
+        backend.prepare(service=None)
+
+
 @pytest.fixture
 def stage_input_runner(monkeypatch):
     from afd_plugin.compat.patches import gpu_deepseek_v4_dbo as patches
@@ -1623,9 +1756,6 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
                     assert metadata.positions.data_ptr() == positions.data_ptr()
                     assert torch.equal(metadata.slot_mapping, slots[group, token_slice])
                     assert metadata.slot_mapping.data_ptr() % 64 == 0
-                    assert metadata.decode.schedule_metadata.shape == (
-                        TEST_COMPUTE_SMS + 1,
-                    )
                     if mode == CUDAGraphMode.NONE or offset == 0:
                         assert (
                             context.slot_mapping[f"kv{group}"].data_ptr()
@@ -1641,9 +1771,7 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
 
 
 @pytest.mark.parametrize("failure", ["prepare", "model"])
-def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
-    stage_input_runner, failure
-):
+def test_v4_ubatch_failure_restores_native_inputs(stage_input_runner, failure):
     runner = stage_input_runner()
     batch, slots = _stage_test_inputs(runner, 0)
     if failure == "prepare":
@@ -1668,7 +1796,6 @@ def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
     )
     for stage, context in enumerate(prepared.forward_contexts):
         metadata = context.attn_metadata["kv0"]
-        assert metadata.decode.schedule_metadata.shape == (TEST_PHYSICAL_SMS + 1,)
         assert (
             metadata.positions.data_ptr()
             == batch.positions[prepared.slices[stage].token_slice].data_ptr()

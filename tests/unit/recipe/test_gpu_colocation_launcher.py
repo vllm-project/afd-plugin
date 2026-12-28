@@ -54,7 +54,7 @@ def recipe_id(recipe: Path) -> str:
 
 
 def test_recipe_sets_are_found() -> None:
-    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 12
+    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 13
     assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 9
     assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
@@ -62,7 +62,8 @@ def test_recipe_sets_are_found() -> None:
 
 @pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
-    pod = commands(recipe)
+    # One layout for every recipe: DeepSeek-V4.1's default is 2A4F.
+    pod = commands(recipe, LAYOUT="2A2F")
     ffn, attention = pod["ffn.log"], pod["attn.log"]
 
     assert ffn.startswith(
@@ -92,6 +93,29 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     assert ("--enable-ep-weight-filter" in ffn) == (
         "--enable-ep-weight-filter" in attention
     )
+
+
+NCCL_RECIPE = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
+
+
+def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
+    """Purpose: the NCCL recipe should start the FFN on the standalone FFN
+    service, as its E2E case does, and pass ``transport: nccl`` to both
+    roles."""
+    pod = commands(NCCL_RECIPE)
+
+    assert SERVICE in pod["ffn.log"]
+    for role in ("ffn.log", "attn.log"):
+        assert '"connector_extra_config": {"transport": "nccl"}' in pod[role]
+
+
+def test_nccl_recipe_still_takes_a_worker_launch() -> None:
+    """Purpose: ``FFN_LAUNCH=worker`` should still override the NCCL
+    recipe's service launch."""
+    ffn = commands(NCCL_RECIPE, FFN_LAUNCH="worker")["ffn.log"]
+
+    assert ffn.startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
+    assert '"connector_extra_config": {"transport": "nccl"}' in ffn
 
 
 @pytest.mark.parametrize("recipe", GEMMA4_RECIPES, ids=recipe_id)

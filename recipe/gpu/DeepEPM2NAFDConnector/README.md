@@ -2,7 +2,7 @@
 
 Launch scripts for running Attention-FFN Disaggregation (AFD) with
 `DeepEPM2NAFDConnector`, the expert-routed M2N connector for Hopper (SM90) and
-newer GPUs, with vLLM `v0.34.0`. See
+newer GPUs, with vLLM `v0.36.0`. See
 [`docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md`](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md)
 for installation, the configuration contract, the required vLLM settings, and
 the placements the connector accepts.
@@ -14,17 +14,21 @@ lists only its defaults and model-specific notes.
 
 Recipe names encode their layout, DP/TP shape, and mode. DeepSeek-V2-Lite and
 Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
-`2a2f_eager_dp1tp2.sh`. DeepSeek-V2-Lite also provides
+`2a2f_eager_dp1tp2.sh`; DeepSeek-V4.1-Flash provides
+`2a4f_{eager,graph,graph_dspark}_dp2tp1.sh` on six GPUs. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash and Gemma 4 26B-A4B (its text
-model) provide `2a2f_{eager,graph}_dp2tp1.sh`. Each model README lists its exact
-filenames and defaults.
+model) provide `2a2f_{eager,graph}_dp2tp1.sh`. GLM-5.3 provides
+block-128 FP8 multi-pod prefill/decode recipes with an AFD decode. Each model README lists
+its exact filenames and defaults.
 
 ```text
 .
 ├── deepseek_v2_lite/       # BF16 payload
 ├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
+├── deepseek_v41_flash/     # BF16 payload, MXFP4 experts on Marlin
 ├── gemma4_26b_a4b/         # BF16 payload, text model
+├── glm_5_3/                # FP8 experts, multi-pod prefill/decode
 └── qwen3_30b_a3b/          # BF16 payload
 ```
 
@@ -35,6 +39,9 @@ pod. The `prefill_decode_disaggregation` scripts run on the shared
 [disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
 see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
+GLM-5.3's run one role per pod on the
+[multi-pod launcher](../common/README.md#multi-pod-prefilldecode); see the
+[GLM-5.3 README](glm_5_3/README.md).
 
 The recipes run the FFN on the
 [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md) by
@@ -43,11 +50,12 @@ default; `FFN_LAUNCH=worker` runs it as `vllm serve` instead. See
 
 ## Prerequisites
 
-- SM90 or newer GPUs. The default `2A2F` layout uses 4 GPUs on one host; see
-  the model README for memory needs.
-- vLLM `v0.34.0`, the plugin and afdEP-comm (the `afdep` extra) installed in
-  one environment. Block-FP8 checkpoints use the DeepGEMM in the vLLM
-  wheel. See
+- SM90 or newer GPUs; recipes ending in `_nccl` use the NCCL transport
+  (`transport: nccl`) and run on SM80 or newer. The default `2A2F` layout
+  uses 4 GPUs on one host; see the model README for memory needs.
+- vLLM `v0.36.0` and the plugin installed in one environment, plus
+  afdEP-comm (the `afdep` extra) for every recipe except the `_nccl` ones.
+  Block-FP8 checkpoints use the DeepGEMM in the vLLM wheel. See
   [Installation](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation).
   With `transport: nixl_afd` in `connector_extra_config`, NIXL with AFD mode
   replaces afdEP-comm (same section).

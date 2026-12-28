@@ -30,6 +30,7 @@ def flash_config():
             )
         ),
         additional_config={},
+        kernel_config=SimpleNamespace(moe_backend="auto"),
     )
 
 
@@ -64,24 +65,34 @@ def test_flash_admission_exports_explicit_geometry_and_activation(flash_config):
     assert spec.activation_parameters == (10.0, 1.702, 1.0)
 
 
-def test_flash_admission_rejects_native_fused_weight_layout(flash_config):
-    flash_config.additional_config["enable_fused_mc2"] = 1
+@pytest.mark.parametrize(
+    "fused_mc2,backend",
+    [(1, "auto"), (0, "deep_gemm_mega_moe"), (0, "deep_gemm_mega_moe_opt")],
+)
+def test_flash_admission_rejects_native_fused_weight_layout(
+    flash_config, fused_mc2, backend
+):
+    flash_config.additional_config["enable_fused_mc2"] = fused_mc2
+    flash_config.kernel_config.moe_backend = backend
     with pytest.raises(ValueError, match="enable_fused_mc2=0"):
         adapter.flash_mega_model_spec(flash_config)
 
 
-def test_extraction_preserves_native_axes_and_reuses_converted_storage(monkeypatch):
+@pytest.fixture
+def native_fp4_layer():
     from vllm_ascend.quantization.quant_type import QuantType
 
     original = torch.arange(24, dtype=torch.uint8).reshape(1, 4, 6)
     owner = SimpleNamespace(
-        dynamic_eplb=False,
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
         w13_weight=torch.nn.Parameter(original.clone(), requires_grad=False),
         w2_weight=torch.nn.Parameter(original.clone(), requires_grad=False),
         w13_weight_scale=torch.zeros(1, 2, 6, dtype=torch.uint8),
         w2_weight_scale=torch.zeros(1, 2, 6, dtype=torch.uint8),
     )
-    layer = SimpleNamespace(
+    return SimpleNamespace(
         layer_idx=7,
         mlp=SimpleNamespace(
             ep_rank=1,
@@ -93,13 +104,27 @@ def test_extraction_preserves_native_axes_and_reuses_converted_storage(monkeypat
         ),
     )
 
+
+def test_extraction_rejects_eplb_before_converting_weights(native_fp4_layer):
+    owner = native_fp4_layer.mlp.experts.routed_experts
+    owner.moe_config.moe_parallel_config.enable_eplb = True
+    with pytest.raises(ValueError, match="static W4A8 MXFP weights"):
+        adapter.extract_mega_expert_weights([native_fp4_layer], 1, 8, 3)
+
+
+def test_extraction_preserves_native_axes_and_reuses_converted_storage(
+    native_fp4_layer, monkeypatch
+):
+    owner = native_fp4_layer.mlp.experts.routed_experts
+    original = owner.w13_weight.detach().clone()
+
     # Isolate device format conversion; the adapter still handles native axes
     # and replaces the model's original parameter storage itself.
     def convert(w1, w2, s1, s2, **dimensions):
         return [w1.contiguous() + 1], [w2.contiguous() + 2], [s1], [s2]
 
     monkeypatch.setattr(adapter, "convert_expert_weights", convert)
-    weights = adapter.extract_mega_expert_weights([layer], 1, 8, 3)
+    weights = adapter.extract_mega_expert_weights([native_fp4_layer], 1, 8, 3)
     assert set(weights) == {7}
     assert torch.equal(weights[7][0][0], original.transpose(1, 2) + 1)
     assert torch.equal(owner.w13_weight, original + 1)

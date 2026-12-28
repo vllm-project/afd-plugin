@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -11,6 +12,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import DPMetadata
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 from afd_plugin.compat.npu import ascend_forward_context
 from afd_plugin.compat.npu.profiler import (
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
     from afd_plugin.connectors import AFDConnectorBase
@@ -62,6 +64,8 @@ class AFDNPUFFNModelRunner:
         afd_config = self.parse_config(vllm_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        # The native worker polls for KV transfers before each RPC, even on FFN.
+        self.kv_connector = NO_OP_KV_CONNECTOR
         self.device = device
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.model: torch.nn.Module | None = None
@@ -86,7 +90,13 @@ class AFDNPUFFNModelRunner:
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:
         return parse_afd_config(vllm_config, expected_role="ffn")
 
-    def load_model(self) -> None:
+    def load_model(
+        self,
+        *,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
+    ) -> None:
+        """Load only weights. The FFN creates no Attention runtime allocations."""
         # Load inside the initialized worker. The native loader owns weight
         # materialization and quantization postprocessing; FFN does not need
         # Attention request, sampler, KV or compilation-runner state.
@@ -99,22 +109,19 @@ class AFDNPUFFNModelRunner:
 
         if self.model is not None:
             raise RuntimeError("NPU FFN weights are already loaded")
-        speculative_config = self.vllm_config.speculative_config
-        decode_query_len = 1 + (
-            speculative_config.num_speculative_tokens
-            if speculative_config is not None
-            else 0
-        )
         # Ascend MoE dispatchers read these helpers during model construction,
         # including when CAMP2P supplies their input hidden states.
         set_mc2_tokens_capacity(
             self.vllm_config,
             self.vllm_config.scheduler_config.max_num_seqs,
-            decode_query_len,
+            self.vllm_config.uniform_decode_query_len,
         )
         set_mc2_mask(self.vllm_config, self.device)
         loader = get_model_loader(self.vllm_config.load_config)
-        with DeviceMemoryProfiler() as profiler:
+        with (
+            weights_allocation_context or nullcontext(),
+            DeviceMemoryProfiler() as profiler,
+        ):
             self.model = loader.load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
@@ -134,13 +141,16 @@ class AFDNPUFFNModelRunner:
     def initialize_afd_connector(self) -> None:
         self.connector.init_afd_connector()
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         return None
 
-    def profile_run(self) -> None:
+    def on_target_weights_replaced(self) -> None:
+        """FFN experts have no draft head derived from target weights."""
+
+    def profile_run(self, randomize_inputs: bool = False) -> None:
         return None
 
     def execute_ffn_step(

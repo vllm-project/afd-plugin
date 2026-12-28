@@ -11,11 +11,12 @@ Current runtime constraints and validation evidence are summarized in the
 [runtime matrix](../support.md#tested-runtime-matrix).
 
 > [!WARNING]
-> CAM async is experimental. V4 true DBO boundary qualification and performance
-> remain unverified. Current A3 evidence is recorded in the
-> [0.34 A3 upgrade record](https://github.com/vllm-project/afd-plugin/pull/651);
-> the [0.32 validation record](https://github.com/vllm-project/afd-plugin/pull/507)
-> preserves historical results and their limitations.
+> Layered Async CAM is experimental on 910C/A3. The current A5 tests used
+> [Mega](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md) and synchronous CAMP2P.
+> Layered Async CAM has no device result on this runtime pair. The
+> [0.34 A3 record](https://github.com/vllm-project/afd-plugin/pull/651) and
+> [0.32 record](https://github.com/vllm-project/afd-plugin/pull/507)
+> apply to the versions tested there.
 
 ## When to use this connector
 
@@ -41,7 +42,7 @@ the existing constraints. The target Attention graph profile is described below.
 
 ## ModelRunnerV2 deployment
 
-Set `VLLM_USE_V2_MODEL_RUNNER=1` and `VLLM_PLUGINS=ascend,afd` on both roles.
+Use `VLLM_PLUGINS=ascend,afd` on both roles when restricting plugin discovery.
 Attention uses native Ascend ModelRunnerV2; FFN uses the independent
 `AsyncNPUFFNModelRunner`. Neither role selects or falls back to MRV1. Use the pinned vLLM/vLLM-Ascend pair in the installation instructions.
 
@@ -84,9 +85,10 @@ and DBO/ubatching disabled. Attention-local FlashComm1/SP and native PD may rema
 enabled. DSpark may stay enabled: `speculative_config.enforce_eager=true` keeps the
 draft eager; `false` enables its native query Graph alongside target Graph. Target and draft use matching
 TP widths. Other model-based drafts and MTP remain unsupported. PD uses the
-existing upstream KV connector; the W4A8 device comparison covers
-`MooncakeHybridConnector` with a native full-draft P. Draft Graph requires target Graph because
-native target capture owns the draft capture lifecycle.
+existing upstream KV connector. The historical [A3 comparison](../support.md#earlier-validation)
+used `MooncakeHybridConnector` with a native full-draft P. Draft Graph
+requires target Graph because native target capture owns the draft capture
+lifecycle.
 Attention DPs remain independent. Each Attention TP group uses the existing
 CAM token split and output gather; set `attn_ranks_per_dp` to Attention TP
 on both roles.
@@ -94,9 +96,9 @@ on both roles.
 Native Ascend owns graph inputs, batch buckets, attention-parameter updates and
 replay. Ineligible batches, including prefill, retain native eager fallback.
 `FULL` is also accepted and resolved by the native attention backend; the
-current DSV4 backend resolves it to `FULL_DECODE_ONLY`. The device qualification
-uses compilation mode 0, which disables Dynamo while retaining ACL graph
-capture. Other compilation modes have not been validated by this qualification.
+current DSV4 backend resolves it to `FULL_DECODE_ONLY`. The historical
+A3 run used compilation mode 0 to disable Dynamo while retaining ACL graph
+capture. This profile requires separate validation on the current stack.
 AFD stages local real/padded token metadata before capture/replay; Async CAM
 does not send synchronous DP control messages. Existing synchronous connectors
 retain their control-plane behavior.
@@ -276,9 +278,10 @@ It does not inspect tensor values or force a device synchronization.
 
 ## Requirements
 
-Use Ascend 910C, the pinned stack from the
-[installation instructions](../installation.md#ascend-npu-installation),
-and plugin-owned source-built operators on every node.
+Use Ascend 910C with a compatible 910C toolchain, the
+[pinned source revisions](../installation.md#ascend-npu-installation)
+and plugin-owned source-built operators on every node. The A5 image and
+operator package in the installation record are specific to 950DT.
 
 Build the AFD operators from the repository root inside the container:
 
@@ -335,8 +338,7 @@ as `Async CAM layered GMM`.
 
 The intended configuration is Ascend 910C / `ascend910_93`, async CAM FFN,
 Attention-side gate, `dynamicQuant=1`, eager execution (or the separately
-qualified FFN FULL mode), and static expert
-placement. `VLLM_USE_V2_MODEL_RUNNER=1` is required on both roles; FFN uses
+configured FFN FULL mode), and static expert placement. FFN uses
 its independent connector-driven runner. This path applies only to Ascend DeepSeek V4;
 other models fail validation. All remote MoE layers must share geometry,
 SiLU activation, quantization layout, and scaling semantics. The extractor
@@ -345,8 +347,8 @@ loader rejects positive `group_size`; the current target is limited to
 per-channel W4A8, or dynamic W8A8 with FP32 W13/BF16 W2 per-channel scales.
 W8A8 uses loaded INT8 NZ tensors and a single shared zero INT32 W2 bias;
 it does not require W4A8 compensation or duplicate expert weights.
-Historical DSV4 Flash W4A8 layered off/on comparisons and operator traces are in the
-[runtime validation record](../support.md#tested-runtime-matrix).
+See the [earlier A3 results](../support.md#earlier-validation) for the
+DeepSeek-V4-Flash W4A8 layouts tested on vLLM 0.34.0.
 Per-group operator coverage does not extend the checkpoint loader to
 per-group weights.
 Shared experts remain on Attention. DSV4 applies routed scaling in top-k, so

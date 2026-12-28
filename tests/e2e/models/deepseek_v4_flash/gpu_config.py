@@ -24,7 +24,7 @@ DSV4_GPU_HASH_WINDOWS = tuple(
 DSV4_GPU_ANSWER_REPETITIONS = 8
 # DeepEP M2N: Attention routes every layer (the Hash layers by token ID) and
 # runs the shared experts; the standalone FFN service runs the MXFP4 routed
-# experts, with their SwiGLU clamp, on vLLM's Marlin kernel.
+# experts, with their SwiGLU clamp.
 DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-eager-2a2f"
 DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-graph-2a2f"
 DSV4_GPU_DEEPEP_M2N_SCENARIOS = (
@@ -32,13 +32,9 @@ DSV4_GPU_DEEPEP_M2N_SCENARIOS = (
     DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO,
 )
 DSV4_GPU_FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
-DSV4_GPU_DEEPEP_M2N_FFN_ARGS = ("--moe-backend", "marlin")
 # Native control of the DeepEP M2N cases, which compare their token logprobs
-# with it. DP4/EP4 puts a quarter of the routed experts on each GPU; the
-# DP2/EP2 controls below hold about 77 GiB of weights per GPU.
+# with it. DP4/EP4 puts a quarter of the routed experts on each GPU.
 DSV4_GPU_NATIVE_REFERENCE_SCENARIO = "baseline-dsv4-flash-eager-dp4"
-# The control runs the FFN's experts kernel; `auto` varies by GPU and packages.
-DSV4_GPU_NATIVE_REFERENCE_ARGS = DSV4_GPU_DEEPEP_M2N_FFN_ARGS
 DSV4_GPU_TOP_LOGPROBS = 20
 # Limits against the native control over those candidates: the smallest share
 # of the control's candidates that a case must list too, and the largest mean
@@ -52,7 +48,9 @@ DSV4_GPU_CANDIDATE_OVERLAP = 0.84
 DSV4_GPU_LOGPROB_TOLERANCE = 1.0
 
 # (native baseline, full-decode graph, DBO, Attention ranks, FFN ranks).
-# Native DP2/TP1/EP2 matches the per-role parallelism of AFD 2A2F.
+# Native runs use all four GPUs: two would each need about 77 GiB of weights and
+# run out of memory on 80 GB cards. The DP2 controls therefore run TP2/EP4, which
+# keeps the requests per DP rank, and so the DBO split, of AFD 2A2F.
 DSV4_GPU_SCENARIO_SETTINGS = MappingProxyType(
     {
         "baseline-dsv4-flash-eager": (True, False, False, DSV4_GPU_ROLE_RANKS, 0),

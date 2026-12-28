@@ -146,11 +146,15 @@ def nvlink_domain_id(gpu_pci: str | None) -> str | None:
         return None
     from vllm.third_party import pynvml
 
-    info = pynvml.c_nvmlGpuFabricInfo_t()
+    # The versioned query (its struct sets the version). vLLM's vendored
+    # c_nvmlGpuFabricInfo_t for the legacy query declares clusterUuid as 80
+    # bytes where NVML's has 16, so its state reads as 0 and one NVL72 clique
+    # split into per-host domains.
+    info = pynvml.c_nvmlGpuFabricInfoV_t()
     try:
         pynvml.nvmlInit()
         handle = pynvml.nvmlDeviceGetHandleByPciBusId(gpu_pci.upper())
-        pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(info))
+        pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
     except pynvml.NVMLError:
         # Not an NVLink-fabric GPU (e.g. HGX H100): NOT_SUPPORTED.
         return None
@@ -159,7 +163,12 @@ def nvlink_domain_id(gpu_pci: str | None) -> str | None:
     cluster = ctypes.string_at(
         ctypes.addressof(info) + field_info.offset, field_info.size
     ).hex()
-    if info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED or not int(cluster, 16):
+    # A COMPLETED probe can still have failed: status is its result.
+    if (
+        info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED
+        or info.status != pynvml.NVML_SUCCESS
+        or not int(cluster, 16)
+    ):
         return None
     return f"nvl:{cluster}:{info.cliqueId}"
 
@@ -185,6 +194,19 @@ def plan_network(topologies: list[RankTopology], config: NetworkConfig) -> Netwo
         ranks_per_domain=len(domains[0]),
         use_gin=multi_domain if config.gin == "auto" else config.gin == "on",
         hybrid=config.hybrid != "off",
+        rdma_traffic_class=config.rdma_traffic_class,
+    )
+
+
+def flat_network_plan(num_ranks: int, config: NetworkConfig) -> NetworkPlan:
+    """The plan of a transport without NVLink placement: one logical domain
+    of every rank, no GIN. Such a transport (NCCL) picks NVLink, PCIe, shared
+    memory, RDMA or sockets to each peer itself."""
+    return NetworkPlan(
+        num_domains=1,
+        ranks_per_domain=num_ranks,
+        use_gin=False,
+        hybrid=False,
         rdma_traffic_class=config.rdma_traffic_class,
     )
 

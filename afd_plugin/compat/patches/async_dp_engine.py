@@ -7,7 +7,7 @@ This module patches:
 2. ``vllm.v1.engine.utils.launch_core_engines``
 
 Why:
-    vLLM 0.34.0's native MoE DP path uses ``DPEngineCoreProc`` and DP wave
+    vLLM 0.36.0's native MoE DP path uses ``DPEngineCoreProc`` and DP wave
     notifications. AFD async-DP Attention ranks are connector-driven and must
     step independently while keeping the original DP/EP topology for expert
     placement and weight loading.
@@ -18,7 +18,7 @@ How:
     instantiate ``EngineCoreProc`` instead of ``DPEngineCoreProc``. The DP
     coordinator keeps publishing request counts for load balancing with wave
     coordination disabled for these ranks.
-    vLLM 0.34 starts waves in ``DPEngineCoreProc.add_request``. The request
+    vLLM 0.36 starts waves in ``DPEngineCoreProc.add_request``. The request
     client uses the native implementation.
 
 Future plan:
@@ -32,15 +32,15 @@ Future plan:
 
 from __future__ import annotations
 
+import gc
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import vllm.v1.engine.core as engine_core_module
 import vllm.v1.engine.core_client as core_client_module
 import vllm.v1.engine.utils as engine_utils_module
-from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc
 
 from afd_plugin.compat.vllm import (
@@ -51,17 +51,22 @@ from afd_plugin.config import is_afd_async_dp, parse_optional_afd_config
 if TYPE_CHECKING:
     from multiprocessing.queues import Queue
 
-    from vllm.config import VllmConfig
-    from vllm.v1.engine.utils import CoreEngineLaunch, EngineZmqAddresses
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.v1.engine.utils import (
+        CoreEngineLaunch,
+        EngineZmqAddresses,
+        SignalCallback,
+    )
     from vllm.v1.executor import Executor
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
 # vllm/v1/engine/core.py::EngineCoreProc.run_engine_core.
 # Patch reason: vLLM's MoE DP engine process uses DPEngineCoreProc, but AFD
 # async Attention ranks are connector-driven and must not run DP wave logic.
-# Patch functionality: keep upstream startup flow while selecting EngineCoreProc
-# for AFD async Attention configs.
+# Patch functionality: keep the upstream startup, signal and shutdown flow while
+# selecting EngineCoreProc for AFD async Attention configs.
+# Removal plan: remove when vLLM lets a config select the engine class.
 # Signature: matches upstream; no added parameters.
 def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     """Launch EngineCore busy loop in background process."""
@@ -73,10 +78,10 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     engine_core_module.maybe_register_config_serialize_by_value()
 
     engine_core: EngineCoreProc | None = None
-    signal_callback: engine_core_module.SignalCallback | None = None
+    signal_callback: SignalCallback | None = None
     clean_shutdown = False
     try:
-        parallel_config: engine_core_module.ParallelConfig = vllm_config.parallel_config
+        parallel_config: ParallelConfig = vllm_config.parallel_config
         data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
         if data_parallel:
             parallel_config.data_parallel_rank_local = local_dp_rank
@@ -123,7 +128,9 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             # Not safe in a signal handler - we may interrupt the main thread
             # while it is holding the non-reentrant input_queue.mutex
             assert engine_core is not None
-            engine_core.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
+            engine_core.input_queue.put_nowait(
+                (engine_core_module.EngineCoreRequestType.WAKEUP, None)
+            )
 
         def signal_handler(signum, frame):
             nonlocal shutdown_requested
@@ -160,7 +167,9 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             parallel_config.data_parallel_rank = dp_rank
             # ### PATCH START: AFD async-DP Attention engine selection
             if _is_afd_async_attention_config(vllm_config):
-                engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+                engine_core = engine_core_module.EngineCoreProc(
+                    *args, engine_index=dp_rank, **kwargs
+                )
             else:
                 engine_core = engine_core_module.DPEngineCoreProc(*args, **kwargs)
             # ### PATCH END: AFD async-DP Attention engine selection
@@ -169,7 +178,9 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             # Note that parallel_config.data_parallel_index will still reflect
             # the original DP rank.
             parallel_config.reconfigure_for_independent_dp_rank()
-            engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+            engine_core = engine_core_module.EngineCoreProc(
+                *args, engine_index=dp_rank, **kwargs
+            )
 
         assert engine_core is not None
 
@@ -226,23 +237,24 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
                 # Cleanup above already unfreezes and collects the heap.
                 # Freeze the surviving graph to skip another slow cyclic-GC
                 # scan during finalization; process exit reclaims it.
-                engine_core_module.gc.freeze()
+                gc.freeze()
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
 # vllm/v1/engine/utils.py::launch_core_engines.
 # Patch reason: vLLM enables MoE DP wave coordination when launching DP cores,
 # while AFD async-DP only needs coordinator stats.
-# Patch functionality: preserve upstream engine launch behavior but disable wave
-# coordination for AFD async-DP Attention configs.
+# Patch functionality: keep the upstream launch flow while disabling wave
+# coordination for AFD async Attention configs.
+# Removal plan: remove when vLLM makes wave coordination configurable.
 # Signature: matches upstream; no added parameters.
 @contextmanager
 def launch_core_engines(
     vllm_config: VllmConfig,
     executor_class: type[Executor],
-    log_stats: bool,
+    collect_stats: bool,
     addresses: EngineZmqAddresses,
-) -> Iterator[CoreEngineLaunch]:
+) -> Generator[CoreEngineLaunch]:
     """Launch engine and DP coordinator processes as needed."""
     parallel_config = vllm_config.parallel_config
     dp_size = parallel_config.data_parallel_size
@@ -307,14 +319,6 @@ def launch_core_engines(
             # ### PATCH END: AFD async-DP coordinator wave mode
             logging_config=vllm_config.logging_config,
         )
-
-        addresses.coordinator_input, addresses.coordinator_output = (
-            coordinator.get_engine_socket_addresses()
-        )
-        addresses.frontend_stats_publish_address = (
-            coordinator.get_stats_publish_address()
-        )
-
         engine_utils_module.logger.info(
             "Started DP Coordinator process (PID: %d)", coordinator.proc.pid
         )
@@ -322,6 +326,17 @@ def launch_core_engines(
             coordinator._coord_store = coord_store
     else:
         coordinator = None
+
+    def wait_for_coordinator() -> None:
+        # Called after starting the engines, so they overlap coordinator startup.
+        if coordinator is not None:
+            coordinator.wait_for_startup()
+            addresses.coordinator_input, addresses.coordinator_output = (
+                coordinator.get_engine_socket_addresses()
+            )
+            addresses.frontend_stats_publish_address = (
+                coordinator.get_stats_publish_address()
+            )
 
     # Hold a coordination TCPStore (alive for this frame) so engines pick DP
     # master ports at bind time; pre-allocated ports can be taken before use.
@@ -341,12 +356,13 @@ def launch_core_engines(
 
     if parallel_config.data_parallel_backend == "ray":
         engine_utils_module.logger.info("Starting ray-based data parallel backend")
+        wait_for_coordinator()
 
         engine_actor_manager = engine_utils_module.CoreEngineActorManager(
             vllm_config=vllm_config,
             addresses=addresses,
             executor_class=executor_class,
-            log_stats=log_stats,
+            collect_stats=collect_stats,
         )
 
         yield engine_utils_module.CoreEngineLaunch(
@@ -411,7 +427,7 @@ def launch_core_engines(
             local_engine_manager = engine_utils_module.CoreEngineProcManager(
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=log_stats,
+                collect_stats=collect_stats,
                 handshake_address=handshake_address,
                 client_handshake_address=client_handshake_address,
                 local_client=True,
@@ -422,6 +438,13 @@ def launch_core_engines(
             )
         else:
             local_engine_manager = None
+
+        try:
+            wait_for_coordinator()
+        except BaseException:
+            if local_engine_manager is not None:
+                local_engine_manager.shutdown()
+            raise
 
         if (
             coord_store is not None
@@ -453,20 +476,23 @@ def _is_afd_async_attention_config(vllm_config: VllmConfig) -> bool:
     )
 
 
-def apply_async_dp_engine_patch() -> bool:
+def apply_async_dp_engine_patch(*, preserve_backend: bool = False) -> bool:
     """Install the async-DP patches against the current vLLM bindings.
 
-    vLLM-Ascend installs platform patches after general plugins and also wraps
-    ``EngineCoreProc.run_engine_core``. Re-applying this installer after the
-    final AFD Attention config is built ensures the process target captured by
-    vLLM uses AFD's async-DP entry point. The caller scopes that late install to
-    AFD async Attention, so non-AFD and FFN Ascend scheduling remain untouched.
+    Ascend can install its process entry point before or after general plugins.
+    Preserve an existing backend entry at import so ordinary launches still run
+    Ascend config initialization and scheduler selection. Only async Attention
+    explicitly rebinds the target after the final config is built.
     """
 
     if not _is_target_vllm_compatible(allow_missing=False):
         return False
 
-    EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
+    if not preserve_backend or EngineCoreProc.run_engine_core.__module__ in (
+        EngineCoreProc.__module__,
+        __name__,
+    ):
+        EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
     engine_utils_module.launch_core_engines = launch_core_engines
     core_client_module.launch_core_engines = launch_core_engines
     # The CLI can bind the launch function before general plugins are loaded.
@@ -476,7 +502,7 @@ def apply_async_dp_engine_patch() -> bool:
     return True
 
 
-apply_async_dp_engine_patch()
+apply_async_dp_engine_patch(preserve_backend=True)
 
 
 __all__ = ["apply_async_dp_engine_patch"]
