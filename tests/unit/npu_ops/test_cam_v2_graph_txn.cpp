@@ -79,6 +79,100 @@ static void test_return_sector_verification() {
     assert(!cam_v2_verify_return_sectors(42, 0b1111, stale, 4));
     // Partial mask excluding F1 still passes only if expected_f_mask excludes it
     assert(cam_v2_verify_return_sectors(42, 0b1101, stale, 4));
+
+    // Partial F: missing last expected-F sector returns false
+    const uint64_t partial_f[4] = {42, 42, 42, 0};
+    assert(!cam_v2_verify_return_sectors(42, 0b1111, partial_f, 4));
+
+    // Single-F mask 0b01 passes when only sector 0 matches
+    const uint64_t single_f[4] = {42, 0, 0, 0};
+    assert(cam_v2_verify_return_sectors(42, 0b01, single_f, 4));
+}
+
+static void test_txn_cell_lifecycle() {
+    CamV2IssueDomain dom{};
+    CamV2TxnCell cell{};
+    cam_v2_arm_issue_domain(dom);
+
+    // EMPTY -> READY
+    assert(cell.phase == kCamV2TxnPhaseEmpty);
+    const uint64_t g1 = cam_v2_reserve_da_txn(dom, cell, 64, 128);
+    assert(g1 == 1);
+    assert(cell.phase == kCamV2TxnPhaseReady);
+    assert(cell.base_generation == 1);
+
+    // CR retirement retains base_generation for audit
+    cell.phase = kCamV2TxnPhaseEmpty;
+    assert(cell.base_generation == 1);
+
+    // Next DS safely reuses the cell with new generation
+    const uint64_t g2 = cam_v2_reserve_da_txn(dom, cell, 32, 128);
+    assert(g2 == 2);
+    assert(cell.phase == kCamV2TxnPhaseReady);
+    assert(cell.base_generation == 2);
+    assert(cell.valid_tokens == 32);
+}
+
+static void test_gen_exhausted() {
+    CamV2IssueDomain dom{};
+    CamV2TxnCell cell{};
+    cam_v2_arm_issue_domain(dom);
+
+    // Set next_generation to max with R > 1 -> claim_range returns 0
+    dom.next_generation = kCamV2MaxGeneration;
+    assert(cam_v2_reserve_pa_txn(dom, cell, 100, 65536, 32768) == 0);
+    assert(cell.phase == kCamV2TxnPhaseError);
+    assert(cell.error == kCamV2TxnErrGenExhausted);
+
+    // Exact boundary: next_generation = max - 1, R = 2 -> [max - 1, max] succeeds,
+    // advancing next_generation past max so the subsequent claim fails with GEN_EXHAUSTED.
+    dom.next_generation = kCamV2MaxGeneration - 1;
+    assert(cam_v2_reserve_pa_txn(dom, cell, 100, 65536, 32768) == kCamV2MaxGeneration - 1);
+    assert(cell.phase == kCamV2TxnPhaseReady);
+    assert(cam_v2_reserve_da_txn(dom, cell, 1, 128) == 0);
+    assert(cell.phase == kCamV2TxnPhaseError);
+    assert(cell.error == kCamV2TxnErrGenExhausted);
+}
+
+static void test_dual_window_independence() {
+    CamV2IssueDomain dom{};
+    CamV2TxnCell cell_a{};
+    CamV2TxnCell cell_b{};
+    cam_v2_arm_issue_domain(dom);
+
+    // Window A reserves generation 1
+    const uint64_t ga = cam_v2_reserve_da_txn(dom, cell_a, 10, 128);
+    assert(ga == 1);
+    assert(cell_a.base_generation == 1);
+    assert(cell_a.phase == kCamV2TxnPhaseReady);
+
+    // Window B reserves generation 2 without overwriting A
+    const uint64_t gb = cam_v2_reserve_da_txn(dom, cell_b, 20, 128);
+    assert(gb == 2);
+    assert(cell_b.base_generation == 2);
+    assert(cell_b.phase == kCamV2TxnPhaseReady);
+
+    // A's snapshot remains intact
+    assert(cell_a.base_generation == 1);
+    assert(cell_a.phase == kCamV2TxnPhaseReady);
+    assert(cell_a.valid_tokens == 10);
+    assert(cam_v2_expected_gen_for_round(cell_a, 0) == 1);
+
+    // B's snapshot is independent
+    assert(cell_b.base_generation == 2);
+    assert(cell_b.valid_tokens == 20);
+    assert(cam_v2_expected_gen_for_round(cell_b, 0) == 2);
+
+    // Retire A, then C reuses A's cell with generation 3
+    cell_a.phase = kCamV2TxnPhaseEmpty;
+    const uint64_t gc = cam_v2_reserve_da_txn(dom, cell_a, 30, 128);
+    assert(gc == 3);
+    assert(cell_a.base_generation == 3);
+    assert(cell_a.valid_tokens == 30);
+
+    // B still holds generation 2
+    assert(cell_b.base_generation == 2);
+    assert(cell_b.phase == kCamV2TxnPhaseReady);
 }
 
 int main() {
@@ -86,6 +180,9 @@ int main() {
     test_pa_multi_round_and_mixed_domain();
     test_overflow_and_unarmed_errors();
     test_return_sector_verification();
+    test_txn_cell_lifecycle();
+    test_gen_exhausted();
+    test_dual_window_independence();
     std::cout << "ALL_CAM_V2_GRAPH_TXN_TESTS_PASSED" << std::endl;
     return 0;
 }

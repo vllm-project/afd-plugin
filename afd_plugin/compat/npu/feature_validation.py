@@ -263,7 +263,27 @@ def _fail_if_unsupported_npu_afd_async_features(
                 "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
             )
         if not vllm_config.model_config.enforce_eager:
-            raise RuntimeError("Ascend 950 Async CAM requires eager execution")
+            cudagraph_mode = str(
+                getattr(
+                    vllm_config.compilation_config.cudagraph_mode,
+                    "name",
+                    vllm_config.compilation_config.cudagraph_mode,
+                )
+                or "NONE"
+            ).upper()
+            if cudagraph_mode not in ("NONE", "FULL", "FULL_DECODE_ONLY"):
+                raise RuntimeError(
+                    "Ascend 950 Async CAM graph execution supports only NONE, "
+                    "FULL, or FULL_DECODE_ONLY cudagraph_mode; got "
+                    f"{cudagraph_mode}"
+                )
+            if (
+                parallel_config.tensor_parallel_size != 1
+                or parallel_config.prefill_context_parallel_size != 1
+            ):
+                raise RuntimeError(
+                    "Ascend 950 Async CAM graph execution requires TP=1 and PCP=1"
+                )
         cam_v2_da_dbo = (
             afd_config.is_attention_server
             and configured_da_window_count_enabled(afd_config)

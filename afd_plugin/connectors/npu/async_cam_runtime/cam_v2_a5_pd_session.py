@@ -211,6 +211,9 @@ class CamV2A5PDSession(CamV2A5Session):
         self._pa_selection: tuple[int, torch.Tensor] | None = None
         self._slice_path: str | None = None
         self._poll_timestamps: torch.Tensor | None = None
+        self._graph_issue_domain: torch.Tensor | None = None
+        self._graph_txn_cells: list[torch.Tensor] = []
+        self._graph_valid_tokens: torch.Tensor | None = None
 
     def _bind_source_limits(self) -> None:
         # Only the protocol adapter knows which wire layout owns this source.
@@ -262,9 +265,28 @@ class CamV2A5PDSession(CamV2A5Session):
             "mxfp8" if self.dispatch_fp8 else "bf16",
         )
 
+    def _use_graph_cam_ops(self) -> bool:
+        """Return True when graph capture/replay CAM operators are active."""
+        return self.startup.mode.lower() in ("full", "full_decode_only", "graph")
+
+    def ensure_graph_txn_state(self, device: torch.device, num_windows: int = 1) -> None:
+        """Allocate graph transaction state once with stable addresses."""
+        if self._graph_issue_domain is not None:
+            return
+        self._graph_issue_domain = torch.zeros(
+            128, dtype=torch.uint8, device=device
+        )
+        self._graph_issue_domain.view(torch.int64)[0] = 1
+        self._graph_txn_cells = [
+            torch.zeros(128, dtype=torch.uint8, device=device)
+            for _ in range(num_windows)
+        ]
+        self._graph_valid_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+
     def initialize(self, device: str, group_name: str) -> None:
-        if self.startup.mode != "eager":
-            raise ValueError("CAM V2 PD requires eager execution")
+        mode = self.startup.mode.lower()
+        if mode not in ("eager", "full", "full_decode_only", "graph"):
+            raise ValueError(f"CAM V2 PD does not support startup mode {self.startup.mode!r}")
         from afd_plugin import _C_ascend
 
         _configure_provider()
@@ -475,22 +497,57 @@ class CamV2A5PDSession(CamV2A5Session):
             a = self.arena
             generation = 1 + self.sequence * self._pa_span
             wire = self.dispatch_operands(x_input)
-            scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
-                *wire,
-                topk,
-                weights,
-                a["buffer"],
-                a["workspace"],
-                a["device_context"],
-                a["control"],
-                a["slot_credit"],
-                self.transport_ranks,
-                self.transport_rank,
-                rows,
-                generation,
-                self.layer_slot[context.metadata.layer_idx],
-                self.pa_round_tokens,
-            )
+            if self._use_graph_cam_ops():
+                self.ensure_graph_txn_state(self.device)
+                assert self._graph_valid_tokens is not None
+                self._graph_valid_tokens.fill_(valid_rows)
+                dispatch_op = getattr(
+                    self.ops,
+                    "afd_cam_v2_dispatch_send_graph",
+                    None,
+                )
+                if dispatch_op is None:
+                    raise RuntimeError(
+                        "afd_cam_v2_dispatch_send_graph is not loaded"
+                    )
+                scratch = dispatch_op(
+                    x_input,
+                    self.sf,
+                    topk,
+                    weights,
+                    a["buffer"],
+                    a["workspace"],
+                    a["device_context"],
+                    a["control"],
+                    self._graph_issue_domain,
+                    self._graph_txn_cells[0],
+                    self._graph_valid_tokens,
+                    self.transport_ranks,
+                    self.transport_rank,
+                    rows,
+                    0,
+                    0,
+                    0,
+                    self.layer_slot[context.metadata.layer_idx],
+                    self.pa_round_tokens,
+                )
+            else:
+                scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
+                    *wire,
+                    topk,
+                    weights,
+                    a["buffer"],
+                    a["workspace"],
+                    a["device_context"],
+                    a["control"],
+                    a["slot_credit"],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    rows,
+                    generation,
+                    self.layer_slot[context.metadata.layer_idx],
+                    self.pa_round_tokens,
+                )
             self._cam_v2_pending = CamV2Source(
                 context,
                 x_input,
@@ -517,19 +574,44 @@ class CamV2A5PDSession(CamV2A5Session):
             raise RuntimeError("CAM V2 PD return has no matching PA source batch")
         t, a = self.topology, self.arena
         with torch.npu.stream(self.stream):
-            values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
-                pending.indices,
-                a["buffer"],
-                a["device_context"],
-                a["return_control"],
-                a["slot_credit"],
-                self.transport_ranks,
-                self.transport_rank,
-                pending.output_rows,
-                (1 << t.ffn_size) - 1,
-                pending.generation,
-                self.pa_round_tokens,
-            )
+            if self._use_graph_cam_ops():
+                self.ensure_graph_txn_state(self.device)
+                combine_op = getattr(
+                    self.ops,
+                    "afd_cam_v2_combine_recv_graph",
+                    None,
+                )
+                if combine_op is None:
+                    raise RuntimeError(
+                        "afd_cam_v2_combine_recv_graph is not loaded"
+                    )
+                values, _ = combine_op(
+                    pending.indices,
+                    a["buffer"],
+                    a["device_context"],
+                    a["return_control"],
+                    self._graph_txn_cells[0],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.output_rows,
+                    (1 << t.ffn_size) - 1,
+                    0,
+                    self.pa_round_tokens,
+                )
+            else:
+                values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
+                    pending.indices,
+                    a["buffer"],
+                    a["device_context"],
+                    a["return_control"],
+                    a["slot_credit"],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.output_rows,
+                    (1 << t.ffn_size) - 1,
+                    pending.generation,
+                    self.pa_round_tokens,
+                )
             if pending.output_rows == pending.logical_rows:
                 output = values[: pending.output_rows]
             else:

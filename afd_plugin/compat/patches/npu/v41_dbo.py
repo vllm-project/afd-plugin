@@ -121,6 +121,20 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
         and parallel.num_ubatches == _UBATCHES
     ):
         return "requires two DBO stages"
+    if plan.uses_graph:
+        cudagraph_mode = str(
+            getattr(
+                config.compilation_config.cudagraph_mode,
+                "name",
+                config.compilation_config.cudagraph_mode,
+            )
+            or "NONE"
+        ).upper()
+        if cudagraph_mode not in ("NONE", "FULL", "FULL_DECODE_ONLY"):
+            return (
+                "V4.1 Async CAM graph execution supports only NONE, FULL, or "
+                f"FULL_DECODE_ONLY cudagraph_mode; got {cudagraph_mode}"
+            )
     if not (
         parallel.tensor_parallel_size
         == parallel.pipeline_parallel_size
@@ -139,9 +153,8 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
             mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
         )
         or config.cache_config.enable_prefix_caching
-        or (not bool(getattr(config.model_config, "enforce_eager", False)) and str(getattr(config.compilation_config.cudagraph_mode, "name", config.compilation_config.cudagraph_mode) or "NONE").upper() not in ("NONE", "0"))
     ):
-        return "requires text-only eager execution without prefix caching"
+        return "requires text-only execution without prefix caching"
     from vllm.platforms import current_platform
 
     if current_platform.device_type != "npu" or "afd" not in os.getenv(
