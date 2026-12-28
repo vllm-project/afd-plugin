@@ -45,7 +45,7 @@ def _use_afd_draft_capture(
     tracker = _AFDCaptureEventTracker(descs)
     original_prepare = dflash_cudagraph._prepare_dflash_inputs_to_capture
 
-    # Upstream: vLLM 62d4bc3c, dflash/cudagraph.py; Ascend 7dcdb690 delegates
+    # Upstream: vLLM 770a0d5e, dflash/cudagraph.py; Ascend 86f638ed delegates
     # draft capture here. Signature matches the native preparation function.
     # Native input/KV preparation remains in the saved function; only AFD
     # metadata is added. Remove when draft capture exposes a plugin callback.
@@ -105,7 +105,7 @@ def _use_afd_draft_replay(
     previous_override = state.get("run_fullgraph")
     original_replay = manager.run_fullgraph
 
-    # Upstream: Ascend 7dcdb690 DFlashAclGraphManager.run_fullgraph.
+    # Upstream: Ascend 86f638ed DFlashAclGraphManager.run_fullgraph.
     # Signature matches upstream. Delegate graph replay and attention updates;
     # add only AFD's model-local metadata. Remove when the native manager has
     # an instance-local pre-replay callback.
@@ -163,8 +163,8 @@ class AFDDSparkSpeculator(AscendDSparkSpeculator):
         self.afd_context = afd_context
         self.afd_runner = afd_runner
 
-    # Upstream: vLLM 62d4bc3c DFlashSpeculator.capture, inherited by Ascend
-    # 7dcdb690 DSpark. Signature matches. Delegate native context/KV and Markov
+    # Upstream: vLLM 770a0d5e DFlashSpeculator.capture, inherited by Ascend
+    # 86f638ed DSpark. Signature matches. Delegate native context/KV and Markov
     # capture, adding draft-local AFD metadata.
     # Remove when native capture exposes a metadata hook.
     def capture(self) -> None:
@@ -178,7 +178,7 @@ class AFDDSparkSpeculator(AscendDSparkSpeculator):
             super().capture()
         # ### PATCH END: scope native draft capture.
 
-    # Upstream: Ascend 7dcdb690, AscendDSparkSpeculator.propose.
+    # Upstream: Ascend 86f638ed, AscendDSparkSpeculator.propose.
     # Patch reason: native sample_tokens proposes after execute_model returns;
     # the target's AFD provider has already left scope. Draft query token counts
     # also differ from the target counts.

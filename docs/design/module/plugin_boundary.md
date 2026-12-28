@@ -29,17 +29,19 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.general_plugins entry-point group"
   - "vLLM vllm.config.VllmConfig"
 verified_platform_refs:
   - "CPU-only import and configuration tests in tests/unit"
-  - "CUDA and Ascend E2E launch paths in tests/e2e"
+  - "CUDA launch paths in tests/e2e"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#89"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # Plugin boundary
@@ -96,27 +98,37 @@ order and failure behavior are:
 | Step | Behavior | Failure policy |
 | --- | --- | --- |
 | 1 | Return if registration already completed. | No-op. |
-| 2 | Detect vLLM without importing it. If absent, mark registration complete. | CPU-only use remains available. |
-| 3 | Check the installed vLLM version with `strict=False`. | Warning/check failures are logged at debug level and registration continues. |
-| 4 | Import the four core compatibility patch modules. | Best effort. They share one `try` block, so an early import failure can leave a partial patch set and skip later imports. |
-| 5 | Register the plugin-owned `afd_balanced` routing-simulator strategy. | Required when vLLM is installed. An error propagates and `_registered` remains false. |
-| 6 | Register the DBO yield custom op. | Best effort; failure is logged at debug level. |
-| 7 | Register the AFD model architecture mappings with vLLM `ModelRegistry`. | Required when vLLM is installed. An error propagates and `_registered` remains false. |
-| 8 | Mark registration complete. | Later calls are no-ops. Ascend compatibility remains deferred to NPU configuration/worker startup. |
+| 2 | Apply the opt-in spawn policy and detect vLLM. If absent, mark registration complete. | CPU-only use remains available. |
+| 3 | Publish the A5 vendor after native vendors when its private API is present, then resolve `current_platform.device_type`. | Before CANN operator lookup. Errors propagate. |
+| 4 | Check the installed vLLM version with `strict=False`. | A mismatch warns. Check failures are logged at debug level. |
+| 5 | On NPU, import both async DP patches. On all platforms, import config validation and engine core patches. | Best effort in one `try` block. An early failure skips later imports. |
+| 6 | Register the plugin-owned `afd_balanced` routing strategy. | Required. Errors propagate. |
+| 7 | Register the DBO yield custom op. | Best effort. Failures are logged at debug level. |
+| 8 | On NPU, install the Ascend config factory before schedulers can construct native config. | Required on NPU. Errors propagate. |
+| 9 | Register the AFD model architecture mappings with `ModelRegistry`. | Required. Errors propagate. |
+| 10 | Mark registration complete. | Subsequent calls return immediately. A propagated error leaves `_registered` false. |
 
 ```mermaid
 flowchart TD
     CALL["register_afd()"] --> DONE{"Already registered?"}
     DONE -- Yes --> RETURN["Return"]
-    DONE -- No --> FOUND{"vLLM discoverable?"}
-    FOUND -- No --> CPU["Mark complete; keep CPU-only use available"]
-    FOUND -- Yes --> VERSION["Non-strict version check"]
-    VERSION --> CORE["Best-effort core compatibility patches"]
+    DONE -- No --> SPAWN["Apply opt-in spawn policy"]
+    SPAWN --> FOUND{"vLLM discoverable?"}
+    FOUND -- No --> COMPLETE["Mark registration complete"]
+    FOUND -- Yes --> PLATFORM["Publish available A5 vendor, resolve platform"]
+    PLATFORM --> VERSION["Non-strict version check"]
+    VERSION --> CORE["Best effort, async DP on NPU then shared patches"]
     CORE --> ROUTING["Required afd_balanced routing strategy"]
     ROUTING --> DBO["Best-effort DBO yield op"]
-    DBO --> MODEL["Required ModelRegistry mappings"]
-    MODEL -->|Success| COMPLETE["Mark registration complete"]
-    MODEL -->|Failure| ERROR["Propagate error; leave _registered false"]
+    DBO --> NPU{"Ascend?"}
+    NPU -- Yes --> FACTORY["Required Ascend config factory"]
+    NPU -- No --> MODEL["Required ModelRegistry mappings"]
+    FACTORY --> MODEL
+    MODEL --> COMPLETE
+    PLATFORM -->|Failure| ERROR["Propagate error, leave _registered false"]
+    FACTORY -->|Failure| ERROR
+    ROUTING -->|Failure| ERROR
+    MODEL -->|Failure| ERROR
 ```
 
 Patch details and the risks of best-effort application are owned by
@@ -177,8 +189,9 @@ Async CAM and Async Mega require `async_dp=true` and Attention-side gating;
 the supported sync Attention-side gate has additional feature restrictions.
 Async Mega is eager-only on both roles and admits Attention-only native DBO;
 see the [CAM async Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
-Ascend native DBO
-requires exactly two microbatches and no speculative decoding. CAMP2P DBO
+Both platforms require the `dispatch-combine-overlap` schedule when DBO
+or explicit ubatching is enabled. The AFD handoff occurs between send and
+receive. Ascend native DBO requires exactly two microbatches and no speculative decoding. CAMP2P DBO
 requires Attention DP > 1 and supports eager/graph execution; plain MLA graph
 DBO requires `FULL_DECODE_ONLY`. Async CAM supports eager Attention DBO at DP1
 or DP > 1, including when FFN uses FULL. Its DSV4 Attention graph path has
@@ -213,7 +226,10 @@ and DBO constraints. NPU Attention normalizes Async CAM DBO; both NPU Workers
 apply the all2all backend correction before common admission and the rules in
 `compat/npu/feature_validation.py`. That module keeps DSV4/DSpark restrictions,
 connector extras, Attention replica width, expert divisibility and Push/Pull
-envelopes. DBO's threshold guard stays at the mutation point. A model alias or
+envelopes. After checking DSpark, Async CAM identifies model-based draft
+configurations by their native `DraftModelSpeculatorConfig` base so the
+draft rejection does not exclude model-free n-gram speculation. DBO's
+threshold guard stays at the mutation point. A model alias or
 DBO normalization does not justify running the entire checklist again when
 the inputs to those rules remain unchanged.
 
@@ -223,7 +239,9 @@ quantization implication. The connector factory also validates explicitly
 supplied `AFDConfig` values; directly constructing a dataclass does not validate
 it. These input contracts remain separate from runtime admission.
 
-Device capability is checked after device selection and before weights.
+Async CAM checks its operator package on both roles and the FFN's A3
+device family before calling `NPUWorker.init_device()`. Native device
+initialization selects the worker device before FLA registration.
 Loaded-tensor validation belongs to compute construction; signature formatting
 consumes that same admitted table. Startup compares remote plans/signatures
 and layer tables, then checks the additional FULL-only uint16 source-row bound.
@@ -271,9 +289,9 @@ method to `spawn` and redirects explicit `forkserver` contexts as well, so
 spawned model workers apply the workaround before Ascend TE Fusion startup.
 Without this switch, package import leaves multiprocessing selection alone.
 
-`VLLM_USE_V2_MODEL_RUNNER` belongs to the upstream runtime. CUDA and Ascend
-launches require `1` on both roles; neither backend retains V1 selection. The
-switch does not activate AFD or relax AFD validation.
+vLLM runs MRV2 directly. Leave `VLLM_USE_V2_MODEL_RUNNER` unset. Upstream
+accepts the redundant value `1` and rejects other values. AFD validates
+the deployment without reading the removed configuration selector.
 
 ## Failure and ownership rules
 

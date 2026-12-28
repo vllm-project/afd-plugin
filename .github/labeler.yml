@@ -1,4 +1,4 @@
-# Path labels applied to pull requests by actions/labeler (v5).
+# Path labels applied to pull requests by actions/labeler.
 #
 # The workflow sets sync-labels: false, so this file only adds labels.
 # A label that a person applied stays even when paths no longer match.
@@ -10,7 +10,7 @@
 #   bug, feature request, RFC, CI-failure — GitHub Issue Forms
 #
 # There is no .buildkite/npu tree. Globs are case-sensitive, matching
-# minimatch in actions/labeler@v5. dot: true in the workflow lets these
+# minimatch in actions/labeler. dot: true in the workflow lets these
 # patterns match .agents and .buildkite.
 
 Ascend:

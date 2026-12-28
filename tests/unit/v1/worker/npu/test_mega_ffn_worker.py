@@ -40,55 +40,54 @@ def test_npu_ffn_worker_drives_mega_runner_without_device_sync(monkeypatch):
     assert calls == [("bind", worker.device), "step"]
 
 
-def test_npu_ffn_worker_joins_mega_loop_before_connector_release(monkeypatch):
+@pytest.fixture
+def stopping_mega_worker():
     worker = _new_ffn_worker()
     from afd_plugin.v1.worker.npu import ffn_worker
 
-    worker._ffn_shutdown_event = threading.Event()
-    calls: list[str | tuple[str, float]] = []
+    shutdown = threading.Event()
+    worker._ffn_shutdown_event = shutdown
+    events: list[str] = []
 
-    class _StoppingThread:
+    def stop_after_attention():
+        assert not shutdown.is_set()
+        events.append("drain")
+
+    class StoppingThread:
         alive = False
 
         def join(self, timeout):
-            calls.append(("join", timeout))
+            assert shutdown.is_set()
+            assert timeout == ffn_worker.FFN_SHUTDOWN_TIMEOUT_SECONDS
+            events.append("join")
 
         def is_alive(self):
             return self.alive
 
     runner = object.__new__(ffn_worker.MegaNPUFFNModelRunner)
-    runner.shutdown = lambda: calls.append("release")
-    worker._ffn_thread = _StoppingThread()
+    runner.mega_connector = SimpleNamespace(stop_after_attention=stop_after_attention)
+    runner.shutdown = lambda: events.append("release")
+    thread = StoppingThread()
+    worker._ffn_thread = thread
     worker.model_runner = runner
+    return worker, thread, events
+
+
+def test_npu_ffn_worker_joins_mega_loop_before_connector_release(stopping_mega_worker):
+    worker, _, events = stopping_mega_worker
 
     worker.stop_ffn_server_loop()
 
-    assert calls == [
-        ("join", ffn_worker.FFN_SHUTDOWN_TIMEOUT_SECONDS),
-        "release",
-    ]
+    assert events == ["drain", "join", "release"]
 
 
-def test_npu_ffn_worker_retains_mega_resources_while_step_is_pending(monkeypatch):
-    worker = _new_ffn_worker()
-    from afd_plugin.v1.worker.npu import ffn_worker
-
-    worker._ffn_shutdown_event = threading.Event()
-    calls: list[str | tuple[str, float]] = []
-
-    class _StoppingThread:
-        def join(self, timeout):
-            calls.append(("join", timeout))
-
-        def is_alive(self):
-            return True
-
-    runner = object.__new__(ffn_worker.MegaNPUFFNModelRunner)
-    runner.shutdown = lambda: calls.append("release")
-    worker._ffn_thread = _StoppingThread()
-    worker.model_runner = runner
+def test_npu_ffn_worker_retains_mega_resources_while_step_is_pending(
+    stopping_mega_worker,
+):
+    worker, thread, events = stopping_mega_worker
+    thread.alive = True
 
     with pytest.raises(RuntimeError, match="retain resources"):
         worker.stop_ffn_server_loop()
 
-    assert calls == [("join", ffn_worker.FFN_SHUTDOWN_TIMEOUT_SECONDS)]
+    assert events == ["drain", "join"]

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 from vllm.v1.worker.workspace import init_workspace_manager
-from vllm_ascend.utils import register_ascend_fla_customop
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.worker.worker import NPUWorker
 
 from afd_plugin.compat.npu import (
@@ -71,17 +73,34 @@ class AFDNPUAttentionWorker(NPUWorker):
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
             ensure_afd_async_ops_available()
-        self.device = self._init_device()
-        # FLA registration needs the selected device, before Runner construction.
-        register_ascend_fla_customop()
+        super().init_device()
+
+    # vLLM 770a0d5e Worker._init_workspace_and_model_runner only counts DBO.
+    # AFD also needs separate workspaces for explicit ubatch_size. Keep the
+    # target/draft lanes and the native sleep-mode allocation boundaries.
+    def _init_workspace_and_model_runner(self) -> None:
+        # ### PATCH START: preserve AFD stage geometry
         init_workspace_manager(
             self.device,
             npu_afd_num_ubatches(self.vllm_config),
+            _num_workspace_lanes(self.vllm_config),
+            alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
         )
-        self.model_runner = AFDNPUAttentionModelRunnerV2(
-            self.vllm_config,
-            self.device,
-        )
+        # ### PATCH END: preserve AFD stage geometry
+        with self._maybe_get_memory_pool_context(tag="runtime"):
+            self.model_runner = self._make_model_runner()
+
+    # Ascend 86f638ed NPUWorker._make_model_runner hardcodes the native runner.
+    # Bind AFD Attention while retaining capture setup and native shutdown.
+    def _make_model_runner(self):
+        # ### PATCH START: use the AFD Attention runner
+        model_runner = AFDNPUAttentionModelRunnerV2(self.vllm_config, self.device)
+        # ### PATCH END: use the AFD Attention runner
+        compilation = get_ascend_config().ascend_compilation_config
+        if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:
+            initialize_static_kernel_runtime(self.vllm_config, capture=True)
+            self._static_kernel_runtime_initialized = True
+        return model_runner
 
 
 __all__ = ["AFDNPUAttentionWorker"]

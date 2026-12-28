@@ -58,23 +58,26 @@ validation_paths:
   - "tests/unit/compat/patches/test_engine_core.py"
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner construction seam"
   - "vLLM vllm.v1.engine.core.EngineCore"
-  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
+  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker"
 verified_platform_refs:
   - "CUDA paths marked gpu in tests/e2e"
-  - "Ascend E2E environment recorded in the installation and NPU guides"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#86"
   - "#88"
   - "#105"
   - "#107"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # FFN runtime
@@ -347,10 +350,12 @@ vLLM worker construction
   -> start the background FFN loop
 ```
 
-FFN does not own request KV blocks. Both workers return an empty KV-cache spec,
-and both runners no-op KV-cache initialization. `compile_or_warm_up_model()`
-returns `0.0`; warmup and graph capture, when supported, are driven later by
-connector metadata. Because the FFN EngineCore skips that upstream warmup path,
+FFN owns no request KV blocks. Both workers return empty per-layer KV
+configurations. Their runners accept the empty cache initialization and
+expose the native no-op KV connector for inherited polling.
+`compile_or_warm_up_model()` returns zero language-model and encoder
+`CompilationTimes`. The connector drives any later warmup or capture.
+Because the FFN EngineCore skips that upstream warmup path,
 the NPU worker performs vLLM-Ascend's CPU-binding step once immediately before
 starting its connector daemon when `enable_cpu_binding` is enabled. The
 EngineCore compatibility patch keeps FFN daemon mode out of upstream
@@ -360,6 +365,12 @@ scheduler/KV-cache startup assumptions and selects the daemon busy loop. See
 The worker owns the daemon thread, shutdown event, and captured loop error.
 The model runner owns the model, connector, profiler, and graph cache. The
 connector owns transport/process-group resources.
+
+The standalone Ascend V4 parameter owner uses the native
+`hf_to_vllm_mapper`. It accepts `RoutedScaleMode.ROUTER` because the
+Attention rank already scaled the routes. It rejects runner-applied scaling
+and expert relocation. The standalone 910C path has no device result on
+the current stack.
 
 ## ModelRunnerV2 pairing
 
@@ -373,7 +384,7 @@ does not adopt native V2 request state or scheduler-driven execution:
   forward-context shape and install Ascend state in `additional_kwargs`.
   Mega obtains `MegaNPUFFNModelRunner`, which submits fused FFN calls through
   the connector. The device operator selects a ready DP and layer; the host
-  checks completion of the preceding call before submitting another.
+  reuses queue slots in order as the oldest device events complete.
 - Both roles admit V2 topology and features in their Workers before device
   initialization. Runner constructors consume that admission without repeating it;
   communication resources are initialized after model loading.
@@ -459,9 +470,11 @@ The Mega connector uses neither path: the worker calls
 without waiting for completion. Once the queue is full, it polls the oldest
 event and reuses it for the next call when that slot is free. The stream runs
 the calls in order. Each call scans DP publication flags and selects its layer
-when it starts on the device. At shutdown a queued call can remain waiting for
-publication after Attention stops. If the device drain times out, close reports
-an error and retains the communication windows until the worker process exits.
+when it starts on the device. During shutdown the worker keeps its loop live
+until `stop_after_attention()` observes all Attention drain acknowledgements.
+It signals idle polls, stops submissions and joins the loop before runner
+shutdown. The [Mega drain protocol](connector_contracts.md#ascend-950-async-mega-shutdown)
+protects queued work and holds the communication windows on failure.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer

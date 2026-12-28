@@ -149,6 +149,17 @@ class SplitBuffer:
         values[11], values[13], values[14] = sequence_or_dp_width, tokens, self.launch
         return values
 
+    def stop_idle_ffn(self) -> None:
+        """Retire unclaimed launches after all Attention devices have drained."""
+        # A separate host-owned word leaves the FFN claim cursor exclusively
+        # device-owned. A DMA copy on the worker stream avoids scheduling a fill
+        # kernel behind the polling launch that occupies the vector cores.
+        stop = self.manager.get_local_buffer_tensor(
+            torch.int32, self.layout.ffn_stop_offset // torch.int32.itemsize
+        )[:1]
+        signal = torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True)
+        stop.copy_(signal, non_blocking=True)
+
     def destroy(self) -> None:
         # Caller drains all role streams and synchronizes the union group first.
         self.manager.destroy()

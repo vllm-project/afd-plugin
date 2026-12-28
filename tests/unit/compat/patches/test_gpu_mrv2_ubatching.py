@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +40,7 @@ class _DPSyncState:
     uniform_token_count: int | None
     eager: bool
     num_reqs: int
+    max_query_len: int | None = None
 
 
 class _GraphManager:
@@ -107,18 +108,6 @@ def patches():
             self.parallel_config = vllm_config.parallel_config
             self.inputs = (device, model_state, attn_groups, kv_cache_config, max_reqs)
 
-        def _make_forward_contexts(self, *args):
-            raise AssertionError("native DP1 metadata factory is ineligible")
-
-    @dataclass
-    class NativeDPMetadata:
-        num_tokens_across_dp_cpu: list[int]
-        local_sizes: list[int] | None = None
-
-        @staticmethod
-        def make(*args):
-            raise AssertionError("DPMetadata.make rejects DP1 without SP")
-
     def native_factory(*args):
         return None
 
@@ -140,20 +129,13 @@ def patches():
     namespace = {
         "contextmanager": contextmanager,
         "replace": replace,
-        "MethodType": MethodType,
         "CUDAGraphMode": _CUDAGraphMode,
         "BatchExecutionDescriptor": _BatchDescriptor,
         "UBatchRunner": NativeUBatchRunner,
-        "DPMetadata": NativeDPMetadata,
         "model_runner": native_module,
         "logger": SimpleNamespace(info_once=lambda *args: None),
         "torch": SimpleNamespace(
-            int32="int32",
-            full=lambda shape, value, **kwargs: [value] * shape[0],
             full_like=lambda values, value: [value] * len(values),
-        ),
-        "create_forward_context": lambda attn, config, **kwargs: SimpleNamespace(
-            attn_metadata=attn, vllm_config=config, **kwargs
         ),
         "check_ubatch_thresholds": check_thresholds,
         "get_num_ubatches": lambda config: (
@@ -169,30 +151,6 @@ def patches():
 def test_disabled_dbo_does_not_construct_runner(patches):
     config = SimpleNamespace(parallel_config=_parallel(use_ubatching=False))
     assert patches.maybe_build_ubatch_runner(config, None, None, [], None, 32) is None
-
-
-def test_dp1_native_child_metadata_keeps_stage_counts_and_context_fields(patches):
-    config = SimpleNamespace(parallel_config=_parallel())
-    runner = patches.maybe_build_ubatch_runner(config, None, None, [], None, 32)
-    slices = [SimpleNamespace(num_tokens=3), SimpleNamespace(num_tokens=5)]
-    attention = [{"layer": object()}, {"layer": object()}]
-    slot_mappings = [{"layer": object()}, {"layer": object()}]
-    padding = [object(), object()]
-
-    contexts = runner._make_forward_contexts(slices, attention, slot_mappings, padding)
-
-    assert [context.dp_metadata.num_tokens_across_dp_cpu for context in contexts] == [
-        [3],
-        [5],
-    ]
-    for index, context in enumerate(contexts):
-        assert type(context.dp_metadata) is patches.DPMetadata
-        assert context.dp_metadata.local_sizes is None
-        assert context.attn_metadata is attention[index]
-        assert context.slot_mapping is slot_mappings[index]
-        assert context.is_padding is padding[index]
-        assert context.vllm_config is config
-        assert context.cudagraph_runtime_mode is _CUDAGraphMode.NONE
 
 
 @pytest.mark.parametrize(
@@ -378,6 +336,16 @@ def test_dp2_reused_sync_preserves_eager_agreement_and_graph_padding(
     assert prior_sync.num_tokens_across_dp == [8, 8]
 
 
+def test_reused_sync_uses_the_agreed_query_length_bound(patches):
+    prior_sync = _DPSyncState([8, 8], 1, False, 8, max_query_len=4)
+
+    descriptor, _ = patches.dispatch_cg_and_sync_dp(
+        _GraphManager(16), 8, 8, 1, 2, 1, max_query_len=2, dp_sync_state=prior_sync
+    )
+
+    assert descriptor.max_query_len == 4
+
+
 @pytest.mark.parametrize(
     "token_counts, uniform_token_count",
     [([8, 7], 1), ([8, 8], 2)],
@@ -394,7 +362,7 @@ def test_dp2_reused_sync_rejects_a_different_batch(
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_kv_initialization_scopes_dp1_metadata(patches, fail):  # long-test: KV factory
+def test_kv_initialization_scopes_dp1_runner_factory(patches, fail):
 
     class NativeRunner:
         def initialize_kv_cache(self, *args, **kwargs):
@@ -442,10 +410,4 @@ def test_kv_initialization_scopes_dp1_metadata(patches, fail):  # long-test: KV 
         is None
     )
     if not fail:
-        contexts = attention_runner.ubatch_runner._make_forward_contexts(
-            [SimpleNamespace(num_tokens=3), SimpleNamespace(num_tokens=5)],
-            [{}, {}],
-            [{}, {}],
-            [None, None],
-        )
-        assert [c.dp_metadata.num_tokens_across_dp_cpu for c in contexts] == [[3], [5]]
+        assert type(attention_runner.ubatch_runner) is patches.UBatchRunner

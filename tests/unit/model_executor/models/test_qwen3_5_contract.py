@@ -398,22 +398,6 @@ def test_conditional_generation_routes_ffn_compute_to_text_model_layer():
     )
 
 
-def test_qwen_causal_model_retains_afd_aligned_cache_scope(monkeypatch):
-    monkeypatch.setattr(
-        adapter,
-        "parse_optional_afd_config",
-        lambda *_args, **_kwargs: SimpleNamespace(role="attention"),
-    )
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(mamba_cache_mode="all"),
-        scheduler_config=None,
-    )
-
-    with pytest.raises(NotImplementedError, match="AFD Qwen3.5/3.6 requires"):
-        adapter.AFDQwen3_5MoeForCausalLM(vllm_config=vllm_config)
-
-
 @pytest.mark.parametrize(
     ("connector", "gate_on_attention"),
     [(P2P_CONNECTOR, False), (DEEPEP_M2N_CONNECTOR, True)],

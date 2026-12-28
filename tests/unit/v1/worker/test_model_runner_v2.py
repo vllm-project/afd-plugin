@@ -42,8 +42,6 @@ from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
 from tests.unit.fakes.deepseek_v4 import WorkspaceCase  # noqa: E402
 from tests.unit.fakes.profiler import StepProfiler as _StepProfiler  # noqa: E402
 from tests.unit.fakes.ubatching import (  # noqa: E402
-    TEST_COMPUTE_SMS,
-    TEST_PHYSICAL_SMS,
     AttentionMetadataState,
     NPUAttentionMetadataState,
     PreparedNPUUBatchRunner,
@@ -1068,7 +1066,9 @@ def test_dummy_profile_preserves_randomization(
     runner = _runner_for_metadata(events)
     runner.max_num_reqs = 2
     runner.max_num_tokens = 7
+    runner.max_model_len = 7
     runner.speculator = None
+    runner.num_speculative_steps = 0
     runner.lora_config = None
     runner.is_first_pp_rank = True
     runner.is_last_pp_rank = False
@@ -1203,6 +1203,11 @@ def _active_native_kv_connector(runner, loaded_contexts):
     connector.vllm_config = runner.vllm_config
     connector._disabled = False
     connector._pending_load_kwargs = None
+    connector.kv_checksum_worker = None
+    connector._kv_checksums = None
+    connector._mrope_position_deltas = {}
+    connector._polls = False
+    connector._poll_error = None
     connector.kv_connector = SimpleNamespace(
         handle_preemptions=lambda _metadata: None,
         bind_connector_metadata=lambda _metadata: None,
@@ -1235,6 +1240,7 @@ def test_v2_idle_native_kv_helper_context_does_not_publish_afd_control(
         total_num_scheduled_tokens=0,
         kv_connector_metadata=object(),
         has_sync_kv_loads=has_sync_kv_loads,
+        has_pending_kv_transfers=True,
         finished_req_ids=set(),
     )
 
@@ -1276,6 +1282,7 @@ def test_v2_eager_native_kv_helper_context_preserves_pending_afd_transaction():
         total_num_scheduled_tokens=7,
         kv_connector_metadata=object(),
         has_sync_kv_loads=False,
+        has_pending_kv_transfers=True,
         finished_req_ids=set(),
     )
 
@@ -1757,9 +1764,6 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
                     assert metadata.positions.data_ptr() == positions.data_ptr()
                     assert torch.equal(metadata.slot_mapping, slots[group, token_slice])
                     assert metadata.slot_mapping.data_ptr() % 64 == 0
-                    assert metadata.decode.schedule_metadata.shape == (
-                        TEST_COMPUTE_SMS + 1,
-                    )
                     if mode == CUDAGraphMode.NONE or offset == 0:
                         assert (
                             context.slot_mapping[f"kv{group}"].data_ptr()
@@ -1775,9 +1779,7 @@ def test_v4_stage_inputs_stay_aligned_and_refresh_for_eager_or_replay(
 
 
 @pytest.mark.parametrize("failure", ["prepare", "model"])
-def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
-    stage_input_runner, failure
-):
+def test_v4_ubatch_failure_restores_native_inputs(stage_input_runner, failure):
     runner = stage_input_runner()
     batch, slots = _stage_test_inputs(runner, 0)
     if failure == "prepare":
@@ -1802,7 +1804,6 @@ def test_v4_ubatch_failure_restores_native_inputs_and_sm_budget(
     )
     for stage, context in enumerate(prepared.forward_contexts):
         metadata = context.attn_metadata["kv0"]
-        assert metadata.decode.schedule_metadata.shape == (TEST_PHYSICAL_SMS + 1,)
         assert (
             metadata.positions.data_ptr()
             == batch.positions[prepared.slices[stage].token_slice].data_ptr()

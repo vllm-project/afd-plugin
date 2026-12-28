@@ -25,10 +25,13 @@ Native control without AFD:
   SM100; pass `--moe-backend` in `FFN_ARGS` to override it (modular kernels
   only). The payload follows the kernel, FP8 on SM90 and BF16 on SM100; the
   service's `/status` reports the `payload_format` in use.
-- **Runtime:** `vllm/vllm-openai:v0.34.0`; build afdEP-comm against its
-  `nvidia-nccl-cu13` wheel (`AFDEP_NCCL_ROOT`, `LD_LIBRARY_PATH`, see the
-  [connector README](../README.md#prerequisites)). Keep vLLM's bundled
-  DeepGEMM for the DSA indexer.
+- Use the [pinned GPU runtime](../../../../docs/installation.md#gpu-installation)
+  and build afdEP-comm against its NCCL wheel. Follow the
+  [connector prerequisites](../README.md#prerequisites) for `AFDEP_NCCL_ROOT`
+  and `LD_LIBRARY_PATH`. Keep vLLM's bundled DeepGEMM for the DSA indexer.
+  The [original recipes](https://github.com/vllm-project/afd-plugin/pull/761)
+  targeted vLLM 0.34.0. These multi-pod layouts have no validation result on
+  the current stack.
 
 ## Limitations
 

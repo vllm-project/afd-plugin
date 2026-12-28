@@ -50,6 +50,9 @@ FFN_QUEUE_POLL_SECONDS = 0.0001
 CLOSE_LOCK_TIMEOUT_SECONDS = 5.0
 CLOSE_DEVICE_TIMEOUT_SECONDS = 5.0
 CLOSE_PEER_TIMEOUT_SECONDS = 5.0
+# Allow Attention to finish asynchronous decode and native worker cleanup while
+# the FFN loop can still answer requests. This precedes the local close budgets.
+ATTENTION_DRAIN_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ class MegaLane:
     sequence: int = 0
     stream: Stream | None = None
     completions: deque[Event] = field(default_factory=deque)
+    drain_failed: bool = False
 
 
 def validate_mega_config(
@@ -135,7 +139,6 @@ def validate_mega_config(
         )
     if (
         not config.model_config.enforce_eager
-        or not config.use_v2_model_runner
         or config.speculative_config is not None
         or not afd.compute_gate_on_attention
         or not afd.async_dp
@@ -427,6 +430,29 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
     ) -> None:
         raise RuntimeError("Mega FFN sends results inside fused_moe")
 
+    def stop_after_attention(self) -> None:
+        """Keep serving until no Attention rank can publish more work."""
+        lane = self.lane
+        assert lane is not None
+        # EngineCore and the worker can both request shutdown. A failed wait
+        # must not restart its budget or let a late peer release the window.
+        if lane.drain_failed:
+            raise RuntimeError("Mega Attention did not drain; retain resources")
+        store = self._shutdown_store
+        if store is None:
+            raise RuntimeError("Mega shutdown store is unavailable; retain resources")
+        try:
+            store.wait(
+                [f"drained/{rank}" for rank in range(self.attn_size)],
+                timedelta(seconds=ATTENTION_DRAIN_TIMEOUT_SECONDS),
+            )
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            lane.drain_failed = True
+            raise RuntimeError(
+                "Mega Attention did not drain; retain resources"
+            ) from exc
+        lane.buffer.stop_idle_ffn()
+
     def close(self) -> None:
         # Wait for an in-flight step and block later ones: this connector is
         # closed by the worker while the FFN loop may still be submitting.
@@ -437,6 +463,8 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         try:
             self._closed = True
             if self.lane is not None:
+                if any(ticket is not None for ticket in self.ubatch_tickets):
+                    raise RuntimeError("Mega receive is pending; retain resources")
                 self._wait_device_idle()
                 self._wait_peer_drain()
                 self.lane.buffer.destroy()
@@ -454,6 +482,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         if store is None:
             raise RuntimeError("Mega shutdown store is unavailable; retain resources")
         deadline = time.monotonic() + CLOSE_PEER_TIMEOUT_SECONDS
+        if self.world_rank < self.attn_size:
+            # Early Attention ranks also wait for the slowest producer and
+            # the FFN loop and stream to drain before FFN can acknowledge.
+            deadline += (
+                ATTENTION_DRAIN_TIMEOUT_SECONDS
+                + CLOSE_LOCK_TIMEOUT_SECONDS
+                + CLOSE_DEVICE_TIMEOUT_SECONDS
+            )
         try:
             # Bound set() too: the Store server itself may have exited. This
             # connector owns the prefix and uses it only during shutdown.

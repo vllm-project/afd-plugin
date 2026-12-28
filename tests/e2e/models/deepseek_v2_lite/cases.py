@@ -78,6 +78,9 @@ SMOKE_MAX_SAMPLES = 24
 COMPARISON_CONCURRENCY = 12
 CAPTURE_SIZE = 8
 MAX_MODEL_LEN = 4096
+# On 950DT, MLA prefill needs an extra packed KV layer after graph capture.
+# The Attention-only weights leave most of the default budget for KV blocks.
+NPU_GRAPH_ATTENTION_MEMORY_UTILIZATION = 0.85
 DBO_DECODE_THRESHOLD = 2
 DBO_PREFILL_THRESHOLD = 8
 
@@ -157,6 +160,15 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         compute_gate_on_attention=deepep,
         dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
     )
+    if backend == "npu" and graph and not baseline:
+        attention = replace(
+            deployment.attention,
+            vllm_args=(
+                "--gpu-memory-utilization",
+                str(NPU_GRAPH_ATTENTION_MEMORY_UTILIZATION),
+            ),
+        )
+        deployment = replace(deployment, attention=attention)
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
     if nccl:

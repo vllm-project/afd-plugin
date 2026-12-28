@@ -4,9 +4,9 @@
 # 2A2F scenarios on the standalone FFN service (eager, graph, and graph+DBO for
 # Qwen3 MoE) with the default GSM8K sample limit (see e2e_testing.md), the
 # Qwen3 MoE graph+DBO scenario with the FFN role on `vllm serve`, and the
-# connector's and the service's device tests. The DeepEP steps keep their kernel
-# JIT caches on the node (m2n-test-env.sh). The NCCL transport (transport: nccl)
-# runs its device tests on L4; its DeepSeek-V2-Lite scenarios run in ready.
+# connector's and the service's device tests. Ranks share kernel JIT caches
+# within each job (m2n-test-env.sh). The NCCL transport (transport: nccl) runs
+# its device tests on L4; its DeepSeek-V2-Lite scenarios run in ready.
 steps:
   - label: "E2E · Qwen3 MoE · GPU V2"
     timeout_in_minutes: 60

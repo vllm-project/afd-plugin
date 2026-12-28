@@ -47,18 +47,19 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.compilation and vllm.v1.worker.gpu V2 graph/ubatching APIs"
   - "vLLM-Ascend ACL graph, forward-context, and ModelRunnerV2 APIs in the tested environment"
   - "PyTorch CUDA, torch_npu, CMake, and Ascend CANN build interfaces used by the repository"
 verified_platform_refs:
   - "CUDA eager, graph, DBO, and ModelRunnerV2 E2E paths; see runtime matrix for tested scope"
-  - "Ascend E2E environment recorded in the installation and NPU guides"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#86"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # Execution platforms
@@ -232,9 +233,16 @@ upstream construction. During device initialization they:
 3. admit the common MRV2/topology/execution contract, then additional features;
 4. select the target AFD model config and configure DSpark draft/transport
    dimensions, updating both Worker and `VllmConfig` model references;
-5. call `NPUWorker._init_device()` and complete device-dependent FLA registration;
-6. for Async CAM, admit transport operators on both roles and A3/910C on FFN;
-7. initialize workspace and construct the Attention or connector-driven FFN Runner.
+5. for Async CAM, check transport operators on both roles and A3/910C on FFN
+   before calling `NPUWorker.init_device()` for device selection and FLA setup;
+6. in `_init_workspace_and_model_runner`, use the AFD ubatch count and the
+   native deferred workspace allocator, then construct the runner inside
+   the runtime pool.
+
+Attention retains native target and draft workspace lanes and initializes
+static kernels for capture when enabled without NPUGraphEx. The native
+worker releases that runtime on shutdown. FFN shares the connector-driven
+executor between target and draft experts and skips Attention capture setup.
 
 Config-based errors precede native device initialization; capability failures
 precede workspace and weight loading. Later compute-operator/workspace failures
@@ -259,8 +267,10 @@ mode when applicable.
 Ascend-specific state, `model_instance`, and AFD metadata in
 `additional_kwargs`, matching the proxy layout read by the V2 runtime.
 
-For native ubatching, `create_ascend_forward_context()` creates one context per
-stage with stage attention/DP metadata, batch descriptor, and graph mode.
+For native ubatching, `NPUUBatchRunner._make_forward_contexts()` obtains
+one context per stage from the parent, then calls
+`current_platform.set_additional_forward_context()`. Each stage has its own
+ubatch index for HCCL group selection and a separate MC2 mask when present.
 Sequence-parallel intermediate tensors and DP token counts are sliced or
 reassembled to match the upstream Ascend layout.
 
@@ -288,6 +298,9 @@ tokens and restores the FFN result with TP all-gather.
 `NPUUBatchRunner` creates independent Ascend metadata builders per child and
 keeps stable stage-owned block tables and RoPE buffers for graph capture and
 replay. Stage block tables match the native KV cache group capacities.
+Each child uses its own group-specific cache configuration, prefill
+eligibility and query bounds. An empty eager child produces an empty
+metadata map. Its forward context uses `None` to skip cache writes.
 Its scoped input adapter applies native request truncation to
 Ascend's exact CPU sequence lengths as well as the native upper bounds. Native
 NPU contexts update both the NPU stream and vLLM's thread-local stream cache.
@@ -364,6 +377,12 @@ target topology.
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
+`CAMAsyncMegaAFDConnector` loads the Ascend 950 extension and AFD OPP
+together. The [Mega build](../../../csrc/npu/README.md) resolves the MC2
+and quantization headers inside the selected SDK, including the split
+header directories in CANN 9.3. Rebuild both components when changing the
+device-side window protocol.
+
 ### NPU profiling
 
 Attention and FFN use independent optional `torch_npu.profiler` instances,
@@ -395,11 +414,10 @@ both platforms.
 
 ## Upstream relationship and validation requirements
 
-CUDA behavior is developed against the pinned vLLM release. The recorded
-Ascend source snapshot and environment are compatibility evidence, not a
-released package/tag pin. Build,
-graph, profiler, and native-op changes require the matching unit and hardware
-E2E paths listed above.
+Both platforms use the pinned vLLM release. Ascend additionally requires
+the exact [vLLM-Ascend source revision](../../installation.md#ascend-npu-installation)
+from the image build. Build, graph, profiler and native-op changes require
+the matching unit and hardware E2E paths listed above.
 
 ## Limitations and open issues
 

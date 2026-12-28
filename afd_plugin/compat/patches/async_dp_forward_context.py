@@ -39,7 +39,7 @@ _FORWARD_CONTEXT_IMPORT_MODULES = (
 )
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
 # vllm/forward_context.py::set_forward_context.
 # Patch reason: upstream coordinates MoE DP metadata in set_forward_context,
 # but AFD async-DP uses connector-driven coordination instead.

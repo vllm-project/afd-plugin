@@ -7,8 +7,8 @@ Attention reports after evaluation; FFN reports through its existing health
 RPC. Its daemon does not service HTTP RPC. The standalone FFN service has no
 Worker or health RPC: ``tests.e2e.ffn_service_evidence`` installs the same
 probe there and polls ``flush_ffn_service_evidence``.
-Shared vLLM target: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (0.34.0).
-Ascend target: 7dcdb690caf879a17ab07382880d5773f5202e20.
+Shared vLLM target: 770a0d5eab903ce8c34f7fd24334cb190dabae94 (0.36.0).
+Ascend target: 86f638ed289d480cac305f2a94b1fdbfbe74f3b5.
 Remove these wrappers when upstream exposes equivalent live Attention/FFN
 replay and microbatch counters.
 """
@@ -155,7 +155,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_replay)
     # Patch reason: configured graph mode does not prove replay occurred.
     # Patch functionality: observe completed native FULL replay unchanged.
-    # Signature/source: ModelCudaGraphManager.run_fullgraph at vLLM 62d4bc3c,
+    # Signature/source: ModelCudaGraphManager.run_fullgraph at vLLM 770a0d5e,
     # vllm/v1/worker/gpu/cudagraph_utils.py. Delegation is observation-only.
     def replay(
         self, desc: BatchExecutionDescriptor
@@ -170,7 +170,7 @@ def _install_probes() -> tuple[type, Callable[[], None]]:
     @wraps(native_execute)
     # Patch reason: graph/DBO configuration alone can pass accuracy via eager.
     # Patch functionality: count completed live replay and nonempty microbatches.
-    # Signature/source: GPUModelRunner.execute_model at vLLM 62d4bc3c,
+    # Signature/source: GPUModelRunner.execute_model at vLLM 770a0d5e,
     # vllm/v1/worker/gpu/model_runner.py. Delegation is observation-only.
     def execute(
         self,

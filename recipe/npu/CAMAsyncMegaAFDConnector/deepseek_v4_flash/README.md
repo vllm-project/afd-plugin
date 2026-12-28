@@ -28,10 +28,11 @@ retain the site's required HCCL setup when reproducing that environment.
 
 - Eight free Ascend 950/A5 NPUs in one MTE supernode, Linux, Bash,
   util-linux `setsid`, `curl` and Python.
-- The [pinned runtime](../../../../docs/installation.md#ascend-npu-installation):
-  vLLM 0.34.0, vLLM-Ascend `7dcdb690`, CANN 9.3.0 target. Initialize its
-  `set_env.sh` in the current shell. Historical CANN 9.2.1 results above are
-  separate evidence.
+- The [pinned A5 runtime](../../../../docs/installation.md#ascend-npu-installation).
+  Initialize CANN in the current shell. These eight-card launch templates
+  have no hardware evidence on this pair. The
+  [four-card results](../../../../docs/support.md#ascend-950dt-results)
+  cover a different layout.
 - Build both the native extension and OPP following the
   [Mega guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies).
 - Native DeepSeek-V4-Flash checkpoint with MXFP4 routed experts and BF16

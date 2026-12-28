@@ -23,6 +23,7 @@ pytest.importorskip("vllm")
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.model_executor.layers import fused_moe  # noqa: E402
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 
 from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as dbo_patch  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
@@ -88,7 +89,7 @@ def _native_causal_lm_init(self, *, vllm_config, prefix=""):
             quant_config=vllm_config.quant_config,
             reduce_results=False,
             prefix=f"model.layers.{layer_idx}.mlp",
-            apply_routed_scale_to_output=False,
+            routed_scale_mode=RoutedScaleMode.ROUTER,
         )
         if layer_idx in GLM53_MOE_LAYERS
         else nn.Module()

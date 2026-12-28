@@ -35,6 +35,7 @@ from vllm.forward_context import (  # noqa: E402
     override_forward_context,
     set_forward_context,
 )
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 from vllm.model_executor.model_loader.utils import (  # noqa: E402
     process_weights_after_loading,
 )
@@ -229,7 +230,7 @@ def _check_attention_moe_parity(
             parallel_config=vllm_config.parallel_config,
             prefix="model.layers.0.mlp",
             # As the FFN role builds it on CUDA.
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT_FP16_GUARD,
         ),
         vllm_config,
     )

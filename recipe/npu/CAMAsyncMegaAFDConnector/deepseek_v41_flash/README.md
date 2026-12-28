@@ -5,14 +5,14 @@ with DP2, prefill CP2 and two DBO microbatches. FFN uses devices 4–7 with
 EP4 and a single execution stream. Each Attention DP has two PCP ranks, so
 both roles set `attn_ranks_per_dp=2`.
 
-Use vLLM 0.34.0, vLLM-Ascend at `7dcdb690` and the native MXFP4 expert
-checkpoint. Install the A5 operators and configure HCCL for the node before
-starting the services. See the [Mega connector guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
+This eight-card template targets the [pinned A5 stack](../../../../docs/installation.md#ascend-npu-installation)
+and the native MXFP4 expert checkpoint. It has no device run on this pair.
+Install the A5 operators and configure HCCL for the node before starting
+the services. See the [Mega connector guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
 
 In both Bash terminals, set `MODEL_PATH` to the checkpoint directory and run:
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
 common=(
     --served-model-name dsv41-flash --host 127.0.0.1 --api-server-count 1
     --data-parallel-address 127.0.0.1

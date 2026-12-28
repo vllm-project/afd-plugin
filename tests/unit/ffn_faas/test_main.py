@@ -178,12 +178,16 @@ def test_cpu_entry_rejects_platform_imports(
 
 
 @pytest.fixture
-def engine_parser():
+def engine_parser(checkpoint_dir):
     pytest.importorskip("vllm")
     from afd_plugin.ffn_faas.__main__ import create_parser
     from afd_plugin.ffn_faas.platforms.npu.adapter import AscendCAMAdapter
 
-    return create_parser(AscendCAMAdapter())
+    # These parser tests bypass the launcher that maps model_tag to model.
+    # EngineArgs needs an existing local model path when the Hub is offline.
+    parser = create_parser(AscendCAMAdapter())
+    parser.set_defaults(model=str(checkpoint_dir))
+    return parser
 
 
 @pytest.fixture(params=[False, True], ids=["eager", "full"])
