@@ -44,7 +44,10 @@ from afd_plugin.connectors import (
     AFDRoutedExpertsConnector,
 )
 from afd_plugin.forward_context import use_afd_metadata_provider
-from afd_plugin.model_executor.models.model_utils import has_v41_dspark_drafter
+from afd_plugin.model_executor.models.model_utils import (
+    has_gemma4_mtp_drafter,
+    has_v41_dspark_drafter,
+)
 from afd_plugin.v1.worker.attention_metadata import (
     AFDMetadataProviderMixin,
     _resolve_world_ranks,
@@ -507,16 +510,15 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
         **kwargs,
     ) -> None:
         # ### PATCH START: load a drafter without the target's expert parallelism.
-        speculative_config = self.speculative_config
         drafter: AbstractContextManager[None] = nullcontext()
         # GPU-only speculator imports must not extend the shared NPU boundary.
-        if has_v41_dspark_drafter(speculative_config):
+        if has_v41_dspark_drafter(self.speculative_config):
             from afd_plugin.compat.patches.gpu_deepseek_v41_dspark import (
                 use_v41_dspark_drafter,
             )
 
             drafter = use_v41_dspark_drafter(self.speculator)
-        elif speculative_config is not None and speculative_config.use_gemma4_mtp():
+        elif has_gemma4_mtp_drafter(self.speculative_config):
             from afd_plugin.compat.patches.gpu_gemma4_mtp import (
                 use_gemma4_assistant_config,
             )

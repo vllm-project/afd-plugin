@@ -173,7 +173,8 @@ runs with it. While the CUDA Attention runner loads its model, its speculator
 builds the assistant's config with expert parallelism off; the instance binding
 is removed on exit. The regression lives in the same runner tests. vLLM
 [#56936](https://github.com/vllm-project/vllm/pull/56936) deletes the
-patched method; remove the module when the pinned vLLM contains it.
+patched method, but vLLM 0.36.0 does not contain it; remove the module when
+the pinned vLLM does.
 
 ## Non-patch compatibility adapters
 

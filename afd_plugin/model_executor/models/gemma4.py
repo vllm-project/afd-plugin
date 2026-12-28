@@ -35,6 +35,7 @@ from afd_plugin.model_executor.ffn.remote import (
 )
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
+    has_gemma4_mtp_drafter,
     reject_unsupported_features,
 )
 
@@ -88,7 +89,7 @@ def _validate_supported_config(
     if speculative_config is not None:
         # The MTP assistant has no experts. It reads Attention's KV cache,
         # embeddings and last hidden states, so Attention runs all of it.
-        if not speculative_config.use_gemma4_mtp():
+        if not has_gemma4_mtp_drafter(speculative_config):
             raise RuntimeError(
                 "AFD Gemma 4 supports speculative decoding with the Gemma 4 MTP "
                 "assistant only"

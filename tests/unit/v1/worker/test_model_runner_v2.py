@@ -23,6 +23,9 @@ from vllm.v1.worker.gpu import cudagraph_utils, dp_utils  # noqa: E402
 from vllm.v1.worker.gpu import model_runner as native_v2  # noqa: E402
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers  # noqa: E402
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import (  # noqa: E402
+    Gemma4MTPSpeculatorConfig,
+)
 from vllm.v1.worker.gpu.ubatch_utils import UBatchState  # noqa: E402
 from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
@@ -1527,7 +1530,10 @@ def test_v2_load_model_builds_the_gemma4_assistant_without_expert_parallelism(
 
     class Speculator:
         vllm_config = config("target", True)
-        speculative_config = SimpleNamespace(draft_model_config="assistant")
+        speculative_config = SimpleNamespace(
+            draft_model_config="assistant",
+            apply_draft_eplb_overrides=lambda target: target,
+        )
 
         def _create_draft_vllm_config(self):
             return "native"
@@ -1540,7 +1546,8 @@ def test_v2_load_model_builds_the_gemma4_assistant_without_expert_parallelism(
     runner.connector = SimpleNamespace(is_initialized=True)
     runner.speculator = Speculator()
     runner.speculative_config = SimpleNamespace(
-        use_dspark=lambda: False, use_gemma4_mtp=lambda: True
+        use_dspark=lambda: False,
+        speculator_config=Gemma4MTPSpeculatorConfig(None),
     )
     monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
     monkeypatch.setattr(

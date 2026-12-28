@@ -30,9 +30,9 @@ from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 # commit.
 # Upstream: vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py,
 # Gemma4Speculator._create_draft_vllm_config;
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca (vLLM 0.34.0).
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94 (vLLM 0.36.0).
 # Removal tracking: fixed upstream in vllm-project/vllm#56936 (merged
-# 2026-12-18, after vLLM 0.35.0), which deletes this method; delete this
+# 2026-12-18, but not in vLLM 0.36.0), which deletes this method; delete this
 # module and its load_model hook when the pinned vLLM contains it.
 def _create_draft_vllm_config(self) -> VllmConfig:
     """Preserve the target's forced TRITON_ATTN backend for draft layers.
@@ -44,13 +44,16 @@ def _create_draft_vllm_config(self) -> VllmConfig:
     KV-shared cache. Override to carry the target's backend through.
     """
     draft_model_config = self.speculative_config.draft_model_config
+    draft_vllm_config = self.speculative_config.apply_draft_eplb_overrides(
+        self.vllm_config
+    )
     # ### PATCH START: the assistant has no experts.
     # A plain copy: vLLM's replace() would re-run the parallel config's own
     # setup, which re-derives the DP rank and takes a DP port.
-    draft_parallel_config = copy(self.vllm_config.parallel_config)
+    draft_parallel_config = copy(draft_vllm_config.parallel_config)
     draft_parallel_config.enable_expert_parallel = False
     draft_vllm_config = replace(
-        self.vllm_config,
+        draft_vllm_config,
         model_config=draft_model_config,
         parallel_config=draft_parallel_config,
     )

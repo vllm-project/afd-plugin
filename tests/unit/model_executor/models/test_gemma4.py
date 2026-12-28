@@ -19,6 +19,9 @@ from vllm.model_executor.layers import fused_moe  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import (  # noqa: E402
+    Gemma4MTPSpeculatorConfig,
+)
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
@@ -329,7 +332,7 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
         ("vllm.parallel_config.enable_dbo", True, "DBO with the MTP assistant"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
-        ("vllm.speculative_config.use_gemma4_mtp", lambda: False, "assistant only"),
+        ("vllm.speculative_config.speculator_config", None, "assistant only"),
         ("afd.is_attention_server", False, "Attention role only"),
     ],
     ids=[
@@ -394,7 +397,9 @@ def _attention_with_mtp_scope() -> SimpleNamespace:
                 tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
             ),
             quant_config=None,
-            speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: True),
+            speculative_config=SimpleNamespace(
+                speculator_config=Gemma4MTPSpeculatorConfig(None)
+            ),
             lora_config=None,
         ),
     )

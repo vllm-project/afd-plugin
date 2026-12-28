@@ -368,7 +368,7 @@ def v41_speculative_config(
     """
     return SimpleNamespace(
         use_dspark=lambda: method == "dspark",
-        use_gemma4_mtp=lambda: False,
+        speculator_config=None,
         target_model_config=SimpleNamespace(
             model=V41_CHECKPOINT, revision=target_revision
         ),
