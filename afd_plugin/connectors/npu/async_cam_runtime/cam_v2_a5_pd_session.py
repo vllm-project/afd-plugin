@@ -480,8 +480,8 @@ class CamV2A5PDSession(CamV2A5Session):
             wire = self.dispatch_operands(x_input)
             if self._use_graph_cam_ops():
                 self.ensure_graph_txn_state(self.device)
-                assert self._graph_valid_tokens is not None
-                self._graph_valid_tokens.fill_(valid_rows)
+                if not torch.npu.is_current_stream_capturing():
+                    self._graph_valid_tokens[0].fill_(valid_rows)
                 dispatch_op = getattr(
                     self.ops,
                     "afd_cam_v2_dispatch_send_graph",
@@ -502,7 +502,7 @@ class CamV2A5PDSession(CamV2A5Session):
                     a["control"],
                     self._graph_issue_domain,
                     self._graph_txn_cells[0],
-                    self._graph_valid_tokens,
+                    self._graph_valid_tokens[0],
                     self.transport_ranks,
                     self.transport_rank,
                     rows,

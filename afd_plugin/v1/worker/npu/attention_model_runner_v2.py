@@ -167,6 +167,41 @@ def _use_afd_fullgraph_replay_hook(
             # complete A/F transaction. Resolve their captured graph tasks at
             # this graph-manager seam without publishing duplicate control.
             assert runner.ubatch_runner is not None
+            session = getattr(runner.connector, "_session", None)
+            set_valid = getattr(session, "set_graph_valid_tokens", None)
+            set_valid_per_window = getattr(
+                session, "set_graph_valid_tokens_per_window", None
+            )
+            # Publish each prepared microbatch's real token count before
+            # replay. The ubatch runner stores its prepared slices in
+            # ``_prepared_state``; fall back to ``slices`` for older or
+            # mock runners. If neither is available, leave the captured
+            # per-window scalars untouched rather than guessing.
+            prepared = getattr(runner.ubatch_runner, "_prepared_state", None)
+            slices = getattr(prepared, "slices", None)
+            if slices is None:
+                slices = getattr(runner.ubatch_runner, "slices", None)
+            if slices is not None and slices:
+                counts = [
+                    int(slice_.token_slice.stop - slice_.token_slice.start)
+                    for slice_ in slices
+                ]
+                limits = getattr(session, "dispatch_limits", None)
+                window_count = getattr(limits, "window_count", None)
+                if window_count == 1:
+                    # Single-window graph replay constraint: with
+                    # ``window_count == 1`` both microbatches share
+                    # ``window=0`` during graph replay. Publish the maximum
+                    # real token count to that shared scalar.
+                    if callable(set_valid):
+                        set_valid(max(counts), 0)
+                    elif callable(set_valid_per_window):
+                        set_valid_per_window([max(counts)])
+                elif window_count is None or window_count >= len(counts):
+                    if callable(set_valid_per_window):
+                        set_valid_per_window(counts)
+                    elif callable(set_valid):
+                        set_valid(max(counts))
             return runner.ubatch_runner.run_fullgraph(self, desc)
         previous_is_graph_replaying = getattr(
             runner,

@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
@@ -108,7 +108,7 @@ class CamV2A5Session(RegisteredBufferSession):
         self._graph_cam_ops = bool(use_graph_cam_ops)
         self._graph_issue_domain: torch.Tensor | None = None
         self._graph_txn_cells: list[torch.Tensor] = []
-        self._graph_valid_tokens: torch.Tensor | None = None
+        self._graph_valid_tokens: list[torch.Tensor] = []
         self.ops: Any = None
         self.routed_experts = topology.expert_per_rank * topology.ffn_size
         if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
@@ -155,16 +155,45 @@ class CamV2A5Session(RegisteredBufferSession):
             self._graph_issue_domain.view(torch.int64)[0] = 1
         while len(self._graph_txn_cells) < num_windows:
             self._graph_txn_cells.append(torch.zeros(128, dtype=torch.uint8, device=device))
-        if self._graph_valid_tokens is None:
-            self._graph_valid_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+        while len(self._graph_valid_tokens) < num_windows:
+            self._graph_valid_tokens.append(
+                torch.zeros(1, dtype=torch.int32, device=device)
+            )
 
-    def set_graph_valid_tokens(self, valid_tokens: int) -> None:
+    def set_graph_valid_tokens(self, valid_tokens: int, window: int = 0) -> None:
         if not self._use_graph_cam_ops():
             return
-        self.ensure_graph_txn_state(self.device, num_windows=max(1, self.dispatch_limits.window_count if self.dispatch_limits else 1))
-        assert self._graph_valid_tokens is not None
+        self.ensure_graph_txn_state(
+            self.device,
+            num_windows=max(
+                window + 1,
+                self.dispatch_limits.window_count if self.dispatch_limits else 1,
+            ),
+        )
         if not torch.npu.is_current_stream_capturing():
-            self._graph_valid_tokens.fill_(int(valid_tokens))
+            self._graph_valid_tokens[window].fill_(int(valid_tokens))
+
+    def set_graph_valid_tokens_per_window(
+        self, valid_tokens_by_window: Sequence[int]
+    ) -> None:
+        """Update each graph window's valid-token scalar independently.
+
+        Graph capture bakes tensor writes into the captured graph, so every
+        host-side update must be skipped while the current stream is capturing.
+        """
+        if not self._use_graph_cam_ops():
+            return
+        self.ensure_graph_txn_state(
+            self.device,
+            num_windows=max(
+                len(valid_tokens_by_window),
+                self.dispatch_limits.window_count if self.dispatch_limits else 1,
+            ),
+        )
+        if torch.npu.is_current_stream_capturing():
+            return
+        for window, valid_tokens in enumerate(valid_tokens_by_window):
+            self._graph_valid_tokens[window].fill_(int(valid_tokens))
 
     def _bind_da_arenas(
         self, owner, first: dict[str, torch.Tensor], audit: dict
@@ -328,7 +357,7 @@ class CamV2A5Session(RegisteredBufferSession):
                 topk = indices.contiguous()
                 topk_weights = weights.contiguous()
                 if not torch.npu.is_current_stream_capturing():
-                    self._graph_valid_tokens.fill_(int(valid_rows))
+                    self._graph_valid_tokens[window].fill_(int(valid_rows))
                 dispatch_op = getattr(self.ops, "afd_cam_v2_dispatch_send_graph", None)
                 if dispatch_op is None:
                     raise RuntimeError("afd_cam_v2_dispatch_send_graph is not loaded")
@@ -344,7 +373,7 @@ class CamV2A5Session(RegisteredBufferSession):
                     arena["control"],
                     self._graph_issue_domain,
                     self._graph_txn_cells[window],
-                    self._graph_valid_tokens,
+                    self._graph_valid_tokens[window],
                     self.transport_ranks,
                     self.transport_rank,
                     rows,
