@@ -1598,18 +1598,30 @@ def test_worker_factory_failure_preserves_native_construction(
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
 
 
-def test_worker_rejects_config_before_native_init(monkeypatch, gpu_worker_case):
+@pytest.mark.parametrize(
+    ("afd", "message"),
+    [
+        ({"connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({"afd_connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({}, "requires compute_gate_on_attention=true"),
+    ],
+    ids=["p2p", "p2p-alias", "no-connector"],
+)
+def test_worker_rejects_config_before_native_init(
+    monkeypatch, gpu_worker_case, afd, message
+):
     """Why: vLLM's ``Worker.init_device`` starts distributed communication, so
-    the preflight of both roles must reject a wrong config first."""
-    worker_module = gpu_worker_case[0]
+    the preflight of both roles must reject a wrong config first, such as one
+    written for the removed GPU P2P connector."""
+    worker_module, _, _, role = gpu_worker_case
     worker = _prepare_gpu_worker_runtime(monkeypatch, gpu_worker_case, _RunnerRecorder)
-    worker.vllm_config.additional_config["afd"]["compute_gate_on_attention"] = False
+    worker.vllm_config.additional_config["afd"] = {"role": role, **afd}
     native_inits: list[object] = []
     monkeypatch.setattr(
         worker_module.Worker, "init_device", lambda self: native_inits.append(self)
     )
 
-    with pytest.raises(RuntimeError, match="requires compute_gate_on_attention=true"):
+    with pytest.raises((RuntimeError, ValueError), match=message):
         worker.init_device()
 
     assert not native_inits

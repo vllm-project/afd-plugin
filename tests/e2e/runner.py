@@ -332,7 +332,7 @@ def add_scenario_arguments(parser: argparse.ArgumentParser) -> None:
         "--device-backend",
         choices=["gpu", "npu"],
         default="npu",
-        help="Device backend. 'gpu' uses CUDA workers, 'npu' uses Ascend workers.",
+        help="Device backend. 'gpu' runs only the native baseline-graph scenario.",
     )
     parser.add_argument(
         "--common-vllm-arg",
@@ -385,6 +385,11 @@ def configure_scenario(args: argparse.Namespace) -> None:
             sync_profile.ffn_ranks,
         )
     baseline, graph, dbo, attention_ranks, ffn_ranks = settings[args.scenario]
+    if args.device_backend == "gpu" and not baseline:
+        raise ValueError(
+            f"{args.scenario} is an Ascend scenario; start GPU cases with "
+            "python -m tests.e2e.models.<model>.cases"
+        )
     args.baseline = baseline
     args.cuda_graph_full_decode_only = graph
     args.enable_dbo = dbo
@@ -458,10 +463,6 @@ def validate_topology(
         if role_tp_size(args, "attention") != 1:
             raise ValueError("baseline E2E requires Attention TP=1")
         return
-    if args.scenario == NPU_EAGER_DBO_SCENARIO and args.device_backend != "npu":
-        raise ValueError("Lite eager DBO scenario requires NPU")
-    if args.scenario in DSV4_SCENARIOS and args.device_backend != "npu":
-        raise ValueError("DSV4 scenarios require NPU")
     for role, rank_count in (
         ("attention", args.num_attention_ranks),
         ("ffn", args.num_ffn_ranks),

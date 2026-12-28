@@ -46,7 +46,9 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
 DEEPEP_M2N_NCCL_SCENARIOS = (
     "afd-deepep-m2n-nccl-eager-2a2f",
     "afd-deepep-m2n-nccl-graph-2a2f",
+    "afd-deepep-m2n-nccl-eager-dbo-2a2f",
     "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+    "afd-deepep-m2n-nccl-eager-tp2-2a2f",
     "afd-deepep-m2n-nccl-graph-tp2-2a2f",
 )
 NCCL_TRANSPORT_CONFIG = (("transport", "nccl"),)
@@ -62,7 +64,11 @@ NPU_IDS = (
     "afd-graph-dbo-2a1f",
 )
 V2_DBO_COMPARISON_SCENARIOS = frozenset(
-    ("afd-deepep-m2n-nccl-eager-2a2f", "afd-deepep-m2n-nccl-graph-dbo-2a2f"),
+    (
+        "afd-deepep-m2n-nccl-eager-2a2f",
+        "afd-deepep-m2n-nccl-eager-dbo-2a2f",
+        "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+    ),
 )
 DEFAULT_GSM8K_SAMPLE_LIMIT = 7
 V2_DBO_SAMPLE_LIMIT = 128
@@ -119,7 +125,9 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
         "afd-deepep-m2n-nccl-eager-2a2f": (False, False, False, 2, 1, 2, 1),
         "afd-deepep-m2n-nccl-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-eager-dbo-2a2f": (False, False, True, 2, 1, 2, 1),
         "afd-deepep-m2n-nccl-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-nccl-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
     }
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]

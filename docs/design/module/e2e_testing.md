@@ -83,7 +83,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders. Node IDs
-are stable, and CI selects 13 of them. Collection reads IDs only. Builders
+are stable, and CI selects 15 of them. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess; the
 common `case_main` receives each model builder explicitly.
 
@@ -258,19 +258,21 @@ cleanup. Production code does not depend on the E2E harness.
 | `baseline-graph` | Native vLLM graph, DP4/TP1/EP4 | 4 | Non-AFD control. |
 | `afd-deepep-m2n-nccl-eager-2a2f` | CUDA DeepEP M2N over NCCL, eager, Attention DP2 + FFN DP2 | 4 | Data-parallel lifecycle and accuracy. |
 | `afd-deepep-m2n-nccl-graph-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention DP2 + FFN DP2 | 4 | Data-parallel full-decode graph path. |
+| `afd-deepep-m2n-nccl-eager-dbo-2a2f` | CUDA DeepEP M2N over NCCL, eager DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with eager DBO enabled. |
 | `afd-deepep-m2n-nccl-graph-dbo-2a2f` | CUDA DeepEP M2N over NCCL, graph DBO, Attention DP2 + FFN DP2 | 4 | Accuracy and lifecycle with graph DBO enabled. |
+| `afd-deepep-m2n-nccl-eager-tp2-2a2f` | CUDA DeepEP M2N over NCCL, eager, Attention TP2 + FFN DP2 | 4 | Attention tensor-parallel lifecycle and accuracy. |
 | `afd-deepep-m2n-nccl-graph-tp2-2a2f` | CUDA DeepEP M2N over NCCL, graph, Attention TP2 + FFN DP2 | 4 | Attention tensor-parallel full-decode graph path. |
 
-CUDA ready/merge CI selects five DeepSeek-V2-Lite cases on `l4_4`: the native
-baseline and the four DeepEP M2N NCCL-transport cases above. The
+CUDA ready/merge CI selects seven DeepSeek-V2-Lite cases on `l4_4`: the native
+baseline and the six DeepEP M2N NCCL-transport cases above. The
 `test_deepseek_v2_lite` entry collects only the baseline on GPU and seven cases
 on NPU. GPU-only entries add the DeepEP M2N cases: with the FFN role on
 `vllm serve`, five each for DeepSeek and Qwen3 MoE and three for Qwen3.6 MoE;
 each of these has a standalone FFN service twin (`afd-deepep-m2n-faas-*`). The
-NCCL-transport entries add four cases for DeepSeek and three for Qwen3 MoE, and
+NCCL-transport entries add six cases for DeepSeek and three for Qwen3 MoE, and
 the FP8-experts entry three for Qwen3 MoE. Gemma 4 MoE has native eager and graph
 controls and two standalone FFN service cases, with no `vllm serve` M2N case.
-Unfiltered DeepSeek module collection includes its fourteen GPU-only IDs even
+Unfiltered DeepSeek module collection includes its sixteen GPU-only IDs even
 on NPU; NPU runs select `test_deepseek_v2_lite` or explicit node IDs. The `vllm
 serve` M2N cases remain for comparison until the GPU FFN Worker path is removed
 ([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
@@ -290,7 +292,7 @@ execution summaries after evaluation. The summaries must prove actual replay
 or two-stage execution; dummy/profile/capture work does not qualify. Pure
 eager and native baseline cases, and performance comparisons, omit the probe.
 NPU DBO retains its live split check from existing runtime logs.
-CUDA ready/merge CI runs its five cases in one 80-minute job. Put slower
+CUDA ready/merge CI runs its seven cases in one 80-minute job. Put slower
 coverage in a scheduled job.
 
 Prefer graph coverage. Keep one eager smoke test unless a feature cannot run in

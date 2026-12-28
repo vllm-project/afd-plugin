@@ -241,7 +241,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 23 recipes,
-56 single-deployment cases and 12 multi-pod cases. Each recipe and case
+58 single-deployment cases and 12 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -270,8 +270,8 @@ is `baseline-eager` and `baseline-graph`. Multi-pod IDs are the pytest IDs,
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
-| DeepSeek-V2-Lite, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f`, `2a2f_graph_dp2tp1_nccl.sh` |
-| DeepSeek-V2-Lite, `transport: nccl` | 2A2F, Attention TP2 | – | V | – | – | `afd-deepep-m2n-nccl-graph-tp2-2a2f` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F | V | V | V | V | `afd-deepep-m2n-nccl-{eager,graph,eager-dbo,graph-dbo}-2a2f`, `2a2f_graph_dp2tp1_nccl.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F, Attention TP2 | V | V | – | – | `afd-deepep-m2n-nccl-{eager,graph}-tp2-2a2f` |
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |

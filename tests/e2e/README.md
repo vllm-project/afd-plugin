@@ -3,7 +3,7 @@
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
 MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
 (CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All use model-local Case
-builders. CI selects 13 node IDs across ready/merge (5) and weekly (8) gates,
+builders. CI selects 15 node IDs across ready/merge (7) and weekly (8) gates,
 while the DSV4.1 watch is a manual/periodic gate.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
@@ -36,8 +36,8 @@ Key environment variables:
 | `AFD_E2E_API_PORT_BASE` / `AFD_E2E_AFD_PORT` | Offset API (default `8000`) and AFD rendezvous ports on shared hosts. |
 
 Default GSM8K settings: 8-shot, `max_model_len=4096`, first 7 samples (DBO
-floors at 24 samples with 12 concurrent requests; the V2-Lite NCCL eager and
-graph DBO cases use 128). Minimum exact-match threshold: `0.27` (`0.25` for
+floors at 24 samples with 12 concurrent requests; the V2-Lite NCCL eager,
+eager DBO and graph DBO cases use 128). Minimum exact-match threshold: `0.27` (`0.25` for
 V2-Lite smoke runs up to 24 samples).
 
 ### Inspecting Cases and host integration tests
@@ -58,7 +58,7 @@ python -m pytest tests/e2e/test_runner.py
 DeepSeek-V2-Lite selects scenario IDs from `AFD_E2E_BACKEND` at pytest
 collection time, so export the matching backend before running each block.
 
-GPU ready/merge gate (5 cases, on 4x L4 in CI):
+GPU ready/merge gate (7 cases, on 4x L4 in CI):
 
 ```bash
 export HF_HOME=/path/to/huggingface
@@ -70,7 +70,9 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-dbo-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-tp2-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-tp2-2a2f]"
 ```
 
@@ -142,12 +144,12 @@ run 2A2F with `compute_gate_on_attention=true`:
 
 The `afd-deepep-m2n-nccl-*-2a2f` cases run on the `nccl` transport
 (`transport: nccl`, SM80+): `test_qwen3_moe_deepep_m2n_nccl` (eager, graph,
-graph-dbo) and `test_deepseek_v2_lite_deepep_m2n_nccl` (eager, graph,
-graph-dbo, graph-tp2). Each launches the deployment of its
-`afd-deepep-m2n-faas-*` case, the FFN on the standalone FFN service as the
-`_nccl` recipe runs it, with `transport: nccl` set on both roles. Only the
-DeepSeek-V2-Lite cases fit 4x L4; the Qwen3 MoE cases need larger GPUs
-(at FFN EP2 each FFN rank holds ~29 GB of BF16 experts).
+graph-dbo) and `test_deepseek_v2_lite_deepep_m2n_nccl` (eager and graph, each
+plain, with DBO and with TP2). Each launches the deployment of its
+`afd-deepep-m2n-faas-*` case (eager-dbo has none), the FFN on the standalone
+FFN service as the `_nccl` recipe runs it, with `transport: nccl` set on both
+roles. Only the DeepSeek-V2-Lite cases fit 4x L4; the Qwen3 MoE cases need
+larger GPUs (at FFN EP2 each FFN rank holds ~29 GB of BF16 experts).
 
 Every `afdep` scenario has a service twin. The `vllm serve` cases stay for comparison
 until the GPU FFN Worker path is removed

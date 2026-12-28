@@ -52,6 +52,26 @@ model loading or rank placement delays group initialization.
 canonical key together is rejected. Unknown top-level AFD keys are rejected;
 put connector-specific settings under `connector_extra_config`.
 
+## Moving from the GPU P2P connector
+
+`P2pNcclAFDConnector` was removed. A config that names it, as `connector` or
+`afd_connector`, is rejected. A config that names no connector used to select
+it on CUDA and now selects `DeepEPM2NAFDConnector`, which is rejected until the
+gate runs on Attention. Change both roles together:
+
+- `connector`: `DeepEPM2NAFDConnector`, or leave it out.
+- `compute_gate_on_attention`: `true`.
+- `connector_extra_config`: `{"transport": "nccl"}` to stay on NCCL, for
+  example on SM80 GPUs or over PCIe, with the FFN on the
+  [standalone FFN service](gpu/STANDALONE_FFN_SERVICE.md). The default, `afdep`,
+  needs afdEP-comm, SM90 or newer, and NVLink or RDMA between the GPUs.
+- vLLM flags: `--enable-expert-parallel` on both roles, and
+  `--tensor-parallel-size 1` on the FFN, with one DP rank per FFN GPU.
+
+DeepSeek-MoE and DeepSeek-V3/V3.2 no longer run with AFD on CUDA. The other
+models and layouts are in [supported configurations](support.md) and the
+[DeepEP M2N guide](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#requirements-and-limitations).
+
 ## Connector-specific settings
 
 Each guide owns its extra fields, topology rules and launch examples:

@@ -975,12 +975,13 @@ def test_nccl_cases_launch_their_ffn_service_twin_on_the_nccl_transport(
         devices=tuple(map(str, range(4))),
         output_path=tmp_path,
     )
-    twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
     case = cases.build_case(case_id, environment)
     _, record = runner.prepare_case(case, environment)
 
     assert case.deployment.ffn_service is not None
-    assert replace(case.deployment, connector_extra_config=()) == twin.deployment
+    if "-eager-dbo-" not in case_id:  # the one NCCL case without a twin
+        twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
+        assert replace(case.deployment, connector_extra_config=()) == twin.deployment
     for command in record["commands"].values():
         config = json.loads(command[command.index("--additional-config") + 1])
         assert config["afd"]["connector_extra_config"] == {"transport": "nccl"}
@@ -1006,6 +1007,28 @@ def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
 
     assert case.deployment.connector_extra_config == (("transport", "nccl"),)
     assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
+
+
+@pytest.mark.parametrize(
+    ("entry", "options"),
+    [
+        (runner, ()),
+        (
+            multi_pod_runner,
+            ("--pod-layout=2A0F,0A2F", "--run-id=r", "--store-host=127.0.0.1"),
+        ),
+    ],
+    ids=["single-host", "multi-pod"],
+)
+def test_scenario_runners_reject_gpu_afd_scenarios(monkeypatch, entry, options):
+    """Why: they launch Ascend connectors, so a GPU run must stop before it
+    starts a process or waits for the other pods."""
+    argv = ["runner", "--model=m", "--scenario=afd-eager-2a2f", *options]
+    argv += ["--device-backend=gpu", "--gsm8k-output-path=out"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(ValueError, match="is an Ascend scenario"):
+        entry.main()
 
 
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():

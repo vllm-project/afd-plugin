@@ -221,6 +221,8 @@ def test_common_config_rejects_float_int_values():
     [
         ({"role": "decode"}, "AFD role must be one of"),
         ({"connector": "tcp"}, "AFD connector must be one of"),
+        ({"connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({"afd_connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
         ({"unknown": True}, "unknown AFD config field"),
     ],
 )

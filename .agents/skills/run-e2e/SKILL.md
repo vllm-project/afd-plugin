@@ -20,10 +20,10 @@ To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
 `resources/k8-multi-pod.md`.
 
-DeepSeek-V2-Lite on GPU has five gate scenarios:
+DeepSeek-V2-Lite on GPU has seven gate scenarios:
 
 - `baseline-graph`
-- `afd-deepep-m2n-nccl-{eager,graph,graph-dbo,graph-tp2}-2a2f`
+- `afd-deepep-m2n-nccl-{eager,graph}{,-dbo,-tp2}-2a2f`
   (`test_deepseek_v2_lite_deepep_m2n_nccl`, DeepEP M2N on the NCCL transport)
 
 NPU retains its four DeepSeek gate cases: `baseline-graph`, `afd-eager-2a2f`,
@@ -33,8 +33,8 @@ Qwen3.6 MoE; see
 is unsupported.
 
 Ordinary cases evaluate the first 7 GSM8K samples, with the existing
-24-sample minimum for DBO. The V2-Lite NCCL eager and graph DBO cases keep 128
-samples, concurrency 12 and the 0.27 accuracy threshold. GPU cases check accuracy,
+24-sample minimum for DBO. The V2-Lite NCCL eager, eager DBO and graph DBO cases
+keep 128 samples, concurrency 12 and the 0.27 accuracy threshold. GPU cases check accuracy,
 service liveness and cleanup. AFD GPU graph/DBO cases also use a test-only
 worker extension: after readiness, native collective RPC resets Attention
 counters and a shared marker arms FFN at its next call entry. Attention reports
@@ -129,7 +129,9 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-dbo-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]" \
+  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-tp2-2a2f]" \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-tp2-2a2f]"
 ~~~
 
@@ -206,11 +208,11 @@ On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 ### 5. Report
 
-Success means all selected cases pass with zero skips: five for the GPU
+Success means all selected cases pass with zero skips: seven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate; six for Qwen3 MoE and four for
 Qwen3.6 MoE with the commands above; two for each Gemma 4 entry.
 The `test_deepseek_v2_lite` entry collects one case on GPU or seven on NPU. The
-module's DeepEP M2N entries (`test_deepseek_v2_lite_deepep_m2n*`) add fourteen
+module's DeepEP M2N entries (`test_deepseek_v2_lite_deepep_m2n*`) add sixteen
 GPU-only IDs even to an unfiltered NPU collection; select the intended entry or
 node IDs rather than running an unfiltered module.
 GPU multi-pod entries now invoke the model module's `multi-pod` subcommand;
