@@ -1,34 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 name: labeler
 
-# Fork pull_request events only receive a read-only token, so they cannot
-# apply labels. pull_request_target runs this file from the base branch
-# with a token that can label. Do not check out the pull request head and
-# do not run code from it: untrusted PR content must not execute with this
-# token. actions/labeler reads the changed-file list and .github/labeler.yml
-# from the base repository through the GitHub API.
+# Public repositories block pull_request_target by default. Only this
+# default-branch workflow can write labels. Never check out the PR or
+# consume artifacts from the unprivileged request workflow.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [labeler request]
+    types: [requested]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: labeler-${{ github.event.pull_request.number }}
+  group: labeler-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   labeler:
     name: label pull request
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/labeler@v5
+      # Fork runs can have an empty workflow_run.pull_requests list. Resolve
+      # open PRs through GitHub and ignore closed PRs and superseded commits.
+      - name: Find open pull requests for this head
+        id: prs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          result-encoding: string
+          script: |
+            const run = context.payload.workflow_run;
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`
+            });
+            return pulls
+              .filter(({head}) => head.repo?.id === run.head_repository.id &&
+                head.ref === run.head_branch && head.sha === run.head_sha)
+              .map(pr => pr.number)
+              .join('\n');
+
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        if: steps.prs.outputs.result != ''
+        with:
+          pr-number: ${{ steps.prs.outputs.result }}
           configuration-path: .github/labeler.yml
           sync-labels: false
           dot: true
