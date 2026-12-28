@@ -3,6 +3,7 @@
 """V4.1 numeric-policy boundaries, independent of device execution."""
 
 from dataclasses import replace
+from itertools import product
 
 import pytest
 
@@ -45,59 +46,124 @@ def _policy(**overrides):
     return V41NumericPolicy.from_gate(**values)
 
 
-@pytest.mark.parametrize(
-    "version,topology",
-    [("v1", None), ("v2", "pa"), ("v2", "da"), ("v2", "mixed")],
+_SUPPORTS_MATRIX = list(
+    product(
+        ["v1", "v2"],
+        [None, "pa", "da", "mixed"],
+        ["pa", "da", None],
+        [0, 1],
+        [False, True],
+        [False, True],
+        [False, True],
+    )
 )
-@pytest.mark.parametrize("dbo", [False, True])
-def test_numeric_capability_does_not_inspect_transport(version, topology, dbo):
-    config = _config(version=version, topology=topology)
-    config.parallel_config.enable_dbo = dbo
-    assert supports_stable_v41_routing(config, torch.bfloat16)
-    assert not supports_stable_v41_routing(config, torch.float16)
 
 
 @pytest.mark.parametrize(
-    "version,topology,dynamic_quant,expected",
-    [
-        ("v2", "mixed", 0, True),
-        ("v2", None, 0, True),
-        ("v2", "pa", 0, False),
-        ("v2", "da", 0, False),
-        ("v1", None, 0, False),
-        ("v2", "mixed", 1, False),
-    ],
+    "version,topology,pd_role,dynamic_quant,dbo,enforce_eager,async_dp",
+    _SUPPORTS_MATRIX,
 )
-@pytest.mark.parametrize("dbo", [False, True])
-def test_routing_enablement_keeps_the_verified_rollout_scope(
-    version, topology, dynamic_quant, expected, dbo
+def test_supports_stable_routing_is_orthogonal_to_transport(
+    version, topology, pd_role, dynamic_quant, dbo, enforce_eager, async_dp
 ):
     config = _config(
-        version=version,
-        topology=topology,
-        dynamic_quant=dynamic_quant,
+        version=version, topology=topology, dynamic_quant=dynamic_quant
+    )
+    extra = config.additional_config["afd"]["connector_extra_config"]
+    if version == "v2":
+        extra["cam_v2_pd_role"] = pd_role
+    config.parallel_config.enable_dbo = dbo
+    config.model_config.enforce_eager = enforce_eager
+    config.additional_config["afd"]["async_dp"] = async_dp
+    assert supports_stable_v41_routing(config, torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda c: None, id="baseline"),
+        pytest.param(
+            lambda c: c.parallel_config.__setattr__(
+                "tensor_parallel_size", 2
+            ),
+            id="tp>1",
+        ),
+    ],
+)
+def test_supports_stable_routing_rejects_tp_and_spec(mutate):
+    config = _config()
+    assert supports_stable_v41_routing(config, torch.bfloat16)
+    if mutate(config) is not None or config.parallel_config.tensor_parallel_size != 1:
+        assert not supports_stable_v41_routing(config, torch.bfloat16)
+        return
+    config.parallel_config.tensor_parallel_size = 2
+    assert not supports_stable_v41_routing(config, torch.bfloat16)
+
+
+def test_supports_stable_routing_rejects_non_bf16_and_spec():
+    config = _config()
+    assert not supports_stable_v41_routing(config, torch.float16)
+    assert not supports_stable_v41_routing(config, torch.float32)
+    config.speculative_config = object()
+    assert not supports_stable_v41_routing(config, torch.bfloat16)
+
+
+_USES_MATRIX = list(
+    product(
+        ["v1", "v2"],
+        [None, "pa", "da", "mixed"],
+        [0, 1],
+        [False, True],
+        [False, True],
+        [False, True],
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "version,topology,dynamic_quant,dbo,enforce_eager,async_dp", _USES_MATRIX
+)
+def test_uses_stable_routing_covers_full_transport_matrix(
+    version, topology, dynamic_quant, dbo, enforce_eager, async_dp
+):
+    config = _config(
+        version=version, topology=topology, dynamic_quant=dynamic_quant
     )
     config.parallel_config.enable_dbo = dbo
-    assert uses_stable_v41_routing(config, torch.bfloat16) is expected
-
-
-def test_routing_enablement_requires_model_and_async_gate_scope():
-    config = _config()
+    config.model_config.enforce_eager = enforce_eager
+    config.additional_config["afd"]["async_dp"] = async_dp
     assert uses_stable_v41_routing(config, torch.bfloat16)
 
-    config.parallel_config.enable_dbo = False
-    assert uses_stable_v41_routing(config, torch.bfloat16)
 
-    config.model_config.enforce_eager = False
-    assert not uses_stable_v41_routing(config, torch.bfloat16)
-
+def test_uses_stable_routing_rejects_unverified_scope():
     config = _config()
-    config.additional_config["afd"]["async_dp"] = False
-    assert not uses_stable_v41_routing(config, torch.bfloat16)
+    assert uses_stable_v41_routing(config, torch.bfloat16)
 
     config = _config()
     config.additional_config["afd"]["compute_gate_on_attention"] = False
     assert not uses_stable_v41_routing(config, torch.bfloat16)
+
+    config = _config()
+    config.parallel_config.tensor_parallel_size = 2
+    assert not uses_stable_v41_routing(config, torch.bfloat16)
+
+    config = _config()
+    config.speculative_config = object()
+    assert not uses_stable_v41_routing(config, torch.bfloat16)
+
+    config = _config()
+    assert not uses_stable_v41_routing(config, torch.float16)
+
+    config = _config()
+    config.model_config.architecture = "DeepseekV3ForCausalLM"
+    assert not uses_stable_v41_routing(config, torch.bfloat16)
+
+    # Transport knobs (cam_version/topology/dynamicQuant/async_dp/eager) are
+    # decoupled from the routing policy and must not disable it.
+    config = _config(version="v1", topology="pa", dynamic_quant=1)
+    config.model_config.enforce_eager = True
+    config.additional_config["afd"]["async_dp"] = False
+    assert uses_stable_v41_routing(config, torch.bfloat16)
 
 
 @pytest.mark.parametrize(
@@ -137,7 +203,7 @@ def test_tiling_uses_the_parent_extent_for_a_short_tail():
         ({"has_vision_bias": False}, False, False),
         ({"norm_topk_prob": False}, False, False),
         ({"hardware_supports_fused_router": False}, False, False),
-        ({"config": _config(topology="pa")}, False, False),
+        ({"config": _config(topology="pa")}, True, True),
     ],
 )
 def test_fused_router_and_tiles_keep_independent_eligibility(

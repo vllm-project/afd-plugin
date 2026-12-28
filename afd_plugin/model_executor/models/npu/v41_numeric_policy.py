@@ -10,7 +10,6 @@ import torch
 from vllm.config import VllmConfig
 
 from afd_plugin.config import is_v41_attention, parse_afd_config
-from afd_plugin.config_utils import cam_dynamic_quant, cam_version
 
 FLASH_GATE_SHAPE = (384, 5120)
 SHORT_PREFILL_TILE = 128
@@ -22,28 +21,22 @@ def supports_stable_v41_routing(
     config: VllmConfig,
     gate_dtype: torch.dtype,
 ) -> bool:
-    """Model-level eligibility, independent of transport or attention topology."""
+    """Model-level eligibility for fused V4.1 routing.
+
+    Independent of CAM, transport, topology, async_dp, and eager mode.
+    """
     return (
-        config.model_config.enforce_eager
-        and config.speculative_config is None
+        config.speculative_config is None
         and config.parallel_config.tensor_parallel_size == 1
         and gate_dtype == torch.bfloat16
     )
 
 
 def _stable_routing_verified_scope(config: VllmConfig) -> bool:
-    """Keep enablement on the deployment scope that has device evidence."""
+    """Restrict stable routing to verified V4.1 attention-side gating."""
     if not is_v41_attention(config):
         return False
-    afd = parse_afd_config(config, validate=False)
-    extra = afd.connector_extra_config
-    return (
-        afd.async_dp
-        and afd.compute_gate_on_attention
-        and cam_version(extra, role="attention") == "v2"
-        and cam_dynamic_quant(extra) == 0
-        and extra.get("attention_topology", "mixed") == "mixed"
-    )
+    return parse_afd_config(config, validate=False).compute_gate_on_attention
 
 
 def uses_stable_v41_routing(

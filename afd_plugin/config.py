@@ -223,7 +223,7 @@ def _additional_config_from_source(source: Any) -> Mapping[str, Any] | None:
     if isinstance(source, Mapping):
         additional_config = source
     else:
-        additional_config = source.additional_config
+        additional_config = getattr(source, "additional_config", None)
     if additional_config is None:
         return None
     if not isinstance(additional_config, Mapping):
@@ -281,6 +281,13 @@ def parse_afd_config(
 ) -> AFDConfig:
     """Parse required active ``additional_config["afd"]``."""
 
+    afd_raw = _afd_raw_from_source(source)
+    if afd_raw is not None and "execution_plan" in afd_raw:
+        raise ValueError(
+            "the 'execution_plan' AFD config entry has been removed; "
+            "use native vLLM flags (--enable-dbo, --ubatch-size, "
+            "--enforce-eager, cudagraph_mode) instead",
+        )
     config = parse_optional_afd_config(
         source,
         validate=validate,

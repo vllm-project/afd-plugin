@@ -23,6 +23,7 @@ from afd_plugin.config_utils import (
 from afd_plugin.distributed.cam_v2_pd import (
     cam_v2_pd_placement,
 )
+from afd_plugin.execution_plan import resolve_execution_plan
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,8 +35,10 @@ def uses_private_engram_dbo(config: VllmConfig) -> bool:
     """The legacy opt-in enables stage state, never selects table storage."""
     return (
         uses_private_engram(config)
-        and config.parallel_config.enable_dbo
-        and os.getenv("P2_V41_DBO") == "1"
+        and (
+            config.parallel_config.enable_dbo
+            or resolve_execution_plan(config).uses_microbatch
+        )
     )
 
 
@@ -103,7 +106,20 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
     if not is_v41_attention(config):
         return "requires V4.1 Attention with Async CAM"
     parallel = config.parallel_config
-    if not parallel.enable_dbo or parallel.num_ubatches != _UBATCHES:
+    try:
+        plan = resolve_execution_plan(config)
+    except (TypeError, ValueError) as exc:
+        return str(exc)
+    if plan.uses_serial_microbatch and uses_private_engram(config):
+        # Serial microbatch parks two eager stages on the upstream threaded
+        # NPUUBatchRunner; a rank-local Engram table has no per-stage view and
+        # must not leak into that path. DBO owns its own two-way partition.
+        return "rank-local Engram requires DBO, not serial microbatch"
+    if not (
+        plan.uses_microbatch
+        and plan.num_ubatches == _UBATCHES
+        and parallel.num_ubatches == _UBATCHES
+    ):
         return "requires two DBO stages"
     if not (
         parallel.tensor_parallel_size
@@ -123,6 +139,7 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
             mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
         )
         or config.cache_config.enable_prefix_caching
+        or (not bool(getattr(config.model_config, "enforce_eager", False)) and str(getattr(config.compilation_config.cudagraph_mode, "name", config.compilation_config.cudagraph_mode) or "NONE").upper() not in ("NONE", "0"))
     ):
         return "requires text-only eager execution without prefix caching"
     from vllm.platforms import current_platform

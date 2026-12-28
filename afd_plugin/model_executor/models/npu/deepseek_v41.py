@@ -38,6 +38,7 @@ from afd_plugin.compat.patches.npu.v41_dbo import (
     uses_private_engram_dbo,
 )
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
+from afd_plugin.config_utils import cam_dynamic_quant, cam_version
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     ExpertWeightBundle,
     expert_weight_bundle,
@@ -53,6 +54,7 @@ from afd_plugin.model_executor.models._weight_utils import (
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
+from afd_plugin.model_executor.models.npu.v41_microbatch import current_ubatch_index
 from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
     SHORT_PREFILL_TILE,
     V41NumericPolicy,
@@ -64,6 +66,23 @@ from afd_plugin.model_executor.models.npu.v41_shared_experts import (
 
 _SELECT_TOPK_GROUP = 1
 _SQRT_SOFTPLUS = 2
+
+
+def _is_verified_stable_v41_routing_scope(vllm_config: VllmConfig) -> bool:
+    """Gate fused V4.1 routing on the verified rollout compatibility scope.
+
+    Keeps CAM type / PD topology / async_dp / enforce_eager checks out of
+    ``V41NumericPolicy`` so the numeric policy stays orthogonal.
+    """
+    afd = parse_afd_config(vllm_config, validate=False)
+    extra = afd.connector_extra_config or {}
+    return bool(
+        afd.async_dp
+        and cam_version(extra, role="attention") == "v2"
+        and cam_dynamic_quant(extra) == 0
+        and extra.get("attention_topology", "mixed") == "mixed"
+        and vllm_config.model_config.enforce_eager
+    )
 # On arch35, row-dependent K reductions in a short V4.1 Flash prefill
 # can change a close top-k or EOS choice. Keep the native decode and
 # large GEMM paths. The device tests cover the intermediate row sizes.
@@ -119,8 +138,11 @@ class AFDDeepseekV41MoE(nn.Module):
             gate_shape=tuple(self.gate.weight.shape),
             has_vision_bias=self.gate.bias_vl is not None,
             norm_topk_prob=config.norm_topk_prob,
-            hardware_supports_fused_router=get_current_hardware_profile().supports(
-                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            hardware_supports_fused_router=(
+                get_current_hardware_profile().supports(
+                    HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+                )
+                and _is_verified_stable_v41_routing_scope(vllm_config)
             ),
         )
         self.gate.tid2eid = (
@@ -453,7 +475,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         ):
             context = get_forward_context()
             stage = context.additional_kwargs.get("afd_v41_decode_stage")
-            if stage is not None and dbo_current_ubatch_id() == stage.index:
+            if stage is not None and current_ubatch_index() == stage.index:
                 output = stage.prefix(self, context, hidden_states, pre_mix, input_ids)
                 if output is not None:
                     residual, post, comb, mix, hidden, logits, weights, ids = output
@@ -506,7 +528,10 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             install_pa_compressor()
         if (
             self.uses_local_replay
-            and vllm_config.parallel_config.enable_dbo
+            and (
+                vllm_config.parallel_config.enable_dbo
+                or vllm_config.parallel_config.use_ubatching
+            )
             and vllm_config.cache_config.swa_bounded_replay
         ):
             # Native replay rejects a parent with ubatching. Each child runs
@@ -522,6 +547,9 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
                 )
         self.uses_engram_dbo = uses_private_engram_dbo(vllm_config)
         use_graphs = enable_decode_graphs(vllm_config)
+        for layer in self.layers:
+            if isinstance(layer, AFDDeepseekV41DecoderLayer):
+                layer._use_decode_graphs = use_graphs
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,
@@ -534,7 +562,6 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
             for layer in self.layers:
                 if isinstance(layer, AFDDeepseekV41DecoderLayer):
                     layer.self_attn._stage_states = states
-                    layer._use_decode_graphs = use_graphs
 
 
 class AFDDeepseekV41LLMForCausalLM(native.AscendDeepseekV41LLMForCausalLM):

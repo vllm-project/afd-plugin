@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.utils import torch_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker import ubatching
@@ -38,10 +38,26 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from afd_plugin.execution_plan import resolve_execution_plan
 
 if TYPE_CHECKING:
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
         AFDNPUAttentionModelRunnerV2,
+    )
+
+
+def _warn_graph_mode_ubatch(cg_mode: CUDAGraphMode) -> None:
+    """Log once when a graph descriptor already fixed the microbatch width.
+
+    Async CAM DP=1 DBO eligibility is eager-only; a native graph descriptor
+    selection owns its own microbatch scheduling and must not be rewritten.
+    """
+    from vllm.logger import init_logger
+
+    init_logger(__name__).warning_once(
+        "Async CAM DP=1 DBO selection skipped for graph mode %s; "
+        "native descriptor owns microbatch scheduling",
+        cg_mode.name,
     )
 
 
@@ -132,6 +148,8 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
             parallel.data_parallel_size <= 1 and not is_afd_async_dp(vllm_config)
         ):
             return None
+        if not resolve_execution_plan(vllm_config).uses_microbatch:
+            return None
         get_runner = getattr(model_state, "get_afd_ubatch_runner_cls", None)
         runner_cls = NPUUBatchRunner if get_runner is None else get_runner()
         return runner_cls(
@@ -208,7 +226,13 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
             and check_ubatch_thresholds(parallel_config, num_tokens, uniform_decode)
             and num_tokens >= get_num_ubatches(parallel_config)
         ):
-            desc = replace(desc, num_ubatches=get_num_ubatches(parallel_config))
+            if desc.cg_mode == CUDAGraphMode.NONE:
+                desc = replace(desc, num_ubatches=get_num_ubatches(parallel_config))
+            else:
+                # Native graph descriptor selection already fixed the microbatch
+                # width for this graph mode. Do not silently rewrite the actual
+                # scheduling; keep the native descriptor and log once.
+                _warn_graph_mode_ubatch(desc.cg_mode)
         # ### PATCH END: native DBO eligibility without a DP handshake.
         return desc, sync
 

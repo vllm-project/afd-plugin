@@ -48,6 +48,17 @@ class V41StageThreads:
             finally:
                 self.close()
 
+    def abort(self, abort_fn: Callable[[], None]) -> None:
+        with self.lifecycle:
+            self.cancelled = True
+            try:
+                abort_fn()
+            except BaseException:
+                self.close()
+                raise
+            else:
+                self.cancelled = False
+
     def close(self) -> None:
         if self._closed:
             return
