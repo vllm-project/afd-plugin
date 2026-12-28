@@ -166,6 +166,16 @@ def load_adapter(monkeypatch):
         SimpleNamespace(MK_INTERNAL_OVERLAPPED=0),
         raising=False,
     )
+    monkeypatch.setattr(
+        sys.modules["vllm.model_executor.layers.fused_moe.config"],
+        "RoutedScaleMode",
+        SimpleNamespace(
+            ROUTER="router",
+            OUTPUT="output",
+            OUTPUT_FP16_GUARD="output_fp16_guard",
+        ),
+        raising=False,
+    )
     stub(
         "vllm.model_executor.layers.quantization.base_config", QuantizationConfig=object
     )

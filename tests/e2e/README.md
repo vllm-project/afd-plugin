@@ -2,13 +2,13 @@
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
 MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
-(CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All 102 single-deployment
+(CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All 107 single-deployment
 definitions (81 CUDA: 27 V2-Lite, 20 Qwen3 MoE, 9 Qwen3.6 MoE, 4 Gemma 4,
-6 GLM-5.3, 11 DSV4 Flash, 4 DSV4.1 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM,
-3 DSV4 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU
-multi-pod entries use model-local Case builders; CI selects 21 existing node
-IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch is a
-manual/periodic gate.
+6 GLM-5.3, 11 DSV4 Flash, 4 DSV4.1 Flash; 26 NPU: 7 V2-Lite, 2 DSV4 Async CAM,
+3 DSV4 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega, 5 MiniMax-M3) plus
+16 GPU multi-pod entries use model-local Case builders; CI selects 21 existing
+node IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch
+and MiniMax NPU cases are manual/periodic gates.
 
 A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
