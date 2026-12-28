@@ -236,10 +236,10 @@ step 1.
      "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@<tag pinned in pyproject.toml>"
    ```
 
-   afdEP-comm 1.1.0 requires NCCL 2.30.7 or newer with device headers. When
-   NCCL comes from the `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at it and
-   add its `lib` directory to `LD_LIBRARY_PATH` on both roles.
-   See the [NCCL build check](https://github.com/afdEP/afdEP-comm/blob/741b9aa5364687ac84c5049f5c6239b8cae6a7eb/afdep/_build.py#L101-L125).
+   The pinned afdEP-comm requires NCCL 2.30.7 or newer with device headers.
+   When NCCL comes from the `nvidia-nccl` wheel, point `AFDEP_NCCL_ROOT` at
+   it and add its `lib` directory to `LD_LIBRARY_PATH` on both roles.
+   See the [NCCL build check](https://github.com/afdEP/afdEP-comm/blob/c417c1665f466d7608d81591b909ab27164429db/afdep/_build.py#L100-L125).
 
    ```bash
    NCCL=$(python -c "import nvidia.nccl; print(nvidia.nccl.__path__[0])")

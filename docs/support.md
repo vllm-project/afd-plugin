@@ -27,12 +27,20 @@ This table separates accepted runtime configurations from validation evidence.
 Both backends require ModelRunnerV2. A test case or a historical result does not
 qualify every model/topology combination on the current target.
 
-The [vLLM 0.36.0 integration record](https://github.com/vllm-project/afd-plugin/pull/790)
-tracks per-case results and shutdown behavior on four H20-3e GPUs and four
-Ascend 950DT NPUs. The integrated code at `5641efd1` passed the native
-DeepSeek-V2-Lite DP4 graph control on both hosts with 2/7 strict GSM8K
-matches each. The Ascend control logged internal forced termination during
-shutdown. Both hosts passed device and port cleanup checks.
+The [vLLM 0.36.0 integration run](https://github.com/vllm-project/afd-plugin/pull/790)
+tested the runtime at `5641efd1` with the default E2E sample sizes and
+thresholds. Both hosts passed the device and port checks after each case.
+
+- Four H20-3e GPUs passed the 11 DeepSeek-V2-Lite ready/merge cases and
+  all 10 [weekly E2E cases](../tests/e2e/README.md#weekly-gsm8k). These
+  covered native, P2P and NCCL M2N execution on V2-Lite, native and P2P
+  on Qwen3 and Qwen3.6, and Qwen3 `afdep` M2N graph + DBO with both the
+  FFN Worker and the standalone FFN service. All 21 shut down gracefully.
+- Four Ascend 950DT NPUs passed all [12 single-host cases](../tests/e2e/README.md#four-card-ascend-950dt).
+  V2-Lite CAMP2P graph + DBO scored 6/24 on 2A1F (8/24 on a separate
+  repeat) and 7/24 on 2A2F. V4-Flash Mega scored 286/300 with DBO off
+  and on. The three Mega cases shut down gracefully. The other nine,
+  including the native control, logged internal forced termination.
 
 | Platform/path | Execution | Ubatching | Routing/quantization limits | Evidence |
 | --- | --- | --- | --- | --- |
