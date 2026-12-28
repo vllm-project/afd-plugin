@@ -22,6 +22,8 @@ validation_paths:
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py"
   - "tests/unit/model_executor/**"
   - "tests/unit/test_forward_context.py"
+  - "tests/unit/test_execution_plan.py"
+  - "tests/unit/test_phase2_integration.py"
   - "tests/gpu/test_attention_routing.py"
   - "tests/gpu/test_experts_shell_gpu.py"
   - "tests/e2e/models/**"

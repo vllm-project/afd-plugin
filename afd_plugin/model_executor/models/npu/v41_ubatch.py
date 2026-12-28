@@ -312,14 +312,20 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         if self._stages_cpu is None:
             self._serial_run_id = getattr(self, "_serial_run_id", 0) + 1
             self._pending_finish = None
+            stack = getattr(self, "_pending_exit_stack", None)
+            self._pending_exit_stack = None
+            if stack is not None:
+                stack.close()
             return
         if self._pending_finish is None:
             return
         self._stages_cpu.abort(super().abort_pending_run)
 
     def shutdown(self) -> None:
-        if self._stages_cpu is not None:
-            self._stages_cpu.stop(super().abort_pending_run)
+        if self._stages_cpu is None:
+            self.abort_pending_run()
+            return
+        self._stages_cpu.stop(super().abort_pending_run)
 
     # vLLM 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py::begin_capturable_run.
     # Keep the eager Attention stage threads across steps to reuse host tiling. Keep
