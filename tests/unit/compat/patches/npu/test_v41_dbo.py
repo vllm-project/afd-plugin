@@ -700,6 +700,23 @@ def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
     assert afd["num_attention_ranks"] == 8
 
 
+@pytest.mark.parametrize("role", ["da", "pa"])
+def test_v2_dspark_dbo_uses_da_local_placement(dspark, role):
+    dspark.parallel_config.data_parallel_size = 2
+    afd = dspark.additional_config["afd"]
+    afd.update(num_attention_ranks=4, num_ffn_ranks=2)
+    afd["connector_extra_config"].update(
+        cam_v2_pd_role=role, attention_topology="mixed", dispatch_dtype="bf16"
+    )
+    if role == "pa":
+        assert "unsupported speculative layout" in v41_dbo.v41_ubatch_error(dspark)
+        return
+    assert v41_dbo.v41_ubatch_error(dspark) is None
+    validate_npu_model_runner_v2_config(
+        dspark, expected_role="attention", device_type="npu"
+    )
+
+
 @pytest.mark.parametrize(
     "role,shared,expected",
     [("da", False, False), ("da", True, True), ("pa", False, False)],

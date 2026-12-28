@@ -79,6 +79,7 @@ class AsyncCAMGraphStartup:
         transport_signature: str,
         *,
         da_offer: tuple[int, int] | None = None,
+        draft_layout: tuple[int, int, int] | None = None,
     ) -> None:
         self._store = store
         if self.world_rank == 0:
@@ -90,6 +91,7 @@ class AsyncCAMGraphStartup:
             self.plan if self.world_rank >= self.attn_size else None,
             transport_signature,
             da_offer,
+            draft_layout,
         )
 
     def _keys(self, stage: str, ranks: range) -> list[str]:
@@ -144,6 +146,7 @@ class AsyncCAMGraphStartup:
         plan: FFNGraphPlan | None,
         transport_signature: str,
         da_offer: tuple[int, int] | None = None,
+        draft_layout: tuple[int, int, int] | None = None,
     ) -> None:
         assert self._store is not None
         try:
@@ -154,6 +157,7 @@ class AsyncCAMGraphStartup:
                         "transport": transport_signature,
                         "shared_errors": True,
                         "da_offer": da_offer,
+                        "draft_layout": draft_layout,
                         "ffn": asdict(plan) if plan else None,
                     }
                 ),
@@ -185,6 +189,17 @@ class AsyncCAMGraphStartup:
                 and len({entry["transport"] for entry in entries}) != 1
             ):
                 raise ValueError("Async CAM graph transport signatures differ")
+            # A target-only PA may share an F bank with a speculative DA.
+            # Every F and every source that submits draft layers must agree.
+            draft = entries[self.attn_size].get("draft_layout")
+            if any(
+                entry.get("draft_layout") != draft
+                for rank, entry in enumerate(entries)
+                if rank >= self.attn_size or entry.get("draft_layout") is not None
+            ):
+                raise ValueError("CAM V2 DSpark expert layouts differ across ranks")
+            if draft is not None and draft[0] not in self.layer_ids:
+                raise ValueError("CAM V2 FFN layer table lacks DSpark draft layers")
             if da_offer is not None:
                 from afd_plugin.distributed.cam_v2_pd import DA_MAX_WINDOWS
 

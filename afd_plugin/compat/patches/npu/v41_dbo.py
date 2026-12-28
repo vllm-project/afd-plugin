@@ -33,12 +33,9 @@ _UBATCHES = 2
 
 def uses_private_engram_dbo(config: VllmConfig) -> bool:
     """The legacy opt-in enables stage state, never selects table storage."""
-    return (
-        uses_private_engram(config)
-        and (
-            config.parallel_config.enable_dbo
-            or resolve_execution_plan(config).uses_microbatch
-        )
+    return uses_private_engram(config) and (
+        config.parallel_config.enable_dbo
+        or resolve_execution_plan(config).uses_microbatch
     )
 
 
@@ -89,7 +86,14 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
         if not config.engram_config.dp_shared_memory and extra.get("dynamicQuant") != 0:
             return "rank-local execution requires explicit dynamicQuant=0"
     elif not (
-        version == "v1"
+        (
+            version == "v1"
+            or (
+                placement is not None
+                and placement.role == "da"
+                and parallel.prefill_context_parallel_size == 1
+            )
+        )
         and getattr(spec, "method", None) == "dspark"
         and getattr(spec, "enforce_eager", False)
         and getattr(spec, "draft_model_config", None) is not None
@@ -139,7 +143,18 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
             mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
         )
         or config.cache_config.enable_prefix_caching
-        or (not bool(getattr(config.model_config, "enforce_eager", False)) and str(getattr(config.compilation_config.cudagraph_mode, "name", config.compilation_config.cudagraph_mode) or "NONE").upper() not in ("NONE", "0"))
+        or (
+            not bool(getattr(config.model_config, "enforce_eager", False))
+            and str(
+                getattr(
+                    config.compilation_config.cudagraph_mode,
+                    "name",
+                    config.compilation_config.cudagraph_mode,
+                )
+                or "NONE"
+            ).upper()
+            not in ("NONE", "0")
+        )
     ):
         return "requires text-only eager execution without prefix caching"
     from vllm.platforms import current_platform

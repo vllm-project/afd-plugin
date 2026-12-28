@@ -258,9 +258,16 @@ def _fail_if_unsupported_npu_afd_async_features(
             extra_info.dynamic_quant == 0
             and speculative_config is not None
             and not experimental_dspark
+            and not (
+                extra_info.cam_v2_pd_role is not None
+                and vllm_config.model_config.hf_text_config.model_type == "deepseek_v4"
+                and speculative_config.method == "dspark"
+                and speculative_config.enforce_eager
+            )
         ):
             raise RuntimeError(
-                "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
+                "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models "
+                "except eager DSpark on CAM V2 or V4.1 MegaFFN"
             )
         if not vllm_config.model_config.enforce_eager:
             raise RuntimeError("Ascend 950 Async CAM requires eager execution")

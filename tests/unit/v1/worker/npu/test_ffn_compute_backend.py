@@ -102,6 +102,44 @@ def test_stage_bank_transfers_only_after_last_layer(staging, fail):
     )
 
 
+def test_staged_draft_keeps_target_stride_and_retires_each_loader(staging):
+    from afd_plugin.v1.worker.npu.ffn_compute_backend import _stage_persistent_bank
+
+    target, draft = staging.bundles
+    small = staging.bundles[draft]
+    small.num_local_experts = 1
+    for name in ("w13", "w2", "w13_scale", "w2_scale"):
+        setattr(small, name, getattr(small, name)[:1])
+
+    released = []
+
+    def owner(layer):
+        def release(layers):
+            assert layers == (layer,)
+            staging.model.release_expert_weight_layers(layers)
+            released.append(layer)
+
+        return SimpleNamespace(
+            get_experts_layer_indices=lambda: (layer,),
+            release_expert_weight_layers=release,
+        )
+
+    result = _stage_persistent_bank(
+        owner(target),
+        staging.bundles,
+        _pack(staging),
+        None,
+        3,
+        staging.torch.device("cpu"),
+        draft_model=owner(draft),
+        stride=2,
+    )
+    assert released == [target, draft]
+    assert result.group_keys == ((7, 6), (7, 7), (2, 6), (2, 7))
+    for i, tensor in enumerate(result[3:]):
+        assert tensor[:, 0].tolist() == [70 + i, 70 + i, 20 + i, 0]
+
+
 def test_upload_failure_happens_after_irreversible_ownership_transfer(
     staging, monkeypatch
 ):

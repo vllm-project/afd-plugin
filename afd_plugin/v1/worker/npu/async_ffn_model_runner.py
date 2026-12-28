@@ -235,19 +235,21 @@ class AsyncNPUFFNModelRunner:
                 # Keep the loader model accessible without holding a second
                 # model on the NPU during dual-window capture.
                 before = torch.npu.memory_allocated(self.device)
-                model = self.get_model()
-                offload = getattr(model, "offload_loader_to_cpu", None)
-                if offload is not None:
-                    # CAM-routed models own their parameters inside the
-                    # native owner; torch recursion cannot see them.
-                    offload(_loader_tensor_to_cpu)
-                elif hasattr(model, "_apply"):
-                    model._apply(_loader_tensor_to_cpu)
-                else:
-                    raise TypeError(
-                        "MegaFFN PD loader model supports neither "
-                        "offload_loader_to_cpu nor nn.Module._apply"
-                    )
+                for model in (self.get_model(), self.draft_model):
+                    if model is None:
+                        continue
+                    offload = getattr(model, "offload_loader_to_cpu", None)
+                    if offload is not None:
+                        # CAM-routed models own their parameters inside the
+                        # native owner; torch recursion cannot see them.
+                        offload(_loader_tensor_to_cpu)
+                    elif hasattr(model, "_apply"):
+                        model._apply(_loader_tensor_to_cpu)
+                    else:
+                        raise TypeError(
+                            "MegaFFN PD loader model supports neither "
+                            "offload_loader_to_cpu nor nn.Module._apply"
+                        )
                 torch.npu.empty_cache()
                 logger.info(
                     "MegaFFN PD loader model moved to CPU, freed %d NPU bytes",

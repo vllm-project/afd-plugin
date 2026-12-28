@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
@@ -137,10 +138,10 @@ def core_world(modules, monkeypatch):
     return world
 
 
-def _admit_world(peers):
+def _admit_world(peers, layer_ids=(0, 1, 2)):
     for peer in peers:
         peer.graph_startup.plan = FFNGraphPlan(
-            signature="mega_ffn", layer_ids=(0, 1, 2), requires_service_start=True
+            signature="mega_ffn", layer_ids=layer_ids, requires_service_start=True
         )
     store = MemoryStore()
     with ThreadPoolExecutor(max_workers=len(peers)) as pool:
@@ -2766,6 +2767,71 @@ def test_cam_version_rejects_conflicts(modules, extra):
         connector.AFDAsyncExtraInfo.from_mapping(extra)
 
 
+@pytest.fixture
+def pd_dspark_world(modules, cam_v2_session, monkeypatch):
+    _, cam, _ = modules
+    monkeypatch.setattr(
+        sys.modules["afd_plugin.compat.npu.ops"],
+        "uses_afd_async_registered_buffers",
+        lambda: True,
+    )
+
+    def create(ffn_experts):
+        peers = []
+        for rank, role in enumerate(("pa", "da", "shared_ffn", "shared_ffn")):
+            cfg = npu_dspark_config(role="attention" if rank < 2 else "ffn")
+            cfg.additional_config["afd"].update(
+                num_attention_ranks=2,
+                num_ffn_ranks=2,
+                ffn_compute_backend="mega_ffn",
+                connector_extra_config=dict(
+                    cam_v2_pd_role=role, dynamicQuant=0, dispatch_dtype="bf16"
+                ),
+            )
+            cfg.model_config.dtype = cam.torch.bfloat16
+            target = cfg.model_config.hf_text_config
+            target.model_type, target.num_hidden_layers = "deepseek_v41_text", 3
+            target.hidden_size = 5120
+            target.n_routed_experts, target.num_experts_per_tok = 384, 6
+            if role == "pa" or (role == "shared_ffn" and ffn_experts is None):
+                cfg.speculative_config = None
+            else:
+                draft = cfg.speculative_config.draft_model_config.hf_text_config
+                draft.num_hidden_layers, draft.hidden_size = 3, 5120
+                draft.n_routed_experts = 128 if role == "da" else ffn_experts
+                draft.num_experts_per_tok = 3
+            peers.append(
+                cam.CAMAsyncAFDConnector(
+                    rank, rank, cfg, parse_afd_config(cfg), rank % 2
+                )
+            )
+        return peers
+
+    return create
+
+
+@pytest.mark.parametrize(
+    "ffn_experts,depth,error",
+    [
+        (128, 6, None),
+        (None, 3, "layouts differ"),
+        (64, 6, "layouts differ"),
+        (128, 3, "lacks DSpark"),
+    ],
+)
+def test_v2_target_only_pa_can_share_matching_draft_bank(
+    pd_dspark_world, ffn_experts, depth, error
+):
+    peers = pd_dspark_world(ffn_experts)
+    layers = tuple(range(depth))
+    errors = _admit_world(peers, layers)
+    if error is None:
+        assert errors == [None] * 4
+        assert all(peer.graph_startup.layer_ids == layers for peer in peers)
+    else:
+        assert all(error in str(exc) for exc in errors)
+
+
 def test_pd_persistent_needs_two_registered_owners(cam_v2_session):
     session = cam_v2_session(
         n=8,
@@ -2798,6 +2864,90 @@ def pd_runner(unbuilt_service_runner, monkeypatch):
     service.release_pd_graph = lambda: events.append("unbound")
     connector.release_megaffn_service = lambda: events.append("release")
     return unbuilt_service_runner
+
+
+@pytest.mark.parametrize(
+    ("slot", "bank", "local_slot", "width"),
+    [(2, "target", 2, 96), (3, "draft", 0, 32), (5, "draft", 2, 32)],
+)
+def test_native_pd_selects_compact_mxfp_bank(
+    cam_v2_session, slot, bank, local_slot, width
+):
+    # Two banks of three layers each, 384/128 experts on four F ranks.
+    session = cam_v2_session(shape=(5120, 384, 6), draft_layout=(3, 32, 3))
+    module = backend_module()
+    backend = module.CamV2ComputeBackend(AFDConfig(), torch.device("cpu"), "eager")
+    banks = {}
+    for name, experts in (("target", 96), ("draft", 32)):
+        executor = Mock(spec=module.AfdAsyncMXFPExecutor)
+        executor.device_layered = True
+        executor.layers = range(3)
+        executor.local_experts = experts
+        banks[name] = executor
+    backend._afd_async_executor = banks["target"]
+    backend._draft_executor = banks["draft"]
+    backend._connector = Mock()
+    runtime = sys.modules[
+        "afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_session"
+    ]
+    counts = torch.zeros(session.topology.expert_per_rank, dtype=torch.int64)
+    counts[0] = 1
+    index = torch.full((1,), slot, dtype=torch.int64)
+    state = runtime.CamV2Slice(1, 0, (), None, None, None, index, counts)
+    batch = Mock()
+    batch.context = SimpleNamespace(
+        metadata=SimpleNamespace(layer_idx=slot), states=state
+    )
+    backend._registered_work = Mock()
+    backend._registered_work.poll_experts.return_value = batch
+    backend.execute_transaction()
+    chosen = banks[bank].run_device_selected
+    chosen.assert_called_once()
+    _, groups, layer, _ = chosen.call_args.args
+    assert groups.is_set_to(counts[:width])
+    assert layer.item() == local_slot and index.item() == slot
+    backend._connector.send_ffn_output.assert_called_once_with(
+        chosen.return_value, batch.context
+    )
+
+
+@pytest.fixture
+def pd_draft_runner(pd_runner):
+    runner, connector, service, _ = pd_runner
+    connector.vllm_config.model_config.hf_config.num_hidden_layers = 3
+    connector.expert_per_rank = 2
+    connector.linear_draft_layout = lambda: (3, 1, 1)
+    runner.draft_model = service_model(runner.device, start=3, count=1)
+    loader = sys.modules["blockrt.models.mega_ffn.weight_loader"]
+    loader.ServiceWeightBank = namedtuple(
+        "ServiceWeightBank", "group_keys hidden intermediate w13 w13_scale w2 w2_scale"
+    )
+
+    def pack(args, matrices, **kwargs):
+        rows = torch.cat(
+            [
+                torch.full((weight.shape[0],), layer + 1)
+                for layer, (weight, _) in matrices.items()
+            ]
+        )
+        return loader.ServiceWeightBank((), 64, 64, *(rows + n for n in range(4)))
+
+    loader.build_service_weights = pack
+    return runner, service
+
+
+def test_pd_persistent_registers_dense_draft_after_target(pd_draft_runner):
+    runner, service = pd_draft_runner
+    runner.initialize_afd_connector()
+    assert service.model.config.layer_ids == tuple(range(6))
+    assert service.model.config.model_total_layers == 6
+    assert service.model.config.local_experts == 2
+    assert service.args.n_routed_experts == 12
+    bank = service.model.weights
+    assert bank.group_keys == tuple((i, e) for i in range(6) for e in range(2))
+    for n, tensor in enumerate((bank.w13, bank.w13_scale, bank.w2, bank.w2_scale)):
+        assert tensor[::2].tolist() == [i + n for i in range(1, 7)]
+        assert tensor[1::2].tolist() == [1 + n, 2 + n, 3 + n, 0, 0, 0]
 
 
 def test_pd_lifetime_includes_drain_and_verified_stop(pd_runner):
@@ -2897,6 +3047,7 @@ def _pd_graph_peers(modules, owners, *, budget, tp=1):
                 ),
                 _session=SimpleNamespace(
                     shares_scheduler_batch_limit=False,
+                    draft_layout=None,
                     signature_prefix="t:",
                     allocation_signature=lambda hccl_mib: ("alloc",),
                     core_config=None,

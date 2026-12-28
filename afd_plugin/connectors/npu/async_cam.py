@@ -422,15 +422,18 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     def linear_draft_layout(self) -> tuple[int, int, int] | None:
         """First draft layer, local expert count and logical K for linear EP."""
-        if self.ffn_size == 1:
+        v2 = self.extra_info.cam_v2_pd_role is not None
+        if self.ffn_size == 1 and not v2:
             return None
         spec = self.vllm_config.speculative_config
         if spec is None or spec.method != "dspark":
             return None
         target = self.vllm_config.model_config.hf_text_config
-        if target.model_type not in ("deepseek_v41", "deepseek_v41_text"):
+        if not v2 and target.model_type not in ("deepseek_v41", "deepseek_v41_text"):
             return None
         draft = spec.draft_model_config.hf_text_config
+        if v2 and draft.num_hidden_layers != target.num_hidden_layers:
+            raise ValueError("CAM V2 DSpark layer IDs must start after the target")
         count, remainder = divmod(draft.n_routed_experts, self.ffn_size)
         if remainder or not 0 < count <= self.expert_per_rank:
             raise ValueError("Draft experts must fit equal CAM rank partitions")
@@ -468,6 +471,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.tp_size,
                 dp_width=extra_info.attn_ranks_per_dp,
                 pd_role=extra_info.cam_v2_pd_role,
+                draft_layout=self.linear_draft_layout(),
                 persistent=self.afd_config.ffn_compute_backend == "mega_ffn",
                 dispatch_dtype=extra_info.dispatch_dtype,
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
@@ -615,6 +619,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.extra_info.attn_ranks_per_dp,
                 self.extra_info.num_pa_dps,
             )
+            da_offer = None
             if da_sources:
                 parallel = self.vllm_config.parallel_config
                 count = 0
@@ -624,15 +629,15 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                         count = self.extra_info.window_count
                     else:
                         plan = resolve_execution_plan(self.vllm_config)
-                        if plan.uses_serial_microbatch:
-                            count = 1
-                        else:
-                            count = stages
-                self.graph_startup.initialize(
-                    store, signature + ":da-mb", da_offer=(da_sources, count)
-                )
-            else:
-                self.graph_startup.initialize(store, signature)
+                        count = 1 if plan.uses_serial_microbatch else stages
+                signature += ":da-mb"
+                da_offer = (da_sources, count)
+            self.graph_startup.initialize(
+                store,
+                signature,
+                da_offer=da_offer,
+                draft_layout=cast(RegisteredBufferSession, self._session).draft_layout,
+            )
         else:
             self.graph_startup.initialize(store, signature)
         if self.extra_info.cam_v2_pd_role is not None:
