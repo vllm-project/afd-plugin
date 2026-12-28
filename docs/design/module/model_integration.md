@@ -48,7 +48,7 @@ verified_platform_refs:
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
-  - "MiniMax-M3 Ascend A5 4A4F at a0c1c9a5: generation and all-rank graph replay; strict cleanup failed"
+  - "MiniMax-M3 Ascend A5 4A4F at a0c1c9a5 (vLLM 0.34.0 / vLLM-Ascend 7dcdb690): generation and all-rank graph replay; strict cleanup failed"
 related_issues:
   - "#86"
   - "#88"
@@ -673,8 +673,10 @@ responses, graph replay and strict cleanup. Their
 `CompletionTask(check_answer=False)` checks liveness; GSM8K accuracy is
 evaluated separately with AISBench.
 They are manual/periodic cases and do not replace the existing four-device
-PR gate. Source-scoped 4A4F results, independent accuracy evidence, cleanup
-status and the 2A2F capacity limit are recorded in
+PR gate. The recorded 4A4F evidence was collected on vLLM 0.34.0 / vLLM-Ascend
+7dcdb690; current main targets vLLM 0.36.0 / vLLM-Ascend 86f638ed and
+requires a new A5 run. Source-scoped 4A4F results, independent accuracy
+evidence, cleanup status and the 2A2F capacity limit are recorded in
 [MiniMax-M3 Ascend A5 evidence](../../support.md#minimax-m3-ascend-a5-evidence).
 
 ## Forward-context contract

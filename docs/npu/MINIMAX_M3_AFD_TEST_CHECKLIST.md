@@ -50,8 +50,8 @@ python -c "import afd_plugin._cann_ops_custom" && echo CANN_OPS_OK
 ### 0.3 硬性前提（任一不满足：停止并上报，不要降级执行）
 
 - 单机 ≥ 4 张 NPU die（2 Attention + 2 FFN），同一 `$HOST` 可达；
-- `torch_npu` 可导入，`vllm` 固定在 `0.34.0`（`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`），
-  `vllm-ascend` 固定在 `7dcdb690`；这是 PR #694 的 forward-port 基线；
+- `torch_npu` 可导入，`vllm` 固定在 `0.36.0`（`770a0d5eab903ce8c34f7fd24334cb190dabae94`），
+  `vllm-ascend` 固定在 `86f638ed289d480cac305f2a94b1fdbfbe74f3b5`；这是当前 main 的 0.36 基线；
 - `$MODEL` 权重完整（`config.json` + `*.safetensors` + `model.safetensors.index.json`），
   磁盘余量 ≥ 2 倍模型体积；
 - 端口 `6239`（AFD rendezvous）、`18000`（Attention HTTP）、`18001`（FFN HTTP）空闲；
@@ -135,8 +135,8 @@ runs/<ts>/SUMMARY.md
 
 | 组件 | 版本 |
 | --- | --- |
-| vLLM | `0.34.0` (`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`) |
-| vLLM-Ascend | `7dcdb690caf879a17ab07382880d5773f5202e20` |
+| vLLM | `0.36.0` (`770a0d5eab903ce8c34f7fd24334cb190dabae94`) |
+| vLLM-Ascend | `86f638ed289d480cac305f2a94b1fdbfbe74f3b5` |
 | AFD | PR #694 head（fetch `pull/694/head`） |
 
 约定：`$MODEL` 为 MiniMax-M3 权重目录，`$HOST` 为本机可达 IP，工作目录为
@@ -227,7 +227,7 @@ print("vllm_ascend", getattr(vllm_ascend, "__version__", "unknown"))
 PY
 ```
 
-**预期**：`torch_npu` 可导入，`vllm` 为 `0.34.0`，`vllm_ascend` 与固定提交一致。
+**预期**：`torch_npu` 可导入，`vllm` 为 `0.36.0`，`vllm_ascend` 与固定提交一致。
 注意 AFD 只注册 `AFD*` 别名类，原生 `MiniMaxM3*` 仍由 vLLM-Ascend 的注册表解析。
 
 ---

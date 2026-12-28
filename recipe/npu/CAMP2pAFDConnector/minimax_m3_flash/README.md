@@ -6,7 +6,7 @@ The gate and shared experts stay on FFN, transport mode is 0, and both roles
 enable expert parallelism. DBO/ubatching is not supported by this adapter and
 must remain off.
 
-Use vLLM 0.34.0, vLLM-Ascend `7dcdb690`, and a MiniMax-M3.1-Flash checkpoint
+Use vLLM 0.36.0, vLLM-Ascend `86f638ed`, and a MiniMax-M3.1-Flash checkpoint
 with a compatible quantization description. Install the Ascend AFD operators
 and follow the [CAMP2P connector guide](../../../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md)
 for the rendezvous and HCCL prerequisites. The

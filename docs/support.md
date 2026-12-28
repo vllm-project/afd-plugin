@@ -160,6 +160,11 @@ records eight-A5 4A4F execution at `a0c1c9a5`: Attention DP4/TP1 and FFN
 DP4/TP1, `Minimax-M3.1-Flash-w4a4-1028_0`, FFN-side routing, mode 0, DBO off
 and native `auto` KV without an explicit `--kv-cache-dtype` override.
 
+That author report was collected on the previous runtime pair (vLLM 0.34.0
+`62d4bc3c`, vLLM-Ascend `7dcdb690`). The current main target is vLLM 0.36.0
+`770a0d5e` with vLLM-Ascend `86f638ed`; a current-main A5 rerun is still
+required.
+
 The managed [MiniMax E2E cases](../tests/e2e/models/minimax_m3/test_sync_camp2p_npu.py)
 use `CompletionTask(check_answer=False)` for four concurrent non-empty chat
 responses, a graph probe for graph cases, and strict cleanup. They do not run
