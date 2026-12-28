@@ -46,6 +46,10 @@ NPU_ASYNC_IDS = (
 NPU_SYNC_IDS = config.DSV4_SYNC_CAMP2P_SCENARIOS
 GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
+DBO_CONCURRENCY = 12
+DBO_MINIMUM_SAMPLES = 2 * DBO_CONCURRENCY
+DBO_DECODE_THRESHOLD = 2
+DBO_PREFILL_THRESHOLD = 8
 
 
 def _budget(arguments: list[str], name: str) -> int | None:
@@ -96,9 +100,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
 
 def _gpu_case(case_id: str) -> Case:
     baseline = case_id == GPU_NATIVE_REFERENCE_ID
-    graph = case_id == gpu_config.DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO
+    dbo = case_id == gpu_config.DSV4_GPU_DEEPEP_M2N_GRAPH_DBO_SCENARIO
+    graph = dbo or case_id == gpu_config.DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO
     execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
-    checks = () if baseline else (Mrv2Check(("attention", "ffn"), graph=graph),)
+    checks = (
+        () if baseline else (Mrv2Check(("attention", "ffn"), graph=graph, dbo=dbo),)
+    )
     # The comparison with the native control also covers the Hash layers, whose
     # token IDs stay on Attention.
     phases = [
@@ -119,7 +126,12 @@ def _gpu_case(case_id: str) -> Case:
         )
         for index in range(gpu_config.DSV4_GPU_CONCURRENT_ROUNDS)
     ]
-    gsm8k = Gsm8kSettings(sample_limit=GSM8K_SAMPLES, threshold=GSM8K_THRESHOLD)
+    gsm8k = Gsm8kSettings(
+        sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
+        threshold=GSM8K_THRESHOLD,
+        num_concurrent=DBO_CONCURRENCY if dbo else None,
+        minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
+    )
     phases.append(Phase("gsm8k", Gsm8kTask(gsm8k), checks))
     return Case(
         id=case_id,
@@ -142,6 +154,7 @@ def _gpu_case(case_id: str) -> Case:
             ffn_service=None
             if baseline
             else FfnService(gpu_config.DSV4_GPU_FFN_SERVICE_BACKEND),
+            dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
             cudagraph_capture_size=gpu_config.DSV4_GPU_CAPTURE_SIZE if graph else None,
             max_num_seqs=gpu_config.DSV4_GPU_CAPTURE_SIZE,
             max_num_batched_tokens=gpu_config.DSV4_GPU_MAX_BATCHED_TOKENS,

@@ -13,9 +13,11 @@ DSV4_GPU_ANSWER_REPETITIONS = 8
 # experts, with their SwiGLU clamp.
 DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-eager-2a2f"
 DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-graph-2a2f"
+DSV4_GPU_DEEPEP_M2N_GRAPH_DBO_SCENARIO = "afd-dsv4-flash-deepep-m2n-faas-graph-dbo-2a2f"
 DSV4_GPU_DEEPEP_M2N_SCENARIOS = (
     DSV4_GPU_DEEPEP_M2N_EAGER_SCENARIO,
     DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO,
+    DSV4_GPU_DEEPEP_M2N_GRAPH_DBO_SCENARIO,
 )
 DSV4_GPU_FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # Native control of the DeepEP M2N cases, which compare their token logprobs

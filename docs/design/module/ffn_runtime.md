@@ -244,7 +244,7 @@ already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
 every GPU case in `tests/e2e/models/*/cases.py`: 23 recipes,
-58 single-deployment cases and 12 multi-pod cases. Each recipe and case
+59 single-deployment cases and 12 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -280,7 +280,7 @@ is `baseline-eager` and `baseline-graph`. Multi-pod IDs are the pytest IDs,
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
 | GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
-| DeepSeek-V4-Flash | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4-Flash | 2A2F | V | V | – | V | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
@@ -331,7 +331,7 @@ Runs without AFD, kept as references.
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp. The E2E cases leave
   the kernel to vLLM (`auto`: Humming on Hopper), as V4.1's do; the recipes of
   both pass `--moe-backend marlin`, which no E2E case runs on MXFP4 experts.
-  V4's cases and recipes run the FFN on the service, without DBO.
+  V4's cases and recipes run the FFN on the service; no recipe uses DBO.
 
 ## Initialization and empty KV cache
 

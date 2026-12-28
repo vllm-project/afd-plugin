@@ -366,9 +366,10 @@ and strict cleanup. It does not check answer correctness or qualify graph
 replay, and it is outside the four-device PR gate and the CI selections.
 
 CUDA DSV4 Flash has a separate suite in
-`tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its two cells,
-`afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, run DeepEP M2N with the
-gate on Attention and the FFN on the standalone FFN service, on four devices.
+`tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its three cells,
+`afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, run DeepEP M2N
+with the gate on Attention and the FFN on the standalone FFN service, on four
+devices.
 
 Each cell checks two rounds of ten distinct concurrent arithmetic requests, with
 the answer repeated eight times to exercise live decode, and then evaluates
@@ -448,10 +449,10 @@ entries (Humming, Marlin) skip until they have run on it.
 | Task | GSM8K | GSM8K |
 | Few-shot examples | 8 | 8 |
 | Generated-token limit | 512 | 512 |
-| Samples | first 7 for ordinary cases; default DBO floors at 24; V2 NCCL eager/graph-DBO comparison defaults to 128 | first 7; all DBO cases floor at 24 |
+| Samples | first 7 for ordinary cases; default DBO floors at 24; the V2-Lite NCCL eager, eager DBO and graph DBO cases use 128 | first 7; all DBO cases floor at 24 |
 | Metric | GSM8K exact match | GSM8K exact match |
 | Minimum accuracy | DeepSeek-V2-Lite smoke (up to 24 samples): 0.25; otherwise 0.27 | 0.27 |
-| Cases | five CUDA DeepSeek-V2-Lite cases; four existing NPU DeepSeek-V2-Lite cases | five Qwen3 MoE and three Qwen3.6 MoE cases |
+| Cases | seven CUDA DeepSeek-V2-Lite cases, the native baseline and six over NCCL; four existing NPU DeepSeek-V2-Lite cases | five Qwen3 MoE and three Qwen3.6 MoE cases |
 
 An accuracy of `0.27` requires at least 2 correct answers out of 7, 7 out of
 24, or 35 out of 128. The DeepSeek smoke threshold of `0.25` requires 6 out

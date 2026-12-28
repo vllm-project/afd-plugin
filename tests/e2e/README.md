@@ -296,9 +296,9 @@ humming-kernels in the image, and TRT-LLM on SM100.
 
 `test_deepseek_v4_flash_gpu_deepep_m2n_ffn_service` runs the native control
 `baseline-dsv4-flash-eager-dp4` (DP4/EP4) once, then
-`afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`. Each case runs two rounds
-of 10 concurrent arithmetic requests, with new token IDs in the second round,
-followed by GSM8K:
+`afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`. Each case runs
+two rounds of 10 concurrent arithmetic requests, with new token IDs in the
+second round, followed by GSM8K:
 
 ```bash
 export HF_HOME=/path/to/huggingface
