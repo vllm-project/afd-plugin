@@ -147,53 +147,74 @@ class CamV2A5Session(RegisteredBufferSession):
     def _use_graph_cam_ops(self) -> bool:
         return self._graph_cam_ops
 
-    def ensure_graph_txn_state(self, device: torch.device, num_windows: int = 1) -> None:
-        if self._graph_issue_domain is not None and len(self._graph_txn_cells) >= num_windows:
+    def ensure_graph_txn_state(
+        self,
+        device: torch.device,
+        num_windows: int = 1,
+        num_stages: int | None = None,
+    ) -> None:
+        if (
+            self._graph_issue_domain is not None
+            and len(self._graph_txn_cells) >= num_windows
+            and len(self._graph_valid_tokens) >= max(num_windows, num_stages or 0)
+        ):
             return
         if self._graph_issue_domain is None:
             self._graph_issue_domain = torch.zeros(128, dtype=torch.uint8, device=device)
             self._graph_issue_domain.view(torch.int64)[0] = 1
         while len(self._graph_txn_cells) < num_windows:
             self._graph_txn_cells.append(torch.zeros(128, dtype=torch.uint8, device=device))
-        while len(self._graph_valid_tokens) < num_windows:
+        while len(self._graph_valid_tokens) < max(num_windows, num_stages or 0):
             self._graph_valid_tokens.append(
                 torch.zeros(1, dtype=torch.int32, device=device)
             )
 
-    def set_graph_valid_tokens(self, valid_tokens: int, window: int = 0) -> None:
+    def set_graph_valid_tokens(self, valid_tokens: int, stage: int = 0) -> None:
         if not self._use_graph_cam_ops():
             return
         self.ensure_graph_txn_state(
             self.device,
-            num_windows=max(
-                window + 1,
-                self.dispatch_limits.window_count if self.dispatch_limits else 1,
+            num_windows=(
+                self.dispatch_limits.window_count if self.dispatch_limits else 1
             ),
+            num_stages=stage + 1,
         )
         if not torch.npu.is_current_stream_capturing():
-            self._graph_valid_tokens[window].fill_(int(valid_tokens))
+            self._graph_valid_tokens[stage].fill_(int(valid_tokens))
 
-    def set_graph_valid_tokens_per_window(
-        self, valid_tokens_by_window: Sequence[int]
+    def set_graph_valid_tokens_per_stage(
+        self, valid_tokens_by_stage: Sequence[int]
     ) -> None:
-        """Update each graph window's valid-token scalar independently.
+        """Allocate one independent valid-token scalar per stage.
 
-        Graph capture bakes tensor writes into the captured graph, so every
-        host-side update must be skipped while the current stream is capturing.
+        ``valid_tokens`` is indexed by stage (microbatch index), completely
+        decoupled from ``window``. Graph capture bakes tensor writes into the
+        captured graph, so every host-side update must be skipped while the
+        current stream is capturing.
         """
         if not self._use_graph_cam_ops():
             return
         self.ensure_graph_txn_state(
             self.device,
-            num_windows=max(
-                len(valid_tokens_by_window),
-                self.dispatch_limits.window_count if self.dispatch_limits else 1,
+            num_windows=(
+                self.dispatch_limits.window_count if self.dispatch_limits else 1
             ),
+            num_stages=len(valid_tokens_by_stage),
         )
         if torch.npu.is_current_stream_capturing():
             return
-        for window, valid_tokens in enumerate(valid_tokens_by_window):
-            self._graph_valid_tokens[window].fill_(int(valid_tokens))
+        for stage, valid_tokens in enumerate(valid_tokens_by_stage):
+            self._graph_valid_tokens[stage].fill_(int(valid_tokens))
+
+    def set_graph_valid_tokens_per_window(
+        self, valid_tokens_by_window: Sequence[int]
+    ) -> None:
+        """Compatibility wrapper for per-window callers.
+
+        ``valid_tokens`` is per-stage and decoupled from ``window``; this
+        forwards to :meth:`set_graph_valid_tokens_per_stage`.
+        """
+        self.set_graph_valid_tokens_per_stage(valid_tokens_by_window)
 
     def _bind_da_arenas(
         self, owner, first: dict[str, torch.Tensor], audit: dict
@@ -352,12 +373,16 @@ class CamV2A5Session(RegisteredBufferSession):
             if self._use_graph_cam_ops():
                 if self.dispatch_fp8:
                     raise RuntimeError("CAM V2 graph ops currently require BF16 dispatch")
-                self.ensure_graph_txn_state(self.device, num_windows=limits.window_count)
+                self.ensure_graph_txn_state(
+                    self.device,
+                    num_windows=limits.window_count,
+                    num_stages=stage + 1,
+                )
                 x_input = x.contiguous()
                 topk = indices.contiguous()
                 topk_weights = weights.contiguous()
                 if not torch.npu.is_current_stream_capturing():
-                    self._graph_valid_tokens[window].fill_(int(valid_rows))
+                    self._graph_valid_tokens[stage].fill_(int(valid_rows))
                 dispatch_op = getattr(self.ops, "afd_cam_v2_dispatch_send_graph", None)
                 if dispatch_op is None:
                     raise RuntimeError("afd_cam_v2_dispatch_send_graph is not loaded")
@@ -373,7 +398,7 @@ class CamV2A5Session(RegisteredBufferSession):
                     arena["control"],
                     self._graph_issue_domain,
                     self._graph_txn_cells[window],
-                    self._graph_valid_tokens[window],
+                    self._graph_valid_tokens[stage],
                     self.transport_ranks,
                     self.transport_rank,
                     rows,

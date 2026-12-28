@@ -60,7 +60,9 @@ def cam_v2_attention(monkeypatch, request):
         torch,
         "npu",
         SimpleNamespace(
-            current_stream=lambda device: stream, stream=lambda stream: nullcontext()
+            current_stream=lambda device: stream,
+            stream=lambda stream: nullcontext(),
+            is_current_stream_capturing=lambda: False,
         ),
         raising=False,
     )
@@ -363,6 +365,60 @@ def test_window_returns_match_original_generation_and_context(cam_v2_attention):
     assert returns == publications
     assert [generation for _, generation in publications] == [1, 2, 3]
     assert publications[0][0] == publications[2][0] != publications[1][0]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_are_per_stage_with_one_window(cam_v2_attention):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.ops = SimpleNamespace(
+        afd_cam_v2_dispatch_send_graph=lambda *args: (
+            torch.empty(1),
+            torch.empty(1),
+        ),
+        afd_cam_v2_combine_recv_graph=lambda *args: (x, None),
+    )
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session._da_arenas = tuple(
+        {name: torch.empty_like(value) for name, value in session.arena.items()}
+        for _ in range(1)
+    )
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    with session.attention_step():
+        session.dispatch(context, x.expand(3, -1), routes.expand(3, -1), weights.expand(3, -1), 3)
+        session.combine(0, context)
+        session.dispatch(second, x.expand(2, -1), routes.expand(2, -1), weights.expand(2, -1), 2)
+        session.combine(1, second)
+    assert len(session._graph_txn_cells) == 1
+    assert len(session._graph_valid_tokens) == 2
+    assert session._graph_valid_tokens[0].data_ptr() != session._graph_valid_tokens[1].data_ptr()
+    assert session._graph_valid_tokens[0].item() == 3
+    assert session._graph_valid_tokens[1].item() == 2
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_capture_guard_skips_overwrite(cam_v2_attention, monkeypatch):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session.set_graph_valid_tokens(3, 0)
+    monkeypatch.setattr(
+        torch.npu, "is_current_stream_capturing", lambda: True, raising=False
+    )
+    session.set_graph_valid_tokens(2, 0)
+    assert session._graph_valid_tokens[0].item() == 3
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_default_stage_zero(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session.set_graph_valid_tokens(7)
+    assert len(session._graph_valid_tokens) == 1
+    assert session._graph_valid_tokens[0].item() == 7
 
 
 @pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)

@@ -186,22 +186,16 @@ def _use_afd_fullgraph_replay_hook(
                     int(slice_.token_slice.stop - slice_.token_slice.start)
                     for slice_ in slices
                 ]
-                limits = getattr(session, "dispatch_limits", None)
-                window_count = getattr(limits, "window_count", None)
-                if window_count == 1:
-                    # Single-window graph replay constraint: with
-                    # ``window_count == 1`` both microbatches share
-                    # ``window=0`` during graph replay. Publish the maximum
-                    # real token count to that shared scalar.
-                    if callable(set_valid):
-                        set_valid(max(counts), 0)
-                    elif callable(set_valid_per_window):
-                        set_valid_per_window([max(counts)])
-                elif window_count is None or window_count >= len(counts):
-                    if callable(set_valid_per_window):
-                        set_valid_per_window(counts)
-                    elif callable(set_valid):
-                        set_valid(max(counts))
+                set_valid_per_stage = getattr(
+                    session, "set_graph_valid_tokens_per_stage", None
+                )
+                if callable(set_valid_per_stage):
+                    set_valid_per_stage(counts)
+                elif callable(set_valid):
+                    for stage_idx, count in enumerate(counts):
+                        set_valid(count, stage_idx)
+                elif callable(set_valid_per_window):
+                    set_valid_per_window(counts)
             return runner.ubatch_runner.run_fullgraph(self, desc)
         previous_is_graph_replaying = getattr(
             runner,

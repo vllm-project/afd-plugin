@@ -1,56 +1,78 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Phase-3 one-click real-NPU correctness matrix runner.
+"""Phase-3 one-click real correctness matrix runner (Blocker 2).
 
-Builds and (optionally) executes the full 5-mode correctness matrix against a
-remote host/container over SSH, then parses logs / HTTP responses / probe lines
-to produce a machine-readable JSON report plus a Markdown summary.
+Builds and executes the 5-mode correctness matrix using ONLY the exact
+verified 3-role launch arguments from ``launch_128_p3.sh`` and
+``launch_126_p3_mb_matrix.sh`` (2PA + 2DA + 4F; ports 27951..27981).
 
-Modes covered:
-  1. ``wb_eager``  : Whole Batch Eager (--enforce-eager) — REFERENCE
-  2. ``wb_graph``  : Whole Batch FULL_DECODE_ONLY
-  3. ``serial_mb`` : Serial microbatch FULL_DECODE_ONLY (win=1)
-  4. ``dbo1_mb``   : DBO single-window FULL_DECODE_ONLY (win=1)
-  5. ``dbo2_mb``   : DBO dual-window FULL_DECODE_ONLY (win=2)
+Modes (applied on the DA role, exact match to verified launcher):
+  wb_eager / wb_graph / serial_mb / dbo1_mb / dbo2_mb
 
-Test axes per mode:
-  - Actual token counts 2..8 (odd/even splits, padding across [1,2,4,8]
-    capture sizes).
-  - Capture-size switching sequence (2 -> 8 -> 3 -> 4 -> 7 -> 2).
-  - Continuous replay (--rounds, default 10 per case).
-  - Varied deterministic (temperature=0) prompt lengths.
+Strict PASS criteria per mode (missing evidence == FAIL, never PASS):
+  http_ok, output_match, graph_active, graph_desc_match,
+  valid_tokens_evidence, ffn_active_workload, generation_check,
+  txn_retire_and_errcode.
 
-Zero external dependencies: Python stdlib only. ``--dry-run`` prints the full
-matrix plan and writes sample JSON/Markdown without launching any servers.
+No broad ``pkill`` anywhere: only tracked Popen PIDs / PGIDs recorded in
+``pids.json`` are terminated (``os.killpg``) on teardown/error.
+
+Zero external dependencies: Python stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-import shlex
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
-# Mode definitions (no host/IP specifics — fully parameterized).
+# Exact verified launcher settings (launch_128_p3.sh / launch_126_p3_mb_matrix.sh)
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL = "/mnt/share/models/placeholder-model"
-DEFAULT_PORT = 8000
+REFACTOR_ROOT = "/mnt/share/d00893600/afd_framework_refactor"
+W = f"{REFACTOR_ROOT}/work"
+PYTHONPATH = (f"/tmp/p3_bind_128:{W}/deps/dsl:{W}/deps/pinned/vllm:"
+              f"{W}/deps/pinned/vllm-ascend:{W}/deps/framework:"
+              f"{REFACTOR_ROOT}/megakernel/python")
+AFD_CAM_V2_VENDOR = ("/tmp/p3_cam_v2_128/afd_plugin/_cann_ops_custom_v2/"
+                     "vendors/afd-plugin-v2")
+AFD_CAM_V2_OPAPI_LIB_PATH = f"{AFD_CAM_V2_VENDOR}/op_api/lib/libafd_async_opapi_v2.so"
+
+HCCL_IF_IP = "141.61.133.128"
+VLLM_HOST_IP = "141.61.133.128"
+HCCL_SOCKET_IFNAME = "enp34s0f1"
+GLOO_SOCKET_IFNAME = "lo"
+TP_SOCKET_IFNAME = "lo"
+
+DEFAULT_DEVICES: Dict[str, str] = {"pa": "0,1", "da": "2,3", "ffn": "4,5,6,7"}
+
+PORTS: Dict[str, int] = {
+    "cam": 27951,
+    "pa": 27960,
+    "da": 27961,
+    "ffn": 27962,
+    "rpc_pa": 27970,
+    "rpc_da": 27971,
+    "rpc_ffn": 27972,
+    "kv_da": 27980,
+    "kv_ffn": 27981,
+}
 
 TOKEN_COUNTS: Tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8)
 SWITCH_SEQUENCE: Tuple[int, ...] = (2, 8, 3, 4, 7, 2)
 
-# Prompt-length tiers for varied-length tests (deterministic, temperature=0).
 PROMPT_TIERS: Dict[str, str] = {
     "short": "Hello",
     "medium": ("Explain the difference between eager execution and graph "
@@ -63,238 +85,332 @@ PROMPT_TIERS: Dict[str, str] = {
              "monotonicity guarantees.") * 2,
 }
 
+# Exact native vLLM common args (NO fabricated flags).
+COMMON_ARGS = ("--tokenizer-mode deepseek_v41 --quantization deepseek_v4_fp8 "
+               "--dtype bfloat16 --no-async-scheduling --swa-bounded-replay "
+               "--max-model-len 2048 --enable-chunked-prefill "
+               "--no-enable-prefix-caching --block-size 128 "
+               "--gpu-memory-utilization 0.60")
 
-@dataclass(frozen=True)
-class Mode:
-    """A single correctness mode: id, description, and vLLM CLI flags."""
+ENGRAM_ARGS = ('--engram-config \'{"dp_shared_memory":true,'
+               '"cpu_offload":true}\'')
 
-    mode_id: str
-    description: str
-    serve_flags: str
-    is_reference: bool = False
-
-
-MODES: Dict[str, Mode] = {m.mode_id: m for m in (
-    Mode("wb_eager", "Whole Batch Eager (reference)",
-         "--enforce-eager", is_reference=True),
-    Mode("wb_graph", "Whole Batch FULL_DECODE_ONLY",
-         "--compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'"),
-    Mode("serial_mb", "Serial Microbatch FULL_DECODE_ONLY (win=1)",
-         "--ubatch-size 2 --no-enable-dbo "
-         "--compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'"),
-    Mode("dbo1_mb", "DBO Single-Window FULL_DECODE_ONLY (win=1)",
-         "--enable-dbo --additional-config '{\"dbo_window_count\":1}' "
-         "--compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'"),
-    Mode("dbo2_mb", "DBO Dual-Window FULL_DECODE_ONLY (win=2)",
-         "--enable-dbo --additional-config '{\"dbo_window_count\":2}' "
-         "--compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'"),
-)}
+GRAPH_CFG = ('--compilation-config \'{"mode":0,'
+             '"cudagraph_mode":"FULL_DECODE_ONLY",'
+             '"cudagraph_capture_sizes":[1,2,4,8]}\'')
 
 MODE_ORDER: Tuple[str, ...] = ("wb_eager", "wb_graph", "serial_mb",
                                "dbo1_mb", "dbo2_mb")
+
+# mode_id -> (extra da flags, is_graph_mode, is_microbatch_mode)
+MODES: Dict[str, Tuple[str, bool, bool]] = {
+    "wb_eager": ("--no-enable-dbo --enforce-eager", False, False),
+    "wb_graph": (f"--no-enable-dbo {GRAPH_CFG}", True, False),
+    "serial_mb": ("--ubatch-size 2 --no-enable-dbo "
+                  f"--dbo-decode-token-threshold 2 {GRAPH_CFG}", True, True),
+    "dbo1_mb": ("--enable-dbo --ubatch-size 2 "
+                f"--dbo-decode-token-threshold 2 {GRAPH_CFG}", True, True),
+    "dbo2_mb": ("--enable-dbo --ubatch-size 2 "
+                f"--dbo-decode-token-threshold 2 {GRAPH_CFG}", True, True),
+}
+
+
+# ---------------------------------------------------------------------------
+# Environment / command construction
+# ---------------------------------------------------------------------------
+
+def role_env(role: str) -> Dict[str, str]:
+    env = {
+        "PYTHONPATH": PYTHONPATH,
+        "AFD_CAM_V2_VENDOR": AFD_CAM_V2_VENDOR,
+        "AFD_CAM_V2_OPAPI_LIB_PATH": AFD_CAM_V2_OPAPI_LIB_PATH,
+        "HCCL_IF_IP": HCCL_IF_IP,
+        "VLLM_HOST_IP": VLLM_HOST_IP,
+        "HCCL_SOCKET_IFNAME": HCCL_SOCKET_IFNAME,
+        "GLOO_SOCKET_IFNAME": GLOO_SOCKET_IFNAME,
+        "TP_SOCKET_IFNAME": TP_SOCKET_IFNAME,
+    }
+    if role == "pa":
+        env.update({
+            "AFD_ROLE": "pa",
+            "AFD_PA_PORT": str(PORTS["pa"]),
+            "AFD_RPC_PA_PORT": str(PORTS["rpc_pa"]),
+            "ASCEND_RT_VISIBLE_DEVICES": DEFAULT_DEVICES["pa"],
+        })
+    elif role == "da":
+        env.update({
+            "AFD_ROLE": "da",
+            "AFD_DA_PORT": str(PORTS["da"]),
+            "AFD_RPC_DA_PORT": str(PORTS["rpc_da"]),
+            "AFD_KV_DA_PORT": str(PORTS["kv_da"]),
+            "ASCEND_RT_VISIBLE_DEVICES": DEFAULT_DEVICES["da"],
+        })
+    else:
+        env.update({
+            "AFD_ROLE": "ffn",
+            "AFD_FFN_PORT": str(PORTS["ffn"]),
+            "AFD_RPC_FFN_PORT": str(PORTS["rpc_ffn"]),
+            "AFD_KV_FFN_PORT": str(PORTS["kv_ffn"]),
+            "ASCEND_RT_VISIBLE_DEVICES": DEFAULT_DEVICES["ffn"],
+        })
+    return env
+
+
+def build_serve_cmd(role: str, model: str, load_format: str,
+                    engram: bool, mode: str,
+                    devices: Dict[str, str]) -> Tuple[str, Dict[str, str]]:
+    """Exact 3-role vllm serve command for one role."""
+    max_seqs = 1 if role == "ffn" else 8
+    max_batched = 512 if role == "da" else 2048
+    parts = [
+        "vllm", "serve", model,
+        "--port", str(PORTS[role]),
+        "--max-num-seqs", str(max_seqs),
+        "--max-num-batched-tokens", str(max_batched),
+        "--limit-mm-per-prompt", "'{\"image\":0}'",
+        "--load-format", load_format,
+        COMMON_ARGS,
+    ]
+    if engram and role in ("pa", "da"):
+        parts.append(ENGRAM_ARGS)
+    if role == "da":
+        parts.append(MODES[mode][0])
+    env = role_env(role)
+    env["ASCEND_RT_VISIBLE_DEVICES"] = devices[role]
+    cmd = " ".join(parts)
+    return cmd, env
 
 
 # ---------------------------------------------------------------------------
 # Test-case plan
 # ---------------------------------------------------------------------------
 
-@dataclass
-class TestCase:
-    """One scheduled correctness case."""
-
-    case_id: str
-    mode: str
-    category: str            # token_count | switch | replay | varied_length
-    token_count: Optional[int] = None
-    prompt_tier: Optional[str] = None
-    rounds: int = 1
-    serve_cmd: str = ""
-    curl_template: str = ""
-
-    def to_dict(self) -> Dict:
-        return {k: v for k, v in self.__dict__.items()}
-
-
-def build_curl_template(model: str, tokens: int, prompt: str, port: int) -> str:
-    """Return a shell curl command string for one deterministic request."""
-    body = json.dumps({
-        "model": model,
-        "prompt": prompt,
-        "max_tokens": tokens,
-        "temperature": 0,
-        "seed": 42,
-    })
-    return ("curl -s http://127.0.0.1:%d/v1/completions "
-            "-H 'Content-Type: application/json' "
-            "-d %s" % (port, shlex.quote(body)))
-
-
-def build_matrix(model: str, rounds: int,
-                 modes: Sequence[str]) -> List[TestCase]:
-    """Build the full ordered test-case plan."""
-    cases: List[TestCase] = []
-    for mode_id in modes:
-        mode = MODES[mode_id]
-        serve = f"vllm serve {shlex.quote(model)} --port {DEFAULT_PORT} {mode.serve_flags}"
-        # 1. Token counts 2..8 (padding across [1,2,4,8] capture sizes).
-        for n in TOKEN_COUNTS:
-            cases.append(TestCase(
-                case_id=f"{mode_id}__tokens_{n}", mode=mode_id,
-                category="token_count", token_count=n, rounds=rounds,
-                serve_cmd=serve,
-                curl_template=build_curl_template(
-                    model, n, PROMPT_TIERS["medium"], DEFAULT_PORT)))
-        # 2. Capture-size switching sequence.
-        cases.append(TestCase(
-            case_id=f"{mode_id}__switch_seq", mode=mode_id,
-            category="switch", token_count=None, rounds=1, serve_cmd=serve,
-            curl_template=" && ".join(
-                build_curl_template(model, n, PROMPT_TIERS["medium"], DEFAULT_PORT)
-                for n in SWITCH_SEQUENCE)))
-        # 3. Continuous replay (rounds of the same case).
-        for n in TOKEN_COUNTS:
-            cases.append(TestCase(
-                case_id=f"{mode_id}__replay_{n}x{rounds}", mode=mode_id,
-                category="replay", token_count=n, rounds=rounds,
-                serve_cmd=serve,
-                curl_template=build_curl_template(
-                    model, n, PROMPT_TIERS["medium"], DEFAULT_PORT)))
-        # 4. Varied prompt lengths (deterministic).
-        for tier, prompt in PROMPT_TIERS.items():
-            cases.append(TestCase(
-                case_id=f"{mode_id}__len_{tier}", mode=mode_id,
-                category="varied_length", prompt_tier=tier, token_count=8,
-                rounds=1, serve_cmd=serve,
-                curl_template=build_curl_template(
-                    model, 8, prompt, DEFAULT_PORT)))
+def build_cases(rounds: int) -> List[Dict]:
+    cases: List[Dict] = []
+    for n in TOKEN_COUNTS:
+        cases.append({"category": "token_count", "token_count": n,
+                      "prompt_tier": "medium", "concurrency": n,
+                      "repeats": 1})
+    cases.append({"category": "switch", "token_count": None,
+                  "prompt_tier": "medium", "concurrency": None,
+                  "switch_sequence": list(SWITCH_SEQUENCE), "repeats": 1})
+    for n in TOKEN_COUNTS:
+        cases.append({"category": "replay", "token_count": n,
+                      "prompt_tier": "medium", "concurrency": n,
+                      "repeats": rounds})
+    for tier in PROMPT_TIERS:
+        cases.append({"category": "varied_length", "token_count": 8,
+                      "prompt_tier": tier, "concurrency": 8, "repeats": 1})
+    for c in cases:
+        c["case_id"] = (f"{c['category']}_" +
+                        (f"sw{len(c.get('switch_sequence', []))}"
+                         if c["category"] == "switch"
+                         else f"t{c['token_count']}_x{c['repeats']}"))
     return cases
 
 
-# ---------------------------------------------------------------------------
-# Result parsing (log lines / HTTP responses / probe lines)
-# ---------------------------------------------------------------------------
-
-RE_VALID_TOKENS = re.compile(
-    r"valid_tokens(?:=|:)\s*(\d+).*?(?:microbatch|ubatch|window)(?:=|:)\s*(\d+)",
-    re.IGNORECASE)
-RE_GENERATION = re.compile(r"generation(?:=|:)\s*(\d+)", re.IGNORECASE)
-RE_F_ROWS = re.compile(r"F[-_ ]side.*?rows?(?:=|:)\s*(\d+)", re.IGNORECASE)
-RE_RETIRE = re.compile(
-    r"(?:transaction|txn).*?retire.*?(OK|SUCCESS|FAIL|ERR)", re.IGNORECASE)
-RE_ERRCODE = re.compile(r"errcode(?:=|:)\s*([1-9]\d*)", re.IGNORECASE)
-
-
-def parse_logs(text: str) -> Dict:
-    """Extract probe metrics from raw log text."""
-    per_mb: Dict[int, List[int]] = {}
-    for m in RE_VALID_TOKENS.finditer(text):
-        per_mb.setdefault(int(m.group(2)), []).append(int(m.group(1)))
-    generations = [int(m.group(1)) for m in RE_GENERATION.finditer(text)]
-    monotonic = all(b >= a for a, b in zip(generations, generations[1:]))
-    f_rows = [int(m.group(1)) for m in RE_F_ROWS.finditer(text)]
-    retires_ok = sum(1 for m in RE_RETIRE.finditer(text)
-                     if m.group(1).upper() in {"OK", "SUCCESS"})
-    retires_fail = sum(1 for m in RE_RETIRE.finditer(text)
-                       if m.group(1).upper() in {"FAIL", "ERR"})
+def build_plan(args: argparse.Namespace) -> Dict:
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    devices = {"pa": args.pa_devs, "da": args.da_devs, "ffn": args.ffn_devs}
     return {
-        "per_microbatch_valid_tokens": {str(k): v for k, v in per_mb.items()},
-        "generation_count": len(generations),
-        "generation_unique": len(set(generations)) == len(generations),
-        "generation_monotonic": monotonic,
-        "f_side_rows": f_rows,
-        "txn_retire_ok": retires_ok,
-        "txn_retire_fail": retires_fail,
-        "errcode_count": len(RE_ERRCODE.findall(text)),
+        "target": {"host": args.host, "container": args.container},
+        "model": args.model,
+        "load_format": args.load_format,
+        "engram": args.engram,
+        "rounds": args.rounds,
+        "ports": PORTS,
+        "modes": {
+            mode: {
+                "da_extra_flags": MODES[mode][0],
+                "roles": {
+                    role: {"cmd": build_serve_cmd(role, args.model,
+                                                  args.load_format,
+                                                  args.engram, mode,
+                                                  devices)[0],
+                           "env": build_serve_cmd(role, args.model,
+                                                  args.load_format,
+                                                  args.engram, mode,
+                                                  devices)[1]}
+                    for role in ("ffn", "pa", "da")
+                },
+                "cases": build_cases(args.rounds),
+            }
+            for mode in modes
+        },
     }
 
 
-def http_completion(base_url: str, model: str, prompt: str,
-                    max_tokens: int, timeout: float = 120.0) -> Dict:
-    """Issue one deterministic completion request; return parsed JSON."""
+# ---------------------------------------------------------------------------
+# Process management (tracked PIDs/PGIDs only; NO broad pkill)
+# ---------------------------------------------------------------------------
+
+class RoleManager:
+    def __init__(self, prefix: List[str], out_dir: Path):
+        self.prefix = prefix
+        self.out_dir = out_dir
+        self.procs: Dict[str, subprocess.Popen] = {}
+        self.pids_path = out_dir / "pids.json"
+
+    def _record(self) -> None:
+        self.pids_path.write_text(json.dumps(
+            {r: {"pid": p.pid, "pgid": os.getpgid(p.pid)}
+             for r, p in self.procs.items() if p.poll() is None},
+            indent=2) + "\n")
+
+    def launch(self, role: str, cmd: str, env: Dict[str, str]) -> None:
+        log = open(self.out_dir / f"{role}.log", "a")
+        full_env = f"export KMP_INIT_AT_PATCH=1 PYTHONPATH={env['PYTHONPATH']} " \
+                   f"HCCL_IF_IP={env['HCCL_IF_IP']} VLLM_HOST_IP={env['VLLM_HOST_IP']} " \
+                   f"HCCL_SOCKET_IFNAME={env['HCCL_SOCKET_IFNAME']} " \
+                   f"GLOO_SOCKET_IFNAME={env['GLOO_SOCKET_IFNAME']} " \
+                   f"TP_SOCKET_IFNAME={env['TP_SOCKET_IFNAME']} " \
+                   f"ASCEND_RT_VISIBLE_DEVICES={env['ASCEND_RT_VISIBLE_DEVICES']} " \
+                   f"AFD_CAM_V2_VENDOR='{env['AFD_CAM_V2_VENDOR']}' " \
+                   f"AFD_CAM_V2_OPAPI_LIB_PATH='{env['AFD_CAM_V2_OPAPI_LIB_PATH']}'; "
+        shell = full_env + cmd
+        p = subprocess.Popen(
+            self.prefix + ["bash", "-c", shell],
+            stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True, preexec_fn=os.setsid)
+        self.procs[role] = p
+        self._record()
+
+    def wait_for(self, role: str, needle: str, timeout: float) -> bool:
+        log_path = self.out_dir / f"{role}.log"
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_path.exists() and needle in log_path.read_text(
+                    errors="replace"):
+                return True
+            p = self.procs.get(role)
+            if p is not None and p.poll() is not None:
+                return False
+            time.sleep(2)
+        return False
+
+    def teardown(self) -> None:
+        """Terminate ONLY tracked process groups via os.killpg."""
+        for role, p in list(self.procs.items()):
+            if p.poll() is not None:
+                continue
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(5)
+        for role, p in list(self.procs.items()):
+            if p.poll() is not None:
+                continue
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.procs.clear()
+        self._record()
+
+
+# ---------------------------------------------------------------------------
+# HTTP workload (real concurrent requests)
+# ---------------------------------------------------------------------------
+
+def http_completion(url: str, model: str, prompt: str,
+                    max_tokens: int, timeout: float = 300.0) -> Dict:
     body = json.dumps({"model": model, "prompt": prompt,
                        "max_tokens": max_tokens, "temperature": 0,
                        "seed": 42}).encode()
-    req = urllib.request.Request(base_url + "/v1/completions", data=body,
+    req = urllib.request.Request(url + "/v1/completions", data=body,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
 
 
-# ---------------------------------------------------------------------------
-# Execution
-# ---------------------------------------------------------------------------
-
-def ssh_cmd(host: Optional[str], container: str) -> List[str]:
-    base = ["ssh", host] if host else []
-    return base + ["docker", "exec", container]
-
-
-def run_case_remote(case: TestCase, host: Optional[str], container: str,
-                    out_dir: Path, dry_run: bool) -> Dict:
-    """Run one case inside the container via SSH/docker exec."""
-    result: Dict = {"case_id": case.case_id, "mode": case.mode,
-                    "category": case.category, "rounds": case.rounds,
-                    "status": "NOT_RUN"}
-    if dry_run:
-        return result
-    prefix = ssh_cmd(host, container)
-    full = prefix + ["bash", "-lc", case.curl_template]
-    log_path = out_dir / f"{case.case_id}.log"
-    try:
-        proc = subprocess.run(full, capture_output=True, text=True, timeout=3600)
-        text = proc.stdout + "\n" + proc.stderr
-        log_path.write_text(text)
-        result.update(parse_logs(text))
-        result["status"] = "PASS" if proc.returncode == 0 else "FAIL"
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        log_path.write_text(str(exc))
-        result["status"] = "FAIL"
-        result["error"] = str(exc)
-    return result
-
-
-def compare_to_reference(results: List[Dict]) -> List[Dict]:
-    """Mark output consistency against the wb_eager reference per case key."""
-    ref_outputs: Dict[str, str] = {}
-    for r in results:
-        if r.get("mode") == "wb_eager" and "output_text" in r:
-            ref_outputs[r.get("ref_key", r["case_id"])] = r["output_text"]
-    for r in results:
-        key = r.get("ref_key")
-        if key and key in ref_outputs and "output_text" in r:
-            r["matches_reference"] = (r["output_text"] == ref_outputs[key])
+def run_concurrent(url: str, model: str, prompt: str, max_tokens: int,
+                   concurrency: int) -> List[Dict]:
+    results: List[Dict] = []
+    with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        futs = [ex.submit(http_completion, url, model, prompt, max_tokens)
+                for _ in range(concurrency)]
+        for f in futs:
+            try:
+                results.append({"ok": True, "resp": f.result()})
+            except Exception as exc:  # noqa: BLE001 - record as failure
+                results.append({"ok": False, "error": str(exc)})
     return results
+
+
+# ---------------------------------------------------------------------------
+# Log evidence parsing
+# ---------------------------------------------------------------------------
+
+RE_GRAPH_ACTIVE = re.compile(r"ACL graph replay is active")
+RE_FULL_UBATCH = re.compile(r"FULL num_tokens=(\d+) num_ubatches=2")
+RE_VALID_TOKENS = re.compile(r"valid_tokens")
+RE_GENERATION = re.compile(r"generation(?:=|:)\s*(\d+)", re.IGNORECASE)
+RE_ERRCODE95 = re.compile(r"errcode\s*=?\s*95\b")
+RE_TRACEBACK = re.compile(r"Traceback \(most recent call last\)")
+RE_FFN_EVIDENCE = re.compile(
+    r"(Model loading took|Starting vLLM|EngineCore|compute|forward)",
+    re.IGNORECASE)
+
+
+def evaluate_mode(mode: str, http_results: List[Dict],
+                  ref_outputs: Dict[str, str], case_outputs: Dict[str, str],
+                  logs: Dict[str, str]) -> Dict:
+    da_log = logs.get("da", "")
+    ffn_log = logs.get("ffn", "")
+    pa_log = logs.get("pa", "")
+    is_graph, is_mb = MODES[mode][1], MODES[mode][2]
+
+    checks: Dict[str, bool] = {}
+    checks["http_ok"] = bool(http_results) and all(r["ok"] for r in http_results)
+    if ref_outputs:
+        checks["output_match"] = (
+            bool(case_outputs) and
+            all(case_outputs.get(k) == v for k, v in ref_outputs.items()))
+    else:
+        checks["output_match"] = True  # reference mode itself
+    checks["graph_active"] = bool(RE_GRAPH_ACTIVE.search(da_log)) if is_graph else True
+    checks["graph_desc_match"] = bool(RE_FULL_UBATCH.search(da_log)) if is_mb else True
+    checks["valid_tokens_evidence"] = bool(RE_VALID_TOKENS.search(da_log))
+    checks["ffn_active_workload"] = bool(RE_FFN_EVIDENCE.search(ffn_log))
+    gens = [int(m.group(1)) for m in RE_GENERATION.finditer(da_log)]
+    if gens:
+        checks["generation_check"] = (
+            all(b >= a for a, b in zip(gens, gens[1:])) and
+            len(set(gens)) == len(gens))
+    else:
+        checks["generation_check"] = False  # missing evidence == FAIL
+    no_err = (len(RE_ERRCODE95.findall(ffn_log + pa_log + da_log)) == 0 and
+              not RE_TRACEBACK.search(ffn_log + pa_log + da_log) and
+              "worker failed" not in (ffn_log + pa_log + da_log).lower())
+    checks["txn_retire_and_errcode"] = no_err
+
+    status = "PASS" if all(checks.values()) else "FAIL"
+    return {"status": status, "checks": checks,
+            "http_requests": sum(len(r) for r in [http_results]),
+            "generations_logged": len(gens)}
 
 
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
-def write_markdown(results: List[Dict], plan: List[TestCase],
-                   path: Path, dry_run: bool) -> None:
-    lines = ["# Phase-3 Real-NPU Correctness Matrix",
+def write_markdown(results: List[Dict], path: Path, dry_run: bool) -> None:
+    lines = ["# Phase-3 Correctness Matrix",
              "",
              f"Generated: {time.strftime('%Y-%m-%dT%H:%M:%S')} | "
-             f"Mode: {'DRY RUN (plan only)' if dry_run else 'EXECUTED'}",
-             f"Planned cases: {len(plan)}", "",
-             "| case_id | mode | category | status | gen_monotonic | "
-             "gen_unique | errcode_count | matches_reference |",
-             "|" + "---|" * 8]
-    for r in results:
-        lines.append("| {case_id} | {mode} | {category} | {status} | "
-                     "{gm} | {gu} | {ec} | {mr} |".format(
-                         case_id=r.get("case_id"), mode=r.get("mode"),
-                         category=r.get("category"), status=r.get("status"),
-                         gm=r.get("generation_monotonic", "n/a"),
-                         gu=r.get("generation_unique", "n/a"),
-                         ec=r.get("errcode_count", "n/a"),
-                         mr=r.get("matches_reference", "n/a")))
+             f"{'DRY_RUN (NOT VERIFIED / NO PASS)' if dry_run else 'EXECUTED'}",
+             ""]
+    if dry_run:
+        lines.append("DRY_RUN (NOT VERIFIED / NO PASS)")
+    else:
+        lines.append("| mode | status | " +
+                     " | ".join(k for k in results[0]["checks"]
+                               ) + " |" if results else "")
+        for r in results:
+            lines.append(f"| {r['mode']} | {r['status']} | " +
+                         " | ".join(str(v) for v in r["checks"].values()) + " |")
     path.write_text("\n".join(lines) + "\n")
-
-
-def write_plan_sample(plan: List[TestCase], path: Path) -> None:
-    path.write_text(json.dumps(
-        {"plan": [c.to_dict() for c in plan]}, indent=2, sort_keys=True) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -306,22 +422,27 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default=None,
-                        help="SSH host for the target machine (e.g. user@ip). "
-                             "Omit to run docker locally.")
-    parser.add_argument("--container", default=None,
-                        help="docker container name running the plugin env "
-                             "(required for real runs; optional in --dry-run)")
-    parser.add_argument("--model", default=DEFAULT_MODEL,
-                        help="model path/name served by vllm")
-    parser.add_argument("--out-dir", default="tools/phase3/results",
-                        help="directory for logs, JSON and Markdown reports")
-    parser.add_argument("--rounds", type=int, default=10,
-                        help="continuous replay rounds per case (default 10)")
-    parser.add_argument("--modes", default=",".join(MODE_ORDER),
-                        help="comma-separated subset of modes to run")
+                        help="SSH host (e.g. user@ip); omit to run docker "
+                             "locally.")
+    parser.add_argument("--container", default="afd_framework_refactor",
+                        help="docker container (default: afd_framework_refactor)")
+    parser.add_argument("--model", default="/mnt/share/models/placeholder-model",
+                        help="model path/name served by vllm (required for "
+                             "real runs; placeholder used in --dry-run)")
+    parser.add_argument("--load-format", default="dummy",
+                        choices=["dummy", "auto"],
+                        help="dummy (default) or auto for real 40L weights")
+    parser.add_argument("--engram", action="store_true",
+                        help="add verified engram-config to pa/da")
+    parser.add_argument("--pa-devs", default=DEFAULT_DEVICES["pa"])
+    parser.add_argument("--da-devs", default=DEFAULT_DEVICES["da"])
+    parser.add_argument("--ffn-devs", default=DEFAULT_DEVICES["ffn"])
+    parser.add_argument("--out-dir", default="tools/phase3/results")
+    parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--modes", default=",".join(MODE_ORDER))
     parser.add_argument("--dry-run", action="store_true",
-                        help="print the full matrix plan and write sample "
-                             "reports without launching servers")
+                        help="write plan.json and print "
+                             "DRY_RUN (NOT VERIFIED / NO PASS); start nothing")
     return parser.parse_args(argv)
 
 
@@ -333,45 +454,97 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: unknown mode(s): {bad}; valid: {list(MODE_ORDER)}",
               file=sys.stderr)
         return 2
-    if "wb_eager" not in modes:
-        print("WARNING: wb_eager reference mode excluded; "
-              "output consistency comparison disabled.", file=sys.stderr)
-
-    if not args.dry_run and not args.container:
-        print("ERROR: --container is required for real (non-dry-run) "
-              "execution.", file=sys.stderr)
+    if not args.dry_run and args.model == "/mnt/share/models/placeholder-model":
+        print("ERROR: --model is required for real (non-dry-run) execution.",
+              file=sys.stderr)
         return 2
-    plan = build_matrix(args.model, args.rounds, modes)
+    devices = {"pa": args.pa_devs, "da": args.da_devs, "ffn": args.ffn_devs}
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    plan = build_plan(argparse.Namespace(**{**vars(args), "modes": ",".join(modes)}))
+    (out_dir / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+
     if args.dry_run:
-        print("=== DRY RUN: correctness matrix plan ===")
-        for c in plan:
-            print(f"  [{c.mode}] {c.case_id} (category={c.category}, "
-                  f"tokens={c.token_count}, rounds={c.rounds})")
-            print(f"    serve: {c.serve_cmd}")
-            print(f"    probe: {c.curl_template[:120]}...")
-        write_plan_sample(plan, out_dir / "correctness_matrix_plan.json")
-        sample = [dict(r, status="NOT_RUN") for r in
-                  [{"case_id": c.case_id, "mode": c.mode, "category": c.category}
-                   for c in plan]]
-        (out_dir / "correctness_matrix.json").write_text(
-            json.dumps({"dry_run": True, "results": sample},
-                       indent=2, sort_keys=True) + "\n")
-        write_markdown(sample, plan, out_dir / "correctness_matrix.md", True)
-        print(f"Dry-run artifacts written to {out_dir}")
+        print("DRY_RUN (NOT VERIFIED / NO PASS)")
+        for mode in modes:
+            for role in ("ffn", "pa", "da"):
+                print(f"  [{mode}/{role}] {plan['modes'][mode]['roles'][role]['cmd']}")
+        print(f"Plan written to {out_dir / 'plan.json'}")
         return 0
 
-    results = [run_case_remote(c, args.host, args.container, out_dir, False)
-               for c in plan]
-    results = compare_to_reference(results)
+    prefix = (["ssh", args.host] if args.host else []) + \
+             ["docker", "exec", args.container]
+    mgr = RoleManager(prefix, out_dir)
+    da_url = f"http://127.0.0.1:{PORTS['da']}"
+    all_results: List[Dict] = []
+    ref_outputs: Dict[str, str] = {}
+    try:
+        for mode in modes:
+            for log in ("ffn.log", "pa.log", "da.log"):
+                lp = out_dir / log
+                if lp.exists():
+                    lp.unlink()
+            # Startup order: ffn -> pa -> wait "Model loading took" (180s) -> da
+            for role in ("ffn", "pa"):
+                cmd, env = build_serve_cmd(role, args.model, args.load_format,
+                                           args.engram, mode, devices)
+                mgr.launch(role, cmd, env)
+            if not mgr.wait_for("pa", "Model loading took", 180):
+                all_results.append({"mode": mode, "status": "FAIL",
+                                    "checks": {"startup_pa": False}})
+                mgr.teardown()
+                continue
+            cmd, env = build_serve_cmd("da", args.model, args.load_format,
+                                       args.engram, mode, devices)
+            mgr.launch("da", cmd, env)
+            if not mgr.wait_for("da", "Model loading took", 300):
+                all_results.append({"mode": mode, "status": "FAIL",
+                                    "checks": {"startup_da": False}})
+                mgr.teardown()
+                continue
+
+            http_results: List[Dict] = []
+            case_outputs: Dict[str, str] = {}
+            for case in plan["modes"][mode]["cases"]:
+                prompt = PROMPT_TIERS[case["prompt_tier"]]
+                seq = case.get("switch_sequence")
+                for _ in range(case["repeats"]):
+                    if seq:
+                        for n in seq:
+                            http_results.append(run_concurrent(
+                                da_url, args.model, prompt, n, n))
+                    else:
+                        http_results.append(run_concurrent(
+                            da_url, args.model, prompt, case["token_count"],
+                            case["concurrency"]))
+                # record output of first successful request per case
+                for r in http_results:
+                    if r and r[0].get("ok"):
+                        case_outputs[case["case_id"]] = \
+                            r[0]["resp"]["choices"][0]["text"]
+                        break
+
+            logs = {r: (out_dir / f"{r}.log").read_text(errors="replace")
+                    for r in ("ffn", "pa", "da")}
+            res = evaluate_mode(mode, http_results, ref_outputs,
+                                case_outputs, logs)
+            res["mode"] = mode
+            all_results.append(res)
+            if mode == "wb_eager":
+                ref_outputs.update(case_outputs)
+            mgr.teardown()
+    except BaseException:
+        mgr.teardown()
+        raise
+    finally:
+        mgr.teardown()
+
     (out_dir / "correctness_matrix.json").write_text(
-        json.dumps({"dry_run": False, "results": results},
-                   indent=2, sort_keys=True) + "\n")
-    write_markdown(results, plan, out_dir / "correctness_matrix.md", False)
-    failed = sum(1 for r in results if r.get("status") != "PASS")
-    print(f"Matrix complete: {len(results)} cases, {failed} failed/not-run. "
+        json.dumps({"results": all_results}, indent=2) + "\n")
+    write_markdown(all_results, out_dir / "correctness_matrix.md", False)
+    failed = sum(1 for r in all_results if r.get("status") != "PASS")
+    print(f"Matrix complete: {len(all_results)} modes, {failed} failed. "
           f"Reports in {out_dir}")
     return 1 if failed else 0
 

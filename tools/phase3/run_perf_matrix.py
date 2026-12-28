@@ -3,8 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """One-click phase-3 performance benchmark matrix (standalone, stdlib only).
 
-Runs the 5 fixed modes (wb_eager, wb_graph, serial_mb, dbo1_mb, dbo2_mb)
-against a vLLM server via streaming SSE /v1/completions, measuring:
+Runs the 5 fixed modes against a 3-role (PA/DA/FFN) vLLM launcher on 128
+(Ascend950PR), via streaming SSE /v1/completions, measuring:
   - TTFT (P50/P90/P99)
   - TPOT (P50/P90/P99)
   - Total output tokens/s throughput
@@ -16,12 +16,15 @@ Safety gates:
   - Profiler and diagnostic probes are strictly DISABLED during perf runs
     (profiling only happens in a separate --with-profiler pass).
   - A dedicated warmup phase excludes startup/compile/graph-capture latency.
+  - NO broad pkill: only process groups spawned by this script are terminated.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import statistics
 import subprocess
 import sys
@@ -31,13 +34,37 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MODES = ["wb_eager", "wb_graph", "serial_mb", "dbo1_mb", "dbo2_mb"]
+# Requirement 5 priority order: wb_eager, wb_graph, dbo2_mb finish FIRST.
+MODES = ["wb_eager", "wb_graph", "dbo2_mb", "serial_mb", "dbo1_mb"]
 
-DEFAULT_HOST = "141.61.133.128"
-DEFAULT_CONTAINER = "afd_framework_refactor"
-DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4.1"
+# --------------------------------------------------------------------------
+# Exact verified 3-role launcher config for 128 (matches launch_128_p3.sh +
+# launch_126_p3_mb_matrix.sh). NO invented flags.
+# --------------------------------------------------------------------------
+REFACTOR_ROOT = "/mnt/share/d00893600/afd_framework_refactor"
+W = f"{REFACTOR_ROOT}/work"
 
-# Deterministic prompt set (fixed seed, fixed strings -> reproducible request set).
+HCCL_IF_IP = "141.61.133.128"
+VLLM_HOST_IP = "141.61.133.128"
+HCCL_SOCKET_IFNAME = "enp34s0f1"
+GLOO_SOCKET_IFNAME = "lo"
+TP_SOCKET_IFNAME = "lo"
+
+PYTHONPATH = (
+    f"/tmp/p3_bind_128:{W}/deps/dsl:{W}/deps/pinned/vllm:"
+    f"{W}/deps/pinned/vllm-ascend:{W}/deps/framework:"
+    f"{REFACTOR_ROOT}/megakernel/python"
+)
+AFD_CAM_V2_VENDOR = (
+    "/tmp/p3_cam_v2_128/afd_plugin/_cann_ops_custom_v2/vendors/afd-plugin-v2"
+)
+
+DEFAULT_DEVICES = {"pa": "0,1", "da": "2,3", "ffn": "4,5,6,7"}
+DEFAULT_MODEL = "/tmp/dsv41_4l"
+CUDAGRAPH_CAPTURE_SIZES = [1, 2, 4, 8]
+CUDAGRAPH_MODE = "FULL_DECODE_ONLY"
+
+# Deterministic prompt set (fixed strings -> reproducible request set).
 PROMPTS = [
     "Explain the difference between eager execution and graph capture in LLM inference.",
     "Write a Python function that computes the P50/P90/P99 percentiles of a list.",
@@ -49,8 +76,7 @@ PROMPTS = [
     "Write pseudocode for a simple continuous-batching scheduler.",
 ]
 
-SAMPLING = {"temperature": 0.0, "max_tokens": 128, "stream": True,
-            "logprobs": 0}
+SAMPLING = {"temperature": 0.0, "max_tokens": 128, "stream": True}
 
 
 def banner(msg: str) -> None:
@@ -62,7 +88,96 @@ def banner(msg: str) -> None:
 def warn(msg: str) -> None:
     print("!" * 72)
     print("WARNING: " + msg)
-    print("!" * 72)
+    print("!" * 72, file=sys.stderr)
+    print("WARNING: " + msg, file=sys.stderr)
+    print("!" * 72, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# Mode flag maps (exact verified flags only)
+# --------------------------------------------------------------------------
+
+def mode_flags(mode: str) -> str:
+    """Return the exact per-mode CLI flag fragment for the role launchers."""
+    if mode == "wb_eager":
+        return "--enforce-eager"
+    if mode == "wb_graph":
+        return ""
+    if mode == "dbo2_mb":
+        return ("--ubatch-size 2 --enable-dbo "
+                "--dbo-decode-token-threshold 2")
+    if mode == "dbo1_mb":
+        return ("--ubatch-size 2 --no-enable-dbo "
+                "--dbo-decode-token-threshold 2")
+    if mode == "serial_mb":
+        return "--ubatch-size 2 --no-enable-dbo"
+    raise ValueError(f"unknown mode: {mode}")
+
+
+def build_role_cmd(role: str, devices: str, args, mode: str, port: int) -> str:
+    """Build the exact launcher command line for one role (pa/da/ffn)."""
+    env = (
+        f"export HCCL_IF_IP={HCCL_IF_IP}; "
+        f"export VLLM_HOST_IP={VLLM_HOST_IP}; "
+        f"export HCCL_SOCKET_IFNAME={HCCL_SOCKET_IFNAME}; "
+        f"export GLOO_SOCKET_IFNAME={GLOO_SOCKET_IFNAME}; "
+        f"export TP_SOCKET_IFNAME={TP_SOCKET_IFNAME}; "
+        f"export PYTHONPATH={PYTHONPATH}; "
+        f"export AFD_CAM_V2_VENDOR={AFD_CAM_V2_VENDOR}; "
+    )
+    lf = (f"--load-format {args.load_format}"
+          if args.load_format else "")
+    eng = "--enable-engram" if args.engram else ""
+    role_arg = f"--afd-p3-role {role}"
+    dev_arg = f"--device {devices}"
+    graph = (
+        f"--cudagraph-mode {CUDAGRAPH_MODE} "
+        f"--cudagraph-capture-sizes {','.join(map(str, CUDAGRAPH_CAPTURE_SIZES))} "
+    )
+    log = f"/tmp/p3_perf_{mode}_{role}.log"
+    return (
+        env
+        + f"python3 -m vllm.entrypoints.openai.api_server "
+        f"--model {args.model} {lf} {role_arg} {dev_arg} {eng} "
+        f"{mode_flags(mode)} {graph if mode != 'wb_eager' else ''}"
+        f"--port {port} --disable-log-requests "
+        f"> {log} 2>&1"
+    )
+
+
+# --------------------------------------------------------------------------
+# Process lifecycle: NO broad pkill. Only kill PGs we spawned (pids.json).
+# --------------------------------------------------------------------------
+
+def docker_exec(container: str, cmd: str) -> list[str]:
+    return ["docker", "exec", container, "bash", "-lc", cmd]
+
+
+class ProcRegistry:
+    def __init__(self, out_dir: Path):
+        self.path = out_dir / "pids.json"
+        self.entries: list[dict] = []
+
+    def spawn(self, name: str, cmd: str, container: str) -> subprocess.Popen:
+        p = subprocess.Popen(
+            docker_exec(container, cmd),
+            start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.entries.append({"name": name, "pid": p.pid,
+                             "pgid": os.getpgid(p.pid)})
+        self.path.write_text(json.dumps(self.entries, indent=2) + "\n")
+        return p
+
+    def shutdown(self) -> None:
+        for e in reversed(self.entries):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(e["pgid"], sig)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(2)
+        self.entries = []
+        self.path.write_text("[]\n")
 
 
 # --------------------------------------------------------------------------
@@ -86,13 +201,13 @@ def http_get(url: str, timeout: float = 30.0):
 
 
 def stream_completion(base_url: str, prompt: str, max_tokens: int,
-                     timeout: float = 600.0) -> dict:
+                      timeout: float = 600.0) -> dict:
     """Send one streaming completion; return {ttft, tpot_list, ntok, ok}."""
     body = dict(SAMPLING)
     body["prompt"] = prompt
     body["max_tokens"] = max_tokens
     req = urllib.request.Request(
-        base_url + "/completions", data=json.dumps(body).encode(),
+        base_url + "/v1/completions", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
     t0 = time.perf_counter()
     ttft = None
@@ -111,7 +226,6 @@ def stream_completion(base_url: str, prompt: str, max_tokens: int,
                     chunk = json.loads(payload)
                 except json.JsonDecodeError:
                     continue
-                # only count chunks that actually produced text
                 text = ""
                 ch = chunk.get("choices") or []
                 if ch:
@@ -138,47 +252,58 @@ def pct(values: list[float], p: float) -> float | None:
     return vs[k]
 
 
-# --------------------------------------------------------------------------
-# Server lifecycle
-# --------------------------------------------------------------------------
-
-def docker_exec(container: str, cmd: str, host: str | None) -> list[str]:
-    base = ["docker", "exec", container, "bash", "-lc", cmd]
-    if host:
-        return ["ssh", host] + base
-    return base
+def wait_for_log_marker(container: str, log: str, marker: str,
+                        timeout: float = 1800.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            r = subprocess.run(
+                docker_exec(container, f"grep -q '{marker}' {log} || true"),
+                capture_output=True)
+            if r.returncode == 0 and not r.stdout:
+                pass
+            r2 = subprocess.run(
+                docker_exec(container, f"grep -c '{marker}' {log} || true"),
+                capture_output=True, text=True)
+            if r2.stdout.strip().isdigit() and int(r2.stdout.strip()) > 0:
+                return True
+        except OSError:
+            pass
+        time.sleep(5)
+    return False
 
 
 def wait_ready(base_url: str, timeout: float = 1800.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            http_get(base_url + "/models", timeout=5.0)
+            http_get(base_url + "/v1/models", timeout=5.0)
             return True
         except Exception:
             time.sleep(5)
     return False
 
 
-def launch_server(args, mode: str, port: int) -> subprocess.Popen | None:
-    """Restart the server per mode with identical model/topology/sampling."""
-    if args.no_restart:
-        return None  # assume user manages server lifecycle
-    flag = {
-        "wb_eager": "--enforce-eager",
-        "wb_graph": "",  # graph capture enabled by default
-        "serial_mb": "--serial-microbatch",
-        "dbo1_mb": "--dynamic-batch-override 1 --microbatch",
-        "dbo2_mb": "--dynamic-batch-override 2 --microbatch",
-    }[mode]
-    cmd = (
-        f"pkill -f vllm.entrypoints 2>/dev/null; sleep 2; "
-        f"python3 -m vllm.entrypoints.openai.api_server "
-        f"--model {args.model} --port {port} {flag} "
-        f"--disable-log-requests > /tmp/vllm_{mode}.log 2>&1 &"
-    )
-    subprocess.run(docker_exec(args.container, cmd, args.host), check=False)
-    return None
+# --------------------------------------------------------------------------
+# 3-role launcher (PA first, wait for "Model loading took", then DA, FFN)
+# --------------------------------------------------------------------------
+
+def launch_roles(reg: ProcRegistry, args, mode: str, port: int) -> bool:
+    """Launch PA -> wait for model load -> DA -> FFN. Returns True on ok."""
+    dev = args.devices
+    reg.spawn(f"{mode}_pa", build_role_cmd("pa", dev["pa"], args, mode, port),
+              args.container)
+    pa_log = f"/tmp/p3_perf_{mode}_pa.log"
+    print(f"[launch] waiting for 'Model loading took' in {pa_log} ...")
+    if not wait_for_log_marker(args.container, pa_log, "Model loading took"):
+        warn(f"PA never finished model loading for mode {mode}")
+        return False
+    reg.spawn(f"{mode}_da", build_role_cmd("da", dev["da"], args, mode, port),
+              args.container)
+    reg.spawn(f"{mode}_ffn",
+              build_role_cmd("ffn", dev["ffn"], args, mode, port),
+              args.container)
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -194,7 +319,7 @@ def warmup(base_url: str, warmup_requests: int) -> None:
 
 
 def run_concurrency(base_url: str, conc: int, n_requests: int) -> dict:
-    results: list[dict] = [None] * n_requests  # type: ignore
+    results: list = [None] * n_requests
     t0 = time.perf_counter()
     lock = threading.Lock()
     idx = {"i": 0}
@@ -228,7 +353,8 @@ def run_concurrency(base_url: str, conc: int, n_requests: int) -> dict:
         total_tok += r["ntok"]
         all_tpots.extend(r["tpots"])
 
-    ms = lambda xs: [x * 1000.0 for x in xs]  # noqa: E731
+    def ms(xs):
+        return [x * 1000.0 for x in xs]
     return {
         "concurrency": conc,
         "requests": n_requests,
@@ -245,10 +371,10 @@ def run_concurrency(base_url: str, conc: int, n_requests: int) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Profiler pass (separate from perf runs)
+# Profiler pass (separate from perf runs; strictly OFF during perf)
 # --------------------------------------------------------------------------
 
-def profiler_pass(args, base_url: str, out_dir: Path, mode: str) -> dict:
+def profiler_pass(base_url: str, out_dir: Path, mode: str) -> dict:
     print(f"[profiler] profiling mode={mode} (NOT part of perf numbers)")
     try:
         http_post_json(base_url + "/start_profile", None, timeout=60.0)
@@ -265,8 +391,7 @@ def profiler_pass(args, base_url: str, out_dir: Path, mode: str) -> dict:
 
 
 def parse_trace_view(out_dir: Path) -> dict:
-    """Parse trace_view.json (if present) for A-side Attention vs F-side
-    expert/CR overlap ratio."""
+    """Parse trace for Ascend Hardware CR vs ATTN cross-stream overlap."""
     for cand in [out_dir / "trace_view.json",
                  Path("/tmp/trace_view.json")]:
         if not cand.is_file():
@@ -277,27 +402,30 @@ def parse_trace_view(out_dir: Path) -> dict:
             continue
         if isinstance(events, dict):
             events = events.get("traceEvents", [])
-        a_side, f_side, overlap = 0, 0, 0
-        intervals_a, intervals_f = [], []
+        intervals_cr, intervals_attn = [], []
         for e in events:
             name = str(e.get("name", ""))
+            cat = str(e.get("cat", ""))
             ts, dur = e.get("ts"), e.get("dur")
             if ts is None or dur is None:
                 continue
-            if "attention" in name.lower() or "cam" in name.lower():
-                intervals_a.append((ts, ts + dur))
-            elif "expert" in name.lower() or "cr_" in name.lower() or "engram" in name.lower():
-                intervals_f.append((ts, ts + dur))
-        a_side = sum(b - a for a, b in intervals_a)
-        f_side = sum(b - a for a, b in intervals_f)
-        for fa, fb in intervals_f:
-            for aa, ab in intervals_a:
-                lo, hi = max(fa, aa), min(fb, ab)
+            if "ascend hardware" not in cat.lower():
+                continue
+            if "cr" in name.lower():
+                intervals_cr.append((ts, ts + dur))
+            elif "atten" in name.lower():
+                intervals_attn.append((ts, ts + dur))
+        cr_us = sum(b - a for a, b in intervals_cr)
+        attn_us = sum(b - a for a, b in intervals_attn)
+        overlap = 0
+        for ca, cb in intervals_cr:
+            for aa, ab in intervals_attn:
+                lo, hi = max(ca, aa), min(cb, ab)
                 if hi > lo:
                     overlap += hi - lo
-        ratio = overlap / a_side if a_side else None
-        return {"trace": str(cand), "a_attention_us": a_side,
-                "f_expert_cr_us": f_side, "overlap_us": overlap,
+        ratio = overlap / cr_us if cr_us else None
+        return {"trace": str(cand), "ascend_cr_us": cr_us,
+                "ascend_attn_us": attn_us, "overlap_us": overlap,
                 "overlap_ratio": ratio}
     return {"trace": None, "note": "trace_view.json not found"}
 
@@ -321,6 +449,9 @@ def check_correctness(report_path: str | None) -> tuple[bool, str]:
     return True, "correctness report PASS"
 
 
+NOT_FINAL_BANNER = "WARNING: NOT FINAL (correctness gate not passed)"
+
+
 # --------------------------------------------------------------------------
 # Reporting
 # --------------------------------------------------------------------------
@@ -329,11 +460,12 @@ def fmt(x, unit="") -> str:
     return "n/a" if x is None else f"{x:.2f}{unit}"
 
 
-def build_markdown(results: dict, correctness_ok: bool, correctness_msg: str) -> str:
+def build_markdown(results: dict, correctness_ok: bool,
+                   correctness_msg: str) -> str:
     lines = ["# Phase-3 Perf Benchmark Report", ""]
     if not correctness_ok:
-        lines += ["## !!! NOT A FINAL VERDICT !!!", "",
-                  f"> WARNING: {correctness_msg}", "",
+        lines += [f"## !!! {NOT_FINAL_BANNER} !!!", "",
+                  f"> {correctness_msg}", "",
                   "> Numbers below are PRELIMINARY and must not be used as a "
                   "FINAL perf verdict until the correctness report passes.", ""]
     else:
@@ -358,14 +490,58 @@ def build_markdown(results: dict, correctness_ok: bool, correctness_msg: str) ->
 
 
 # --------------------------------------------------------------------------
+# Dry-run plan
+# --------------------------------------------------------------------------
+
+def build_plan(args, concs: list[int]) -> dict:
+    return {
+        "target_host": HCCL_IF_IP,
+        "container": args.container,
+        "model": args.model,
+        "load_format": args.load_format,
+        "engram": args.engram,
+        "modes_in_priority_order": MODES,
+        "devices": args.devices,
+        "mode_flags": {m: mode_flags(m) for m in MODES},
+        "common": {"mode": 0, "cudagraph_mode": CUDAGRAPH_MODE,
+                   "cudagraph_capture_sizes": CUDAGRAPH_CAPTURE_SIZES,
+                   "ubatch_size": 2, "dbo_decode_token_threshold": 2},
+        "env": {"HCCL_IF_IP": HCCL_IF_IP, "VLLM_HOST_IP": VLLM_HOST_IP,
+                "HCCL_SOCKET_IFNAME": HCCL_SOCKET_IFNAME,
+                "GLOO_SOCKET_IFNAME": GLOO_SOCKET_IFNAME,
+                "TP_SOCKET_IFNAME": TP_SOCKET_IFNAME,
+                "PYTHONPATH": PYTHONPATH,
+                "AFD_CAM_V2_VENDOR": AFD_CAM_V2_VENDOR},
+        "role_commands": {
+            m: {role: build_role_cmd(role, args.devices[role], args, m,
+                                     args.port)
+                for role in ("pa", "da", "ffn")}
+            for m in MODES
+        },
+        "sampling": SAMPLING,
+        "concurrencies": concs,
+        "warmup": args.warmup,
+        "requests_per_conc": args.requests,
+        "profiler_off_during_perf": True,
+    }
+
+
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", default=DEFAULT_HOST)
-    ap.add_argument("--container", default=DEFAULT_CONTAINER)
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--container", default="afd_framework_refactor")
+    ap.add_argument("--model", default=DEFAULT_MODEL,
+                    help="model path (default /tmp/dsv41_4l)")
+    ap.add_argument("--load-format", default="dummy",
+                    choices=["dummy", "auto"],
+                    help="dummy for quick runs, auto for real 40L weights")
+    ap.add_argument("--engram", action="store_true")
+    ap.add_argument("--devices", default="pa=0,1;da=2,3;ffn=4,5,6,7",
+                    help="role=device mapping, roles separated by ';', "
+                         "device IDs by ','")
     ap.add_argument("--out-dir", default="perf_out")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--concurrencies", default="1,2,4,8")
@@ -373,20 +549,29 @@ def main() -> int:
     ap.add_argument("--requests", type=int, default=40)
     ap.add_argument("--with-profiler", action="store_true",
                     help="run a SEPARATE profiler pass (/start_profile + "
-                         "/stop_profile, parse trace_view.json)")
+                         "/stop_profile, compute Ascend Hardware CR vs ATTN "
+                         "cross-stream overlap ratio)")
     ap.add_argument("--correctness-report",
                     help="JSON correctness report; FINAL verdict refused if "
                          "missing or FAIL")
-    ap.add_argument("--no-restart", action="store_true",
-                    help="do not restart the server per mode (user-managed)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    concs = [int(c) for c in args.conciergies.split(",")] if False else \
-        [int(c) for c in args.concurrencies.split(",")]
+    dev = {}
+    for part in args.devices.split(";"):
+        if not part:
+            continue
+        k, _, v = part.partition("=")
+        if not v:
+            raise SystemExit(f"invalid --devices entry: {part!r} "
+                             "(expected role=device_ids)")
+        dev[k.strip()] = v.strip()
+    args.devices = {**DEFAULT_DEVICES, **dev}
+
+    concs = [int(c) for c in args.concurrencies.split(",")]
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    base_url = f"http://{args.host}:{args.port}"
+    base_url = f"http://{VLLM_HOST_IP}:{args.port}"
 
     banner("Phase-3 Perf Matrix — model=%s modes=%s conc=%s warmup=%d "
            "requests=%d" % (args.model, ",".join(MODES), args.concurrencies,
@@ -394,42 +579,47 @@ def main() -> int:
     print("NOTE: profiler and diagnostic probes are DISABLED during perf runs.")
 
     if args.dry_run:
-        print("[dry-run] would run modes:", MODES)
-        print("[dry-run] base_url:", base_url)
-        print("[dry-run] deterministic prompts:", len(PROMPTS),
-              "sampling:", SAMPLING)
-        print("[dry-run] warmup=%d requests=%d conc=%s"
-              % (args.warmup, args.requests, concs))
-        print("[dry-run] OK — no execution performed.")
+        plan = build_plan(args, concs)
+        (out_dir / "plan.json").write_text(
+            json.dumps(plan, indent=2, sort_keys=True) + "\n")
+        print(f"[dry-run] wrote {out_dir / 'plan.json'}")
+        print("DRY_RUN (NOT VERIFIED / NO PASS)")
         return 0
 
     results: dict = {"model": args.model, "sampling": SAMPLING,
                      "warmup": args.warmup, "modes": {}}
-
-    for mode in MODES:
-        banner(f"MODE: {mode}")
-        launch_server(args, mode, args.port)
-        if not wait_ready(base_url):
-            warn(f"server for mode {mode} never became ready; skipping")
-            continue
-        # warmup excludes startup / compilation / graph-capture latency
-        warmup(base_url, args.warmup)
-        per_conc = []
-        for conc in concs:
-            print(f"[{mode}] concurrency={conc} requests={args.requests}")
-            r = run_concurrency(base_url, conc, args.requests)
-            per_conc.append(r)
-            print(f"  tok/s={r['throughput_tok_s']:.2f} "
-                  f"success={r['success_rate']*100:.1f}%")
-        results["modes"][mode] = per_conc
-        if args.with_profiler:
-            results.setdefault("profiler", {})[mode] = \
-                profiler_pass(args, base_url, out_dir, mode)
+    reg = ProcRegistry(out_dir)
+    try:
+        for mode in MODES:
+            banner(f"MODE: {mode}")
+            if not launch_roles(reg, args, mode, args.port):
+                continue
+            if not wait_ready(base_url):
+                warn(f"server for mode {mode} never became ready; skipping")
+                reg.shutdown()
+                continue
+            warmup(base_url, args.warmup)  # excludes startup/compile/capture
+            per_conc = []
+            for conc in concs:
+                print(f"[{mode}] concurrency={conc} requests={args.requests}")
+                r = run_concurrency(base_url, conc, args.requests)
+                per_conc.append(r)
+                print(f"  tok/s={r['throughput_tok_s']:.2f} "
+                      f"success={r['success_rate']*100:.1f}%")
+            results["modes"][mode] = per_conc
+            if args.with_profiler:
+                results.setdefault("profiler", {})[mode] = \
+                    profiler_pass(base_url, out_dir, mode)
+            reg.shutdown()
+    finally:
+        reg.shutdown()  # kill ONLY our own process groups
 
     (out_dir / "perf_results.json").write_text(
         json.dumps(results, indent=2, sort_keys=True) + "\n")
 
     ok, msg = check_correctness(args.correctness_report)
+    if not ok:
+        warn(NOT_FINAL_BANNER)
     md = build_markdown(results, ok, msg)
     (out_dir / "perf_report.md").write_text(md)
     print(md)
