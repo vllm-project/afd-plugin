@@ -211,7 +211,24 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 )
                 restore.append(stage.pcp_manager._hidden_restore_idx)
             else:
-                tables = tuple(t[part.request_slice].clone() for t in block_tables)
+                persistent = self._stage_block_tables[i]
+                if persistent is None or len(persistent) != len(block_tables):
+                    persistent = tuple(
+                        torch.empty(
+                            (max(self.model_state.max_num_reqs, src[part.request_slice].shape[0]), *src.shape[1:]),
+                            dtype=src.dtype,
+                            device=src.device,
+                        )
+                        for src in block_tables
+                    )
+                    self._stage_block_tables[i] = persistent
+                tables = []
+                for dst, src in zip(persistent, block_tables, strict=True):
+                    sliced = src[part.request_slice]
+                    view = dst[: sliced.shape[0]]
+                    view.copy_(sliced)
+                    tables.append(view)
+                tables = tuple(tables)
                 if pcp is None:
                     slots = slot_mappings[:, part.token_slice]
                 else:
@@ -235,7 +252,13 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 for entry in meta.values():
                     if entry.cos is not None and entry.num_prefills == 0:
                         if rope is None:
-                            rope = get_cos_and_sin_dsa(batch.positions, use_cache=False)
+                            cos_proxy, _sin_proxy = get_cos_and_sin_dsa(
+                                batch.positions, use_cache=False
+                            )
+                            rope = cos_proxy.copy_to_buffers(
+                                self._stage_rope_buffers[i],
+                                self.model_state.max_num_tokens,
+                            )
                         entry.cos, entry.sin = rope
             width = batch.num_tokens_after_padding
             packed.append(
@@ -325,10 +348,6 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
     # context creation, stream handoff, input slicing and output merge per step.
     def _begin_ubatch_execution(self, model, model_inputs, ubatch_state, for_capture):
         # ### PATCH START: only the V4.1 eager runner reuses its stage threads.
-        if for_capture:
-            return super()._begin_ubatch_execution(
-                model, model_inputs, ubatch_state, for_capture
-            )
         if not self._uses_dbo:
             used = False
 
@@ -351,6 +370,10 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
 
             self._pending_finish = finish
             return finish
+        if for_capture:
+            return super()._begin_ubatch_execution(
+                model, model_inputs, ubatch_state, for_capture
+            )
         slices = ubatch_state.slices
         contexts = ubatch_utils.make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,
