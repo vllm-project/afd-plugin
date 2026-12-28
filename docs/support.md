@@ -74,7 +74,8 @@ The async-DP launch and engine shutdown patches changed after those commits.
 The plugin code of `584cd9a8`, which has that change, ran the unit suite and
 these DeepSeek-V2-Lite cases again: P2P 2A1F eager and graph + DBO, P2P 2A2F TP2
 graph + DBO, and DeepEP M2N `afdep` 2A2F graph on the FFN Worker and the FFN
-service.
+service. All four Gemma 4 cases below ran on `9310922e`
+([PR #751](https://github.com/vllm-project/afd-plugin/pull/751)).
 
 | Model | Connector | Layout and modes |
 | --- | --- | --- |
@@ -90,7 +91,7 @@ service.
 | Qwen3.6-35B-A3B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph TP2; FFN Worker and FFN service |
 | DeepSeek-V4-Flash | P2P | 2A2F eager, graph, each with and without DBO |
 | DeepSeek-V4-Flash | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
-| Gemma 4 26B-A4B | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
+| Gemma 4 26B-A4B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO, graph + MTP on the FFN service |
 
 These cases used 7 to 128 GSM8K questions and show that the path works, not its
 accuracy. Accuracy was measured separately:
