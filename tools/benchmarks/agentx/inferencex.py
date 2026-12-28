@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -35,7 +36,13 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from summarize import AGENTX_EXPORT, incomplete_reasons, read_env
+from summarize import (
+    AGENTX_EXPORT,
+    SCORE_DIR,
+    VALIDATION_FILE,
+    incomplete_reasons,
+    read_env,
+)
 
 INFERENCEX_COMMIT = "a7d5629ba49b5cf54ba25c3c1b8c49046ebeea09"
 SOURCE_URL = "https://codeload.github.com/SemiAnalysisAI/InferenceX/tar.gz/"
@@ -47,7 +54,6 @@ FAILED_REQUEST_THRESHOLD = "0.10"
 # The only AgentX exports the scorer and validator read.
 SCORER_INPUTS = ("profile_export.jsonl", AGENTX_EXPORT)
 RESULT_FILE = "result.json"
-VALIDATION_FILE = "validation.json"
 # The scorer looks up the replayed traces in the HF cache.
 INHERITED_ENV = ("PATH", "HOME", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
 
@@ -129,23 +135,25 @@ def check(source: Path) -> None:
         )
 
 
-def whole(settings: dict[str, str], key: str, default: int) -> int:
+def whole(settings: dict[str, str], key: str, default: int, minimum: int = 0) -> int:
     value = settings.get(key) or str(default)
-    if not value.isdecimal():
-        raise CellError(f"{key} must be a whole number, got {value!r}")
+    if not value.isdecimal() or int(value) < minimum:
+        raise CellError(
+            f"{key} must be a whole number of at least {minimum}, got {value!r}"
+        )
     return int(value)
 
 
 def pool_env(settings: dict[str, str], role: str) -> dict[str, str]:
     """One pool as the scorer reads it. TP defaults to 1 and EP to the instance's
     GPUs, the DPn/EPn shape of the shipped configs."""
-    instances = whole(settings, f"{role}_INSTANCES", 1)
-    total = whole(settings, f"{role}_GPUS", 0)
-    if instances < 1 or total % instances:
+    instances = whole(settings, f"{role}_INSTANCES", 1, minimum=1)
+    total = whole(settings, f"{role}_GPUS", 0, minimum=1)
+    if total % instances:
         raise CellError(f"{role}_GPUS={total} is not {instances} equal instances")
     per_instance = total // instances
-    tp = whole(settings, f"{role}_TP", 1)
-    ep = whole(settings, f"{role}_EP", per_instance)
+    tp = whole(settings, f"{role}_TP", 1, minimum=1)
+    ep = whole(settings, f"{role}_EP", per_instance, minimum=1)
     return {
         f"{role}_NUM_WORKERS": str(instances),
         f"{role}_GPUS_PER_WORKER": str(per_instance),
@@ -193,6 +201,14 @@ def scorer_env(settings: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def charted_itl(latency: dict[str, Any]) -> Any:
+    """The P90 inter-token latency whose inverse the dashboard plots: over the full
+    response when the export has it, else (older exports) AgentX's ITL."""
+    full_response = latency.get("full_response_itl") or {}
+    measured = any(key != "std" for key in full_response)
+    return (full_response if measured else latency.get("itl") or {}).get("p90")
+
+
 def rejections(result: dict[str, Any], export: dict[str, Any]) -> list[str]:
     """What InferenceX's validator does not check: AgentX's own verdict, and that
     the per-request records and the aggregate describe the same requests."""
@@ -206,18 +222,24 @@ def rejections(result: dict[str, Any], export: dict[str, Any]) -> list[str]:
     if scored != counted:
         reasons.append(f"{scored} requests scored, AgentX counted {counted}")
     metrics = result.get("request_metrics", {})
-    if not metrics.get("latency", {}).get("intvty", {}).get("p90"):
+    itl = charted_itl(metrics.get("latency", {}))
+    if not isinstance(itl, int | float) or not math.isfinite(itl) or itl <= 0:
         reasons.append("no P90 interactivity")
     if not metrics.get("throughput", {}).get("per_gpu", {}).get("total_tput_tps"):
         reasons.append("no token throughput per GPU")
     return reasons
 
 
+def clear(cell: Path) -> None:
+    """Drop the cell's previous score, so that none outlives a failed re-score."""
+    for name in (RESULT_FILE, VALIDATION_FILE):
+        (cell / SCORE_DIR / name).unlink(missing_ok=True)
+
+
 def score(cell: Path, source: Path) -> bool:
     """Score and validate one cell; whether InferenceX accepts it."""
-    out = cell / "inferencex"
-    for name in (RESULT_FILE, VALIDATION_FILE):  # no stale verdict if this fails
-        (out / name).unlink(missing_ok=True)
+    out = cell / SCORE_DIR
+    clear(cell)
     settings = read_env(cell / "run.env")
     env = scorer_env(settings)
     env |= {key: os.environ[key] for key in INHERITED_ENV if key in os.environ}
@@ -273,6 +295,7 @@ def score(cell: Path, source: Path) -> bool:
                 "rejected": rejected,
                 "failed_request_threshold": float(FAILED_REQUEST_THRESHOLD),
                 "inferencex_commit": INFERENCEX_COMMIT,
+                "settings": settings,
             },
             indent=2,
         )
@@ -292,15 +315,20 @@ def preview(cells: list[Path], out: Path, run_id: int, label: str) -> Path:
     started = []
     curve: dict[str, str] = {}
     for cell in cells:
-        result = cell / "inferencex" / RESULT_FILE
+        result = cell / SCORE_DIR / RESULT_FILE
         if not result.is_file():
             raise CellError(f"{cell} is not scored; run `inferencex.py score` first")
-        validation = json.loads((cell / "inferencex" / VALIDATION_FILE).read_text())
+        validation = json.loads((cell / SCORE_DIR / VALIDATION_FILE).read_text())
         if not validation["valid"]:
             reasons = [*validation["rejected"], validation["message"]]
             raise CellError(f"{cell} is not a valid point: {'; '.join(reasons)}")
-        rows.append(json.loads(result.read_text()))
         settings = read_env(cell / "run.env")
+        if validation.get("settings") != settings:
+            raise CellError(
+                f"{cell}/run.env is not what was scored;"
+                " run `inferencex.py score` again"
+            )
+        rows.append(json.loads(result.read_text()))
         started.append(settings["STARTED"])
         point = {key: settings.get(key, "") for key in CURVE_SETTINGS}
         point["INFERENCEX_COMMIT"] = validation["inferencex_commit"]
@@ -358,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
             check(args.source)
             scorer_env(read_env(args.cell / "run.env"))
         elif args.command == "score":
+            for cell in args.cells:
+                clear(cell)
             check(args.source)
             valid = [score(cell, args.source) for cell in args.cells]
             return 0 if all(valid) else 1

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,10 +39,10 @@ SETTINGS = {
     "STARTED": "2026-01-01T00:00:00Z",
 }
 
-RESULT = {
+RESULT: dict[str, Any] = {
     "num_requests_successful": 100,
     "request_metrics": {
-        "latency": {"intvty": {"p90": 50.0}},
+        "latency": {"itl": {"p90": 0.02}},
         "throughput": {"per_gpu": {"total_tput_tps": 3000.0}},
     },
 }
@@ -85,6 +86,13 @@ def test_scorer_env_describes_the_deployment():
         ("PREFILL_INSTANCES", "3"),
         ("PREFILL_GPUS", ""),
         ("DECODE_TP", "x"),
+        ("DECODE_TP", "0"),
+        ("DECODE_EP", "0"),
+        ("DECODE_GPUS", "0"),
+        ("DECODE_INSTANCES", "0"),
+        ("PREFILL_GPUS", "0"),
+        ("PREFILL_TP", "0"),
+        ("PREFILL_EP", "0"),
         ("DECODE_EP", ""),
         ("SPEC_DECODING", ""),
         ("SERVER_IMAGE", ""),
@@ -116,6 +124,36 @@ def test_a_result_without_the_charted_metrics_is_rejected():
     assert len(inferencex.rejections(RESULT | {"request_metrics": {}}, export)) == 2
 
 
+@pytest.mark.parametrize(
+    ("latency", "charted"),
+    [
+        ({"full_response_itl": {"p90": 0.02}, "itl": {"p90": 0.0}}, True),
+        ({"full_response_itl": {"p90": 0.0}, "itl": {"p90": 0.02}}, False),
+        ({"full_response_itl": {}, "itl": {"p90": 0.02}}, True),
+        ({"itl": {"p90": float("nan")}}, False),
+        ({"intvty": {"p90": 50.0}}, False),
+    ],
+)
+def test_p90_is_the_one_the_dashboard_plots(latency: dict, charted: bool):
+    metrics = {**RESULT["request_metrics"], "latency": latency}
+    reasons = inferencex.rejections(
+        RESULT | {"request_metrics": metrics}, {"request_count": {"avg": 100.0}}
+    )
+    assert reasons == ([] if charted else ["no P90 interactivity"])
+
+
+def test_zero_decode_gpus_fail_the_check_before_the_replay(tmp_path: Path, capsys):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / inferencex.COMMIT_FILE).write_text(inferencex.INFERENCEX_COMMIT)
+    aggregated = {"DEPLOYMENT": "agg", "PREFILL_GPUS": "0", "PREFILL_INSTANCES": ""}
+    good = write_cell(tmp_path / "good", None, **aggregated)
+    zero = write_cell(tmp_path / "zero", None, **aggregated, DECODE_GPUS="0")
+    assert inferencex.main(["check", "--source", str(source), str(good)]) == 0
+    assert inferencex.main(["check", "--source", str(source), str(zero)]) == 1
+    assert "DECODE_GPUS" in capsys.readouterr().err
+
+
 def test_aggregated_serving_is_explicit(tmp_path: Path):
     settings = {"DEPLOYMENT": "agg", "PREFILL_GPUS": "0", "PREFILL_INSTANCES": ""}
     assert inferencex.scorer_env(SETTINGS | settings)["DISAGG"] == "false"
@@ -134,6 +172,50 @@ def test_failed_rescore_leaves_no_result(scorer, tmp_path: Path):
         inferencex.score(cell, tmp_path)
     with pytest.raises(inferencex.CellError, match="not scored"):
         inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_failed_source_check_leaves_no_verdict(scorer, tmp_path: Path):
+    cells = [write_cell(tmp_path / name) for name in ("a", "b")]
+    for cell in cells:
+        assert inferencex.score(cell, tmp_path)
+    missing = str(tmp_path / "missing")
+    assert inferencex.main(["score", "--source", missing, *map(str, cells)]) == 1
+    for cell in cells:
+        with pytest.raises(inferencex.CellError, match="not scored"):
+            inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_changed_settings_need_a_new_score(scorer, tmp_path: Path):
+    cell = write_cell(tmp_path / "cell")
+    assert inferencex.score(cell, tmp_path)
+    with (cell / "run.env").open("a") as run_env:
+        run_env.write("DECODE_GPUS=4\n")
+    with pytest.raises(inferencex.CellError, match="not what was scored"):
+        inferencex.preview([cell], tmp_path, 1, "label")
+    assert inferencex.score(cell, tmp_path)
+    inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_table_shows_the_current_verdict(scorer, tmp_path: Path):
+    def status(cell: Path) -> str:
+        return summarize.table([cell]).splitlines()[2].split(" | ")[1]
+
+    cell = write_cell(tmp_path / "cell")
+    assert summarize.main([str(cell)]) == 0  # cached before scoring, as in a run
+    assert status(cell) == "unscored"
+    assert inferencex.score(cell, tmp_path)
+    assert status(cell) == "ok"
+    export = cell / "agentx" / inferencex.AGENTX_EXPORT
+    export.write_text(json.dumps({"request_count": {"avg": 500.0}}))
+    assert not inferencex.score(cell, tmp_path)
+    assert status(cell) == "rejected (100 requests scored, AgentX counted 500.0)"
+    export.unlink()
+    with pytest.raises(inferencex.CellError, match="missing"):
+        inferencex.score(cell, tmp_path)
+    assert status(cell) == "unscored"
+    stopped = write_cell(tmp_path / "stopped", AGENTX_EXIT="1")
+    assert not inferencex.score(stopped, tmp_path)
+    assert status(stopped) == "incomplete (agentx exit 1)"
 
 
 def test_preview_takes_one_curve(scorer, tmp_path: Path):

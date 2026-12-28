@@ -183,13 +183,17 @@ Results, under `RESULT_DIR/RUN_ID/`:
 | `agentx.log` | client log |
 | `summary.json`, `summary.md` | the cell's numbers |
 | `inferencex/result.json` | InferenceX's aggregate for the point, with P90 interactivity and total tok/s per GPU |
-| `inferencex/validation.json` | the verdict, its reasons and the commit of InferenceX's code |
+| `inferencex/validation.json` | the verdict, its reasons, the settings scored and the commit of InferenceX's code |
 
 Across cells:
 
 ```bash
 python3 tools/benchmarks/agentx/summarize.py --table /artifacts/agentx/gb200-* --out comparison.md
 ```
+
+The `Status` column reads the cell's current verdict: `ok` for a complete cell that
+was scored and accepted, `rejected` with the reason, `unscored` when there is no
+verdict (never scored, or the last scoring failed), or `incomplete`.
 
 ## Metrics
 

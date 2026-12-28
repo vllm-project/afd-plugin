@@ -16,7 +16,8 @@ latency can be read side by side.
 
 A cell whose run failed, was cancelled, or never finished keeps its row and
 every number it did collect; it is marked incomplete in ``summary.md`` and in
-the table's status column.
+the table's status column. That column also shows the current InferenceX verdict:
+a complete cell is ``ok`` only when ``inferencex.py score`` accepted it.
 
 Standard library only, so it runs in any Python 3.9+.
 """
@@ -34,6 +35,9 @@ from typing import Any
 
 AGENTX_EXPORT = "profile_export_aiperf.json"
 SERVER_EXPORT = "server_metrics_export.json"
+# Written by inferencex.py, after the summary.
+SCORE_DIR = "inferencex"
+VALIDATION_FILE = "validation.json"
 # AgentX metric tag -> (summary key prefix, statistics to keep)
 AGENTX_METRICS = {
     "output_token_throughput": ("output_tok_s", ("avg",)),
@@ -324,21 +328,29 @@ TABLE_COLUMNS = [
 ]
 
 
-def status_text(summary: dict[str, Any]) -> str:
-    """`ok`, or what keeps the row from being a complete measurement."""
+def status_text(summary: dict[str, Any], validation: dict[str, Any] | None) -> str:
+    """`ok`, or what keeps the row from being a complete, valid measurement."""
     reasons = summary.get("incomplete")
     if reasons is None:
         # A summary.json written before the field existed: derive it again.
         reasons = incomplete_reasons(summary["settings"], summary)
-    return f"incomplete ({', '.join(reasons)})" if reasons else "ok"
+    if reasons:
+        return f"incomplete ({', '.join(reasons)})"
+    if validation is None:
+        return "unscored"
+    if not validation["valid"]:
+        why = "; ".join(validation["rejected"]) or validation["message"]
+        # The validator's message is free text; keep it inside one table cell.
+        return f"rejected ({' '.join(why.split())})".replace("|", "\\|")
+    return "ok"
 
 
-def table_row(summary: dict[str, Any]) -> list[str]:
+def table_row(summary: dict[str, Any], validation: dict[str, Any] | None) -> list[str]:
     env, m = summary["settings"], summary["metrics"]
     per_decode, per_total = "output_tok_s_per_decode_gpu", "output_tok_s_per_total_gpu"
     return [
         summary["run_id"],
-        status_text(summary),
+        status_text(summary, validation),
         env.get("DEPLOYMENT", "?"),
         env.get("CONCURRENCY", "?"),
         env.get("MAX_CONTEXT_LENGTH", "?") or "uncapped",
@@ -354,18 +366,15 @@ def table_row(summary: dict[str, Any]) -> list[str]:
 
 
 def table(cells: list[Path]) -> str:
-    summaries = []
-    for cell in cells:
-        path = cell / "summary.json"
-        summaries.append(
-            json.loads(path.read_text()) if path.is_file() else summarize(cell)
-        )
     lines = [
         "| " + " | ".join(TABLE_COLUMNS) + " |",
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
-    for s in summaries:
-        lines.append("| " + " | ".join(table_row(s)) + " |")
+    for cell in cells:
+        summary = read_json(cell / "summary.json") or summarize(cell)
+        # Scoring runs after the summary is written, and can be repeated.
+        validation = read_json(cell / SCORE_DIR / VALIDATION_FILE)
+        lines.append("| " + " | ".join(table_row(summary, validation)) + " |")
     return "\n".join(lines) + "\n"
 
 
