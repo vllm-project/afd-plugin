@@ -61,10 +61,11 @@ Validation on the current CUDA target, `vLLM 0.36.0`, on H100 80 GB (see
 and FFN GPUs, one DP rank each. TP2 cases run Attention as DP1/TP2 and the FFN
 as DP2/TP1.
 
-The cases ran on the plugin code of AFD commit `ebbf1879`, except the four
-DeepSeek-V2-Lite `nccl` cases, which ran on `eca1e529`, as did the unit suite.
+The cases ran on the plugin code of AFD commit `ebbf1879`, except the six
+DeepSeek-V2-Lite `nccl` cases and DeepSeek-V4-Flash with DBO, which ran on
+`417fba62`, as did the unit suite.
 
-The async-DP launch and engine shutdown patches changed after those commits.
+The async-DP launch and engine shutdown patches changed after `ebbf1879`.
 The plugin code of `584cd9a8`, which has that change, ran the unit suite and
 the DeepSeek-V2-Lite `afdep` 2A2F graph case again, on the FFN Worker and the
 FFN service.
@@ -72,12 +73,12 @@ FFN service.
 | Model | Connector | Layout and modes |
 | --- | --- | --- |
 | DeepSeek-V2-Lite | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO, eager TP2, graph TP2; FFN Worker and FFN service |
-| DeepSeek-V2-Lite | DeepEP M2N, `nccl` | 2A2F eager, graph, graph + DBO, graph TP2 on the FFN service |
+| DeepSeek-V2-Lite | DeepEP M2N, `nccl` | 2A2F eager, eager + DBO, graph, graph + DBO, eager TP2, graph TP2 on the FFN service |
 | Qwen3-30B-A3B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO, eager TP2, graph TP2; FFN Worker and FFN service; FP8 experts on the service |
 | Qwen3-30B-A3B | DeepEP M2N, `afdep`, two nodes | 2A2F eager, graph, graph + DBO; FFN Worker and FFN service |
 | Qwen3-30B-A3B | DeepEP M2N, `nccl` | 2A2F eager, graph, graph + DBO on the FFN service |
 | Qwen3.6-35B-A3B | DeepEP M2N, `afdep` | 2A2F eager, graph, graph TP2; FFN Worker and FFN service |
-| DeepSeek-V4-Flash | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
+| DeepSeek-V4-Flash | DeepEP M2N, `afdep` | 2A2F eager, graph, graph + DBO on the FFN service; eager + DBO by hand, without an E2E case |
 | Gemma 4 26B-A4B | DeepEP M2N, `afdep` | 2A2F eager, graph on the FFN service |
 
 These cases used 7 to 128 GSM8K questions and show that the path works, not its
