@@ -28,13 +28,13 @@ validation_paths:
   - "tests/npu/afd_async_precision.py"
   - "tests/npu/afd_async_performance.py"
 upstream_refs:
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
 verified_platform_refs:
-  - "Ascend A3/910C routed-only CAM operator checks in tests/npu/README.md"
+  - "910C routed-only checks in tests/npu/README.md, unverified on the current source pair"
 related_issues:
   - "#369"
-last_reviewed: 2026-12-07
+last_reviewed: 2026-12-28
 ---
 
 # Routed-only CAM asynchronous operators
@@ -47,7 +47,10 @@ absent.
 
 `CAMAsyncAFDConnector` uses these four source-built operators and their compact
 metadata. The package includes the native sources, build registration,
-PyTorch bindings and standalone numerical tests.
+PyTorch bindings and standalone numerical tests. The
+[950DT results](../../support.md#ascend-950dt-results) cover separate
+CAMP2P and Async Mega operators. This 910C protocol still needs its own
+device checks on the [current source pair](../../installation.md#ascend-npu-installation).
 
 ## Operator identities and ownership
 

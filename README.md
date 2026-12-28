@@ -37,8 +37,10 @@ modifying the vLLM source tree.
 ## Support matrix
 
 See the [support matrix](docs/support.md) for models, connectors, tested
-configurations, and known accuracy/shutdown limits. See the
-[DeepSeek V4.1 Flash A5 recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) for an eight-NPU example.
+configurations, and known accuracy/shutdown limits. For Ascend, start with the
+[four-card 950DT E2E commands](tests/e2e/README.md#four-card-ascend-950dt).
+The [DeepSeek V4.1 Flash A5 recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
+is an eight-NPU deployment template.
 
 ## Documentation
 

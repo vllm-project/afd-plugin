@@ -74,8 +74,8 @@ class AscendFFNEnvironment(FFNEnvironmentBase[FFNConfig]):
         torch.npu.set_device(self._device)
         if get_ascend_device_type() != AscendDeviceType.A3:
             raise ValueError("layered GMM requires Ascend 910C/A3")
-        # Native NPUModelRunner v1 installs this packing policy at import time.
-        # This service does not import that runner; native W4A8 still needs NZ.
+        # The native NPU worker module enables NZ packing on import.
+        # This service loads W4A8 parameters without constructing a worker.
         torch.npu.config.allow_internal_format = True
         if not enable_custom_op():
             raise RuntimeError("native V4 W4A8 custom operators are unavailable")

@@ -51,7 +51,8 @@ pytest 会另起服务，先停止现有占卡实例。
 测性能时取得整个共享通信域的独占时段，使用 recipe 中的 reservation guard，
 核对角色卡号与 guard 一致。冻结数据集、保存 hash，使用同样的请求数、RPS、
 batch-token budget 和 context 做比较；外来进程或监测失败使测量无效。
-历史 4A4F 和 0.34 的 2A2F 结果只说明各自配置通过，不视为本次部署已验证。
+当前 [950DT 四卡记录](../../../docs/support.md#ascend-950dt-results)仅覆盖 2A2F TP1 功能验证。
+本次八卡部署需独立验证，早期 4A4F 和 0.34 的 2A2F 数据保留原有版本范围。
 
 结束时按用户要求保留或停止服务。停止只向本次 supervisor 发 TERM，等待它清理自己的
 进程组，再检查 `npu-smi`；有残留先核对其归属，不能使用全局 `pkill`。

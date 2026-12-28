@@ -104,8 +104,9 @@ implementations:
 
 Check these AFD-specific failure classes whenever applicable:
 
-- **ModelRunnerV2-only:** both roles require `VLLM_USE_V2_MODEL_RUNNER=1` (no V1
-  fallback); Attention runs MRV2 and FFN stays connector-driven.
+- **ModelRunnerV2-only:** Attention runs native MRV2 and FFN stays
+  connector-driven. The upstream selector was removed. Check that neither
+  role reads it or requires `VLLM_USE_V2_MODEL_RUNNER=1`.
 - **AFD-off transparency & patch contract:** non-AFD requests must preserve
   pinned upstream behavior unchanged. Every patch — under `afd_plugin/compat/**`
   and patched methods under `afd_plugin/v1/worker/**` — must follow

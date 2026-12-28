@@ -592,6 +592,26 @@ def test_npu_ffn_runner_shutdown_is_idempotent(monkeypatch):
     assert runner.model is None
 
 
+@pytest.mark.parametrize("async_cam", [False, True])
+def test_npu_ffn_worker_has_no_kv_transfers_or_cache_layers(async_cam):
+    worker = _new_ffn_worker()
+    from afd_plugin.v1.worker.npu.async_ffn_model_runner import AsyncNPUFFNModelRunner
+    from afd_plugin.v1.worker.npu.ffn_model_runner import AFDNPUFFNModelRunner
+
+    runner = AsyncNPUFFNModelRunner if async_cam else AFDNPUFFNModelRunner
+    config = _vllm_config(
+        role="ffn",
+        connector="CAMAsyncAFDConnector" if async_cam else "CAMP2pAFDConnector",
+    )
+    config.model_config.hf_config.num_hidden_layers = 1
+    connector = SimpleNamespace(ffn_session=FFNExecutionSession)
+    worker.model_runner = runner(config, SimpleNamespace(type="npu"), connector)
+
+    assert worker.next_kv_transfer_poll_time() is None
+    worker.poll_kv_transfers()
+    assert worker.get_kv_cache_layer_configs() == {}
+
+
 def test_npu_ffn_worker_scheduler_execute_model_fails_fast():
     worker = _new_ffn_worker()
 

@@ -3,15 +3,34 @@
 This guide covers common startup and runtime failures for the Ascend CAM
 connectors. Use it together with the connector-specific setup guide:
 
-- [CAM async connector](CAM_ASYNC_CONNECTOR_USER_GUIDE.md)
+- [CAM async connector on 910C](CAM_ASYNC_CONNECTOR_USER_GUIDE.md)
+- [Async Mega on 950](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md)
 - [CAM P2P connector](CAM_P2P_CONNECTOR_USER_GUIDE.md)
 
 Before troubleshooting, confirm that every Attention and FFN process uses the
 same model, AFD topology, rendezvous address, and connector settings. Also use
-the vLLM, vLLM-Ascend, CANN, and CAM versions documented by the selected
-connector guide.
+the [matching runtime and toolchain](../installation.md#ascend-npu-installation)
+for your SoC. Check the source revisions in the image build metadata.
 
-## CAM operators cannot be loaded
+## Ascend 950 build and startup
+
+- For a missing `quantize_functions.h`, check the [SDK header paths](../../csrc/npu/README.md).
+  Use one CANN installation to rebuild the extension and private OPP on all
+  ranks. Check that the loaded library is `libafd_cust_opapi.so`.
+- On DeepSeek-V4-Flash, use the A5 default or explicit `fp8` for
+  `--attention_config.indexer_kv_dtype`. An explicit `int8` from a 910C
+  command fails during indexer construction.
+- If V4-Flash runs out of FFN memory during weight conversion or HCCL
+  initialization, check for an inherited `HCCL_BUFFSIZE`. The
+  [four-card 950DT cases](../../tests/e2e/README.md#four-card-ascend-950dt)
+  use 512 MiB for 2A2F. On V2-Lite graph deployments, check Attention
+  headroom for MLA prefill after graph capture.
+- A failure while importing `BalanceDPEngineCoreProc` during an async
+  handshake can indicate a stale plugin. Check that the
+  [async engine patch](../design/module/compatibility_and_patches.md#monkey-patch-inventory)
+  restores the native DP class before constructing the engine.
+
+## 910C Async CAM operators cannot be loaded
 
 Typical errors include:
 
@@ -49,7 +68,7 @@ python3 -c 'import ctypes; ctypes.CDLL("libatb.so")'
 Prefer the checked-in launch scripts so every role receives the same library
 paths.
 
-## HCCL fails to allocate memory
+## 910C Async CAM HCCL allocation
 
 An `EL0004` error during startup usually means that the vLLM memory pool left
 too little device memory for HCCL. The CAM async validation recipe reserves
@@ -142,7 +161,11 @@ topology first.
 
 ## FFN workers do not exit
 
-An idle async FFN worker can remain blocked in `async_dispatch_recv` during
+For A5 Mega, inspect the [drain protocol](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol).
+A missing peer or pending receive prevents safe window destruction.
+Check both role logs and the device inventory before reuse.
+
+An idle 910C Async CAM FFN can remain blocked in `async_dispatch_recv` during
 shutdown. Allow the normal service shutdown to finish before forcing process
 termination. Before restarting the deployment, use `npu-smi info` to confirm
 that the old workers no longer hold device memory. A process left in an

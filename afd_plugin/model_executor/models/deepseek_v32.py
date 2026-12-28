@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """CUDA AFD models for vLLM's NVIDIA DSA model (GLM-5.x).
 
-vLLM v0.34.0 serves ``GlmMoeDsaForCausalLM`` on CUDA with
+vLLM v0.36.0 serves ``GlmMoeDsaForCausalLM`` on CUDA with
 ``vllm.models.deepseek_v32.nvidia.model.DeepseekV32ForCausalLM``: DeepSeek
 V2/V3 orchestration with a DSA backbone (MLA + lightning indexer), fused
 embedding/RMSNorm, and an MLP output that stays un-reduced until the next
@@ -187,11 +187,11 @@ class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
     # Patch functionality: while vLLM's constructor runs,
     # use_remote_experts_factory() sends that name's calls to build_expert(),
     # with the block's gate and shared experts. The DSA layer passes
-    # apply_routed_scale_to_output=False, as natively: its router scales the
+    # RoutedScaleMode.ROUTER, as natively: its router scales the
     # top-k weights.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v32/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/models/deepseek_v32/nvidia/model.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         require_supported_deployment(vllm_config, afd_config)
@@ -235,7 +235,7 @@ def _build_routed_experts(
         reduce_results=False,
         prefix=prefix,
         # As the native DSA layer: Attention's router scales the top-k weights.
-        apply_routed_scale_to_output=False,
+        routed_scale_mode=native_v2.RoutedScaleMode.ROUTER,
     )
 
 

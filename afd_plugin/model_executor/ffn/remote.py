@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+    RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -272,7 +273,7 @@ class AFDRoutedExpertsMoERunner(MoERunner):
     microbatch before the runner reads it, so each microbatch needs its own
     output slot. vLLM picks the slot per microbatch only when its runner gets
     ``enable_dbo``, but AFD also runs two microbatches with ``--ubatch-size 2``
-    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.34 reads the
+    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.36 reads the
     runner's ``enable_dbo`` only to pick that slot.
     """
 
@@ -308,6 +309,7 @@ class AFDRemoteMoERunner(MoERunner):
         routed_input_transform: nn.Module | None = None,
         routed_output_transform: nn.Module | None = None,
         routed_scaling_factor: float = 1.0,
+        routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
     ) -> None:
         super().__init__(
             layer_name=layer_name,
@@ -321,6 +323,7 @@ class AFDRemoteMoERunner(MoERunner):
             routed_input_transform=routed_input_transform,
             routed_output_transform=routed_output_transform,
             routed_scaling_factor=routed_scaling_factor,
+            routed_scale_mode=routed_scale_mode,
         )
         # The native layer name carries the decoder layer index. Parse it
         # once: forward may be traced by torch.compile.
@@ -431,7 +434,7 @@ def build_expert(
     *,
     gate: nn.Module | None,
     shared_experts: nn.Module | None = None,
-    apply_routed_scale_to_output: bool = True,
+    routed_scale_mode: RoutedScaleMode = RoutedScaleMode.OUTPUT_FP16_GUARD,
     model_computes_router_logits: bool = False,
     **moe_kwargs: Any,
 ) -> MoERunner:
@@ -447,7 +450,7 @@ def build_expert(
     connector whose runner routes on Attention. Pass the shared experts when
     Attention runs them (DeepEP M2N). By default vLLM's runner scales the
     combined routed output, as native DeepSeek-V2 does; a model whose router
-    scales the top-k weights passes ``apply_routed_scale_to_output=False``.
+    scales the top-k weights passes ``routed_scale_mode=RoutedScaleMode.ROUTER``.
     The configured connector's registration names the runner class, imported
     here. This function fixes the arguments that describe local experts: the
     runner registers like a native MoE layer but allocates no expert weights
@@ -514,7 +517,7 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": apply_routed_scale_to_output,
+        "routed_scale_mode": routed_scale_mode,
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,

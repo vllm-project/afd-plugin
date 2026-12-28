@@ -16,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from afd_plugin.compat.npu import apply_afd_async_dp_engine_patch_if_needed
+
 
 def _config(
     *,
@@ -47,6 +49,7 @@ def _config(
             enable_elastic_ep=False,
             _coord_store_port=None,
             numa_bind=False,
+            reconfigure_for_independent_dp_rank=lambda: None,
         ),
         kv_transfer_config=None,
         needs_dp_coordinator=True,
@@ -59,7 +62,7 @@ def _config(
 
 def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     vllm_module = types.ModuleType("vllm")
-    vllm_module.__version__ = "0.34.0"
+    vllm_module.__version__ = "0.36.0"
     vllm_v1_module = types.ModuleType("vllm.v1")
     engine_module = types.ModuleType("vllm.v1.engine")
     core_module = types.ModuleType("vllm.v1.engine.core")
@@ -100,6 +103,7 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     core_module.DPEngineCoreProc = DPEngineCoreProc
     core_module.logger = logging.getLogger("fake-async-dp-engine")
     core_module.last_engine = None
+    core_module.configure_logging = lambda _config: None
     core_module.maybe_register_config_serialize_by_value = lambda: None
     core_module.set_process_title = lambda _title: None
     core_module.maybe_init_worker_tracer = lambda *_args: None
@@ -150,7 +154,13 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
             self.logging_config = logging_config
             self.proc = SimpleNamespace(pid=123)
 
+            self.started = False
+
+        def wait_for_startup(self):
+            self.started = True
+
         def get_engine_socket_addresses(self):
+            assert self.started
             return "coord-input", "coord-output"
 
         def get_stats_publish_address(self):
@@ -183,7 +193,7 @@ def _install_fake_vllm_engine(monkeypatch: pytest.MonkeyPatch):
     def launch_core_engines(
         vllm_config,
         _executor_class,
-        _log_stats,
+        _collect_stats,
         _addresses,
     ):
         yield utils_module.CoreEngineLaunch(
@@ -261,6 +271,32 @@ def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
     assert engine.shutdown_called is True
 
 
+@pytest.mark.parametrize(
+    "dp_size, dp_rank, is_moe",
+    [(2, 1, True), (1, 0, True), (2, 1, False)],
+)
+def test_async_attention_allows_platform_dp_subclasses_during_init(
+    monkeypatch, dp_size, dp_rank, is_moe
+):
+    _load_patch_module(monkeypatch)
+    core_module = sys.modules["vllm.v1.engine.core"]
+    native_dp = core_module.DPEngineCoreProc
+    native_init = core_module.EngineCoreProc.__init__
+
+    def init_with_platform(self, *args, **kwargs):
+        # Ascend imports the balance scheduler during config revalidation.
+        core_module.BalanceDPEngineCoreProc = types.new_class(
+            "BalanceDPEngineCoreProc", (core_module.DPEngineCoreProc,)
+        )
+        native_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(core_module.EngineCoreProc, "__init__", init_with_platform)
+    config = _config(data_parallel_size=dp_size, is_moe=is_moe)
+    core_module.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=dp_rank)
+
+    assert issubclass(core_module.BalanceDPEngineCoreProc, native_dp)
+
+
 def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -289,7 +325,8 @@ def test_engine_honors_shutdown_received_during_construction(
         Signals=lambda _number: SimpleNamespace(name="SIGTERM"),
         signal=lambda number, handler: handlers.__setitem__(number, handler),
     )
-    base = patch.EngineCoreProc if async_dp else core.DPEngineCoreProc
+    engine_name = "EngineCoreProc" if async_dp else "DPEngineCoreProc"
+    base = getattr(core, engine_name)
 
     def interrupted_engine(*args, **kwargs):
         handler = handlers[signals.SIGTERM]
@@ -298,10 +335,7 @@ def test_engine_honors_shutdown_received_during_construction(
         return base(*args, **kwargs)
 
     monkeypatch.setattr(core, "signal", signals)
-    if async_dp:
-        monkeypatch.setattr(patch, "EngineCoreProc", interrupted_engine)
-    else:
-        monkeypatch.setattr(core, "DPEngineCoreProc", interrupted_engine)
+    monkeypatch.setattr(core, engine_name, interrupted_engine)
     patch.run_engine_core(
         vllm_config=_config(async_dp=async_dp, device_type=device_type)
     )
@@ -328,17 +362,67 @@ def test_async_dp_engine_patch_preserves_moe_dp_without_afd_config(monkeypatch):
     assert engine.kind == "dp"
 
 
-def test_async_dp_engine_patch_rebinds_after_backend_override(monkeypatch):
-    patch_module = _load_patch_module(monkeypatch)
+@pytest.mark.parametrize(
+    "additional_config, kind",
+    [(None, "engine"), ({}, "dp")],
+    ids=["afd-async-attention", "ordinary-moe-dp"],
+)
+def test_engine_failure_is_reported_and_shuts_the_engine_down(
+    monkeypatch, additional_config, kind
+):
+    patch = _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
+    config = _config()
+    if additional_config is not None:
+        config.additional_config = additional_config
+    order = []
 
-    core_module.EngineCoreProc.run_engine_core = staticmethod(lambda **_kwargs: None)
+    def failing_loop(_self):
+        raise RuntimeError("engine failed")
 
-    assert patch_module.apply_async_dp_engine_patch() is True
-    core_module.EngineCoreProc.run_engine_core(vllm_config=_config(), dp_rank=1)
-    assert core_module.last_engine.kind == "engine"
-    assert core_module.last_engine.engine_index == 1
-    assert core_module.last_engine.shutdown_called is True
+    engine_class = core_module.EngineCoreProc
+    monkeypatch.setattr(engine_class, "run_busy_loop", failing_loop)
+    monkeypatch.setattr(
+        engine_class, "_send_engine_dead", lambda _self: order.append("engine dead")
+    )
+    monkeypatch.setattr(
+        engine_class, "shutdown", lambda _self: order.append("shutdown")
+    )
+
+    with pytest.raises(RuntimeError, match="engine failed"):
+        patch.run_engine_core(vllm_config=config, dp_rank=1)
+
+    assert core_module.last_engine.kind == kind
+    assert order == ["engine dead", "shutdown"]
+
+
+@pytest.mark.parametrize(
+    "backend_first", [True, False], ids=["ascend-first", "afd-first"]
+)
+def test_only_async_attention_replaces_the_backend_entry(monkeypatch, backend_first):
+    core, _, _ = _install_fake_vllm_engine(monkeypatch)
+
+    def backend_entry(**_kwargs):
+        return "ascend"
+
+    backend_entry.__module__ = "vllm_ascend.patch.platform.patch_engine_core"
+    if not backend_first:
+        _import_patch_module()
+    core.EngineCoreProc.run_engine_core = staticmethod(backend_entry)
+    if backend_first:
+        _import_patch_module()
+
+    ordinary = _config()
+    ordinary.additional_config = {}
+    assert not apply_afd_async_dp_engine_patch_if_needed(ordinary)
+    assert core.EngineCoreProc.run_engine_core(vllm_config=ordinary) == "ascend"
+
+    config = _config()
+    assert apply_afd_async_dp_engine_patch_if_needed(config)
+    core.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=1)
+    assert core.last_engine.kind == "engine"
+    assert core.last_engine.engine_index == 1
+    assert core.last_engine.shutdown_called is True
 
 
 @pytest.mark.parametrize(
@@ -365,8 +449,10 @@ def test_non_afd_launch_keeps_upstream_wave_coordination(monkeypatch):
     utils_module = sys.modules["vllm.v1.engine.utils"]
 
     addresses = SimpleNamespace()
+    config = _config()
+    config.additional_config = {}
     with utils_module.launch_core_engines(
-        _config(async_dp=False),
+        config,
         object,
         False,
         addresses,
@@ -378,7 +464,7 @@ def test_non_afd_launch_keeps_upstream_wave_coordination(monkeypatch):
     "async_dp, role, wave_coordination",
     [(False, "attention", True), (True, "attention", False), (True, "ffn", True)],
 )
-def test_npu_launch_uses_target_coordinator_contract(
+def test_launch_uses_target_coordinator_contract(
     monkeypatch, async_dp, role, wave_coordination
 ):
     patch = _load_patch_module(monkeypatch)
@@ -427,6 +513,63 @@ def test_dp_launch_preserves_coordination_store_lifetime(
     assert (references[0]() is not None) is extends_store_lifetime
     del launch
     assert references[0]() is None
+
+
+def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
+    """Only the AFD launch loses waves, during its startup and afterwards.
+
+    Why: engines of different deployments can start in the same process, and
+    the AFD setting must not reach the others.
+    """
+    patch = _load_patch_module(monkeypatch)
+    utils_module = sys.modules["vllm.v1.engine.utils"]
+    native_coordinator = utils_module.DPCoordinator
+    args = (object, False)
+    ordinary = _config()
+    ordinary.additional_config = {}
+    native_manager = utils_module.CoreEngineProcManager
+    waves_during_startup: bool | None = None
+
+    def start_with_overlap(**kwargs):
+        nonlocal waves_during_startup
+        manager = native_manager(**kwargs)
+        if kwargs["vllm_config"] is not ordinary:
+            with patch.launch_core_engines(ordinary, *args, SimpleNamespace()) as peer:
+                waves_during_startup = peer.coordinator.enable_wave_coordination
+        return manager
+
+    monkeypatch.setattr(utils_module, "CoreEngineProcManager", start_with_overlap)
+
+    with patch.launch_core_engines(_config(), *args, SimpleNamespace()) as afd:
+        assert utils_module.DPCoordinator is native_coordinator
+        with patch.launch_core_engines(ordinary, *args, SimpleNamespace()) as after:
+            assert after.coordinator.enable_wave_coordination is True
+        assert afd.coordinator.enable_wave_coordination is False
+    assert waves_during_startup is True
+
+
+def test_engines_stop_when_the_coordinator_fails_to_start(monkeypatch):
+    patch = _load_patch_module(monkeypatch)
+    utils_module = sys.modules["vllm.v1.engine.utils"]
+    stopped = []
+
+    def fail(_self):
+        raise RuntimeError("coordinator failed")
+
+    monkeypatch.setattr(utils_module.DPCoordinator, "wait_for_startup", fail)
+    monkeypatch.setattr(
+        utils_module.CoreEngineProcManager,
+        "shutdown",
+        lambda self: stopped.append(self),
+        raising=False,
+    )
+
+    with (
+        pytest.raises(RuntimeError, match="coordinator failed"),
+        patch.launch_core_engines(_config(), object, False, SimpleNamespace()),
+    ):
+        pass
+    assert len(stopped) == 1
 
 
 @pytest.mark.parametrize("version", ["0.32.0", "0.29.0"])

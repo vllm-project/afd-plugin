@@ -167,21 +167,17 @@ def test_implicit_native_map_only_when_all_experts_are_local(ffn_ranks):
 
 
 @pytest.mark.parametrize(
-    "eplb,elastic,redundant,dynamic",
+    "eplb,elastic,redundant",
     [
-        (True, False, 0, False),
-        (False, True, 0, False),
-        (False, False, 1, False),
-        (False, False, 0, True),
+        (True, False, 0),
+        (False, True, 0),
+        (False, False, 1),
     ],
 )
-def test_static_cam_adapter_rejects_expert_relocation(
-    eplb, elastic, redundant, dynamic
-):
+def test_static_cam_adapter_rejects_expert_relocation(eplb, elastic, redundant):
     with pytest.raises(ValueError, match="static expert placement"):
         validate_static_experts(
             enable_eplb=eplb,
             enable_elastic_ep=elastic,
             redundant_experts=redundant,
-            dynamic_eplb=dynamic,
         )

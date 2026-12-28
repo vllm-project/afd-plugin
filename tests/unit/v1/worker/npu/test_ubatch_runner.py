@@ -3,7 +3,7 @@
 """CPU row/storage contracts with native imports replaced at module boundaries.
 
 Tensor operations and AFD metadata materialization are real. The DSA builder
-double models 7dcdb690's padded/actual row contract, not its NPU operators.
+double models the padded and actual row counts in Ascend 86f638ed.
 """
 
 from __future__ import annotations
@@ -123,7 +123,9 @@ def runtime(monkeypatch):
         "vllm.v1.worker.gpu.cudagraph_utils": "BatchExecutionDescriptor",
         "vllm.v1.worker.gpu.dp_utils": "DPSyncState",
         "vllm.v1.worker.gpu.input_batch": "InputBatch",
-        "vllm.v1.worker.gpu.model_states.interface": "ModelState",
+        "vllm.v1.worker.gpu.model_states.interface": (
+            "ModelSpecificAttnMetadata ModelState"
+        ),
         "vllm.v1.worker.ubatch_utils": "UBatchSlices",
         "vllm.v1.worker.utils": "AttentionGroup",
         "vllm_ascend.worker.v2.aclgraph_utils": "ModelAclGraphManager",
@@ -198,7 +200,11 @@ def runtime(monkeypatch):
         AscendSFAMetadataBuilder=object,
     )
     stub("vllm_ascend.attention.mla_v1", AscendMLAMetadata=type("MLA", (), {}))
-    stub("vllm_ascend.attention.utils", AscendCommonAttentionMetadata=object)
+    stub(
+        "vllm_ascend.attention.utils",
+        AscendCommonAttentionMetadata=object,
+        apply_prefill_as_decode_mask=lambda flags, override: flags,
+    )
     stub(
         "vllm_ascend.ops.rope_dsv4", RopeDataProxy=_RopeProxy, get_cos_and_sin_dsa=_rope
     )
@@ -217,7 +223,9 @@ def runner(runtime):
     value.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=1, decode_context_parallel_size=1
     )
-    value.model_state = SimpleNamespace(max_model_len=128)
+    value.model_state = SimpleNamespace(
+        max_model_len=128, with_idle_dp_attn_metadata=lambda metadata: metadata
+    )
     value.kv_cache_config = object()
     value.stage_attn_groups = [[[_DSAGroup(4)]], [[_DSAGroup(4)]]]
     value.ubatch_seq_lens = [torch.zeros(4), torch.zeros(4)]
@@ -297,6 +305,8 @@ def _batch(actual, padded, *, offset=0):
         positions=torch.arange(padded) + offset,
         attn_state="decode",
         is_prefilling_np=np.array([False, False]),
+        prefill_runs_as_decode_np=None,
+        max_query_len=None,
     )
 
 

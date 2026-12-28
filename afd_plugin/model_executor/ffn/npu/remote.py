@@ -11,6 +11,7 @@ from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -44,7 +45,7 @@ def cam_factory_kwargs() -> dict[str, Any]:
     # The model owns the checkpoint gate. CAM routes already include its scaling.
     return {
         "gate": None,
-        "apply_routed_scale_to_output": False,
+        "routed_scale_mode": RoutedScaleMode.ROUTER,
         "routed_experts_cls": AFDAscendRemoteRoutedExperts,
     }
 

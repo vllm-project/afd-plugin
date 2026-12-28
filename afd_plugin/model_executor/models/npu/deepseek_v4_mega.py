@@ -50,9 +50,16 @@ def flash_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
         raise ValueError(
             "Mega requires native FP4 DeepSeek-V4-Flash or DeepSeek-V4.1-Flash"
         )
-    if config.additional_config.get("enable_fused_mc2", 0):
+    # Ascend promotes these native backends to fused MC2 even when the
+    # original additional_config leaves it disabled. Their packed weights
+    # cannot be converted to the split FFN layout.
+    if config.additional_config.get("enable_fused_mc2", 0) or (
+        config.kernel_config.moe_backend
+        in ("deep_gemm_mega_moe", "deep_gemm_mega_moe_opt")
+    ):
         raise ValueError(
-            "Mega split requires enable_fused_mc2=0 for packed layer weights"
+            "Mega split requires enable_fused_mc2=0 and a non-DeepGEMM MegaMoE "
+            "backend for packed layer weights"
         )
     return MegaModelSpec(*geometry, activation_parameters=(hf.swiglu_limit, 1.702, 1.0))
 
@@ -73,7 +80,10 @@ def extract_mega_expert_weights(
         moe = layer.mlp
         experts = moe.experts
         owner = experts.routed_experts
-        if experts.quant_type != QuantType.W4A8MXFP or owner.dynamic_eplb:
+        if (
+            experts.quant_type != QuantType.W4A8MXFP
+            or owner.moe_config.moe_parallel_config.enable_eplb
+        ):
             raise ValueError("Mega routed experts require static W4A8 MXFP weights")
         local = moe.n_local_physical_experts
         if moe.ep_rank != rank or moe.physical_expert_start != rank * local:

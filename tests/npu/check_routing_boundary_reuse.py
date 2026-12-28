@@ -17,15 +17,11 @@ Assertions:
 from __future__ import annotations
 
 import contextlib
-import os
-
-# The pinned Ascend resolves _EXTRA_CTX.* out of additional_kwargs only in V2
-# mode; set it before any vllm import so this check exercises that path.
-os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
 
 import torch
 import torch_npu  # noqa: F401  registers the device
-from vllm.forward_context import override_forward_context
+from vllm.forward_context import ForwardContext, override_forward_context
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 from afd_plugin.compat.npu import routing_ids  # noqa: F401  registers the op
 
@@ -37,26 +33,7 @@ op = torch.ops.vllm.afd_balance_routing_ids_
 
 @contextlib.contextmanager
 def _forward_context(in_profile_run: bool):
-    """Real context with the flag written through the same proxy the op reads.
-
-    The proxy chooses between additional_kwargs and a plain attribute depending
-    on the stack's mode; writing through it keeps set and read consistent.
-    """
-    # Switch the stack's cache through its production entry so additional_kwargs
-    # is the storage the proxy reads and writes.
-    import vllm_ascend.ascend_forward_context as afc
-    from vllm.forward_context import ForwardContext
-    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-
-    if not afc._USE_V2_EXTRA_KWARGS:
-        from vllm.config import VllmConfig
-
-        afc.sync_v2_extra_kwargs(VllmConfig())
-    assert afc._USE_V2_EXTRA_KWARGS is True, (
-        "the pinned stack cannot be put into V2 extra-kwargs mode in a standalone "
-        "process; run this check inside a served process instead"
-    )
-
+    """Exercise the Ascend MRV2 proxy against the real forward context."""
     ctx = ForwardContext(
         no_compile_layers={},
         attn_metadata={},

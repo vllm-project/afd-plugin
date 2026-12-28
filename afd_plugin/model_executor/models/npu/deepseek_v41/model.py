@@ -280,13 +280,13 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
     forward method; synchronous CAMP2P invokes ``compute_ffn_output`` instead.
     """
 
-    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream source: vllm-ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # vllm_ascend/models/deepseek_v41/model.py::DeepseekV41DecoderLayer.__init__.
     # Patch reason: allocate Attention, FFN, and Engram weights only on their
     # AFD role.
     # Patch functionality: keep the target HC/SP layer contract and native
     # forward, replacing the Attention role's MoE with a remote module and the
-    # FFN role's attention with a missing layer.
+    # FFN role's attention with no projection or FlashMLA load target.
     # Signature: matches upstream; no added parameters.
     def __init__(
         self,
@@ -312,6 +312,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             parallel_config.prefill_context_parallel_size
         )
 
+        self.use_pcp = native.is_pcp_enabled(vllm_config)
         self.hidden_size = config.hidden_size
         max_position_embeddings = config.rope_parameters[
             "original_max_position_embeddings"
@@ -328,7 +329,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.engram: native.AscendEngram | None
         self.layer_idx = layer_idx
         self.norm_eps = config.rms_norm_eps
-        self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
+        self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
         # ### PATCH START: role-local Attention and remote experts
         self.mlp: (
@@ -345,7 +346,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 topk_indices_buffer=topk_indices_buffer,
-                reduce_results=not self.use_sequence_parallel_moe,
+                reduce_results=not self.use_sequence_parallel,
             )
             if afd_config.connector == MEGA_CONNECTOR:
                 self.mlp = AFDDeepseekV41AttentionGateRemoteMoE(
@@ -364,7 +365,8 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                     is_draft_layer=is_draft_layer,
                 )
         elif afd_config.role == _FFN_ROLE:
-            self.self_attn = native.PPMissingLayer()
+            # Native FlashMLA packing skips layers without self_attn. A
+            # PPMissingLayer placeholder still triggers the projection loader.
             _refresh_ascend_fused_moe()
             moe_config = config
             if afd_config.connector == MEGA_CONNECTOR:
@@ -384,6 +386,15 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
                 return
         else:  # pragma: no cover - parse_afd_config validates role values.
             raise ValueError(f"Unsupported AFD role: {afd_config.role!r}")
+        # Remote routing never consumes masked local MC2 rows. The native
+        # decoder can fuse mHC, but has no local expert buffer to write into.
+        self.use_deepgemm_mega_mhc = (
+            afd_config.role == _ATTENTION_ROLE
+            and config.hc_mult == 4
+            and config.hidden_size % 1024 == 0
+            and config.hc_sinkhorn_iters >= 1
+            and native.supports_deepgemm_mega_mhc()
+        )
         # ### PATCH END: role-local Attention and remote experts
 
         self.input_layernorm = native.RMSNorm(config.hidden_size, eps=self.norm_eps)
@@ -402,12 +413,14 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
         self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
-        self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         # Leave the TP partial sums for the reduce-scatter below. The mHC
         # and MoE paths then stay sharded between attention calls.
         # ### PATCH START: FFN role has no attention projection
         if self.use_sequence_parallel and afd_config.role == _ATTENTION_ROLE:
             self.self_attn.wo_b.reduce_results = False
+        self.fuse_o_proj_mm_reduce_scatter = (
+            afd_config.role == _ATTENTION_ROLE and self._enable_wo_b_mm_reduce_scatter()
+        )
         # ### PATCH END: FFN role has no attention projection
         # ### PATCH START: Attention-only Engram tables
         has_engram = (
@@ -437,305 +450,106 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         return self.mlp(hidden_states, input_ids=get_forward_context().input_ids)
 
 
-@native.support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": 0,
-        "intermediate_tensors": 0,
-        "inputs_embeds": 0,
-    }
-)
 class AFDDeepseekV41Model(AFDModelHooks, native.DeepseekV41Model):
-    has_engram: bool
-    decoder_replay_layer_name: str | None
     """DSV4.1 model with role-local Attention/FFN/Engram allocations."""
 
     fall_back_to_pt_during_load = False
     decoder_layer_cls = AFDDeepseekV41DecoderLayer
 
-    # Upstream source: vllm-ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream source: vllm-ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # vllm_ascend/models/deepseek_v41/model.py::DeepseekV41Model.__init__.
-    # Patch reason: construct role-local decoder layers and keep Engram,
-    # candidate buffers, and decoder replay on the executing Attention role.
-    # Mega Attention uses native Engram storage and replay with role-local decoder
-    # layers. The other paths initialize only their role-local state here.
+    # Native initialization owns the full Engram lifetime and projection pools.
+    # Its decoder_layer_cls hook lets both Attention roles keep that large path
+    # intact. FFN must skip all attention storage, including on failed loads.
     # Signature: matches upstream; no added parameters.
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        # ### PATCH START: initialize role-local model
+    def __init__(self, *, vllm_config, prefix=""):
+        # ### PATCH START: delegate Attention and isolate FFN storage
         afd_config = parse_afd_config(vllm_config, validate=False)
-        # ### PATCH END: initialize role-local model
-
         config = native.normalize_deepseek_v41_config(
             vllm_config.model_config.hf_config
         )
-        # ### PATCH START: native Mega Attention with stage-local decoder replay
         _validate_supported_config(vllm_config, afd_config, config)
         self.vllm_config = vllm_config
         self.afd_config = afd_config
-        if (
-            afd_config.connector == MEGA_CONNECTOR
-            and afd_config.role == _ATTENTION_ROLE
-        ):
+        if afd_config.role == _ATTENTION_ROLE:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-            if (
-                vllm_config.parallel_config.use_ubatching
-                and vllm_config.cache_config.swa_bounded_replay
-            ):
-                # Native replay skips ubatching. Each Mega stage has its own
-                # compact batch and can use the native single-batch replay.
-                self.decoder_replay_layers = native.make_decoder_replay(
-                    self, v41_single_batch_config(vllm_config)
-                )
-                if self.decoder_replay_layers is not None:
-                    name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
-                    self.decoder_replay_layer_name = name
-                    vllm_config.compilation_config.static_forward_context[name] = (
-                        self.decoder_replay_layers
-                    )
             return
+
         nn.Module.__init__(self)
-        # ### PATCH END: native Mega Attention with stage-local decoder replay
-        quant_config = vllm_config.quant_config
         self.config = config
-        # ### PATCH START: FFN role never builds Engram tables
-        self.has_engram = (
-            afd_config.role == _ATTENTION_ROLE
-            and native._engram_enabled_for_runtime(config, vllm_config)
+        self.has_engram = False
+        self.engram_hash = None
+        self.engram_offload_pool = None
+        self.decoder_replay_layers = None
+        self.topk_indices_buffer = None
+        self.hc_mult = config.hc_mult
+        # PP is rejected above. Keep the shared checkpoint scaffolding the
+        # native loader expects on the only stage, without a DSA workspace.
+        self.embed_tokens = native.VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.embed_tokens",
         )
-        # ### PATCH END: FFN role never builds Engram tables
-        self.device = native.current_platform.device_type
-        self.use_sequence_parallel_moe = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
-
-        self.vocab_size = config.vocab_size
-        # ### PATCH START: Attention-owned index buffer
-        if afd_config.role == _ATTENTION_ROLE and hasattr(config, "index_topk"):
-            topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                config.index_topk,
-                dtype=torch.int32,
-                device=self.device,
-            )
-        else:
-            topk_indices_buffer = None
-        # ### PATCH END: Attention-owned index buffer
-        self.topk_indices_buffer = topk_indices_buffer
-
-        if native.get_pp_group().is_first_rank:
-            self.embed_tokens = native.VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens",
-            )
-        else:
-            self.embed_tokens = native.PPMissingLayer()
         self.start_layer, self.end_layer, self.layers = native.make_layers(
             config.num_hidden_layers,
-            lambda prefix: self.decoder_layer_cls(
-                vllm_config, prefix, topk_indices_buffer=topk_indices_buffer
-            ),
+            lambda prefix: self.decoder_layer_cls(vllm_config, prefix, config=config),
             prefix=f"{prefix}.layers",
         )
-
-        # Decoder layers run in order, so their OTP collectives can reuse the
-        # same address-stable scratch storage during profiling and graph replay.
-        self._oproj_buffer_pool = native.OProjBufferPool()
-        for layer in self.layers:
-            if isinstance(layer, AFDDeepseekV41DecoderLayer):
-                # ### PATCH START: FFN has no Attention implementation
-                if layer.afd_role != _ATTENTION_ROLE:
-                    continue
-                # ### PATCH END: FFN has no Attention implementation
-                impl = layer.self_attn.dsa_attn.dsa_attn.impl
-                if not isinstance(impl, native.AscendDSAImpl):
-                    continue
-                impl._oproj_buffer_pool = self._oproj_buffer_pool
-                impl.reserve_oproj_buffers(
-                    torch.device(self.device), vllm_config.model_config.dtype
-                )
-
-        if native.get_pp_group().is_last_rank:
-            self.norm = native.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        else:
-            self.norm = native.PPMissingLayer()
-
-        self.hc_mult = config.hc_mult
-        spec_config = vllm_config.speculative_config
-        needs_mtp_hidden_states = spec_config is not None and (
-            spec_config.use_eagle() or spec_config.uses_draft_model()
-        )
-        self._mtp_hidden_buffer = (
-            torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                self.hc_mult * config.hidden_size,
-                dtype=vllm_config.model_config.dtype,
-                device=self.device,
-            )
-            if native.get_pp_group().is_last_rank and needs_mtp_hidden_states
-            else None
-        )
+        self.norm = native.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
-        self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
-        # ### PATCH START: Attention-only shared attention state
-        self.candidate_indices_buffer: torch.Tensor | None = None
-        self.candidate_lengths_buffer: torch.Tensor | None = None
-        self.topk_lengths_buffer: torch.Tensor | None = None
-        self.shared_attention_state: native.DeepseekV41SharedAttentionState | None = (
-            None
-        )
-        if afd_config.role == _ATTENTION_ROLE:
-            topology = native.build_layer_plan(self.config)
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            # The buffer device follows the index buffer's owner; fall back to
-            # the platform device when the checkpoint declares no index_topk.
-            buffer_device = (
-                self.topk_indices_buffer.device
-                if self.topk_indices_buffer is not None
-                else self.device
-            )
-            candidate_buffer = torch.full(
-                (max_tokens, 1, topology.candidate_topk_blocks),
-                -1,
-                dtype=torch.int32,
-                device=buffer_device,
-            )
-            self.candidate_indices_buffer = candidate_buffer
-            candidate_lengths = torch.zeros(
-                (max_tokens, 1),
-                dtype=torch.int32,
-                device=buffer_device,
-            )
-            topk_lengths = torch.zeros_like(candidate_lengths)
-            self.candidate_lengths_buffer = candidate_lengths
-            self.topk_lengths_buffer = topk_lengths
-            self.shared_attention_state = native.DeepseekV41SharedAttentionState(
-                self.topk_indices_buffer,
-                candidate_buffer,
-                candidate_lengths,
-                topk_lengths,
-            )
-            for layer in self.layers:
-                if isinstance(layer, AFDDeepseekV41DecoderLayer):
-                    layer.self_attn.shared_state = self.shared_attention_state
-        # ### PATCH END: Attention-only shared attention state
-        self.engram_root = vllm_config.model_config.model
-        # ### PATCH START: Attention-only Engram allocation
-        self.engram_weight_root = self.engram_root
-        self.engram_dp_shared_memory = False
-        self.engram_layout = (
-            native.EngramLayout.from_config(config) if self.has_engram else None
-        )
-        if self.engram_layout is not None:
-            # Head buckets use TP x DP x PCP when sharded, or TP alone when host
-            # storage is shared across local DP x PCP replicas.
-            # Fail on an unreadable checkpoint before the first table exists:
-            # the allocation below is per-rank 24-51 GiB, and discovering a
-            # missing index/key during weight iteration would mean paying for
-            # it first.  `dummy` reads no checkpoint at all.
-            if vllm_config.load_config.load_format != "dummy":
-                native.preflight_engram_checkpoint(
-                    self.engram_weight_root,
-                    config.engram_layer_ids,
-                    native.AscendParallelEngramEmbedding,
-                )
-            cpu_offload = native.engram_cpu_offload(vllm_config)
-            self.engram_dp_shared_memory = native.resolve_dp_shared_memory(
-                bool(
-                    vllm_config.engram_config
-                    and vllm_config.engram_config.dp_shared_memory
-                )
-            )
-            native_mxfp8 = native.get_current_hardware_profile().supports(
-                native.HardwareCapability.ENGRAM_MXFP8
-            )
-            for slot, (layer_id, rows) in enumerate(
-                zip(
-                    config.engram_layer_ids,
-                    config.engram_num_embeddings,
-                    strict=False,
-                )
-            ):
-                head_sizes = tuple(
-                    size for order in self.engram_layout.primes[slot] for size in order
-                )
-                storage_dtype = (
-                    torch.bfloat16 if vllm_config.quant_config is None else torch.int8
-                )
-                if vllm_config.load_config.load_format != "dummy":
-                    storage_dtype = native.engram_storage_dtype(
-                        self.engram_weight_root, layer_id
-                    )
-                    if storage_dtype == torch.float8_e4m3fn and not native_mxfp8:
-                        storage_dtype = torch.int8
-                elif native_mxfp8 and vllm_config.quant_config is not None:
-                    storage_dtype = torch.float8_e4m3fn
-                embed = native.AscendParallelEngramEmbedding(
-                    rows,
-                    config.engram_head_dim,
-                    head_sizes,
-                    slot,
-                    storage_dtype=storage_dtype,
-                    cpu_offload=cpu_offload,
-                    dp_shared_memory=self.engram_dp_shared_memory,
-                )
-                embed.bind_checkpoint(
-                    self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight"
-                )
-                self.layers[layer_id].engram.embed_tokens = embed
-        # ### PATCH END: Attention-only Engram allocation
-        self.engram_hash = None
-        self._engram_input_buffers = None
-        # ExternalEvent pairs for FULL graph capture. V1 keys by the forward
-        # context's batch descriptor; V2 preparation runs outside any forward
-        # context, so it keys by the padded token count (the FULL graph bucket).
-        self._engram_graph_events: dict[Any, Any] = {}
-        self._engram_prepare_stream = None
-        self._engram_capture_stream = None
-        self._engram_capture_events = None
-        self._engram_overlap_enabled = (
-            native.get_ascend_config().multistream_engram_overlap
-        )
-        self._engram_max_tokens = max(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-        )
-        # ### PATCH START: Attention-only Engram hash state
-        rotation_path = native.get_rotation_path(vllm_config)
-        self.engram_rotated = rotation_path is not None and self.has_engram
-        engram_rotation = torch.eye(32, device=self.device)
-        if self.has_engram:
-            if self.engram_rotated and vllm_config.load_config.load_format != "dummy":
-                with torch.device("cpu"):
-                    engram_rotation = native.load_engram_rotation_block(
-                        self.engram_root, config.hidden_size, rotation_path
-                    )
-                engram_rotation = engram_rotation.to(device=self.device)
-            # Upstream owns the n-gram history; the adapter only hands it the
-            # Ascend SWA slot metadata (see engram/hash_state.py).
-            swa_cache_layer = self.layers[
-                config.engram_layer_ids[0]
-            ].self_attn.dsa_attn.swa_cache_layer
-            self.engram_hash = native.create_engram_hash_state(
-                vllm_config, config, swa_cache_layer
-            )
-        # ### PATCH END: Attention-only Engram hash state
-        self.register_buffer("engram_rotation", engram_rotation, persistent=False)
+        # ### PATCH END: delegate Attention and isolate FFN storage
 
-        # ### PATCH START: disable decoder replay outside Mega Attention
-        self.decoder_replay_start = self.end_layer
-        self.decoder_replay_layers = None
-        self.decoder_replay_layer_name = None
-        # ### PATCH END: disable decoder replay outside Mega Attention
-
+    # The native ALLGATHER cache assumes a local router. Both AFD Attention
+    # shells transfer or consume token IDs in the current connector handoff.
+    # Ascend 86f638ed invokes this hook just after skipping DBO replay and
+    # before committing Engram resources. Build single-batch replay here so
+    # native cleanup covers failures until Ascend supports DBO replay.
     def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
-        # Mega routes on Attention using this batch's token IDs. The native
-        # ALLGATHER cache expects local experts with an internal router.
-        if self.afd_config.connector != MEGA_CONNECTOR:
-            super()._init_routing_input_ids_cache(vllm_config)
+        # ### PATCH START: install Mega replay inside native initialization
+        if (
+            vllm_config.parallel_config.use_ubatching
+            and vllm_config.cache_config.swa_bounded_replay
+        ):
+            self.decoder_replay_layers = native.make_decoder_replay(
+                self, v41_single_batch_config(vllm_config)
+            )
+        # ### PATCH END: install Mega replay inside native initialization
+
+    # Ascend 86f638ed now dispatches replay and resets FlashMLA state directly
+    # on the model. Select the active stage without mutating the shared model
+    # across DBO yields. Remove when native replay supports microbatches.
+    def _active_stage(self):
+        if (
+            self.vllm_config.parallel_config.use_ubatching
+            and native.is_forward_context_available()
+        ):
+            return get_forward_context().additional_kwargs.get("afd_v41_stage")
+        return None
+
+    @property
+    def decoder_replay_layers(self):
+        stage = self._active_stage()
+        if stage is not None and stage.decoder_replay_state is not None:
+            return stage.decoder_replay_state.layers
+        return self._decoder_replay_layers
+
+    @decoder_replay_layers.setter
+    def decoder_replay_layers(self, layers):
+        self._decoder_replay_layers = layers
+
+    @property
+    def shared_attention_state(self):
+        stage = self._active_stage()
+        return (
+            self._shared_attention_state
+            if stage is None
+            else stage.shared_attention_state
+        )
+
+    @shared_attention_state.setter
+    def shared_attention_state(self, shared):
+        self._shared_attention_state = shared
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
@@ -763,7 +577,7 @@ class AFDDeepseekV41ForCausalLM(
     # Synchronous FFN consumes token IDs for Hash routing. Mega routes on Attention.
     afd_requires_input_ids = True
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
         super().__init__(vllm_config=vllm_config, prefix=prefix)

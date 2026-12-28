@@ -20,6 +20,7 @@ pytest.importorskip("vllm")
 from transformers import DeepseekV2Config  # noqa: E402
 from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
@@ -533,14 +534,20 @@ def test_npu_ffn_refreshes_native_fused_moe_factory(
 
 
 @pytest.mark.parametrize(
-    ("aiter_enabled", "apply_routed_scale_to_output"),
-    [(False, True)],
+    ("mla_head_dim", "aiter_enabled", "routed_scale_mode"),
+    [
+        (0, False, RoutedScaleMode.OUTPUT),
+        (4, False, RoutedScaleMode.OUTPUT_FP16_GUARD),
+        (4, True, RoutedScaleMode.ROUTER),
+    ],
+    ids=["mha", "mla", "aiter"],
 )
 def test_ffn_moe_preserves_native_routed_scale_placement(
     monkeypatch,
     construction_env,
+    mla_head_dim,
     aiter_enabled,
-    apply_routed_scale_to_output,
+    routed_scale_mode,
 ):
     moe_calls = []
 
@@ -561,15 +568,21 @@ def test_ffn_moe_preserves_native_routed_scale_placement(
         "is_fused_moe_enabled",
         lambda: aiter_enabled,
     )
+    vllm_config = _vllm_config()
+    hf_config = vllm_config.model_config.hf_config
+    if mla_head_dim:
+        hf_config.model_type = "deepseek_v2"
+        hf_config.qk_nope_head_dim = hf_config.qk_rope_head_dim = mla_head_dim
 
     moe = _make_layer(
         monkeypatch,
         role="ffn",
         layer_idx=1,
         attention_gate=True,
+        vllm_config=vllm_config,
     )
 
-    assert moe_calls[0]["apply_routed_scale_to_output"] is apply_routed_scale_to_output
+    assert moe_calls[0]["routed_scale_mode"] is routed_scale_mode
     assert moe.mlp.experts.gate is None
 
 
@@ -854,7 +867,7 @@ def _make_fake_deepseek_moe_cls(
             parallel_config,
             quant_config,
             prefix="",
-            apply_routed_scale_to_output=False,
+            routed_scale_mode=None,
         ) -> None:
             super().__init__()
             records.append(
@@ -863,7 +876,7 @@ def _make_fake_deepseek_moe_cls(
                     "parallel_config": parallel_config,
                     "quant_config": quant_config,
                     "prefix": prefix,
-                    "apply_routed_scale_to_output": apply_routed_scale_to_output,
+                    "routed_scale_mode": routed_scale_mode,
                 }
             )
             self.gate = GateLinear(config.hidden_size, config.n_routed_experts)
@@ -944,7 +957,10 @@ def test_routed_experts_shell_builds_only_moe_blocks_without_shared_experts(
     ]
     assert all(record["config"] is not original for record in records)
     assert all(record["config"].n_shared_experts is None for record in records)
-    assert all(record["apply_routed_scale_to_output"] is True for record in records)
+    assert all(
+        record["routed_scale_mode"] is RoutedScaleMode.OUTPUT_FP16_GUARD
+        for record in records
+    )
     assert original.n_shared_experts == 1
     assert list(model.model.layers[0].parameters()) == []
     assert list(model.model.layers[0].children()) == []
@@ -1068,11 +1084,11 @@ def test_routed_experts_shell_matches_role_aware_ffn_moe_construction(
         "model.layers.2.mlp",
     ]
     shell_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        (r["prefix"], r["config"].n_shared_experts, r["routed_scale_mode"])
         for r in shell_records
     ]
     full_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        (r["prefix"], r["config"].n_shared_experts, r["routed_scale_mode"])
         for r in full_records
     ]
     assert shell_calls == full_calls
