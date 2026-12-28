@@ -11,7 +11,8 @@ which share its prefill. Launcher, `ROLE`s, ports and run settings:
 | `multipod_pd_fp8.sh` | Prefill and decode instances, each one DP engine over several pods |
 | `multipod_pd_mtp_fp8.sh` | The same with [MTP](#mtp) |
 
-Runtime `vllm==0.34.0`.
+Use the same [vLLM version](../../../../../docs/installation.md#gpu-installation)
+as the AFD deployment for the native control.
 
 ## Topology
 
