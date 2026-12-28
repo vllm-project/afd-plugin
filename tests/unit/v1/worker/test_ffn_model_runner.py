@@ -869,7 +869,8 @@ def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
         lambda: workspace_resets.append(True),
     )
     model = runner.model
-    unhooked, cublas_clears = [], []
+    unhooked: list[_FakeModel] = []
+    cublas_clears: list[bool] = []
     monkeypatch.setattr(
         ffn_model_runner_module, "remove_bytecode_hooks", unhooked.append
     )
