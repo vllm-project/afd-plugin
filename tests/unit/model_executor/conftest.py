@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """CPU construction helpers for model tests running inside an Ascend install.
 
-vLLM-Ascend's 0.34 FusedMoE patch reads the process-wide Ascend config while
+vLLM-Ascend's routed experts read the process-wide Ascend config while
 allocating and post-processing expert parameters. Production initializes that
 config from the platform/worker setup; these tests build MoE layers directly
 and never run it, so the factory raises "Ascend config is not initialized".

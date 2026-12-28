@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
 from vllm.logger import init_logger
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 from afd_plugin.compat.npu.profiler import (
     create_afd_npu_profiler,
@@ -42,7 +43,7 @@ from afd_plugin.validation import cam_receive_capacity
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.tasks import SupportedTask
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 
 logger = init_logger(__name__)
@@ -68,6 +69,8 @@ class AsyncNPUFFNModelRunner:
     ) -> None:
         self.vllm_config, self.device, self.connector = vllm_config, device, connector
         self.model_config = vllm_config.model_config
+        # The native worker polls for KV transfers before each RPC, even on FFN.
+        self.kv_connector = NO_OP_KV_CONNECTOR
         self.afd_config = parse_afd_config(vllm_config, expected_role="ffn")
         self.model: FFNModel | None = None
         self.draft_model: FFNModel | None = None
@@ -108,7 +111,13 @@ class AsyncNPUFFNModelRunner:
             )
         self._graph_receiver_exited = True
 
-    def load_model(self) -> None:
+    def load_model(
+        self,
+        *,
+        weights_allocation_context: AbstractContextManager | None = None,
+        runtime_allocation_context: AbstractContextManager | None = None,
+    ) -> None:
+        """Load only weights. The FFN creates no Attention runtime allocations."""
         # Import the loader only in the isolated, initialized NPU worker.
         from vllm.model_executor.model_loader import get_model_loader
         from vllm.utils.mem_utils import DeviceMemoryProfiler
@@ -123,19 +132,17 @@ class AsyncNPUFFNModelRunner:
         # inputs. MRV2 initializes these shared helpers before model creation;
         # preserve that constructor contract without an Attention runner.
         speculative_config = self.vllm_config.speculative_config
-        decode_query_len = 1 + (
-            speculative_config.num_speculative_tokens
-            if speculative_config is not None
-            else 0
-        )
         set_mc2_tokens_capacity(
             self.vllm_config,
             self.vllm_config.scheduler_config.max_num_seqs,
-            decode_query_len,
+            self.vllm_config.uniform_decode_query_len,
         )
         set_mc2_mask(self.vllm_config, self.device)
         loader = get_model_loader(self.vllm_config.load_config)
-        with DeviceMemoryProfiler() as profiler:
+        with (
+            weights_allocation_context or nullcontext(),
+            DeviceMemoryProfiler() as profiler,
+        ):
             self.model = cast(
                 FFNModel,
                 loader.load_model(
@@ -143,19 +150,31 @@ class AsyncNPUFFNModelRunner:
                 ),
             )
             if speculative_config is not None and speculative_config.method == "dspark":
+                from vllm.config import replace
+                from vllm.model_executor.model_loader import get_model
+                from vllm.model_executor.model_loader.utils import get_draft_load_config
                 from vllm.model_executor.models.utils import get_draft_quant_config
+                from vllm_ascend.ascend_config import draft_config_context
 
-                # F has no draft attention or embedding/head to share. Use the
-                # native quantization/weight loader with its role-local model.
-                draft_config = replace(self.vllm_config)
-                draft_config.quant_config = get_draft_quant_config(self.vllm_config)
-                self.draft_model = cast(
-                    FFNModel,
-                    loader.load_model(
-                        vllm_config=draft_config,
-                        model_config=speculative_config.draft_model_config,
-                    ),
-                )
+                # FFN has no draft head or embeddings to share. Match Ascend's
+                # V4 DSpark loader without publishing the draft as the target.
+                draft_model = speculative_config.draft_model_config
+                with draft_config_context():
+                    draft_config = speculative_config.apply_draft_overrides(
+                        replace(
+                            self.vllm_config,
+                            load_config=get_draft_load_config(self.vllm_config),
+                        )
+                    )
+                    draft_config.quant_config = (
+                        self.vllm_config.quant_config
+                        if draft_model.model == self.model_config.model
+                        else get_draft_quant_config(self.vllm_config)
+                    )
+                    self.draft_model = cast(
+                        FFNModel,
+                        get_model(vllm_config=draft_config, model_config=draft_model),
+                    )
         self.model_memory_usage = profiler.consumed_memory
 
     def get_model(self) -> torch.nn.Module:
@@ -431,13 +450,16 @@ class AsyncNPUFFNModelRunner:
     def receiver_exited(self) -> bool:
         return self._graph_receiver_exited
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         pass
 
-    def profile_run(self) -> None:
+    def on_target_weights_replaced(self) -> None:
+        """FFN experts have no draft head derived from target weights."""
+
+    def profile_run(self, randomize_inputs: bool = False) -> None:
         pass
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:

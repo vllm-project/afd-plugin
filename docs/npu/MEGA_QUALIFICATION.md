@@ -22,13 +22,14 @@ The standalone harness exercises the bundled `afd_async_atten_send`,
 Operator tests follow the placement of `afd_async_precision.py` and
 `afd_async_performance.py`. Model tests reuse service lifecycle, MRV2 evidence
 and GSM8K evaluation. Shared E2E declarations recognize Mega's launch order,
-`afd.async` and asynchronous Attention DBO layouts. Existing CAM
-behavior and production implementations remain unchanged.
+`async_dp` and asynchronous Attention DBO layouts. The
+[Mega drain protocol](../design/module/connector_contracts.md#ascend-950-async-mega-shutdown)
+is specific to the three-operator connector.
 
 ## Environment and shared-machine reservation
 
-Use the [pinned Ascend stack](../installation.md#ascend-npu-installation), CANN
-9.3.0 and the [A5 build](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies)
+Use the [pinned Ascend stack](../installation.md#ascend-npu-installation)
+and the [A5 build](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies)
 containing all three operators.
 Standalone tests import the packaged runtime directly; external UMDK,
 ops-transformer and model weights are unnecessary. E2E needs the native
@@ -193,7 +194,8 @@ overlap requires engine evidence or an instrumented operator build.
 
 ## Model E2E matrix
 
-For a persistent service that can be tested manually, use the
+For the [four-card functional run](../../tests/e2e/README.md#four-card-ascend-950dt),
+run each deployment under a fresh guard. For a persistent service template, use the
 [4A4F deployment recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md).
 The pytest entry below starts and cleans up its own services.
 
@@ -225,7 +227,7 @@ and one FFN lane. Native fused MC2, prefix caching and experimental DSA overlap
 are disabled. Context 8192 and batch-token budget 4096 stay fixed across cases.
 
 Each deployment runs single-request multi-token decode, two concurrent answer
-rounds with different operands, GSM8K (300 samples, proposed minimum 85%), and
+rounds with different operands, GSM8K (300 samples, minimum 85%), and
 a first-token prefill benchmark. Repeated-answer checks validate content and
 live decode. DBO cases require actual completed two-stage Attention execution
 through the existing MRV2 probe during concurrent/prefill phases. Startup
@@ -256,6 +258,22 @@ topology. No unmeasured performance acceptance ratio is imposed.
 
 ## Evidence status
 
+On the [current four-card stack](../support.md#ascend-950dt-results), both
+`mega-2a2f-tp1` and `mega-2a2f-tp1-dbo` passed all five phases and graceful
+shutdown. The DBO run recorded 18 two-stage steps on each Attention rank
+in each concurrent decode round and 33 per rank during prefill. The guard
+observed the four assigned cards throughout each run, with no foreign
+processes or telemetry errors. Final device process lists were empty and
+no owned workers remained alive. Whole-domain exclusivity was not established,
+so these results do not qualify performance.
+
+The other six model cells, standalone operator precision, matched timing
+and long-duration soak still need device evidence. The Linux ARM64 runner
+suite passed all 79 tests on this stack. Record the AFD commit, runtime,
+checkpoint, command, reservation and raw results for each run.
+
+### Historical checks
+
 The recipe's 2026-11-27 0.34 run recorded 512/512 first-token requests on 2A2F
 with DBO; an older standalone run recorded split/native MXFP8 agreement. Those
 runs motivate this harness and do not qualify the new implementation. The old
@@ -265,8 +283,7 @@ Host checks passed for CLI validation, independently decoded CPU arithmetic and
 failure detection, all eight resolved case commands/collection, Ruff, mypy,
 SPDX, spelling and Markdown. The existing host E2E runner suite reported
 29 passed and 20 failed on macOS: process-group liveness checks returned EPERM
-and Linux `/proc` inventory was unavailable. Repeat that suite on Linux before
-claiming complete harness regression coverage.
+and Linux `/proc` inventory was unavailable.
 
 The first A5 run on 2026-12-01 used the original FP32-only gate. Both small-shape
 Attention ranks failed at about 5.5% relative L2. CPU replay of the quantized
@@ -284,8 +301,3 @@ of failed telemetry. Report checks excluded warmup and rejected invalid or
 unmatched reservations. Ruff, mypy, SPDX, spelling, Markdown and both dry-run
 entries passed. These checks cover CPU arithmetic and host control flow;
 they do not qualify NPU execution or resource isolation on the target machine.
-
-**A5 precision, the eight
-E2E cells, performance and long-duration soak remain pending until raw results
-are attached.** Record commit, CANN/driver/torch/vLLM versions, checkpoint,
-command and reservation for every device result.

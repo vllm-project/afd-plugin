@@ -6,10 +6,13 @@ request KV and native speculative decoding. The FFN group loads one read-only
 draft expert set, sharded by EP, and serves target and draft from the same loop.
 
 Use a DSV4-Flash W4A8 or W8A8 checkpoint with three draft layers and a five-token
-draft block. The runtime baseline is vLLM
+draft block. This historical A3 recipe used vLLM
 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` and vLLM-Ascend
 `7dcdb690caf879a17ab07382880d5773f5202e20` on Ascend 910C/A3.
-Install AFD using the repository NPU installation guide and initialize CANN.
+It has no 910C device run on the [current stack](../../../../docs/installation.md).
+Use an AFD revision and matching CANN environment from the
+[historical A3 run](https://github.com/vllm-project/afd-plugin/pull/651)
+when reproducing those results.
 
 ```text
 Attention Runner                       Existing Async FFN Runner

@@ -26,13 +26,13 @@ validation_paths:
   - "tests/npu/async_cam_runtime.py"
   - "tests/e2e/models/deepseek_v4_flash/ffn_graph.py"
 upstream_refs:
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
 verified_platform_refs:
-  - "Ascend A3/910C DeepSeek-V4 Flash W4A8/W8A8 eager and FULL evidence in PR #651 and docs/support.md"
+  - "Historical Ascend A3/910C DeepSeek-V4 Flash W4A8/W8A8 eager and FULL evidence in PR #651 and docs/support.md"
 related_issues:
   - "#129"
-last_reviewed: 2026-12-07
+last_reviewed: 2026-12-28
 ---
 
 # MRV2 Async CAM FFN eager/FULL runtime
@@ -46,17 +46,16 @@ and receive-safe resource release independently of the synchronous CAMP2P
 
 ## Selection and startup
 
-The target is the [pinned Ascend A3 stack](../../installation.md#ascend-npu-installation)
-with vLLM 0.34, using
-homogeneous DeepSeek-V4 W4A8 or W8A8 layers, dynamicQuant=1, static expert placement,
-F TP=1 and Attention-side gating. Both roles select
-`VLLM_USE_V2_MODEL_RUNNER=1`. Attention normally keeps `--enforce-eager`; the
+This implementation targets 910C with homogeneous DeepSeek-V4 W4A8 or
+W8A8 layers, `dynamicQuant=1`, static expert placement, F TP=1 and
+Attention-side gating. The [current source pair](../../installation.md#ascend-npu-installation)
+uses native MRV2. Its [950DT results](../../support.md#ascend-950dt-results)
+do not cover this connector. Attention normally uses `--enforce-eager`. The
 [target Attention graph](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#deepseek-v4-target-attention-graph)
 profile accepts `FULL` or `FULL_DECODE_ONLY`, with native graph-mode resolution.
 Attention-local FlashComm1/SP and native PD can be combined with the graphs.
 DSpark draft may remain eager or use its native graph alongside target graph.
-Device qualification uses compilation mode 0; other compilation modes have not
-been validated. Other model-based drafts and MTP remain unsupported.
+Historical device runs used compilation mode 0. Other modes remain unverified. Other model-based drafts and MTP remain unsupported.
 Attention may enable native DBO under the
 existing two-microbatch constraints. Enable native DBO only on Attention; FFN
 consumes CAM work items without joining Attention's DBO thread schedule.
@@ -79,6 +78,8 @@ remain eager or use its native query Graph. DSpark excludes DBO; see the
 [DSpark recipe](../../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md).
 
 W8A8 reuses the loaded INT8 NZ weights, FP32 W13 scales and BF16 W2 scales.
+The native static expert loader retains the FP32 scales. The AFD adapter no
+longer needs to reconstruct them.
 It needs no W4A8 compensation. The W2 binding requires per-layer bias entries,
 so the executor shares one zero INT32 bias across all layers; with 32 local
 experts and hidden size 4096 this is 0.5 MiB per F rank. The executor performs

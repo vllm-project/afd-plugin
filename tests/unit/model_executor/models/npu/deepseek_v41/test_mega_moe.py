@@ -71,16 +71,60 @@ def test_same_v41_wrapper_loads_shared_experts_on_ffn_only_for_camp2p(
     assert (name in model.load_weights([(name, torch.ones(1))])) == owns_shared
 
 
-def test_mega_dbo_registers_replay_for_native_decoder(contract):
+@pytest.mark.parametrize("enable_dbo,ubatch_size", [(True, 0), (False, 2)])
+def test_mega_ubatches_replay_only_the_active_stage_rows(
+    contract, enable_dbo, ubatch_size
+):
     config = config_for_role(small=True, engram=True)
-    config.parallel_config.use_ubatching = config.parallel_config.enable_dbo = True
+    config.parallel_config.use_ubatching = True
+    config.parallel_config.enable_dbo = enable_dbo
+    config.parallel_config.ubatch_size = ubatch_size
     config.parallel_config.prefill_context_parallel_size = 2
     model = contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
-    assert config.compilation_config.static_forward_context["model.decoder_replay"] is (
-        model.model.decoder_replay_layers
-    )
     assert model.model.decoder_replay_layers.window == 128
-    assert config.parallel_config.enable_dbo
+    assert config.parallel_config.enable_dbo is enable_dbo
+    assert config.parallel_config.ubatch_size == ubatch_size
+    positions = torch.arange(4)
+    states = (torch.arange(8).reshape(4, 2), torch.ones(4))
+
+    def replay(rows):
+        def forward(hidden, mix, positions, ids, *, num_late_aux, image_token_mask):
+            return hidden[rows], mix[rows]
+
+        return SimpleNamespace(forward=forward)
+
+    for rows in ([1, 3], [0, 2]):
+        layers = replay(rows)
+        contract.context.additional_kwargs["afd_v41_stage"] = SimpleNamespace(
+            decoder_replay_state=SimpleNamespace(layers=layers),
+        )
+        result = model.model(positions, positions, states)
+        torch.testing.assert_close(result, (states[0][rows], states[1][rows]))
+
+
+def test_mega_dbo_failed_replay_setup_releases_engram(contract, monkeypatch):
+    config = config_for_role(small=True, engram=True)
+    config.parallel_config.use_ubatching = config.parallel_config.enable_dbo = True
+
+    def fail_replay(model, config):
+        raise RuntimeError("decoder replay setup failed")
+
+    monkeypatch.setattr(contract.native, "make_decoder_replay", fail_replay)
+    with pytest.raises(RuntimeError, match="decoder replay setup failed"):
+        contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
+    assert config.engram_config.offload_pool.closed
+
+
+def test_dummy_hash_gate_has_distinct_valid_experts_for_every_token(contract):
+    config = config_for_role(small=True)
+    model = contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
+    table = model.state_dict()["model.layers.0.mlp.gate.tid2eid"]
+    text = config.model_config.hf_config
+    assert table.shape == (text.vocab_size, text.num_experts_per_tok)
+    assert table.dtype == torch.int32
+    assert (table >= 0).all() and (table < text.n_routed_experts).all()
+    sorted_ids = table.sort(dim=1).values
+    assert (sorted_ids[:, 1:] > sorted_ids[:, :-1]).all()
 
 
 def test_mega_admits_v41_flash_with_its_own_geometry():

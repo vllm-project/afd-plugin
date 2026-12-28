@@ -39,6 +39,7 @@ def _install_fake_vllm_config(monkeypatch):
     class VllmConfig:
         model_config: SimpleNamespace
         parallel_config: SimpleNamespace
+        draft_parallel_config: SimpleNamespace | None = None
         additional_config: dict
         platform_worker_cls = VLLM_GPU_WORKER_FQCN
 
@@ -54,7 +55,7 @@ def _install_fake_vllm_config(monkeypatch):
             self._sync_draft_all2all_backend()
 
         def _sync_draft_all2all_backend(self):
-            draft = getattr(self, "draft_parallel_config", None)
+            draft = self.draft_parallel_config
             if draft is not None:
                 draft.all2all_backend = self.parallel_config.all2all_backend
 
@@ -365,6 +366,12 @@ def _cuda_case(
             raises=(ValueError, "dispatch-combine-overlap"),
         ),
         _cuda_case(
+            "npu-reject-all-reduce-schedule",
+            platform=_NPU,
+            dbo_schedule="all-reduce-overlap",
+            raises=(ValueError, "dispatch-combine-overlap"),
+        ),
+        _cuda_case(
             "npu-auto-attention", platform=_NPU, worker=NPU_ATTENTION_WORKER_FQCN
         ),
         _cuda_case(
@@ -422,7 +429,7 @@ def test_config_validation_outcome(
         # Connectors yield between send and receive, whatever vLLM derives.
         afd_dbo = engine_args["active"] and engine_args.get("enable_dbo", True)
         assert cfg.parallel_config.dbo_schedule == (
-            "dispatch-combine-overlap" if afd_dbo and device_type == "cuda" else None
+            "dispatch-combine-overlap" if afd_dbo else None
         )
     assert args.all2all_backend == "allgather_reducescatter"
 

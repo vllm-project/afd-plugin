@@ -65,7 +65,7 @@ def test_ascend_forward_context_uses_native_mrv2_layout(
     context, profile_states = mrv2_forward_context
     metadata, model, dp = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
     with ascend_runtime.ascend_forward_context(
-        vllm_config=SimpleNamespace(use_v2_model_runner=True),
+        vllm_config=SimpleNamespace(),
         afd_metadata=metadata,
         model_instance=model,
         num_tokens=7,

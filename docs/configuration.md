@@ -5,8 +5,8 @@ Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths
 are accepted for compatibility, but are not stable launch interfaces.
 
-Both roles require `VLLM_USE_V2_MODEL_RUNNER=1`. Attention uses native
-ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
+Attention uses native ModelRunnerV2. FFN runs a connector-driven loop.
+Send requests only to the Attention API.
 
 ## Common fields
 
@@ -71,6 +71,11 @@ Each guide owns its extra fields, topology rules and launch examples:
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
 
+For native DBO or explicit ubatching, AFD selects
+`dispatch-combine-overlap` and rejects other schedules. On 950DT the tested
+V4-Flash deployments use an FP8 indexer cache. This is independent of
+CAMP2P transport quantization.
+
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
 
@@ -84,7 +89,7 @@ defaults.
 
 | Variable | Default | Scope | Meaning and constraint |
 | --- | --- | --- | --- |
-| `VLLM_USE_V2_MODEL_RUNNER` | unset | Both | Must be `1` on both Attention and FFN roles; ModelRunnerV2 is required. |
+| `VLLM_USE_V2_MODEL_RUNNER` | unset | Both | Leave unset. Upstream accepts the redundant value `1` and rejects other values. |
 | `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. |
 | `AFD_FORCE_SPAWN_MULTIPROCESSING` | unset | NPU | Set to `1` to force `multiprocessing` `spawn` start method on package import for affected CAM async recipes. |
 | `BATCH_SIZE_FACTOR` | `1` | NPU | Decimal in `(0, 1]` scaling native Async CAM receive capacity (`floor(262144 * BATCH_SIZE_FACTOR)` rows); must allocate at least one row and cover Push dispatch envelopes. |
@@ -126,7 +131,7 @@ prefixes:
 | --- | --- | --- | --- |
 | `AFD_BUILD_ASCEND_OPS` | auto-detect | NPU | Force (`1`) or skip (`0`) building the Ascend custom ops and `_C_ascend` extension during install. |
 | `AFD_SKIP_ACLNN_BUILD` | `0` | NPU | Set to `1` to skip rebuilding the ACLNN operator run package while compiling `_C_ascend`. |
-| `SOC_VERSION` | `910c` | NPU | Target Ascend SoC for native builds (`910c` / `ascend910_93*` for A3; `ascend950` for A5). See [native Ascend builds](../csrc/npu/README.md). |
+| `SOC_VERSION` | `910c` | NPU | Target Ascend SoC for native builds (`910c` / `ascend910_93*` for A3; `950` or `ascend950*` for A5). See [native Ascend builds](../csrc/npu/README.md). |
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |

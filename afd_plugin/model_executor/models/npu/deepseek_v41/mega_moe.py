@@ -38,6 +38,8 @@ class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
             if config.n_shared_experts
             else None
         )
+        # The remote runner projects the gate in FP32 itself. Ascend
+        # publishes weight_fp32 on ReplicatedLinear during quant finalize.
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.n_routed_experts,
@@ -55,10 +57,14 @@ class AFDDeepseekV41AttentionGateRemoteMoE(nn.Module):
                 requires_grad=False,
             )
         if layer_idx < config.num_hash_layers:
+            # Match the native dummy checkpoint layout: distinct experts
+            # per token are required even before a real table is loaded.
+            token_ids = torch.arange(config.vocab_size, dtype=torch.int32).unsqueeze(1)
+            expert_offsets = torch.arange(
+                config.num_experts_per_tok, dtype=torch.int32
+            ).unsqueeze(0)
             self.gate.tid2eid = nn.Parameter(
-                torch.zeros(
-                    config.vocab_size, config.num_experts_per_tok, dtype=torch.int32
-                ),
+                (token_ids + expert_offsets) % config.n_routed_experts,
                 requires_grad=False,
             )
             self.gate.e_score_correction_bias = None

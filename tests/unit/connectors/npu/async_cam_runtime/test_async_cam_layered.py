@@ -346,12 +346,16 @@ def model_layer(idx, quantization="W4A8"):
         w2_scale_bias=spec.w2_bias,
     )
     if quantization == "W8A8":
+        # Native W8A8 retains a separate FP32 scale for the first GMM.
+        parameters["w13_weight_scale"] = spec.w13_scale.to(torch.bfloat16)
         parameters.pop("w13_scale_bias")
         parameters.pop("w2_scale_bias")
     owner = SimpleNamespace(
         **parameters,
         _parameters=parameters,
-        dynamic_eplb=False,
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
         quant_method=SimpleNamespace(
             quant_method=SimpleNamespace(is_per_channel_weight=True)
         ),
@@ -400,6 +404,14 @@ def test_model_extraction_skips_other_quantization(monkeypatch, mixed):
     specs, reason = method(layers)
     assert specs == []
     assert "homogeneous W4A8 or W8A8" in reason
+
+
+def test_model_extraction_rejects_eplb_expert_lists(monkeypatch):
+    method = model_weights_method(monkeypatch)
+    layer = model_layer(5, "W8A8")
+    layer.mlp.experts.routed_experts.moe_config.moe_parallel_config.enable_eplb = True
+    with pytest.raises(ValueError, match="layer 5: EPLB is unsupported"):
+        method([layer])
 
 
 def test_model_extraction_rejects_missing_compensation(monkeypatch):
