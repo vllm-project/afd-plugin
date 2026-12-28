@@ -52,8 +52,9 @@ __aicore__ inline void cam_v2_store_u32_dev(__gm__ uint32_t* ptr, uint32_t val) 
 }
 
 // Publish a fully-formed txn cell to GM with a release fence so CR observes a
-// consistent snapshot.
-__aicore__ inline void cam_v2_publish_txn_cell(__gm__ CamV2TxnCell* cell) {
+// consistent snapshot. All data fields are written first, then a release fence,
+// then the phase word last (phase acts as the ready flag).
+__aicore__ inline void cam_v2_publish_txn_cell(__gm__ CamV2TxnCell* cell, const CamV2TxnCell& src) {
     if (cell == nullptr) {
         return;
     }
@@ -65,15 +66,15 @@ __aicore__ inline void cam_v2_publish_txn_cell(__gm__ CamV2TxnCell* cell) {
     auto* valid_ptr = reinterpret_cast<__gm__ uint32_t*>(&cell->valid_tokens);
     auto* error_ptr = reinterpret_cast<__gm__ uint32_t*>(&cell->error);
 
-    asc_store_dev(base_ptr, asc_load_dev(base_ptr));
-    asc_store_dev(mode_ptr, asc_load_dev(mode_ptr));
-    asc_store_dev(reserved_ptr, asc_load_dev(reserved_ptr));
-    asc_store_dev(issued_ptr, asc_load_dev(issued_ptr));
-    asc_store_dev(valid_ptr, asc_load_dev(valid_ptr));
-    asc_store_dev(error_ptr, asc_load_dev(error_ptr));
-    __sync_synchronize();
-    asc_store_dev(phase_ptr, asc_load_dev(phase_ptr));
-    __sync_synchronize();
+    asc_store_dev(base_ptr, src.base_generation);
+    asc_store_dev(mode_ptr, src.mode);
+    asc_store_dev(reserved_ptr, src.reserved_rounds);
+    asc_store_dev(issued_ptr, src.issued_round);
+    asc_store_dev(valid_ptr, src.valid_tokens);
+    asc_store_dev(error_ptr, src.error);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    asc_store_dev(phase_ptr, src.phase);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
 // Read an immutable txn-cell snapshot (read-only path used by CR).

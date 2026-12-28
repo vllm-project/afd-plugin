@@ -104,10 +104,10 @@ bool IsVectorWithCapacity(const gert::StorageShape* shape, int64_t capacity)
         shape->GetStorageShape().GetDim(0) >= capacity;
 }
 
-bool IsExactVector(const gert::StorageShape* shape, int64_t bytes)
+bool IsExactVector(const gert::StorageShape* shape, int64_t elements)
 {
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == 1 &&
-        shape->GetStorageShape().GetDim(0) == bytes;
+        shape->GetStorageShape().GetDim(0) == elements;
 }
 
 bool IsRegisteredBuffer(const gert::StorageShape* shape, const DispatchConfig& config, bool fp8)
@@ -151,7 +151,7 @@ static ge::graphStatus TilingForAfdCamV2DispatchSendGraph(gert::TilingContext* c
         !IsVectorWithCapacity(context->GetInputShape(kControl), sizeof(deep_ep::afd::AfdDispatchControl)) ||
         !IsExactVector(context->GetInputShape(kIssueDomain), kIssueDomainBytes) ||
         !IsExactVector(context->GetInputShape(kTxnCell), kTxnCellBytes) ||
-        !IsExactVector(context->GetInputShape(kValidTokens), static_cast<int64_t>(sizeof(int32_t))) ||
+        !IsExactVector(context->GetInputShape(kValidTokens), 1) ||
         !IsStorageMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8, config.model)) ||
         !IsStorageMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, config.model.topK) ||
         !IsStorageMatrix(context->GetOutputShape(kDstGsgeIdx), rows, config.model.topK) ||

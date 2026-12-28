@@ -42,7 +42,8 @@ struct alignas(128) CamV2IssueDomain {
 static_assert(sizeof(CamV2IssueDomain) == 128, "CamV2IssueDomain must be 128B");
 
 // One immutable-per-transaction snapshot per registered slot/window.
-// Written by the DS control-owner AIV; read-only by CR and verification paths.
+// DS publishes the snapshot. CR retains its generation and retires the phase
+// only after all AIVs finish. Admission errors prevent reuse.
 struct alignas(128) CamV2TxnCell {
     uint64_t base_generation;
     uint32_t phase;

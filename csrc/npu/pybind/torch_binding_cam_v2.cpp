@@ -768,6 +768,88 @@ std::tuple<at::Tensor, at::Tensor> combine_recv_v2(
     return combine_recv_impl(topk_idx, buffer, context, return_control, ranks, rank,
         tokens, expected_f, generation, credit ? &*credit : nullptr, round_tokens);
 }
+
+// Phase 3 CAM V2 Graph Replay operators. The token count and generation are
+// NOT part of the tiling: DS reads the live NPU `valid_tokens` int32[1] and
+// advances the issue-domain cursor on device, while CR reads the immutable
+// txn-cell snapshot written by DS. A single captured graph can therefore be
+// replayed with any 0 <= N <= capacity_tokens without re-tiling.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> dispatch_send_graph(
+    const at::Tensor& x, const at::Tensor& sf, const at::Tensor& topk_idx, const at::Tensor& topk_weights,
+    const at::Tensor& recv_buffer, const at::Tensor& native_workspace, const at::Tensor& device_context,
+    const at::Tensor& control, const at::Tensor& issue_domain, const at::Tensor& txn_cell,
+    const at::Tensor& valid_tokens, int64_t physical_ranks, int64_t rank, int64_t capacity_tokens,
+    int64_t sf_token_stride, int64_t sf_hidden_stride, int64_t use_pa_slot, int64_t model_layer,
+    int64_t pa_comm_round_tokens)
+{
+    TORCH_CHECK(x.dim() == 2, "CAM V2 graph DS expects a matrix");
+    const auto model = AfdNativeCapacity::InputGeometry(x.size(1));
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    TORCH_CHECK(rank >= 0 && rank < AfdNativeCapacity::SourceSlots(physical_ranks), "Expected an A rank");
+    const bool pa_device = pa_comm_round_tokens != 0;
+    const auto capacity = pa_device ? AfdNativeCapacity::kPaMaxMicrobatchTokens : kMaxTokensPerRank;
+    TORCH_CHECK(capacity_tokens >= 0 && capacity_tokens <= capacity, "Invalid graph DS token capacity");
+    const auto device = x.device();
+    TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1, "Expected an NPU activation");
+    const bool fp8 = x.scalar_type() == at::kFloat8_e4m3fn;
+    TORCH_CHECK(fp8 || x.scalar_type() == at::kBFloat16, "Expected Native BF16 or FP8 E4M3FN activation");
+    TORCH_CHECK(x.size(0) >= std::max<int64_t>(1, capacity_tokens) && x.size(1) == model.hidden &&
+        x.is_contiguous() && topk_idx.dim() == 2 && topk_idx.size(0) == x.size(0) &&
+        topk_idx.size(1) == model.topK && topk_weights.sizes() == topk_idx.sizes() &&
+        topk_idx.scalar_type() == at::kLong && topk_weights.scalar_type() == at::kFloat &&
+        topk_idx.is_contiguous() && topk_weights.is_contiguous(),
+        "Invalid graph DS activation or route shape");
+    TORCH_CHECK(sf.dim() == 2 && sf.scalar_type() == at::kShort &&
+        (fp8 ? sf.size(0) == x.size(0) && sf.size(1) == model.scalePairs : sf.numel() == 1),
+        "Expected packed Native SF or the BF16 dummy SF");
+    for (const auto* tensor : {&recv_buffer, &native_workspace, &device_context, &control, &issue_domain, &txn_cell}) {
+        TORCH_CHECK(tensor->device() == device && tensor->dim() == 1 && tensor->is_contiguous() &&
+            tensor->scalar_type() == at::kByte, "Expected a contiguous owner byte vector");
+    }
+    TORCH_CHECK(valid_tokens.device() == device && valid_tokens.dim() == 1 && valid_tokens.numel() == 1 &&
+        valid_tokens.is_contiguous() && valid_tokens.scalar_type() == at::kInt,
+        "Expected a live int32[1] validTokens cell");
+    const c10_npu::NPUGuard device_guard(device);
+    const auto metadata_bytes = AfdNativeCapacity::DispatchMetadataBytes(fp8, model);
+    auto metadata = at::empty({x.size(0), metadata_bytes}, x.options().dtype(at::kByte));
+    auto dst_slot = at::empty({x.size(0), model.topK}, x.options().dtype(at::kInt));
+    auto dst_gsge = at::empty_like(dst_slot);
+    const OwnerByteView inbox{recv_buffer}, scratch{native_workspace}, context_view{device_context},
+        control_view{control}, domain_view{issue_domain}, cell_view{txn_cell};
+    EXEC_NPU_CMD(aclnnAfdCamV2DispatchSendGraph, x, sf, topk_idx, topk_weights, inbox, scratch,
+        context_view, control_view, domain_view, cell_view, valid_tokens, physical_ranks, rank, capacity_tokens,
+        sf_token_stride, sf_hidden_stride, use_pa_slot, model_layer, pa_comm_round_tokens,
+        metadata, dst_slot, dst_gsge);
+    return {metadata, dst_slot, dst_gsge};
+}
+
+std::tuple<at::Tensor, at::Tensor> combine_recv_graph(
+    const at::Tensor& topk_idx, const at::Tensor& buffer, const at::Tensor& device_context,
+    const at::Tensor& return_control, const at::Tensor& txn_cell, int64_t physical_ranks, int64_t rank,
+    int64_t capacity_tokens, int64_t expected_f, int64_t retire_pa_slot, int64_t pa_comm_round_tokens)
+{
+    TORCH_CHECK(AfdNativeCapacity::ValidWorld(physical_ranks), "Invalid CAM V2 transport extent");
+    const auto model = deep_ep::afd::ReturnGeometry(buffer.numel(), physical_ranks);
+    const auto f = AfdNativeCapacity::FfnRanks(physical_ranks);
+    TORCH_CHECK(rank >= 0 && rank < AfdNativeCapacity::SourceSlots(physical_ranks) &&
+        expected_f >= 0 && expected_f < (1LL << f), "Invalid CR rank or membership");
+    const bool pa_device = pa_comm_round_tokens != 0;
+    const auto capacity = pa_device ? AfdNativeCapacity::kPaMaxMicrobatchTokens : kMaxTokensPerRank;
+    TORCH_CHECK(capacity_tokens >= 0 && capacity_tokens <= capacity, "Invalid graph CR token capacity");
+    const auto device = topk_idx.device();
+    check_owner_views(device, {&buffer, &device_context, &return_control, &txn_cell});
+    const auto rows = capacity_tokens == 0 ? 1 : capacity_tokens;
+    TORCH_CHECK(topk_idx.dim() == 2 && topk_idx.size(0) >= rows && topk_idx.size(1) == model.topK &&
+        topk_idx.scalar_type() == at::kLong && topk_idx.is_contiguous(),
+        "Expected the original Native route indices");
+    const c10_npu::NPUGuard device_guard(device);
+    auto x = at::empty({rows, model.hidden}, topk_idx.options().dtype(at::kBFloat16));
+    auto weights = at::empty({rows, model.topK}, topk_idx.options().dtype(at::kFloat));
+    const OwnerByteView inbox{buffer}, context_view{device_context}, done{return_control}, cell_view{txn_cell};
+    EXEC_NPU_CMD(aclnnAfdCamV2CombineRecvGraph, topk_idx, inbox, context_view, done, cell_view,
+        physical_ranks, rank, capacity_tokens, expected_f, retire_pa_slot, pa_comm_round_tokens, x, weights);
+    return {x, weights};
+}
 }  // namespace
 
 pybind11::dict resolve_v2_operator_providers()
@@ -918,4 +1000,18 @@ TORCH_LIBRARY_FRAGMENT(afd_ascend, ops)
         "Tensor(a!) buffer, Tensor(b!) workspace, Tensor device_context, Tensor return_control, "
         "int physical_ranks, int rank) -> Tensor");
     ops.impl("afd_combine_send_da_v2", torch::kPrivateUse1, &afd_plugin::cam_v2::combine_send_da);
+}
+
+TORCH_LIBRARY_FRAGMENT(afd_ascend, ops)
+{
+    ops.def("afd_cam_v2_dispatch_send_graph(Tensor x, Tensor sf, Tensor topk_idx, Tensor topk_weights, "
+        "Tensor(a!) recv_buffer, Tensor(b!) native_workspace, Tensor(c!) device_context, Tensor(d!) control, "
+        "Tensor(e!) issue_domain, Tensor(f!) txn_cell, Tensor valid_tokens, int physical_ranks, int rank, "
+        "int capacity_tokens, int sf_token_stride, int sf_hidden_stride, int use_pa_slot=0, int model_layer=0, "
+        "int pa_comm_round_tokens=0) -> (Tensor, Tensor, Tensor)");
+    ops.impl("afd_cam_v2_dispatch_send_graph", torch::kPrivateUse1, &afd_plugin::cam_v2::dispatch_send_graph);
+    ops.def("afd_cam_v2_combine_recv_graph(Tensor topk_idx, Tensor buffer, Tensor(a!) device_context, "
+        "Tensor(b!) return_control, Tensor(c!) txn_cell, int physical_ranks, int rank, int capacity_tokens, "
+        "int expected_f, int retire_pa_slot=0, int pa_comm_round_tokens=0) -> (Tensor, Tensor)");
+    ops.impl("afd_cam_v2_combine_recv_graph", torch::kPrivateUse1, &afd_plugin::cam_v2::combine_recv_graph);
 }

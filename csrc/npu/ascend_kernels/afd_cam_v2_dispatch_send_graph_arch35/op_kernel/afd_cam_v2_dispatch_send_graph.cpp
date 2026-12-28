@@ -27,7 +27,8 @@ __aicore__ inline void RunNativeDispatchSendTile(
     GM_ADDR x, GM_ADDR sf, GM_ADDR topkIdx, GM_ADDR topkWeights, GM_ADDR recvBuffer,
     GM_ADDR nativeWorkspace, GM_ADDR deviceContext, GM_ADDR control, GM_ADDR metadataSendBuffer,
     GM_ADDR dstBufferSlotIdx, GM_ADDR dstGsgeIdx, const AfdCamV2DispatchSendGraphTilingData& args,
-    uint64_t generation, int32_t numTokens)
+    uint64_t generation, uint64_t baseGeneration, uint64_t roundIndex, uint64_t batchTokens,
+    uint64_t roundTokens, int32_t numTokens)
 {
     deep_ep::afd_dispatch_send_impl<Ranks, Spec::kExperts, Spec::kTopK, kExpertAlignment,
         false, false, kVecCores, Spec::kHidden * BytesPerElement, ScalePacks,
@@ -38,7 +39,7 @@ __aicore__ inline void RunNativeDispatchSendTile(
         reinterpret_cast<__gm__ int*>(dstBufferSlotIdx), reinterpret_cast<__gm__ int*>(dstGsgeIdx),
         recvBuffer, nativeWorkspace, deviceContext,
         reinterpret_cast<__gm__ deep_ep::afd::AfdDispatchControl*>(control), generation, args.modelLayer,
-        0, 0, 0, 0, args.rank, numTokens,
+        baseGeneration, roundIndex, batchTokens, roundTokens, args.rank, numTokens,
         args.sfTokenStride, args.sfHiddenStride);
 }
 
@@ -57,42 +58,53 @@ __aicore__ inline void RunDaDispatchSend(
 
     int32_t numTokens = 0;
     uint64_t generation = 0;
-    bool overflow = false;
 
     if (AscendC::GetBlockIdx() == 0) {
+        // DS reuse guard: only an Empty cell with no sticky error may publish.
+        const uint32_t phase = AscendC::ReadGmByPassDCache(&cell->phase);
+        const uint32_t sticky = AscendC::ReadGmByPassDCache(&cell->error);
         numTokens = AscendC::ReadGmByPassDCache(liveTokens);
-        if (numTokens < 0 || numTokens > args.capacityTokens) {
-            overflow = true;
-            asc_store_dev(&cell->base_generation, 0ULL);
+        if (phase != kCamV2TxnPhaseEmpty || sticky != kCamV2TxnErrNone) {
+            // Keep the first error sticky. All AIVs read the same phase after SyncAll.
+            if (sticky == kCamV2TxnErrNone) {
+                asc_store_dev(&cell->error, kCamV2TxnErrInvalidRange);
+            }
             asc_store_dev(&cell->phase, kCamV2TxnPhaseError);
-            asc_store_dev(&cell->mode, kCamV2TxnModeDa);
-            asc_store_dev(&cell->reserved_rounds, 0u);
-            asc_store_dev(&cell->issued_round, 0u);
-            asc_store_dev(&cell->valid_tokens, static_cast<uint32_t>(numTokens));
-            asc_store_dev(&cell->error, kCamV2TxnErrTokenOverflow);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        } else if (numTokens < 0 || numTokens > args.capacityTokens || numTokens > kMaxTokensPerRank) {
+            CamV2TxnCell snap = {};
+            snap.base_generation = 0;
+            snap.phase = kCamV2TxnPhaseError;
+            snap.mode = kCamV2TxnModeDa;
+            snap.reserved_rounds = 0;
+            snap.issued_round = 0;
+            snap.valid_tokens = static_cast<uint32_t>(numTokens);
+            snap.error = kCamV2TxnErrTokenOverflow;
+            cam_v2_publish_txn_cell(cell, snap);
         } else {
             generation = cam_v2_claim_range_dev(domain, 1);
             if (generation == 0) {
-                overflow = true;
-                asc_store_dev(&cell->phase, kCamV2TxnPhaseError);
-                asc_store_dev(&cell->error, kCamV2TxnErrNotArmed);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                CamV2TxnCell snap = {};
+                snap.phase = kCamV2TxnPhaseError;
+                snap.mode = kCamV2TxnModeDa;
+                snap.error = kCamV2TxnErrNotArmed;
+                cam_v2_publish_txn_cell(cell, snap);
             } else {
-                asc_store_dev(&cell->base_generation, generation);
-                asc_store_dev(&cell->phase, kCamV2TxnPhaseReady);
-                asc_store_dev(&cell->mode, kCamV2TxnModeDa);
-                asc_store_dev(&cell->reserved_rounds, 1u);
-                asc_store_dev(&cell->issued_round, 0u);
-                asc_store_dev(&cell->valid_tokens, static_cast<uint32_t>(numTokens));
-                asc_store_dev(&cell->error, kCamV2TxnErrNone);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                CamV2TxnCell snap = {};
+                snap.base_generation = generation;
+                snap.phase = kCamV2TxnPhaseReady;
+                snap.mode = kCamV2TxnModeDa;
+                snap.reserved_rounds = 1;
+                snap.issued_round = 0;
+                snap.valid_tokens = static_cast<uint32_t>(numTokens);
+                snap.error = kCamV2TxnErrNone;
+                cam_v2_publish_txn_cell(cell, snap);
             }
         }
     }
     AscendC::SyncAll<true>();
 
-    if (overflow) {
+    if (asc_load_dev(&cell->phase) != kCamV2TxnPhaseReady) {
         return;
     }
     generation = AscendC::ReadGmByPassDCache(&cell->base_generation);
@@ -104,11 +116,13 @@ __aicore__ inline void RunDaDispatchSend(
     if (numTokens <= kSmallDispatchTokens) {
         RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, numTokens);
+            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, 0, 0,
+            static_cast<uint64_t>(numTokens), 0, numTokens);
     } else {
         RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, (kMaxTokensPerRank + kVecCores - 1) / kVecCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, numTokens);
+            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, 0, 0,
+            static_cast<uint64_t>(numTokens), 0, numTokens);
     }
     AscendC::SyncAll<true>();
 }
@@ -131,53 +145,65 @@ __aicore__ inline void RunPaDispatchSend(
 
     int32_t numTokens = 0;
     uint64_t generation = 0;
-    bool failed = false;
 
     if (AscendC::GetBlockIdx() == 0) {
+        // DS reuse guard: only an Empty cell with no sticky error may publish.
+        const uint32_t phase = AscendC::ReadGmByPassDCache(&cell->phase);
+        const uint32_t sticky = AscendC::ReadGmByPassDCache(&cell->error);
         numTokens = AscendC::ReadGmByPassDCache(liveTokens);
-        if (numTokens < 0 || numTokens > args.capacityTokens) {
-            failed = true;
-            asc_store_dev(&cell->base_generation, 0ULL);
+        if (phase != kCamV2TxnPhaseEmpty || sticky != kCamV2TxnErrNone) {
+            // Keep the first error sticky. All AIVs read the same phase after SyncAll.
+            if (sticky == kCamV2TxnErrNone) {
+                asc_store_dev(&cell->error, kCamV2TxnErrInvalidRange);
+            }
             asc_store_dev(&cell->phase, kCamV2TxnPhaseError);
-            asc_store_dev(&cell->mode, kCamV2TxnModePa);
-            asc_store_dev(&cell->reserved_rounds, 0u);
-            asc_store_dev(&cell->issued_round, 0u);
-            asc_store_dev(&cell->valid_tokens, static_cast<uint32_t>(numTokens));
-            asc_store_dev(&cell->error, kCamV2TxnErrTokenOverflow);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        } else if (numTokens < 0 || numTokens > args.capacityTokens || numTokens > kMaxTokensPerRank) {
+            CamV2TxnCell snap = {};
+            snap.base_generation = 0;
+            snap.phase = kCamV2TxnPhaseError;
+            snap.mode = kCamV2TxnModePa;
+            snap.reserved_rounds = 0;
+            snap.issued_round = 0;
+            snap.valid_tokens = static_cast<uint32_t>(numTokens);
+            snap.error = kCamV2TxnErrTokenOverflow;
+            cam_v2_publish_txn_cell(cell, snap);
         } else {
             const auto done = control + sizeof(AfdDispatchControl);
             auto* credit = pa_slot_credit(done);
             const uint64_t reservedGen = AscendC::ReadGmByPassDCache(&credit->reserved_generation);
             const uint64_t creditGen = AscendC::ReadGmByPassDCache(&credit->credit_generation);
             if (!can_reserve_pa_slot(reservedGen, creditGen, 1)) {
-                failed = true;
-                asc_store_dev(&cell->phase, kCamV2TxnPhaseError);
-                asc_store_dev(&cell->error, kCamV2TxnErrNotArmed);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                CamV2TxnCell snap = {};
+                snap.phase = kCamV2TxnPhaseError;
+                snap.mode = kCamV2TxnModePa;
+                snap.error = kCamV2TxnErrNotArmed;
+                cam_v2_publish_txn_cell(cell, snap);
             } else {
                 generation = cam_v2_claim_range_dev(domain, reserved);
                 if (generation == 0 || !afd::cam_v2::graph::cam_v2_valid_pa_base_dev(generation, reserved)) {
-                    failed = true;
-                    asc_store_dev(&cell->phase, kCamV2TxnPhaseError);
-                    asc_store_dev(&cell->error, kCamV2TxnErrGenExhausted);
-                    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                    CamV2TxnCell snap = {};
+                    snap.phase = kCamV2TxnPhaseError;
+                    snap.mode = kCamV2TxnModePa;
+                    snap.error = kCamV2TxnErrGenExhausted;
+                    cam_v2_publish_txn_cell(cell, snap);
                 } else {
-                    asc_store_dev(&cell->base_generation, generation);
-                    asc_store_dev(&cell->phase, kCamV2TxnPhaseReady);
-                    asc_store_dev(&cell->mode, kCamV2TxnModePa);
-                    asc_store_dev(&cell->reserved_rounds, static_cast<uint32_t>(reserved));
-                    asc_store_dev(&cell->issued_round, 0u);
-                    asc_store_dev(&cell->valid_tokens, static_cast<uint32_t>(numTokens));
-                    asc_store_dev(&cell->error, kCamV2TxnErrNone);
-                    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                    CamV2TxnCell snap = {};
+                    snap.base_generation = generation;
+                    snap.phase = kCamV2TxnPhaseReady;
+                    snap.mode = kCamV2TxnModePa;
+                    snap.reserved_rounds = static_cast<uint32_t>(reserved);
+                    snap.issued_round = 0;
+                    snap.valid_tokens = static_cast<uint32_t>(numTokens);
+                    snap.error = kCamV2TxnErrNone;
+                    cam_v2_publish_txn_cell(cell, snap);
                 }
             }
         }
     }
     AscendC::SyncAll<true>();
 
-    if (failed) {
+    if (asc_load_dev(&cell->phase) != kCamV2TxnPhaseReady) {
         return;
     }
     generation = AscendC::ReadGmByPassDCache(&cell->base_generation);
@@ -189,11 +215,13 @@ __aicore__ inline void RunPaDispatchSend(
     if (numTokens <= kSmallDispatchTokens) {
         RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, numTokens);
+            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, generation, 0,
+            static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), numTokens);
     } else {
         RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, (kMaxTokensPerRank + kVecCores - 1) / kVecCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, numTokens);
+            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, generation, 0,
+            static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), numTokens);
     }
     AscendC::SyncAll<true>();
 }
