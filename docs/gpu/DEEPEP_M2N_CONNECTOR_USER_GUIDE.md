@@ -342,19 +342,28 @@ directory;
 [NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
 
 - Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
-- The block builds the tested commit, fetched by its full hash.
+- The block builds the tested commit, fetched by its full hash. It is one
+  `&&` chain: it stops at the first failing command and builds only after
+  checking that `HEAD` is the tested commit.
+- Meson 1.12.1 is the version NIXL main's wheel build pins
+  ([`contrib/build-wheel.sh`](https://github.com/ai-dynamo/nixl/blob/9823009b5f01b0ed27b4053bbb928ddb15b96308/contrib/build-wheel.sh#L124)):
+  with Meson 1.13, `meson setup` stops at the EP runtime's check "UCX device
+  API with CUDA IPC is unavailable".
 - The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
 
 ```bash
 mkdir nixl && cd nixl && git init &&
-  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
-python3 -m pip install meson ninja
-export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
-export CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
-meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
-  -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
-  -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
-meson compile -C build && meson install -C build
+  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b &&
+  git checkout FETCH_HEAD &&
+  [ "$(git rev-parse HEAD)" = 2df93f250d08cbcf213f8156af5349152ea2ee0b ] &&
+  python3 -m pip install meson==1.12.1 ninja &&
+  export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig &&
+  CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include &&
+  export CPATH &&
+  meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+    -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+    -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false &&
+  meson compile -C build && meson install -C build
 ```
 
 **Step 6. Set the runtime paths and check the install.** Every Attention and
