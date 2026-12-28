@@ -476,20 +476,23 @@ def _is_afd_async_attention_config(vllm_config: VllmConfig) -> bool:
     )
 
 
-def apply_async_dp_engine_patch() -> bool:
+def apply_async_dp_engine_patch(*, preserve_backend: bool = False) -> bool:
     """Install the async-DP patches against the current vLLM bindings.
 
-    vLLM-Ascend installs platform patches after general plugins and also wraps
-    ``EngineCoreProc.run_engine_core``. Re-applying this installer after the
-    final AFD Attention config is built ensures the process target captured by
-    vLLM uses AFD's async-DP entry point. The caller scopes that late install to
-    AFD async Attention, so non-AFD and FFN Ascend scheduling remain untouched.
+    Ascend can install its process entry point before or after general plugins.
+    Preserve an existing backend entry at import so ordinary launches still run
+    Ascend config initialization and scheduler selection. Only async Attention
+    explicitly rebinds the target after the final config is built.
     """
 
     if not _is_target_vllm_compatible(allow_missing=False):
         return False
 
-    EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
+    if not preserve_backend or EngineCoreProc.run_engine_core.__module__ in (
+        EngineCoreProc.__module__,
+        __name__,
+    ):
+        EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
     engine_utils_module.launch_core_engines = launch_core_engines
     core_client_module.launch_core_engines = launch_core_engines
     # The CLI can bind the launch function before general plugins are loaded.
@@ -499,7 +502,7 @@ def apply_async_dp_engine_patch() -> bool:
     return True
 
 
-apply_async_dp_engine_patch()
+apply_async_dp_engine_patch(preserve_backend=True)
 
 
 __all__ = ["apply_async_dp_engine_patch"]

@@ -10,9 +10,9 @@ import json
 import sys
 import threading
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -91,10 +91,8 @@ def test_async_startup_requires_dynamic_quantization_for_v4(
             fail_if_unsupported_npu_afd_features(config)
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v2", "deepseek_v3"])
-def test_sync_camp2p_does_not_require_layered_async_weights(
-    modules, monkeypatch, model_type
-):
+@pytest.fixture
+def camp2p_config_parser(modules, monkeypatch):
     class CAMP2PExtraInfo:
         def validate_supported(self):
             pass
@@ -107,6 +105,12 @@ def test_sync_camp2p_does_not_require_layered_async_weights(
     )
     monkeypatch.setitem(sys.modules, connector.__name__, connector)
     monkeypatch.setitem(sys.modules, factory.__name__, factory)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v2", "deepseek_v3"])
+def test_sync_camp2p_does_not_require_layered_async_weights(
+    camp2p_config_parser, model_type
+):
     config = npu_vllm_config(connector="CAMP2pAFDConnector", use_mla=True)
     config.model_config.hf_text_config.model_type = model_type
 
@@ -359,7 +363,6 @@ def test_full_row_bound_precedes_hccl_creation(
         hccl_buffer_size_mb=256,
         local_rank=0,
         vllm_config=SimpleNamespace(
-            use_v2_model_runner=True,
             parallel_config=SimpleNamespace(enable_dbo=False, use_ubatching=False),
         ),
         graph_startup=AsyncCAMGraphStartup(rank, tp, tp + 1),
@@ -619,11 +622,14 @@ def npu_worker(request, ffn_owners, monkeypatch):
     _, _, ffn_module = ffn_owners
     role = request.param
     events = []
+
+    def create_runner(config, device):
+        events.append("runner")
+        return SimpleNamespace(pool=worker.pool)
+
     if role == "attention":
         runner_module = ModuleType("afd_plugin.v1.worker.npu.attention_model_runner_v2")
-        runner_module.__dict__["AFDNPUAttentionModelRunnerV2"] = lambda *args: (
-            events.append("runner")
-        )
+        runner_module.__dict__["AFDNPUAttentionModelRunnerV2"] = create_runner
         monkeypatch.setitem(sys.modules, runner_module.__name__, runner_module)
         module = load_host_module(
             monkeypatch, "afd_plugin.v1.worker.npu.attention_worker"
@@ -632,9 +638,7 @@ def npu_worker(request, ffn_owners, monkeypatch):
     else:
         module = ffn_module
         worker_class = module.AFDNPUFFNWorker
-        monkeypatch.setattr(
-            module, "create_npu_ffn_model_runner", lambda *args: events.append("runner")
-        )
+        monkeypatch.setattr(module, "create_npu_ffn_model_runner", create_runner)
         module.get_ascend_device_type.return_value = module.AscendDeviceType.A3
     config = npu_vllm_config(
         role=role,
@@ -660,9 +664,34 @@ def npu_worker(request, ffn_owners, monkeypatch):
     worker = worker_class.__new__(worker_class)
     worker.vllm_config = config
     worker.model_config = config.model_config
+    compilation = SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
     harness = SimpleNamespace(
-        worker=worker, module=module, events=events, fail_ops=False
+        worker=worker,
+        module=module,
+        events=events,
+        fail_ops=False,
+        compilation=compilation,
     )
+    ascend_config = sys.modules["vllm_ascend.ascend_config"].get_ascend_config()
+    ascend_config.ascend_compilation_config = compilation
+    kernel = sys.modules["vllm_ascend.compilation.static_kernel"]
+    kernel.initialize_static_kernel_runtime.side_effect = lambda config, *, capture: (
+        events.append("capture" if capture else "compile")
+    )
+    worker._release_static_kernel_runtime = lambda: events.append("release")
+
+    def init_workspace(device, num_ubatches, num_lanes=1, alloc_context=nullcontext):
+        events.append("workspace")
+
+        def scratch_pool():
+            with alloc_context():
+                return worker.pool
+
+        harness.workspaces = {
+            (stage, lane): scratch_pool
+            for stage in range(num_ubatches)
+            for lane in range(num_lanes)
+        }
 
     def initialize_device():
         events.append("device")
@@ -675,16 +704,13 @@ def npu_worker(request, ffn_owners, monkeypatch):
 
     worker._init_device = initialize_device
     monkeypatch.setattr(module, "ensure_afd_async_ops_available", load_ops)
-    monkeypatch.setattr(
-        module, "init_workspace_manager", lambda *args: events.append("workspace")
-    )
+    monkeypatch.setattr(module, "init_workspace_manager", init_workspace)
     return harness
 
 
 @pytest.mark.parametrize(
     "invalid,error",
     [
-        ("v1", "requires ModelRunnerV2"),
         ("pp", "does not support PP or CP"),
         ("world", "ranks must match DP"),
         ("ep", "static expert parallelism"),
@@ -696,9 +722,7 @@ def test_worker_rejects_deployment_before_device_initialization(
     npu_worker, invalid, error
 ):
     config = npu_worker.worker.vllm_config
-    if invalid == "v1":
-        config.use_v2_model_runner = False
-    elif invalid == "pp":
+    if invalid == "pp":
         config.parallel_config.pipeline_parallel_size = 2
     elif invalid == "world":
         config.parallel_config.data_parallel_size += 1
@@ -722,6 +746,72 @@ def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     parallel = worker.vllm_config.parallel_config
     assert parallel.enable_dbo == (worker.afd_expected_role == "attention")
     assert parallel.all2all_backend == "flashinfer_all2allv"
+
+
+def test_worker_separates_runner_storage_and_late_workspace_growth(npu_worker):
+    worker = npu_worker.worker
+    worker.init_device()
+    assert worker.model_runner.pool == "runtime"
+    assert worker.pool == "default"
+    stages = 2 if worker.afd_expected_role == "attention" else 1
+    assert [grow() for grow in npu_worker.workspaces.values()] == ["workspace"] * stages
+    assert worker.pool == "default"
+
+
+def test_dspark_keeps_a_separate_workspace_only_on_attention(npu_worker):
+    worker = npu_worker.worker
+    config = npu_dspark_config(role=worker.afd_expected_role)
+    config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+    config.parallel_config.worker_cls = worker.vllm_config.parallel_config.worker_cls
+    config.parallel_config.all2all_backend = "native-default"
+    config.speculative_config.uses_separate_workspace_lane = True
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.init_device()
+
+    assert npu_worker.workspaces[0, 0]() == "workspace"
+    if worker.afd_expected_role == "attention":
+        assert npu_worker.workspaces[0, 1]() == "workspace"
+    else:
+        assert (0, 1) not in npu_worker.workspaces
+
+
+def test_sync_workers_retain_explicit_ubatches_without_dbo(
+    npu_worker, camp2p_config_parser
+):
+    worker = npu_worker.worker
+    worker.vllm_config = npu_vllm_config(
+        role=worker.afd_expected_role,
+        worker_cls=worker.vllm_config.parallel_config.worker_cls,
+        all2all_backend="native-default",
+        data_parallel_size=2,
+        use_ubatching=True,
+        ubatch_size=2,
+        num_ubatches=2,
+    )
+    worker.model_config = worker.vllm_config.model_config
+    worker.init_device()
+    assert not worker.vllm_config.parallel_config.enable_dbo
+    assert [grow() for grow in npu_worker.workspaces.values()] == [
+        "workspace",
+        "workspace",
+    ]
+
+
+@pytest.mark.parametrize("npugraph_ex", [False, True])
+def test_only_attention_owns_static_kernel_capture_outside_npugraph_ex(
+    npu_worker, npugraph_ex
+):
+    worker = npu_worker.worker
+    npu_worker.compilation.enable_static_kernel = True
+    npu_worker.compilation.enable_npugraph_ex = npugraph_ex
+    worker.init_device()
+    expected = ["ops", "device", "workspace", "runner"]
+    if worker.afd_expected_role == "attention":
+        worker.shutdown()
+        if not npugraph_ex:
+            expected.extend(["capture", "release"])
+    assert npu_worker.events == expected
 
 
 @pytest.mark.parametrize("npu_worker", ["attention"], indirect=True)
@@ -928,68 +1018,185 @@ def test_worker_selects_runner_for_connector(ffn_owners, monkeypatch, async_conn
     assert worker.create_npu_ffn_model_runner(config, device) is selected.return_value
 
 
-@pytest.mark.parametrize("async_connector", [False, True])
-@pytest.mark.parametrize("speculative_tokens", [None, 3])
-def test_ffn_runner_loads_model_and_rejects_second_load(
-    ffn_owners, monkeypatch, async_connector, speculative_tokens
-):  # long-test: loader setup
+@pytest.fixture
+def ffn_load_environment(monkeypatch, ffn_owners):
     sync_runtime, async_runtime, _ = ffn_owners
-    runtime = async_runtime if async_connector else sync_runtime
-    calls = MagicMock()
-    monkeypatch.setattr(runtime, "create_afd_npu_profiler", lambda role: None)
-    connector = SimpleNamespace(
-        ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
-    )
-    device, model = SimpleNamespace(type="npu"), object()
-    connector_name = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
-    config = npu_vllm_config(role="ffn", connector=connector_name)
-    config.model_config.enforce_eager = False
-    config.model_config.hf_config = SimpleNamespace(num_hidden_layers=43)
-    config.scheduler_config.max_num_seqs = 6
-    config.load_config = object()
-    if speculative_tokens is not None:
-        config.speculative_config = SimpleNamespace(
-            method="mtp", num_speculative_tokens=speculative_tokens
+    state = SimpleNamespace(pool="default", capacity=0, mask_ready=False)
+
+    @contextmanager
+    def allocation(pool):
+        previous, state.pool = state.pool, pool
+        try:
+            yield
+        finally:
+            state.pool = previous
+
+    def reserve(config, max_seqs, width):
+        state.capacity = max_seqs * width
+
+    def build_mask(config, device):
+        state.mask_ready = True
+
+    def load_model(*, vllm_config, model_config):
+        return SimpleNamespace(
+            pool=state.pool,
+            capacity=state.capacity,
+            mask_ready=state.mask_ready,
+            config=vllm_config,
+            checkpoint=model_config,
         )
-    monkeypatch.setattr(
-        sync_runtime.current_platform, "get_global_graph_pool", calls.pool
-    )
-    owner = (
-        runtime.AsyncNPUFFNModelRunner
-        if async_connector
-        else runtime.AFDNPUFFNModelRunner
-    )
-    runner = owner(config, device, connector)
 
     def get_loader(load_config):
-        assert load_config is config.load_config
-        assert calls.mock_calls[-2:] == [
-            call.capacity(config, 6, 1 + (speculative_tokens or 0)),
-            call.mask(config, device),
-        ]
-        return SimpleNamespace(load_model=calls.load)
+        return SimpleNamespace(load_model=load_model)
 
-    calls.load.return_value = model
-    profiler = MagicMock()
-    profiler.__enter__.return_value.consumed_memory = 1234
     for name, attrs in (
-        ("vllm.model_executor.model_loader", {"get_model_loader": get_loader}),
-        ("vllm.utils.mem_utils", {"DeviceMemoryProfiler": lambda: profiler}),
+        (
+            "vllm.model_executor.model_loader",
+            {"get_model_loader": get_loader, "get_model": load_model},
+        ),
+        (
+            "vllm.utils.mem_utils",
+            {
+                "DeviceMemoryProfiler": lambda: nullcontext(
+                    SimpleNamespace(consumed_memory=1234)
+                )
+            },
+        ),
         (
             "vllm_ascend.ascend_forward_context",
-            {"set_mc2_tokens_capacity": calls.capacity, "set_mc2_mask": calls.mask},
+            {"set_mc2_tokens_capacity": reserve, "set_mc2_mask": build_mask},
         ),
     ):
         module = ModuleType(name)
         module.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
-    runner.load_model()
-    calls.load.assert_called_once_with(
-        vllm_config=config, model_config=config.model_config
+    monkeypatch.setattr(async_runtime, "create_afd_npu_profiler", lambda role: None)
+    monkeypatch.setattr(
+        sync_runtime.current_platform, "get_global_graph_pool", lambda: None
     )
-    assert runner.get_model() is model and runner.model_memory_usage == 1234
+
+    def make_runner(config, *, async_connector):
+        owner = (
+            async_runtime.AsyncNPUFFNModelRunner
+            if async_connector
+            else sync_runtime.AFDNPUFFNModelRunner
+        )
+        connector = SimpleNamespace(
+            ffn_session=sys.modules["afd_plugin.connectors.base"].FFNExecutionSession
+        )
+        config.model_config.hf_config.num_hidden_layers = 43
+        config.scheduler_config.max_num_seqs = 6
+        config.load_config = object()
+        return owner(config, SimpleNamespace(type="npu"), connector)
+
+    return SimpleNamespace(state=state, allocation=allocation, make_runner=make_runner)
+
+
+@pytest.mark.parametrize("async_connector", [False, True])
+@pytest.mark.parametrize("width,scoped", [(1, False), (4, True), (1, True)])
+def test_ffn_runner_loads_model_and_rejects_second_load(
+    ffn_load_environment, async_connector, width, scoped
+):
+    env = ffn_load_environment
+    connector = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
+    config = npu_vllm_config(role="ffn", connector=connector)
+    config.uniform_decode_query_len = width
+    if scoped:
+        config.speculative_config = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=width == 1,
+        )
+    runner = env.make_runner(config, async_connector=async_connector)
+    if scoped:
+        runner.load_model(
+            weights_allocation_context=env.allocation("weights"),
+            runtime_allocation_context=env.allocation("runtime"),
+        )
+    else:
+        runner.load_model()
+    assert env.state.pool == "default"
+    assert runner.get_model().pool == ("weights" if scoped else "default")
+    assert runner.get_model().mask_ready
+    assert runner.get_model().capacity == config.scheduler_config.max_num_seqs * width
+    assert runner.model_memory_usage == 1234
     with pytest.raises(RuntimeError, match="already loaded"):
         runner.load_model()
+
+
+@pytest.fixture
+def dspark_load_environment(ffn_load_environment, monkeypatch):
+    env = ffn_load_environment
+    config = npu_dspark_config(role="ffn")
+    config.model_config.model = "target"
+    config.quant_config = "target-quantizer"
+    config.uniform_decode_query_len = (
+        1 + config.speculative_config.num_speculative_tokens
+    )
+    spec = config.speculative_config
+    spec.draft_load_config = "draft-source"
+    config.kernel_config = SimpleNamespace(moe_backend="target-backend")
+    spec.apply_draft_overrides = lambda draft: replace(
+        draft, kernel_config=SimpleNamespace(moe_backend="draft-backend")
+    )
+    env.state.target = config
+    env.state.draft = False
+
+    @contextmanager
+    def draft_context():
+        env.state.draft = True
+        try:
+            yield
+        finally:
+            env.state.draft = False
+
+    def replace(config, **updates):
+        new = SimpleNamespace(**(vars(config) | updates))
+        if not env.state.draft:
+            env.state.target = new
+        return new
+
+    monkeypatch.setitem(vars(sys.modules["vllm.config"]), "replace", replace)
+    monkeypatch.setitem(
+        vars(sys.modules["vllm_ascend.ascend_config"]),
+        "draft_config_context",
+        draft_context,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.utils",
+        SimpleNamespace(
+            get_draft_load_config=lambda cfg: cfg.speculative_config.draft_load_config
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.utils",
+        SimpleNamespace(get_draft_quant_config=lambda cfg: "separate-quantizer"),
+    )
+    return env, config
+
+
+@pytest.mark.parametrize(
+    "checkpoint,quantizer",
+    [("target", "target-quantizer"), ("separate", "separate-quantizer")],
+)
+def test_dspark_ffn_load_keeps_target_config_and_resolves_draft_weights(
+    dspark_load_environment, checkpoint, quantizer
+):
+    env, config = dspark_load_environment
+    config.speculative_config.draft_model_config.model = checkpoint
+    runner = env.make_runner(config, async_connector=True)
+    runner.load_model(weights_allocation_context=env.allocation("weights"))
+
+    assert env.state.target is config and not env.state.draft
+    assert runner.get_model().config.quant_config == "target-quantizer"
+    assert runner.draft_model.checkpoint.model == checkpoint
+    assert runner.draft_model.config.quant_config == quantizer
+    assert runner.draft_model.config.load_config == "draft-source"
+    assert runner.draft_model.config.kernel_config.moe_backend == "draft-backend"
+    assert runner.get_model().config.kernel_config.moe_backend == "target-backend"
+    assert runner.draft_model.pool == "weights"
 
 
 @pytest.fixture

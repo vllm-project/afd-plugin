@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import re
 import runpy
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -89,3 +91,68 @@ def test_mega_native_registration_uses_one_op_type(suffix: str):
         )
     api = (op / f"op_api/aclnn_afd_async_{suffix}.cpp").read_text()
     assert f"aclnnInner{op_type}GetWorkspaceSize(" in api
+
+
+@pytest.fixture
+def mega_sdk_probe(tmp_path: Path) -> Path:
+    if shutil.which("cmake") is None:
+        pytest.skip("cmake is required for the Mega SDK probe")
+    common = tmp_path / "common"
+    for header in (
+        "op_kernel/mc2_moe_context.h",
+        "op_kernel/mc2_kernel_utils.h",
+        "op_kernel/mc2_exception_dump.h",
+        "op_kernel/math_util.h",
+        "blaze/gemm/block/block_mmad.h",
+        "blaze/gemm/block/block_mmad_qbmm_mx.h",
+        "blaze/gemm/utils/layout_struct.h",
+        "blaze/gemm/tile/copy_weight_ub_to_l1.h",
+        "blaze/gemm/tile/shift_w4_to_w8.h",
+        "blaze/gemm/tile/tile_trait.h",
+        "blaze/gemm/tile/copy_gm_to_ub.h",
+        "tensor_api/include/tensor_api/tensor.h",
+    ):
+        path = common / header
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (common / "tensor_api/impl").mkdir()
+    # A different OpBase tree must not supply the bare kernel header.
+    (tmp_path / "include").mkdir()
+    (tmp_path / "include/quantize_functions.h").touch()
+    root = Path(__file__).resolve().parents[3]
+    sdk = root / "csrc/npu/ascend_kernels/cmake_files/cmake/mega_sdk.cmake"
+    probe = tmp_path / "probe.cmake"
+    probe.write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        'set(MEGA_TRANSFORMER_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/common")\n'
+        'set(MEGA_OPBASE_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/include")\n'
+        f'include("{sdk.as_posix()}")\n'
+        "find_file(HEADER quantize_functions.h PATHS "
+        "${MEGA_KERNEL_SDK_INCLUDES} NO_DEFAULT_PATH)\n"
+        'file(WRITE "${CMAKE_CURRENT_LIST_DIR}/resolved.txt" "${HEADER}")\n',
+        encoding="utf-8",
+    )
+    return probe
+
+
+@pytest.mark.parametrize("layout", ["op_kernel", "moe/op_kernel", None])
+def test_split_mega_resolves_quantization_from_selected_sdk(
+    mega_sdk_probe: Path, layout: str | None
+):
+    root = mega_sdk_probe.parent
+    if layout:
+        header = root / "common" / layout / "quantize_functions.h"
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.touch()
+    result = subprocess.run(
+        ["cmake", "-P", str(mega_sdk_probe)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if layout is None:
+        assert result.returncode != 0
+        assert "quantize_functions.h" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert Path((root / "resolved.txt").read_text()) == header

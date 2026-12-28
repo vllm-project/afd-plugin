@@ -30,6 +30,7 @@ from tests.e2e.case import (
     Role,
 )
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.deepseek_v4_flash.config import DSV4_2A2F_HCCL_BUFFER_SIZE_MB
 
 
 class MegaShape(NamedTuple):
@@ -38,12 +39,17 @@ class MegaShape(NamedTuple):
     tp: int
     dbo: bool
     flashcomm1: bool
+    hccl_buffer_size_mb: int = 4096
 
 
 MEGA_CASES = MappingProxyType(
     {
-        "mega-2a2f-tp1": MegaShape(2, 2, 1, False, False),
-        "mega-2a2f-tp1-dbo": MegaShape(2, 2, 1, True, False),
+        "mega-2a2f-tp1": MegaShape(
+            2, 2, 1, False, False, DSV4_2A2F_HCCL_BUFFER_SIZE_MB
+        ),
+        "mega-2a2f-tp1-dbo": MegaShape(
+            2, 2, 1, True, False, DSV4_2A2F_HCCL_BUFFER_SIZE_MB
+        ),
         "mega-4a4f-tp1": MegaShape(4, 4, 1, False, False),
         "mega-4a4f-tp1-dbo": MegaShape(4, 4, 1, True, False),
         "mega-4a4f-tp2": MegaShape(4, 4, 2, False, False),

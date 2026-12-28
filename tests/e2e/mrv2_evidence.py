@@ -11,7 +11,7 @@ bounded set of successful live transactions, pairing native A input IDs with
 the actual first local Hash-layer F input IDs. Capture retains references
 without D2H.
 Shared vLLM target: 770a0d5eab903ce8c34f7fd24334cb190dabae94 (0.36.0).
-Ascend target: 7dcdb690caf879a17ab07382880d5773f5202e20.
+Ascend target: 86f638ed289d480cac305f2a94b1fdbfbe74f3b5.
 Remove these wrappers when upstream exposes equivalent live Attention/FFN
 replay and microbatch counters.
 """

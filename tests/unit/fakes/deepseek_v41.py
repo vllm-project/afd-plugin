@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU doubles for 7dcdb690 V4.1 model seams; no NPU arithmetic is simulated."""
+"""CPU doubles for 86f638ed V4.1 model seams; no NPU arithmetic is simulated."""
 
 from __future__ import annotations
 
 import sys
 from enum import Enum
+from io import BytesIO
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -72,8 +73,11 @@ class Engram(nn.Module):
 class NativeLayer(nn.Module):
     attention_cls = Attention
 
-    # Signature and delayed-HC handoff from 7dcdb690. The native mathematical
-    # implementation is exercised only on the server; this is an API sentinel.
+    def _enable_wo_b_mm_reduce_scatter(self):
+        return False
+
+    # Exercise only the MoE handoff. Native keyword-only mhc_state and
+    # next_layer drive fused HC execution, which is outside this host fake.
     def forward(
         self, positions, hidden_states, pre_mix, llama_4_scaling=None, input_ids=None
     ):
@@ -99,15 +103,33 @@ class NativeModel(nn.Module):
             if vllm_config.parallel_config.use_ubatching
             else SimpleNamespace(window=self.config.sliding_window)
         )
-        self.shared_attention_state = object()
-        self._init_routing_input_ids_cache(vllm_config)
+        self.shared_attention_state = SimpleNamespace()
+        # Ascend releases attached Engram resources if initialization fails
+        # through this final constructor hook.
+        try:
+            self._init_routing_input_ids_cache(vllm_config)
+        except BaseException:
+            if self.has_engram:
+                vllm_config.engram_config.offload_pool.close()
+            raise
+        self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
 
     def _init_routing_input_ids_cache(self, vllm_config):
         for layer in self.layers:
             assert layer.mlp.experts.router is not None
 
     def forward(self, input_ids, positions, intermediate_tensors, **kwargs):
-        raise AssertionError("native forward is a server-side numerical control")
+        # 86f638ed dispatches directly through the replay object. The state
+        # and metadata for that invocation must follow the active microbatch.
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        return layers.forward(
+            *intermediate_tensors,
+            positions,
+            input_ids,
+            num_late_aux=0,
+            image_token_mask=None,
+        )
 
     def _make_empty_intermediate_tensors(self, batch_size, dtype, device):
         return torch.empty(
@@ -136,6 +158,7 @@ class ReplayState:
         self.layers = layers
         self.slots = None
         self.keeps_rows = np.zeros(config.scheduler_config.max_num_seqs, dtype=np.bool_)
+        self.has_mm_req = np.zeros_like(self.keeps_rows)
         self.config = config
 
     def _initialize(self, inputs):
@@ -152,10 +175,15 @@ class ReplayState:
             kept_lens=kept,
             num_tokens=int(kept.sum()),
             requires_compaction=bool((kept < lens).any()),
+            uses_pcp_replay=False,
+            decoder_replay_floor=getattr(inputs, "decoder_replay_floor", None),
         )
 
     def _coordinate_replay_across_dp(self, plan):
         raise AssertionError("independent AFD DP must never rendezvous here")
+
+    def _prepare_floor_replay(self, inputs, plan):
+        self.layers.context_factory = lambda: plan.decoder_replay_floor
 
     def _prepare_compact_replay(self, inputs, plan):
         offsets = inputs.batch.query_start_loc_np
@@ -230,25 +258,38 @@ def config_for_role(role="attention", *, small=False, engram=False):
     config.model_config.model = "dummy"
     config.model_config.dtype = torch.bfloat16
     config.load_config = SimpleNamespace(load_format="dummy")
+    config.kernel_config = SimpleNamespace(moe_backend="auto")
     config.lora_config = None
     config.compilation_config.max_cudagraph_capture_size = 0
     config.compilation_config.static_forward_context = {}
     config.quant_config = None
-    config.engram_config = SimpleNamespace(dp_shared_memory=True) if engram else None
+    config.engram_config = (
+        SimpleNamespace(dp_shared_memory=True, offload_pool=BytesIO())
+        if engram
+        else None
+    )
     config.scheduler_config = SimpleNamespace(
         max_num_seqs=1, max_num_batched_tokens=16384
     )
     return config
 
 
-def replay_inputs(lengths, *, dummy=False):
+def replay_inputs(lengths, *, dummy=False, seq_lens=None):
     return SimpleNamespace(
+        metadata_producer_stream=None,
+        pcp_context=None,
         batch=SimpleNamespace(
+            num_reqs=len(lengths),
+            num_scheduled_tokens=np.asarray(lengths, dtype=np.int32),
+            num_tokens_after_padding=sum(lengths),
+            seq_lens_np=np.asarray(
+                lengths if seq_lens is None else seq_lens, dtype=np.int32
+            ),
             query_start_loc_np=np.array([0, *np.cumsum(lengths)], dtype=np.int32),
             is_prefilling_np=np.array([True] * len(lengths)),
             idx_mapping_np=np.arange(len(lengths)),
             is_dummy=dummy,
-        )
+        ),
     )
 
 
@@ -265,9 +306,10 @@ def load_adapter(monkeypatch):
         ModelConfig=SimpleNamespace,
         CUDAGraphMode=GraphMode,
     )
+    context = SimpleNamespace(input_ids=None, additional_kwargs={})
     stub(
         "vllm.forward_context",
-        get_forward_context=lambda: SimpleNamespace(input_ids=None),
+        get_forward_context=lambda: context,
     )
     stub("afd_plugin.model_executor.models.npu.deepseek_v4", AFDDeepseekV4MoE=nn.Module)
     stub(
@@ -298,13 +340,17 @@ def load_adapter(monkeypatch):
         ),
         current_platform=SimpleNamespace(device_type="npu"),
         get_pp_group=lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-        OProjBufferPool=object,
-        support_torch_compile=lambda **kwargs: lambda cls: cls,
-        get_rotation_path=lambda config: None,
-        get_ascend_config=lambda: SimpleNamespace(multistream_engram_overlap=False),
+        is_forward_context_available=lambda: bool(context.additional_kwargs),
+        is_pcp_enabled=lambda config: (
+            config.parallel_config.prefill_context_parallel_size > 1
+        ),
+        supports_deepgemm_mega_mhc=lambda: False,
         make_decoder_replay=lambda model, config: (
             None
-            if config.parallel_config.enable_dbo
+            if (
+                config.parallel_config.enable_dbo
+                or config.parallel_config.ubatch_size > 1
+            )
             else SimpleNamespace(window=model.config.sliding_window)
         ),
         _engram_enabled_for_runtime=lambda config, vllm_config: (
@@ -324,12 +370,7 @@ def load_adapter(monkeypatch):
         monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.model"
     )
 
-    # Construct the FFN rotation buffer on the CPU/meta test device.
-    host_torch = ModuleType("torch")
-    host_torch.__dict__.update(vars(torch))
-    host_torch.__dict__["eye"] = lambda n, **kw: torch.eye(n)
-    adapter.torch = host_torch
-    return SimpleNamespace(adapter=adapter, native=native, mega=mega)
+    return SimpleNamespace(adapter=adapter, native=native, mega=mega, context=context)
 
 
 def load_replay(monkeypatch):
@@ -371,7 +412,9 @@ def install_fp4_experts(monkeypatch, model, *, rank):
         tensor = torch.full((1, 2, 4), layer.layer_idx, dtype=torch.uint8)
         moe.experts.quant_type = quant.W4A8MXFP
         moe.experts.routed_experts = SimpleNamespace(
-            dynamic_eplb=False,
+            moe_config=SimpleNamespace(
+                moe_parallel_config=SimpleNamespace(enable_eplb=False)
+            ),
             w13_weight=tensor.clone(),
             w2_weight=tensor.clone(),
             w13_weight_scale=tensor.clone(),

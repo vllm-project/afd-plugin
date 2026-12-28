@@ -3,8 +3,8 @@
 """Scoped Ascend seams for vLLM's native UBatchRunner.
 
 Upstream: vllm/v1/worker/gpu/ubatch_utils.py at
-62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
-Ascend runtime: 7dcdb690caf879a17ab07382880d5773f5202e20.
+770a0d5eab903ce8c34f7fd24334cb190dabae94.
+Ascend runtime: 86f638ed289d480cac305f2a94b1fdbfbe74f3b5.
 MRV2 owns preparation, threads, handoff and graph lifecycle.
 All bindings are scoped to AFD runners and restored on exit.
 Remove when upstream supports Ascend child inputs, streams and cancellation.
@@ -115,7 +115,7 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
 
     # This scope runs only during AFD NPU KV initialization. Keep the native
     # eligibility check, except Async CAM needs no DP handshake at DP=1.
-    # Signature matches ubatch_utils.maybe_build_ubatch_runner at 62d4bc3c.
+    # Signature matches ubatch_utils.maybe_build_ubatch_runner at 770a0d5e.
     def maybe_build_ubatch_runner(
         vllm_config: VllmConfig,
         device: torch.device,
@@ -161,14 +161,15 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
     """Extend native threshold selection to Async CAM Attention DP=1."""
     original_dispatch = model_runner.dispatch_cg_and_sync_dp
 
-    # Patch reason: native dispatch returns early at DP=1 before DBO selection.
+    # Patch reason: DP=1 dispatch only selects DBO for all-reduce overlap.
+    # Async CAM needs dispatch/combine overlap with its local graph selection.
     # Patch functionality: apply native eligibility and thresholds at DP=1;
     # native dispatch continues to own every DP>1 descriptor.
     # Upstream: vllm/v1/worker/gpu/dp_utils.py at
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 770a0d5eab903ce8c34f7fd24334cb190dabae94.
     # Signature matches dispatch_cg_and_sync_dp; no added parameters.
     # Delegation exception: native descriptor/threshold selection stays upstream.
-    # Removal plan: remove when native dispatch supports local DP=1 DBO.
+    # Remove when native dispatch supports local dispatch/combine DBO.
     def dispatch_cg_and_sync_dp(
         cudagraph_manager: CudaGraphManager | None,
         num_reqs: int,
@@ -226,13 +227,12 @@ def use_async_cam_child_dp_metadata() -> Iterator[None]:
     original_metadata = ubatch_utils.DPMetadata
 
     class AsyncCamDPMetadata:
-        # Native ubatch_utils.UBatchRunner._make_forward_contexts at 62d4bc3c
-        # calls DPMetadata.make unconditionally.
-        # Async FFN owns its own DP layout; DP1 without SP also fails that factory.
+        # At 770a0d5e UBatchRunner._make_forward_contexts already omits
+        # DPMetadata at DP=1. At DP>1 Async FFN has its own DP layout.
         # This factory alias is scoped to native child context construction;
         # the real forward_context.DPMetadata class remains untouched.
         # Signature matches DPMetadata.make except its intentional None result.
-        # Remove when native UBatchRunner supports optional child DP metadata.
+        # Remove when native UBatchRunner honors skip_dp_coordination at DP>1.
         @staticmethod
         def make(
             parallel_config: ParallelConfig,
@@ -257,7 +257,7 @@ def use_npu_input_batch_slicing() -> Iterator[None]:
     # Native replace() retains the Ascend subtype but leaves seq_lens_np whole.
     # Delegation preserves native query/sequence truncation. Apply exactly its
     # CPU truncation delta to Ascend's exact lengths, including straddling requests.
-    # Signature matches ubatch_utils._slice_input_batch at 62d4bc3c.
+    # Signature matches ubatch_utils._slice_input_batch at 770a0d5e.
     def _slice_input_batch(
         input_batch: InputBatch,
         ubatch_slice: UBatchSlice,

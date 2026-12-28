@@ -36,7 +36,10 @@ export PID_DIR="${LOG_DIR}/pids"
 | vLLM 0.30.0 | `ced6857afa0ea7b2e3f0846a62e1394e90f15607` |
 | vLLM-Ascend | `8d4409d6256d8a6729140ddcc0d1889e3f96cdd6` |
 
-环境与历史实测见 [安装说明](../../../../docs/installation.md#ascend-npu-installation)。
+以上版本仅适用于本 skill 的 0.30 部署流程。仓库当前基线见
+[安装说明](../../../../docs/installation.md#ascend-npu-installation)，
+[A3 历史记录](../../../../docs/support.md#earlier-validation)按各自版本解读。
+950DT 四卡测试未覆盖本流程。
 记录实际 CANN、torch、torch-npu 和构建产物；已有 A3 记录不是任意版本组合的兼容承诺。
 源码路径默认使用当前 AFD checkout 和同级 vLLM/Ascend，挂载或安装包不同则显式覆盖。
 

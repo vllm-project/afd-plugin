@@ -294,8 +294,8 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="npu-dbo-slicing",
         ),
         pytest.param(
-            "vllm.v1.worker.gpu.cudagraph_utils",
-            "ModelCudaGraphManager",
+            "vllm_ascend.worker.v2.aclgraph_utils",
+            "ModelAclGraphManager",
             "run_fullgraph",
             None,
             "npu-fullgraph-replay",

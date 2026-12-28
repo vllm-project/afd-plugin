@@ -470,7 +470,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 
 | Setting | Role | Requirement |
 | --- | --- | --- |
-| `VLLM_USE_V2_MODEL_RUNNER=1` | Both | Native ModelRunnerV2 is required. |
+| ModelRunnerV2 | Both | Native upstream behavior. See [runtime settings](../configuration.md#runtime-and-execution). |
 | `--enable-expert-parallel` | Both | Required. FFN EP size equals `num_ffn_ranks`. |
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
@@ -557,7 +557,6 @@ FFN DP2 on GPUs 2-3:
 Attention side:
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
 CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/Qwen3-30B-A3B \
   --data-parallel-size 2 \
   --tensor-parallel-size 1 \
@@ -573,7 +572,6 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/Qwen3-30B-A3B \
 FFN side:
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
 CUDA_VISIBLE_DEVICES=2,3 vllm serve /path/to/Qwen3-30B-A3B \
   --data-parallel-size 2 \
   --tensor-parallel-size 1 \

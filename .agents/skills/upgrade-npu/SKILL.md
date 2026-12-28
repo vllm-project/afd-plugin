@@ -340,7 +340,12 @@ Read and follow `../run-e2e/SKILL.md` for hardware detection, provisioning,
 marker selection, live output, and cleanup. Its tests-only boundary governs this
 execution phase; return to this skill only after the test result is captured.
 
-Run the complete marker-based NPU non-accuracy suite before accuracy:
+Collect with `AFD_E2E_BACKEND=npu`. Compare explicit model node IDs and
+standalone CLI scenarios with [the E2E inventory](../../../tests/e2e/README.md).
+Marker selection alone can miss the backend-selected V2-Lite entry and
+CLI cases. Run the complete applicable NPU suite before separate full
+accuracy runs. Keep the default checks inside each case, including smoke
+GSM8K phases.
 
 1. features;
 2. models, including every configured sync/async connector scenario;
@@ -372,9 +377,10 @@ multiple runtime knobs and code in one retry.
 ## Phase 8 — NPU accuracy gate
 
 Enter only after the complete non-accuracy gate passes. Use `run-e2e` to run all
-NPU accuracy cases, including eager and graph. Leave `AFD_GSM8K_LIMIT` unset for
-final qualification so the full dataset runs. A limited run may be used only as
-a post-basic diagnostic and must be labeled non-final.
+NPU accuracy cases, including eager and graph. Set `export AFD_GSM8K_LIMIT=all`
+on this harness and verify 1,319 evaluated examples for each full GSM8K
+run. Leaving it unset selects case-specific defaults. A limited run may be
+used only as a post-basic diagnostic and must be labeled non-final.
 
 On an accuracy failure, preserve metrics and artifacts, compare the exact native
 control and AFD validation cells, make only a proven minimal fix, add a focused

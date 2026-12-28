@@ -139,8 +139,7 @@ def construct_model(torch, monkeypatch):
             speculative_config=None
             if spec == "none"
             else SimpleNamespace(
-                use_eagle=lambda: spec == "eagle",
-                uses_draft_model=lambda: spec == "draft",
+                uses_target_hidden_states=spec in ("eagle", "dspark"),
             ),
         )
 
@@ -151,7 +150,7 @@ def construct_model(torch, monkeypatch):
                 nn.ModuleList(factory(f"{prefix}.{i}") for i in range(count)),
             )
 
-        # Ascend 0.34 chooses DSA context parallelism from the topology. Its
+        # Ascend chooses DSA context parallelism from the topology. Its
         # native Attention constructor rejects legacy DSA-specific keywords.
         def make_attention(
             vllm_config,
@@ -175,6 +174,9 @@ def construct_model(torch, monkeypatch):
             current_platform=SimpleNamespace(device_type="cpu"),
             get_pp_group=lambda: SimpleNamespace(
                 is_first_rank=True, is_last_rank=last_rank
+            ),
+            speculator_uses_target_hidden_states=lambda spec: (
+                spec.uses_target_hidden_states
             ),
             DeepseekV4Attention=make_attention,
             DeepseekV4MoE=moe_with_routed_experts,
@@ -263,7 +265,9 @@ def dspark_cam_decoder(ascend_v4_model, prefix):
     return decoder, config.compilation_config.static_all_moe_layers
 
 
-@pytest.mark.parametrize("prefix, wire_layer", [("mtp.0", 43), ("mtp.1", 44)])
+@pytest.mark.parametrize(
+    "prefix, wire_layer", [("model.mtp.0", 43), ("model.mtp.1", 44)]
+)
 def test_dspark_draft_sends_global_cam_layer_without_dbo(
     dspark_cam_decoder,
     torch,
@@ -412,18 +416,21 @@ def test_decoder_preserves_native_rope_position_range(
 
 
 @pytest.mark.parametrize(
-    "spec, last_rank, needs_hidden_states",
+    "role, spec, last_rank, needs_hidden_states",
     [
-        ("none", True, False),
-        ("ngram", True, False),
-        ("eagle", True, True),
-        ("draft", True, True),
+        ("attention", "none", True, False),
+        ("attention", "ngram", True, False),
+        ("attention", "eagle", True, True),
+        ("attention", "draft", True, False),
+        ("attention", "dspark", True, True),
+        ("attention", "dspark", False, False),
+        ("ffn", "dspark", True, False),
     ],
 )
 def test_mtp_target_hidden_states_exist_before_execution(
-    construct_model, torch, spec, last_rank, needs_hidden_states
+    construct_model, torch, role, spec, last_rank, needs_hidden_states
 ):
-    model = construct_model(spec=spec, last_rank=last_rank)
+    model = construct_model(role=role, spec=spec, last_rank=last_rank)
     hidden_states = model.get_mtp_target_hidden_states()
 
     if needs_hidden_states:
@@ -511,7 +518,7 @@ def test_async_shared_weights_follow_attention_for_checkpoint_and_runtime_names(
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 def test_decoder_restores_missing_compress_ratios(construct_model, monkeypatch, role):
     # Isolate only vLLM's config converter. The native fake deliberately exposes
-    # the pinned 0.34 API, with no legacy version helper or DSA-CP arguments.
+    # the pinned API, with no legacy version helper or DSA-CP arguments.
     helper = ModuleType("vllm.transformers_utils.deepseek_v4_utils")
     monkeypatch.setattr(
         helper, "get_compress_ratios", lambda config: (1, 4), raising=False

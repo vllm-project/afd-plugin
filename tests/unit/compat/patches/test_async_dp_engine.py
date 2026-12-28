@@ -16,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from afd_plugin.compat.npu import apply_afd_async_dp_engine_patch_if_needed
+
 
 def _config(
     *,
@@ -47,6 +49,7 @@ def _config(
             enable_elastic_ep=False,
             _coord_store_port=None,
             numa_bind=False,
+            reconfigure_for_independent_dp_rank=lambda: None,
         ),
         kv_transfer_config=None,
         needs_dp_coordinator=True,
@@ -268,6 +271,32 @@ def test_async_dp_attention_uses_regular_engine_core(monkeypatch):
     assert engine.shutdown_called is True
 
 
+@pytest.mark.parametrize(
+    "dp_size, dp_rank, is_moe",
+    [(2, 1, True), (1, 0, True), (2, 1, False)],
+)
+def test_async_attention_allows_platform_dp_subclasses_during_init(
+    monkeypatch, dp_size, dp_rank, is_moe
+):
+    _load_patch_module(monkeypatch)
+    core_module = sys.modules["vllm.v1.engine.core"]
+    native_dp = core_module.DPEngineCoreProc
+    native_init = core_module.EngineCoreProc.__init__
+
+    def init_with_platform(self, *args, **kwargs):
+        # Ascend imports the balance scheduler during config revalidation.
+        core_module.BalanceDPEngineCoreProc = types.new_class(
+            "BalanceDPEngineCoreProc", (core_module.DPEngineCoreProc,)
+        )
+        native_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(core_module.EngineCoreProc, "__init__", init_with_platform)
+    config = _config(data_parallel_size=dp_size, is_moe=is_moe)
+    core_module.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=dp_rank)
+
+    assert issubclass(core_module.BalanceDPEngineCoreProc, native_dp)
+
+
 def test_async_dp_engine_patch_preserves_non_async_moe_dp(monkeypatch):
     _load_patch_module(monkeypatch)
     core_module = sys.modules["vllm.v1.engine.core"]
@@ -367,20 +396,33 @@ def test_engine_failure_is_reported_and_shuts_the_engine_down(
     assert order == ["engine dead", "shutdown"]
 
 
-def test_async_dp_engine_patch_rebinds_after_backend_override(monkeypatch):
-    patch_module = _load_patch_module(monkeypatch)
-    core_module = sys.modules["vllm.v1.engine.core"]
+@pytest.mark.parametrize(
+    "backend_first", [True, False], ids=["ascend-first", "afd-first"]
+)
+def test_only_async_attention_replaces_the_backend_entry(monkeypatch, backend_first):
+    core, _, _ = _install_fake_vllm_engine(monkeypatch)
 
-    backend_calls = []
-    core_module.EngineCoreProc.run_engine_core = staticmethod(
-        lambda **_kwargs: backend_calls.append(True)
-    )
+    def backend_entry(**_kwargs):
+        return "ascend"
 
-    assert patch_module.apply_async_dp_engine_patch() is True
-    core_module.EngineCoreProc.run_engine_core(vllm_config=_config(), dp_rank=1)
-    assert core_module.last_engine.kind == "engine"
-    assert core_module.last_engine.engine_index == 1
-    assert core_module.last_engine.shutdown_called is True
+    backend_entry.__module__ = "vllm_ascend.patch.platform.patch_engine_core"
+    if not backend_first:
+        _import_patch_module()
+    core.EngineCoreProc.run_engine_core = staticmethod(backend_entry)
+    if backend_first:
+        _import_patch_module()
+
+    ordinary = _config()
+    ordinary.additional_config = {}
+    assert not apply_afd_async_dp_engine_patch_if_needed(ordinary)
+    assert core.EngineCoreProc.run_engine_core(vllm_config=ordinary) == "ascend"
+
+    config = _config()
+    assert apply_afd_async_dp_engine_patch_if_needed(config)
+    core.EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=1)
+    assert core.last_engine.kind == "engine"
+    assert core.last_engine.engine_index == 1
+    assert core.last_engine.shutdown_called is True
 
 
 @pytest.mark.parametrize(
@@ -485,26 +527,25 @@ def test_overlapping_launch_keeps_its_own_wave_coordination(monkeypatch):
     args = (object, False)
     ordinary = _config()
     ordinary.additional_config = {}
-    during = []
+    native_manager = utils_module.CoreEngineProcManager
+    waves_during_startup: bool | None = None
 
-    class ManagerWithAnOverlap(utils_module.CoreEngineProcManager):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            if not during:
-                during.append(None)
-                with patch.launch_core_engines(
-                    ordinary, *args, SimpleNamespace()
-                ) as launch:
-                    during[0] = launch.coordinator
+    def start_with_overlap(**kwargs):
+        nonlocal waves_during_startup
+        manager = native_manager(**kwargs)
+        if kwargs["vllm_config"] is not ordinary:
+            with patch.launch_core_engines(ordinary, *args, SimpleNamespace()) as peer:
+                waves_during_startup = peer.coordinator.enable_wave_coordination
+        return manager
 
-    monkeypatch.setattr(utils_module, "CoreEngineProcManager", ManagerWithAnOverlap)
+    monkeypatch.setattr(utils_module, "CoreEngineProcManager", start_with_overlap)
 
     with patch.launch_core_engines(_config(), *args, SimpleNamespace()) as afd:
         assert utils_module.DPCoordinator is native_coordinator
         with patch.launch_core_engines(ordinary, *args, SimpleNamespace()) as after:
             assert after.coordinator.enable_wave_coordination is True
         assert afd.coordinator.enable_wave_coordination is False
-    assert during[0].enable_wave_coordination is True
+    assert waves_during_startup is True
 
 
 def test_engines_stop_when_the_coordinator_fails_to_start(monkeypatch):
