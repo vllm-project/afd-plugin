@@ -38,23 +38,26 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_gpu.py"
   - "tests/e2e/accuracy/**"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner"
-  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
-  - "vLLM-Ascend vllm_ascend.worker.v2.model_runner.NPUModelRunner at 7dcdb690"
+  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker"
+  - "vLLM-Ascend vllm_ascend.worker.v2.model_runner.NPUModelRunner"
 verified_platform_refs:
   - "CUDA paths marked gpu in tests/e2e"
   - "CUDA ModelRunnerV2 DP2/TP2 eager and graph scenarios in tests/e2e"
-  - "Ascend E2E environment recorded in the installation and NPU guides"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#86"
   - "#88"
   - "#105"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # Attention runtime
@@ -102,7 +105,7 @@ The common Attention initialization sequence is:
 ```text
 vLLM worker construction
   -> validate AFD config, role, connector, and selected worker class
-  -> require and validate native ModelRunnerV2 on CUDA or Ascend
+  -> validate the native ModelRunnerV2 deployment on CUDA or Ascend
   -> initialize the matching upstream device worker
   -> construct the AFD Attention model runner
   -> derive the role-local AFD rank from DP/TP ranks when needed
@@ -124,8 +127,7 @@ connector, AFD profiler, pending request metadata, and graph/ubatch
 coordination state. It closes the connector and profiler during shutdown.
 
 CUDA overrides the native `Worker._make_model_runner()` factory to construct
-`AFDAttentionModelRunnerV2` and requires the upstream `use_v2_model_runner`
-setting; there is no GPU V1 fallback. NPU applies the
+`AFDAttentionModelRunnerV2`. Both platforms run MRV2 directly. NPU applies the
 AFD-scoped vLLM-Ascend patches. Its Worker normalizes DBO/backend, admits
 common and additional feature constraints, and selects target/draft model
 configuration before device allocation. It checks device capabilities before
@@ -135,7 +137,7 @@ of repeating it. Exact inheritance and device mechanisms are specified in
 
 ## ModelRunnerV2 boundary
 
-ModelRunnerV2 is an upstream runtime selection, not an AFD configuration key.
+The pinned upstream runtime has a single model runner generation.
 On Attention, the V2 runners are thin subclasses of the native CUDA or Ascend
 runner: native V2 retains request state, input preparation, Attention/KV
 execution, sampling, and output ownership. `AFDMetadataProviderMixin` adds the
@@ -231,7 +233,9 @@ to the prepared native microbatch contexts.
 
 Ascend V2 Async CAM uses `NPUUBatchRunner` to adapt native DBO child inputs to
 Ascend attention builders. Native slicing, execution threads and output merge
-are reused at DP1 and DP > 1. Each child context carries its real token count
+are reused at DP1 and DP > 1. Native input preparation provides dummy request
+counts, group-specific KV layouts and optional model metadata. Each child
+context carries its real token count
 separately from TP/SP padding and starts with `dp_metadata=None`.
 
 When vLLM does not produce `DPMetadata` for DP size 1, the shared provider
@@ -318,7 +322,9 @@ Ascend V2 supports exactly two native microbatches: synchronous CAMP2P
 requires Attention DP > 1 and supports graph DBO, while Async CAM uses eager
 Attention for DBO and also supports Attention DP1. Its separate target
 DSV4 decode graph profile excludes DBO. Plain MLA graph DBO requires
-`FULL_DECODE_ONLY`.
+`FULL_DECODE_ONLY`. Async Mega uses eager Attention with one FFN queue
+shared between the two microbatches. The [950DT runs](../../support.md#ascend-950dt-results)
+exercise graph DBO on V2-Lite CAMP2P and eager DBO on V4-Flash Mega.
 
 For full-graph capture, the V2 runner wraps native input preparation and
 stages descriptor-matched AFD metadata. Connectors with a control plane also

@@ -197,7 +197,6 @@ def test_async_cam_target_graph_accepts_dspark_tp4(
 @pytest.mark.parametrize(
     "path,value,error",
     [
-        ("use_v2_model_runner", False, "ModelRunnerV2"),
         ("model_config.hf_text_config.model_type", "deepseek_v2", "DeepSeek-V4"),
         ("parallel_config.enable_dbo", True, "DBO/ubatching"),
         ("parallel_config.use_ubatching", True, "DBO/ubatching"),
@@ -477,7 +476,6 @@ def _symmetric_ranks(dp_size, tp_size):
 
 
 GRAPH = {"model_config.enforce_eager": False}
-V1_RUNNER = {"use_v2_model_runner": False}
 PIPELINE_PARALLEL = {"parallel_config.pipeline_parallel_size": 2}
 
 
@@ -560,16 +558,6 @@ def test_mrv2_validator_accepts_supported_deployment(
             {"parallel_config.num_ubatches": 3},
             "exactly two microbatches",
             id="gpu-three-ubatches",
-        ),
-        pytest.param(
-            "npu",
-            "attention",
-            V1_RUNNER,
-            "AFD NPU requires ModelRunnerV2",
-            id="npu-v1-attention",
-        ),
-        pytest.param(
-            "npu", "ffn", V1_RUNNER, "AFD NPU requires ModelRunnerV2", id="npu-v1-ffn"
         ),
         pytest.param(
             "npu",

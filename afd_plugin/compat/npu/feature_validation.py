@@ -236,13 +236,19 @@ def _fail_if_unsupported_npu_afd_async_features(
                 and vllm_config.model_config.enforce_eager
             ):
                 raise RuntimeError("DSpark draft Graph requires target Attention graph")
-        elif afd_config.is_attention_server and (
-            speculative_config.use_eagle() or speculative_config.uses_draft_model()
-        ):
-            raise RuntimeError(
-                "CAMAsyncAFDConnector does not support native draft models or MTP; "
-                "only DSV4 DSpark is supported",
+        elif afd_config.is_attention_server:
+            # Load the speculator registry only in a worker using speculation.
+            from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+                DraftModelSpeculatorConfig,
             )
+
+            if isinstance(
+                speculative_config.speculator_config, DraftModelSpeculatorConfig
+            ):
+                raise RuntimeError(
+                    "CAMAsyncAFDConnector does not support native draft models or MTP; "
+                    "only DSV4 DSpark is supported",
+                )
 
     receive_capacity = cam_receive_capacity()
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens

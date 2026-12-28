@@ -32,8 +32,15 @@ __aicore__ inline void SplitWait(__gm__ int32_t *word, uint32_t sequence, bool p
 // FFN-local words: next DP to inspect, then the last claimed generation for each DP.
 __aicore__ inline void SplitClaimNextDp(GM_ADDR window, __gm__ int32_t *claims, uint32_t dpCount, uint32_t width)
 {
-    uint32_t dp = ReadGmByPassDCache(claims);
-    for (;;) {
+    // ### PATCH START: stop only idle, unclaimed launches
+    // The host owns word zero of the first FFN slot. Only Attention ranks
+    // publish into this local window. The claim leader alone writes claims.
+    const uint32_t start = ReadGmByPassDCache(claims);
+    auto *stop = SplitWord(window, dpCount * width, 0U);
+    bool finalSweep = false;
+    uint32_t dp = start;
+    while (dp != dpCount) {
+        // ### PATCH END: stop only idle, unclaimed launches
         int32_t sequence = ReadGmByPassDCache(claims + 1 + dp) % AfdAsync::SPLIT_SEQUENCE_MAX + 1;
         uint32_t member = 0;
         while (member < width && ReadGmByPassDCache(SplitWord(window, dp * width + member, SPLIT_PUBLISHED)) == sequence) {
@@ -45,6 +52,17 @@ __aicore__ inline void SplitClaimNextDp(GM_ADDR window, __gm__ int32_t *claims, 
             WriteGmByPassDCache(claims, static_cast<int32_t>(next));
             return;
         }
+        // ### PATCH START: retire a drained FFN queue
+        // A source need not wait for READY from an empty expert owner. Scan
+        // once more after observing stop so that final publication is claimed.
+        if (next == start) {
+            if (finalSweep) {
+                WriteGmByPassDCache(claims, static_cast<int32_t>(dpCount));
+                return;
+            }
+            finalSweep = ReadGmByPassDCache(stop) != 0;
+        }
+        // ### PATCH END: retire a drained FFN queue
         dp = next;
     }
 }

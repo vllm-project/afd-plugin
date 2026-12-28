@@ -45,7 +45,7 @@ It must use MRV2 (eager or the DeepSeek-V4 target Attention decode graph profile
 Attention-side gating and dynamic quantization. Native
 Attention DBO uses the existing integration contract; do not enable DBO on F.
 
-For a single-node 12A/4F deployment, with A using logical devices 0–11 and a
+The following unverified 910C template uses 12A/4F with A on devices 0–11 and a
 matching dispatch envelope of 2048 tokens:
 
 ```bash
@@ -54,7 +54,6 @@ matching dispatch envelope of 2048 tokens:
 afd_cam_vendor=/path/to/afd_plugin/_cann_ops_custom/vendors/afd-plugin
 ascend_native_vendor=/path/to/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
 export ASCEND_CUSTOM_OPP_PATH="$ascend_native_vendor:$afd_cam_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export VLLM_USE_V2_MODEL_RUNNER=1
 export SOC_VERSION=910c
 export VLLM_PLUGINS=ascend,afd,ascend_model,ascend_model_loader,ascend_kv_connector
 # Keep BATCH_SIZE_FACTOR, HCCL/network settings and receive capacity consistent
@@ -100,8 +99,8 @@ omitted `--data-parallel-rank` is taken from `RANK`; an explicit value must
 match it. With one, the DP rank stays unset, because vLLM refuses an explicit
 DP rank at DP 1.
 The executor defaults to `external_launcher` because torchrun already owns
-these processes. Set `VLLM_USE_V2_MODEL_RUNNER=1` as on A. All other engine
-options retain upstream defaults; the example explicitly selects the qualified
+these processes. MRV2 is native on Attention. All other engine
+options retain upstream defaults. The example explicitly selects the
 W4A8 profile. Reusing the parser does not qualify additional models, speculative
 loading or serving/KV features for this service.
 

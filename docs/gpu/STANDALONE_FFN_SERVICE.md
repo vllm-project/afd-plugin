@@ -76,7 +76,6 @@ and F as below. Example: 2A2F, graph and DBO on one node, Attention on GPUs 0
 and 1, F on GPUs 2 and 3:
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
 CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL_PATH" \
   --data-parallel-size 2 --tensor-parallel-size 1 --enable-expert-parallel \
   --additional-config '{"afd":{"role":"attention","connector":"DeepEPM2NAFDConnector",

@@ -1,10 +1,10 @@
 # AFD Recipes
 
 This directory contains deployment and benchmark recipes for AFD connectors.
-Both GPU and Ascend target vLLM 0.34.0. See the
-[installation guide](../docs/installation.md) for the runtime pins and the
-[Ascend upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
-for A3 validation.
+Use the [installation guide](../docs/installation.md) for backend-specific
+runtime pins and the [support matrix](../docs/support.md) for validation.
+For the tested four-card Ascend layouts, follow the
+[950DT E2E commands](../tests/e2e/README.md#four-card-ascend-950dt).
 
 ## Directory layout
 
@@ -34,9 +34,9 @@ Recipes are organized by hardware backend, connector, and model:
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | Gemma-4-26B-A4B (text model) | Prefill / decode | 2A2F eager, graph (optionally with MTP) and graph+DBO recipes with the FFN on the standalone FFN service; Attention TP1 | [Graph, eager, DBO, MTP](gpu/DeepEPM2NAFDConnector/gemma4_26b_a4b/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3-30B-A3B | Prefill / decode; decode-only benchmark | 2A2F graph recipe with the DeepEP M2N recipe's settings, for connector comparison | [Graph](gpu/P2pNcclAFDConnector/qwen3_30b_a3b/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3.5-122B-A10B-FP8 | Decode | Three-pod graph recipe (`2A0F,2A0F,0A2F`); other layouts remain configurable through `LAYOUT` | [Graph](gpu/P2pNcclAFDConnector/qwen3_5_122b_a10b_fp8/README.md) |
-| Ascend NPU | `CAMAsyncAFDConnector` | DeepSeek-V4-Flash W4A8/W8A8 DSpark | Separate P / decode, or colocated | vLLM 0.34.0 recipe with layered FFN eager/FULL. A3 upgrade evidence covers W4A8 PD with target and draft decode graphs. See the recipe for earlier W4A8/W8A8 evidence and its limits. | [DSpark A/F](npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md) |
-| Ascend A5 | `CAMAsyncMegaAFDConnector` | Native DeepSeek-V4-Flash MXFP4 | Prefill; multi-token serving smoke | 4A4F eager + DBO, TP1 and TP2/FlashComm1 examples adapted from historical runs; current device qualification pending | [Eight-card Mega](npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md) |
-| Ascend A5 | `CAMAsyncMegaAFDConnector` | DeepSeek-V4.1-Flash MXFP4 | Text-only, eager | Attention DP2/PCP2 with DBO, bounded replay and Engram, FFN EP4 | [Launch both roles](npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) |
+| Ascend NPU | `CAMAsyncAFDConnector` | DeepSeek-V4-Flash W4A8/W8A8 DSpark | Separate P / decode, or colocated | Historical vLLM 0.34.0 A3 recipe with layered FFN eager/FULL. No 910C run on the current stack. | [DSpark A/F](npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md) |
+| Ascend A5 | `CAMAsyncMegaAFDConnector` | Native DeepSeek-V4-Flash MXFP4 | Prefill; multi-token serving smoke | 4A4F eager + DBO, TP1 and TP2/FlashComm1 templates, unverified on the current stack | [Eight-card Mega](npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md) |
+| Ascend A5 | `CAMAsyncMegaAFDConnector` | DeepSeek-V4.1-Flash MXFP4 | Text-only, eager | Attention DP2/PCP2 with DBO, bounded replay and Engram, FFN EP4. Eight-card template, unverified on the current stack | [Launch both roles](npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) |
 
 Open the model-level README before running a recipe. It documents the required
 hardware and runtime baseline, topology, environment variables, launch order,

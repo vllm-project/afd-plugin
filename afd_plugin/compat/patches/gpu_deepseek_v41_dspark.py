@@ -36,8 +36,8 @@ from afd_plugin.model_executor.models.deepseek_v41 import use_local_drafter_expe
 # its weights load with the EP weight filter off.
 # Signature: matches DSparkSpeculator.load_draft_model at the pinned commit.
 # Upstream: vllm/v1/worker/gpu/spec_decode/dspark/speculator.py,
-# DSparkSpeculator.load_draft_model; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-# (vLLM 0.34.0).
+# DSparkSpeculator.load_draft_model; 770a0d5eab903ce8c34f7fd24334cb190dabae94
+# (vLLM 0.36.0).
 # Removal plan: remove both parts together, once vLLM can load a drafter
 # without the target's expert parallelism; nothing upstream offers that yet.
 # vllm#70841 reports the filter's wrong expert count, but its open fixes

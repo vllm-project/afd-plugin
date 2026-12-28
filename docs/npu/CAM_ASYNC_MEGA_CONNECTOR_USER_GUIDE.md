@@ -5,16 +5,16 @@ for DeepSeek-V4-Flash and DeepSeek-V4.1-Flash (MXFP4 routed experts). It separat
 and combine from a fused FFN operator that receives, computes routed experts,
 and sends results back within one shared communication window.
 
-> [!WARNING]
-> Experimental on vLLM `0.34.0`: only host unit tests have run on the current
-> target; A5 build, accuracy, long-run communication progress, and E2E
-> qualification remain pending. See the [pinned stack](../installation.md#ascend-npu-installation)
-> and [support matrix](../support.md#tested-runtime-matrix).
+> [!NOTE]
+> The [950DT record](../support.md#ascend-950dt-results) covers V4-Flash
+> 2A2F TP1 with DBO off and on. V4.1, larger layouts, operator-level
+> precision and prolonged operation remain unverified on this pair.
 
 ## Build and operator dependencies
 
 The three Mega operators are bundled in AFD (no external `umdk_cam_mega` wheel
-is needed) and require CANN 9.2+ (tested target: CANN 9.3.0). Build the
+is needed) and require CANN 9.2+ with the [SDK headers](../../csrc/npu/README.md).
+Use the [pinned A5 stack](../installation.md#ascend-npu-installation). Build the
 extension and private Ascend 950 OPP together from the repository root:
 
 ```bash
@@ -30,7 +30,8 @@ both the extension and OPP after protocol changes.
 
 ## Configuration contract
 
-For complete eight-card launch commands, see the
+For four-card checks see the [E2E commands](../../tests/e2e/README.md#four-card-ascend-950dt).
+For an eight-card launch template see the
 [4A4F DSV4 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md).
 
 Pass settings through `--additional-config` under `afd` (see the
@@ -46,8 +47,8 @@ Pass settings through `--additional-config` under `afd` (see the
 
 Required vLLM / Ascend settings:
 
-- `VLLM_USE_V2_MODEL_RUNNER=1` and `--enforce-eager` on both roles (no graphs,
-  MTP, or EPLB).
+- `--enforce-eager` on both roles (no graphs, MTP or EPLB). MRV2 is native.
+  V4-Flash on 950DT uses an FP8 indexer cache.
 - `enable_fused_mc2=0`, static EP (contiguous FFN EP in one MTE supernode),
   BF16 activations, and a native MXFP4 checkpoint.
 - On V4, plain TP partitions replicated token rows and gathers combined outputs;
@@ -66,7 +67,8 @@ prefill/decode thresholds of at least two tokens (for example
 `--dbo-prefill-token-threshold 8 --dbo-decode-token-threshold 2`). Both
 ubatches share the same HCCL group, window, and single FFN lane; the native
 DBO receive hook submits the previous receive before the next send so ubatch 0's
-FFN work overlaps ubatch 1's Attention work.
+FFN work can overlap ubatch 1's Attention work. Live two-stage counts
+prove execution, while measuring overlap requires a trace.
 
 ## Architecture and protocol
 
@@ -79,9 +81,10 @@ FFN work overlaps ubatch 1's Attention work.
   zero-weight padding.
 - **Weights**: `mega_weights.py` performs one-time output-major FP4 (`C0=32`)
   NZ conversion and E8M0 scale preparation after load, replacing native storage
-  in place. FFN exposes the converted tensors via `get_mega_expert_weights(rank)`
-  as four static TensorLists (`W1`, `W2`, `scale1`, `scale2`) ordered by model
-  layer ID.
+  in place. The FFN model returns a mapping from layer ID to `LayerWeights`
+  via `get_mega_expert_weights(rank)`. The connector's `prepare_layers` packs
+  four static TensorLists (`W1`, `W2`, `scale1`, `scale2`) in ascending model
+  layer ID order without copying tensor storage.
 - **Device layer selection and sequence ring**: FFN ranks publish sorted model
   layer IDs through the startup Store before HCCL/window creation; Attention
   maps `layer_idx` to its bank slot and passes it in `atten_send`. Each
@@ -93,12 +96,17 @@ FFN work overlaps ubatch 1's Attention work.
   setup. Caught failures are published to the Store (30-minute startup
   allowance, 30-second acknowledgement timeout) so all A/F ranks raise the same
   cause instead of hanging.
-- **Bounded shutdown**: After the FFN loop stops, `close()` waits up to 5 s for
-  local device drain, publishes `drained/<world_rank>` to the shutdown Store
-  prefix, and waits up to 5 s for peer acknowledgements before releasing
-  windows, groups, and weights. Missing peers or drain failures retain
-  resources and raise; idle fused kernels waiting for work may still require
-  external worker termination.
+- **Bounded shutdown**. Attention rejects pending receives, drains device work
+  and publishes `drained/<world_rank>` through the shutdown Store. Each FFN
+  worker keeps serving for up to 30 seconds while waiting for every
+  Attention rank. It then signals a host-owned word in the first unused
+  peer slot of its local window. The device claim leader scans once more
+  for final publications, including empty expert routes. Only the device
+  writes the terminal cursor, so later unclaimed launches retire without
+  consuming work. After joining the loop, FFN waits up to five seconds for
+  device drain and five seconds for peer acknowledgements. Attention allows
+  up to 45 seconds for peer drain. A timeout retains the window and raises.
+  Rebuild the extension and OPP on every rank before deploying this change.
 
 ## Host regression checks
 
@@ -117,9 +125,9 @@ python -m pytest -q \
   tests/unit/package/test_mega_build_files.py
 ```
 
-The retained `afd-dsv4-flash-mega-eager-2a2f` E2E profile generates a 2A2F
-eager configuration for A5 hardware validation; host tests do not validate NPU
-kernels, FP4 format-cast numerics, or HCCL teardown.
+The [hardware cases](MEGA_QUALIFICATION.md#evidence-status) exercise service
+shutdown and device release. Host checks alone cannot verify NPU kernels,
+FP4 format-cast numerics or HCCL teardown.
 
 ### A5 device acceptance checks
 

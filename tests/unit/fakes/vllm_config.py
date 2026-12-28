@@ -63,7 +63,6 @@ def npu_vllm_config(
     connector="CAMP2pAFDConnector",
     extra_config=None,
     use_mla=False,
-    use_v2_model_runner=True,
     cudagraph_mode="FULL",
     speculative_config=None,
     **parallel_overrides,
@@ -91,7 +90,6 @@ def npu_vllm_config(
         n_routed_experts=4,
     )
     return SimpleNamespace(
-        use_v2_model_runner=use_v2_model_runner,
         additional_config={
             "afd": {
                 "role": role,
@@ -388,7 +386,6 @@ def mrv2_vllm_config(
     dtype=None,
     role: str = "attention",
     architecture: str = "DeepseekV2ForCausalLM",
-    use_v2: bool = True,
     num_attention_ranks: int = 1,
     num_ffn_ranks: int = 1,
     data_parallel_size: int = 1,
@@ -453,7 +450,6 @@ def mrv2_vllm_config(
         ),
     )
     return SimpleNamespace(
-        use_v2_model_runner=use_v2,
         is_mm_encoder_only=False,
         additional_config={
             "afd": {

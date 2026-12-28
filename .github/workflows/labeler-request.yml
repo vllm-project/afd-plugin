@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+name: labeler request
+
+# Signal labeler.yml for all PRs, including forks. Keep this independent of
+# pre-commit, which only runs against main/master and skips ready_for_review.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Requesting labels for PR ${{ github.event.number }}"

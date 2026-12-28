@@ -107,7 +107,7 @@ def materialize_attention_metadata(
             metadata.req_metadata.cos, metadata.req_metadata.sin = cos, sin
         else:
             # vllm_ascend/ops/rope_dsv4.py::RopeDataProxy at commit
-            # 7dcdb690caf879a17ab07382880d5773f5202e20 shares _data between
+            # 86f638ed289d480cac305f2a94b1fdbfbe74f3b5 shares _data between
             # the cos/sin proxies. Own each Tensor pair, preserving that API.
             owned_data: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
             for config_key, groups in cos._data.items():

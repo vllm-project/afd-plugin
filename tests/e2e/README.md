@@ -14,7 +14,8 @@ A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
 TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
-These opt-in cases await A5 qualification and are outside the current CI gates.
+These opt-in cases are outside CI. The two TP1 2A2F entries have
+[950DT functional results](../../docs/support.md#ascend-950dt-results).
 
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
@@ -24,8 +25,11 @@ coordination and layouts, see [multi-pod E2E](multi_pod/README.md).
 ## Prerequisites and environment
 
 Run from the repository root with `vllm`, `pytest`, `afd_plugin`, `lm_eval`,
-`datasets`, and `huggingface_hub` installed (`uv sync --group dev --group e2e-tests`;
-NPU also needs `torch_npu`). Tests run sequentially and never skip.
+`datasets`, and `huggingface_hub` installed. The `dev` and `e2e-tests`
+groups provide harness dependencies. On NPU, install them while preserving
+the [Ascend runtime](../../docs/installation.md#ascend-npu-installation)
+and `torch_npu` packages. Run cases sequentially. Treat any skip in the
+selected set as a failure.
 
 Key environment variables:
 
@@ -43,8 +47,9 @@ Key environment variables:
 Default GSM8K settings: 8-shot, `max_model_len=4096`, first 7 samples (DBO
 floors at 24 samples with 12 concurrent requests, as does every Gemma 4 case;
 the V2 DP2 eager/DBO comparison and the V2-Lite NCCL eager and graph DBO cases
-use 128). Minimum exact-match threshold: `0.27` (`0.25` for V2-Lite smoke runs
-up to 24 samples).
+use 128). Minimum exact-match threshold: `0.27` (`0.25` for V2-Lite pytest
+smoke runs up to 24 samples). The V2-Lite eager DBO CLI uses `0.27`. The A5
+Mega matrix uses 300 samples and `0.85`.
 
 ### Inspecting Cases and host integration tests
 
@@ -86,7 +91,9 @@ python -m pytest -q -s \
   "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-tp2-2a2f]"
 ```
 
-NPU manual validation (4 cases; select the P2P entry or explicit node IDs):
+NPU manual gate (four V2-Lite cases). For the seven V2-Lite pytest cases,
+the V4-Flash cases and both CLI scenarios, use the
+[four-card selection](#four-card-ascend-950dt).
 
 ```bash
 export HF_HOME=/path/to/huggingface
@@ -219,6 +226,87 @@ python -m pytest -q -s \
 
 Export `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample evaluation.
 
+## Four-card Ascend 950DT
+
+Run these ten pytest cases and two standalone CLI scenarios serially from
+the repository root in Bash. See [installation](../../docs/installation.md#ascend-npu-installation)
+for the runtime and [950DT results](../../docs/support.md#ascend-950dt-results)
+for checkpoint revisions, scores and shutdown limits. Use a prepared
+environment with the GSM8K dataset cached. Set `V2` and `V4` to the local
+DeepSeek-V2-Lite and DeepSeek-V4-Flash directories.
+
+This example assumes assigned physical IDs `0,1,2,3`. The first two are
+Attention and the third is the only FFN in 2A1F. Match the assignment in
+both the device list and CLI role lists. Set `BOOKING` to the allocation
+ID and `RESERVED` to its comma-separated physical IDs. Follow the
+[Mega reservation procedure](../../docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation)
+for the shared communication domain. A four-device functional run alone
+cannot establish fabric isolation or performance.
+
+```bash
+set -euo pipefail
+: "${V2:?}" "${V4:?}" "${BOOKING:?}" "${RESERVED:?}"
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3 HCCL_IF_IP=127.0.0.1
+export AFD_E2E_API_PORT_BASE=19380 AFD_E2E_AFD_PORT=6456
+export AFD_NPU_E2E_STARTUP_TIMEOUT=1800
+AFD_NPU_E2E_VLLM_BIN="$(command -v vllm)"
+export AFD_NPU_E2E_VLLM_BIN
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 VLLM_NO_USAGE_STATS=1
+unset AFD_GSM8K_LIMIT AFD_GSM8K_THRESHOLD HCCL_BUFFSIZE PYTORCH_NPU_ALLOC_CONF
+unset AFD_MEGA_BENCH_REQUESTS AFD_MEGA_BENCH_RPS AFD_MEGA_BENCH_DATASET
+unset AFD_NPU_DSV4_SYNC_E2E_API_PORT AFD_NPU_DSV4_SYNC_E2E_AFD_PORT
+out="$(mktemp -d)"
+echo "Results in $out"
+pytest_cmd=(python -m pytest -o addopts= -q -s -rsf)
+runner=(python -m tests.e2e.runner --device-backend npu --attention-devices 0,1
+  --ffn-devices 2,3 --api-port-base 19380 --afd-port 6456 --startup-timeout 1800
+  --vllm-bin "$AFD_NPU_E2E_VLLM_BIN")
+(
+  export AFD_NPU_E2E_MODEL="$V2" PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+  v2test=tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py
+  for id in baseline-graph afd-{eager,graph,graph-dbo}-2a{2,1}f; do
+    "${pytest_cmd[@]}" --basetemp "$out/$id" --junitxml "$out/$id.xml" \
+      "$v2test::test_deepseek_v2_lite[$id]"
+  done
+  "${runner[@]}" --model "$V2" --scenario afd-eager-dbo-2a2f \
+    --gsm8k-output-path "$out/gsm8k"
+)
+
+export AFD_NPU_E2E_MODEL="$V4"
+v4tests=tests/e2e/models/deepseek_v4_flash
+id=afd-dsv4-flash-sync-camp2p-2a2f
+"${pytest_cmd[@]}" --basetemp "$out/$id" --junitxml "$out/$id.xml" \
+  "$v4tests/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[$id]"
+
+guard=(python -m tests.npu.mega_device_guard --devices "$AFD_E2E_DEVICES"
+  --reserve "$RESERVED" --reservation "$BOOKING" --timeout-seconds 10100)
+(
+  export VLLM_WORKER_MULTIPROC_METHOD=spawn AFD_FORCE_SPAWN_MULTIPROCESSING=1
+  export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=512 LCCL_BUFFER_SIZE=1024
+  export HCCL_EXEC_TIMEOUT=1800 HCCL_CONNECT_TIMEOUT=1800 VLLM_RPC_TIMEOUT=3600000
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True AFD_FORCE_BALANCED_TOPK_IDS=0
+  id=afd-dsv4-flash-mega-eager-2a2f
+  "${guard[@]}" --output "$out/$id-guard" -- "${runner[@]}" --model "$V4" \
+    --scenario "$id" --completion-output-path "$out/completions.json"
+)
+for id in mega-2a2f-tp1 mega-2a2f-tp1-dbo; do
+  "${guard[@]}" --output "$out/$id-guard" -- "${pytest_cmd[@]}" \
+    --basetemp "$out/$id" --junitxml "$out/$id.xml" \
+    "$v4tests/test_mega_npu.py::test_deepseek_v4_flash_mega[$id]"
+done
+```
+
+The V4-Flash 2A2F profiles use a 512 MiB global HCCL buffer and FP8
+indexer cache. A larger global buffer competed with expert weights on two
+FFN ranks. Inspect each test report, both CLI outputs, Mega `reservation.json`
+and `command.log`. Require no skips, no remaining workers, idle devices and
+released ports between runs. Report internal forced exits separately.
+The commands above use the standard case sizes. For a separate
+1,319-question accuracy run, use `export AFD_GSM8K_LIMIT=all` after
+the unset step for cases that evaluate GSM8K. Plan the reservation and
+increase the guard timeout for that workload. Full GSM8K alone allows
+up to eight hours per evaluation.
+
 ## DSV4 Flash CUDA qualification
 
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py` qualifies DeepSeek-V4-Flash on
@@ -230,8 +318,8 @@ freshness across replay) followed by GSM8K:
 
 | Suite | Scenarios | Devices |
 | --- | --- | ---: |
-| `test_deepseek_v4_flash_gpu` | `baseline-dsv4-flash-{eager,graph}` (DP2/EP2), `afd-dsv4-flash-{eager,graph}-2a2f` | 2 / 4 |
-| `test_deepseek_v4_flash_gpu_dbo` | `baseline-dsv4-flash-{eager,graph}-dbo`, `afd-dsv4-flash-{eager,graph}-dbo-2a2f` | 2 / 4 |
+| `test_deepseek_v4_flash_gpu` | `baseline-dsv4-flash-{eager,graph}` (DP2/TP2/EP4), `afd-dsv4-flash-{eager,graph}-2a2f` | 4 |
+| `test_deepseek_v4_flash_gpu_dbo` | `baseline-dsv4-flash-{eager,graph}-dbo` (DP2/TP2/EP4), `afd-dsv4-flash-{eager,graph}-dbo-2a2f` | 4 |
 | `test_deepseek_v4_flash_gpu_deepep_m2n_ffn_service` | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, after one run of `baseline-dsv4-flash-eager-dp4` (DP4/EP4) | 4 |
 
 ```bash
@@ -260,9 +348,9 @@ within 1.0; a candidate only one run lists counts against the first limit
 alone. On H100, native and correct AFD runs share 0.86 to 0.90 of the
 candidates at 0.55 to 0.72 apart, and one Hash layer routed with another
 token's routes shares 0.82 at 1.2 apart. The control runs DP4/EP4 to fit 80 GB
-GPUs; the DP2/EP2 baselines hold about 77 GiB of weights per GPU. To run one
-case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the
-output path of a finished control run; without it the case is a debug run.
+GPUs. To run one case from the module CLI, set
+`AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the output path of a finished control
+run; without it the case is a debug run.
 
 Defaults: API/AFD ports `19480`/`6457`, startup timeout `1800s` (override via
 `AFD_GPU_DSV4_E2E_API_PORT`, `AFD_GPU_DSV4_E2E_AFD_PORT`,
@@ -323,9 +411,10 @@ Build operators for the target SOC first (`SOC_VERSION=ascend950` on A5, `910c`
 on A3). Device order is role-defining (Attention dies first, then FFN).
 
 - **Smoke limits (`2a2f` and `8a8f`)**: check 10 concurrent nonempty finished
-  responses without exact-answer matching. **Known limitation: A5 `2a2f`
-  produces incorrect concurrent answers even with DBO off; A3 `8a8f` answer
-  correctness is unverified.**
+  responses without exact-answer matching. Earlier A5 `2a2f` runs produced
+  incorrect answers with DBO off. All ten answers matched in the recorded
+  950DT run, but the smoke criteria remain unchanged. A3 `8a8f` answer
+  correctness is unverified.
 - **MXFP8 acceptance (`mxfp8-4a4f`)**: enables answer checking; requires an A5
   host, FP8-activation checkpoint, and an `a2e` operator built with `x_scale`
   and `quant_mode`.
@@ -334,8 +423,8 @@ on A3). Device order is role-defining (Attention dies first, then FFN).
 export AFD_E2E_BACKEND=npu
 export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash
 
-# A5 2a2f (Attention 2,3; FFN 0,1)
-AFD_E2E_DEVICES=2,3,0,1 python -m pytest -q -s \
+# A5 2a2f (Attention 0,1 and FFN 2,3)
+AFD_E2E_DEVICES=0,1,2,3 python -m pytest -q -s \
   'tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[afd-dsv4-flash-sync-camp2p-2a2f]'
 
 # A5 MXFP8 4a4f (Attention 0-3; FFN 4-7)

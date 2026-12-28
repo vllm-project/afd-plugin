@@ -24,6 +24,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS
 from vllm.model_executor.layers import fused_moe
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.models.deepseek_v4.nvidia import model as v4_native
 from vllm.models.deepseek_v41.nvidia import model as native
 from vllm.models.deepseek_v41.nvidia import vl_model as native_vl
@@ -203,8 +204,8 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
     # vLLM's router scales the top-k weights, so the runner does not scale the
     # output.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/models/deepseek_v41/nvidia/vl_model.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     # Removal plan: remove when vLLM lets a model take its routed experts from
     # outside. No comparable vLLM PR: vllm#33961 (Elastic AFD, open) changes
     # DeepSeek-V2 and Step3, not V4.1 or FusedMoEFactory.
@@ -216,7 +217,7 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
             for name in BUILD_EXPERT_FIXED_ARGS:
                 kwargs.pop(name, None)
             return build_expert(
-                vllm_config, apply_routed_scale_to_output=False, **kwargs
+                vllm_config, routed_scale_mode=RoutedScaleMode.ROUTER, **kwargs
             )
 
         with use_remote_experts_factory(v4_native, remote_experts):
@@ -226,8 +227,8 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
     # expert tensor; the remote experts hold none, and the FFN role loads them.
     # Patch functionality: drop those tensors, then use vLLM's loader unchanged.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/models/deepseek_v41/nvidia/vl_model.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     # Removal plan: remove with the experts factory swap in __init__. No
     # comparable vLLM PR: vllm#33961 filters weights by role only for
     # DeepSeek-V2 and Step3.

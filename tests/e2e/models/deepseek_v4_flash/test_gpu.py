@@ -28,6 +28,18 @@ from tests.e2e.models.deepseek_v4_flash.gpu_config import (
     DSV4_GPU_DEVICE_COUNT,
 )
 
+# vLLM 0.36 slices each DBO stage's positions at any token, but its V4 CuTe
+# compressor needs them aligned. AFD aligns them itself
+# (compat/patches/gpu_deepseek_v4_dbo.py), so only the native controls fail.
+NATIVE_DBO_XFAIL = pytest.mark.xfail(
+    reason="vLLM 0.36 native DBO passes misaligned positions to the V4 compressor",
+    strict=True,
+)
+DBO_PARAMS = tuple(
+    pytest.param(name, marks=NATIVE_DBO_XFAIL) if name.startswith("baseline-") else name
+    for name in DSV4_GPU_DBO_SCENARIOS
+)
+
 GSM8K_DATASET_ID = "openai/gsm8k"
 GSM8K_DATASET_CONFIG = "main"
 
@@ -69,7 +81,7 @@ def test_deepseek_v4_flash_gpu(scenario: str, tmp_path: Path) -> None:
 
 @pytest.mark.e2e
 @pytest.mark.slow
-@pytest.mark.parametrize("scenario", DSV4_GPU_DBO_SCENARIOS)
+@pytest.mark.parametrize("scenario", DBO_PARAMS)
 def test_deepseek_v4_flash_gpu_dbo(scenario: str, tmp_path: Path) -> None:
     """Qualify DBO separately with the shared nonempty-stage execution oracle."""
     run_case_entry(build_runner_command(scenario, tmp_path), tmp_path)

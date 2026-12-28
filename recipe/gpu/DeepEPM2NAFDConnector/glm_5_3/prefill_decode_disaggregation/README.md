@@ -15,8 +15,9 @@ launcher and run settings:
 | `multipod_pd_afd_mtp_fp8.sh` | The same with [MTP](#mtp) |
 | `multipod_2p_afd_mtp_fp8.sh` | [2 prefill instances](#two-prefill-instances) + 8-GPU AFD decode, MTP |
 
-Runtime `vllm==0.34.0`, afdEP-comm (`afdep` extra; NCCL setup in the
-[connector recipes README](../../README.md#prerequisites)).
+Use the [pinned GPU runtime](../../../../../docs/installation.md#gpu-installation)
+on every pod. For afdEP-comm and NCCL setup, follow the
+[connector prerequisites](../../README.md#prerequisites).
 
 ## Topology
 

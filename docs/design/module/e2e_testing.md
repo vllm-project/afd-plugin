@@ -57,17 +57,18 @@ validation_paths:
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
   - "tests/e2e/models/gemma4/test_gemma4.py"
 upstream_refs:
-  - "vLLM 0.34.0 CUDA serving, MRV2 execution and shutdown interfaces"
-  - "vLLM 0.34.0 Ascend serving and shutdown interfaces"
+  - "vLLM 0.36.0 CUDA serving, MRV2 execution and shutdown interfaces"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "lm-evaluation-harness GSM8K task and local-completions API"
   - "pytest parameterized test IDs"
 verified_platform_refs:
   - "CUDA DeepSeek-V2-Lite"
-  - "Ascend NPU DeepSeek-V2-Lite"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "CUDA Qwen3 MoE"
   - "CUDA Qwen3.6 MoE"
 related_issues: []
-last_reviewed: 2026-11-17
+last_reviewed: 2026-12-28
 ---
 
 # E2E testing
@@ -121,8 +122,9 @@ The shared capabilities needed by existing DSV4 profiles are explicit:
 per-role arguments/additional configuration and native DBO, connector extra
 configuration, a pinned Attention rendezvous address, exact compilation
 configuration, and `cleanup_profile`. Sync connectors start FFN then Attention;
-async CAM starts Attention then FFN. The NPU async profile alone keeps its
-scoped FFN process-ownership cleanup exception; other profiles are strict.
+Async CAM and Async Mega start Attention then FFN. Only the legacy Async CAM
+profile keeps its scoped FFN process-ownership cleanup exception. The A5
+Mega pytest profiles require graceful shutdown.
 `Deployment.ffn_service` replaces the FFN role's `vllm serve` with the
 standalone FFN service, one `torchrun` node per host or pod holding FFN ranks.
 On one host, readiness adds every rank's `/ready`; multi-pod relies on the
@@ -136,7 +138,8 @@ sweeps FFN processes by run environment.
 `Deployment.dbo_for_role()` resolves this rule for commands, probe validation
 and role logging. A DBO check requires it on every named role, so Attention-only
 native DBO does not imply FFN DBO.
-NPU async CAM declares 60-second worker, 90-second service and 120-second runner
+NPU Async CAM and the A5 Mega pytest cases declare 60-second worker,
+90-second service and 120-second runner
 shutdown budgets. The worker budget is an environment default, independent of
 the service CLI timeout. Existing worker environment overrides are retained and
 recorded in the effective configuration. Other profiles keep their declared
@@ -312,7 +315,9 @@ cases additionally use a test-only worker extension to collect bounded per-rank
 execution summaries after evaluation. The summaries must prove actual replay
 or two-stage execution; dummy/profile/capture work does not qualify. Pure
 eager and native baseline cases, and performance comparisons, omit the probe.
-NPU DBO retains its live split check from existing runtime logs.
+The NPU V2-Lite graph and DBO profiles also use the worker extension on
+both roles. The Mega DBO check covers Attention because the FFN executor
+uses a single lane.
 CUDA ready/merge CI runs the seven P2P and baseline cases in one 80-minute job
 and the four NCCL-transport cases in a 40-minute job. Put slower coverage in a
 scheduled job.
@@ -354,11 +359,26 @@ FFN-side gating. A5 uses four devices, Attention/FFN DP2/TP1, ACL graph, and
 execution, and the 8192/1024 budget. Plugin a2e/e2a operators transfer
 activations and Hash-layer token IDs without a CAM vendor package. These
 profiles check ten concurrent, nonempty, finished responses and service
-liveness; they do not check answer correctness. A5 keeps DBO off and still
-produces incorrect concurrent answers. A3 answer correctness remains
-unverified. These smoke cases do not qualify synchronous DSV4 accuracy; see
-the [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
-The async case retains its exact-answer check.
+liveness. Earlier A5 failures with DBO disabled are recorded in the
+[profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
+These profiles do not gate answer correctness. The eight-device MXFP8
+4A4F profile and the async concurrent completion tests check exact answers.
+
+The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
+adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite
+pytest IDs, one V4-Flash sync graph ID and two Mega TP1 IDs. The standalone
+V2-Lite eager DBO and V4-Flash eager Mega CLI scenarios are additional
+runs. On NPU, split V2-Lite graph cases reserve MLA prefill headroom by
+setting Attention memory utilization to `0.85`. V4-Flash 2A2F uses 512 MiB
+global HCCL buffers and the A5 FP8 indexer cache.
+
+For A5 Mega, the reservation guard verifies device ownership and cleanup.
+Each pytest case checks 1 + 32 + 32 decode answers, GSM8K at the default
+300 questions with a 0.85 threshold and a 64-request prefill phase.
+DBO requires live two-stage execution on every Attention rank in both
+concurrent decode rounds and prefill. The CLI checks ten simultaneous
+answers. The [support record](../../support.md#ascend-950dt-results)
+distinguishes command cleanup from graceful internal worker termination.
 
 `afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
 watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
@@ -370,10 +390,12 @@ replay, and it is outside the four-device PR gate and the CI selections.
 CUDA DSV4 Flash has a separate suite in
 `tests/e2e/models/deepseek_v4_flash/test_gpu.py`. Its four basic cells pair
 native MRV2
-eager/graph (DP2/TP1/EP2) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
+eager/graph (DP2/TP2/EP4) with synchronous AFD eager/graph (2A2F, DP2/TP1 per
 role), using at most four devices. Four independent DBO cells pair the same
-native and AFD eager/graph modes. Native DBO requires a compatible upstream
-communication backend; the harness preserves configuration rejection. The native
+native and AFD eager/graph modes. Native DBO runs on the `deepep_low_latency`
+backend, since vLLM rejects its default one. Both native DBO cells are strict
+expected failures on vLLM 0.36, whose V4 compressor rejects the misaligned
+second stage; AFD aligns it. The native
 probe observes request-time microbatch slices and counts only successful
 parent execution with real tokens in both children; AFD probes observe both
 roles. Graph+DBO requires consecutive matching-layout replays.
@@ -436,10 +458,10 @@ The 2A1F cases use three of the four devices (two Attention ranks and one
 FFN rank). DeepSeek-V2-Lite eager/graph remain local-only; its graph+DBO
 case and all Qwen3/Qwen3.6 suite scenarios run in weekly CI.
 
-The ModelRunnerV2 matrix is CUDA-only in the current E2E harness. Its local
+The `afd-v2-*` scenario names are CUDA-only in the current E2E harness. Its local
 1A1F cases are `afd-v2-eager-1a1f` and `afd-v2-graph-1a1f`; CI selects the four
 DP2/TP2 and two DBO cases by exact node ID on `l4_4`. Ascend ModelRunnerV2
-has separate V2-Lite hardware evidence recorded in [PR #425](https://github.com/vllm-project/afd-plugin/pull/425#issuecomment-6063910923);
+has [950DT evidence](../../support.md#ascend-950dt-results) and historical V2-Lite results in [PR #425](https://github.com/vllm-project/afd-plugin/pull/425#issuecomment-6063910923);
 the generic V2 scenario entry points remain CUDA-only.
 
 The Qwen3.5/3.6 adapter-family suite uses `Qwen/Qwen3.6-35B-A3B`, the native
@@ -489,7 +511,7 @@ of 24; the lower threshold applies only at sample counts up to 24.
 - PR and weekly CI leave `AFD_GSM8K_LIMIT` unset.
 - Set `AFD_GSM8K_LIMIT=all` locally for a full 1319-sample run.
 - Other limits are for local debugging, not CI gates.
-- DBO scenarios (`--enable-dbo`) run GSM8K with 12 concurrent requests and
+- V2-Lite DBO scenarios (`--enable-dbo`) run GSM8K with 12 concurrent requests and
   floor the sample count at 24: a sequential client never satisfies the
   DP-wide split agreement, so live requests would never run as two ubatches
   and only warmup/capture would exercise the split path. The NPU gate asserts

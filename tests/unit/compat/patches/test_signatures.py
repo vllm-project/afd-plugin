@@ -174,14 +174,6 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="dbo-factory",
         ),
         pytest.param(
-            GPU_UBATCH,
-            "UBatchRunner",
-            "_make_forward_contexts",
-            "gpu_mrv2_ubatching",
-            None,
-            id="dbo-contexts",
-        ),
-        pytest.param(
             GPU_DP,
             None,
             "dispatch_cg_and_sync_dp",
@@ -244,14 +236,6 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             None,
             "ubatch-prepare",
             id="ubatch-prepare",
-        ),
-        pytest.param(
-            GPU_UBATCH,
-            "UBatchRunner",
-            "prepare",
-            None,
-            "dsa-indexer-sm-budget",
-            id="dsa-indexer-sm-budget",
         ),
         pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
@@ -318,8 +302,8 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="npu-dbo-slicing",
         ),
         pytest.param(
-            "vllm.v1.worker.gpu.cudagraph_utils",
-            "ModelCudaGraphManager",
+            "vllm_ascend.worker.v2.aclgraph_utils",
+            "ModelAclGraphManager",
             "run_fullgraph",
             None,
             "npu-fullgraph-replay",
@@ -370,7 +354,6 @@ def test_patch_preserves_upstream_signature(
         in {
             "fullgraph-replay",
             "v4-workspace-slot",
-            "dsa-indexer-sm-budget",
             "v41-dspark-drafter",
         }
     ):
@@ -379,7 +362,7 @@ def test_patch_preserves_upstream_signature(
     # None at runtime. Resolve the source annotation against its real class.
     from vllm.config import VllmConfig  # noqa: F401
 
-    # 0.34 annotates UBatchRunner.prepare lazily; resolving that string needs
+    # vLLM annotates UBatchRunner.prepare lazily; resolving that string needs
     # the names in this frame's namespace.
     from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: F401
         BatchExecutionDescriptor,
@@ -457,14 +440,6 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter.use_v41_dspark_drafter(binding)
-    elif scope_name == "dsa-indexer-sm-budget":
-        # GLM-5.x DBO binds this inside the AFD preparation wrapper, which the
-        # ubatch-prepare case checks; check the inner replacement directly.
-        from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as adapter
-
-        native_class = getattr(target, owner)
-        binding = native_class.__new__(native_class)
-        scope = adapter.use_dsa_indexer_sm_budget(binding)
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

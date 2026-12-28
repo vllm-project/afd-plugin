@@ -15,6 +15,7 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.fused_moe import layer as fused_moe_layer  # noqa: E402
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 from vllm.model_executor.model_loader.utils import (  # noqa: E402
     process_weights_after_loading,
 )
@@ -358,7 +359,10 @@ def test_factory_rejects_nonfinite_routed_scaling_factor(monkeypatch, factor):
 
 @pytest.mark.parametrize(
     ("native_arguments", "runner_scale"),
-    [({}, ROUTED_SCALING_FACTOR), ({"apply_routed_scale_to_output": False}, 1.0)],
+    [
+        ({}, ROUTED_SCALING_FACTOR),
+        ({"routed_scale_mode": RoutedScaleMode.ROUTER}, 1.0),
+    ],
     ids=["output-scale", "native-router-scale"],
 )
 def test_factory_keeps_the_native_routed_scale_order(

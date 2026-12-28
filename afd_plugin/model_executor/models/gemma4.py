@@ -150,8 +150,8 @@ class AFDGemma4ForCausalLM(AFDCausalLMHooks, native.Gemma4ForCausalLM):
     # the experts, so the remote runner takes no gate. The rest is vLLM's own
     # model.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/model_executor/models/gemma4.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/model_executor/models/gemma4.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     # Removal plan: remove when vLLM lets a model take its routed experts from
     # outside. No comparable vLLM PR: vllm#33961 (Elastic AFD, open) changes
     # DeepSeek-V2 and Step3, not Gemma 4 or FusedMoEFactory.
