@@ -91,9 +91,6 @@ def _install_fake_vllm_core(
                 else None
             )
 
-        def shutdown(self):
-            self.original_shutdown_called = True
-
         def _initialize_kv_caches(self, vllm_config):
             del vllm_config
             self.original_initialize_kv_caches_called = True
@@ -202,6 +199,7 @@ def _install_fake_vllm_core(
     core_module.VLLM_VERSION = vllm_module.__version__
     core_module.logger = logging.getLogger("fake-vllm-core")
     core_module.logger.info_once = lambda *args, **kwargs: None
+    core_module.logger.debug_once = lambda *args, **kwargs: None
     core_module.envs = SimpleNamespace(VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=False)
     core_module.instrument = instrument
     core_module.fault_tolerant_wrapper = fault_tolerant_wrapper
@@ -425,17 +423,26 @@ def test_non_ffn_keeps_native_busy_loop_exit(monkeypatch, engine_type):
 
 
 @pytest.mark.parametrize("role", [None, "attention"])
-def test_non_ffn_kv_setup_and_shutdown_stay_native(monkeypatch, role):
+def test_non_ffn_keeps_native_kv_setup_and_shutdown_order(monkeypatch, role):
     core = _install_fake_vllm_core(monkeypatch)
     _load_patch_module()
     config = _config(role)
 
+    events = []
+
+    def record(name):
+        return lambda *_args: events.append(name)
+
     engine = core.EngineCore(config, _Executor, collect_stats=False)
+    engine.structured_output_manager = SimpleNamespace(clear_backend=record("grammar"))
+    engine.model_executor = SimpleNamespace(shutdown=record("executor"))
+    engine.scheduler = SimpleNamespace(shutdown=record("scheduler"))
+    monkeypatch.setattr(core, "cleanup_dist_env_and_memory", record("dist"))
     engine.shutdown()
 
     assert engine.original_init_called
     assert engine._initialize_kv_caches(config) is NATIVE_KV_CACHE_CONFIG
-    assert engine.original_shutdown_called
+    assert events == ["grammar", "executor", "scheduler", "dist"]
     assert config.cache_config.num_gpu_blocks is None
 
 
@@ -455,7 +462,6 @@ def test_ffn_shutdown_stops_the_connector_loop_before_the_executor(monkeypatch):
     engine.shutdown()
 
     assert events == ["stop_ffn_server_loop", "shutdown"]
-    assert not hasattr(engine, "original_shutdown_called")
 
 
 @pytest.mark.parametrize("engine_type", ["EngineCoreProc", "DPEngineCoreProc"])

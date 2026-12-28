@@ -55,6 +55,12 @@ The cases ran on the plugin code of AFD commit `ebbf1879`, except:
   suite.
 - The DeepSeek-V2-Lite four-pod cases ran on an earlier commit of this upgrade.
 
+The async-DP launch and engine shutdown patches changed after those commits.
+The plugin code of `584cd9a8`, which has that change, ran the unit suite and
+these DeepSeek-V2-Lite cases again: P2P 2A1F eager and graph + DBO, P2P 2A2F TP2
+graph + DBO, and DeepEP M2N `afdep` 2A2F graph on the FFN Worker and the FFN
+service.
+
 | Model | Connector | Layout and modes |
 | --- | --- | --- |
 | DeepSeek-V2-Lite | P2P | 1A1F eager, graph; 2A1F eager, graph, graph + DBO; 2A2F eager, graph, each with and without DBO; 2A2F TP2 eager, graph, graph + DBO |
@@ -139,6 +145,11 @@ The following records apply to `vLLM 0.34.0`.
   performance improvement.
 - On CUDA, DeepSeek-V2-Lite TP2 Graph + DBO and DP2 eager DBO can require force
   killing during shutdown; inference success does not imply graceful exit.
+- On CUDA, a stopping FFN can log `Collective WorkNCCL(... OpType=RECV ...)
+  raised the following async exception: NCCL error: unhandled system error`.
+  This is harmless during FFN shutdown: the FFN aborts its idle control receive,
+  and PyTorch's NCCL watchdog can report that abort as an error. At any other
+  time, treat the message as a real failure.
 - On H20, native V4 DBO controls on vLLM 0.34 failed during warmup due to an
   unaligned positions tensor in the CUDA CuTeDSL compressor; passing native V4
   controls use eager and Graph without DBO.
