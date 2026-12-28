@@ -27,6 +27,13 @@ This table separates accepted runtime configurations from validation evidence.
 Both backends require ModelRunnerV2. A test case or a historical result does not
 qualify every model/topology combination on the current target.
 
+The [vLLM 0.36.0 integration record](https://github.com/vllm-project/afd-plugin/pull/790)
+tracks per-case results and shutdown behavior on four H20-3e GPUs and four
+Ascend 950DT NPUs. The integrated code at `5641efd1` passed the native
+DeepSeek-V2-Lite DP4 graph control on both hosts with 2/7 strict GSM8K
+matches each. The Ascend control logged internal forced termination during
+shutdown. Both hosts passed device and port cleanup checks.
+
 | Platform/path | Execution | Ubatching | Routing/quantization limits | Evidence |
 | --- | --- | --- | --- | --- |
 | CUDA V2 + `P2pNcclAFDConnector` | Eager or `FULL_DECODE_ONLY` native V2 CUDA Graph | Exactly two native microbatches; Attention DP1 or DP > 1 | Model-specific gate placement; PP/CP, elastic EP, EPLB, SP MoE, and compile SP rejected; role ranks equal DP x TP | Source-specific GPU validation is linked below; coverage is limited to the recorded model/topology combinations. DeepSeek-V2-Lite has known DBO shutdown failures. Qwen3.5/3.6 GDN DBO is unsupported. |
