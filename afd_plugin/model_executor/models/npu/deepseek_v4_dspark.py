@@ -5,11 +5,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -27,7 +26,10 @@ from vllm.model_executor.models.qwen3_dspark import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm_ascend.models.deepseek_v4 import dspark as native
-from vllm_ascend.models.deepseek_v4.dspark import _get_dspark_num_mtp_layers
+from vllm_ascend.models.deepseek_v4.dspark import (
+    _get_dspark_num_mtp_layers,
+    _init_draft_attention,
+)
 from vllm_ascend.utils import get_rotation_path
 
 from afd_plugin.config import parse_afd_config
@@ -67,7 +69,7 @@ def _dspark_weight_roles(name: str) -> frozenset[str]:
 
 
 class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
-    # Upstream: Ascend 7dcdb690, DeepseekV4DSparkModel.__init__.
+    # Upstream: Ascend 86f638ed, DeepseekV4DSparkModel.__init__.
     # Patch reason: native hard-codes complete draft decoder construction.
     # Patch functionality: role-local layers/embedding and FFN-only allocation.
     # Signature matches upstream. Inherited forward, context-KV and heads remain
@@ -106,7 +108,7 @@ class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
                 str(self.mtp_start_layer_idx + idx): AFDDeepseekV4DecoderLayer(
                     vllm_config,
                     config=config,
-                    prefix=f"mtp.{idx}",
+                    prefix=maybe_prefix(prefix, f"mtp.{idx}"),
                     is_draft_layer=True,
                 )
                 for idx in range(self.num_dspark_layers)
@@ -119,18 +121,13 @@ class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
             return
         # ### PATCH END: FFN keeps only its role-local decoder layers
 
-        self._oproj_buffer_pool = native.OProjBufferPool()
-        for layer in self.layers.values():
-            impl = layer.self_attn.dsa_attn.dsa_attn.impl
-            if not isinstance(impl, native.AscendDSAImpl):
-                continue
-            impl._oproj_buffer_pool = self._oproj_buffer_pool
-            impl.reserve_oproj_buffers(
-                torch.device(native.current_platform.device_type),
-                cast(torch.dtype, vllm_config.model_config.dtype),
-            )
-
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
+        self._rope_layers = [
+            layer.self_attn.rotary_emb.layername for layer in self.layers.values()
+        ]
+        self._oproj_buffer_pool = _init_draft_attention(
+            self.layers, vllm_config, rope_layer_names=self._rope_layers
+        )
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe
 
         self.context_wkv_proj = MergedColumnParallelLinear(
@@ -139,7 +136,7 @@ class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
             bias=False,
             return_bias=False,
             quant_config=vllm_config.quant_config,
-            prefix="mtp.0.self_attn.wkv",
+            prefix=maybe_prefix(prefix, "mtp.0.self_attn.wkv"),
             disable_tp=True,
         )
 
@@ -188,6 +185,8 @@ class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
 
+        # The checkpoint maps the HC head only to its model owner. A second
+        # registration on the decoder would break layerwise reload.
         hc_dim = self.hc_mult * config.hidden_size
         self.hc_head_fn = nn.Parameter(
             torch.empty(self.hc_mult, hc_dim, dtype=torch.float32),
@@ -201,23 +200,17 @@ class AFDDeepseekV4DSparkModel(native.DeepseekV4DSparkModel):
             torch.empty(1, dtype=torch.float32),
             requires_grad=False,
         )
-        last_layer.hc_head_fn = self.hc_head_fn
-        last_layer.hc_head_base = self.hc_head_base
-        last_layer.hc_head_scale = self.hc_head_scale
 
         self.norm_eps = config.rms_norm_eps
         self.hc_eps = config.hc_eps
 
 
-# The native decorator owns __call__ even in eager mode. Reapply its constructor
-# initialization after replacing the native role-agnostic constructor.
-@support_torch_compile
 class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
     """Keep native draft semantics; expose experts to the existing F runner."""
 
     afd_requires_input_ids = False
 
-    # Upstream: Ascend 7dcdb690, DSparkDeepseekV4ForCausalLM.__init__.
+    # Upstream: Ascend 86f638ed, DSparkDeepseekV4ForCausalLM.__init__.
     # Patch reason: native hard-codes its inner model and allocates a head on F.
     # Patch functionality: substitute the role-local model and Attention head.
     # Signature matches upstream; native loading/remapping/forward are delegated.

@@ -9,10 +9,12 @@ from vllm.config import VllmConfig
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import (
     AscendConfig,
+    EplbConfig,
     KVPPConfig,
     SchedulerConfig,
     SparseKVOffloadConfig,
     _is_ascend_config_initialized,
+    is_deepgemm_mega_moe_requested,
     is_draft_config_context,
     logger,
     validate_additional_config_bool,
@@ -29,22 +31,43 @@ _ASCEND_CONFIG_ALIAS_MODULES = (
     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker",
+    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.scheduler",
 )
 
 
-# Upstream: vllm_ascend/ascend_config.py at
-# 7dcdb690caf879a17ab07382880d5773f5202e20.
+# Upstream: vllm_ascend/ascend_config.py::init_ascend_config at
+# 86f638ed289d480cac305f2a94b1fdbfbe74f3b5.
 # Patch reason: strict AscendConfig construction rejects AFD's shared settings.
 # Patch functionality: exclude the AFD namespace from constructor kwargs,
 # preserving the source mapping, config identity and native singleton/cache.
 # Signature: matches upstream; no added parameters.
 # Removal plan: remove namespace filtering when upstream supports plugin config.
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+    from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
+
+    apply_ascend_breakable_cudagraph_allowlist()
+
+    # The P/D ratio calculation needs valid transfer sizes. Check the local
+    # TP and DP settings even when this VllmConfig has a cached AscendConfig.
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        from vllm_ascend.utils import check_kv_extra_config
+
+        check_kv_extra_config(vllm_config)
+
     additional_config = (
         vllm_config.additional_config
         if vllm_config.additional_config is not None
         else {}
     )
+    offload_options = additional_config.get("expert_offload_config")
+    if "dspark_expert_pool" in additional_config or (
+        isinstance(offload_options, dict) and "dspark_expert_pool" in offload_options
+    ):
+        raise ValueError(
+            "dspark_expert_pool configuration has been replaced by "
+            "expert_offload_config.protected_positions and "
+            "expert_offload_config.suffix_experts; set both fields to enable expert-pool routing"
+        )
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
     # into additional_config. The generic GDN/KDA model layers consume them
     # (qwen_gdn_linear_attn / kimi_gdn_linear_attn), but on non-CUDA platforms
@@ -101,6 +124,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
+    # Unsupported eplb_config keys are dropped from the typed config instead of
+    # being filtered in additional_config; extra="forbid" would reject them.
+    eplb_config = EplbConfig.from_additional_config(
+        additional_config.get("eplb_config", {})
+    )
 
     from vllm_ascend.observability.runtime_config import (
         ADDITIONAL_CONFIG_STRIP_KEYS as _RUNTIME_CONFIG_STRIP_KEYS,
@@ -133,6 +161,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",
+        "eplb_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -141,12 +170,13 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "dump_config",
         "dump_config_path",
         *_RUNTIME_CONFIG_STRIP_KEYS,
+        # Ignore the retired sequence-parallel pass flag in older configs.
+        "enable_sp_by_pass",
         # pure-derived fields (derive_and_validate computes them; user input would residualize)
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
-        "enable_sp_by_pass",
         "pd_tp_ratio",
         "pd_head_ratio",
         "num_head_replica",
@@ -178,9 +208,13 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         )
         kwargs = {k: v for k, v in kwargs.items() if k not in unknown_keys}
 
+    if is_deepgemm_mega_moe_requested(vllm_config):
+        kwargs["enable_fused_mc2"] = 3
+
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
+        eplb_config=eplb_config,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -228,13 +262,14 @@ def apply_afd_ascend_config_patch() -> None:
             module.init_ascend_config = init_ascend_config
 
 
-# Upstream: vllm_ascend/patch/platform/patch_engine_core.py at
-# 7dcdb690caf879a17ab07382880d5773f5202e20.
+# Upstream: vllm_ascend/patch/platform/patch_engine_core.py::_run_engine_core_patch_func at
+# 86f638ed289d480cac305f2a94b1fdbfbe74f3b5.
 # Patch reason: DP EngineCore initializes AscendConfig before vLLM loads
 # general plugins in the spawned process, so AFD's config namespace fails
 # strict validation before register_afd can install the namespace factory.
 # Patch functionality: install the AFD namespace factory in the child, then
 # run Ascend's complete EngineCore entry point unchanged.
+# Delegation keeps the native sentinel and DP process selection in Ascend.
 # Signature: matches the upstream process target; no added parameters.
 # Removal plan: remove once Ascend initializes plugin config after general
 # plugins have loaded in every DP child.

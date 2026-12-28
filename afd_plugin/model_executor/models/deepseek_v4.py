@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
@@ -113,8 +114,8 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
     # which skips attention on padding-only DBO stages. vLLM's own decoder-layer
     # forward then runs unchanged.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def __init__(
         self,
         vllm_config,
@@ -157,7 +158,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                         kwargs.pop(name, None)
                     # As native: the router scales the top-k weights.
                     return build_expert(
-                        vllm_config, apply_routed_scale_to_output=False, **kwargs
+                        vllm_config, routed_scale_mode=RoutedScaleMode.ROUTER, **kwargs
                     )
                 for name in _FFN_OWNED_FACTORY_ARGS:
                     kwargs.pop(name, None)
@@ -180,7 +181,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 vllm_config,
                 prefix=f"{prefix}.ffn",
                 use_sequence_parallel=self.use_sequence_parallel,
-                # Upstream 0.34 derives this from the layer schedule; the
+                # Upstream derives this from the layer schedule; the
                 # checkpoint's own num_hash_layers field is no longer read on
                 # this path (nvidia/model.py:614).
                 num_hash_layers=config.mlp_layer_types.count("hash_moe"),
@@ -235,18 +236,32 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 _MHC_POST_TILELANG_KERNEL,
                 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL,
             )
+            from vllm.model_executor.kernels.mhc.warmup import (
+                HC_PRENORM_GEMM_KERNEL,
+                compute_mhc_num_splits,
+            )
             from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             include_pre_gemm_splits = is_deep_gemm_supported()
+            include_broadcast_splits = (
+                native.get_pp_group().is_first_rank and layer_idx == 0
+            )
+            if include_pre_gemm_splits:
+                # AFD keeps sequence parallelism off: mHC runs on the full step.
+                for k in (hc_dim, self.hidden_size)[: 1 + include_broadcast_splits]:
+                    HC_PRENORM_GEMM_KERNEL.register_warmup(
+                        max_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+                        n=mix_hc,
+                        k=k,
+                        num_splits=compute_mhc_num_splits,
+                    )
             _MHC_PRE_BIG_FUSE_TILELANG_KERNEL.register_warmup(
                 vllm_config,
                 hidden_size=self.hidden_size,
                 hc_mult=self.hc_mult,
                 use_norm_weight=True,
                 include_pre_gemm_splits=include_pre_gemm_splits,
-                include_broadcast_splits=(
-                    native.get_pp_group().is_first_rank and layer_idx == 0
-                ),
+                include_broadcast_splits=include_broadcast_splits,
                 rms_eps=self.rms_norm_eps,
                 hc_pre_eps=self.hc_eps,
                 hc_sinkhorn_eps=self.hc_eps,
@@ -298,8 +313,8 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
     # for AFD DP>1 layouts, which the synchronous AFD boundary does not
     # support).
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v4/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Upstream: vLLM v0.36.0, vllm/models/deepseek_v4/nvidia/model.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: validate the deliberately narrow first release.
         nn.Module.__init__(self)
@@ -339,6 +354,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
         self.use_native_mega_moe = (
             vllm_config.kernel_config.moe_backend in native.NATIVE_MEGA_MOE_BACKENDS
         )
+        self.use_mega_gate = native._use_mega_gate(vllm_config)
         # ### PATCH START: MegaMoE has unproven role-local finalization semantics.
         if vllm_config.kernel_config.moe_backend in native.MEGA_MOE_BACKENDS:
             raise RuntimeError("AFD DeepSeek-V4 does not support MegaMoE")
@@ -365,9 +381,7 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
             self.topk_indices_buffer = None
         # ### PATCH END
 
-        if native.get_pp_group().is_first_rank or native.spec_decode_needs_target_embed(
-            vllm_config
-        ):
+        if native.get_pp_group().is_first_rank:
             self.embed_tokens = native.VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,

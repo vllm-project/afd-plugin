@@ -1,6 +1,6 @@
 ---
 name: run-e2e
-description: Use when the user asks to run, validate, or diagnose the AFD plugin's DeepSeek-V2-Lite GPU/NPU, Qwen3 MoE GPU, Qwen3.6 MoE CUDA (through the Qwen3.5/3.6 adapter family), or Gemma 4 MoE CUDA end-to-end tests, including PR-gate E2E, GSM8K-7 accuracy, graph, eager, DBO, or 2A2F scenarios.
+description: Use when the user asks to run, validate, or diagnose the AFD plugin's DeepSeek-V2-Lite GPU/NPU, Qwen3 MoE GPU, Qwen3.6 MoE CUDA (through the Qwen3.5/3.6 adapter family), Gemma 4 MoE CUDA, or four-card Ascend 950DT DeepSeek-V4-Flash end-to-end tests, including PR-gate E2E, GSM8K-7 accuracy, graph, eager, DBO, or 2A2F scenarios.
 ---
 
 # Run AFD E2E Tests
@@ -15,6 +15,14 @@ Run one of the model suites:
   evidence for the Qwen3.5/3.6 adapter family)
 - `tests/e2e/models/gemma4/test_gemma4.py` on CUDA (text-only Gemma 4
   26B-A4B; DeepEP M2N on the standalone FFN service only)
+
+For a complete **four-card 950DT** request, follow the
+[serial E2E commands](../../../tests/e2e/README.md#four-card-ascend-950dt)
+and [Mega reservation procedure](../../../docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation).
+Use seven V2-Lite pytest IDs, V4-Flash sync 2A2F, both Mega 2A2F TP1
+pytest IDs, and the two separate CLI scenarios `afd-eager-dbo-2a2f` and
+`afd-dsv4-flash-mega-eager-2a2f`. Run all three Mega entries under the
+device guard. Keep the four-case V2-Lite gate for requests limited to that gate.
 
 To split a scenario's ranks across multiple pods/nodes on a Kubernetes
 cluster instead of running single-process, see
@@ -52,7 +60,9 @@ graph+DBO requires consecutive completed replays of the same layout. Dummy/profi
 capture work and empty second microbatches do not qualify.
 Pure eager and native baseline cases do not load the probe,
 and performance comparisons omit it. No per-step logging or runner identity
-checks are used. NPU DBO retains its existing live split check.
+checks are used. On Ascend, verify the per-rank live counters on both
+roles for V2-Lite graph and DBO. For Mega DBO verify both Attention ranks
+during the concurrent decode phases and prefill. The fused FFN uses one lane.
 
 DeepSeek 2A2F cases use 2 Attention ranks and 2 FFN ranks.
 `baseline-graph` uses native DP4/TP1/EP4. The 2A1F cases (`afd-eager-2a1f`,
@@ -73,16 +83,18 @@ If both are available, ask which to use. If neither is available, stop.
 Before starting pytest, confirm:
 
 - AFD_E2E_DEVICES contains the device IDs required by test cases.
-- The backend model variable is set to a local path, or the environment can
-  download the selected suite's checkpoint via huggingface_hub.
+- V4-Flash uses a local checkpoint. For suites with automatic download,
+  supply a local path, a populated cache or a reachable model repository.
 - The selected vllm command runs.
-- pytest, afd_plugin, lm_eval, datasets, and huggingface_hub are importable
-  (`uv sync --group dev --group e2e-tests` installs all of these.
+- pytest, afd_plugin, lm_eval, datasets, and huggingface_hub are importable.
+  Use the project dependency groups for the harness. Preserve the
+  [pinned Ascend environment](../../../docs/installation.md#ascend-npu-installation)
+  and its device-specific packages on NPU.
 - HF_HOME points to the Hugging Face cache used for GSM8K and model weights.
-- HF_ENDPOINT is reachable: `gsm8k.py` defaults the lm-eval child to
-  `https://hf-mirror.com`, so an unreachable mirror stalls or fails at GSM8K
-  dataset resolution only after the servers are already up and devices
-  reserved. Confirm the default mirror is reachable or override it.
+- For offline runs, verify the local checkpoints and cached GSM8K data
+  before startup, then set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1`.
+  For downloads check `HF_ENDPOINT` first. The lm-eval process defaults
+  to `https://hf-mirror.com` when unset.
 - GPU: the selected devices are visible to CUDA.
 - NPU: torch_npu and the Ascend runtime work.
 
@@ -94,8 +106,8 @@ to require by hand.
 
 Fail before pytest when a prerequisite is missing; never turn it into a skip.
 
-Set HF_HOME before every run. The pytest entrypoint downloads/caches GSM8K and
-the model when the backend model env var is unset.
+Set `HF_HOME` before each run. Confirm the evaluator and serving processes
+can read the selected cache.
 
 ### 3. Configure the run
 
@@ -220,6 +232,11 @@ On cancellation, forward SIGTERM and allow over 90 seconds for cleanup.
 
 ### 5. Report
 
+For the four-card 950DT selection report 10 pytest and two CLI outcomes,
+the sample counts, live graph and DBO evidence, port and device cleanup,
+and any forced worker exits. Distinguish default-size E2E from a separate
+full GSM8K run (`export AFD_GSM8K_LIMIT=all` on this revision).
+
 Success means all selected cases pass with zero skips: eleven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate or GPU Qwen3 MoE suite;
 three for the GPU Qwen3.6 MoE suite; two for each Gemma 4 entry.
@@ -242,7 +259,7 @@ actionable error, and cleanup status. Any skip is a gate failure.
 | AFD_E2E_DEVICES | both | yes: four unique IDs for the default suite |
 | AFD_GPU_E2E_MODEL | GPU | no; downloads the selected suite's model when unset |
 | AFD_GPU_E2E_VLLM_BIN | GPU | no; defaults to vllm |
-| AFD_NPU_E2E_MODEL | NPU | no; downloads the selected suite's model when unset |
+| AFD_NPU_E2E_MODEL | NPU | V4-Flash requires a local path. V2-Lite can download its checkpoint if the variable is unset. |
 | AFD_NPU_E2E_VLLM_BIN | NPU | no; defaults to vllm |
 | HF_HOME | both | recommended; HF dataset/model cache |
-| HF_ENDPOINT | both | recommended; `gsm8k.py` defaults the lm-eval child to https://hf-mirror.com, confirm reachable or override |
+| HF_ENDPOINT | both | Check or override the lm-eval default only when downloading. Offline runs require cached data. |

@@ -8,8 +8,8 @@ body:
     attributes:
       value: >
         Before submitting, please search existing issues to avoid duplicates.
-        The GPU backend targets vLLM v0.34.0. The Ascend backend targets
-        vLLM v0.34.0 and the pinned vLLM-Ascend revision.
+        GPU and Ascend target vLLM v0.36.0. For Ascend, check the matching
+        vLLM-Ascend commit and toolchain in docs/installation.md.
 
   - type: markdown
     attributes:
@@ -28,7 +28,8 @@ body:
         OS:
         afd-plugin commit:
         vLLM version/checkout:
-        vLLM-Ascend version/checkout (NPU):
+        vLLM-Ascend version/commit (NPU):
+        Image digest and native operator build (if applicable):
         PyTorch/build CUDA:
         torch_npu / CANN / Triton Ascend (NPU):
         NPU model / SoC / driver / firmware:

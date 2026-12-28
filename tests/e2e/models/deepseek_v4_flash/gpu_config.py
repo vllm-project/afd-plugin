@@ -33,8 +33,7 @@ DSV4_GPU_DEEPEP_M2N_SCENARIOS = (
 )
 DSV4_GPU_FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # Native control of the DeepEP M2N cases, which compare their token logprobs
-# with it. DP4/EP4 puts a quarter of the routed experts on each GPU; the
-# DP2/EP2 controls below hold about 77 GiB of weights per GPU.
+# with it. DP4/EP4 puts a quarter of the routed experts on each GPU.
 DSV4_GPU_NATIVE_REFERENCE_SCENARIO = "baseline-dsv4-flash-eager-dp4"
 DSV4_GPU_TOP_LOGPROBS = 20
 # Limits against the native control over those candidates: the smallest share
@@ -49,7 +48,9 @@ DSV4_GPU_CANDIDATE_OVERLAP = 0.84
 DSV4_GPU_LOGPROB_TOLERANCE = 1.0
 
 # (native baseline, full-decode graph, DBO, Attention ranks, FFN ranks).
-# Native DP2/TP1/EP2 matches the per-role parallelism of AFD 2A2F.
+# Native runs use all four GPUs: two would each need about 77 GiB of weights and
+# run out of memory on 80 GB cards. The DP2 controls therefore run TP2/EP4, which
+# keeps the requests per DP rank, and so the DBO split, of AFD 2A2F.
 DSV4_GPU_SCENARIO_SETTINGS = MappingProxyType(
     {
         "baseline-dsv4-flash-eager": (True, False, False, DSV4_GPU_ROLE_RANKS, 0),

@@ -32,6 +32,13 @@ vLLM-Ascend stack and the
 [runtime matrix](../../docs/support.md#tested-runtime-matrix)
 for tested configurations and backend-specific validation limits.
 
+On the [four-card 950DT runs](../../docs/support.md#ascend-950dt-results),
+CAMP2P covered V2-Lite eager, decode graph and two-stage DBO plus a synchronous
+V4-Flash graph smoke test. Mega covered V4-Flash TP1 eager with Attention DBO
+off and on. These runs used PCP1. Layered Async CAM targets 910C, with
+historical A3 results only. Configuration support for other layouts is
+separate from device evidence.
+
 Shared connector contracts, metadata containers, factory registration, and
 backend-neutral helpers stay in `afd_plugin.connectors`:
 

@@ -310,9 +310,6 @@ _AFD_COMM_BY_NATIVE: dict[type, type] = {
     AllGatherCommImpl: AFDAllGatherCommImpl,
     MC2CommImpl: AFDMC2CommImpl,
 }
-_NATIVE_COMM_BY_AFD: dict[type, type] = {
-    afd: native for native, afd in _AFD_COMM_BY_NATIVE.items()
-}
 
 
 def _afd_types_by_comm_type() -> dict[object, type]:
@@ -420,9 +417,8 @@ class AFDExternalRoutingMoE:
 
     def _comm_for(self, comm_type, native_comm):
         if native_comm is None:
-            # The MRV2 hook resolves the method without a config, which misses the
-            # (type, expert-count) registry key and leaves the instance unset. The
-            # comm type is always present, so fall back to it.
+            # A context without a comm instance can still select this layer's
+            # prebuilt method by the published comm type.
             afd_type = _afd_types_by_comm_type().get(comm_type)
             afd_comm = self._candidates.get(afd_type) if afd_type is not None else None
             if afd_comm is not None:
@@ -431,9 +427,11 @@ class AFDExternalRoutingMoE:
                 "DSV4 external routing could not resolve the MoE comm method for "
                 f"{comm_type} with this layer's config; no AFD candidate was built",
             )
-        for afd_type, afd_comm in self._candidates.items():
-            if isinstance(native_comm, _NATIVE_COMM_BY_AFD[afd_type]):
-                return afd_comm
+        # Both fused implementations now subclass MC2CommImpl, but neither
+        # uses the ordinary MC2 prepare/dispatch protocol.
+        afd_type = _AFD_COMM_BY_NATIVE.get(type(native_comm))
+        if afd_type is not None and afd_type in self._candidates:
+            return self._candidates[afd_type]
         raise RuntimeError(
             "DSV4 external routing is wired for the ALLGATHER and MC2 MoE paths; "
             f"got {type(native_comm).__name__}. The all-to-all and fused-MC2 paths "

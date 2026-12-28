@@ -183,7 +183,9 @@ def test_v4_model_rejects_native_and_flashinfer_mega_backends(
     monkeypatch.setattr(
         adapter.native,
         "current_platform",
-        SimpleNamespace(device_type="cuda"),
+        SimpleNamespace(
+            device_type="cuda", is_device_capability_family=lambda _family: False
+        ),
     )
     vllm_config = _vllm_config()
     vllm_config.kernel_config.moe_backend = backend
@@ -327,6 +329,8 @@ def test_v4_attention_model_mtp_buffer_matches_draft_method(
         use_eagle=lambda: True,
         uses_draft_model=lambda: False,
         use_dspark=lambda: method == "dspark",
+        uses_target_hidden_states=method == "mtp",
+        uses_aux_hidden_states=method == "dspark",
     )
     model = _make_model(monkeypatch, role="attention", vllm_config=vllm_config)
 

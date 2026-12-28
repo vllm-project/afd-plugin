@@ -5,8 +5,8 @@
 # DeepSeek-V2-Lite 2A1F graph+DBO scenario, with the default GSM8K sample
 # limit (see e2e_testing.md). DeepEPM2NAFDConnector adds its device tests, the
 # standalone FFN service device test, and the Qwen3 MoE 2A2F graph+DBO scenario
-# with the FFN role on `vllm serve` and on the FFN service; they keep their
-# kernel JIT caches on the node (m2n-test-env.sh). Its NCCL transport
+# with the FFN role on `vllm serve` and on the FFN service. Ranks share
+# kernel JIT caches within each job (m2n-test-env.sh). Its NCCL transport
 # (transport: nccl) runs its device tests on L4; its DeepSeek-V2-Lite
 # scenarios run in ready.
 steps:

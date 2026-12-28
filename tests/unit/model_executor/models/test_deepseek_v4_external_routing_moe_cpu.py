@@ -101,6 +101,10 @@ class _MC2Comm(_CommBase):
     pass
 
 
+class _FusedMC2Comm(_MC2Comm):
+    """Ascend's fused methods subclass MC2 but use a distinct wire protocol."""
+
+
 class _TokenDispatchInput:
     """Stand-in for the upstream dispatch input the dispatcher reads."""
 
@@ -431,9 +435,17 @@ def test_comm_is_reused_across_calls(loaded):
     assert component._candidates == before, "a forward built a new comm"
 
 
-def test_an_unsupported_comm_method_is_rejected(loaded):
+@pytest.mark.parametrize(
+    "comm_type,comm_cls",
+    [
+        (_MoECommType.ALLTOALL, _CommBase),
+        (_MoECommType.FUSED_MC2, _FusedMC2Comm),
+    ],
+)
+def test_an_unsupported_comm_method_is_rejected(loaded, comm_type, comm_cls):
     module, context, _ = loaded
-    context._EXTRA_CTX.moe_comm_method = types.SimpleNamespace(moe_config=None)
+    context._EXTRA_CTX.moe_comm_type = comm_type
+    context._EXTRA_CTX.moe_comm_method = comm_cls(_moe_config())
     component = module.AFDExternalRoutingMoE(_Experts())
 
     with pytest.raises(RuntimeError, match="ALLGATHER and MC2"):

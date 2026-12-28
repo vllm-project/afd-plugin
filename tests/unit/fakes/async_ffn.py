@@ -4,8 +4,10 @@
 
 import importlib.util
 import sys
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 
@@ -45,6 +47,7 @@ def load_async_modules(monkeypatch):
         "vllm.utils.torch_utils",
         "vllm_ascend.utils",
         "vllm.v1.worker.gpu.shutdown",
+        "vllm.v1.worker.gpu.kv_connector",
         "afd_plugin.compat.npu.ops",
         "afd_plugin.compat.npu.forward_context",
         "afd_plugin.compat.npu.profiler",
@@ -54,6 +57,15 @@ def load_async_modules(monkeypatch):
         "afd_plugin.v1.worker.ffn_metadata",
     ):
         stub(name)
+    stub(
+        "vllm.v1.worker.gpu_worker",
+        _num_workspace_lanes=lambda config: (
+            2
+            if config.speculative_config is not None
+            and config.speculative_config.uses_separate_workspace_lane
+            else 1
+        ),
+    )
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
@@ -65,6 +77,32 @@ def load_async_modules(monkeypatch):
         monkeypatch, "afd_plugin.v1.worker.npu.async_ffn_model_runner"
     )
     return group, connector, runtime
+
+
+class HostNPUWorker:
+    """Host-side lifecycle hooks used by the two Ascend worker adapters."""
+
+    _init_device: Callable[[], SimpleNamespace]
+    _init_workspace_and_model_runner: Callable[[], None]
+    _release_static_kernel_runtime: Callable[[], None]
+    pool = "default"
+    _static_kernel_runtime_initialized = False
+
+    def init_device(self):
+        self.device = self._init_device()
+        self._init_workspace_and_model_runner()
+
+    @contextmanager
+    def _maybe_get_memory_pool_context(self, tag):
+        previous, self.pool = self.pool, tag
+        try:
+            yield
+        finally:
+            self.pool = previous
+
+    def shutdown(self):
+        if self._static_kernel_runtime_initialized:
+            self._release_static_kernel_runtime()
 
 
 def load_ffn_owners(monkeypatch, modules):
@@ -81,12 +119,17 @@ def load_ffn_owners(monkeypatch, modules):
         "vllm.v1.worker.workspace",
         "vllm_ascend.ascend_config",
         "vllm_ascend.cpu_binding",
+        "vllm_ascend.compilation.static_kernel",
         "vllm_ascend.worker.worker",
     ):
         module = ModuleType(name)
         module.__dict__["__getattr__"] = lambda attr: MagicMock(name=attr)
         if name == "vllm_ascend.worker.worker":
-            module.__dict__["NPUWorker"] = object
+            module.__dict__["NPUWorker"] = HostNPUWorker
+        elif name == "vllm_ascend.compilation.static_kernel":
+            module.__dict__["initialize_static_kernel_runtime"] = MagicMock()
+        elif name == "vllm_ascend.ascend_config":
+            module.__dict__["get_ascend_config"] = MagicMock()
         monkeypatch.setitem(sys.modules, name, module)
     load_host_module(monkeypatch, "afd_plugin.model_executor.models.model_utils")
     load_host_module(monkeypatch, "afd_plugin.connectors.factory")

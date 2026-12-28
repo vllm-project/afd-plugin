@@ -65,7 +65,7 @@ def use_ubatch_graph_registration(graph: UpdatableGraph) -> Iterator[None]:
     """Register distinct native providers for equal-shape microbatches."""
     native_register_task = graph.register_task
 
-    # Upstream: Ascend 7dcdb690, compilation/updatable_graph.py.
+    # Upstream: Ascend 86f638ed, compilation/updatable_graph.py.
     # Equal-sized stages can produce equal providers for the same layer. Tag
     # the provider before native registration groups handles by provider.
     # Signature matches UpdatableGraph.register_task. Delegate native capture
@@ -93,7 +93,7 @@ def use_ubatch_replay_metadata(
     """Supply all live stage metadata at the native task-resolution entry."""
     native_replay = manager._updatable_graph_replay
 
-    # Upstream: Ascend 7dcdb690, worker/v2/aclgraph_utils.py.
+    # Upstream: Ascend 86f638ed, worker/v2/aclgraph_utils.py.
     # The public manager replay handles graph selection and cleanup. Change
     # only the metadata passed to the native updatable-graph branch, preserving
     # its resolve/wait/replay/update sequence. Signature matches upstream.

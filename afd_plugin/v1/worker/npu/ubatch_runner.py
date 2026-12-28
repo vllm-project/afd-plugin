@@ -18,7 +18,10 @@ from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.interface import (
+    ModelSpecificAttnMetadata,
+    ModelState,
+)
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner, UBatchState
 from vllm.v1.worker.ubatch_utils import UBatchSlices
 from vllm.v1.worker.utils import AttentionGroup
@@ -27,6 +30,7 @@ from vllm_ascend.ascend_forward_context import (
     get_mrv2_in_profile_run,
     override_mrv2_in_profile_run,
 )
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH, UpdatableGraph
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, build_attn_state
@@ -92,15 +96,18 @@ class NPUUBatchRunner(UBatchRunner):
                             device,
                             kernel_block_size=kernel_block_sizes[group_idx],
                             num_metadata_builders=1,
+                            kv_cache_group=kv_cache_config.kv_cache_groups[group_idx],
                         )
                 self.stage_attn_groups.append(groups)
 
-    # Upstream: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream: vLLM-Ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # worker/v2/attn_utils.py and worker/v2/model_states/default.py::prepare_attn.
     # Native build_attn_metadata always selects builder zero.
     # Feed its existing builder function an independent group per native child;
     # no request/KV slicing or MRV1 state is reproduced here. Preserve native
     # FULL padding and Ascend's capture-specific metadata builder contract.
+    # Signature matches Ascend prepare_attn. An empty eager child returns an
+    # empty map here and uses the native no-metadata path in ForwardContext.
     def _prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -111,13 +118,12 @@ class NPUUBatchRunner(UBatchRunner):
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
-    ) -> dict[str, Any] | None:
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
         # ### PATCH START: build Ascend metadata from native child coordinates.
         assert cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
         if input_batch.num_tokens == 0 and cudagraph_mode == CUDAGraphMode.NONE:
-            # Ascend's existing no-metadata path zeros attention without touching
-            # KV. The native context still runs padded tensors and A/F exchange.
-            return None
+            return {}
         num_reqs = (
             input_batch.num_reqs_after_padding
             if cudagraph_mode == CUDAGraphMode.FULL
@@ -153,6 +159,11 @@ class NPUUBatchRunner(UBatchRunner):
                 buffer[: table.shape[0]].copy_(table)
                 for buffer, table in zip(buffers, block_tables, strict=True)
             )
+        # A variable-length graph may replay a wider query than the dummy
+        # rows used at capture. Preserve the native bound when supplied.
+        max_query_len = input_batch.max_query_len
+        if max_query_len is None:
+            max_query_len = int(input_batch.num_scheduled_tokens.max(initial=0))
         metadata = build_attn_metadata(
             attn_groups=self.stage_attn_groups[ubatch_idx],
             num_reqs=num_reqs,
@@ -162,7 +173,7 @@ class NPUUBatchRunner(UBatchRunner):
             num_input_tokens=num_input_tokens,
             query_start_loc_gpu=input_batch.query_start_loc,
             query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np),
-            max_query_len=int(input_batch.num_scheduled_tokens.max(initial=0)),
+            max_query_len=max_query_len,
             seq_lens=input_batch.seq_lens,
             seq_lens_np=input_batch.seq_lens_np,
             seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
@@ -184,7 +195,14 @@ class NPUUBatchRunner(UBatchRunner):
                     kv_cache_config,
                 )
             ),
-            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
+            is_prefilling=torch.from_numpy(
+                apply_prefill_as_decode_mask(
+                    input_batch.is_prefilling_np, input_batch.prefill_runs_as_decode_np
+                )
+            ),
+            model_specific_attn_metadata=self.model_state.with_idle_dp_attn_metadata(
+                model_specific_attn_metadata
+            ),
             for_cudagraph_capture=for_capture,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
         )
@@ -235,13 +253,14 @@ class NPUUBatchRunner(UBatchRunner):
     def _make_forward_contexts(
         self,
         ubatch_slices: UBatchSlices,
-        attn_metadata: list[dict[str, Any] | None],
+        attn_metadata: list[dict[str, Any]],
         slot_mappings_by_layer: list[dict[str, torch.Tensor]],
         is_padding: list[torch.Tensor | None],
     ) -> list[ForwardContext]:
         with (
             use_async_cam_child_dp_metadata()
             if uses_async_cam_dbo(self.vllm_config)
+            and self.parallel_config.data_parallel_size > 1
             else nullcontext()
         ):
             contexts = super()._make_forward_contexts(
@@ -250,6 +269,10 @@ class NPUUBatchRunner(UBatchRunner):
         for stage_idx, (context, stage) in enumerate(
             zip(contexts, ubatch_slices, strict=True)
         ):
+            # Ascend skips KV writes only for None. The padded eager child
+            # still takes part in the Attention/FFN exchange.
+            if not context.attn_metadata:
+                context.attn_metadata = None
             context.additional_kwargs = current_platform.set_additional_forward_context(
                 context.attn_metadata,
                 self.vllm_config,
@@ -275,8 +298,8 @@ class NPUUBatchRunner(UBatchRunner):
     # Scope NPU aliases until the native finish/abort joins its own threads.
     # Signature matches vllm/v1/worker/gpu/ubatch_utils.py::
     # UBatchRunner.begin_capturable_run at
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca. Native execution is too large
-    # to copy. Scope Ascend 7dcdb690's active graph and CUDA-only BLAS setup
+    # 770a0d5eab903ce8c34f7fd24334cb190dabae94. Native execution is too large
+    # to copy. Scope Ascend 86f638ed's active graph and CUDA-only BLAS setup
     # around the native parked threads. Remove when upstream offers NPU
     # thread initialization and capture-context hooks.
     def begin_capturable_run(

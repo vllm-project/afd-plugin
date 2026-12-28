@@ -42,7 +42,7 @@ def test_deepseek_v4_flash_mega(scenario: str, tmp_path: Path) -> None:
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "AFD_FORCE_SPAWN_MULTIPROCESSING": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
-        "HCCL_BUFFSIZE": "4096",
+        "HCCL_BUFFSIZE": str(shape.hccl_buffer_size_mb),
         "LCCL_BUFFER_SIZE": "1024",
         "HCCL_CONNECT_TIMEOUT": "1800",
         "HCCL_EXEC_TIMEOUT": "1800",
