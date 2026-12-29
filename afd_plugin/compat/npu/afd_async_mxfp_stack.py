@@ -22,7 +22,7 @@ from afd_plugin.compat.vllm import TARGET_VLLM_VERSION, is_vllm_version_supporte
 
 AFD_ASYNC_MXFP_STACK = (
     ("vllm", "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"),
-    ("vllm-ascend", "aa15c158d7f8d1015f2b04d0782828e3b4113c4a"),
+    ("vllm-ascend", "7dcdb690caf879a17ab07382880d5773f5202e20"),
 )
 
 

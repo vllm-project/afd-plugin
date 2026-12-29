@@ -285,14 +285,7 @@ def runtime(monkeypatch):
         UBatchRunner=_NativeUBatchRunner,
         UBatchState=object,
     )
-    stub(
-        "vllm_ascend.worker.v2.input_batch",
-        AscendInputBatch=object,
-        effective_prefill_mask=lambda batch, num_reqs: (
-            batch.is_prefilling_np[:num_reqs]
-            & ~batch.prefill_runs_as_decode_np[:num_reqs]
-        ),
-    )
+    stub("vllm_ascend.worker.v2.input_batch", AscendInputBatch=object)
     stub(
         "vllm_ascend.worker.v2.attn_utils",
         build_attn_metadata=_build_metadata,

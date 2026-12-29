@@ -32,13 +32,11 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH, UpdatableGraph
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, build_attn_state
-from vllm_ascend.worker.v2.input_batch import (
-    AscendInputBatch,
-    effective_prefill_mask,
-)
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
+from afd_plugin.compat.npu.v41_prompt_tail import effective_prefill_mask
 from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_child_dp_metadata,

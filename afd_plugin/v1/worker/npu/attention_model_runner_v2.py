@@ -43,6 +43,9 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_dbo_dispatch,
     use_npu_ubatch_factory,
 )
+from afd_plugin.compat.patches.npu.v41_prompt_tail import (
+    use_v41_prompt_tail_metadata,
+)
 from afd_plugin.compat.patches.npu.v41_shutdown import drain_before_engram_shutdown
 from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.connectors import (
@@ -553,6 +556,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         # AscendInputBatch in both native dummy/capture branches.
         try:
             with (
+                use_v41_prompt_tail_metadata(),
                 _use_afd_capture_input_preparation(self, event_tracker),
                 _use_afd_ubatch_preparation(self, event_tracker),
                 use_afd_metadata_provider(
@@ -625,6 +629,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         )
         try:
             with (
+                use_v41_prompt_tail_metadata(),
                 self.connector.attention_step()
                 if self.connector is not None
                 else nullcontext(),
