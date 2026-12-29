@@ -473,14 +473,14 @@ def _install_fake_native(monkeypatch):
                 ("config", vllm_config.model_config.hf_config.architectures[0])
             )
 
-    class _LoopConfig:
+    class _Glm54Layout:
         @staticmethod
-        def from_hf_config(config):
-            calls.append(("loop", config.num_hidden_layers))
+        def from_config(config):
+            calls.append(("layout", config.num_hidden_layers))
 
     native = SimpleNamespace(
         Glm54ModelConfig=_Glm54ModelConfig,
-        LoopConfig=_LoopConfig,
+        Glm54Layout=_Glm54Layout,
     )
     monkeypatch.setattr(glm54_config, "_native_glm54_config_module", lambda: native)
     return calls
@@ -557,7 +557,7 @@ def test_config_lifecycle_selects_ffn_alias_without_a_validation(monkeypatch):
     ]
     assert calls == [
         ("model", [GLM54_CAUSAL_LM_ARCHITECTURE]),
-        ("loop", 106),
+        ("layout", 106),
     ]
 
 

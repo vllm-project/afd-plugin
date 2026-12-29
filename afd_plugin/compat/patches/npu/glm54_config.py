@@ -355,7 +355,7 @@ class AFDGlm54ModelConfig:
             check_sequence_parallel=False,
         )
         if afd_config.role == "ffn":
-            native_config.LoopConfig.from_hf_config(
+            native_config.Glm54Layout.from_config(
                 vllm_config.model_config.hf_text_config
             )
         else:

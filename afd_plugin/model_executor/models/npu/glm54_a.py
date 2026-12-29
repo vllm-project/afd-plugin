@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""GLM-5.4 Attention-role AFD adapter for the community 0.34 stack.
+"""GLM-5.4 Attention-role AFD adapter for the 0.36 stack.
 
-This module targets vLLM 0.34 plus the backported Ascend GLM-5.4 support.  It
-keeps the native loop, attention, KV and SFA implementation and replaces only
-the MoE allocation with one parameter-free remote proxy per logical slot.
+This module targets vLLM 0.36 plus the Ascend GLM-5.4 support.  It keeps the
+native loop, attention, KV and SFA implementation and replaces only the MoE
+allocation with one parameter-free remote proxy per logical slot.
 """
 
 from __future__ import annotations
@@ -40,11 +40,11 @@ def _kv_b_proj_bf16_quant_config(quant_config):
     """Keep the SFA-absorbed kv_b_proj unquantized for the A role.
 
     GLM-5.4's SFA absorbs ``kv_b_proj`` into W_UK/W_UV and requires its
-    checkpoint weight to remain dense BF16.  The vLLM 0.34 MLA attention
-    forwards the parent quant config to that projection, unlike the native
-    GLM5Next attention.  Use a role-private config view so only ``kv_b_proj``
-    takes the unquantized path; every other linear keeps its checkpoint
-    quant method and the shared quant config is not mutated.
+    checkpoint weight to remain dense BF16.  The vLLM MLA attention forwards
+    the parent quant config to that projection, unlike the native GLM5Next
+    attention.  Use a role-private config view so only ``kv_b_proj`` takes the
+    unquantized path; every other linear keeps its checkpoint quant method and
+    the shared quant config is not mutated.
     """
     if quant_config is None:
         return None
@@ -65,7 +65,7 @@ def _kv_b_proj_bf16_quant_config(quant_config):
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
     """Native GLM decoder layer with a remote MoE and local Attention path."""
 
-    # Upstream: vLLM 0.34 DeepseekV2DecoderLayer.__init__.
+    # Upstream: vLLM 0.36 DeepseekV2DecoderLayer.__init__.
     # Patch reason: the native constructor always creates a local MoE.
     # Patch functionality: allocate the native Attention/norm/dense path and a
     # parameter-free remote proxy for a MoE logical slot.
@@ -188,7 +188,7 @@ class AFDGlm54LaterCycleLayer(native_glm.Glm54LaterCycleLayer):
         self.use_sequence_parallel_moe = source.use_sequence_parallel_moe
         self.routed_scaling_factor = source.routed_scaling_factor
         self.self_attn = native_glm.LoopAttention(
-            source.self_attn,
+            source.self_attn.mla_attn,
             f"{prefix}.self_attn",
             window,
             vllm_config,
@@ -212,9 +212,9 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
         self.compilation_config = vllm_config.compilation_config
         self._allow_aot_compile = False
         self.do_not_compile = True
-        self.loop_config = native_glm.validate_glm54_config(vllm_config)
+        self.loop_layout = layout = native_glm.validate_glm54_config(vllm_config)
         self.config = vllm_config.model_config.hf_config
-        self.loop_layout = layout = native_glm.expand_glm54_config(self.config)
+        native_glm.expand_glm54_config(self.config, layout)
         self.hidden_size = self.config.hidden_size
         self.vocab_size = self.config.vocab_size
         self.device = native_v2.current_platform.device_type
@@ -235,58 +235,53 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
             device=self.device,
         )
         pattern = self.config.index_topk_pattern
-        anchors = {
-            slot: pattern.rfind("F", 0, slot + 1)
-            for slot in range(layout.first_loop_end)
-        }
-        retained = {
-            anchors[slot] for slot in range(layout.start, layout.first_loop_end)
-        }
-        if -1 in retained:
+        # Match the 0.36 native decoder's logical-slot indexer selection.
+        decoder_config = copy(self.config)
+        decoder_config.indexer_types = [
+            "full" if kind == "F" else "shared" for kind in pattern
+        ]
+        first_anchor = pattern.rfind("F", 0, layout.start + 1)
+        if first_anchor < 0:
             raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
         sources: dict[int, AFDGlm54DecoderLayer] = {}
-        buffers: dict[int, torch.Tensor] = {}
         current_buffer = buffer
-        attention_config = getattr(vllm_config, "attention_config", None)
-        hisparse = getattr(attention_config, "hisparse_config", None) is not None
-        index_group_builder = None
 
         def build_slot(prefix):
-            nonlocal current_buffer, index_group_builder
+            nonlocal current_buffer
             slot = native_v2.extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
                 return AFDGlm54LaterCycleLayer(
                     sources[physical],
                     prefix,
-                    self.loop_config.window,
+                    self.config.loop_swa_window,
                     vllm_config,
                 )
-            if slot == layout.coda_start:
-                current_buffer = buffers[layout.first_loop_end - 1]
-            if pattern[slot] == "F":
-                current_buffer = (
-                    torch.empty_like(buffer) if slot in retained else buffer
-                )
-                if hisparse:
-                    index_group_builder = native_glm.SparseMLAIndexGroupBuilder(
-                        current_buffer,
-                        native_glm.get_sparse_mla_index_group_max_rows(vllm_config),
-                    )
+            is_anchor = pattern[slot] == "F"
+            retained = is_anchor and first_anchor <= slot < layout.first_loop_end
+            if is_anchor:
+                current_buffer = torch.empty_like(buffer) if retained else buffer
             layer = AFDGlm54DecoderLayer(
                 vllm_config=vllm_config,
                 prefix=prefix,
+                config=decoder_config,
                 topk_indices_buffer=current_buffer,
-                index_group_builder=index_group_builder,
+                index_group_builder=None,
             )
-            buffers[slot] = current_buffer
+            if retained:
+                layer.self_attn.mla_attn.impl.retain_loop_topk()
             sources[physical] = layer
             return layer
 
+        context = self.compilation_config.static_forward_context
+        previous_layers = set(context)
         self.start_layer, self.end_layer, self.layers = native_v2.make_layers(
             layout.effective_layers,
             build_slot,
             prefix=f"{prefix}.layers",
+        )
+        self.rope_layer_names = tuple(
+            name for name in context if name not in previous_layers
         )
         # A owns no local MoE/experts; the FFN role owns their parameters.
         self.fused_shared_expert_layers: frozenset[int] = frozenset()
@@ -308,18 +303,7 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
         self.damp_gates = nn.ModuleList(
             native_glm.DampGate(self.hidden_size) for _ in range(layout.cycles)
         )
-        self.attention_impls = [
-            layer.self_attn.mla_attn.mla_attn.impl for layer in self.layers
-        ]
         native_glm.register_mrope(self, self.config, self.device)
-        if any(
-            not isinstance(
-                layer.self_attn.mla_attn.mla_attn.impl,
-                native_glm.AscendSFAImpl,
-            )
-            for layer in sources.values()
-        ):
-            raise ValueError("GLM-5.4 requires the Ascend SFA backend")
         # ### PATCH END: role-local GLM construction
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
@@ -433,7 +417,11 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
             self,
             filtered,
         )
-        native_glm.check_cycle_gate_weights(loaded)
+        if self._loaded_cycle_gates is None:
+            self._loaded_cycle_gates = set()
+        self._loaded_cycle_gates.update(
+            name for name in loaded if name.startswith("model.damp_gates.")
+        )
         return loaded
 
 
