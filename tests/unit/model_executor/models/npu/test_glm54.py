@@ -415,14 +415,10 @@ def _load_glm54_a_weights(monkeypatch, weights):
         "load_weights",
         fake_load_weights,
     )
-    monkeypatch.setattr(
-        glm54_a.native_glm,
-        "check_cycle_gate_weights",
-        lambda loaded: None,
-    )
     fake_self = SimpleNamespace(
         model=SimpleNamespace(loop_layout=object()),
         quant_config=None,
+        _loaded_cycle_gates=None,
     )
     loaded = glm54_a.AFDGlm54ForCausalLM.load_weights(fake_self, weights)
     return seen, loaded

@@ -112,7 +112,7 @@ class Glm54FfnShell(nn.Module):
 
 
 def _load_glm54_native() -> SimpleNamespace:
-    """Import the pinned 0.34 GLM backport only when constructing an adapter."""
+    """Import the pinned 0.36 GLM implementation only when constructing an adapter."""
     from vllm.model_executor.models import deepseek_v2
     from vllm_ascend.models.glm54 import layout
     from vllm_ascend.models.glm54 import model as glm_model
