@@ -41,6 +41,7 @@ def evaluate_completions(
     first_operand: int = DSV4_PROMPT_FIRST_OPERAND,
     second_operand: int = DSV4_PROMPT_SECOND_OPERAND,
     top_logprobs: int = 0,
+    prompt_prefix: str = "",
 ) -> None:
     """Run one batch of ten concurrent requests and check every response.
 
@@ -66,7 +67,7 @@ def evaluate_completions(
         {
             "index": index,
             "prompt": (
-                f"Compute {first_operand + index} + "
+                f"{prompt_prefix}Compute {first_operand + index} + "
                 f"{second_operand}. "
                 + (
                     "Reply with just the number."
@@ -211,6 +212,7 @@ class CompletionTask:
     logprob_tolerance: float | None = None
     candidate_overlap: float = 0.0
     native_reference: str | None = None
+    prompt_prefix: str = ""
 
     def resolve(
         self, environment: Mapping[str, str]
@@ -241,6 +243,7 @@ class CompletionTask:
             first_operand=self.first_operand,
             second_operand=self.second_operand,
             top_logprobs=self.top_logprobs,
+            prompt_prefix=self.prompt_prefix,
         )
         result: dict[str, JsonValue] = {
             "request_count": self.num_requests,
