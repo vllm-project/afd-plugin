@@ -444,8 +444,9 @@ end-to-end watch for the DeepSeek-V4.1 synchronous `CAMP2pAFDConnector` path.
 It starts Attention DP4/TP1 + FFN DP4/TP1 with the gate on FFN, `FULL_DECODE_ONLY`
 graph, Engram on Attention only, 9216 context, 64 sequences, 3072 batch tokens,
 and `--no-swa-bounded-replay`, then sends three rounds of four chat requests.
-Each round requires non-empty answers; this is a liveness/plumbing watch, not an
-accuracy oracle.
+Each round requires non-empty answers. The watch checks liveness.
+It sets `HCCL_BUFFSIZE=512` MiB on both roles to leave space on 950DT for the
+FFN MoE communicator after the expert weights load.
 
 The case requires the plugin branch carrying the V4.1 registration (#693) and an
 official/MXFP checkpoint:
