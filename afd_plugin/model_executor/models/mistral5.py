@@ -457,7 +457,7 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
     # and record Attention TP size for latent slicing/gathering.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     # Delegation exception: native layer setup stays in super().__init__ while
     # scoping only the FusedMoEFactory swap to this thread.
     def __init__(
@@ -585,7 +585,7 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
     # Attention TP > 1 via sequence_parallel_chunk + latent all-gather.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     def forward(
         self,
         positions: torch.Tensor,
@@ -713,7 +713,7 @@ class AFDMistral5Model(AFDModelHooks, native.Mistral5Model):
     # fusion and native forward.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
         config = vllm_config.model_config.hf_text_config
@@ -826,7 +826,7 @@ class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
     # AFDMistral5Model while keeping native logits, state, and metadata logic.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # ### PATCH START: validate AFD Mistral 5 config before construction.
         afd_config = parse_afd_config(vllm_config, validate=False)
@@ -879,7 +879,7 @@ class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
     # weights) before on-the-fly MXFP8 conversion and AutoWeightsLoader.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     def _prepare_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
@@ -906,7 +906,7 @@ class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
     # shortcut projections in place on every local MoE decoder layer.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(
@@ -914,7 +914,7 @@ class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
             mapper=self._packed_weights_mapper(),
         )
         # ### PATCH START: fuse gate + routed_expert_down_proj after loading.
-        self.model.fuse_shortcut_projections()
+        cast(AFDMistral5Model, self.model).fuse_shortcut_projections()
         # ### PATCH END: fuse gate + routed_expert_down_proj after loading.
         return loaded
 
@@ -935,7 +935,7 @@ class AFDMistral5ForConditionalGeneration(
     # during super().__init__, restoring it in finally.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     # Delegation exception: Pixtral tower staging and projector setup stay in
     # super().__init__; only language-model resolution is redirected.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -970,13 +970,13 @@ class AFDMistral5ForConditionalGeneration(
     # gate + down_proj weights are fused on the wrapped AFD text model.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: fc6955592016cc3ab267446c9613936ef35e7823
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
     # Delegation exception: vision weight mapping and Pixtral AutoWeightsLoader
     # routing stay in super().load_weights; only the post-load fusion is added.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
         # ### PATCH START: ensure shortcut projections are fused after load.
-        self.language_model.model.fuse_shortcut_projections()
+        cast(AFDMistral5Model, self.language_model.model).fuse_shortcut_projections()
         # ### PATCH END: ensure shortcut projections are fused after load.
         return loaded
 

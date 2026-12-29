@@ -153,7 +153,8 @@ run 2A2F with `compute_gate_on_attention=true`:
 - **Mistral 5 Nano** (`test_mistral5`, `test_mistral5_deepep_m2n`, and
   `test_mistral5_deepep_m2n_ffn_service`) runs native 1-GPU controls
   (`baseline-{eager,graph}`), DeepEP M2N `1A2F` and `2A2F` (DP2 and Attention
-  TP2) eager and `FULL_DECODE_ONLY` graph text-only (`--tokenizer-mode mistral
+  TP2) eager and `FULL_DECODE_ONLY` graph on a vLLM with the
+  [Mistral 5 backport](../../docs/installation.md#mistral-5-backport), text-only (`--tokenizer-mode mistral
   --config-format mistral --language-model-only`), without DBO (Shortcut Latent
   MoE overlaps Attention and routed experts natively). GSM8K sets
   `tokenizer_backend="none"` so `lm-eval` sends raw text to vLLM's Tekken

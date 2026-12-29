@@ -643,7 +643,8 @@ during construction.
 
 [`mistral5.py`](../../../afd_plugin/model_executor/models/mistral5.py) wraps
 vLLM's NVIDIA Mistral 5 Shortcut Latent MoE architecture for CUDA over DeepEP
-M2N without DBO. On Attention, `AFDMistral5ForConditionalGeneration` enforces
+M2N without DBO. vLLM 0.36.0 gets that architecture from the
+[`mistral5` backport](compatibility_and_patches.md#vllm-source-backports). On Attention, `AFDMistral5ForConditionalGeneration` enforces
 text-only `--language-model-only` execution and builds `AFDMistral5ForCausalLM`
 (or `AFDMistral5ForCausalLM` can be used directly for text-only configs). Each
 `AFDMistral5DecoderLayer` replaces `MistralLatentMoE.experts` with weightless

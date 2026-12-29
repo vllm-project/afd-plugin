@@ -1179,11 +1179,12 @@ def test_close_destroys_the_distinct_transport_group_after_lanes(monkeypatch):
     )
     connector = _connector("ffn", 0, M2NTopology(ffn_size=2, attn_size=2))
     orig_close = connector.control_plane.close
-    monkeypatch.setattr(
-        connector.control_plane,
-        "close",
-        lambda: (events.append("control"), orig_close()),
-    )
+
+    def close_control_plane() -> None:
+        events.append("control")
+        orig_close()
+
+    monkeypatch.setattr(connector.control_plane, "close", close_control_plane)
     connector.bootstrap_group = SimpleNamespace()
     connector.transport_group = SimpleNamespace()
     connector.lanes = OpenLanes()

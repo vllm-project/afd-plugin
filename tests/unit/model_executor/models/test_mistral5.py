@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# mypy: disable-error-code="name-defined"
 """Mistral 5 Shortcut Latent MoE over DeepEP M2N: construction, overlap, weights."""
 
 from __future__ import annotations
@@ -11,6 +12,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
+pytest.importorskip(
+    "vllm.models.mistral.mistral5", reason="requires the mistral5 vLLM backport"
+)
 
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
