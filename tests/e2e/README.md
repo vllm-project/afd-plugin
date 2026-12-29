@@ -2,10 +2,10 @@
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
 MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
-(CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All 104 single-deployment
+(CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All 103 single-deployment
 definitions (83 CUDA: 27 V2-Lite, 20 Qwen3 MoE, 9 Qwen3.6 MoE, 6 Gemma 4,
-6 GLM-5.3, 11 DSV4 Flash, 4 DSV4.1 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM,
-3 DSV4 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU
+6 GLM-5.3, 11 DSV4 Flash, 4 DSV4.1 Flash; 20 NPU: 7 V2-Lite, 2 DSV4 Async CAM,
+2 DSV4 Sync CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU
 multi-pod entries use model-local Case builders; CI selects 21 existing node
 IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch is a
 manual/periodic gate.
@@ -396,28 +396,26 @@ operators before running. For operator-level round-trip numerical checks, see
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
 
-## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
+## DSV4 Flash sync CAMP2P concurrent requests (local, 4 or 16 NPUs)
 
-Three local-only scenarios run DeepSeek-V4-Flash over synchronous
+Two local-only scenarios run DeepSeek-V4-Flash over synchronous
 `CAMP2pAFDConnector` (plugin `a2e`/`e2a` operators, no CAM vendor package):
 
 | Scenario | Host | Deployment | Devices |
 | --- | --- | --- | ---: |
 | `afd-dsv4-flash-sync-camp2p-2a2f` | A5 (950) | Attention DP2/TP1 + FFN DP2/TP1, gate on FFN, `FULL_DECODE_ONLY` (capture 16), 4096 context, DBO off | 4 |
-| `afd-dsv4-flash-sync-camp2p-mxfp8-4a4f` | A5 (950) | Attention DP4/TP1 + FFN DP4/TP1, gate on Attention, `quant_mode=4` (MXFP8), `FULL_DECODE_ONLY` (capture 16), 3072 batch tokens, DBO off, answer checking enabled | 8 |
 | `afd-dsv4-flash-sync-camp2p-8a8f` | A3 (910C) | Attention DP2/TP4 + FFN DP8/TP1, gate on FFN, eager, 8192 context | 16 |
 
 Build operators for the target SOC first (`SOC_VERSION=ascend950` on A5, `910c`
 on A3). Device order is role-defining (Attention dies first, then FFN).
 
-- **Smoke limits (`2a2f` and `8a8f`)**: check 10 concurrent nonempty finished
-  responses without exact-answer matching. Earlier A5 `2a2f` runs produced
-  incorrect answers with DBO off. All ten answers matched in the recorded
-  950DT run, but the smoke criteria remain unchanged. A3 `8a8f` answer
-  correctness is unverified.
-- **MXFP8 acceptance (`mxfp8-4a4f`)**: enables answer checking; requires an A5
-  host, FP8-activation checkpoint, and an `a2e` operator built with `x_scale`
-  and `quant_mode`.
+Both smoke cases check 10 concurrent nonempty finished responses without
+exact-answer matching. Earlier A5 `2a2f` runs produced incorrect answers with
+DBO off. All ten answers matched in the recorded 950DT run, but the smoke
+criteria remain unchanged. A3 `8a8f` answer correctness is unverified.
+
+The bundled A5 A2E operator lacks the MXFP8 interface. [Issue #802](https://github.com/vllm-project/afd-plugin/issues/802)
+tracks the missing support and restoration of the eight-device case.
 
 ```bash
 export AFD_E2E_BACKEND=npu
@@ -426,10 +424,6 @@ export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash
 # A5 2a2f (Attention 0,1 and FFN 2,3)
 AFD_E2E_DEVICES=0,1,2,3 python -m pytest -q -s \
   'tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[afd-dsv4-flash-sync-camp2p-2a2f]'
-
-# A5 MXFP8 4a4f (Attention 0-3; FFN 4-7)
-AFD_E2E_DEVICES=0,1,2,3,4,5,6,7 python -m pytest -q -s \
-  'tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[afd-dsv4-flash-sync-camp2p-mxfp8-4a4f]'
 
 # A3 8a8f (Attention 0-7; FFN 8-15; requires HCCL_IF_IP and HCCL_SOCKET_IFNAME)
 AFD_E2E_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
@@ -449,8 +443,9 @@ end-to-end watch for the DeepSeek-V4.1 synchronous `CAMP2pAFDConnector` path.
 It starts Attention DP4/TP1 + FFN DP4/TP1 with the gate on FFN, `FULL_DECODE_ONLY`
 graph, Engram on Attention only, 9216 context, 64 sequences, 3072 batch tokens,
 and `--no-swa-bounded-replay`, then sends three rounds of four chat requests.
-Each round requires non-empty answers; this is a liveness/plumbing watch, not an
-accuracy oracle.
+Each round requires non-empty answers. The watch checks liveness.
+It sets `HCCL_BUFFSIZE=512` MiB on both roles to leave space on 950DT for the
+FFN MoE communicator after the expert weights load.
 
 The case requires the plugin branch carrying the V4.1 registration (#693) and an
 official/MXFP checkpoint:
