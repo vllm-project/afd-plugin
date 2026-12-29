@@ -218,9 +218,6 @@ def _run_select_ops(*args: str) -> subprocess.CompletedProcess[str]:
             [
                 "a2e",
                 "e2a",
-                "afd_async_atten_send_arch35",
-                "afd_async_mega_ffn_arch35",
-                "afd_async_atten_recv_arch35",
             ],
         ),
     ],

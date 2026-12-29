@@ -46,7 +46,6 @@ HUAWEI_MIT_TESTS = frozenset(
         REPO_ROOT / "tests/npu/mega_reference.py",
         REPO_ROOT / "tests/npu/mega_precision.py",
         REPO_ROOT / "tests/npu/mega_performance.py",
-        REPO_ROOT / "tests/unit/connectors/npu/test_mega_sequence_ring.py",
         REPO_ROOT / "tests/unit/package/test_mega_build_files.py",
     }
 )

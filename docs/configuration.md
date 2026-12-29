@@ -1,5 +1,9 @@
 # AFD configuration
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> removes that native ABI. Framework integration is pending.
+
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths

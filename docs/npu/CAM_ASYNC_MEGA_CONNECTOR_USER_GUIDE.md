@@ -12,21 +12,11 @@ and sends results back within one shared communication window.
 
 ## Build and operator dependencies
 
-The three Mega operators are bundled in AFD (no external `umdk_cam_mega` wheel
-is needed) and require CANN 9.2+ with the [SDK headers](../../csrc/npu/README.md).
-Use the [pinned A5 stack](../installation.md#ascend-npu-installation). Build the
-extension and private Ascend 950 OPP together from the repository root:
-
-```bash
-AFD_BUILD_ASCEND_OPS=1 SOC_VERSION=950 \
-  python -m pip install -v --no-build-isolation --no-deps -e .
-```
-
-The runtime wrappers in `afd_plugin.connectors.npu.async_mega.mega_runtime`
-load `afd_plugin._C_afd_async_mega`, `torch.ops.afd_ascend.afd_async_*`, and
-A5's private `libafd_cust_opapi.so` (`AFD_CUST_OPAPI_LIB_PATH` is configured
-automatically, with `libcust_opapi.so` retained as fallback). Always rebuild
-both the extension and OPP after protocol changes.
+The original Ascend 950 CANN operators and their extension were retired.
+The configuration and service procedures below describe the original connector
+on upstream revision `b5454a3a`. Its single-window runtime is unavailable on this
+operator branch. Use the [native build guide](../../csrc/npu/README.md) for
+the independent operator build.
 
 ## Configuration contract
 
@@ -117,7 +107,6 @@ python -m pytest -q \
   tests/unit/connectors/npu/async_mega \
   tests/unit/connectors/npu/test_mega_layers.py \
   tests/unit/connectors/npu/test_mega_topology.py \
-  tests/unit/connectors/npu/test_mega_sequence_ring.py \
   tests/unit/model_executor/npu/test_mega_weights.py \
   tests/unit/model_executor/models/npu/test_deepseek_v4.py \
   tests/unit/model_executor/models/test_mega_moe_runner.py \

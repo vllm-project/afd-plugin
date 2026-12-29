@@ -1,5 +1,9 @@
 # DeepSeek-V4-Flash on A5 with Async Mega
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> removes that native ABI. Framework integration is pending.
+
 Single-host, eight-NPU deployment using `CAMAsyncMegaAFDConnector` and the three
 operators bundled in AFD. The primary example assigns four cards to Attention
 DP4/TP1 and four to FFN EP4. Both roles use eager MRV2; Attention enables DBO,

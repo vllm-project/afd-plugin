@@ -1,5 +1,9 @@
 # Supported configurations
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> removes that native ABI. Framework integration is pending.
+
 AFD is experimental. Registration and accepted configuration do not establish
 hardware qualification; evidence below is scoped to its model, topology and
 source revision. See [installation](installation.md) for the pinned runtime stack.

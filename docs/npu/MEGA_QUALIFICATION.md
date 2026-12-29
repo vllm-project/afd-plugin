@@ -1,5 +1,9 @@
 # A5 async Mega device qualification
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> removes that native ABI. Framework integration is pending.
+
 Device-test follow-up to [PR #603](https://github.com/vllm-project/afd-plugin/pull/603).
 The standalone harness exercises the bundled `afd_async_atten_send`,
 `afd_async_mega_ffn` and `afd_async_atten_recv`. Model cases exercise

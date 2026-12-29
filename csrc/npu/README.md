@@ -35,7 +35,6 @@ ascend_kernels/
   a2e/{op_api,op_host,op_kernel}
   e2a/{op_api,op_host,op_kernel}
   afd_async_{dispatch,combine}_{send,recv}/  # 910C compact CAM operators
-  afd_async_{atten_send,mega_ffn,atten_recv}_arch35/  # 950 async Mega operators
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
   grouped_matmul_layered/{op_api,op_host,op_kernel}
   utils/op_host/           # CAM host logging/check/tiling-base headers
@@ -108,8 +107,7 @@ Common environment variables:
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
-  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the three
-  async Mega operators for Atlas A5.
+  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
   project. Defaults to `8`.
@@ -133,8 +131,6 @@ csrc/npu/scripts/compile_ascend_proj.sh # msopgen + cmake for one SOC generation
 generated `CMakePresets.json` through `scripts/set_conf.py`, then emits a
 deterministically named run package at `csrc/npu/output/AFD_<soc>.run`.
 
-For 950, `select_ops.py` accepts the three async Mega operator names with or
-without the `_arch35` source-directory suffix.
 Staging copies each selected operator's `op_host/`, `op_kernel/`, and `op_api/`
 trees recursively, so operators that keep sources in nested directories (for
 example `grouped_matmul_swiglu_quant_v2_layered`, whose tiling implementation
@@ -188,33 +184,7 @@ and library paths from the activated environment. The
 [standalone guide](../../docs/npu/STANDALONE_FFN_SERVICE.md#launch) shows the
 paired vendor setup.
 
-## Mega source notices
-
-Mega keeps original CANN notices on imported code and uses separate MIT
-blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
-forwarders and module registration use MIT; framework Python remains Apache-2.0.
-See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
-for the file categories, UMDK reference revision and packaged license texts.
-
 ## Current Scope
-
-The three A5 async Mega operators keep five shared protocol/host headers
-in `ascend_kernels/mega_utils`: layer selection, sequence limit, sequence ring,
-MTE window and host compatibility. Build them against a CANN 9.2+
-installation that includes the ops-transformer source headers under
-`opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common`:
-Blaze, Tensor API (both `include` and `impl`), and the MC2/OpBase kernel
-headers in `op_kernel`. Host tiling also requires
-`op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
-directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
-the required entry headers and reports missing components before OPC runs.
-It resolves `quantize_functions.h` within that same SDK tree, preferring
-`common/op_kernel` and accepting `common/moe/op_kernel` on CANN 9.3. Keep
-the extension and the three operators together when changing their protocol.
-The split operators and `_C_afd_async_mega` extension share the same flat utility
-directory. See the [950DT record](../../docs/support.md#ascend-950dt-results)
-for the built and exercised configurations. Other SDKs need their own
-build and device checks.
 
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
 compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).
