@@ -278,14 +278,14 @@ step 1.
 `transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
 mode, from NIXL's `dev/nixl_afd` branch (under review in
 [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
-The tested commit is `2df93f25`.
+The tested commit is `e6ba3d6`.
 
 Before you start:
 
 - Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0); the tested
   setups are in [Supported configurations](../support.md).
 - Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
-  stay at their defaults; `combine_sm_handoff` stays off.
+  are ignored and `combine_sm_handoff` stays off, each with a warning.
 - Run the steps in the image as root (they install into `/usr/local`).
   `<ucx>` is the UCX install prefix, `<cuda>` the CUDA toolkit
   (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL directory of
@@ -358,9 +358,9 @@ directory;
 
 ```bash
 mkdir nixl && cd nixl && git init &&
-  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b &&
+  git fetch https://github.com/ai-dynamo/nixl.git e6ba3d6db5a99d8ac050feede27e735accf8c070 &&
   git checkout FETCH_HEAD &&
-  [ "$(git rev-parse HEAD)" = 2df93f250d08cbcf213f8156af5349152ea2ee0b ] &&
+  [ "$(git rev-parse HEAD)" = e6ba3d6db5a99d8ac050feede27e735accf8c070 ] &&
   python3 -m pip install meson==1.12.1 ninja &&
   export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig &&
   CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include &&
@@ -376,7 +376,7 @@ FFN process needs these variables, so set them in each role's launch
 environment too. If your jobs set `UCX_TLS` or `UCX_NET_DEVICES`, unset
 them in each role's environment. Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a
 directory only this NIXL and UCX build uses, as NIXL's
-[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/2df93f250d08cbcf213f8156af5349152ea2ee0b/runtime/ep/README.md#jit-cache)
+[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/e6ba3d6db5a99d8ac050feede27e735accf8c070/runtime/ep/README.md#jit-cache)
 ask.
 
 ```bash

@@ -29,26 +29,31 @@ from afd_plugin.connectors.gpu.deepep_m2n.transport import (  # noqa: E402
 
 NIXL_AFD_MODULE = "afd_plugin.connectors.gpu.deepep_m2n.nixl_afd"
 STORE = object()
+HIDDEN = 256  # NIXL's AFD mode needs a multiple of 256
+TOPK_IDX_T = torch.int64  # NIXL's default build (`compiled.cuh:38`)
 # Role world F0 F1 A0 A1 A2 A3; host letters are NVLink domains.
 ROLE_WORLD = [(FFN_ROLE, 0), (FFN_ROLE, 1)] + [(ATTENTION_ROLE, r) for r in range(4)]
-COMBINED, SEND_HANDLE = torch.zeros(3, 16), object()
-RECV_X, RECV_SCALE = torch.ones(4, 16), torch.ones(4, 1)
-# NIXL's weights: one per row expanded, ``[rows, top_k]`` compact.
-RECV_WEIGHTS = {True: torch.ones(4), False: torch.ones(4, 2)}
-EP_HANDLE = SimpleNamespace(
-    psum_num_recv_tokens_per_expert=torch.tensor([3, 4]),
-    num_recv_tokens_per_expert_list=[3, 1],
-    num_recv_tokens_device=torch.tensor(3, dtype=torch.int32),
-)
-EP_HANDLE_NO_COUNTS = SimpleNamespace(
-    **{**vars(EP_HANDLE), "num_recv_tokens_per_expert_list": []}
-)
+# NIXL's BF16 replies per token sent (`elastic.py:1356`).
+COMBINED, SEND_HANDLE = torch.zeros(3, HIDDEN, dtype=torch.bfloat16), object()
+# The tokens an FFN rank receives: their local expert ids (-1 off the rank,
+# `dispatch_copy_epilogue.cuh:137`), so rows [3, 1, 0, 0] per local expert.
+LIVE_IDS = torch.tensor([[0, 1], [0, -1], [0, -1]], dtype=TOPK_IDX_T)
+LIVE_EXPERT_ROWS = [3, 1, 0, 0]
+
+
+def _host_assert(*conditions: bool) -> None:
+    # NIXL's C++ checks (`EP_HOST_ASSERT`, `exception.cuh:32`) reach Python as
+    # a RuntimeError.
+    if not all(conditions):
+        raise RuntimeError("Assertion exception")
 
 
 class FakeElasticBuffer:
-    """NIXL's AFD buffer with its signatures at NIXL `2df93f25` (the
-    constructor's AFD subset); records each call's arguments, and the setup,
-    drain and destroy calls of all buffers in order."""
+    """NIXL's AFD buffer at NIXL `e6ba3d6`: its signatures (the parameters the
+    transport uses, in NIXL's positions), its Python and C++ checks of the
+    arguments the transport passes (device placement and cross-rank checks
+    aside), and outputs in NIXL's formats. Records each call's arguments, and
+    the setup, drain and destroy calls of all buffers in order."""
 
     def __init__(
         self,
@@ -70,11 +75,46 @@ class FakeElasticBuffer:
         max_attention_ranks: int | None = None,
         max_ffn_ranks: int | None = None,
     ) -> None:
-        # NIXL's constructor checks, in its order (`elastic.py:373`, `:238`).
-        if role is not None and (hidden <= 0 or hidden % 256):
-            raise ValueError("AFD requires hidden divisible by 256")
+        # NIXL's constructor checks, in its order (`elastic.py:371`, `:373`,
+        # `:385`, `:393`, `:395`, `:406`).
+        if store is None:
+            raise ValueError("ElasticBuffer requires a Store at construction")
+        dims = (world_rank, max_num_scaleout_ranks, max_num_scaleup_ranks)
+        if (
+            any(type(value) is not int for value in dims)
+            or max_num_scaleout_ranks <= 0
+            or max_num_scaleup_ranks <= 0
+            or not 0 <= world_rank < max_num_scaleout_ranks * max_num_scaleup_ranks
+        ):
+            raise ValueError(
+                "world_rank must lie in the declared maximum world, whose "
+                "dimensions must be positive integers"
+            )
+        if type(num_experts_per_rank) is not int or num_experts_per_rank <= 0:
+            raise ValueError("num_experts_per_rank must be a positive integer")
         if type(num_topk) is not int or not 1 <= num_topk <= 32:
             raise ValueError("num_topk must be an integer between 1 and 32")
+        self.max_num_ranks = max_num_scaleout_ranks * max_num_scaleup_ranks
+        if role is not None:
+            limit = self.max_num_ranks - 1
+            for bound in (max_attention_ranks, max_ffn_ranks):
+                if not 1 <= (limit if bound is None else bound) <= limit:
+                    raise ValueError("AFD role bounds must leave space for each role")
+            if hidden <= 0 or hidden % 256:
+                raise ValueError("AFD requires hidden divisible by 256")
+        # NIXL's default AFD formats (`elastic.py:409`).
+        self.dispatch_format = (
+            (torch.float8_e4m3fn, torch.float32, hidden // 128)
+            if use_fp8_dispatch
+            else (torch.bfloat16, None, 0)
+        )
+        # NIXL's C++ constructor checks, after its Python ones (`elastic.py:473`;
+        # `buffer.cpp:62`, `:71`, `:597`).
+        _host_assert(
+            max_num_scaleout_ranks <= 32 and max_num_scaleup_ranks <= 128,
+            self.max_num_ranks * num_experts_per_rank <= 2048,
+            num_max_tokens_per_rank > 0,
+        )
         self.calls = calls
         self.role = role
         self.explicitly_destroy = explicitly_destroy
@@ -82,8 +122,13 @@ class FakeElasticBuffer:
         self.max_num_scaleout_ranks = max_num_scaleout_ranks
         self.max_num_scaleup_ranks = max_num_scaleup_ranks
         self.role_bounds = (max_attention_ranks, max_ffn_ranks)
+        self.num_max_tokens_per_rank = num_max_tokens_per_rank
+        self.hidden = hidden
         self.num_experts_per_rank = num_experts_per_rank
+        self.num_topk = num_topk
         self.use_fp8_dispatch = use_fp8_dispatch
+        self.roster: list[int] = []
+        self.active = False
         self.seen: dict[str, dict[str, Any]] = {}
 
     def connect_ranks(
@@ -93,14 +138,38 @@ class FakeElasticBuffer:
         key_prefix: str = "NIXL_EP",
         timeout_secs: float = 120.0,
     ) -> None:
+        # NIXL's peer checks (`elastic.py:662`).
+        world_rank = self.kwargs["world_rank"]
+        if len(set(world_ranks)) != len(world_ranks):
+            raise ValueError("Connect each new peer once")
+        for peer in world_ranks:
+            if not 0 <= peer < self.max_num_ranks or peer == world_rank:
+                raise ValueError(
+                    "Connected ranks must be other ranks within the declared "
+                    "maximum world"
+                )
+        self.roster = sorted([world_rank, *world_ranks])
         self.calls.append(("connect", self, world_ranks, key_prefix, timeout_secs))
 
     def set_active_ranks(self, active_ranks: list[int]) -> None:
+        if sorted(active_ranks) != self.roster:  # as NIXL (`elastic.py:818`)
+            raise ValueError("AFD membership is fixed to the connected role roster")
+        self.active = True
         self.calls.append(("activate", self, active_ranks))
 
     def _require_role(self, role: str) -> None:
-        if self.role != role:  # as NIXL's AFD calls
+        if self.role != role or not self.active:  # as NIXL (`elastic.py:1053`)
             raise ValueError(f"Operation requires an initialized AFD {role} role")
+
+    def _check_dispatch(
+        self, bucket: int | None, alignment: int, num_tokens: int = 0
+    ) -> None:
+        # NIXL's AFD dispatch checks (`elastic.py:1077`).
+        bucket = self.num_max_tokens_per_rank if bucket is None else bucket
+        if alignment <= 0:
+            raise ValueError("expert_alignment must be positive")
+        if not 0 < bucket <= self.num_max_tokens_per_rank or num_tokens > bucket:
+            raise ValueError("AFD token bucket outside configured capacity")
 
     def dispatch_send(
         self,
@@ -109,17 +178,56 @@ class FakeElasticBuffer:
         topk_weights: Any = None,
         *,
         num_max_tokens_per_rank: int | None = None,
-        expert_alignment: int | None = None,
+        expert_alignment: int = 1,
         do_expand: bool = False,
     ) -> tuple[object, None]:
-        assert do_expand or expert_alignment == 1  # as NIXL's AFD dispatch
         self._require_role(ATTENTION_ROLE)
+        # NIXL's payload checks (`elastic.py:1151`; the transport sends no
+        # NVFP4).
+        rows, scale = x if isinstance(x, tuple) else (x, None)
+        dtype, scale_dtype, scale_cols = self.dispatch_format
+        if rows.dtype != dtype or rows.ndim != 2 or rows.shape[1] != self.hidden:
+            raise ValueError(
+                "AFD activations must match the configured dispatch format"
+            )
+        if scale_dtype is not None and scale is None:
+            raise ValueError(
+                "This AFD dispatch format requires a pair of activations and scales"
+            )
+        if scale is not None and (
+            scale.dtype != scale_dtype
+            or scale.shape != (len(rows), scale_cols)
+            or scale.device != rows.device
+            or not scale.is_contiguous()
+        ):
+            raise ValueError(
+                "AFD scales must match the configured dispatch format and device"
+            )
+        self._check_dispatch(num_max_tokens_per_rank, expert_alignment, len(rows))
+        # NIXL's C++ checks (`buffer.cpp:680`, `:710`, `:717`, `:720`, `:724`).
+        _host_assert(
+            rows.is_contiguous(),
+            topk_idx.ndim == 2 and len(topk_idx) == len(rows),
+            topk_idx.dtype == TOPK_IDX_T and topk_idx.is_contiguous(),
+            topk_weights is None
+            or (
+                topk_weights.shape == topk_idx.shape
+                and topk_weights.is_contiguous()
+                and topk_weights.dtype == torch.float32
+            ),
+            topk_idx.shape[1] == self.num_topk,
+        )
         self.seen["dispatch_send"] = dict(
-            x=x, ids=topk_idx, weights=topk_weights, do_expand=do_expand
+            x=x,
+            ids=topk_idx,
+            weights=topk_weights,
+            bucket=num_max_tokens_per_rank,
+            alignment=expert_alignment,
+            do_expand=do_expand,
         )
         return SEND_HANDLE, None
 
-    def combine_recv(self, handle: Any, *, bias: Any = None) -> tuple[Any, None, Any]:
+    def combine_recv(self, handle: Any) -> tuple[Any, None, Any]:
         self._require_role(ATTENTION_ROLE)
         self.seen["combine_recv"] = dict(handle=handle)
         return COMBINED, None, None
@@ -131,26 +239,71 @@ class FakeElasticBuffer:
         do_cpu_sync: bool = True,
         do_expand: bool = False,
         num_max_tokens_per_rank: int | None = None,
-        expert_alignment: int | None = None,
+        expert_alignment: int = 1,
     ) -> tuple[Any, None, Any, Any, None]:
-        assert do_expand or expert_alignment == 1  # as NIXL's AFD dispatch
         self._require_role(FFN_ROLE)
-        self.seen["dispatch_recv"] = dict(do_cpu_sync=do_cpu_sync, do_expand=do_expand)
-        payload = (RECV_X, RECV_SCALE) if self.use_fp8_dispatch else RECV_X
-        weights = RECV_WEIGHTS[do_expand] if with_weights else None
+        self._check_dispatch(num_max_tokens_per_rank, expert_alignment)
+        self.seen["dispatch_recv"] = dict(
+            do_cpu_sync=do_cpu_sync,
+            bucket=num_max_tokens_per_rank,
+            alignment=expert_alignment,
+            do_expand=do_expand,
+        )
+        bucket = num_max_tokens_per_rank or self.num_max_tokens_per_rank
+
+        def align(value: int) -> int:
+            return -(-value // expert_alignment) * expert_alignment
+
+        # NIXL's expert counts, each aligned (`dispatch.cuh:513`, `:526`).
+        counts = [align(rows) for rows in LIVE_EXPERT_ROWS]
+        if do_cpu_sync:  # the received tokens and counts (`buffer.cpp:904`)
+            tokens, expanded = len(LIVE_IDS), sum(counts)
+        else:  # each Attention rank's full bucket (`buffer.cpp:952`)
+            ffn_ranks = self.role_bounds[1]
+            assert ffn_ranks is not None  # the tests pass both role bounds
+            tokens = bucket * (len(self.roster) - ffn_ranks)
+            experts = self.num_experts_per_rank
+            expanded = align(
+                tokens * min(self.num_topk, experts) + (expert_alignment - 1) * experts
+            )
+        rows = expanded if do_expand else tokens  # `buffer.cpp:969`
+        # Group ends: inclusive sums compact; expanded, each group's aligned
+        # start advanced by its rows (`buffer.cpp:1009`; `dispatch.cuh:702`;
+        # `dispatch_copy_epilogue.cuh:149`).
+        starts = [sum(counts[:expert]) for expert in range(len(counts))]
+        sizes = LIVE_EXPERT_ROWS if do_expand else counts
+        ends = [start + size for start, size in zip(starts, sizes, strict=True)]
+        recv_x = torch.ones(rows, HIDDEN, dtype=self.dispatch_format[0])
+        scale = torch.ones(rows, self.dispatch_format[2])
+        payload = (recv_x, scale) if self.use_fp8_dispatch else recv_x
+        # NIXL's weights: one per row expanded, ``[rows, top_k]`` compact.
+        shape = (rows,) if do_expand else (rows, self.num_topk)
+        weights = torch.ones(shape) if with_weights else None
         # Compact (not expanded) receive also returns local expert ids; rows
-        # past the received count (3) hold whatever was there. With the host
-        # sync NIXL returns only the received rows (modelled for the ids only).
-        ids = None if do_expand else torch.tensor([[0, 1], [1, -1], [0, 0], [7, 9]])
-        if ids is not None and do_cpu_sync:
-            ids = ids[:3]
-        # Without the host sync NIXL returns no host counts.
-        handle = EP_HANDLE if do_cpu_sync else EP_HANDLE_NO_COUNTS
+        # past the received count hold whatever was there.
+        ids = None if do_expand else torch.zeros(rows, self.num_topk, dtype=TOPK_IDX_T)
+        if ids is not None:
+            ids[: len(LIVE_IDS)] = LIVE_IDS
+        # NIXL's handle (`elastic.py:66`); no host counts without the sync.
+        handle = SimpleNamespace(
+            do_expand=do_expand,
+            psum_num_recv_tokens_per_expert=torch.tensor(ends, dtype=torch.int32),
+            num_recv_tokens_per_expert_list=counts if do_cpu_sync else [],
+            num_recv_tokens=tokens,
+            num_recv_tokens_device=torch.tensor(len(LIVE_IDS), dtype=torch.int32),
+        )
+        self.seen["dispatch_recv"]["outputs"] = (payload, weights)
         return payload, ids, weights, handle, None
 
-    def combine_send(self, x: Any, handle: Any, topk_weights: Any = None) -> None:
+    def combine_send(self, x: Any, handle: Any) -> None:
         self._require_role(FFN_ROLE)
-        self.seen["combine_send"] = dict(handle=handle)
+        # NIXL's C++ checks (`buffer.cpp:1099`, `:1118`, `:1124`).
+        _host_assert(
+            x.ndim == 2 and x.is_contiguous() and x.dtype == torch.bfloat16,
+            handle.do_expand or len(x) == handle.num_recv_tokens,
+            x.shape[1] == self.hidden,
+        )
+        self.seen["combine_send"] = dict(handle=handle, shape=tuple(x.shape))
 
     def barrier(
         self, use_comm_stream: bool = True, with_cpu_sync: bool = False
@@ -173,7 +326,7 @@ def transport(monkeypatch, calls):
     ep = SimpleNamespace(
         ElasticBuffer=lambda *args, **kwargs: FakeElasticBuffer(calls, *args, **kwargs),
         AFDRole=str,
-        topk_idx_t=torch.int64,
+        topk_idx_t=TOPK_IDX_T,
     )
     monkeypatch.setitem(sys.modules, "nixl.runtime", SimpleNamespace(ep=ep))
     monkeypatch.setattr(
@@ -200,7 +353,7 @@ def _context(layout: TransportLayout, rank: int) -> LaneBuildContext:
         ffn_ranks=2,
         attention_ranks=4,
         num_experts=8,
-        hidden_size=256,
+        hidden_size=HIDDEN,
         top_k=2,
         capacity_tokens_per_rank=64,
         expert_alignment=128,
@@ -322,7 +475,7 @@ def test_a_lane_runs_one_exchange_on_its_buffer(
             _context(layout, layout.transport_rank(role, 0)),
             use_fp8_payload=fp8,
             token_major=token_major,
-            # vLLM's token-major experts take unaligned rows, as NIXL requires.
+            # vLLM's token-major experts take unaligned rows.
             expert_alignment=1 if token_major else 128,
         )
 
@@ -330,14 +483,19 @@ def test_a_lane_runs_one_exchange_on_its_buffer(
     lanes = transport.build_lanes(attention_context)
     lane, buffer = lanes[1], lanes[1].buffer
     worker = transport.build_lanes(context(FFN_ROLE))[1]
-    x, scale = torch.ones(3, 16), torch.ones(3, 1) if fp8 else None
-    ids, weights = torch.zeros(3, 2), torch.ones(3, 2)
+    dtype, _, scale_cols = buffer.dispatch_format
+    x = torch.ones(3, HIDDEN, dtype=dtype)
+    scale = torch.ones(3, scale_cols) if fp8 else None
+    ids, weights = torch.zeros(3, 2, dtype=TOPK_IDX_T), torch.ones(3, 2)
+    bucket = 32  # not the capacity, which NIXL uses when no bucket is passed
 
-    lane.source_dispatch(x, ids, weights, scale, bucket=64)
+    lane.source_dispatch(x, ids, weights, scale, bucket=bucket)
     combined = lane.source_collect()
     # Graph steps skip the host sync; only then can NIXL leave padding rows.
-    received = worker.worker_receive(bucket=64, read_host_counts=read_host_counts)
-    worker.worker_reply(received.recv_x, received.handle)
+    received = worker.worker_receive(bucket=bucket, read_host_counts=read_host_counts)
+    # NIXL's combine_send takes BF16 rows, one per received row.
+    rows = torch.zeros(received.handle.recv_shape, dtype=torch.bfloat16)
+    worker.worker_reply(rows, received.handle)
     lanes.close()
 
     seen = buffer.seen
@@ -358,19 +516,41 @@ def test_a_lane_runs_one_exchange_on_its_buffer(
         assert send["x"] is x
     assert send["ids"] is ids and send["weights"] is weights
     expand = not token_major
-    assert send["do_expand"] == expand
+    exchange = (bucket, attention_context.expert_alignment, expand)
+    assert (send["bucket"], send["alignment"], send["do_expand"]) == exchange
     assert seen["combine_recv"]["handle"] is SEND_HANDLE and combined is COMBINED
-    assert (recv["do_cpu_sync"], recv["do_expand"]) == (read_host_counts, expand)
+    assert recv["do_cpu_sync"] == read_host_counts
+    assert (recv["bucket"], recv["alignment"], recv["do_expand"]) == exchange
+    # Rows NIXL allocates for the 3 tokens: with the host sync, the tokens
+    # (compact) or their expert groups aligned to 128 (expanded); without, 4
+    # Attention ranks' buckets of 32 tokens (compact), each token in 2 of the
+    # 4 local experts plus alignment slack (expanded).
+    num_rows = {
+        (False, True): 3,
+        (False, False): 128,
+        (True, True): 256,
+        (True, False): 768,
+    }[expand, read_host_counts]
+    payload, weights = recv["outputs"]
+    assert received.handle.recv_shape == (num_rows, HIDDEN)
+    assert worker.buffer.seen["combine_send"]["shape"] == (num_rows, HIDDEN)
     if expand:
         assert received.recv_topk_idx is None
     else:  # padding rows (graph steps only) carry -1, as the experts expect
-        padding = [] if read_host_counts else [[-1, -1]]
-        assert received.recv_topk_idx.tolist() == [[0, 1], [1, -1], [0, 0], *padding]
-    assert received.recv_x is RECV_X
-    assert received.recv_topk_weights is RECV_WEIGHTS[expand]
-    assert received.recv_scale is (RECV_SCALE if fp8 else None)
-    assert received.recv_count_psum is EP_HANDLE.psum_num_recv_tokens_per_expert
-    assert received.recv_counts_host == ([3, 1] if read_host_counts else [])
+        padding = [[-1, -1]] * (num_rows - 3)
+        assert received.recv_topk_idx.tolist() == LIVE_IDS.tolist() + padding
+    if fp8:
+        assert received.recv_x is payload[0] and received.recv_scale is payload[1]
+    else:
+        assert received.recv_x is payload and received.recv_scale is None
+    assert (received.recv_x.dtype, len(received.recv_x)) == (dtype, num_rows)
+    assert received.recv_topk_weights is weights
+    assert len(weights) == num_rows and weights.ndim == (1 if expand else 2)
+    # Rows [3, 1, 0, 0] per local expert; expanded groups start aligned.
+    ends = [3, 129, 256, 256] if expand else [3, 4, 4, 4]
+    assert received.recv_count_psum.tolist() == ends
+    host_counts = [128, 128, 0, 0] if expand else [3, 1, 0, 0]
+    assert received.recv_counts_host == (host_counts if read_host_counts else [])
     count = received.recv_token_count
     assert (count.dtype, count.tolist()) == (torch.int32, [3])
     assert worker.buffer.seen["combine_send"]["handle"] is received.handle.ep_handle
@@ -386,7 +566,8 @@ def test_a_lane_runs_one_exchange_at_a_time(transport):
     second = transport.build_lanes(
         _context(layout, layout.transport_rank(FFN_ROLE, 0))
     )[0]
-    x, ids, weights = torch.ones(3, 16), torch.zeros(3, 2), torch.ones(3, 2)
+    x = torch.ones(3, HIDDEN, dtype=torch.bfloat16)
+    ids, weights = torch.zeros(3, 2, dtype=TOPK_IDX_T), torch.ones(3, 2)
 
     with pytest.raises(RuntimeError, match="no exchange in flight"):
         first.source_collect()
