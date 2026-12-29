@@ -253,8 +253,11 @@ def run_once(local_rank_id, ep_world_size):
 
     quant_mode = int(os.environ.get("AFD_TEST_QUANT_MODE", "0"))
     if quant_mode == 4:
-        assert expert_rank_size > 0 and expert_rank_size == attention_rank_size, (
-            "MXFP8 requires equal positive A/F rank counts"
+        assert expert_rank_size > 0 and attention_rank_size >= expert_rank_size and (
+            attention_rank_size % expert_rank_size == 0
+        ), "MXFP8 requires Attention rank count to be a positive multiple of FFN ranks"
+        assert attention_rank_size <= expert_rank_size * 6, (
+            "MXFP8 supports at most 6 Attention ranks per FFN rank"
         )
         assert expert_rank_size + attention_rank_size <= MAX_MXFP8_RANKS, (
             f"MXFP8 supports at most {MAX_MXFP8_RANKS} total ranks"
@@ -263,59 +266,151 @@ def run_once(local_rank_id, ep_world_size):
             "MXFP8 requires WORLD to equal E + A"
         )
         scale_width = (hidden_size + 31) // 32
-        sender_rank = rank if is_attention_side else rank + expert_rank_size
-        # Build pre-quantized typed storage, without numerical FP8 conversion.
-        expected_x = (
-            ((torch.arange(batch_size * hidden_size) + sender_rank) % 127)
-            .to(torch.uint8)
-            .reshape(batch_size, hidden_size)
+        rank_ratio = attention_rank_size // expert_rank_size
+        # A receiver gathers one chunk per paired Attention rank; its operator
+        # batch_size is the total row count (ratio x per-sender rows).
+        if is_attention_side:
+            sender_ranks = [rank]
+            a2e_batch_size = batch_size
+        else:
+            sender_ranks = [
+                rank + (index + 1) * expert_rank_size for index in range(rank_ratio)
+            ]
+            a2e_batch_size = batch_size * rank_ratio
+
+        # This operator test only transports expert ids; no expert executes.
+        # Declare a generous logical expert space so sender, row and slot all
+        # map to unique legal ids regardless of the FFN rank count.
+        logical_expert_count = max(256, world_size * batch_size * topk)
+
+        def routing_ids(sender_rank):
+            """Distinguishable legal ids for every sender row and slot."""
+            return [
+                ((sender_rank * batch_size + row) * topk + slot)
+                % logical_expert_count
+                for row in range(batch_size)
+                for slot in range(topk)
+            ]
+
+        def routing_scales(sender_rank):
+            """Distinguishable routing weights so row order is observable."""
+            return [
+                float(sender_rank + 1) + (row * topk + slot + 1) / 1000.0
+                for row in range(batch_size)
+                for slot in range(topk)
+            ]
+
+        # Expected FFN row order follows the kernel's strided mapping:
+        # FFN rank f receives senders f + (i + 1) * ffn_size.
+        expected_x = torch.cat(
+            [
+                ((torch.arange(batch_size * hidden_size) + sender_rank) % 127)
+                .to(torch.uint8)
+                .reshape(batch_size, hidden_size)
+                for sender_rank in sender_ranks
+            ]
         )
-        expected_scale = (
-            ((torch.arange(batch_size * scale_width) + sender_rank) % 32 + 112)
-            .to(torch.uint8)
-            .reshape(batch_size, scale_width)
+        expected_scale = torch.cat(
+            [
+                ((torch.arange(batch_size * scale_width) + sender_rank) % 32 + 112)
+                .to(torch.uint8)
+                .reshape(batch_size, scale_width)
+                for sender_rank in sender_ranks
+            ]
         )
+        expected_ids_rows = [
+            value
+            for sender_rank in sender_ranks
+            for value in routing_ids(sender_rank)
+        ]
+        expected_weight_rows = [
+            value
+            for sender_rank in sender_ranks
+            for value in routing_scales(sender_rank)
+        ]
+        expected_ids = torch.tensor(
+            expected_ids_rows, dtype=torch.int32
+        ).reshape(batch_size * len(sender_ranks), topk)
+        expected_weights = torch.tensor(
+            expected_weight_rows, dtype=torch.float32
+        ).reshape(batch_size * len(sender_ranks), topk)
+        if is_attention_side:
+            sender_ids = torch.tensor(
+                routing_ids(rank), dtype=torch.int32, device="npu"
+            ).reshape(batch_size, topk)
+            sender_scales = torch.tensor(
+                routing_scales(rank), dtype=torch.float32, device="npu"
+            ).reshape(batch_size, topk)
         for fp8_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             if is_attention_side:
                 x_tensor = expected_x.to("npu").view(fp8_dtype)
                 x_scale = expected_scale.to("npu").view(torch.float8_e8m0fnu)
+                # Keep the same call count on both roles; senders pass their
+                # own scale for both iterations.
+                scale_inputs = (x_scale, x_scale)
+                expert_ids_arg = sender_ids
+                scales_arg = sender_scales
             else:
                 x_tensor = torch.empty((0, hidden_size), dtype=fp8_dtype, device="npu")
                 x_scale = torch.empty(
                     (0, scale_width), dtype=torch.float8_e8m0fnu, device="npu"
                 )
+                # Cover the production path (x_scale omitted) and the empty
+                # E8M0 receiver tensor.
+                scale_inputs = (None, x_scale)
+                expert_ids_arg = expert_ids_tensor
+                scales_arg = scales_tensor
             for compute_gate in (0, 1):
-                output = torch.ops.afd_ascend.a2e(
-                    x_tensor,
-                    expert_ids_tensor,
-                    scales_tensor,
-                    batch_size,
-                    hidden_size,
-                    topk,
-                    expert_rank_size,
-                    attention_rank_size,
-                    rank,
-                    ep_hcomm_info,
-                    aiv_num,
-                    compute_gate,
-                    x_scale=x_scale,
-                    quant_mode=4,
-                )
-                torch.npu.synchronize()
-                assert len(output) == 6
-                assert output[0].dtype == fp8_dtype
-                if not is_attention_side:
-                    assert torch.equal(output[0].view(torch.uint8).cpu(), expected_x)
-                    assert torch.equal(
-                        output[5].view(torch.uint8).cpu(), expected_scale
+                for x_scale_arg in scale_inputs:
+                    output = torch.ops.afd_ascend.a2e(
+                        x_tensor,
+                        expert_ids_arg,
+                        scales_arg,
+                        a2e_batch_size,
+                        hidden_size,
+                        topk,
+                        expert_rank_size,
+                        attention_rank_size,
+                        rank,
+                        ep_hcomm_info,
+                        aiv_num,
+                        compute_gate,
+                        x_scale=x_scale_arg,
+                        quant_mode=4,
                     )
-                else:
-                    assert tuple(output[0].shape) == (1, 1)
-                    assert tuple(output[5].shape) == (1, 1)
-                dist.barrier()
+                    torch.npu.synchronize()
+                    assert len(output) == 6
+                    assert output[0].dtype == fp8_dtype
+                    assert output[1].dtype == torch.int32
+                    assert output[2].dtype == torch.float32
+                    assert output[5].dtype == torch.float8_e8m0fnu
+                    if not is_attention_side:
+                        assert torch.equal(
+                            output[0].view(torch.uint8).cpu(), expected_x
+                        )
+                        assert torch.equal(
+                            output[5].view(torch.uint8).cpu(), expected_scale
+                        )
+                        if compute_gate == 1:
+                            assert tuple(output[1].shape) == (
+                                batch_size * len(sender_ranks),
+                                topk,
+                            )
+                            assert torch.equal(output[1].cpu(), expected_ids), (
+                                f"Rank {rank} dev{physical_dev}: routing ids mismatch "
+                                f"(compute_gate=1, ratio={rank_ratio})"
+                            )
+                            assert torch.equal(output[2].cpu(), expected_weights), (
+                                f"Rank {rank} dev{physical_dev}: routing weights "
+                                f"mismatch (compute_gate=1, ratio={rank_ratio})"
+                            )
+                    else:
+                        assert tuple(output[0].shape) == (1, 1)
+                        assert tuple(output[5].shape) == (1, 1)
+                    dist.barrier()
         print(
-            f"Rank {rank} (dev{physical_dev}): MXFP8 A2E bytes match "
-            "(E4M3/E5M2, gate=0/1)"
+            f"Rank {rank} (dev{physical_dev}): MXFP8 A2E bytes/routing match "
+            f"(E4M3/E5M2, gate=0/1, ratio={rank_ratio}, x_scale=None covered on FFN)"
         )
         dist.destroy_process_group()
         return

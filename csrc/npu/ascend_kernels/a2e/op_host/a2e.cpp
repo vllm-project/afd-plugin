@@ -109,16 +109,29 @@ namespace optiling {
             const int64_t maxInt = std::numeric_limits<int32_t>::max();
             if (platform.GetSocVersion() != platform_ascendc::SocVersion::ASCEND950 ||
                 batch <= 0 || batch > maxInt || hidden <= 0 || hidden > maxInt - 31 ||
-                k <= 0 || k > maxInt || experts <= 0 || experts > A2E_A5_MAX_RANKS / 2 ||
-                attention != experts || rank64 >= experts + attention ||
+                k <= 0 || k > maxInt || experts <= 0 || experts > maxInt ||
+                attention < experts || attention % experts != 0 ||
+                attention > experts * A2E_MAX_ATTN_TO_FFN_RATIO ||
+                experts + attention > A2E_A5_MAX_RANKS || rank64 >= experts + attention ||
                 cores <= 0 || cores > platform.GetCoreNumAiv() ||
                 (gate != 0 && gate != 1) || (gate == 1 && cores < 3) ||
-                batch * hidden > maxInt - cores || batch * k > maxInt / 8 ||
-                (gate == 1 && A2EAlignPacket(batch * k * sizeof(int32_t)) > 192 * 1024 - 1024)) {
-                printf("[ERROR] A2E MXFP8 invalid dimensions, ranks, cores, or platform\n");
+                batch * hidden > maxInt - cores || batch * k > maxInt / 8) {
+                printf("[ERROR] A2E MXFP8 invalid dimensions, ranks (attention must be a multiple of "
+                       "expert ranks, ratio <= %u, total <= %u), cores, or platform\n",
+                       A2E_MAX_ATTN_TO_FFN_RATIO, A2E_A5_MAX_RANKS);
                 return ge::GRAPH_FAILED;
             }
-            auto layout = GetA2EPacketLayout(batch, hidden, k, 1, quantMode);
+            const int64_t ratio = attention / experts;
+            if (rank64 < experts && batch % ratio != 0) {
+                printf("[ERROR] A2E MXFP8 expert rank batch_size must be divisible by the rank ratio\n");
+                return ge::GRAPH_FAILED;
+            }
+            const int64_t transferBatch = rank64 < experts ? batch / ratio : batch;
+            auto layout = GetA2EPacketLayout(transferBatch, hidden, k, 1, quantMode);
+            if (gate == 1 && A2EAlignPacket(transferBatch * k * sizeof(int32_t)) > 192 * 1024 - 1024) {
+                printf("[ERROR] A2E MXFP8 compute_gate=1 routing IDs exceed the per-transfer UB budget\n");
+                return ge::GRAPH_FAILED;
+            }
             const auto scaleDesc = context->GetOptionalInputDesc(3);
             const auto scaleShape = context->GetOptionalInputShape(3);
             const auto xShape = context->GetInputShape(0);
@@ -248,7 +261,10 @@ namespace ge {
             rank < 0 || rank >= expertRankSize + attentionRankSize ||
             (quantMode != 0 && quantMode != A2E_QUANT_MODE_MXFP8) ||
             (quantMode == A2E_QUANT_MODE_MXFP8 &&
-             (expertRankSize != attentionRankSize || expertRankSize > A2E_A5_MAX_RANKS / 2))) {
+             (attentionRankSize < expertRankSize ||
+              attentionRankSize % expertRankSize != 0 ||
+              attentionRankSize > expertRankSize * A2E_MAX_ATTN_TO_FFN_RATIO ||
+              expertRankSize + attentionRankSize > A2E_A5_MAX_RANKS))) {
             return GRAPH_FAILED;
         }
         if (quantMode == 0) {
@@ -267,7 +283,7 @@ namespace ge {
 
         gert::Shape* simulateExpertIdsShape = context->GetOutputShape(1);
         simulateExpertIdsShape->SetDimNum(2);
-        if (rank < attentionRankSize) {
+        if (rank < expertRankSize) {
             simulateExpertIdsShape->SetDim(0, batchSize);
             simulateExpertIdsShape->SetDim(1, topk);
         } else {
@@ -277,7 +293,7 @@ namespace ge {
 
         gert::Shape* simulateExpertScalesShape = context->GetOutputShape(2);
         simulateExpertScalesShape->SetDimNum(2);
-        if (rank < attentionRankSize) {
+        if (rank < expertRankSize) {
             simulateExpertScalesShape->SetDim(0, batchSize);
             simulateExpertScalesShape->SetDim(1, topk);
         } else {
@@ -291,7 +307,7 @@ namespace ge {
 
         gert::Shape* xActiveMaskOutShape = context->GetOutputShape(4);
         xActiveMaskOutShape->SetDimNum(1);
-        if (rank < attentionRankSize) {
+        if (rank < expertRankSize) {
             xActiveMaskOutShape->SetDim(0, batchSize);
         } else {
             xActiveMaskOutShape->SetDim(0, 1);
@@ -300,8 +316,8 @@ namespace ge {
         gert::Shape* xScaleOutShape = context->GetOutputShape(5);
         if (xScaleOutShape != nullptr) {
             xScaleOutShape->SetDimNum(2);
-            xScaleOutShape->SetDim(0, rank < attentionRankSize ? batchSize : 1);
-            xScaleOutShape->SetDim(1, rank < attentionRankSize ? (hiddenSize + 31) / 32 : 1);
+            xScaleOutShape->SetDim(0, rank < expertRankSize ? batchSize : 1);
+            xScaleOutShape->SetDim(1, rank < expertRankSize ? (hiddenSize + 31) / 32 : 1);
         } else if (quantMode == A2E_QUANT_MODE_MXFP8) {
             return GRAPH_FAILED;
         }

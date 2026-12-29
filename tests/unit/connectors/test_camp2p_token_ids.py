@@ -598,21 +598,26 @@ def _mxfp8_connector(*, attention=4, ffn=4, gate=True):
     )
 
 
-def test_mxfp8_construction_accepts_a_supported_topology(monkeypatch, on_a5):
+@pytest.mark.parametrize("attention,ffn", [(4, 4), (4, 2), (6, 1)])
+def test_mxfp8_construction_accepts_a_supported_topology(
+    monkeypatch, on_a5, attention, ffn
+):
     monkeypatch.setattr(mxfp8_module, "a2e_accepts_mxfp8_arguments", lambda: True)
 
-    connector = _mxfp8_connector(attention=4, ffn=4)
+    connector = _mxfp8_connector(attention=attention, ffn=ffn)
 
     assert connector.quant_mode == camp2p_module.A2E_QUANT_MODE_MXFP8
-    assert connector.attn_size == connector.ffn_size == 4
+    assert connector.attn_size == attention
+    assert connector.ffn_size == ffn
 
 
 @pytest.mark.parametrize(
     "attention,ffn,gate,match",
     [
-        pytest.param(4, 2, True, "equal Attention and FFN rank counts", id="4a2f"),
+        pytest.param(3, 2, True, "integer multiple", id="3a2f-not-multiple"),
+        pytest.param(14, 2, True, "at most 6 Attention ranks per FFN rank", id="ratio-7"),
+        pytest.param(40, 40, True, "supports at most 64 total", id="too-many-ranks"),
         pytest.param(4, 4, False, "compute_gate_on_attention=true", id="ffn-gate"),
-        pytest.param(40, 40, True, "1..32", id="too-many-ranks"),
     ],
 )
 def test_mxfp8_construction_refuses_a_deployment_that_cannot_carry_it(

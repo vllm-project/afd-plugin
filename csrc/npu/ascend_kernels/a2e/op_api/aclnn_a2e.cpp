@@ -26,6 +26,23 @@ extern "C" {
 
 aclnnStatus aclnnA2eGetWorkspaceSize(
     const aclTensor *x, const aclTensor *expertIds, const aclTensor *scales,
+    int64_t batchSize, int64_t hiddenSize, int64_t topk,
+    int64_t expertRankSize, int64_t attentionRankSize, int64_t rank,
+    char *groupEp, int64_t aivNum, int64_t computeGate,
+    const aclTensor *expandXOut, const aclTensor *simulateExpertIdsOut,
+    const aclTensor *simulateExpertScalesOut, const aclTensor *attenBatchSize,
+    const aclTensor *xActiveMaskOut,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    return aclnnInnerA2eGetWorkspaceSize(x, expertIds, scales, nullptr, batchSize,
+        hiddenSize, topk, expertRankSize, attentionRankSize, rank, groupEp,
+        aivNum, computeGate, 0, expandXOut, simulateExpertIdsOut,
+        simulateExpertScalesOut, attenBatchSize, xActiveMaskOut, nullptr,
+        workspaceSize, executor);
+}
+
+aclnnStatus aclnnA2eMxfp8GetWorkspaceSize(
+    const aclTensor *x, const aclTensor *expertIds, const aclTensor *scales,
     const aclTensor *xScale, int64_t batchSize, int64_t hiddenSize, int64_t topk,
     int64_t expertRankSize, int64_t attentionRankSize, int64_t rank,
     char *groupEp, int64_t aivNum, int64_t computeGate, int64_t quantMode,
@@ -41,11 +58,7 @@ aclnnStatus aclnnA2eGetWorkspaceSize(
         workspaceSize, executor);
 }
 
-aclnnStatus aclnnA2e(
-    void *workspace,
-    uint64_t workspaceSize,
-    aclOpExecutor *executor,
-    aclrtStream stream)
+static void SetA2eHcclServerType(aclOpExecutor *executor)
 {
     if (NnopbaseSetHcclServerType) {
         if (op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND910B) {
@@ -54,6 +67,25 @@ aclnnStatus aclnnA2e(
             NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
         }
     }
+}
+
+aclnnStatus aclnnA2e(
+    void *workspace,
+    uint64_t workspaceSize,
+    aclOpExecutor *executor,
+    aclrtStream stream)
+{
+    SetA2eHcclServerType(executor);
+    return aclnnInnerA2e(workspace, workspaceSize, executor, stream);
+}
+
+aclnnStatus aclnnA2eMxfp8(
+    void *workspace,
+    uint64_t workspaceSize,
+    aclOpExecutor *executor,
+    aclrtStream stream)
+{
+    SetA2eHcclServerType(executor);
     return aclnnInnerA2e(workspace, workspaceSize, executor, stream);
 }
 

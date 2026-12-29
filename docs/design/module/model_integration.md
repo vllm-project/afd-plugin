@@ -452,8 +452,8 @@ adapter preserves the shared MLP's clamp and activation parameters. This is
 separate from the routed layered executor: W4A8 applies the model's
 `swiglu_limit`, while W8A8 retains its unclipped computation.
 
-The synchronous 2A2F and 8A8F E2E profiles check concurrent serving.
-Async CAM profiles also check answers. The
+The synchronous 2A2F and 8A8F E2E profiles check concurrent serving. The
+MXFP8 4A4F and Async CAM profiles also check answers. The
 [950DT results](../../support.md#ascend-950dt-results) cover the synchronous
 2A2F smoke case and Async Mega 2A2F, including the default-size GSM8K check
 with and without Attention DBO. DSpark, W4A8 and W8A8 still need 910C

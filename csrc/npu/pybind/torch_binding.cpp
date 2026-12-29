@@ -75,7 +75,8 @@ std::vector<at::Tensor> a2e(
     const c10::optional<at::Tensor> &x_scale,
     int64_t quant_mode) {
   constexpr int64_t A2E_MX_GROUP_SIZE = Moe::A2E_MX_GROUP_SIZE;
-  constexpr int64_t A2E_MAX_ROLE_RANKS = Moe::A2E_A5_MAX_RANKS / 2;
+  constexpr int64_t A2E_A5_MAX_TOTAL_RANKS = Moe::A2E_A5_MAX_RANKS;
+  constexpr int64_t A2E_MAX_RANK_RATIO = Moe::A2E_MAX_ATTN_TO_FFN_RATIO;
   constexpr int64_t A2E_MAX_PACKET_BYTES = std::numeric_limits<int32_t>::max();
   constexpr int64_t A2E_GATE_UB_BYTES = 192 * 1024 - 1024;
   TORCH_CHECK(quant_mode == 0 || quant_mode == 4,
@@ -89,9 +90,14 @@ std::vector<at::Tensor> a2e(
 #ifndef AFD_HAS_MXFP8_DTYPES
   TORCH_CHECK(false, "A2E MXFP8 requires PyTorch/CANN E4M3, E5M2 and E8M0 support");
 #else
-    TORCH_CHECK(expert_rank_size > 0 && expert_rank_size <= A2E_MAX_ROLE_RANKS &&
-                    expert_rank_size == attention_rank_size,
-                "A2E MXFP8 requires equal positive attention/expert rank counts <= 32");
+    TORCH_CHECK(expert_rank_size > 0 && expert_rank_size <= A2E_A5_MAX_TOTAL_RANKS &&
+                    attention_rank_size >= expert_rank_size &&
+                    attention_rank_size <= A2E_A5_MAX_TOTAL_RANKS &&
+                    attention_rank_size % expert_rank_size == 0 &&
+                    attention_rank_size <= expert_rank_size * A2E_MAX_RANK_RATIO &&
+                    expert_rank_size + attention_rank_size <= A2E_A5_MAX_TOTAL_RANKS,
+                "A2E MXFP8 requires attention rank count to be a positive multiple of the "
+                "expert rank count (ratio <= 6, total ranks <= 64)");
     TORCH_CHECK(rank >= 0 && rank < expert_rank_size + attention_rank_size,
                 "A2E rank is out of range");
     constexpr int64_t max_int = std::numeric_limits<int32_t>::max();
@@ -109,6 +115,10 @@ std::vector<at::Tensor> a2e(
     TORCH_CHECK(x.size(0) >= 0 && x.size(0) <= max_int,
                 "A2E MXFP8 input token count must be a non-negative int32 value");
     const bool attention = rank >= expert_rank_size;
+    const int64_t rank_ratio = attention_rank_size / expert_rank_size;
+    TORCH_CHECK(attention || batch_size % rank_ratio == 0,
+                "A2E MXFP8 expert ranks require batch_size divisible by the rank ratio");
+    const int64_t transfer_batch_size = attention ? batch_size : batch_size / rank_ratio;
     TORCH_CHECK(!attention || x.size(0) == batch_size,
                 "A2E MXFP8 attention ranks require batch_size input rows");
     TORCH_CHECK(attention || x.size(0) == 0 || x.size(0) == batch_size,
@@ -129,11 +139,12 @@ std::vector<at::Tensor> a2e(
                     batch_size <= (max_int / 8) / topk &&
                     batch_size <= max_int / scale_width,
                 "A2E MXFP8 packet dimensions overflow int32 addressing");
-    const auto layout = Moe::GetA2EPacketLayout(batch_size, hidden_size, topk, 1, quant_mode);
+    const auto layout = Moe::GetA2EPacketLayout(transfer_batch_size, hidden_size, topk, 1, quant_mode);
     TORCH_CHECK(layout.endOffset <= A2E_MAX_PACKET_BYTES,
                 "A2E MXFP8 packet layout exceeds int32 addressing");
-    TORCH_CHECK(compute_gate == 0 || batch_size * topk * sizeof(int32_t) <= A2E_GATE_UB_BYTES,
-                "A2E MXFP8 compute_gate=1 routing IDs exceed UB capacity");
+    TORCH_CHECK(compute_gate == 0 ||
+                    transfer_batch_size * topk * sizeof(int32_t) <= A2E_GATE_UB_BYTES,
+                "A2E MXFP8 compute_gate=1 routing IDs exceed the per-transfer UB capacity");
     if (attention && compute_gate == 1) {
       TORCH_CHECK(expert_ids.has_value() && scales.has_value() &&
                       expert_ids->defined() && scales->defined(),
@@ -198,12 +209,20 @@ std::vector<at::Tensor> a2e(
   A2eTensorArg x_scale_arg{x_scale.value_or(at::Tensor())};
   A2eTensorArg expand_x_arg{expand_x_out};
   A2eTensorArg x_scale_out_arg{x_scale_out};
-  EXEC_NPU_CMD(aclnnA2e, x_arg, expert_ids, scales, x_scale_arg,
-               base_batch_size, hidden_size, topk, expert_rank_size,
-               attention_rank_size, rank, group_ep_ptr, aiv_num,
-               compute_gate, quant_mode, expand_x_arg, simulate_expert_ids,
-               simulate_expert_scales, atten_batch_size, x_active_mask_out,
-               x_scale_out_arg);
+  if (quant_mode == 0) {
+    EXEC_NPU_CMD(aclnnA2e, x_arg, expert_ids, scales,
+                 base_batch_size, hidden_size, topk, expert_rank_size,
+                 attention_rank_size, rank, group_ep_ptr, aiv_num,
+                 compute_gate, expand_x_arg, simulate_expert_ids,
+                 simulate_expert_scales, atten_batch_size, x_active_mask_out);
+  } else {
+    EXEC_NPU_CMD(aclnnA2eMxfp8, x_arg, expert_ids, scales, x_scale_arg,
+                 base_batch_size, hidden_size, topk, expert_rank_size,
+                 attention_rank_size, rank, group_ep_ptr, aiv_num,
+                 compute_gate, quant_mode, expand_x_arg, simulate_expert_ids,
+                 simulate_expert_scales, atten_batch_size, x_active_mask_out,
+                 x_scale_out_arg);
+  }
 
   std::vector<at::Tensor> outputs = {expand_x_out, simulate_expert_ids,
       simulate_expert_scales, atten_batch_size, x_active_mask_out};

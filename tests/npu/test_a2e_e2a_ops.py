@@ -263,6 +263,48 @@ def test_a2e_mxfp8_meta_transport_contracts() -> None:
         assert len(routed_output) == 6
         _assert_tensor_spec(routed_output[5], (1, 1), e8m0, "meta")
 
+        # Balanced asymmetric topology: 2 FFN ranks, 4 Attention ranks.
+        receiver = torch.ops.afd_ascend.a2e(
+            torch.empty((0, hidden_size), device="meta", dtype=fp8_dtype),
+            None,
+            None,
+            batch_size * 2,
+            hidden_size,
+            topk,
+            2,
+            4,
+            0,
+            "meta_group",
+            4,
+            0,
+            quant_mode=4,
+        )
+        assert len(receiver) == 6
+        _assert_tensor_spec(
+            receiver[0], (batch_size * 2, hidden_size), fp8_dtype, "meta"
+        )
+        _assert_tensor_spec(
+            receiver[5], (batch_size * 2, (hidden_size + 31) // 32), e8m0, "meta"
+        )
+        sender_asymmetric = torch.ops.afd_ascend.a2e(
+            x,
+            None,
+            None,
+            batch_size,
+            hidden_size,
+            topk,
+            2,
+            4,
+            2,
+            "meta_group",
+            4,
+            0,
+            x_scale=x_scale,
+            quant_mode=4,
+        )
+        _assert_tensor_spec(sender_asymmetric[0], (1, 1), fp8_dtype, "meta")
+        _assert_tensor_spec(sender_asymmetric[5], (1, 1), e8m0, "meta")
+
 
 def test_a2e_mxfp8_meta_rejects_invalid_inputs() -> None:
     _load_ops_or_skip()
@@ -335,7 +377,12 @@ def test_a2e_mxfp8_meta_rejects_invalid_inputs() -> None:
                 "A2E accepted mismatched receiver activation and scale rows"
             )
 
-    invalid_topologies = ((1, 2, 1, 1), (33, 33, 0, 3))
+    invalid_topologies = (
+        (2, 1, 0, 3),   # Attention rank count below FFN rank count
+        (2, 3, 0, 3),   # Attention count not a multiple of FFN count
+        (2, 14, 0, 3),  # Attention/FFN ratio above 6
+        (33, 33, 0, 3), # Total rank count above 64
+    )
     for expert_ranks, attention_ranks, rank, aiv_num in invalid_topologies:
         try:
             torch.ops.afd_ascend.a2e(

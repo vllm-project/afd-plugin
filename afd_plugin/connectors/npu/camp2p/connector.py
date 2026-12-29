@@ -1446,8 +1446,8 @@ def _register_camp2p_custom_ops() -> None:
 
         if quant_mode == A2E_QUANT_MODE_MXFP8:
             # Quantize the final wire tensor so the scale always covers exactly
-            # the rows the operator sends. Mode 4 requires equal Attention and
-            # FFN rank counts, so it cannot reach the padding branch above.
+            # the rows the operator sends, including any padding to the strided
+            # FFN group's physical token count.
             outputs = mxfp8_transport.send(
                 wire_hidden_states,
                 expert_ids,

@@ -12,6 +12,9 @@ constexpr uint32_t A2E_MX_GROUP_SIZE = 32;
 constexpr uint32_t A2E_PACKET_ALIGNMENT = 32;
 constexpr uint32_t A2E_QUANT_MODE_MXFP8 = 4;
 constexpr uint32_t A2E_A5_MAX_RANKS = 64;
+// Per-rank flag slots (5 per Attention/FFN ratio step, 32 bytes each) must
+// stay inside one A5 rank stride (OPT_RANK_OFFSET = 1024 bytes).
+constexpr uint32_t A2E_MAX_ATTN_TO_FFN_RATIO = 6;
 
 struct A2EPacketLayout {
     uint64_t expertIdsOffset;
