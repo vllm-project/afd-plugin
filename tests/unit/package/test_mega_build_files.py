@@ -5,7 +5,12 @@
 # Create: 2026-11-27
 # Note: Host-only validation; device accuracy and execution require A5 tests.
 # History: 2026-11-30 align the operator test notice with the MIT implementation.
-"""Ascend ACLNN builds only produce the general Ascend extension."""
+"""Validate the split MegaMoE extension selection.
+
+Why: the Mega extension is declared only for 950 SoCs, and it shares the
+``csrc/npu/pybind`` CMake project with the Ascend extension, so the declared
+extension list changes with ``SOC_VERSION``.
+"""
 
 from __future__ import annotations
 
@@ -40,10 +45,21 @@ def _extension_names(
     return [ext.name for ext in ext_modules]  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("soc_version", [None, "910c", "950", "ascend950dt_9582"])
-def test_ascend_extension_for_each_soc(
-    monkeypatch: pytest.MonkeyPatch, soc_version: str | None
+@pytest.mark.parametrize(
+    ("soc_version", "expected"),
+    [
+        (None, ["afd_plugin._C_ascend"]),
+        ("910c", ["afd_plugin._C_ascend"]),
+        ("950", ["afd_plugin._C_ascend", "afd_plugin._C_afd_async_mega"]),
+        (
+            "ascend950dt_9582",
+            ["afd_plugin._C_ascend", "afd_plugin._C_afd_async_mega"],
+        ),
+    ],
+)
+def test_split_mega_extension_follows_the_soc(
+    monkeypatch: pytest.MonkeyPatch,
+    soc_version: str | None,
+    expected: list[str],
 ):
-    assert _extension_names(monkeypatch, soc_version=soc_version) == [
-        "afd_plugin._C_ascend"
-    ]
+    assert _extension_names(monkeypatch, soc_version=soc_version) == expected

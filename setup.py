@@ -60,9 +60,16 @@ class CMakeExtension(Extension):
 
 
 class BuildNativeOps(build_ext):
+    def initialize_options(self) -> None:
+        super().initialize_options()
+        self._built_cmake_sources: set[str] = set()
+
     def run(self) -> None:
         if not self.extensions:
             return super().run()
+        # Both Python extensions share one CMake build/install. CMake itself
+        # handles parallel compilation; setuptools must not run it twice.
+        self.parallel = False
         if any(ext.name == "afd_plugin._C_ascend" for ext in self.extensions) and (
             os.environ.get("AFD_SKIP_ACLNN_BUILD", "0") != "1"
         ):
@@ -73,9 +80,22 @@ class BuildNativeOps(build_ext):
             )
         return super().run()
 
+    def copy_extensions_to_source(self) -> None:
+        super().copy_extensions_to_source()
+        # Editable/in-place installs load the extension from the source package.
+        # Keep the exact device headers used by its host-side layout beside it.
+        if any(ext.name == "afd_plugin._C_afd_async_mega" for ext in self.extensions):
+            src = Path(self.build_lib) / "afd_plugin" / "_mega_jit"
+            dst = ROOT / "afd_plugin" / "_mega_jit"
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+
     def build_extension(self, ext: Extension) -> None:
         if not isinstance(ext, CMakeExtension):
             return super().build_extension(ext)
+        if ext.source_dir in self._built_cmake_sources:
+            return
 
         build_temp = Path(self.build_temp) / ext.name
         build_temp.mkdir(parents=True, exist_ok=True)
@@ -111,6 +131,10 @@ class BuildNativeOps(build_ext):
                     f"-DAFD_SOC_VERSION={os.environ.get('SOC_VERSION', '910c')}",
                 ]
             )
+        if ext.name == "afd_plugin._C_ascend" and any(
+            item.name == "afd_plugin._C_afd_async_mega" for item in self.extensions
+        ):
+            cmake_args.append(f"-DAFD_MAX_MBT={os.environ.get('AFD_MAX_MBT', '8192')}")
         if os.environ.get("ASCEND_HOME_PATH"):
             cmake_args.append(f"-DASCEND_HOME_PATH={os.environ['ASCEND_HOME_PATH']}")
         if os.environ.get("TORCH_NPU_PATH"):
@@ -127,6 +151,7 @@ class BuildNativeOps(build_ext):
             if dst_cann_ops.exists():
                 shutil.rmtree(dst_cann_ops)
             shutil.copytree(src_cann_ops, dst_cann_ops)
+        self._built_cmake_sources.add(ext.source_dir)
 
 
 ext_modules = []
@@ -134,6 +159,11 @@ if _should_build_ascend_ops():
     ext_modules.append(
         CMakeExtension("afd_plugin._C_ascend", "csrc/npu/pybind"),
     )
+    soc_version = os.environ.get("SOC_VERSION", "910c").lower()
+    if soc_version == "950" or soc_version.startswith("ascend950"):
+        ext_modules.append(
+            CMakeExtension("afd_plugin._C_afd_async_mega", "csrc/npu/pybind"),
+        )
 if _env_enabled(os.environ.get("AFD_BUILD_GPU_ASYNC_OPS", "0")):
     ext_modules.append(CMakeExtension("afd_plugin._C_gpu_async", "csrc/gpu"))
 

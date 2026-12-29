@@ -1,0 +1,10 @@
+#pragma once
+#include <cstdint>
+
+namespace deep_gemm::mega_moe::split {
+// Host allocation and the runtime JIT use this same generated header.
+constexpr uint32_t kCapacity = @MEGA_SLOT_ROWS@;
+constexpr uint32_t kMaxMbt = @AFD_MAX_MBT@;
+static_assert(kMaxMbt <= 2 * kCapacity);
+constexpr bool kReturnOnIdle = kMaxMbt != 0;
+} // namespace deep_gemm::mega_moe::split

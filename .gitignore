@@ -61,6 +61,7 @@ cover/
 
 # Ascend runtime-generated custom-op and kernel cache artifacts
 afd_plugin/_cann_ops_custom/
+afd_plugin/_mega_jit/
 kernel_meta/
 
 # Translations

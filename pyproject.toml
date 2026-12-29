@@ -18,6 +18,8 @@ license = "Apache-2.0"
 license-files = [
     "LICENSE",
     "csrc/npu/ascend_kernels/LICENSE-CANN",
+    "csrc/npu/ascend_kernels/mega_utils/LICENSE",
+    "csrc/npu/ascend_kernels/third_party/deep_jit/LICENSE",
 ]
 authors = [{ name = "AFD plugin contributors" }]
 keywords = ["vllm", "afd", "attention", "ffn", "disaggregation", "inference"]

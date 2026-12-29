@@ -97,3 +97,7 @@ target_link_options(afd_plugin_ascend_C PRIVATE
   "-Wl,-rpath,$ORIGIN:$ORIGIN/_cann_ops_custom/vendors/afd-plugin/op_api/lib")
 
 install(TARGETS afd_plugin_ascend_C LIBRARY DESTINATION afd_plugin)
+
+if(AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
+  include("${CMAKE_CURRENT_LIST_DIR}/afd_async_mega/mega.cmake")
+endif()
