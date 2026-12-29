@@ -34,6 +34,7 @@ from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
 from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
 from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
+from tests.e2e.models.deepseek_v4_flash import mega_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.glm_5_3 import cases as glm_cases
@@ -157,6 +158,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -206,9 +208,11 @@ class Handler(BaseHTTPRequestHandler):
         answer = str(int(operands[1]) + int(operands[2]))
         if os.environ.get("AFD_HOST_OUTCOME") == "wrong-answer":
             answer = "incorrect"
-        choice = {"message": {"content": " ".join([answer] * count)},
-                  "finish_reason": "stop"}
-        response = {"choices": [choice]}
+        content = " ".join([answer] * count)
+        if os.environ.get("AFD_HOST_OUTCOME") == "equation" and operands[1] == "45":
+            content = "45 + 7 = 52  \n" + content
+        choice = {"message": {"content": content}, "finish_reason": "stop"}
+        response = {"choices": [choice], "received_prompt": prompt}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(response).encode())
@@ -216,7 +220,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class HostServer(ThreadingHTTPServer):
+    # The default queue of five can refuse connections in a 32-request round.
+    request_queue_size = socket.SOMAXCONN
+
+HostServer(("127.0.0.1", port), Handler).serve_forever()
 """
 
 HOST_EVALUATOR = r"""
@@ -584,48 +592,69 @@ def test_case_cancellation_reaps_evaluator_and_service(
                     os.killpg(int(pid), signal.SIGKILL)
 
 
-@pytest.mark.parametrize("outcome", ["pass", "wrong-answer"])
+@pytest.mark.parametrize("outcome", ["pass", "wrong-answer", "equation"])
 def test_case_sequences_model_tasks_and_gsm8k(
     monkeypatch, host_case_runtime, outcome
 ):  # long-test: real concurrent HTTP task, evaluator subprocess and cleanup
     environment = host_case_runtime
     monkeypatch.setenv("AFD_HOST_OUTCOME", outcome)
     source = v2_cases.build_case("baseline-graph", environment)
+    mega = mega_cases.build_case(
+        "mega-2a2f-tp1", replace(environment, device_backend="npu")
+    )
+    repeat = next(phase for phase in mega.phases if phase.name == "repeat-decode")
     case = replace(
         source,
         id="host-model-tasks",
         phases=(
             Phase("first", CompletionTask(answer_repetitions=8)),
-            Phase(
-                "second", CompletionTask(first_request_index=10, answer_repetitions=8)
-            ),
+            repeat,
             replace(source.phases[0], name="gsm8k"),
         ),
     )
-    if outcome == "wrong-answer":
+    if outcome == "pass":
+        runner.run_case(case, environment)
+    else:
         with pytest.raises(RuntimeError, match="wrong answer"):
             runner.run_case(case, environment)
-    else:
-        runner.run_case(case, environment)
     record = json.loads((environment.output_path / "run.json").read_text())
     assert record["cleanup"]["status"] == "passed"
     assert record["acceptance_passed"] is (outcome == "pass")
     if outcome == "pass":
         assert [phase["name"] for phase in record["phases"]] == [
             "first",
-            "second",
+            "repeat-decode",
             "gsm8k",
         ]
-        for name, start in (("first", 0), ("second", 10)):
+        for name, indices, prefix in (
+            ("first", range(10), "Compute 12 + 7."),
+            (
+                "repeat-decode",
+                range(33, 65),
+                "Output only one line of space-separated integers. "
+                "Do not show the equation or explain your answer. Compute 45 + 7.",
+            ),
+        ):
             results = json.loads(
                 (environment.output_path / name / "completions.json").read_text()
             )
-            assert [item["index"] for item in results] == list(range(start, start + 10))
+            assert [item["index"] for item in results] == list(indices)
+            assert results[0]["response"]["received_prompt"].startswith(prefix)
             assert all("error" not in item for item in results)
         assert record["phases"][-1]["result"]["sample_count"] == 7
+    elif outcome == "equation":
+        results = json.loads(
+            (environment.output_path / "repeat-decode" / "completions.json").read_text()
+        )
+        assert results[0]["index"] == 33
+        assert "wrong answer" in results[0]["error"]
+        assert results[0]["response"]["choices"][0]["message"]["content"] == (
+            "45 + 7 = 52  \n52 52 52 52 52 52 52 52"
+        )
+        assert not (environment.output_path / "gsm8k").exists()
     else:
         assert [phase["name"] for phase in record["phases"]] == ["first"]
-        assert not (environment.output_path / "second").exists()
+        assert not (environment.output_path / "repeat-decode").exists()
         assert not (environment.output_path / "gsm8k").exists()
 
 
