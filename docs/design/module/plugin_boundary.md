@@ -150,9 +150,11 @@ must be placed under `connector_extra_config`.
 
 On A3, the AFD NPU config preflight runs before upstream engine configuration
 and child config validation. It lets Ascend import its kernels, then puts the
-active vLLM-Ascend vendor and AFD first. Resolving an AFD Attention or FFN worker
-in a spawned process repeats the setup before importing `NPUWorker`. That import
-loads `vllm_ascend_C`, which snapshots the vendor paths.
+active vLLM-Ascend vendor and AFD first. The private `_AFD_A3_VENDOR` marker
+identifies this installation to spawned children. During plugin discovery, a
+child with a matching marker restores that order before vLLM registers platform
+kernels and resolves the worker class. A native launch without the marker keeps
+its inherited priority.
 
 Public fields, defaults and aliases are defined in the
 [configuration reference](../../configuration.md). Parsing normalizes

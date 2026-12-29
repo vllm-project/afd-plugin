@@ -224,6 +224,10 @@ def register_afd() -> None:
     from vllm.platforms import current_platform
 
     device_type = current_platform.device_type
+    if device_type == "npu" and multiprocessing.parent_process() is not None:
+        # Spawned workers register platform kernels before resolving worker_cls.
+        prepare_afd_a3_vendor(inherited=True)
+
     try:
         from afd_plugin.compat.vllm import assert_vllm_version_supported
 

@@ -4,8 +4,6 @@
 
 from importlib import import_module
 
-from afd_plugin.compat.npu.ops import prepare_afd_a3_vendor
-
 _RUNTIME_EXPORTS = {
     "AFDNPUAttentionModelRunnerV2": (
         "afd_plugin.v1.worker.npu.attention_model_runner_v2"
@@ -22,9 +20,6 @@ def __getattr__(name: str):
     module_name = _RUNTIME_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    if name in ("AFDNPUAttentionWorker", "AFDNPUFFNWorker"):
-        # Importing NPUWorker loads vllm_ascend_C, which snapshots vendor paths.
-        prepare_afd_a3_vendor()
     module = import_module(module_name)
     value = getattr(module, name)
     globals()[name] = value

@@ -17,6 +17,7 @@ import pytest
 @pytest.fixture
 def afd_vendor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Keep host tests independent of any native build in the checkout."""
+    monkeypatch.delenv("_AFD_A3_VENDOR", raising=False)
     vendor = tmp_path / "afd-plugin"
     vendor.mkdir()
     monkeypatch.setattr(

@@ -59,8 +59,11 @@ def prepare_afd_ascend950_vendor() -> bool:
     return True
 
 
-def prepare_afd_a3_vendor() -> None:
+def prepare_afd_a3_vendor(*, inherited: bool = False) -> None:
     """Order A3 vendors after Ascend imports FlashInfer, before CANN lookup."""
+    vendor = str(get_afd_cann_vendor_path())
+    if inherited and os.environ.get("_AFD_A3_VENDOR") != vendor:
+        return
     library = get_afd_cust_opapi_path()
     if library.name == _A5_CUST_OPAPI_NAME or not library.is_file():
         return
@@ -82,12 +85,14 @@ def prepare_afd_a3_vendor() -> None:
         / "_cann_ops_custom/vendors/custom_transformer"
     )
     paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-    priority = [str(get_afd_cann_vendor_path())]
+    priority = [vendor]
     if native in paths:
         priority.insert(0, native)
     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
         dict.fromkeys([*priority, *filter(None, paths)])
     )
+    # Only children of a configured launch should undo startup reordering.
+    os.environ["_AFD_A3_VENDOR"] = vendor
 
 
 def _prepend_env_path(name: str, path: Path) -> None:
