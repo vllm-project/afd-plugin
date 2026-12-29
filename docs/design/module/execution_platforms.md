@@ -361,7 +361,12 @@ variables, or the default toolkit path identifies an Ascend environment.
 `AFD_SKIP_ACLNN_BUILD=1` skips the preceding ACLNN vendor build when the
 artifacts already exist.
 
-The build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
+The [standalone DeepGEMM build](../../../csrc/npu/deep_gemm/README.md)
+packages its own C++ extension and Ascend JIT. Its 4A4F URMA path stores
+activations and results on the originating A rank. The older A5 single-window
+ABI is retired, and the framework connector port is pending.
+
+The ACLNN build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
 CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:
 `ensure_cam_p2p_ops_available()` updates the vendor/library environment, imports
 `afd_plugin._C_ascend`, and verifies `torch.ops.afd_ascend.a2e/e2a` only when

@@ -10,7 +10,9 @@ multi-pod entries use model-local Case builders; CI selects 21 existing node
 IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch is a
 manual/periodic gate.
 
-A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+The eight A5 `CAMAsyncMegaAFDConnector` cases require the legacy CANN
+runtime at `b5454a3a`. The [standalone DG operators](../../csrc/npu/deep_gemm/README.md)
+have no framework E2E entry yet. The legacy suite has an entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
 TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.

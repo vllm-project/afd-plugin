@@ -1,5 +1,9 @@
 # DeepSeek V4.1 Flash on Ascend A5 with async Mega
 
+> **Legacy CANN recipe**  These commands require the original connector at
+> `b5454a3a`. This branch provides [standalone DeepGEMM operators](../../../../csrc/npu/deep_gemm/README.md)
+> while the framework port is pending.
+
 This example uses one A5 node with eight NPUs. Attention uses devices 0–3
 with DP2, prefill CP2 and two DBO microbatches. FFN uses devices 4–7 with
 EP4 and a single execution stream. Each Attention DP has two PCP ranks, so

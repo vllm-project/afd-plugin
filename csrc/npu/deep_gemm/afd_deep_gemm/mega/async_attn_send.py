@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Publish a filled DBO slot without waiting for an FFN peer."""
 
 import torch

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Compute the shared expert and combine a matching routed reply."""
 
 import torch

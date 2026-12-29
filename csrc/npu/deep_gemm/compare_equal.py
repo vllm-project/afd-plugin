@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Single-layer equal-length DP4/EP4 and 4A4F validation and timing."""
 
 import argparse

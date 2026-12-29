@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Build the Ascend asynchronous MegaMoE C++ bindings."""
 
 import os

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Prepost a single FFN claim. No per-ticket CPU readback."""
 
 import torch

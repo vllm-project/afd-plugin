@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Verify saved sweeps and compute card-nanoseconds per completed TopK route."""
 
 import argparse

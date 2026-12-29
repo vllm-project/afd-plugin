@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Shared deterministic tensors and validation for the asynchronous benchmarks."""
 
 import hashlib

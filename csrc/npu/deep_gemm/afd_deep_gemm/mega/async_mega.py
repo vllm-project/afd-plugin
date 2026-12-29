@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
 import os
@@ -40,7 +43,8 @@ def profile_enabled() -> bool:
 def selected_transport(override: str | None) -> str:
     if override is not None:
         return override
-    return os.environ.get("AFD_DG_COMBINE_TRANSPORT", "mte")
+    default = "urma" if _C._async_merge_capacity > 1 else "mte"
+    return os.environ.get("AFD_DG_COMBINE_TRANSPORT", default)
 
 
 class Inputs(NamedTuple):
@@ -98,11 +102,25 @@ class AsyncMegaBuffer:
         # Agree before registering memory, including on invalid settings. No
         # host collective or environment lookup in Send, FFN or Recv.
         width = attn_ranks_per_dp
+        # The VA035 connector at 74ce8f70 supplied these settings. Keep
+        # fixed-count single-operator builds and static CP groups unchanged.
+        self.merge_capacity = _C._async_merge_capacity
+        dynamic = width == 1 and self.merge_capacity > 1
+        self.merge_limit = 1
+        if dynamic:
+            limit = os.environ.get("AFD_DG_MERGE_LIMIT", "4")
+            # Publish invalid limits as zero so every peer rejects the same
+            # configuration before the first endpoint is registered.
+            valid_limits = {str(n) for n in range(1, self.merge_capacity + 1)}
+            self.merge_limit = int(limit) if limit in valid_limits else 0
         if source_order is None:
-            source_order = os.environ.get("AFD_DG_SOURCE_ORDER", "contiguous")
+            default = "interleaved" if self.merge_capacity > 1 else "contiguous"
+            source_order = os.environ.get("AFD_DG_SOURCE_ORDER", default)
         transport = selected_transport(combine_transport)
         self.ffn_profile = profile_enabled()
         config = [
+            self.merge_capacity,
+            self.merge_limit,
             1 + int(self.ffn_profile),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
@@ -135,6 +153,7 @@ class AsyncMegaBuffer:
                 "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
                 f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
                 f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
+                f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity}), "
                 f"got {width}/{source_order}/{transport}: {agreed}"
             )
         self.source_order = source_order
@@ -145,6 +164,8 @@ class AsyncMegaBuffer:
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
         self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
         self.endpoint.interleaved = source_order == "interleaved"
+        if dynamic and self.rank >= ATTENTION:
+            self.endpoint.set_merge_limit(self.merge_limit)
         if transport == "urma":
             self.endpoint.init_urma(self._exchange_ports)
         self.slots = (

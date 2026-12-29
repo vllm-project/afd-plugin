@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 # Build a self-contained benchmark copy. Never replace the normal 4096-row extension.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,6 +16,7 @@ sed -i 's/kCapacity = 4096;/kCapacity = 65536;/' afd_deep_gemm/include/deep_gemm
 grep -q 'kCapacity = 65536;' afd_deep_gemm/include/deep_gemm/layout/async_capacity.hpp
 bash build_async.sh 2>&1 | tee offline.log
 set +u
+# shellcheck source=/dev/null
 source ./env.sh
 set -u
 export DG_JIT_CACHE_DIR

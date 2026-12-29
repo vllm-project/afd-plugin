@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Asynchronous 4A4F MegaMoE operators on Ascend."""
 
 from pathlib import Path

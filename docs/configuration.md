@@ -4,6 +4,10 @@
 > qualification commands apply to the upstream `b5454a3a` checkout. This branch
 > removes that native ABI. Framework integration is pending.
 
+For standalone 4A4F operators see the [DeepGEMM build](../csrc/npu/deep_gemm/README.md).
+The merged build uses `AFD_MAX_MBT` for capacity and `AFD_DG_MERGE_LIMIT`
+for CP1 claims (1 to 8). It defaults to URMA Combine and interleaved reads.
+
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths

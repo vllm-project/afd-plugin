@@ -1,5 +1,9 @@
 # Ascend NPU Custom Ops Build
 
+For the separate Ascend 950 [DeepGEMM URMA operators](deep_gemm/README.md),
+use `csrc/npu/deep_gemm/build_merged.sh`. This operator-only build includes
+the JIT, per-rank double buffering and same-layer CP1 merging.
+
 AFD CAMP2P depends on plugin-owned Ascend custom operators for
 Attention-to-Expert and Expert-to-Attention transfers:
 

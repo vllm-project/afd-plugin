@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """Single-launch 128..65536 rows per source. Record per-rank device times."""
 
 import argparse

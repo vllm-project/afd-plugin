@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=/dev/null
 source ./env.sh || exit 1

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+
 """External-event CP4 measurements with completed inputs before FFN and Recv."""
 
 import argparse

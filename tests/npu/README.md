@@ -5,12 +5,16 @@ Device tests run outside CI; CPU harness checks also
 run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
+The `mega_precision.py` and `mega_performance.py` runners require the retired
+A5 CANN runtime. For the current three operators use the
+[DeepGEMM single-layer tests](../../csrc/npu/deep_gemm/README.md#single-layer-tests).
+
 | File | Needs | Purpose |
 | --- | --- | --- |
 | `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
-| `mega_precision.py`, `mega_performance.py` | A5, torchrun, 4 or 8 ranks | Bundled three-operator Mega precision and timing |
+| `mega_precision.py`, `mega_performance.py` | A5, torchrun, 4 or 8 ranks | Legacy CANN Mega precision and timing at `b5454a3a` |
 | `mega_common.py`, `mega_reference.py` | - | Mega execution and independent CPU expert reference |
 | `mega_device_guard.py` | Linux, npu-smi | Reserved-card monitoring and benchmark invalidation |
 | `mega_report.py` | CPU | Formal-round summaries with matching reservation evidence |
