@@ -169,6 +169,49 @@ def gen_scales(batch_size, topk):
     return [1.0 / topk] * (batch_size * topk)
 
 
+def check_mxfp8_packet(rank: int, role_size: int, group: str, hidden_size: int) -> None:
+    """Check the four wire fields independently, including the FFN None scale."""
+    tokens, topk, aiv_num = 5, 6, 4
+    group_size = 32
+    groups = (hidden_size + group_size - 1) // group_size
+    sending = rank >= role_size
+    peer = rank % role_size
+    # The byte patterns include encodings that a numeric cast would change.
+    values = (
+        (torch.arange(tokens * hidden_size) + peer).byte().view(tokens, hidden_size)
+    )
+    mx = (torch.arange(tokens * groups) + peer + 1).byte().view(tokens, groups)
+    ids = (torch.arange(tokens * topk, dtype=torch.int32) + peer).view(tokens, topk)
+    weights = (ids.float() + 1).reciprocal()
+    x = values if sending else values[:0]
+    packet = torch.ops.afd_ascend.a2e(
+        x.npu().view(torch.float8_e4m3fn),
+        (ids if sending else ids[:0]).npu(),
+        (weights if sending else weights[:0]).npu(),
+        tokens,
+        hidden_size,
+        topk,
+        role_size,
+        role_size,
+        rank,
+        group,
+        aiv_num,
+        1,
+        mx.npu().view(torch.float8_e8m0fnu) if sending else None,
+        4,
+    )
+    torch.npu.synchronize()
+    assert len(packet) == 6
+    if not sending:
+        assert packet[0].dtype == torch.float8_e4m3fn and packet[0].is_contiguous()
+        assert packet[5].dtype == torch.float8_e8m0fnu and packet[5].is_contiguous()
+        assert torch.equal(packet[0].view(torch.uint8).cpu(), values)
+        assert torch.equal(packet[5].view(torch.uint8).cpu(), mx)
+        torch.testing.assert_close(packet[1].cpu(), ids, rtol=0, atol=0)
+        torch.testing.assert_close(packet[2].cpu(), weights, rtol=0, atol=0)
+    dist.barrier()
+
+
 def run_once(local_rank_id, ep_world_size):
     """Single run test function (1A1F by default; scale via env)."""
     devices = [
@@ -273,6 +316,11 @@ def run_once(local_rank_id, ep_world_size):
         print(f"  A2E atten_batch_size shape: {atten_batch_size.shape}")
         print(f"  A2E x_active_mask_out shape: {x_active_mask_out.shape}")
 
+    if attention_rank_size == expert_rank_size:
+        # Exercise the deployed width and a packet with an odd byte count.
+        for width in (4096, 66):
+            check_mxfp8_packet(rank, expert_rank_size, ep_hcomm_info, width)
+            print(f"PASS MXFP8 A2E rank={rank} hidden_size={width}", flush=True)
     dist.destroy_process_group()
 
 

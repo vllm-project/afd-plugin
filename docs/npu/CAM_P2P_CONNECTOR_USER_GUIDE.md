@@ -171,10 +171,9 @@ Construction rejects the mode unless all of the following hold on every rank:
   the group before any group beyond the AFD one is built. Once that handshake
   has passed, the FFN role also checks the mode each control payload declares
   against its own;
-- the device is an Ascend A5 and the installed operator was built with the E4M3 /
-  E5M2 / E8M0 dtypes. The operator registers the same fourteen-argument schema on
-  every build and rejects mode 4 only at runtime, so the connector checks the
-  device family itself while the schema probe covers the arguments;
+- the device is an Ascend A5. Rebuild the A5 PyTorch extension on both
+  roles from the same revision. Older twelve-argument extensions and 910C
+  builds cannot carry the MX scale;
 - the common `afd.compute_gate_on_attention` is `true`, because the FFN side
   consumes the routing and never runs the gate itself;
 - Attention and FFN have the same rank count, each side between 1 and 32;
@@ -194,6 +193,12 @@ Construction rejects the mode unless all of the following hold on every rank:
 - the installed `a2e` operator takes `x_scale` and `quant_mode` and returns the
   received scale. The check inspects the operator schema, and an unreadable
   schema is treated as unsupported.
+
+The bundled A5 binding concatenates the raw E4M3 and E8M0 bytes once on
+Attention. FFN views the received buffer as two contiguous tensors. Both
+roles use the [same packet layout](../design/module/execution_platforms.md#ascend-native-operators-and-packaging).
+A separately built operator with the same argument names can use a different
+layout. Mixing these builds across roles is unsupported.
 
 The handshake runs for every mode, including `quant_mode=0`. Two A/F roles on
 different versions cannot agree on it: the older side never joins the collective,

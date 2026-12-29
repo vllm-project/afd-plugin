@@ -40,10 +40,8 @@ A2E_MX_RETURN_VALUES: Final[int] = 6
 def _require_a5_device() -> None:
     """Refuse the MXFP8 transport on a device whose operator lacks the path.
 
-    The operator compiles its MXFP8 kernel for A5 only (``AFD_TARGET_A5`` in its
-    binding) while registering the same fourteen-argument schema on every build,
-    so the schema probe alone would accept a non-A5 device and the failure would
-    surface at the first transfer instead of at construction.
+    The bundled extension exposes the scale and mode only on A5. A schema
+    from a separately installed operator does not establish device support.
     """
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 

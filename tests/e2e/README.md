@@ -411,8 +411,8 @@ on A3). Device order is role-defining (Attention dies first, then FFN).
   950DT run, but the smoke criteria remain unchanged. A3 `8a8f` answer
   correctness is unverified.
 - **MXFP8 acceptance (`mxfp8-4a4f`)**: enables answer checking; requires an A5
-  host, FP8-activation checkpoint, and an `a2e` operator built with `x_scale`
-  and `quant_mode`.
+  host, FP8-activation checkpoint, and matching [MXFP8 A2E builds](../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#mxfp8-transport-quant_mode4).
+  Run [the two-card packet check](../npu/README.md) before the 4A4F case.
 
 ```bash
 export AFD_E2E_BACKEND=npu

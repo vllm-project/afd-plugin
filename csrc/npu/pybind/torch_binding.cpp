@@ -14,6 +14,10 @@
 #include "a2e/op_api/aclnn_a2e.h"
 #include "e2a/op_api/aclnn_e2a.h"
 
+#ifdef AFD_TARGET_A5
+#include "a2e_mxfp8.h"
+#endif
+
 namespace afd_plugin {
 
 std::vector<at::Tensor> a2e(
@@ -136,8 +140,16 @@ TORCH_LIBRARY(afd_ascend, ops) {
   ops.def("a2e(Tensor x, Tensor? expert_ids=None, Tensor? scales=None, "
           "int batch_size=0, int hidden_size=0, int topk=0, "
           "int expert_rank_size=0, int attention_rank_size=0, int rank=0, "
-          "str group_ep='', int aiv_num=0, int compute_gate=0) -> Tensor[]");
+          "str group_ep='', int aiv_num=0, int compute_gate=0"
+#ifdef AFD_TARGET_A5
+          ", Tensor? x_scale=None, int quant_mode=0"
+#endif
+          ") -> Tensor[]");
+#ifdef AFD_TARGET_A5
+  ops.impl("a2e", torch::kPrivateUse1, &afd_plugin::a2e_with_mxfp8<afd_plugin::a2e>);
+#else
   ops.impl("a2e", torch::kPrivateUse1, &afd_plugin::a2e);
+#endif
 
   ops.def("e2a(Tensor expand_x, Tensor atten_batch_size, "
           "int batch_size=0, int hidden_size=0, int topk=0, "

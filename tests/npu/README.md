@@ -21,7 +21,7 @@ device, a multi-rank launch, or only a host Python environment.
 | `test_afd_async_ops.py` | 910C or 950 extension, no device | 910C compact CAM dispatcher and Meta contracts, and absence of those registrations on 950 |
 | `test_gmm_layered.py`, `test_gmm_swiglu_quant_v2_layered.py` | 910C extension; device cases opt-in | Layered dispatcher contracts and runtime smoke checks |
 | `test_a2e_e2a_ops.py` | Ascend extension; runtime needs 2 ranks | A2E/E2A Meta contracts and opt-in HCCL execution |
-| `a2e_e2a_a5.py` | A5, 2 devices | Standalone 1A1F hardware sample |
+| `a2e_e2a_a5.py` | A5, 2 devices | BF16 round trip and paired A5 MXFP8 transfer with byte-exact activation and scale checks plus routing IDs and weights |
 | `test_async_cam_connector.py` | pytest, 1 device, vLLM-Ascend | Fused expert selection and routing weights |
 | `test_gmm_swiglu_quant_v2_layered_precision.py` | pytest, 1 device | Layered W13 numerics, both quantization scenarios |
 | `test_gmm_layered_device_group_list.py` | pytest, 1 device | Layered W2 with a device-produced group list |

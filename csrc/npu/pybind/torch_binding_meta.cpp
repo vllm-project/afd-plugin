@@ -5,6 +5,10 @@
 #include <torch/library.h>
 #include <torch/version.h>
 
+#ifdef AFD_TARGET_A5
+#include "a2e_mxfp8.h"
+#endif
+
 namespace afd_plugin::meta {
 
 std::vector<at::Tensor> a2e_meta(
@@ -94,6 +98,10 @@ at::Tensor e2a_meta(const at::Tensor &expand_x,
 }  // namespace afd_plugin::meta
 
 TORCH_LIBRARY_IMPL(afd_ascend, Meta, ops) {
+#ifdef AFD_TARGET_A5
+  ops.impl("a2e", &afd_plugin::a2e_with_mxfp8<afd_plugin::meta::a2e_meta>);
+#else
   ops.impl("a2e", &afd_plugin::meta::a2e_meta);
+#endif
   ops.impl("e2a", &afd_plugin::meta::e2a_meta);
 }

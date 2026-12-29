@@ -74,7 +74,9 @@ Each guide owns its extra fields, topology rules and launch examples:
 For native DBO or explicit ubatching, AFD selects
 `dispatch-combine-overlap` and rejects other schedules. On 950DT the tested
 V4-Flash deployments use an FP8 indexer cache. This is independent of
-CAMP2P transport quantization.
+CAMP2P transport quantization. To enable `connector_extra_config.quant_mode=4`,
+follow the [A5 MXFP8 requirements](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#mxfp8-transport-quant_mode4)
+on both roles.
 
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.

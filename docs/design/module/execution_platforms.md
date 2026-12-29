@@ -361,6 +361,14 @@ variables, or the default toolkit path identifies an Ascend environment.
 `AFD_SKIP_ACLNN_BUILD=1` skips the preceding ACLNN vendor build when the
 artifacts already exist.
 
+On A5, `csrc/npu/pybind/a2e_mxfp8.h` extends the Torch A2E operator
+with optional scale and mode arguments. Mode 4 carries the E4M3 activation
+bytes followed by the E8M0 scale bytes in one MTE copy region. If their
+combined width per token is odd, the binding appends one padding byte per
+token at the end of the buffer. The 16-bit storage view preserves every bit.
+The routing tensors, ACLNN signature and CANN kernel are unchanged. Mode 0
+retains its five outputs. Mode 4 returns the scale as its sixth output.
+
 The build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
 CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:
 `ensure_cam_p2p_ops_available()` updates the vendor/library environment, imports
