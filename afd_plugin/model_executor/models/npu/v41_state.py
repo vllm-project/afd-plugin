@@ -114,7 +114,13 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
                 inner,
                 default_rows=self._input_rows,
             )
-            inner.additional_kwargs["afd_valid_rows"] = self.num_actual_tokens
+            # FULL graph replay skips prepare(), so num_actual_tokens can still
+            # hold the previous eager step. The prepared outer context owns
+            # this step's real extent; use the old field only for legacy eager
+            # callers that do not publish it.
+            inner.additional_kwargs["afd_valid_rows"] = outer.additional_kwargs.get(
+                "afd_valid_rows", self.num_actual_tokens
+            )
             inner.additional_kwargs["afd_metadata"] = outer.additional_kwargs[
                 "afd_metadata"
             ]

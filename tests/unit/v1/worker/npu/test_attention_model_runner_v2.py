@@ -12,10 +12,12 @@ pytest.importorskip("vllm")
 pytest.importorskip("vllm_ascend")
 
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination  # noqa: E402
+from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
 from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (  # noqa: E402
     AFDNPUAttentionModelRunnerV2,
     NPUModelRunnerV2,
+    _use_afd_fullgraph_replay_hook,
 )
 from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
@@ -103,3 +105,74 @@ def test_draft_uses_own_batch_and_restores_target_transaction(
         following_target.additional_kwargs["afd_metadata"].transaction_id
         == target_metadata.transaction_id
     )
+
+
+@pytest.mark.parametrize(
+    "unpadded_tokens,expected",
+    [([4, 1], [4, 1]), ([3, 0], [3, 0])],
+)
+def test_fullgraph_replay_publishes_unpadded_cam_valid_tokens(
+    unpadded_tokens, expected
+):
+    published = []
+    replay_calls = []
+
+    class GraphManager:
+        def run_fullgraph(self, _desc):
+            raise AssertionError("multi-ubatch replay must use the ubatch runner")
+
+    class Session:
+        def set_graph_valid_tokens_per_stage(self, counts):
+            published.append(list(counts))
+
+    class UBatchRunner:
+        def run_fullgraph(self, _manager, desc):
+            replay_calls.append(desc)
+            return "replayed"
+
+    runner = object.__new__(AFDNPUAttentionModelRunnerV2)
+    runner.cudagraph_manager = GraphManager()
+    runner.ubatch_runner = UBatchRunner()
+    runner.ubatch_runner._prepared_state = SimpleNamespace(
+        slices=[
+            UBatchSlice(slice(0, 2), slice(0, 4)),
+            UBatchSlice(slice(1, 3), slice(4, 8)),
+        ]
+    )
+    runner._afd_pending_metadata = SimpleNamespace(
+        tokens_unpadded_lens=unpadded_tokens
+    )
+    runner.connector = SimpleNamespace(_session=Session())
+    desc = SimpleNamespace(num_ubatches=2, num_tokens=8)
+
+    with _use_afd_fullgraph_replay_hook(runner, sum(unpadded_tokens)):
+        assert runner.cudagraph_manager.run_fullgraph(desc) == "replayed"
+
+    assert published == [expected]
+    assert replay_calls == [desc]
+
+
+def test_fullgraph_replay_rejects_missing_unpadded_cam_extent():
+    class GraphManager:
+        def run_fullgraph(self, _desc):
+            raise AssertionError("missing metadata must fail before replay")
+
+    class Session:
+        def set_graph_valid_tokens_per_stage(self, _counts):
+            raise AssertionError("missing metadata must not reuse padded slices")
+
+    runner = object.__new__(AFDNPUAttentionModelRunnerV2)
+    runner.cudagraph_manager = GraphManager()
+    runner.ubatch_runner = SimpleNamespace(
+        _prepared_state=SimpleNamespace(slices=[object(), object()])
+    )
+    runner._afd_pending_metadata = None
+    runner.connector = SimpleNamespace(_session=Session())
+
+    with (
+        _use_afd_fullgraph_replay_hook(runner, 5),
+        pytest.raises(RuntimeError, match="one unpadded token count"),
+    ):
+        runner.cudagraph_manager.run_fullgraph(
+            SimpleNamespace(num_ubatches=2, num_tokens=8)
+        )

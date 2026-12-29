@@ -9,6 +9,7 @@ from copy import copy
 from functools import partial
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -31,7 +32,10 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH, UpdatableGraph
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, build_attn_state
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.input_batch import (
+    AscendInputBatch,
+    effective_prefill_mask,
+)
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
@@ -241,6 +245,13 @@ class NPUUBatchRunner(UBatchRunner):
             )
 
             extra = V41StageMetadata(input_batch.positions[:num_input_tokens])
+        # Reuse vLLM's prompt-tail decode admission rule. Padded request slots
+        # are decode-shaped (False), just as AscendModelState.prepare_attn
+        # already builds them in the non-ubatch path.
+        is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
+        is_prefilling_np[: input_batch.num_reqs] = effective_prefill_mask(
+            input_batch, input_batch.num_reqs
+        )
         metadata = build_attn_metadata(
             model_specific_attn_metadata=extra,
             attn_groups=self.stage_attn_groups[ubatch_idx],
@@ -273,7 +284,7 @@ class NPUUBatchRunner(UBatchRunner):
                     kv_cache_config,
                 )
             ),
-            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
+            is_prefilling=torch.from_numpy(is_prefilling_np),
             for_cudagraph_capture=for_capture,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
         )

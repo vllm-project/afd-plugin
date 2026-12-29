@@ -204,6 +204,7 @@ class _DSAGroup:
                 block_table=table[: values["num_reqs"]],
                 cos=cos,
                 sin=sin,
+                is_prefilling=values["is_prefilling"],
             )
         )
 
@@ -284,7 +285,14 @@ def runtime(monkeypatch):
         UBatchRunner=_NativeUBatchRunner,
         UBatchState=object,
     )
-    stub("vllm_ascend.worker.v2.input_batch", AscendInputBatch=object)
+    stub(
+        "vllm_ascend.worker.v2.input_batch",
+        AscendInputBatch=object,
+        effective_prefill_mask=lambda batch, num_reqs: (
+            batch.is_prefilling_np[:num_reqs]
+            & ~batch.prefill_runs_as_decode_np[:num_reqs]
+        ),
+    )
     stub(
         "vllm_ascend.worker.v2.attn_utils",
         build_attn_metadata=_build_metadata,
@@ -412,7 +420,14 @@ def test_parked_children_see_the_parent_capture_graph(
             active_graph.reset(token)
 
 
-def _batch(actual, padded, *, offset=0):
+def _batch(
+    actual,
+    padded,
+    *,
+    offset=0,
+    is_prefilling=(False, False),
+    prefill_runs_as_decode=(False, False),
+):
     return SimpleNamespace(
         num_reqs=1 if actual else 0,
         num_reqs_after_padding=min(2, padded),
@@ -426,7 +441,8 @@ def _batch(actual, padded, *, offset=0):
         seq_lens_cpu_upper_bound=torch.tensor([actual, 0]),
         positions=torch.arange(padded) + offset,
         attn_state="decode",
-        is_prefilling_np=np.array([False, False]),
+        is_prefilling_np=np.array(is_prefilling),
+        prefill_runs_as_decode_np=np.array(prefill_runs_as_decode),
     )
 
 
@@ -482,6 +498,29 @@ def test_eager_metadata_keeps_actual_rows(runner, actual, padded, rows):
     torch.testing.assert_close(
         metadata.cos["layer"].flatten(), batch.positions[:actual].float()
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_prefill", "runs_as_decode", "expected"),
+    [
+        ((True, True), (True, False), (False, False)),
+        ((True, True), (False, False), (True, False)),
+    ],
+)
+def test_full_metadata_effective_prefill_mask_covers_padded_slots(
+    runner, raw_prefill, runs_as_decode, expected
+):
+    runner.stage_attn_groups[0][0][0] = _DSAGroup(4)
+    batch = _batch(
+        1,
+        2,
+        is_prefilling=raw_prefill,
+        prefill_runs_as_decode=runs_as_decode,
+    )
+
+    metadata = _prepare(runner, batch, _GraphMode.FULL)
+
+    assert metadata.is_prefilling.tolist() == list(expected)
 
 
 def test_full_stage_storage_stays_isolated_and_replay_updates_captured_views(runner):

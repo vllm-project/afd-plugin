@@ -172,30 +172,50 @@ def _use_afd_fullgraph_replay_hook(
             set_valid_per_window = getattr(
                 session, "set_graph_valid_tokens_per_window", None
             )
-            # Publish each prepared microbatch's real token count before
-            # replay. The ubatch runner stores its prepared slices in
-            # ``_prepared_state``; fall back to ``slices`` for older or
-            # mock runners. If neither is available, leave the captured
-            # per-window scalars untouched rather than guessing.
+            # Native slices include DP/graph padding. Their lengths are
+            # execution capacities, not valid payload rows. The prepare seam
+            # records the real per-stage extent before replay.
+            pending_metadata = runner._afd_pending_metadata
+            valid_tokens = getattr(
+                pending_metadata, "tokens_unpadded_lens", None
+            )
+            if valid_tokens is None or len(valid_tokens) != desc.num_ubatches:
+                raise RuntimeError(
+                    "AFD FULL graph replay requires one unpadded token count "
+                    "per microbatch"
+                )
+            counts = [int(count) for count in valid_tokens]
             prepared = getattr(runner.ubatch_runner, "_prepared_state", None)
             slices = getattr(prepared, "slices", None)
             if slices is None:
                 slices = getattr(runner.ubatch_runner, "slices", None)
-            if slices is not None and slices:
-                counts = [
+            if slices is not None:
+                if len(slices) != desc.num_ubatches:
+                    raise RuntimeError(
+                        "AFD FULL graph replay microbatch/metadata count mismatch"
+                    )
+                capacities = [
                     int(slice_.token_slice.stop - slice_.token_slice.start)
                     for slice_ in slices
                 ]
-                set_valid_per_stage = getattr(
-                    session, "set_graph_valid_tokens_per_stage", None
-                )
-                if callable(set_valid_per_stage):
-                    set_valid_per_stage(counts)
-                elif callable(set_valid):
-                    for stage_idx, count in enumerate(counts):
-                        set_valid(count, stage_idx)
-                elif callable(set_valid_per_window):
-                    set_valid_per_window(counts)
+                if any(
+                    count < 0 or count > capacity
+                    for count, capacity in zip(counts, capacities, strict=True)
+                ):
+                    raise RuntimeError(
+                        "AFD FULL graph replay valid token count exceeds its "
+                        "captured microbatch capacity"
+                    )
+            set_valid_per_stage = getattr(
+                session, "set_graph_valid_tokens_per_stage", None
+            )
+            if callable(set_valid_per_stage):
+                set_valid_per_stage(counts)
+            elif callable(set_valid):
+                for stage_idx, count in enumerate(counts):
+                    set_valid(count, stage_idx)
+            elif callable(set_valid_per_window):
+                set_valid_per_window(counts)
             return runner.ubatch_runner.run_fullgraph(self, desc)
         previous_is_graph_replaying = getattr(
             runner,
