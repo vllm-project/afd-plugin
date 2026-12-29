@@ -22,14 +22,29 @@
       "commit": "f08b6e10242508fdbe7ece34c8176930287c9a95"
     },
     {
-      "file": "0005-vllm-76945.patch",
+      "file": "0005-vllm-76631.patch",
+      "pull_request": "https://github.com/vllm-project/vllm/pull/76631",
+      "commit": "29b2c5d3c330da04f1cc315b6fac4770cbee2089"
+    },
+    {
+      "file": "0006-vllm-76945.patch",
       "pull_request": "https://github.com/vllm-project/vllm/pull/76945",
       "commit": "06d5e66d4671a8bfe95ee7728cfe5bfd85f90a12"
     },
     {
-      "file": "0006-vllm-76948.patch",
+      "file": "0007-vllm-76066.patch",
+      "pull_request": "https://github.com/vllm-project/vllm/pull/76066",
+      "commit": "5e2296e447b9d076b231f87bc788b67ca693d271"
+    },
+    {
+      "file": "0008-vllm-76948.patch",
       "pull_request": "https://github.com/vllm-project/vllm/pull/76948",
       "commit": "a660e3be75cf5678ab31781bc33a6c146d022678"
+    },
+    {
+      "file": "0009-vllm-76861.patch",
+      "pull_request": "https://github.com/vllm-project/vllm/pull/76861",
+      "commit": "d813496fe55e072f648d8b02824c309218b2e56c"
     }
   ],
   "files": {
@@ -61,6 +76,10 @@
       "before": "702a12b8e2e99c3c7e9058e57295ec2201a5d42812fa460dfbb7d592cdb19300",
       "after": "21861f9cf8434ac0faafdc0f3b985252ab07710650941b70a82ba9f4c9313e88"
     },
+    "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B200,dtype=w4a8.json": {
+      "before": null,
+      "after": "3d9b32e90c317290351817d1708716dc5d11fad54d4c88d5fce22f2f8e9acc06"
+    },
     "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json": {
       "before": null,
       "after": "9acac35f6aedbc10e81d4ddee494e0cb3b8bb401b4f7a7d61b45e2a096728417"
@@ -79,7 +98,7 @@
     },
     "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md": {
       "before": null,
-      "after": "4c39a726e696db0740334da61760af484a68d7314d55127cfbcba056565a425f"
+      "after": "e0ce396ea31be1e620506f6f9ddc671313dfa61b82b9990e88c7b633626927ff"
     },
     "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py": {
       "before": null,
@@ -135,19 +154,19 @@
     },
     "vllm/models/mistral/mistral5/nvidia/_all_reduce_wide_residual_cutedsl.py": {
       "before": null,
-      "after": "645d6eb58b70686e8ce974e11c0ae10a8d3323c5ec28ffa93243f640750621c8"
+      "after": "2c75e78dc5307efccc470ee629f44ab13c1df66fa98dba12a1142cbefe1ad03e"
     },
     "vllm/models/mistral/mistral5/nvidia/all_reduce_wide_residual.py": {
       "before": null,
-      "after": "ad493b73fed55e641d81c6c497e8b391cf35ad60de7a5228cff89417ca5f3d81"
+      "after": "cbe372517442044225be5df9f8fcc7d0a4f0d387144e76c35408045db300351f"
     },
     "vllm/models/mistral/mistral5/nvidia/gdp.py": {
       "before": null,
-      "after": "cef36c6200da492f8518715db6d1ad4d52cb73a47423656b09d9804e85f1d4d2"
+      "after": "b501733163b12ae247f105c8e604507f7e9f73925f1aebade9fbc4278858ac07"
     },
     "vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py": {
       "before": null,
-      "after": "78024d5c51f67dd7d0d6fc55c8327acd6c17708348256b68a086051795220da2"
+      "after": "1463d606305d41d942b104acb60a275ada1831ea0fd94d9a48e7233aedcd550a"
     },
     "vllm/models/mistral/mistral5/nvidia/gdp_log_decay.py": {
       "before": null,
@@ -159,15 +178,15 @@
     },
     "vllm/models/mistral/mistral5/nvidia/mlp.py": {
       "before": null,
-      "after": "703a36ffd5e4cc8aaa84e8560dd2edcd937f7e3b784a05bedd998495042bda86"
+      "after": "7ae29787e7b48c565bff1ba07487d62b7b33096b6799e71712829e2f09c03834"
     },
     "vllm/models/mistral/mistral5/nvidia/model.py": {
       "before": null,
-      "after": "c456c5e858ddd4baac435ffd8560e3ee8fea11ede2494de7fc876cd01a5f74db"
+      "after": "b34f0b7eff260ca1330ff87aa2f607e0c88836ca82c251cea9c6ab62d52586de"
     },
     "vllm/models/mistral/mistral5/nvidia/moe.py": {
       "before": null,
-      "after": "d26a6a944e2b3c385aa3ab80837ff1ba582c10cbcae156a6eb09caf9601d5072"
+      "after": "1765855bc757a6f501a3e4660f6d1acfd792fe3cb346388847e871704a50c1f6"
     },
     "vllm/models/mistral/mistral5/nvidia/mtp.py": {
       "before": null,
@@ -175,7 +194,7 @@
     },
     "vllm/models/mistral/mistral5/nvidia/sp_residual.py": {
       "before": null,
-      "after": "0512d524698c316415b1657781ebbe8613cb3ccd1f43fb9ff32c0c620cbca78e"
+      "after": "a9bade5db5a73fdad6214897ebf51731a7ef859dff1051f31674d922b0b34863"
     },
     "vllm/models/mistral/mistral5/nvidia/sparse_mqa.py": {
       "before": null,
@@ -191,7 +210,7 @@
     },
     "vllm/models/mistral/mistral5/nvidia/wide_residual.py": {
       "before": null,
-      "after": "b9893a934ab8f785ce589f791b9837a440ee8e1dec13e0f0f9c3ebe2cd42712c"
+      "after": "ead33db5d00896ddd900d8fd0c3c8a0e63a25dda24aa15f68974e1dbfa1017ba"
     },
     "vllm/models/mistral/mistral5/quant_config.py": {
       "before": null,

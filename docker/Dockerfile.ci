@@ -22,7 +22,7 @@ RUN ln -sf /usr/bin/python3 /usr/bin/python
 RUN mkdir -p afd_plugin && touch afd_plugin/__init__.py
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git jq && \
+    apt-get install -y --no-install-recommends git jq patch && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -55,12 +55,6 @@ RUN python -c "import torch; from importlib.metadata import version; \
     import afdep.deepep; print('afdep-comm:', version('afdep-comm')); \
     from importlib.util import find_spec; \
     assert find_spec('vllm.third_party.deep_gemm'), 'DeepEP M2N needs the DeepGEMM bundled in vLLM'"
-
-# Add the vLLM backports to the image's vLLM. Only these files are copied, so
-# other source changes keep the deps layers cached.
-COPY afd_plugin/compat/vllm_backport.py afd_plugin/compat/
-COPY afd_plugin/compat/backports afd_plugin/compat/backports
-RUN python -m afd_plugin.compat.vllm_backport apply mistral5
 
 # Final stage: overlay workspace sources onto the cached deps image.
 FROM deps

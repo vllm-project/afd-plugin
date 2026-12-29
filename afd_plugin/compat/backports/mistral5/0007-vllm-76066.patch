@@ -1,0 +1,722 @@
+diff --git a/vllm/models/mistral/mistral5/nvidia/gdp.py b/vllm/models/mistral/mistral5/nvidia/gdp.py
+index 26a61c066e4038223eab481013562f78f65eb010..021ca9383f6a7f06b8bddb79e71a77770d5e41ef 100644
+--- a/vllm/models/mistral/mistral5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral5/nvidia/gdp.py
+@@ -521,6 +521,41 @@ def cake_window_slots(
+     return snapshot_slots, snapshot_slots.gather(1, last_accepted)[:, 0]
+ 
+ 
++_GroupWindowSlots = tuple[
++    torch.Tensor, torch.Tensor, int, tuple[torch.Tensor, torch.Tensor]
++]
++_WINDOW_SLOTS: tuple[object, list[_GroupWindowSlots]] | None = None
++
++
++def group_window_slots(
++    metadata: GDNAttentionMetadata,
++    state_indices: torch.Tensor,
++    num_accepted_tokens: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Build `cake_window_slots` once per KV-cache group per forward."""
++    global _WINDOW_SLOTS
++    context = get_forward_context()
++    if _WINDOW_SLOTS is None or _WINDOW_SLOTS[0] is not context:
++        _WINDOW_SLOTS = (context, [])
++    group_indices = metadata.spec_state_indices_tensor
++    accepted = metadata.num_accepted_tokens
++    assert group_indices is not None and accepted is not None, (
++        f"Speculative windows need slots and accepted counts, got {group_indices=} "
++        f"{accepted=}"
++    )
++    num_windows = state_indices.shape[0]
++    for key_indices, key_accepted, key_windows, slots in _WINDOW_SLOTS[1]:
++        if (
++            key_indices is group_indices
++            and key_accepted is accepted
++            and key_windows == num_windows
++        ):
++            return slots
++    slots = cake_window_slots(state_indices, num_accepted_tokens)
++    _WINDOW_SLOTS[1].append((group_indices, accepted, num_windows, slots))
++    return slots
++
++
+ def gated_delta_net_decode_fp32_state(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -534,6 +569,7 @@ def gated_delta_net_decode_fp32_state(
+     state_indices: torch.Tensor,
+     num_accepted_tokens: torch.Tensor | None,
+     output: torch.Tensor,
++    window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> None:
+     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
+     Gated DeltaProduct kernel, which applies each token's updates without
+@@ -555,6 +591,8 @@ def gated_delta_net_decode_fp32_state(
+             negative slots are skipped.
+         num_accepted_tokens: [sequences] accepted token counts per window, or None.
+         output: [tokens, heads, value_dim], written in place.
++        window_slots: optional precomputed (snapshot_slots, read_slots) from
++            `group_window_slots`, skipping the per-call `cake_window_slots`.
+ 
+     """
+     num_tokens, num_heads, key_dim = q.shape
+@@ -566,6 +604,8 @@ def gated_delta_net_decode_fp32_state(
+     if width == 1:
+         # Decodes update their slot in place, without snapshots.
+         read_slots, snapshot_slots = state_indices[:, 0], None
++    elif window_slots is not None:
++        snapshot_slots, read_slots = window_slots
+     else:
+         assert num_accepted_tokens is not None, "Windows need their accepted counts"
+         snapshot_slots, read_slots = cake_window_slots(
+@@ -1123,6 +1163,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         assert isinstance(weight, torch.Tensor), (
+             f"Expected an unquantized decay/beta weight, got {type(weight)}"
+         )
++        kv_out = window_slots = None
++        if (
++            num_accepted is not None
++            and state_indices.shape[1] in self.cake_windows
++            and num_tokens == state_indices.numel()
++        ):
++            k_out = mixed_qkv.new_empty(
++                num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
++            )
++            v_out = mixed_qkv.new_empty(
++                num_tokens, self.num_householder, self.local_v_heads, self.head_v_dim
++            )
++            kv_out = (k_out, v_out)
++            window_slots = group_window_slots(metadata, state_indices, num_accepted)
+         decay, beta_logits = gdn_decode_prep(
+             mixed_qkv,
+             conv_state,
+@@ -1135,6 +1189,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             NULL_BLOCK_ID,
+             query_start_loc=conv_qsl,
+             num_accepted_tokens=num_accepted,
++            kv_out=kv_out,
+         )
+         self._decode(
+             mixed_qkv,
+@@ -1144,6 +1199,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             query_start_loc,
+             num_accepted,
+             output[:num_tokens],
++            kv_out,
++            window_slots,
+         )
+ 
+     def _forward_core(
+@@ -1286,13 +1343,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         query_start_loc: torch.Tensor,
+         num_accepted_tokens: torch.Tensor | None,
+         output: torch.Tensor,
++        kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
++        window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+     ) -> None:
+         """The delta rule over convolved windows of tokens, in Cake when it runs
+         their width and every window is full. Ragged windows, where a proposer
+         drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
+         Updates their slots and writes their outputs in place. `beta_logits` are
+-        [tokens, heads, householder]."""
++        [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
++        update-major k and v instead of `mixed_qkv`; `window_slots` are the
++        windows' `cake_window_slots`."""
+         q, k, v = self._split_qkv(mixed_qkv)
++        if kv_out is not None:
++            k, v = kv_out[0].transpose(1, 2), kv_out[1].transpose(1, 2)
+         ssm_state = self.kv_cache[1]
+         if (
+             state_indices.shape[1] in self.cake_windows
+@@ -1311,6 +1374,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+                 state_indices,
+                 num_accepted_tokens,
+                 output,
++                window_slots,
+             )
+             return
+         g, beta = self._gates(decay, beta_logits)
+diff --git a/vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py b/vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py
+index 1d35e80e75999d417cec9b42823b47eb66a1b882..1b84ab86f98ef2ef2fad1f5ff7519423d0748a2c 100644
+--- a/vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py
++++ b/vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py
+@@ -44,10 +44,20 @@ def _conv(
+     null_block_id: tl.tensor,
+     seq: tl.tensor,
+     block: tl.tensor,
++    k_out_ptr: tl.tensor,
++    v_out_ptr: tl.tensor,
++    num_seqs: tl.tensor,
++    num_tokens: tl.tensor,
+     DIM: tl.constexpr,
+     BLOCK_C: tl.constexpr,
+     IS_SPEC: tl.constexpr,
+     LAUNCH_PDL: tl.constexpr,
++    SPLIT_KV: tl.constexpr,
++    K_HEADS: tl.constexpr,
++    K_HEAD_DIM: tl.constexpr,
++    V_HEADS: tl.constexpr,
++    V_HEAD_DIM: tl.constexpr,
++    UPDATES: tl.constexpr,
+ ) -> None:
+     c = block * BLOCK_C + tl.arange(0, BLOCK_C)
+     m = c < DIM
+@@ -89,8 +99,119 @@ def _conv(
+             acc += s2 * w2
+             acc += xv * w3
+             acc = acc / (1 + tl.exp(-acc))
+-            tl.store(xp, acc, m)
++            if SPLIT_KV:
++                _store_split_qkv(
++                    x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start + t, c, m,
++                    acc, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
++                )  # fmt: skip
++            else:
++                tl.store(xp, acc, m)
+             s0, s1, s2 = s1, s2, xv.to(s0.dtype)
++    elif SPLIT_KV:
++        # The tokens of windows without state keep their raw k and v, as in place.
++        _copy_split_kv(
++            x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start, q_start + seqlen, c,
++            m, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
++        )  # fmt: skip
++    # Nested: a constexpr gate around a runtime test.
++    if SPLIT_KV:  # noqa: SIM102
++        # So do the CUDA-graph padding tokens after the last window's.
++        if seq == num_seqs - 1:
++            _copy_split_kv(
++                x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start + seqlen,
++                num_tokens, c, m, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
++            )  # fmt: skip
++
++
++@triton.jit
++def _store_split_qkv(
++    x_ptr: tl.tensor,
++    stride_x_tok: tl.tensor,
++    k_out_ptr: tl.tensor,
++    v_out_ptr: tl.tensor,
++    tok: tl.tensor,
++    c: tl.tensor,
++    m: tl.tensor,
++    val: tl.tensor,
++    K_HEADS: tl.constexpr,
++    K_HEAD_DIM: tl.constexpr,
++    V_HEADS: tl.constexpr,
++    V_HEAD_DIM: tl.constexpr,
++    UPDATES: tl.constexpr,
++) -> None:
++    """Store a token's q channels in place and its head-major [heads, updates,
++    dim] k and v channels update-major into the dense [tokens, updates, heads,
++    dim] `k_out` and `v_out`, which Cake flattens without a copy."""
++    q_dim: tl.constexpr = K_HEADS * K_HEAD_DIM
++    k_dim: tl.constexpr = q_dim * UPDATES
++    v_dim: tl.constexpr = V_HEADS * UPDATES * V_HEAD_DIM
++    is_k = (c >= q_dim) & (c < q_dim + k_dim)
++    is_v = c >= q_dim + k_dim
++    kc = tl.where(is_k, c - q_dim, 0)
++    vc = tl.where(is_v, c - q_dim - k_dim, 0)
++    k_off = (
++        ((kc // K_HEAD_DIM) % UPDATES) * (K_HEADS * K_HEAD_DIM)
++        + (kc // (UPDATES * K_HEAD_DIM)) * K_HEAD_DIM
++        + kc % K_HEAD_DIM
++    )
++    v_off = (
++        ((vc // V_HEAD_DIM) % UPDATES) * (V_HEADS * V_HEAD_DIM)
++        + (vc // (UPDATES * V_HEAD_DIM)) * V_HEAD_DIM
++        + vc % V_HEAD_DIM
++    )
++    tl.store(x_ptr + tok * stride_x_tok + c, val, m & (c < q_dim))
++    tl.store(k_out_ptr + tok * k_dim + k_off, val, m & is_k)
++    tl.store(v_out_ptr + tok * v_dim + v_off, val, m & is_v)
++
++
++@triton.jit
++def _copy_split_kv(
++    x_ptr: tl.tensor,
++    stride_x_tok: tl.tensor,
++    k_out_ptr: tl.tensor,
++    v_out_ptr: tl.tensor,
++    start: tl.tensor,
++    end: tl.tensor,
++    c: tl.tensor,
++    m: tl.tensor,
++    K_HEADS: tl.constexpr,
++    K_HEAD_DIM: tl.constexpr,
++    V_HEADS: tl.constexpr,
++    V_HEAD_DIM: tl.constexpr,
++    UPDATES: tl.constexpr,
++) -> None:
++    """`_store_split_qkv` of tokens [start, end) unconvolved."""
++    for tok in tl.range(start, end):
++        xv = tl.load(x_ptr + tok * stride_x_tok + c, m, 0.0)
++        _store_split_qkv(
++            x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, tok, c, m, xv, K_HEADS,
++            K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
++        )  # fmt: skip
++
++
++@triton.jit
++def _out_offsets(
++    tokens: tl.tensor,
++    rows: tl.tensor,
++    num_tokens: tl.tensor,
++    HEADS: tl.constexpr,
++    UPDATES: tl.constexpr,
++    SPLIT_KV: tl.constexpr,
++) -> tl.tensor:
++    """Offsets of `rows` of `tokens` in the decay/beta output."""
++    if SPLIT_KV:
++        # All tokens' decays, then all tokens' update-major betas: a dense
++        # [tokens, updates, heads] that Cake flattens without a copy.
++        j = rows - HEADS
++        return tl.where(
++            rows < HEADS,
++            tokens * HEADS + rows,
++            num_tokens * HEADS
++            + tokens * (HEADS * UPDATES)
++            + (j % UPDATES) * HEADS
++            + j // UPDATES,
++        )
++    return tokens * (HEADS * (1 + UPDATES)) + _out_columns(rows, HEADS, UPDATES)
+ 
+ 
+ @triton.jit
+@@ -102,7 +223,7 @@ def _out_columns(
+     return tl.where(rows < HEADS, rows, HEADS + (j % UPDATES) * HEADS + j // UPDATES)
+ 
+ 
+-@triton.jit(do_not_specialize=("num_proj_programs",))
++@triton.jit(do_not_specialize=("num_seqs", "num_tokens", "num_proj_programs"))
+ def _gdn_decode_prep_gemv_kernel(
+     x_ptr: tl.tensor,
+     stride_x_tok: tl.tensor,
+@@ -120,6 +241,10 @@ def _gdn_decode_prep_gemv_kernel(
+     weight_ptr: tl.tensor,
+     stride_weight: tl.tensor,
+     out_ptr: tl.tensor,
++    k_out_ptr: tl.tensor,
++    v_out_ptr: tl.tensor,
++    num_seqs: tl.tensor,
++    num_tokens: tl.tensor,
+     null_block_id: tl.tensor,
+     num_proj_programs: tl.tensor,
+     DIM: tl.constexpr,
+@@ -128,6 +253,10 @@ def _gdn_decode_prep_gemv_kernel(
+     UPDATES: tl.constexpr,
+     IS_SPEC: tl.constexpr,
+     LAUNCH_PDL: tl.constexpr,
++    SPLIT_KV: tl.constexpr,
++    K_HEADS: tl.constexpr,
++    K_HEAD_DIM: tl.constexpr,
++    V_HEAD_DIM: tl.constexpr,
+     BLOCK_C: tl.constexpr = _GEMV_BLOCK_C,
+     BLOCK_K: tl.constexpr = _GEMV_BLOCK_K,
+ ) -> None:
+@@ -150,10 +279,20 @@ def _gdn_decode_prep_gemv_kernel(
+             null_block_id,
+             (conv_pid // num_conv_blocks).to(tl.int64),
+             conv_pid % num_conv_blocks,
++            k_out_ptr,
++            v_out_ptr,
++            num_seqs,
++            num_tokens,
+             DIM,
+             BLOCK_C,
+             IS_SPEC,
+             LAUNCH_PDL,
++            SPLIT_KV=SPLIT_KV,
++            K_HEADS=K_HEADS,
++            K_HEAD_DIM=K_HEAD_DIM,
++            V_HEADS=HEADS,
++            V_HEAD_DIM=V_HEAD_DIM,
++            UPDATES=UPDATES,
+         )
+         return
+     # `hidden_states` feeds `wqkv_gate`, which waits on the preceding norm via
+@@ -173,12 +312,12 @@ def _gdn_decode_prep_gemv_kernel(
+             h_base + ks, mask, 0.0
+         ).to(tl.float32)
+     tl.store(
+-        out_ptr + b * num_rows + _out_columns(row, HEADS, UPDATES),
++        out_ptr + _out_offsets(b, row, num_tokens, HEADS, UPDATES, SPLIT_KV),
+         tl.sum(acc, axis=0),
+     )
+ 
+ 
+-@triton.jit(do_not_specialize=("batch", "num_gemm_programs"))
++@triton.jit(do_not_specialize=("num_seqs", "batch", "num_gemm_programs"))
+ def _gdn_decode_prep_gemm_kernel(
+     x_ptr: tl.tensor,
+     stride_x_tok: tl.tensor,
+@@ -196,6 +335,9 @@ def _gdn_decode_prep_gemm_kernel(
+     weight_ptr: tl.tensor,
+     stride_weight: tl.tensor,
+     out_ptr: tl.tensor,
++    k_out_ptr: tl.tensor,
++    v_out_ptr: tl.tensor,
++    num_seqs: tl.tensor,
+     partials_ptr: tl.tensor,
+     semaphores_ptr: tl.tensor,
+     batch: tl.tensor,
+@@ -213,6 +355,10 @@ def _gdn_decode_prep_gemm_kernel(
+     EVEN_K: tl.constexpr,
+     IS_SPEC: tl.constexpr,
+     LAUNCH_PDL: tl.constexpr,
++    SPLIT_KV: tl.constexpr,
++    K_HEADS: tl.constexpr,
++    K_HEAD_DIM: tl.constexpr,
++    V_HEAD_DIM: tl.constexpr,
+     BLOCK_K: tl.constexpr = _GEMM_BLOCK_K,
+     NUM_STAGES: tl.constexpr = _GEMM_NUM_STAGES,
+ ) -> None:
+@@ -235,10 +381,20 @@ def _gdn_decode_prep_gemm_kernel(
+             null_block_id,
+             (conv_pid // num_conv_blocks).to(tl.int64),
+             conv_pid % num_conv_blocks,
++            k_out_ptr,
++            v_out_ptr,
++            num_seqs,
++            batch,
+             DIM,
+             BLOCK_C,
+             IS_SPEC,
+             LAUNCH_PDL,
++            SPLIT_KV=SPLIT_KV,
++            K_HEADS=K_HEADS,
++            K_HEAD_DIM=K_HEAD_DIM,
++            V_HEADS=HEADS,
++            V_HEAD_DIM=V_HEAD_DIM,
++            UPDATES=UPDATES,
+         )
+         return
+     num_rows: tl.constexpr = HEADS * (1 + UPDATES)
+@@ -273,10 +429,8 @@ def _gdn_decode_prep_gemm_kernel(
+     if LAUNCH_PDL:
+         tl.extra.cuda.gdc_wait()
+         tl.extra.cuda.gdc_launch_dependents()
+-    out_ptrs = (
+-        out_ptr
+-        + tokens[:, None].to(tl.int64) * num_rows
+-        + _out_columns(rows[None, :], HEADS, UPDATES)
++    out_ptrs = out_ptr + _out_offsets(
++        tokens[:, None].to(tl.int64), rows[None, :], batch, HEADS, UPDATES, SPLIT_KV
+     )
+     out_mask = token_mask[:, None] & row_mask[None, :]
+     if SPLIT_K == 1:
+@@ -305,9 +459,17 @@ def _gdn_decode_prep_gemm_kernel(
+ 
+ 
+ def _split_decay_beta(
+-    decay_beta: torch.Tensor, num_heads: int, num_householder: int
++    decay_beta: torch.Tensor, num_heads: int, num_householder: int, split_kv: bool
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     batch = decay_beta.shape[0]
++    if split_kv:
++        flat = decay_beta.view(-1)
++        return (
++            flat[: batch * num_heads].view(batch, num_heads),
++            flat[batch * num_heads :]
++            .view(batch, num_householder, num_heads)
++            .transpose(1, 2),
++        )
+     return (
+         decay_beta[:, :num_heads],
+         decay_beta[:, num_heads:]
+@@ -329,11 +491,18 @@ def gdn_decode_prep(
+     semaphores: torch.Tensor | None = None,
+     query_start_loc: torch.Tensor | None = None,
+     num_accepted_tokens: torch.Tensor | None = None,
++    kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Run width-4 silu `causal_conv1d_update` on `mixed_qkv` in place and
+     project `hidden_states @ decay_beta_weight.T` into `(decay, beta)` views
+     (beta with stride-1 heads for Cake).
+ 
++    With `kv_out`, verification windows' convolved k and v go update-major into
++    its dense [tokens, updates, heads, dim] k and v instead of `mixed_qkv`, and
++    beta is a dense [tokens, updates, heads] too, so Cake flattens all three
++    without copies. Tokens without state get their raw k and v there, as they
++    keep them in place.
++
+     Supports one-token decodes (`query_start_loc=None`) and speculative
+     verification windows (`query_start_loc` and `num_accepted_tokens` set).
+     Assumes any immediately preceding PDL kernel writes `mixed_qkv`, not
+@@ -381,9 +550,27 @@ def gdn_decode_prep(
+             f"{conv_state.shape=}, {state_indices.shape=}"
+         )
+ 
++    split_kv = kv_out is not None
++    k_heads = k_head_dim = v_head_dim = 0
++    k_out = v_out = mixed_qkv
++    if kv_out is not None:
++        k_out, v_out = kv_out
++        k_head_dim, v_head_dim = k_out.shape[3], v_out.shape[3]
++        k_heads = k_out.shape[2]
++        assert is_spec, "kv_out is for verification windows"
++        assert (
++            k_out.shape == (num_tokens, num_householder, k_heads, k_head_dim)
++            and v_out.shape == (num_tokens, num_householder, num_heads, v_head_dim)
++            and k_out.is_contiguous()
++            and v_out.is_contiguous()
++            and k_out.dtype == v_out.dtype == mixed_qkv.dtype
++            and dim
++            == k_heads * k_head_dim * (1 + num_householder)
++            + num_heads * num_householder * v_head_dim
++        ), f"Expected dense update-major k/v for {dim} channels, got {k_out.shape=}"
+     out = hidden_states.new_empty(num_tokens, num_rows)
+     if not num_tokens:
+-        return _split_decay_beta(out, num_heads, num_householder)
++        return _split_decay_beta(out, num_heads, num_householder, split_kv)
+     qsl = state_indices if query_start_loc is None else query_start_loc
+     accepted = state_indices if num_accepted_tokens is None else num_accepted_tokens
+     launch_pdl = current_platform.is_arch_support_pdl()
+@@ -402,6 +589,9 @@ def gdn_decode_prep(
+         decay_beta_weight,
+         decay_beta_weight.stride(0),
+         out,
++        k_out,
++        v_out,
++        num_seqs,
+     )
+     common_kw = {
+         "DIM": dim,
+@@ -410,6 +600,10 @@ def gdn_decode_prep(
+         "UPDATES": num_householder,
+         "IS_SPEC": is_spec,
+         "LAUNCH_PDL": launch_pdl,
++        "SPLIT_KV": split_kv,
++        "K_HEADS": k_heads,
++        "K_HEAD_DIM": k_head_dim,
++        "V_HEAD_DIM": v_head_dim,
+         "launch_pdl": launch_pdl,
+     }
+     if num_tokens <= _MAX_GEMV_BATCH:
+@@ -417,13 +611,14 @@ def gdn_decode_prep(
+         num_proj_programs = num_tokens * num_rows
+         _gdn_decode_prep_gemv_kernel[(num_proj_programs + num_seqs * num_conv_blocks,)](
+             *common_args,
++            num_tokens,
+             null_block_id,
+             num_proj_programs,
+             num_warps=8,
+             num_stages=2,
+             **common_kw,
+         )
+-        return _split_decay_beta(out, num_heads, num_householder)
++        return _split_decay_beta(out, num_heads, num_householder, split_kv)
+ 
+     block_m, split_k, block_c = (16, 16, 1024) if num_tokens <= 512 else (32, 5, 2048)
+     num_conv_blocks = triton.cdiv(dim, block_c)
+@@ -472,4 +667,4 @@ def gdn_decode_prep(
+         maxnreg=_GEMM_MAX_REGISTERS,
+         **common_kw,
+     )
+-    return _split_decay_beta(out, num_heads, num_householder)
++    return _split_decay_beta(out, num_heads, num_householder, split_kv)
+diff --git a/vllm/models/mistral/mistral5/nvidia/mlp.py b/vllm/models/mistral/mistral5/nvidia/mlp.py
+index 3c0d24383f41cec2e55f26b34b049ce595c468dc..5da7ab59984cd230ba5542ec516be1d9310bc944 100644
+--- a/vllm/models/mistral/mistral5/nvidia/mlp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mlp.py
+@@ -42,7 +42,16 @@ def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Ten
+     num_elements = hidden_states.numel()
+     if num_elements == 0:
+         return out
+-    block_size = 1024
++    # On SM103, BLOCK_SIZE=4096 with 2 pipeline stages speeds up large prefill
++    # activations (1.14x-1.53x), while small decode batches keep BLOCK_SIZE=1024
++    # to maintain full SM occupancy (>= 1024 CTAs at 4M elements).
++    use_large_tile = (
++        current_platform.is_cuda()
++        and current_platform.is_device_capability(103)
++        and num_elements >= 4_194_304
++    )
++    block_size = 4096 if use_large_tile else 1024
++    launch_kwargs: dict[str, int] = {"num_stages": 2} if use_large_tile else {}
+     _clamped_relu2_kernel[(triton.cdiv(num_elements, block_size),)](
+         hidden_states,
+         out,
+@@ -52,6 +61,7 @@ def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Ten
+         BLOCK_SIZE=block_size,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+         num_warps=4,
++        **launch_kwargs,
+     )
+     return out
+ 
+diff --git a/vllm/models/mistral/mistral5/nvidia/moe.py b/vllm/models/mistral/mistral5/nvidia/moe.py
+index 0a367b3389b8175fb64ebcce3be69f50350b1978..3ecd9ccfd2f24fac0b9ecfcea4d14279efbf4c41 100644
+--- a/vllm/models/mistral/mistral5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral5/nvidia/moe.py
+@@ -10,7 +10,14 @@ import torch
+ from torch import nn
+ from transformers import PreTrainedConfig
+ 
++from vllm import ir
+ from vllm.config import VllmConfig
++from vllm.distributed import get_tp_group
++from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
++    _AR_RESIDUAL_RMS_NORM,
++    _can_use_flashinfer,
++    flashinfer_trtllm_fused_allreduce_norm,
++)
+ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -26,6 +33,7 @@ from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
+ from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+ from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+@@ -176,6 +184,55 @@ def sigmoid_bias_routing(
+     return topk_weights, topk_ids
+ 
+ 
++def _routed_allreduce_rms_norm(
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor,
++    weight: torch.Tensor,
++    epsilon: float,
++) -> torch.Tensor:
++    """Compute `rms_norm(tp_all_reduce(hidden_states))`, fused with FlashInfer
++    when supported and falling back to plain all_reduce + rms_norm otherwise."""
++    group = get_tp_group()
++    ok, max_token_num = _can_use_flashinfer(hidden_states, group.world_size)
++    if not ok:
++        return ir.ops.rms_norm(group.all_reduce(hidden_states), weight, epsilon)
++    assert flashinfer_trtllm_fused_allreduce_norm is not None, (
++        "_can_use_flashinfer returned ok but flashinfer fused "
++        "allreduce-rmsnorm is missing"
++    )
++    norm_out = torch.empty_like(hidden_states)
++    flashinfer_trtllm_fused_allreduce_norm(
++        allreduce_in=hidden_states,
++        residual=residual,
++        rms_gamma=weight,
++        rms_eps=epsilon,
++        world_size=group.world_size,
++        launch_with_pdl=True,
++        fp32_acc=True,
++        max_token_num=max_token_num,
++        pattern_code=_AR_RESIDUAL_RMS_NORM,
++        norm_out=norm_out,
++    )
++    return norm_out
++
++
++def _routed_allreduce_rms_norm_fake(
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor,
++    weight: torch.Tensor,
++    epsilon: float,
++) -> torch.Tensor:
++    return torch.empty_like(hidden_states)
++
++
++direct_register_custom_op(
++    op_name="mistral5_allreduce_rms_norm",
++    op_func=_routed_allreduce_rms_norm,
++    mutates_args=["hidden_states", "residual"],
++    fake_impl=_routed_allreduce_rms_norm_fake,
++)
++
++
+ class MistralLatentMoE(nn.Module):
+     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
+ 
+@@ -251,6 +308,13 @@ class MistralLatentMoE(nn.Module):
+             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
+             score_bias, routing_function = self.router_biases, None
+ 
++        parallel_config = vllm_config.parallel_config
++        self.fuse_routed_ar_norm = (
++            parallel_config.tensor_parallel_size > 1
++            and not parallel_config.enable_expert_parallel
++            and not parallel_config.use_sequence_parallel_moe
++            and bool(vllm_config.compilation_config.pass_config.fuse_allreduce_rms)
++        )
+         self.experts = FusedMoEFactory(
+             num_experts=num_experts,
+             top_k=config.num_experts_per_tok,
+@@ -268,7 +332,7 @@ class MistralLatentMoE(nn.Module):
+             ckpt_names=("w1", "w2", None),
+             routed_scale_mode=RoutedScaleMode.ROUTER,
+             router_logits_dtype=torch.float32,
+-            reduce_results=True,
++            reduce_results=not self.fuse_routed_ar_norm,
+         )
+         self.shared_experts = ClampedReLU2FeedForward(
+             hidden_size=hidden_size,
+@@ -297,8 +361,16 @@ class MistralLatentMoE(nn.Module):
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         routed_output = self.experts(routed_input, router_logits)
+         if scatter is not None:
+-            routed_output = scatter(routed_output)
+-        routed_output = self.routed_expert_norm(routed_output)
++            routed_output = self.routed_expert_norm(scatter(routed_output))
++        elif self.fuse_routed_ar_norm:
++            routed_output = torch.ops.vllm.mistral5_allreduce_rms_norm(
++                routed_output,
++                torch.zeros_like(routed_output),
++                self.routed_expert_norm.weight,
++                self.routed_expert_norm.variance_epsilon,
++            )
++        else:
++            routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+         shared_output = self.shared_experts(ffn_input)
+         return routed_output, shared_output
+diff --git a/vllm/models/mistral/mistral5/nvidia/sp_residual.py b/vllm/models/mistral/mistral5/nvidia/sp_residual.py
+index 93bad4f6611278037d95446a742db46adce5d396..6a70eca6e0c7a6dfb151ea0885d1d9a41db59b2a 100644
+--- a/vllm/models/mistral/mistral5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral5/nvidia/sp_residual.py
+@@ -306,7 +306,12 @@ def _partial_sum_switches(
+             linears.append((module, linear))
+         if layer.spec.is_moe:
+             moe_config = layer.mlp.experts.moe_config
+-            if moe_config.skip_final_all_reduce or moe_config.is_sequence_parallel:
++            if moe_config.is_sequence_parallel:
++                return f"layer {layer.layer_idx} experts use sequence parallel"
++            if getattr(layer.mlp, "fuse_routed_ar_norm", False):
++                # Experts already skip the final all-reduce and return partial sums.
++                continue
++            if moe_config.skip_final_all_reduce:
+                 return f"layer {layer.layer_idx} experts do not all-reduce at the end"
+             runners.append(layer.mlp.experts)
+     return linears, runners
+diff --git a/vllm/models/mistral/mistral5/nvidia/wide_residual.py b/vllm/models/mistral/mistral5/nvidia/wide_residual.py
+index e039c243ace3caa9250f8920a9f0ec4c4445ba35..f83b9d8e1f5cb55cb204779717694c1acaadb20c 100644
+--- a/vllm/models/mistral/mistral5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral5/nvidia/wide_residual.py
+@@ -345,6 +345,16 @@ def _fused_wide_write_read_rms_norm(
+         else num_tokens
+     )
+     block_size = triton.next_power_of_2(hidden_size)
++    num_warps = min(max(block_size // 256, 4), 16)
++    launch_kwargs: dict[str, int] = {}
++    if current_platform.is_cuda() and current_platform.is_device_capability(103):
++        if hidden_size <= 3072:
++            if num_tokens > 256:
++                num_warps = 4
++                launch_kwargs = {"num_stages": 2}
++        elif read2:
++            num_warps = 8
++            launch_kwargs = {"num_stages": 3}
+     _fused_wide_read_rms_norm_kernel[(num_rows,)](
+         streams,
+         read_logit,
+@@ -382,8 +392,9 @@ def _fused_wide_write_read_rms_norm(
+         WRITE=write,
+         EXTRA_UPDATE=extra_update is not None,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+-        num_warps=min(max(block_size // 256, 4), 16),
++        num_warps=num_warps,
+         enable_fp_fusion=False,
++        **launch_kwargs,
+     )
+     return outputs
+ 

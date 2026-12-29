@@ -145,14 +145,25 @@ upstream pull request and a `manifest.json` listing the pull requests, their
 merge commits and the hash of each file before and after.
 
 [`compat/vllm_backport.py`](../../../afd_plugin/compat/vllm_backport.py) edits
-the installed vLLM when an environment is built, never at import time. It
-patches a temporary copy, and writes to the installation only if every file
-matched its hash both before and after. Patches hold upstream code only: tests,
-docs and recipes are left out, and AFD changes stay in the plugin.
+the installed vLLM on request, never at import time. It patches a temporary
+copy and writes to the installation only if every file matched its hash before
+and after. Each file is replaced in one step, never edited in place, because
+package managers share files between environments through hardlinks. The
+originals are kept in `.afd_vllm_backport/` next to the `vllm` package: an error
+rolls back, and a killed run can be completed or reverted by running the tool
+again. NPU environments and other vLLM versions are rejected.
+
+Patches hold upstream code only: tests, docs and recipes are left out, and AFD
+changes stay in the plugin. The CI image keeps the released vLLM; a job that
+needs a backport applies it as its first step.
 
 | Backport | Upstream changes | Remove when |
 | --- | --- | --- |
-| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948) | The pinned vLLM release includes Mistral 5 |
+| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76631](https://github.com/vllm-project/vllm/pull/76631), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76066](https://github.com/vllm-project/vllm/pull/76066), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948), [vllm#76861](https://github.com/vllm-project/vllm/pull/76861) | The pinned vLLM release includes Mistral 5 |
+
+The `mistral5` backport also changes code that other models use: a
+synchronization fix in the BF16 split-K kernel, which some MoE routers run, and
+the default maximum length of draft models in speculative decoding.
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 

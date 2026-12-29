@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -46,6 +48,13 @@ def _tree(root: Path) -> dict[str, str]:
     }
 
 
+def _package(site_dir: Path) -> dict[str, str]:
+    """The vLLM files, without the originals the tool keeps next to them."""
+    return {
+        path: text for path, text in _tree(site_dir).items() if path.startswith("vllm/")
+    }
+
+
 @pytest.fixture
 def site_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Install a one-file vLLM and a backport that edits it and adds a file."""
@@ -77,7 +86,7 @@ def site_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_apply_and_revert_round_trip(site_dir):
     for _ in range(2):  # The second pass checks that repeating is harmless.
         vllm_backport.apply_backport("example", site_dir)
-        assert _tree(site_dir) == PATCHED
+        assert _package(site_dir) == PATCHED
     for _ in range(2):
         vllm_backport.revert_backport("example", site_dir)
         assert _tree(site_dir) == ORIGINAL
@@ -93,6 +102,98 @@ def test_unexpected_file_stops_before_any_write(site_dir):
     assert _tree(site_dir) == before
 
 
+def test_hardlinked_environment_is_not_changed(site_dir, tmp_path):
+    other = tmp_path / "other"
+    shutil.copytree(site_dir, other, copy_function=os.link)
+
+    vllm_backport.apply_backport("example", site_dir)
+    assert _tree(other) == ORIGINAL
+    vllm_backport.revert_backport("example", site_dir)
+    assert _tree(other) == ORIGINAL
+
+
+@pytest.mark.parametrize("kind", ["directory", "dangling link", "linked parent"])
+def test_occupied_destination_stops_before_any_write(site_dir, tmp_path, kind):
+    new_file = site_dir / "vllm/models/new.py"
+    outside = tmp_path / "outside"
+    if kind == "directory":
+        new_file.mkdir(parents=True)
+    elif kind == "dangling link":
+        new_file.parent.mkdir()
+        new_file.symlink_to(outside)
+    else:
+        outside.mkdir()
+        new_file.parent.symlink_to(outside)
+
+    with pytest.raises(RuntimeError, match="is not a regular"):
+        vllm_backport.apply_backport("example", site_dir)
+    assert _tree(site_dir) == ORIGINAL
+    assert not outside.exists() or not any(outside.iterdir())
+
+
+@pytest.mark.parametrize("action", ["apply", "revert"])
+@pytest.mark.parametrize("killed", [False, True], ids=["error", "killed"])
+def test_failure_after_the_first_write(site_dir, monkeypatch, action, killed):
+    """An error rolls back; after a kill, either command finishes the job."""
+    if action == "revert":
+        vllm_backport.apply_backport("example", site_dir)
+    before = _package(site_dir)
+    write = vllm_backport._write
+    package_writes = 0
+
+    def failing_write(root, path, content):
+        nonlocal package_writes
+        if root == site_dir and path.startswith("vllm/"):
+            package_writes += 1
+            # A killed process does not get to roll back either.
+            if package_writes == 2 or (killed and package_writes > 2):
+                raise OSError("disk full")
+        write(root, path, content)
+
+    run = getattr(vllm_backport, f"{action}_backport")
+    with monkeypatch.context() as patched, pytest.raises(OSError, match="disk full"):
+        patched.setattr(vllm_backport, "_write", failing_write)
+        run("example", site_dir)
+
+    if not killed:
+        assert _package(site_dir) == before
+        return
+    assert vllm_backport.backport_state("example", site_dir) is BackportState.INCOMPLETE
+    interrupted = shutil.copytree(site_dir, site_dir.with_name("interrupted"))
+    vllm_backport.apply_backport("example", site_dir)
+    assert _package(site_dir) == PATCHED
+    vllm_backport.revert_backport("example", interrupted)
+    assert _package(interrupted) == ORIGINAL
+
+
+def test_reinstalled_vllm_can_be_patched_again(site_dir):
+    vllm_backport.apply_backport("example", site_dir)
+    # A wheel reinstall restores its own files and leaves the added one.
+    (site_dir / "vllm/config.py").write_text(ORIGINAL["vllm/config.py"])
+
+    assert vllm_backport.backport_state("example", site_dir) is BackportState.INCOMPLETE
+    vllm_backport.apply_backport("example", site_dir)
+    assert _package(site_dir) == PATCHED
+
+
+@pytest.mark.parametrize(
+    ("version", "npu", "message"),
+    [("0.0.1", False, "needs vLLM"), (TARGET_VLLM_VERSION, True, "not NPU")],
+)
+def test_cli_rejects_other_environments(site_dir, monkeypatch, version, npu, message):
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(vllm_backport, "installed_site_dir", lambda: site_dir)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: version)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda module: npu or None if module == "torch_npu" else find_spec(module),
+    )
+    with pytest.raises(RuntimeError, match=message):
+        vllm_backport.main(["apply", "example"])
+    assert _tree(site_dir) == ORIGINAL
+
+
 @pytest.mark.parametrize("name", vllm_backport.available_backports())
 def test_backport_targets_the_pinned_release(name):
     assert vllm_backport.load_manifest(name)["vllm_version"] == TARGET_VLLM_VERSION
@@ -104,7 +205,8 @@ def test_backport_round_trips_on_the_installed_vllm(name, tmp_path):
         pytest.skip("requires an installed vLLM")
     installed = vllm_backport.installed_site_dir()
     files = vllm_backport.load_manifest(name)["files"]
-    for path in files:
+    saved = f"{vllm_backport.ORIGINALS_DIR}/{name}"
+    for path in [*files, *(f"{saved}/{path}" for path in files)]:
         if (installed / path).is_file():
             (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(installed / path, tmp_path / path)

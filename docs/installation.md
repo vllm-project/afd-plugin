@@ -45,15 +45,23 @@ in the connector guide.
 
 ### Mistral 5 backport
 
-vLLM 0.36.0 does not include Mistral 5. To add it, patch the installed vLLM
-(this needs the `patch` command and write access to the installation):
+vLLM 0.36.0 does not include Mistral 5. To add it, stop every vLLM process that
+uses the environment and patch the installed vLLM. This needs GNU `patch` and
+write access to the installation, and works on CUDA only:
 
 ```bash
 python -m afd_plugin.compat.vllm_backport apply mistral5
 ```
 
-Run it in every environment that serves the model, and again after reinstalling
-vLLM. `check` reports the state. Run `revert` before upgrading vLLM. See
+Run it in every environment that serves the model. A few shared vLLM code paths
+change for all models, so use a separate environment if you also need the
+released vLLM. `check` reports the state, and an interrupted `apply` or `revert`
+can be run again.
+
+Run `revert` before you reinstall, upgrade or uninstall vLLM: package managers
+do not know about the added files and leave them behind. If vLLM 0.36.0 was
+already reinstalled over the backport, `apply` or `revert` cleans up. After any
+other version change, create a new environment. See
 [vLLM source backports](design/module/compatibility_and_patches.md#vllm-source-backports).
 
 ## Ascend NPU installation
