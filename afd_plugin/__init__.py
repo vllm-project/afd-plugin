@@ -17,7 +17,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from afd_plugin.compat.npu.ops import prepare_afd_ascend950_vendor
+from afd_plugin.compat.npu.ops import (
+    prepare_afd_a3_vendor,
+    prepare_afd_ascend950_vendor,
+)
 from afd_plugin.config import AFDConfig, parse_afd_config, parse_optional_afd_config
 
 
@@ -187,6 +190,13 @@ _MODEL_REGISTRATIONS = MappingProxyType(
 )
 
 
+def register_afd_ascend_ops() -> None:
+    """Order A3 vendors for native Prefill without registering AFD models."""
+    plugins = os.environ.get("VLLM_PLUGINS", "").split(",")
+    if "afd_ascend_ops" in plugins and "afd" not in plugins:
+        prepare_afd_a3_vendor()
+
+
 def register_afd() -> None:
     """Entry point for ``vllm.general_plugins``.
 
@@ -214,6 +224,10 @@ def register_afd() -> None:
     from vllm.platforms import current_platform
 
     device_type = current_platform.device_type
+    if device_type == "npu" and multiprocessing.parent_process() is not None:
+        # Spawned workers register platform kernels before resolving worker_cls.
+        prepare_afd_a3_vendor(inherited=True)
+
     try:
         from afd_plugin.compat.vllm import assert_vllm_version_supported
 
@@ -288,4 +302,5 @@ __all__ = [
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",
     "register_afd",
+    "register_afd_ascend_ops",
 ]

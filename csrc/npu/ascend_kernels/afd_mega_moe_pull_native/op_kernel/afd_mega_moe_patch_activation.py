@@ -15,16 +15,23 @@ def patched_activation(source: str) -> str:
         source = source.replace(f'"{header}"', f'"utils/{header}"')
 
     source, multipliers = re.subn(
-        r"127\.0f / rowAbsMax",
+        r"127\.0f / rowAbsMax\b",
         "1.0f / (rowAbsMax / 127.0f)",
         source,
     )
     source, legacy_multipliers = re.subn(
-        r"127\.f / GMubDequantScale",
+        r"127\.f / GMubDequantScale\b",
         "(GMubDequantScale > 0.0f ? 1.0f / (GMubDequantScale / 127.f) : 0.0f)",
         source,
     )
-    if multipliers + legacy_multipliers != 1:
+    source, batch_multipliers = re.subn(
+        r"127\.0f / maximum\b",
+        "1.0f / (maximum / 127.0f)",
+        source,
+    )
+    layout = (multipliers, legacy_multipliers, batch_multipliers)
+    # P036 has two row paths and a batch path sharing the tile casts.
+    if layout not in {(0, 1, 0), (1, 0, 0), (2, 0, 1)}:
         raise ValueError("unsupported CANN activation scale calculation")
 
     pattern = (
@@ -39,7 +46,7 @@ def patched_activation(source: str) -> str:
         r"AscendC::Cast(ubQuantF16, \1, AscendC::RoundMode::CAST_RINT, \2);",
         source,
     )
-    if casts != 1:
+    if casts != multipliers + legacy_multipliers:
         raise ValueError("unsupported CANN activation quantization sequence")
     source = re.sub(r"^\s*auto ubQuantS32 = .*?;\n", "\n", source, flags=re.MULTILINE)
     return source
