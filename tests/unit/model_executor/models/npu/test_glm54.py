@@ -322,36 +322,6 @@ def test_sync_ffn_rejects_unsupported_common_topologies():
         AFDGlm54SyncFFN(vllm_config=config)
 
 
-def test_attention_quant_config_keeps_kv_b_proj_bf16():
-    pytest.importorskip("vllm")
-    pytest.importorskip("vllm_ascend")
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-    from afd_plugin.model_executor.models.npu.glm54_a import (
-        _kv_b_proj_bf16_quant_config,
-    )
-
-    class _QuantConfig:
-        def get_quant_method(self, layer, prefix):
-            return ("quantized", prefix)
-
-    original = _QuantConfig()
-    scoped = _kv_b_proj_bf16_quant_config(original)
-    kv_prefix = "model.layers.3.self_attn.kv_b_proj"
-    q_prefix = "model.layers.3.self_attn.q_b_proj"
-
-    assert scoped is not original
-    assert type(scoped) is _QuantConfig
-    assert isinstance(
-        scoped.get_quant_method(object(), kv_prefix), UnquantizedLinearMethod
-    )
-    assert scoped.get_quant_method(object(), q_prefix) == ("quantized", q_prefix)
-    assert original.get_quant_method(object(), kv_prefix) == (
-        "quantized",
-        kv_prefix,
-    )
-
-
 def test_sync_ffn_rejects_partial_routed_expert_exclusion(monkeypatch):
     built: list[_BuiltMoE] = []
     monkeypatch.setattr(glm54, "_load_glm54_native", lambda: _fake_native(built))
@@ -424,43 +394,27 @@ def _load_glm54_a_weights(monkeypatch, weights):
     return seen, loaded
 
 
-@pytest.mark.parametrize("scale_first", [False, True])
-def test_glm54_a_load_weights_dequantizes_kv_b_proj(monkeypatch, scale_first):
-    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
-    scale = torch.tensor([[127, 128], [127, 127]], dtype=torch.uint8)
-    weight_item = ("model.layers.0.self_attn.kv_b_proj.weight", weight)
-    scale_item = ("model.layers.0.self_attn.kv_b_proj.weight_scale_inv", scale)
-    weights = [scale_item, weight_item] if scale_first else [weight_item, scale_item]
-
-    seen, _ = _load_glm54_a_weights(monkeypatch, weights)
-
-    assert [name for name, _ in seen] == [weight_item[0]]
-    expected = torch.ones(2, 64, dtype=torch.bfloat16)
-    expected[0, 32:] = 2
-    assert seen[0][1].dtype == torch.bfloat16
-    torch.testing.assert_close(seen[0][1], expected, rtol=0, atol=0)
-
-
-def test_glm54_a_load_weights_rejects_unpaired_quantized_kv_b_proj(monkeypatch):
-    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
-    weights = [("language_model.model.layers.0.self_attn.kv_b_proj.weight", weight)]
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"model\.layers\.0\.self_attn\.kv_b_proj\.weight.*"
-            r"weight_scale is missing"
-        ),
-    ):
-        _load_glm54_a_weights(monkeypatch, weights)
-
-
-def test_glm54_a_load_weights_accepts_unpaired_dense_bf16_kv_b_proj(monkeypatch):
-    weight = torch.ones(2, 64, dtype=torch.bfloat16)
+@pytest.mark.parametrize(
+    ("weight_dtype", "scale_name"),
+    [
+        (torch.float8_e4m3fn, "weight_scale"),  # channelwise FP8
+        (torch.float8_e4m3fn, "weight_scale_inv"),  # group-32 MXFP8
+        (torch.bfloat16, None),  # dense BF16
+    ],
+)
+def test_glm54_a_load_weights_preserves_kv_b_proj_quant_tensors(
+    monkeypatch, weight_dtype, scale_name
+):
+    """The adapter leaves quant interpretation and validation to native loaders."""
+    weight = torch.ones(2, 64, dtype=weight_dtype)
     weights = [("model.layers.0.self_attn.kv_b_proj.weight", weight)]
+    if scale_name is not None:
+        scale = torch.tensor([[127, 128], [127, 127]], dtype=torch.uint8)
+        weights.append(("model.layers.0.self_attn.kv_b_proj." + scale_name, scale))
 
     seen, _ = _load_glm54_a_weights(monkeypatch, weights)
 
-    assert [name for name, _ in seen] == [weights[0][0]]
-    assert seen[0][1].dtype == torch.bfloat16
-    torch.testing.assert_close(seen[0][1], weight, rtol=0, atol=0)
+    assert [name for name, _ in seen] == [name for name, _ in weights]
+    assert seen[0][1] is weight
+    if scale_name is not None:
+        assert seen[1][1] is weights[1][1]
