@@ -84,8 +84,8 @@ range is declared in `pyproject.toml`.
 
 For native A3 Prefill, explicitly listing `afd_ascend_ops` in `VLLM_PLUGINS`
 without `afd` runs only the Ascend vendor setup. This keeps the native model
-and worker registrations intact. With automatic discovery or an explicit
-`afd` selection, the main entry point handles the setup.
+and worker registrations intact. Discovering or selecting `afd` alone
+preserves the native A3 vendor order.
 
 Importing `afd_plugin`, `afd_plugin.config`, or `afd_plugin.validation` is
 CPU-safe. The package root uses standard-library/package metadata helpers and
@@ -104,7 +104,7 @@ order and failure behavior are:
 | --- | --- | --- |
 | 1 | Return if registration already completed. | No-op. |
 | 2 | Apply the opt-in spawn policy and detect vLLM. If absent, mark registration complete. | CPU-only use remains available. |
-| 3 | Publish the A5 vendor after native vendors when its private API is present, then resolve `current_platform.device_type`. On A3, let Ascend publish its kernels and place the native vendor and AFD ahead of other vendors. | Before CANN operator lookup. Errors propagate. |
+| 3 | Publish the A5 vendor after native vendors when its private API is present, then resolve `current_platform.device_type`. | Before CANN operator lookup. Errors propagate. |
 | 4 | Check the installed vLLM version with `strict=False`. | A mismatch warns. Check failures are logged at debug level. |
 | 5 | On NPU, import both async DP patches. On all platforms, import config validation and engine core patches. | Best effort in one `try` block. An early failure skips later imports. |
 | 6 | Register the plugin-owned `afd_balanced` routing strategy. | Required. Errors propagate. |
@@ -147,6 +147,11 @@ presence is the activation signal: `parse_optional_afd_config()` returns
 `None` when it is absent, while role runtimes call `parse_afd_config()` and
 raise if the required namespace is missing. Unknown top-level AFD keys are rejected and connector-specific values
 must be placed under `connector_extra_config`.
+
+On A3, the AFD NPU config preflight runs before upstream engine configuration
+and child config validation. It lets Ascend import its kernels, then puts the
+active vLLM-Ascend vendor and AFD first. Spawned AFD workers repeat the setup
+before native worker initialization.
 
 Public fields, defaults and aliases are defined in the
 [configuration reference](../../configuration.md). Parsing normalizes
