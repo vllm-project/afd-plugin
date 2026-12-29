@@ -194,9 +194,6 @@ DEFAULT_TIMEOUT_S = 120
 CONTROL_SENDER_ATTN_RANK = 0
 # Lanes = in-flight micro-batches (DBO uses two).
 MAX_LANES = 2
-# Highest CUDA stream priority so Attention-side dispatch preparation does not
-# queue behind full-GPU Mixer/Shared kernels on the compute stream.
-ATTENTION_LANE_STREAM_PRIORITY = -1
 
 
 @dataclass(frozen=True)
@@ -1156,13 +1153,6 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Expert passes gated and combines skipped in the current capture.
         self._handoff_edges = 0
         self._handoff_skipped = 0
-        # Attention-side dispatch SM handoff: while capturing, gate caller
-        # compute on the cooperative dispatch kernel's launch-started port so
-        # large Mixer/Shared GEMMs do not starve dispatch.
-        self._dispatch_sm_handoff = False
-        self._dispatch_handoff_gate: torch.Tensor | None = None
-        self._dispatch_handoff_edges = 0
-        self._dispatch_handoff_skipped = 0
         self._op_id = next(_CONNECTOR_IDS)
         self._initialized = False
         self.control_plane: DeepEPM2NAFDControlPlane = DeepEPM2NAFDControlPlane(self)
@@ -1329,19 +1319,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             # dispatch/combine on the compute stream. Single-lane FFN keeps
             # running on the caller's stream to avoid fork/join cost.
             if self.num_lanes > 1 or not self.is_ffn:
-                stream_kwargs = (
-                    {"priority": ATTENTION_LANE_STREAM_PRIORITY}
-                    if not self.is_ffn
-                    else {}
-                )
                 self.lane_streams = [
-                    torch.cuda.Stream(self.device, **stream_kwargs)
-                    for _ in range(self.num_lanes)
+                    torch.cuda.Stream(self.device) for _ in range(self.num_lanes)
                 ]
             if self.is_ffn:
                 self._init_combine_sm_handoff()
-            else:
-                self._init_dispatch_sm_handoff()
             self._precompile_dispatch_kernels()
         except Exception:
             self.close()
@@ -1429,10 +1411,6 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._combine_sm_handoff = False
         self._handoff_gate = None
         self._pending_combine = None
-        self._dispatch_sm_handoff = False
-        self._dispatch_handoff_gate = None
-        self._dispatch_handoff_edges = 0
-        self._dispatch_handoff_skipped = 0
         self._initialized = False
 
     @property
@@ -1556,8 +1534,6 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 read_host_counts=plan.do_cpu_sync,
             )
         _keep_alive_on(lane_stream, hidden_states, topk_ids, topk_weights)
-        if self._dispatch_handoff_capturing():
-            self._gate_caller_on_dispatch(lane)
 
     def combine_attention(
         self, ref_tensor: torch.Tensor, stage_idx: int
@@ -1730,74 +1706,6 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._lane_done.clear()
         self._reset_step_fork()
         self._end_handoff_step()
-
-    # ==============================
-    # Attention dispatch SM handoff
-    # ==============================
-
-    @property
-    def dispatch_sm_handoff(self) -> bool:
-        """Whether captured Attention steps hand SMs to dispatch before local
-        compute starts."""
-        return self._dispatch_sm_handoff
-
-    def _init_dispatch_sm_handoff(self) -> None:
-        """Attention init: enable dispatch launch-started handoff when the
-        transport exposes ``comm_stream``.
-
-        Works in both single-domain (one cooperative dispatch kernel at the
-        capture tail) and multi-domain deployments (where afdEP-comm appends
-        a 1-block completion kernel after the cooperative dispatch kernel).
-        """
-        if not isinstance(self._lanes(0), CombineStreamLane):
-            return
-        # Allocated outside any capture (see capture_edges).
-        self._dispatch_handoff_gate = torch.zeros(
-            (1,), dtype=torch.int32, device=self.device
-        )
-        self._dispatch_sm_handoff = True
-        logger.info("DeepEP M2N Attention dispatch SM handoff is on for captured steps")
-
-    def _dispatch_handoff_capturing(self) -> bool:
-        return self._dispatch_sm_handoff and torch.cuda.is_current_stream_capturing()
-
-    def _gate_caller_on_dispatch(self, lane: M2NLane[Any]) -> None:
-        """Start subsequent compute on the caller stream only once every block
-        of the cooperative ``dispatch_impl`` kernel has begun running.
-
-        Without this edge, a full-GPU Mixer/Shared GEMM on the caller stream
-        can occupy almost every SM before ``dispatch_impl`` launches on
-        ``comm_stream``, starving the cooperative dispatch until that GEMM
-        drains.
-        """
-        node = None
-        if isinstance(lane, CombineStreamLane):
-            expected_grid = self.config.num_sms or None
-            single_domain = (
-                self.network_plan is not None and self.network_plan.num_domains == 1
-            )
-            node = capture_edges.launched_kernel(
-                lane.comm_stream,
-                grid_x=expected_grid,
-                min_grid_x=2,
-                max_predecessor_hops=0 if single_domain else 1,
-            )
-        if node is None:
-            self._dispatch_handoff_skipped += 1
-            logger.warning_once(
-                "DeepEP M2N Attention dispatch SM handoff: dispatch did not "
-                "capture as a single kernel on the lane's communication "
-                "stream; local compute starts without waiting for it"
-            )
-            return
-        assert self._dispatch_handoff_gate is not None
-        current = torch.cuda.current_stream(self.device)
-        capture_edges.gate_on_launch_started(current, node, self._dispatch_handoff_gate)
-        self._dispatch_handoff_edges += 1
-        logger.info_once(
-            "DeepEP M2N Attention dispatch SM handoff: gating captured local "
-            "compute on dispatch launch-started"
-        )
 
     # ==============================
     # FFN combine SM handoff (combine_sm_handoff)
