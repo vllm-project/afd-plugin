@@ -8,8 +8,8 @@ from pathlib import Path
 import torch  # noqa: F401
 import torch_npu  # noqa: F401
 
-from . import _C
-from ._C import (
+from afd_plugin import _C_afd_async_mega as _C
+from afd_plugin._C_afd_async_mega import (
     get_dry_run,
     get_jit,
     get_npu_arch,
@@ -18,6 +18,7 @@ from ._C import (
     set_npu_arch,
     set_num_sms,
 )
+
 from .mega import transform_weights_for_mega_moe
 from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
@@ -31,7 +32,7 @@ from .mega.async_mega import (
 from .mega.async_mega_ffn import async_mega_ffn
 
 __version__ = "0.1.6+afd.fd5d22d"
-_ROOT = str(Path(__file__).resolve().parent)
+_ROOT = str(Path(_C.__file__).resolve().parent / "_mega_jit")
 _C.init(__version__, _ROOT)
 __all__ = [
     "transform_weights_for_mega_moe",

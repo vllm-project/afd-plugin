@@ -54,7 +54,7 @@ HUAWEI_MIT_HEADER = (
     "# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.\n"
     f"# {COPYRIGHT_TEXT}\n"
 )
-DG_DIRECTORY = REPO_ROOT / "csrc/npu/deep_gemm"
+DG_DIRECTORY = REPO_ROOT / "afd_plugin/connectors/npu/async_mega/ops"
 DG_MIT_HEADER = f"# SPDX-License-Identifier: MIT\n# {COPYRIGHT_TEXT}\n"
 FILE_STYLES = {
     ".py": HeaderStyle("#", preserve_shebang=True),
@@ -173,15 +173,9 @@ def main():
         if Path(file_path).suffix not in FILE_STYLES:
             continue
         path = Path(file_path)
-        # The imported DeepGEMM tree retains its MIT license. The build
-        # adapter was extracted from the Apache-licensed AFD launcher.
-        if (
-            path.resolve().is_relative_to(DG_DIRECTORY)
-            and path.resolve() != DG_DIRECTORY / "build_merged.sh"
-        ):
+        # The DeepGEMM Python bindings retain the upstream MIT license.
+        if path.resolve().is_relative_to(DG_DIRECTORY):
             text = path.read_text(encoding="utf-8")
-            if text.startswith("#!"):
-                text = text.partition("\n")[2]
             if not text.startswith(DG_MIT_HEADER):
                 print(f"{file_path} requires the following header:")
                 print(DG_MIT_HEADER, end="")
