@@ -149,7 +149,7 @@ The following records apply to `vLLM 0.34.0`.
   950DT run a separate check found 10/10 correct answers with `stop`.
   Earlier A5 runs produced wrong answers. Neither the smoke gate nor one
   correct run establishes general numerical correctness. See the
-  [E2E limits](../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
+  [E2E limits](../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-or-16-npus).
 - GPU/NPU rank topology and connector resource rules are owned by
   [connector contracts](design/module/connector_contracts.md). No canonical
   CUDA container image is recorded.
