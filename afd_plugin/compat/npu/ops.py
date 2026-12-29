@@ -283,11 +283,33 @@ def has_afd_ascend_ops() -> bool:
     return True
 
 
-@lru_cache(maxsize=1)
-def ensure_afd_async_ops_available() -> None:
+@lru_cache(maxsize=2)
+def ensure_afd_async_ops_available(*, cam_v2: bool = False) -> None:
     """Resolve the matching transport before constructing the HCCL domain."""
     ensure_cam_p2p_ops_available()
     import torch
+
+    if cam_v2:
+        # V2 owns its endpoints in _C_ascend and never uses V1 deep_ep.AFDBuffer.
+        from afd_plugin import _C_ascend
+        from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+            _configure_provider,
+        )
+
+        if not hasattr(_C_ascend, "CamV2Owner"):
+            raise RuntimeError("Rebuild the Ascend 950 extension with AFD_CAM_V2_ENABLE=1")
+        _configure_provider()
+        provider = os.environ["AFD_CAM_V2_OPAPI_LIB_PATH"]
+        library = ctypes.CDLL(provider)
+        for op in ("dispatch_send", "dispatch_recv", "combine_send", "combine_recv"):
+            name = f"afd_async_op_lib::afd_async_{op}_arch35_v2"
+            if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
+                raise RuntimeError(f"Missing CAM V2 NPU implementation for {name}")
+            symbol = "aclnnAfdAsync" + op.title().replace("_", "") + "V2"
+            for entry in (symbol, symbol + "GetWorkspaceSize"):
+                if not hasattr(library, entry):
+                    raise RuntimeError(f"Missing {entry} in CAM V2 provider {provider}")
+        return
 
     try:
         if uses_afd_async_registered_buffers():
