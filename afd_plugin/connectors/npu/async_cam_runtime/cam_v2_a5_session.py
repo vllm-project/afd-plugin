@@ -109,6 +109,8 @@ class CamV2A5Session(RegisteredBufferSession):
         self._graph_issue_domain: torch.Tensor | None = None
         self._graph_txn_cells: list[torch.Tensor] = []
         self._graph_valid_tokens: list[torch.Tensor] = []
+        self._graph_valid_tokens_packed: torch.Tensor | None = None
+        self._graph_valid_tokens_cpu: torch.Tensor | None = None
         self.ops: Any = None
         self.routed_experts = topology.expert_per_rank * topology.ffn_size
         if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
@@ -168,6 +170,20 @@ class CamV2A5Session(RegisteredBufferSession):
             self._graph_valid_tokens.append(
                 torch.zeros(1, dtype=torch.int32, device=device)
             )
+        needed = max(num_windows, num_stages or 0)
+        if (
+            self._graph_valid_tokens_packed is None
+            or self._graph_valid_tokens_packed.numel() < needed
+        ):
+            packed = torch.zeros(needed, dtype=torch.int32, device=device)
+            self._graph_valid_tokens_packed = packed
+            self._graph_valid_tokens = [packed[i : i + 1] for i in range(needed)]
+            try:
+                self._graph_valid_tokens_cpu = torch.zeros(
+                    needed, dtype=torch.int32, pin_memory=True
+                )
+            except Exception:
+                self._graph_valid_tokens_cpu = torch.zeros(needed, dtype=torch.int32)
 
     def set_graph_valid_tokens(self, valid_tokens: int, stage: int = 0) -> None:
         if not self._use_graph_cam_ops():
@@ -202,6 +218,17 @@ class CamV2A5Session(RegisteredBufferSession):
             num_stages=len(valid_tokens_by_stage),
         )
         if torch.npu.is_current_stream_capturing():
+            return
+        n = len(valid_tokens_by_stage)
+        if (
+            n > 0
+            and self._graph_valid_tokens_packed is not None
+            and self._graph_valid_tokens_cpu is not None
+        ):
+            cpu_view = self._graph_valid_tokens_cpu[:n]
+            for stage, valid_tokens in enumerate(valid_tokens_by_stage):
+                cpu_view[stage] = int(valid_tokens)
+            self._graph_valid_tokens_packed[:n].copy_(cpu_view, non_blocking=True)
             return
         for stage, valid_tokens in enumerate(valid_tokens_by_stage):
             self._graph_valid_tokens[stage].fill_(int(valid_tokens))
