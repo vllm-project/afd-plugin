@@ -77,10 +77,15 @@ runtime extension surfaces stable.
 
 ## Import and packaging boundary
 
-The installed vLLM entry point is `afd = "afd_plugin:register_afd"` in the
+The main vLLM entry point is `afd = "afd_plugin:register_afd"` in the
 `vllm.general_plugins` group. The package has no mandatory runtime dependency;
 the `vllm` extra pins the supported vLLM release, and the supported Python
 range is declared in `pyproject.toml`.
+
+For native A3 Prefill, explicitly listing `afd_ascend_ops` in `VLLM_PLUGINS`
+without `afd` runs only the Ascend vendor setup. This keeps the native model
+and worker registrations intact. With automatic discovery or an explicit
+`afd` selection, the main entry point handles the setup.
 
 Importing `afd_plugin`, `afd_plugin.config`, or `afd_plugin.validation` is
 CPU-safe. The package root uses standard-library/package metadata helpers and
@@ -99,7 +104,7 @@ order and failure behavior are:
 | --- | --- | --- |
 | 1 | Return if registration already completed. | No-op. |
 | 2 | Apply the opt-in spawn policy and detect vLLM. If absent, mark registration complete. | CPU-only use remains available. |
-| 3 | Publish the A5 vendor after native vendors when its private API is present, then resolve `current_platform.device_type`. | Before CANN operator lookup. Errors propagate. |
+| 3 | Publish the A5 vendor after native vendors when its private API is present, then resolve `current_platform.device_type`. On A3, let Ascend publish its kernels and place the native vendor and AFD ahead of other vendors. | Before CANN operator lookup. Errors propagate. |
 | 4 | Check the installed vLLM version with `strict=False`. | A mismatch warns. Check failures are logged at debug level. |
 | 5 | On NPU, import both async DP patches. On all platforms, import config validation and engine core patches. | Best effort in one `try` block. An early failure skips later imports. |
 | 6 | Register the plugin-owned `afd_balanced` routing strategy. | Required. Errors propagate. |

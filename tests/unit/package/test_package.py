@@ -187,6 +187,9 @@ def test_register_publishes_a5_vendor_before_runtime_setup(
     library = tmp_path / "op_api/lib/libafd_cust_opapi.so"
     library.parent.mkdir(parents=True)
     library.touch()
+    # A stale generic library must not activate the A3 path on an A5 install.
+    library.with_name("libcust_opapi.so").touch()
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/native/lib")
     monkeypatch.setattr(ops, "get_afd_cann_vendor_path", lambda: tmp_path)
     monkeypatch.delenv("AFD_CUST_OPAPI_LIB_PATH", raising=False)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/native/vendor")
@@ -210,6 +213,60 @@ def test_register_publishes_a5_vendor_before_runtime_setup(
         (str(library), os.pathsep.join(("/native/vendor", str(tmp_path))))
     ]
 
+    monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd_ascend_ops")
+    registration.plugin.register_afd_ascend_ops()
+    assert os.environ["AFD_CUST_OPAPI_LIB_PATH"] == str(library)
+    assert os.environ["LD_LIBRARY_PATH"] == "/native/lib"
+
+
+@pytest.fixture
+def a3_vendors(monkeypatch, tmp_path):
+    vendor = tmp_path / "afd-plugin"
+    library = vendor / "op_api/lib/libcust_opapi.so"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    monkeypatch.setattr(ops, "get_afd_cann_vendor_path", lambda: vendor)
+    ascend = ModuleType("vllm_ascend")
+    ascend.__file__ = "/pkg/vllm_ascend/__init__.py"
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ascend)
+    utils = SimpleNamespace(
+        AscendDeviceType=SimpleNamespace(A3="A3"), get_ascend_device_type=lambda: "A3"
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
+    return str(vendor), "/pkg/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+
+
+@pytest.mark.parametrize("registration", ["npu"], indirect=True)
+@pytest.mark.parametrize("prefill", [False, True])
+def test_a3_orders_active_vendors_after_kernel_import(
+    registration, monkeypatch, a3_vendors, prefill
+):
+    vendor, native = a3_vendors
+    old = "/old" + native
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", old)
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    registration.plugin.register_afd_ascend_ops()
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == old
+
+    def publish_kernels():
+        os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+            ["/flashinfer", old, vendor, native]
+        )
+
+    sys.modules["vllm.platforms"].current_platform.import_kernels = publish_kernels
+    if prefill:
+        monkeypatch.setenv("VLLM_PLUGINS", "ascend,ascend_kv_connector,afd_ascend_ops")
+        registration.plugin.register_afd_ascend_ops()
+        assert registration.models == registration.native
+    else:
+        registration.plugin.register_afd()
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep) == [
+        native,
+        vendor,
+        "/flashinfer",
+        old,
+    ]
+
 
 def test_entry_point_is_registered():
     """The installed distribution has to expose the vLLM plugin entry point.
@@ -221,10 +278,10 @@ def test_entry_point_is_registered():
         distribution = importlib.metadata.distribution("vllm-afd-plugin")
     except importlib.metadata.PackageNotFoundError:
         pytest.skip("the plugin is not installed in this environment")
-    matches = [
-        entry_point
+    registered = {
+        entry_point.name: entry_point.value
         for entry_point in distribution.entry_points
-        if entry_point.group == "vllm.general_plugins" and entry_point.name == "afd"
-    ]
-    assert matches
-    assert matches[0].value == "afd_plugin:register_afd"
+        if entry_point.group == "vllm.general_plugins"
+    }
+    assert registered["afd"] == "afd_plugin:register_afd"
+    assert registered["afd_ascend_ops"] == "afd_plugin:register_afd_ascend_ops"

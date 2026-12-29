@@ -59,6 +59,37 @@ def prepare_afd_ascend950_vendor() -> bool:
     return True
 
 
+def prepare_afd_a3_vendor() -> None:
+    """Order A3 vendors after Ascend imports FlashInfer, before CANN lookup."""
+    library = get_afd_cust_opapi_path()
+    if library.name == _A5_CUST_OPAPI_NAME or not library.is_file():
+        return
+
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "npu":
+        return
+
+    import vllm_ascend
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        return
+
+    current_platform.import_kernels()
+    native = str(
+        Path(vllm_ascend.__file__).parent
+        / "_cann_ops_custom/vendors/custom_transformer"
+    )
+    paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
+    priority = [str(get_afd_cann_vendor_path())]
+    if native in paths:
+        priority.insert(0, native)
+    os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+        dict.fromkeys([*priority, *filter(None, paths)])
+    )
+
+
 def _prepend_env_path(name: str, path: Path) -> None:
     path_str = str(path)
     current = os.environ.get(name, "")
@@ -405,5 +436,6 @@ __all__ = [
     "get_afd_cann_vendor_path",
     "get_afd_cust_opapi_path",
     "has_afd_ascend_ops",
+    "prepare_afd_a3_vendor",
     "prepare_afd_ascend950_vendor",
 ]
