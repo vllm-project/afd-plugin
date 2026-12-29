@@ -228,8 +228,10 @@ are disabled. Context 8192 and batch-token budget 4096 stay fixed across cases.
 
 Each deployment runs single-request multi-token decode, two concurrent answer
 rounds with different operands, GSM8K (300 samples, minimum 85%), and
-a first-token prefill benchmark. Repeated-answer checks validate content and
-live decode. DBO cases require actual completed two-stage Attention execution
+a first-token prefill benchmark. All 65 decode requests specify a single
+line of integers before the arithmetic question. The reply must contain
+exactly eight copies of the sum separated by single spaces and finish with
+`stop`. An extra equation or explanation fails the check. DBO cases require actual completed two-stage Attention execution
 through the existing MRV2 probe during concurrent/prefill phases. Startup
 exercises profile initialization; repeated live layers exercise layer selection
 and sequence reuse. Prolonged serving remains a separate soak qualification.
