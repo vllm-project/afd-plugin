@@ -228,15 +228,6 @@ class CombineGridHandle(Protocol):
     def num_sms(self) -> int: ...
 
 
-@runtime_checkable
-class AdaptiveNumSMsLane(Protocol):
-    """Optional lane capability: select transport kernel SMs per exchange."""
-
-    def select_num_sms(self, num_sms: int) -> None:
-        """Select the transport buffer configured for ``num_sms``."""
-        ...
-
-
 class M2NLanes(Protocol[HandleT]):
     """A transport's lanes, built and closed together (both collective)."""
 
@@ -291,7 +282,6 @@ class LaneBuildContext:
     num_qps: int
     cpu_timeout_s: int
     gpu_timeout_s: int
-    num_sms_by_bucket: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -336,7 +326,7 @@ NIXL_AFD_TRANSPORT_TRAITS: Final[TransportTraits] = TransportTraits(
     min_compute_capability=(9, 0),
     nvlink_placement=True,
     expert_major_receive=True,
-    ignored_options=frozenset({"num_sms", "num_sms_by_bucket", "num_qps", "network"}),
+    ignored_options=frozenset({"num_sms", "num_qps", "network"}),
 )
 
 
