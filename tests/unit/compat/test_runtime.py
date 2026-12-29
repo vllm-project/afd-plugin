@@ -90,7 +90,7 @@ def test_ascend_forward_context_uses_native_mrv2_layout(
 
 
 @pytest.fixture
-def isolate_ascend_config_installer(monkeypatch, afd_vendor):
+def isolate_ascend_config_installer(monkeypatch):
     # AscendConfig installation has dedicated lifecycle tests; these tests
     # exercise the DBO platform patch with minimal Ascend modules.
     module_name = "afd_plugin.compat.patches.npu.ascend_config"

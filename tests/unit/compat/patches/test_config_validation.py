@@ -588,7 +588,7 @@ def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     ],
 )
 def test_v41_dbo_revalidation_uses_native_runner_checks(
-    monkeypatch, connector, image_limit, lora, rejection
+    monkeypatch, connector, image_limit, lora, rejection, afd_vendor
 ):
     native = pytest.importorskip("vllm.config.vllm")
     # Run the pinned validator that rejects PCP/multimodal DBO. Isolate the

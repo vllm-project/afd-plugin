@@ -12,7 +12,6 @@ from afd_plugin.compat.npu.feature_validation import (
 from afd_plugin.compat.npu.forward_context import (
     ascend_forward_context,
 )
-from afd_plugin.compat.npu.ops import prepare_afd_a3_vendor
 from afd_plugin.compat.npu.runtime_config import (
     fix_all2all_backend_for_afd,
     npu_afd_num_ubatches,
@@ -26,9 +25,7 @@ _PATCHES_APPLIED = False
 
 
 def apply_afd_ascend_config_patch_if_needed() -> None:
-    """Prepare AFD NPU configs and spawned AFD workers before Ascend setup."""
-
-    prepare_afd_a3_vendor()
+    """Apply patches required while vLLM builds an AFD NPU config."""
 
     from afd_plugin.compat.patches.npu.ascend_config import (
         apply_afd_ascend_config_patch,

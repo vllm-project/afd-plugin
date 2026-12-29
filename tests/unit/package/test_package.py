@@ -21,6 +21,7 @@ import pytest
 
 import afd_plugin
 from afd_plugin.compat import vllm as compat
+from afd_plugin.v1.worker import npu
 from tests.unit.fakes.platform import install_a3_vendors
 
 
@@ -33,6 +34,18 @@ def test_models_metadata_compat_export(monkeypatch):
     monkeypatch.setitem(sys.modules, context.__name__, context)
 
     assert models.get_afd_metadata_from_forward_context is metadata_reader
+
+
+def _fresh_module(package):
+    # A fresh module isolates registration state from test order without
+    # asserting or changing the real package's private registration flag.
+    spec = importlib.util.spec_from_file_location(
+        "afd_registration_test", package.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture(params=["cuda", "npu"])
@@ -97,16 +110,12 @@ def registration(monkeypatch, request, afd_vendor):
         ),
     )
     monkeypatch.delenv("AFD_FORCE_SPAWN_MULTIPROCESSING", raising=False)
-    # A fresh module isolates registration state from test order without
-    # asserting or changing the real package's private registration flag.
-    spec = importlib.util.spec_from_file_location(
-        "afd_registration_test", afd_plugin.__file__
-    )
-    assert spec is not None and spec.loader is not None
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
     return SimpleNamespace(
-        plugin=plugin, models=models, native=native, sent=sent, device=request.param
+        plugin=_fresh_module(afd_plugin),
+        models=models,
+        native=native,
+        sent=sent,
+        device=request.param,
     )
 
 
@@ -228,6 +237,28 @@ def test_a3_discovery_preserves_native_override(registration, monkeypatch, afd_v
         "/override",
         native,
     ]
+
+
+@pytest.mark.parametrize("registration", ["npu"], indirect=True)
+@pytest.mark.parametrize("name", ["AFDNPUAttentionWorker", "AFDNPUFFNWorker"])
+def test_a3_orders_vendors_before_worker_import(
+    registration, monkeypatch, afd_vendor, name
+):
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    registration.plugin.register_afd()
+    workers = _fresh_module(npu)
+    worker = object()
+
+    def import_worker(module_name):
+        # Importing NPUWorker already loads the native ACLNN adapter.
+        assert os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep)[:2] == [
+            native,
+            str(afd_vendor),
+        ]
+        return SimpleNamespace(**{name: worker})
+
+    monkeypatch.setattr(workers, "import_module", import_worker)
+    assert getattr(workers, name) is worker
 
 
 @pytest.mark.parametrize("registration", ["npu"], indirect=True)
