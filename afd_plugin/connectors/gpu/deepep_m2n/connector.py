@@ -1705,7 +1705,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         if lane_stream != current:
             current.wait_stream(lane_stream)
             _keep_alive_on(current, combined)
-        return combined
+        # The nccl transport sums in fp32; the caller expects its own dtype, as
+        # the op's fake impl declares.
+        return combined.to(ref_tensor.dtype)
 
     # ==============================
     # FFN side

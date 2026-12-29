@@ -2337,14 +2337,16 @@ def test_resolve_expert_hidden_size_prefers_moe_latent_size():
     )
 
 
-def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
+@pytest.mark.parametrize("lane_dtype", [torch.bfloat16, torch.float32])
+def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch, lane_dtype):
     """Single-lane Attention dispatches on its dedicated lane stream and joins
     before copying the combined output onto the caller stream.
 
     Why: models that overlap remote routed experts with local Attention or
     shared compute without DBO (such as Mistral 5 Shortcut MoE) need dispatch
     and combine off the compute stream while still rejoining before each layer
-    finishes for CUDA graph capture.
+    finishes for CUDA graph capture. The nccl transport collects fp32, which
+    must reach the model in its own dtype.
     """
     log: list = []
     main = _LoggedStream("main", log)
@@ -2368,7 +2370,7 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch):
 
         def source_collect(self):
             log.append(("collect", active[-1] if active else "main"))
-            return torch.ones((2, 4), dtype=torch.bfloat16)
+            return torch.ones((2, 4), dtype=lane_dtype)
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: main)
     monkeypatch.setattr(torch.cuda, "stream", stream_context)
