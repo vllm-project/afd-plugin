@@ -7,7 +7,7 @@ device, a multi-rank launch, or only a host Python environment.
 
 The `mega_precision.py` and `mega_performance.py` runners require the retired
 A5 CANN runtime. For the current three operators use the
-[DeepGEMM single-layer tests](../../csrc/npu/deep_gemm/README.md#single-layer-tests).
+[DeepGEMM build guide](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe).
 
 | File | Needs | Purpose |
 | --- | --- | --- |

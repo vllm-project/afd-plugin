@@ -11,7 +11,7 @@ IDs across ready/merge (11) and weekly (10) gates, while the DSV4.1 watch is a
 manual/periodic gate.
 
 The eight A5 `CAMAsyncMegaAFDConnector` cases require the legacy CANN
-runtime at `b5454a3a`. The [standalone DG operators](../../csrc/npu/deep_gemm/README.md)
+runtime at `b5454a3a`. The [standalone DG operators](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 have no framework E2E entry yet. The legacy suite has an entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell

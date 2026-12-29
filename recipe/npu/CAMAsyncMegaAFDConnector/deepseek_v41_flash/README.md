@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash on Ascend A5 with async Mega
 
 > **Legacy CANN recipe**  These commands require the original connector at
-> `b5454a3a`. This branch provides [standalone DeepGEMM operators](../../../../csrc/npu/deep_gemm/README.md)
+> `b5454a3a`. This branch provides [standalone DeepGEMM operators](../../../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 > while the framework port is pending.
 
 This example uses one A5 node with eight NPUs. Attention uses devices 0–3

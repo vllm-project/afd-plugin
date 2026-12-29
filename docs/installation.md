@@ -87,6 +87,9 @@ python -m pip install -v --no-build-isolation --no-deps -e .
 python -m pip check
 ```
 
+The A5 build also packages the [DeepGEMM host extension and JIT headers](../csrc/npu/README.md#ascend-950-asynchronous-megamoe).
+Set `AFD_MAX_MBT` at build time for the desired capacity.
+
 The image toolchain's `ascend950dt_9582` setting targets the `ascend950`
 family. The device reported `Ascend950DT_9574`. Build both roles from the
 same AFD revision and rebuild the extension and vendor package whenever

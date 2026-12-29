@@ -1,8 +1,8 @@
 # Ascend NPU Custom Ops Build
 
-For the separate Ascend 950 [DeepGEMM URMA operators](deep_gemm/README.md),
-use `csrc/npu/deep_gemm/build_merged.sh`. This operator-only build includes
-the JIT, per-rank double buffering and same-layer CP1 merging.
+Ascend 950 builds include the [asynchronous DeepGEMM operators](#ascend-950-asynchronous-megamoe)
+and the ACLNN operators used by CAMP2P. The framework port of the
+asynchronous Mega connector is pending.
 
 AFD CAMP2P depends on plugin-owned Ascend custom operators for
 Attention-to-Expert and Expert-to-Attention transfers:
@@ -22,8 +22,8 @@ original import. [License](../../LICENSE) · [PR #361](https://github.com/vllm-p
 The NPU native sources live in this directory:
 
 ```text
-csrc/npu/ascend_kernels   # ACLNN operator run package (npu_op_* build system)
-csrc/npu/pybind           # PyTorch extension (_C_ascend)
+csrc/npu/ascend_kernels   # ACLNN sources and A5 DeepGEMM operators
+csrc/npu/pybind           # _C_ascend and the A5 _C_afd_async_mega extension
 csrc/npu/scripts          # build drivers
 ```
 
@@ -40,14 +40,69 @@ ascend_kernels/
   e2a/{op_api,op_host,op_kernel}
   afd_async_{dispatch,combine}_{send,recv}/  # 910C compact CAM operators
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
+  afd_async_{atten_send,mega_ffn,atten_recv}_arch35/  # A5 DeepGEMM
+  mega_utils/              # shared Ascend primitives, layout, HCCL, URMA and JIT
+  third_party/deep_jit/    # Ascend JIT backend
   grouped_matmul_layered/{op_api,op_host,op_kernel}
   utils/op_host/           # CAM host logging/check/tiling-base headers
   utils/op_kernel/         # comm_args.h, data_copy.h, moe_distribute_base.h, layered/
 ```
 
-The supported SOC generations and the operators compiled for each are declared
-in `ascend_kernels/operator_registry.json`; `scripts/select_ops.py` resolves the
-operator list from that registry for a given SOC.
+The ACLNN operators for each SoC are declared in
+`ascend_kernels/operator_registry.json`. The script `scripts/select_ops.py`
+selects only those operators for the CANN run package.
+
+## Ascend 950 asynchronous MegaMoE
+
+The root Python build invokes CMake once for both A5 extensions. In a
+prepared [Ascend environment](../../docs/installation.md#ascend-npu-installation),
+run this command from the repository root to build a wheel for 32K rows per slot.
+
+```bash
+SOC_VERSION=ascend950dt_9582 AFD_BUILD_ASCEND_OPS=1 AFD_MAX_MBT=65536 \
+  python -m pip wheel --no-build-isolation --no-deps -w dist .
+```
+
+The [A5 CMake target](pybind/afd_async_mega/mega.cmake) builds the host
+extension with C++20. It stages the three operators under the original
+DeepGEMM include paths in the build directory. The operator-specific
+`op_api` headers validate the arguments, `op_host` describes the JIT
+specialization, and `op_kernel/arch35` contains the device implementation.
+The generated `async_capacity.hpp` is shared by the host and device compilers.
+
+Wheels and editable builds place the device headers in
+`afd_plugin/_mega_jit/include/deep_gemm/` beside the installed
+`afd_plugin/_C_afd_async_mega*.so`. Keep both artifacts together.
+The CANN compiler is required for a cold cache. The first launch compiles
+the specialization on demand. To precompile without an NPU context, run
+the following from outside the source checkout after installing the wheel.
+
+```python
+from afd_plugin.connectors.npu.async_mega import ops
+
+for cp in (1, 2, 4):
+    ops.precompile_async(arch=3510, attn_ranks_per_dp=cp)
+```
+
+The 4A4F operators use two slots per Attention rank, 384 routed FP4
+experts and one shared FP8 expert. `async_attn_send` publishes the routing
+metadata. `async_mega_ffn` pulls the inputs and writes each routed result to
+its source slot. `async_attn_recv` computes the shared expert and reduces
+the returned rows. The [operator settings](../../docs/configuration.md#ascend-950-megamoe-operator-settings)
+control capacity, merging, read order and Combine transport.
+
+On CP1 each F can claim ready slots of the same layer across DPs and both
+DBO slots. Post FFN work on one ordered stream per F. A CP1 receipt is a
+contiguous int32 tensor of shape `[8, 5]`, including at merge limit 1.
+Each record contains generation, lane, layer, rows and local route count.
+If the first generation is zero, lane -1 means idle and another launch
+is needed. A nonnegative lane with zero generation means close.
+CP2 and CP4 use fixed groups and a single `[5]` record per launch.
+
+The shared primitives come from [DeepGEMM-Ascend fd5d22d](https://github.com/deepseek-ai/DeepGEMM-Ascend/tree/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7)
+and its DeepJIT submodule `18fe520b0473fc45d32d2f0e86923da707de19ab`.
+The wheel includes their [DeepGEMM](ascend_kernels/mega_utils/LICENSE)
+and [DeepJIT](ascend_kernels/third_party/deep_jit/LICENSE) MIT licenses.
 
 ## Pull Mega MC2 dependency
 
@@ -111,7 +166,7 @@ Common environment variables:
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
-  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A for Atlas A5.
+  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the DeepGEMM extension for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
   project. Defaults to `8`.
@@ -151,6 +206,8 @@ The generated artifacts are installed into the Python package:
 ```text
 afd_plugin/_C_ascend*.so
 afd_plugin/_cann_ops_custom/
+afd_plugin/_C_afd_async_mega*.so  # Ascend 950
+afd_plugin/_mega_jit/include/     # Ascend 950
 ```
 
 `csrc/npu/output/` and `csrc/npu/build/` are build outputs and are not tracked.

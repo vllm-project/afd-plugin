@@ -4,10 +4,6 @@
 > qualification commands apply to the upstream `b5454a3a` checkout. This branch
 > removes that native ABI. Framework integration is pending.
 
-For standalone 4A4F operators see the [DeepGEMM build](../csrc/npu/deep_gemm/README.md).
-The merged build uses `AFD_MAX_MBT` for capacity and `AFD_DG_MERGE_LIMIT`
-for CP1 claims (1 to 8). It defaults to URMA Combine and interleaved reads.
-
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths
@@ -143,3 +139,18 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |
+
+## Ascend 950 MegaMoE operator settings
+
+The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+uses the following environment variables. Apply identical runtime settings
+on all eight ranks before creating the buffer. These are independent of
+the vLLM service configuration.
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `AFD_MAX_MBT` | `8192` | Build-time token budget across both A slots. Accepts 1 to 131072. Each slot rounds half the budget up to a power of two, with a minimum of 4096 rows. Rebuild after changing the budget. |
+| `AFD_DG_MERGE_LIMIT` | `4` | CP1 can claim 1 to 8 ready slots for the same layer. Set 1 to disable merging. CP2 and CP4 use fixed groups. |
+| `AFD_DG_SOURCE_ORDER` | `interleaved` | Read routed rows in interleaved or `contiguous` order. |
+| `AFD_DG_COMBINE_TRANSPORT` | `urma` | Return directly to the originating A rank using URMA WRITE or `mte`. |
+| `AFD_DG_FFN_PROFILE` | `0` | Set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
