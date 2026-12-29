@@ -24,6 +24,8 @@ from afd_plugin.validation import (
 )
 from tests.unit.fakes.platform import install_a3_vendors
 
+pytestmark = pytest.mark.usefixtures("afd_vendor")
+
 
 def _install_fake_vllm_config(monkeypatch):
     vllm_module = types.ModuleType("vllm")
@@ -522,7 +524,7 @@ def _npu_case(case_id, *, worker, keeps_dbo, dbo=True, revalidate=False, **kwarg
     ],
 )
 def test_config_validation_npu_outcome(
-    monkeypatch, engine_args, revalidate, worker, keeps_dbo, afd_vendor
+    monkeypatch, engine_args, revalidate, worker, keeps_dbo
 ):
     arg_utils_module, _npu_platform, events = _install_fake_npu_config(monkeypatch)
     _load_patch_module()
@@ -561,7 +563,6 @@ def test_a3_vendor_order_at_engine_config_creation(monkeypatch, afd_vendor, acti
 
 def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     monkeypatch,
-    afd_vendor,
 ):
     arg_utils_module, npu_platform, _events = _install_fake_npu_config(monkeypatch)
     _load_patch_module()
@@ -588,7 +589,7 @@ def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     ],
 )
 def test_v41_dbo_revalidation_uses_native_runner_checks(
-    monkeypatch, connector, image_limit, lora, rejection, afd_vendor
+    monkeypatch, connector, image_limit, lora, rejection
 ):
     native = pytest.importorskip("vllm.config.vllm")
     # Run the pinned validator that rejects PCP/multimodal DBO. Isolate the
