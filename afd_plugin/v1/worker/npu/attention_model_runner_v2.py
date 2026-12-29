@@ -43,11 +43,15 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_dbo_dispatch,
     use_npu_ubatch_factory,
 )
+from afd_plugin.compat.patches.npu.v41_full_graph import (
+    use_v41_a5_padding_mask,
+    use_v41_full_graph_support,
+)
 from afd_plugin.compat.patches.npu.v41_prompt_tail import (
     use_v41_prompt_tail_metadata,
 )
 from afd_plugin.compat.patches.npu.v41_shutdown import drain_before_engram_shutdown
-from afd_plugin.config import AFDConfig, parse_afd_config
+from afd_plugin.config import AFDConfig, is_v41_attention, parse_afd_config
 from afd_plugin.connectors import (
     AFDConnectorBase,
     AFDConnectorFactory,
@@ -489,7 +493,16 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
         # ### PATCH START: create the native NPU ubatch adapter.
-        with use_npu_ubatch_factory(self):
+        full_graph_scope = (
+            use_v41_full_graph_support()
+            if (
+                is_v41_attention(self.vllm_config)
+                and self.vllm_config.compilation_config.cudagraph_mode
+                == CUDAGraphMode.FULL
+            )
+            else nullcontext()
+        )
+        with full_graph_scope, use_npu_ubatch_factory(self):
             super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context)
         if self.ubatch_runner is not None:
             # Use the native request capacity, including FIA's padding row,
@@ -556,7 +569,16 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         # AscendInputBatch in both native dummy/capture branches.
         try:
             with (
-                use_v41_prompt_tail_metadata(),
+                use_v41_prompt_tail_metadata()
+                if is_v41_attention(self.vllm_config)
+                else nullcontext(),
+                use_v41_a5_padding_mask()
+                if (
+                    is_v41_attention(self.vllm_config)
+                    and self.vllm_config.compilation_config.cudagraph_mode
+                    == CUDAGraphMode.FULL
+                )
+                else nullcontext(),
                 _use_afd_capture_input_preparation(self, event_tracker),
                 _use_afd_ubatch_preparation(self, event_tracker),
                 use_afd_metadata_provider(
@@ -629,7 +651,16 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         )
         try:
             with (
-                use_v41_prompt_tail_metadata(),
+                use_v41_prompt_tail_metadata()
+                if is_v41_attention(self.vllm_config)
+                else nullcontext(),
+                use_v41_a5_padding_mask()
+                if (
+                    is_v41_attention(self.vllm_config)
+                    and self.vllm_config.compilation_config.cudagraph_mode
+                    == CUDAGraphMode.FULL
+                )
+                else nullcontext(),
                 self.connector.attention_step()
                 if self.connector is not None
                 else nullcontext(),

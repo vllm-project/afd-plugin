@@ -63,11 +63,23 @@ def test_batch_with_effective_prefill_preserves_original_and_zero_pads():
     assert masked.is_prefilling_np.tolist() == [False, False, False, False]
     assert masked.prefill_runs_as_decode_np is None
     assert masked.has_prefill is False
+    # Native graph admission decision must never be overwritten.
     assert masked.decode_graph_eligible is True
     # Original request flags must stay untouched for scheduler/KV components.
     assert batch.is_prefilling_np.tolist() == [False, True, True, True]
     assert batch.prefill_runs_as_decode_np.tolist() == [False, True, True, False]
     assert batch.has_prefill is True
+
+    # Also verify False decode_graph_eligible is preserved (never forced True).
+    ineligible = Batch(
+        num_reqs=3,
+        is_prefilling_np=raw_pf,
+        prefill_runs_as_decode_np=runs_as_dec,
+        has_prefill=True,
+        decode_graph_eligible=False,
+    )
+    masked_ineligible = batch_with_effective_prefill(ineligible, num_reqs_padded=4)
+    assert masked_ineligible.decode_graph_eligible is False
 
 
 def test_use_v41_prompt_tail_metadata_patches_and_restores():

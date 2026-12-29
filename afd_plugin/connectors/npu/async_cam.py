@@ -468,7 +468,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 getattr(cudagraph_mode, "name", cudagraph_mode) or "NONE"
             ).upper()
             use_graph_cam_ops = (
-                extra_info.cam_v2_pd_role == "da"
+                extra_info.cam_v2_pd_role in ("pa", "da")
                 and not self.vllm_config.model_config.enforce_eager
                 and cudagraph_mode_name in ("FULL", "FULL_DECODE_ONLY")
             )

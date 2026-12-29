@@ -365,6 +365,7 @@ def _prepare_shared_runner(
     )
     runner.num_ubatches = 2
     runner.stages = stages
+    runner._stage_block_tables = [None, None]
     runner.ubatch_query_start_loc = runner.ubatch_seq_lens = (None, None)
     runner.vllm_config = SimpleNamespace(additional_config={})
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])

@@ -479,9 +479,18 @@ class CamV2A5PDSession(CamV2A5Session):
             generation = 1 + self.sequence * self._pa_span
             wire = self.dispatch_operands(x_input)
             if self._use_graph_cam_ops():
-                self.ensure_graph_txn_state(self.device)
+                if self.dispatch_fp8:
+                    raise RuntimeError(
+                        "CAM V2 graph ops currently require BF16 dispatch"
+                    )
+                stage = context.metadata.stage_idx
+                self.ensure_graph_txn_state(
+                    self.device,
+                    num_windows=1,
+                    num_stages=stage + 1,
+                )
                 if not torch.npu.is_current_stream_capturing():
-                    self._graph_valid_tokens[0].fill_(valid_rows)
+                    self._graph_valid_tokens[stage].fill_(valid_rows)
                 dispatch_op = getattr(
                     self.ops,
                     "afd_cam_v2_dispatch_send_graph",
@@ -502,13 +511,13 @@ class CamV2A5PDSession(CamV2A5Session):
                     a["control"],
                     self._graph_issue_domain,
                     self._graph_txn_cells[0],
-                    self._graph_valid_tokens[0],
+                    self._graph_valid_tokens[stage],
                     self.transport_ranks,
                     self.transport_rank,
                     rows,
                     0,
                     0,
-                    0,
+                    1,
                     self.layer_slot[context.metadata.layer_idx],
                     self.pa_round_tokens,
                 )
@@ -556,7 +565,11 @@ class CamV2A5PDSession(CamV2A5Session):
         t, a = self.topology, self.arena
         with torch.npu.stream(self.stream):
             if self._use_graph_cam_ops():
-                self.ensure_graph_txn_state(self.device)
+                self.ensure_graph_txn_state(
+                    self.device,
+                    num_windows=1,
+                    num_stages=stage + 1,
+                )
                 combine_op = getattr(
                     self.ops,
                     "afd_cam_v2_combine_recv_graph",

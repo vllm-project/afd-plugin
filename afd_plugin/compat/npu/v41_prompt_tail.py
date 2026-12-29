@@ -67,8 +67,6 @@ def batch_with_effective_prefill(
         updates["prefill_runs_as_decode_np"] = None
     if hasattr(batch, "has_prefill"):
         updates["has_prefill"] = has_effective_prefill
-    if hasattr(batch, "decode_graph_eligible"):
-        updates["decode_graph_eligible"] = not has_effective_prefill
     if is_dataclass(batch) and not isinstance(batch, type):
         return replace(batch, **updates)
     copied = copy(batch)
