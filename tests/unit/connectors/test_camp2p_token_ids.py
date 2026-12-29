@@ -777,6 +777,11 @@ def test_the_control_payload_mode_is_checked_against_the_local_one(
         assert connector.control_plane.recv_dp_metadata_list() is payload
 
 
+MXFP8_PLANAR_V1 = 0x104
+MXFP8_OTHER_LAYOUT = 0x204
+MXFP8_WINDOW_TOO_SMALL = -2
+
+
 class _FakeGathered:
     """Stand-in for the int32 mode tensor the handshake writes back."""
 
@@ -800,6 +805,9 @@ def _init_pair(
     topk=2,
     gate=None,
     gates=None,
+    layout=MXFP8_PLANAR_V1,
+    window_mb=None,
+    hidden_size=16,
 ):
     """Drive the real startup handshake for a 1A1F pair and record every event."""
     import types as _types
@@ -883,7 +891,15 @@ def _init_pair(
     from afd_plugin.config import AFDConfig
 
     monkeypatch.setattr(mxfp8_module, "a2e_accepts_mxfp8_arguments", lambda: True)
-    vllm_config = _vllm_config(extra_config={"quant_mode": mode})
+    native = ModuleType("afd_plugin._C_ascend")
+    if layout is not None:
+        vars(native)["A2E_MXFP8_LAYOUT"] = layout
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    extra = {"quant_mode": mode}
+    if window_mb is not None:
+        extra["hccl_buffer_size"] = window_mb
+    vllm_config = _vllm_config(extra_config=extra)
+    vllm_config.model_config.hf_config.hidden_size = hidden_size
     vllm_config.scheduler_config.max_num_batched_tokens = bound
     vllm_config.model_config.hf_config.num_experts_per_tok = topk
     try:
@@ -947,7 +963,7 @@ def _init_pair(
             "ffn",
             4,
             [[4, 0], [4, 1024]],
-            [1, 1],
+            [MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
             "MC2",
             ["afd", "mode_gather", "verdict_gather", "afd_moe", "p2p"],
             None,
@@ -957,7 +973,7 @@ def _init_pair(
             "attention",
             4,
             [[4, 0], [4, 1024]],
-            [1, 1],
+            [MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
             "ALLGATHER",
             ["afd", "mode_gather", "verdict_gather", "p2p"],
             None,
@@ -987,7 +1003,7 @@ def _init_pair(
             "ffn",
             4,
             [[4, 0], [4, 1024]],
-            [0, 1],
+            [0, MXFP8_PLANAR_V1],
             "ALLTOALL",
             ["afd", "mode_gather", "verdict_gather"],
             "chose another path",
@@ -997,7 +1013,7 @@ def _init_pair(
             "attention",
             4,
             [[4, 0], [4, 1024]],
-            [0, 1],
+            [0, MXFP8_PLANAR_V1],
             "ALLTOALL",
             ["afd", "mode_gather", "verdict_gather"],
             "refused by the FFN role",
@@ -1049,7 +1065,7 @@ def test_startup_handshake_asks_the_selector_about_attentions_bound(monkeypatch,
         mode=4,
         bound=512,
         gathered_modes=[[4, 0], [4, 1024]],
-        verdicts=[1, 1],
+        verdicts=[MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
         selector=selector,
     )
 
@@ -1072,7 +1088,7 @@ def test_startup_handshake_reports_a_selector_failure_to_both_roles(monkeypatch,
         role="ffn",
         mode=4,
         gathered_modes=[[4, 0], [4, 1024]],
-        verdicts=[0, 1],
+        verdicts=[0, MXFP8_PLANAR_V1],
         selector=explode,
     )
 
@@ -1164,7 +1180,7 @@ def test_the_routing_id_bound_is_judged_from_the_attention_role(monkeypatch, on_
         mode=4,
         bound=8192,
         gathered_modes=[[4, 0], [4, 4096]],
-        verdicts=[1, 1],
+        verdicts=[MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
         selector=lambda *args, **kwargs: "MC2",
         topk=6,
     )
@@ -1172,6 +1188,63 @@ def test_the_routing_id_bound_is_judged_from_the_attention_role(monkeypatch, on_
     assert error is None, "the FFN rejected a valid pair on its own limit"
     assert seen == ["afd", "mode_gather", "verdict_gather", "afd_moe", "p2p"]
     assert published[0] == [4, 0, 1]
+
+
+@pytest.mark.parametrize(
+    "role,layout,peer",
+    [
+        ("attention", MXFP8_PLANAR_V1, 1),  # pre-versioning success verdict
+        ("ffn", MXFP8_PLANAR_V1, MXFP8_OTHER_LAYOUT),
+        ("attention", None, MXFP8_PLANAR_V1),
+        ("ffn", MXFP8_OTHER_LAYOUT, MXFP8_PLANAR_V1),
+    ],
+)
+def test_mxfp8_requires_a_shared_native_layout(monkeypatch, on_a5, role, layout, peer):
+    seen, _, error, _ = _init_pair(
+        monkeypatch,
+        role=role,
+        mode=4,
+        bound=1024,
+        gathered_modes=[[4, 0], [4, 1024]],
+        verdicts=[peer, peer],
+        layout=layout,
+    )
+    assert error is not None and "wire layout" in str(error)
+    assert seen == ["afd", "mode_gather", "verdict_gather"]
+
+
+@pytest.mark.parametrize(
+    "role,override,env,peer,accepted",
+    [
+        ("attention", 8, 512, 1, False),
+        ("ffn", None, 25, MXFP8_PLANAR_V1, False),
+        ("ffn", 26, 8, MXFP8_PLANAR_V1, True),
+        ("attention", None, 26, MXFP8_WINDOW_TOO_SMALL, False),
+    ],
+)
+def test_mxfp8_window_covers_both_transfers(
+    monkeypatch, on_a5, role, override, env, peer, accepted
+):
+    # The BF16 return occupies 24 MiB after 1 MiB of state and 1 KiB
+    # of rank offset. 25 MiB fits the forward packet but misses the return.
+    monkeypatch.setenv("HCCL_BUFFSIZE", str(env))
+    seen, published, error, _ = _init_pair(
+        monkeypatch,
+        role=role,
+        mode=4,
+        bound=3072 if role == "attention" else 0,
+        gathered_modes=[[4, 0], [4, 3072]],
+        verdicts=[peer, peer],
+        window_mb=override,
+        hidden_size=4096,
+        topk=6,
+    )
+    if accepted:
+        assert error is None
+        assert published[-1] == [MXFP8_PLANAR_V1]
+    else:
+        assert error is not None and "HCCL window" in str(error)
+        assert seen == ["afd", "mode_gather", "verdict_gather"]
 
 
 def test_the_handshake_rejects_a_bound_the_ids_cannot_fit(monkeypatch, on_a5):
@@ -1182,7 +1255,7 @@ def test_the_handshake_rejects_a_bound_the_ids_cannot_fit(monkeypatch, on_a5):
         mode=4,
         bound=8192,
         gathered_modes=[[4, 0], [4, 8150]],
-        verdicts=[1, 1],
+        verdicts=[MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
         selector=lambda *args, **kwargs: "MC2",
         topk=6,
     )
@@ -1197,7 +1270,7 @@ def test_the_handshake_rejects_a_bound_the_ids_cannot_fit(monkeypatch, on_a5):
         mode=4,
         bound=8150,
         gathered_modes=[[4, 0], [4, 8150]],
-        verdicts=[1, 1],
+        verdicts=[MXFP8_PLANAR_V1, MXFP8_PLANAR_V1],
         selector=lambda *args, **kwargs: "MC2",
         topk=6,
     )

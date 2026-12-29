@@ -76,7 +76,8 @@ For native DBO or explicit ubatching, AFD selects
 V4-Flash deployments use an FP8 indexer cache. This is independent of
 CAMP2P transport quantization. To enable `connector_extra_config.quant_mode=4`,
 follow the [A5 MXFP8 requirements](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#mxfp8-transport-quant_mode4)
-on both roles.
+on both roles. The startup check covers the native layout and the HCCL
+window for both directions of each transfer.
 
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.

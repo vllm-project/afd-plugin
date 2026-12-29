@@ -160,4 +160,9 @@ TORCH_LIBRARY(afd_ascend, ops) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "AFD Ascend A2E/E2A custom operator bindings";
+#ifdef AFD_TARGET_A5
+  // High byte: planar layout revision. Low byte: A2E quantization mode.
+  constexpr int kMxFp8PlanarV1 = 0x104;
+  m.attr("A2E_MXFP8_LAYOUT") = kMxFp8PlanarV1;
+#endif
 }

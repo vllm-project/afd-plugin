@@ -368,6 +368,12 @@ combined width per token is odd, the binding appends one padding byte per
 token at the end of the buffer. The 16-bit storage view preserves every bit.
 The routing tensors, ACLNN signature and CANN kernel are unchanged. Mode 0
 retains its five outputs. Mode 4 returns the scale as its sixth output.
+For paired ranks the CANN host shape uses the batch size directly, matching
+the Torch allocation. The extension reports planar layout ID `0x104`
+(revision 1, mode 4). The startup verdict for mode 4 uses this ID for
+success so a legacy peer expecting `1` also rejects a mixed deployment.
+The verdict covers the A5 window at the largest published Attention batch,
+including the rank offset and the BF16 return.
 
 The build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
 CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:

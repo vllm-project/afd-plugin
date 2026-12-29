@@ -7,7 +7,7 @@ For the tested four-card Ascend layouts, follow the
 [950DT E2E commands](../tests/e2e/README.md#four-card-ascend-950dt).
 The eight-card [V4-Flash MXFP8 case](../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus)
 requires matching [A5 extensions](../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md#mxfp8-transport-quant_mode4)
-on both roles.
+and sufficient HCCL window capacity on both roles.
 
 ## Directory layout
 

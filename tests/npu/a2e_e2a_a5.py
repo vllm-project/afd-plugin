@@ -8,6 +8,7 @@ avoids the ``test_*.py`` pattern so collection does not import torch_npu.
 Run:
 
     AFD_TEST_DEVICES=2,3 python tests/npu/a2e_e2a_a5.py
+    AFD_TEST_E=4 AFD_TEST_DEVICES=0,1,2,3,4,5,6,7 python tests/npu/a2e_e2a_a5.py
 
 Environment:
     AFD_TEST_DEVICES  physical NPU ids, default ``2,3``
@@ -203,6 +204,8 @@ def check_mxfp8_packet(rank: int, role_size: int, group: str, hidden_size: int) 
     torch.npu.synchronize()
     assert len(packet) == 6
     if not sending:
+        assert packet[3].shape == (1,)
+        assert packet[4].shape == (tokens,)
         assert packet[0].dtype == torch.float8_e4m3fn and packet[0].is_contiguous()
         assert packet[5].dtype == torch.float8_e8m0fnu and packet[5].is_contiguous()
         assert torch.equal(packet[0].view(torch.uint8).cpu(), values)

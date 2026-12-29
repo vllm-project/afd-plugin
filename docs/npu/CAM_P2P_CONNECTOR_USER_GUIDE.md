@@ -148,7 +148,7 @@ the FFN machine's reachable IP as `host`.
 | `attn_core_num` / `ffn_core_num` | `int` | unset | Positive role-specific override for `core_num`. |
 | `quant_mode` | `int` | `0` | A2E transport quantization. `0` carries a BF16 activation; `4` carries an E4M3 activation with its E8M0 MX scale. Other values are rejected. `4` requires the preconditions in [MXFP8 transport](#mxfp8-transport-quant_mode4). |
 | `compute_gate_on_attention` | `bool` | `false` | Kept for backwards compatibility with older configurations and ignored for routing placement: transport derives the gate from the payload it actually carries. Omit it when deploying and set the common `afd.compute_gate_on_attention` field instead. |
-| `hccl_buffer_size` | `int` | unset | Positive CAMP2P HCCL buffer size in MB. The override applies to every connector-owned `afd*` communication domain and the FFN-side `afd_moe` domain; the Gloo control group is unaffected. When unset, HCCL uses `HCCL_BUFFSIZE`, then its built-in default. Use the same value on all members of each HCCL domain. |
+| `hccl_buffer_size` | `int` | unset | Positive CAMP2P HCCL buffer size in MB. The override applies to every connector-owned `afd*` communication domain and the FFN-side `afd_moe` domain; the Gloo control group is unaffected. When unset, the fallback is `HCCL_BUFFSIZE`, then the HCCL default except for [mode 4 data groups](#mxfp8-transport-quant_mode4). Use the same value on all members of each HCCL domain. |
 
 The per-domain setting avoids increasing buffers for unrelated TP, DP, or EP
 process groups. `HCCL_BUFFSIZE` remains a process-wide fallback.
@@ -190,6 +190,13 @@ Construction rejects the mode unless all of the following hold on every rank:
   carries `batch_size x topk` int32 ids into a single UB region, which allows
   8,149 tokens at `topk=6` (195,584 bytes). Exceeding it fails in the startup
   handshake on both roles, before `afd_moe` and `p2p` are created;
+- each data group has enough space for the larger of the packed A2E
+  packet (including routing) and the BF16 E2A return. The check includes
+  the 1 MiB state area and the largest rank offset. At 4A4F, 3,072 rows,
+  hidden width 4,096 and top-k 6, the return needs just over 25 MiB
+  including those offsets. Mode 4 sets each `afd*` data group's window to
+  `hccl_buffer_size`, then `HCCL_BUFFSIZE`, then 200 MiB in order of
+  precedence. This fallback does not change the `afd_moe` group;
 - the installed `a2e` operator takes `x_scale` and `quant_mode` and returns the
   received scale. The check inspects the operator schema, and an unreadable
   schema is treated as unsupported.
@@ -198,7 +205,9 @@ The bundled A5 binding concatenates the raw E4M3 and E8M0 bytes once on
 Attention. FFN views the received buffer as two contiguous tensors. Both
 roles use the [same packet layout](../design/module/execution_platforms.md#ascend-native-operators-and-packaging).
 A separately built operator with the same argument names can use a different
-layout. Mixing these builds across roles is unsupported.
+layout. Before any transfer, each role publishes the native layout ID in
+its startup verdict. An unversioned operator or a conflicting layout fails
+the handshake.
 
 The handshake runs for every mode, including `quant_mode=0`. Two A/F roles on
 different versions cannot agree on it: the older side never joins the collective,

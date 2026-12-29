@@ -137,6 +137,17 @@ namespace optiling {
 }
 
 namespace ge {
+    // Paired FFN ranks receive exactly one Attention batch. Applying the
+    // fan-in rounding to batchSize itself overstates every FFN output.
+    constexpr int A2eReceiveRows(int batchSize, int attentionRankSize, int expertRankSize)
+    {
+        if (attentionRankSize == expertRankSize) {
+            return batchSize;
+        }
+        return batchSize * (attentionRankSize + expertRankSize - 1) / expertRankSize;
+    }
+    static_assert(A2eReceiveRows(5, 4, 4) == 5, "4A4F preserves the five packet rows");
+
     static ge::graphStatus InferShape(gert::InferShapeContext* context)
     {
         auto attrPointers = context->GetAttrs();
@@ -146,7 +157,7 @@ namespace ge {
         int expertRankSize = *(attrPointers->GetInt(ATTR_ENUM_EP_RANK_SIZE));
         int attentionRankSize = *(attrPointers->GetInt(ATTR_ENUM_ATTN_RANK_SIZE));
         int rank = *(attrPointers->GetInt(ATTR_ENUM_RANK));
-        batchSize = batchSize * (attentionRankSize + expertRankSize - 1) / expertRankSize;
+        batchSize = A2eReceiveRows(batchSize, attentionRankSize, expertRankSize);
 
         gert::Shape* expandXShape = context->GetOutputShape(0);
         expandXShape->SetDimNum(2);

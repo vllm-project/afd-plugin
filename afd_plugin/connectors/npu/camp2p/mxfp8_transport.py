@@ -11,6 +11,7 @@ original twelve-argument call.
 
 from __future__ import annotations
 
+import os
 from typing import Final
 
 import torch
@@ -35,6 +36,50 @@ A2E_MX_SCALE_DTYPE: Final[torch.dtype] = torch.float8_e8m0fnu
 #: Return values the MXFP8 contract needs: the BF16 four past the activation plus
 #: the received E8M0 scale.
 A2E_MX_RETURN_VALUES: Final[int] = 6
+
+
+# A5 MTE uses the same window in both directions. The rank offset follows
+# the state region in a2e.h and e2a.h. Sizes here are bytes except for HCCL's
+# process-group option, which is expressed in MiB.
+_MIB: Final = 1024 * 1024
+_STATE_BYTES: Final = _MIB
+_RANK_STEP_BYTES: Final = 1024
+_LANE_BYTES: Final = 2
+_INT32_BYTES: Final = 4
+_WEIGHT_BYTES: Final = 4
+_DEFAULT_WINDOW_MIB: Final = 200
+
+# In the existing verdict collective, legacy peers send 1 on success. A
+# versioned success makes a mixed group reject the exchange on both sides.
+PLANAR_V1: Final = 0x104
+UNKNOWN_LAYOUT: Final = -1
+WINDOW_TOO_SMALL: Final = -2
+
+
+def window_size_mib(override: int | None) -> int:
+    """Pin the checked size on each data group, including the fallback."""
+    if override is not None:
+        return override
+    return int(os.environ.get("HCCL_BUFFSIZE", _DEFAULT_WINDOW_MIB))
+
+
+def transport_verdict(
+    *, window_mib: int, world_size: int, rows: int, hidden_size: int, topk: int
+) -> int:
+    """Publish a rejection to peers before either side enters the MTE copy."""
+    groups = (hidden_size + A2E_MX_GROUP_SIZE - 1) // A2E_MX_GROUP_SIZE
+    packed_row = (hidden_size + groups + _LANE_BYTES - 1) // _LANE_BYTES * _LANE_BYTES
+    routing = topk * (_INT32_BYTES + _WEIGHT_BYTES)
+    a2e = _INT32_BYTES + rows * (routing + packed_row)
+    e2a = rows * hidden_size * _LANE_BYTES
+    offset = _STATE_BYTES + (world_size - 1) * _RANK_STEP_BYTES
+    if offset + max(a2e, e2a) > window_mib * _MIB:
+        return WINDOW_TOO_SMALL
+    try:
+        from afd_plugin._C_ascend import A2E_MXFP8_LAYOUT
+    except ImportError:
+        return UNKNOWN_LAYOUT
+    return PLANAR_V1 if A2E_MXFP8_LAYOUT == PLANAR_V1 else UNKNOWN_LAYOUT
 
 
 def _require_a5_device() -> None:

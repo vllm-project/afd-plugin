@@ -463,6 +463,7 @@ def _require_one_path_verdict(
     verdicts: list[int],
     *,
     is_attention: bool,
+    mxfp8: bool,
     failure: Exception | None,
 ) -> None:
     """Fail every rank when any of them cannot run a supported FFN path.
@@ -471,7 +472,19 @@ def _require_one_path_verdict(
     Attention side keeps the same verdict and raises here, before `afd_moe` and
     `p2p` exist, instead of entering an A2E the peer will never answer.
     """
-    if all(int(verdict) == A2E_MOE_PATH_OK for verdict in verdicts):
+    if mxfp8_transport.WINDOW_TOO_SMALL in verdicts:
+        raise RuntimeError(
+            "CAMP2P quant_mode=4 HCCL window is too small for the A2E packet "
+            "or BF16 E2A return. Increase hccl_buffer_size or HCCL_BUFFSIZE "
+            "on all ranks, or lower Attention --max-num-batched-tokens",
+        )
+    expected = mxfp8_transport.PLANAR_V1 if mxfp8 else A2E_MOE_PATH_OK
+    if mxfp8 and any(v not in (expected, A2E_MOE_PATH_UNSUPPORTED) for v in verdicts):
+        raise RuntimeError(
+            "CAMP2P quant_mode=4 requires the planar v1 A2E wire layout on all "
+            "ranks. Upgrade the plugin and A5 extension together on both roles",
+        )
+    if all(int(verdict) == expected for verdict in verdicts):
         return
     if is_attention:
         raise RuntimeError(
@@ -661,6 +674,10 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         num_ubatches = max(1, self.vllm_config.parallel_config.num_ubatches)
         self.afd_pg_list = []
         self.hccl_comm_name_list = []
+        mxfp8 = self.quant_mode == A2E_QUANT_MODE_MXFP8
+        data_window_mb = self.hccl_buffer_size_mb
+        if mxfp8:
+            data_window_mb = mxfp8_transport.window_size_mib(data_window_mb)
         for ubatch_idx in range(num_ubatches):
             group_name = "afd" if ubatch_idx == 0 else f"afd{ubatch_idx}"
             afd_pg = init_afd_process_group(
@@ -670,9 +687,7 @@ class CAMP2pAFDConnector(AFDConnectorBase):
                 rank=self.world_rank,
                 group_name=group_name,
                 timeout=timedelta(minutes=30),
-                pg_options=create_hccl_process_group_options(
-                    self.hccl_buffer_size_mb,
-                ),
+                pg_options=create_hccl_process_group_options(data_window_mb),
             )
             self.afd_pg_list.append(afd_pg)
             backend = afd_pg._get_backend(torch.device("npu"))
@@ -713,7 +728,8 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         # routing ids with it on; a mixed pair exchanges payloads and then reads
         # one as the other, so the disagreement has to fail here.
         _require_one_gate(rows[:, 2].tolist(), gate_on)
-        if self.quant_mode == A2E_QUANT_MODE_MXFP8:
+        transport = A2E_MOE_PATH_OK
+        if mxfp8:
             # The ids of one call have to fit the UB region, and both roles
             # judge that from the same published bound.
             rows_max = A2E_MX_GATE_UB_BYTES // (self.num_experts_per_tok * 4)
@@ -726,12 +742,22 @@ class CAMP2pAFDConnector(AFDConnectorBase):
                     f"publishes {attention_rows}. Lower --max-num-batched-tokens "
                     "on the Attention role or keep quant_mode=0",
                 )
-        if self.quant_mode == A2E_QUANT_MODE_MXFP8 or gate_on:
+            assert data_window_mb is not None
+            transport = mxfp8_transport.transport_verdict(
+                window_mib=data_window_mb,
+                world_size=world_size,
+                rows=attention_rows,
+                hidden_size=self.hidden_size,
+                topk=self.num_experts_per_tok,
+            )
+        if mxfp8 or gate_on:
             # Mode 4 always carries routing; mode 0 does so only with the gate on,
             # which is why a gate-off BF16 pair still exchanges one collective.
             # The selector is asked about the batch Attention can send, and a
             # rejection is settled on both roles before the groups exist.
             verdict, failure = self._moe_path_verdict(rows)
+            if verdict == A2E_MOE_PATH_OK:
+                verdict = transport
             gathered_verdicts = torch.empty(
                 world_size,
                 dtype=torch.int32,
@@ -745,6 +771,7 @@ class CAMP2pAFDConnector(AFDConnectorBase):
             _require_one_path_verdict(
                 gathered_verdicts.tolist(),
                 is_attention=self.afd_config.role == "attention",
+                mxfp8=mxfp8,
                 failure=failure,
             )
 
