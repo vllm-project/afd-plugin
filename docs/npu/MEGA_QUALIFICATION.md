@@ -1,8 +1,22 @@
 # A5 async Mega device qualification
 
-> **A5 operator migration**  The legacy CANN Async Mega service and its
-> qualification commands apply to the upstream `b5454a3a` checkout. This branch
-> removes that native ABI. Framework integration is pending.
+## DeepGEMM 4A4F
+
+Use the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+and the existing `mega_device_guard` launcher below. Select and reserve all
+eight devices and use `--nproc-per-node=8`. The `mega_precision` and
+`mega_performance` modules now default to 4A4F, H5120/I2304/E384/K6.
+`--tp` is the number of A ranks per DP (1, 2 or 4). Use `--tokens 4096 --capacity 4096` for a 4K run. Capacity cannot exceed the built slot size.
+
+The harness uses one slot and disables dynamic merging to keep one FFN call
+per DP on each F. The reference includes the unweighted shared FP8 expert
+and applies route weights before the second MXFP8 quantization. Event
+times include peer waits and exclude input packing and CPU checks.
+
+## Legacy CANN qualification
+
+The following commands, geometry and results apply to upstream `b5454a3a`.
+The DeepGEMM framework connector is pending.
 
 Device-test follow-up to [PR #603](https://github.com/vllm-project/afd-plugin/pull/603).
 The standalone harness exercises the bundled `afd_async_atten_send`,

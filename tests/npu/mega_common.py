@@ -24,24 +24,24 @@ from typing import TYPE_CHECKING
 from tests.npu import mega_reference
 
 if TYPE_CHECKING:
-    import torch
+    pass
 
 
 def arguments(performance: bool) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--attention-ranks", type=int, default=2)
-    parser.add_argument("--ffn-ranks", type=int, default=2)
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--tokens", type=int, default=16)
-    parser.add_argument("--capacity", type=int, default=32)
-    parser.add_argument("--hidden", type=int, default=1024)
-    parser.add_argument("--intermediate", type=int, default=256)
-    parser.add_argument("--experts", type=int, default=8)
-    parser.add_argument("--top-k", type=int, default=2)
-    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--attention-ranks", type=int, default=4)
+    parser.add_argument("--ffn-ranks", type=int, default=4)
     parser.add_argument(
-        "--weight-precision", choices=("mxfp4", "mxfp8"), default="mxfp4"
+        "--tp", type=int, default=1, help="Attention ranks per DP (CP width)"
     )
+    parser.add_argument("--tokens", type=int, default=16)
+    parser.add_argument("--capacity", type=int, default=4096)
+    parser.add_argument("--hidden", type=int, default=5120)
+    parser.add_argument("--intermediate", type=int, default=2304)
+    parser.add_argument("--experts", type=int, default=384)
+    parser.add_argument("--top-k", type=int, default=6)
+    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--weight-precision", choices=("mxfp4",), default="mxfp4")
     parser.add_argument("--routing", choices=("random", "hotspot"), default="random")
     parser.add_argument("--uneven", action="store_true")
     parser.add_argument(
@@ -72,19 +72,12 @@ def arguments(performance: bool) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     valid = (
-        args.attention_ranks > 0
-        and args.ffn_ranks > 0
-        and args.tp > 0
-        and args.attention_ranks % args.tp == 0
+        (args.attention_ranks, args.ffn_ranks) == (4, 4)
+        and args.tp in (1, 2, 4)
         and 0 < args.tokens <= args.capacity
-        and args.layers > 0
-        and 1024 <= args.hidden <= 8192
-        and args.hidden % 64 == 0
-        and 256 <= args.intermediate <= 4096
-        and args.intermediate % 128 == 0
-        and args.experts >= args.ffn_ranks
-        and args.experts % args.ffn_ranks == 0
-        and 0 < args.top_k <= min(32, args.experts)
+        and 1 <= args.layers <= 40
+        and (args.hidden, args.intermediate, args.experts, args.top_k)
+        == (5120, 2304, 384, 6)
         and args.iterations > 0
         and args.warmup >= 0
         and args.reference_tokens > 0
@@ -112,14 +105,17 @@ def summarize(samples: list[float]) -> dict[str, float | int]:
     }
 
 
-def weight_bank(args: argparse.Namespace, rank: int) -> tuple[list[torch.Tensor], ...]:
+def weight_bank(args: argparse.Namespace, rank: int) -> list:
     import torch
-    import torch_npu
 
-    local = args.experts // args.ffn_ranks
-    first = (rank - args.attention_ranks) * local
-    bank: tuple[list[torch.Tensor], ...] = ([], [], [], [])
+    from afd_plugin.connectors.npu.async_mega import ops
+
+    shared = rank < args.attention_ranks
+    local = 1 if shared else args.experts // args.ffn_ranks
+    first = -1 if shared else (rank - args.attention_ranks) * local
+    bank = []
     for layer in range(args.layers):
+        pair = []
         for column, (n, k) in enumerate(
             ((2 * args.intermediate, args.hidden), (args.hidden, args.intermediate))
         ):
@@ -132,29 +128,16 @@ def weight_bank(args: argparse.Namespace, rank: int) -> tuple[list[torch.Tensor]
                     projection=column + 1,
                     rows=n,
                     columns=k,
-                    precision=args.weight_precision,
+                    precision="mxfp8" if shared else args.weight_precision,
+                    decode=False,
                 )
                 parts.append(stored)
                 scales.append(scale)
-            dense = torch.stack(parts)
-            if args.weight_precision == "mxfp4":
-                # Construct the byte-container NZ layout directly from logical
-                # rows. Do not use production conversion to define the oracle.
-                packed_k = k // 2
-                physical = dense.reshape(local, n // 16, 16, packed_k // 16, 16)
-                physical = physical.permute(0, 3, 1, 2, 4).contiguous().to("npu")
-                weight = torch_npu.empty_with_format(
-                    (local, n, packed_k), dtype=torch.uint8, device="npu", acl_format=50
-                )
-                if weight.untyped_storage().nbytes() != physical.numel():
-                    raise RuntimeError("unexpected padded FP4 storage")
-                torch.ops.npu.copy_memory_(weight, physical)
-                scale_tensor = torch.stack(scales).to("npu")
-            else:
-                weight = dense.to("npu")
-                scale_tensor = torch.stack(scales).to("npu").view(torch.float8_e8m0fnu)
-            bank[column].append(weight)
-            bank[column + 2].append(scale_tensor)
+            data = parts[0] if shared else torch.stack(parts).view(torch.int8)
+            sf = scales[0] if shared else torch.stack(scales)
+            pair.append((data, sf.view(torch.int16).squeeze(-1)))
+        l1, l2 = ops.transform_weights_for_mega_moe(*pair)
+        bank.append(tuple((w.to("npu"), sf.to("npu")) for w, sf in (l1, l2)))
     return bank
 
 
@@ -174,7 +157,14 @@ def run(performance: bool) -> int:
     import torch.distributed as dist
     import torch_npu
 
-    from afd_plugin.connectors.npu.async_mega import mega_runtime as ops
+    from afd_plugin.connectors.npu.async_mega import ops
+
+    # This harness posts exactly one call per DP and round.
+    if args.tp == 1 and os.environ.setdefault("AFD_DG_MERGE_LIMIT", "1") != "1":
+        raise ValueError("Fixed-count Mega measurements require AFD_DG_MERGE_LIMIT=1")
+    if args.capacity > ops._C._async_dims[3]:
+        raise ValueError("Requested capacity exceeds the built A-slot row limit")
+    config.update(merge_limit=1, transport=ops.selected_transport(None))
 
     rank = int(os.environ["RANK"])
     world = args.attention_ranks + args.ffn_ranks
@@ -194,19 +184,10 @@ def run(performance: bool) -> int:
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=False)
     dist.barrier()
-    buffer = ops.create_mega_split_buffer(
-        group,
-        args.attention_ranks,
-        args.ffn_ranks,
-        args.experts,
-        args.capacity,
-        args.hidden,
-        args.intermediate,
-        args.top_k,
-        attn_ranks_per_dp=args.tp,
-        activation_parameters=(args.clamp, 1.702, 1.0),
-    )
-    bank = weight_bank(args, rank) if rank >= args.attention_ranks else None
+    ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
+    buffer = ops.AsyncMegaBuffer(group, attn_ranks_per_dp=args.tp, clamp=args.clamp)
+    buffer.bind_weights(weight_bank(args, rank))
+    config["source_order"] = buffer.source_order
     torch.npu.synchronize()
     rounds: list[dict] = []
     passed = True
@@ -239,7 +220,15 @@ def run(performance: bool) -> int:
                 top_k=args.top_k,
                 routing=args.routing,
             )
-            device_input = tuple(value.to("npu") for value in cpu_input)
+            # The DG send operator consumes a populated MXFP8 slot.
+            x, ids, scores = cpu_input
+            data, sf = mega_reference.mxfp8(x)
+            device_input = buffer.acquire(0, len(x))
+            sf = sf.reshape(len(x), args.hidden // 32).view(torch.int16)
+            for dst, src in zip(
+                device_input, (data, sf, ids.long(), scores), strict=True
+            ):
+                dst.copy_(src.to("npu"))
         torch.npu.synchronize()
         dist.barrier()
         begin = time.perf_counter()
@@ -250,23 +239,15 @@ def run(performance: bool) -> int:
         events[0].record()
         output = None
         if device_input is not None:
-            start = rank // args.tp * args.tp
-            ticket = ops.atten_send(
-                *device_input,
-                buffer,
-                list(range(start, start + args.tp)),
-                ops.split_sequence(iteration + 1),
-                layer_index=layer,
-            )
+            ticket = ops.async_attn_send(buffer, 0, layer)
             events[1].record()
-            output = ops.atten_recv(ticket, buffer)
+            output = ops.async_attn_recv(buffer, ticket)
             events[2].record()
         else:
-            assert bank is not None
             for call in range(calls):
                 # Exactly one call per published DP. The kernel selects the
                 # ready DP/layer; the host does not pass a source or generation.
-                ops.mega_ffn(*bank, buffer)
+                ops.async_mega_ffn(buffer)
                 events[call + 1].record()
         events[-1].synchronize()
         wall_ms = (time.perf_counter() - begin) * 1000
@@ -274,7 +255,7 @@ def run(performance: bool) -> int:
             "rank": rank,
             "iteration": iteration,
             "layer": layer,
-            "sequence": ops.split_sequence(iteration + 1),
+            "sequence": iteration + 1,
             "host_to_completion_ms": wall_ms,
             "device_chain_ms": events[0].elapsed_time(events[-1]),
         }
@@ -343,7 +324,7 @@ def run(performance: bool) -> int:
     if profiler is not None:
         profiler.stop()
         profiler.export_chrome_trace(str(args.output / f"trace-rank{rank}.json"))
-    buffer.destroy()
+    buffer.finish()
     dist.destroy_process_group(group)
     dist.destroy_process_group()
     if rank == 0:
@@ -357,11 +338,11 @@ def run(performance: bool) -> int:
         report = {
             "schema_version": 2,
             "status": "passed" if passed else "failed",
-            "accuracy_reference": "mxfp8_bf16_contract",
+            "accuracy_reference": "dg_mxfp4_routed_mxfp8_shared",
             "config": config,
             "versions": versions,
             "plugin_commit": head,
-            "sequence_max": ops.SPLIT_SEQUENCE_MAX,
+            "sequence_max": (1 << 32) - 1,
             "rounds": rounds,
             "timing_scope": (
                 "device events include peer waits; host maxima include enqueue overhead"
