@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Summarize formal Mega timing rounds and check their reservation evidence."""
+"""Summarize formal timing rounds from a standalone Mega performance run."""
 
 from __future__ import annotations
 
@@ -15,11 +15,9 @@ from tests.npu.mega_common import summarize
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
-    parser.add_argument("--reservation", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = json.loads(args.result.read_text())
-    reservation = json.loads(args.reservation.read_text())
     rounds = [step for step in result["rounds"] if step["phase"] == "timed"]
     config = result["config"]
     world = config["attention_ranks"] + config["ffn_ranks"]
@@ -29,17 +27,12 @@ def main() -> int:
         if [rank["rank"] for rank in step["ranks"]] != list(range(world)):
             raise ValueError("missing or unordered ranks")
     valid = (
-        result["status"] == "passed"
-        and reservation["status"] == "passed"
-        and bool(result.get("reservation"))
-        and result["reservation"] == reservation["marker"]
-        and result.get("measurement_mode") == "unprofiled"
+        result["status"] == "passed" and result.get("measurement_mode") == "unprofiled"
     )
     lines = [
         "# Mega formal timing summary",
         "",
         f"- Operator report: `{result['status']}`.",
-        f"- Reservation: `{reservation['status']}`.",
         "- Measurement usable under its recorded numerical budgets: "
         f"**{'yes' if valid else 'no'}**.",
         f"- Numerical reference: `{result.get('accuracy_reference', 'legacy_fp32')}`; "

@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Execute the bundled A5 Mega operator chain without a model service.
 # Create: 2026-12-01
-# Note: Device runs require torchrun and an exclusive, monitored NPU allocation.
+# Note: Launch standalone precision and timing directly with torchrun.
 # History: 2026-12-01 create
 """Shared precision/performance runner; --dry-run needs only standard Python."""
 
@@ -170,8 +170,6 @@ def run(performance: bool) -> int:
     world = args.attention_ranks + args.ffn_ranks
     if int(os.environ["WORLD_SIZE"]) != world:
         raise ValueError(f"torchrun requires {world} processes")
-    if performance and not os.environ.get("AFD_MEGA_RESERVED_RUN"):
-        raise RuntimeError("launch performance through tests.npu.mega_device_guard")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     if "950" not in torch.npu.get_device_name():
         raise RuntimeError("Mega qualification requires Ascend 950 (A5)")
@@ -347,7 +345,6 @@ def run(performance: bool) -> int:
             "timing_scope": (
                 "device events include peer waits; host maxima include enqueue overhead"
             ),
-            "reservation": os.environ.get("AFD_MEGA_RESERVED_RUN"),
             "measurement_mode": "diagnostic_trace" if args.trace else "unprofiled",
         }
         timed = [r for r in rounds if r["phase"] == "timed"]

@@ -2,11 +2,24 @@
 
 ## DeepGEMM 4A4F
 
-Use the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
-and the existing `mega_device_guard` launcher below. Select and reserve all
-eight devices and use `--nproc-per-node=8`. The `mega_precision` and
-`mega_performance` modules now default to 4A4F, H5120/I2304/E384/K6.
-`--tp` is the number of A ranks per DP (1, 2 or 4). Use `--tokens 4096 --capacity 4096` for a 4K run. Capacity cannot exceed the built slot size.
+Install the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+and run the standalone modules directly from the repository root on eight
+available devices. Choose a fresh output directory for each run.
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_precision \
+  --layers 1 --tokens 16 --iterations 1 --output results/dg-precision
+torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_performance \
+  --layers 1 --tokens 4096 --capacity 4096 --output results/dg-perf
+python -m tests.npu.mega_report results/dg-perf/result.json \
+  --output results/dg-perf/summary.md
+```
+
+Both modules use 4A4F, H5120/I2304/E384/K6. `--tp` is the number of
+A ranks per DP (1, 2 or 4). Capacity cannot exceed the built slot size.
+The report checks the operator status, timing mode, complete timed rounds,
+rank order and finite timings. It excludes preflight and warmup samples.
+The caller manages device availability for standalone runs.
 
 The harness uses one slot and disables dynamic merging to keep one FFN call
 per DP on each F. The reference includes the unweighted shared FP8 expert
@@ -32,7 +45,7 @@ The standalone harness exercises the bundled `afd_async_atten_send`,
 | `tests/npu/mega_common.py` | Window, layer banks, role launches and reports |
 | `tests/npu/mega_reference.py` | Independent CPU weight decoding and expert arithmetic |
 | `tests/npu/mega_device_guard.py` | Reservation locks, monitoring, timeout and invalidation |
-| `tests/npu/mega_report.py` | Regenerate timing tables from formal rounds and reservation evidence |
+| `tests/npu/mega_report.py` | Regenerate standalone timing tables from formal rounds |
 | `tests/npu/test_mega_harness.py` | CPU-only checks for CLI, guard, report and optional-torch reference |
 | `tests/e2e/models/deepseek_v4_flash/mega_cases.py` | Mega-only deployments and acceptance phases |
 | `tests/e2e/models/deepseek_v4_flash/test_mega_npu.py` | Opt-in entries using the existing Case runner |
@@ -57,7 +70,7 @@ directories. `--dry-run` and collection need no NPU.
 Agree an exclusive time window with other users. Reserve the **whole shared
 communication domain**, including idle cards, to exclude fabric contention.
 `--devices` selects active physical cards; `--reserve` lists all reserved cards.
-Slurm is unnecessary. Performance and E2E require the reservation launcher.
+Slurm is unnecessary. Model E2E runs require the reservation launcher.
 
 The launcher takes sorted per-card `flock` locks, checks idle state, then polls
 `npu-smi` throughout execution. It records ownership by the run marker and
@@ -85,130 +98,8 @@ cooperative and periodic sampling can miss short jobs, so the agreed exclusive
 reservation remains necessary. Keep invalid results; do not silently retry or
 select the fastest samples.
 
-## Standalone precision
-
-```bash
-python -m tests.npu.mega_precision --dry-run
-
-python -m tests.npu.mega_device_guard \
-  --devices 0,1,2,3 --reserve 0,1,2,3,4,5,6,7 \
-  --reservation TEAM-20261201-AM --output results/mega-precision-reservation \
-  -- torchrun --standalone --nproc-per-node=4 -m tests.npu.mega_precision \
-  --output results/mega-precision
-```
-
-Ranks `[0,A)` are Attention, followed by F FFN ranks. Consecutive `--tp`
-Attention ranks form one DP. Each FFN rank owns `experts/F` experts. One window
-serves all DPs. FFN launches exactly `A/TP` calls per round; the device chooses
-the ready DP and layer. No host source/sequence argument or extra idle launch
-is sent to FFN.
-
-Defaults: 2A2F, TP1, H1024/I256/E8/K2, BF16 input, MXFP8 E4M3 transport,
-MXFP4 E2M1 weights, group-32 E8M0 scales, two layers, SwiGLU with clamp 10,
-BF16 combine and no kernel shared experts. Inputs/routes vary by source and
-round; weights/scales vary by expert and layer. All output rows are checked.
-The 97-round default crosses the 1..32 sequence ring three times and also
-exercises the independent FFN launch counter.
-
-Two CPU references use exactly decoded quantized weights and logical `[N,K]`
-tensors independently of the production NZ conversion and Mega kernels. Device banks are separately
-packed into NZ C0=32 FP4 elements (C0=16 bytes). Varied exponents, signs, routes
-and layers expose layout, weighting, wrong-layer and stale-window errors.
-
-The correctness oracle follows the numerical contract: BF16 input -> group-32
-MXFP8 E4M3 -> GMM1 -> BF16 -> clamped SwiGLU -> BF16 -> MXFP8 -> GMM2 -> BF16
--> FP32 routing-weighted sum -> BF16 output. E8M0 scales use the maximum block
-exponent (`2**(floor(log2(max_abs))-8)` for normal values), saturation at 448
-and round-to-nearest-even. Quantization arithmetic is implemented on CPU without
-calling the device quantizer. Weights have already been quantized in both references.
-
-The second oracle retains FP32 activations and arithmetic. Reports separate:
-
-- `accuracy`: actual output versus the quantized-contract oracle; determines pass/fail.
-- `quantization_loss_vs_fp32`: quantized oracle versus FP32 oracle; diagnostic.
-- `total_error_vs_fp32`: actual output versus FP32 oracle; diagnostic.
-
-For correctness both gates must pass, and shape mismatch or NaN/Inf fails:
-
-```text
-||actual - reference||2 <= relative_l2 * ||reference||2 + atol * sqrt(elements)
-max_abs_error <= peak_error * max_abs_reference + atol
-```
-
-Defaults are `relative_l2=0.01`, `peak_error=0.02`, `atol=0.001`, applied to the
-quantized-contract oracle. These residual budgets accommodate accumulation and
-rounding differences and still require A5 qualification. Record any change
-with error evidence. FP32 comparison metrics have no pass/fail budget; they
-measure quantization loss separately. Schema version 2 records
-`accuracy_reference=mxfp8_bf16_contract` so old 5% FP32 gates cannot be mistaken
-for the new check. A failed round stops all ranks consistently and returns nonzero.
-
-Use a fresh process group/output for each case:
-
-| Case | Changes to the example |
-| --- | --- |
-| FP8 weights | `--weight-precision mxfp8` |
-| Uneven inputs | `--uneven --tokens 17 --capacity 32` |
-| Empty TP member | `--tp 2 --empty-member --uneven` |
-| Empty experts / FFN rank without routed rows | `--routing hotspot` |
-| DP2/TP2/EP4 | 8 processes, `--attention-ranks 4 --ffn-ranks 4 --tp 2` |
-| Single token / tail | Separate runs: `--tokens 1`; `--tokens 33 --capacity 64` |
-| DSV4 dimensions | `--hidden 4096 --intermediate 2048 --experts 256 --top-k 6` |
-
-Full dimensions allocate dense expert banks: start with `--layers 1` and check
-memory before increasing layers. Capacity grows the registered window. This
-matrix covers E4M3 transport and BF16 combine. E5M2 transport, quantized combine,
-kernel shared experts and graph capture are outside its scope.
-
-## Performance and traces
-
-```bash
-python -m tests.npu.mega_device_guard \
-  --devices 0,1,2,3 --reserve 0,1,2,3,4,5,6,7 \
-  --reservation TEAM-20261201-AM --output results/mega-perf-reservation \
-  -- torchrun --standalone --nproc-per-node=4 -m tests.npu.mega_performance \
-  --tokens 4096 --capacity 8192 --hidden 4096 --intermediate 2048 \
-  --experts 256 --top-k 6 --layers 1 --output results/mega-perf
-```
-
-Untimed preflight checks each layer before five warmups and 30 measured rounds.
-It checks the first 32 rows per source; `--reference-tokens` controls the sample.
-Run full precision separately. Reports contain raw samples, means/medians/P95,
-separate Attention send/receive events, individual FFN call times and the
-maximum-rank host-to-completion latency. Compare complete rounds when TP changes
-the number of DPs/calls. `tokens` means rows per physical Attention rank: keeping
-it fixed preserves total work/routing for TP1/TP2 comparisons.
-
-All summary statistics select only `rounds[].phase == "timed"`. Use the
-`chain`, `per_rank` and `ffn_calls` summaries; `timing_selection` lists the exact
-included iterations. Precision preflight and warmup remain in raw records for
-diagnosis and must not be pooled into reported averages or percentiles.
-
-Regenerate a Markdown table from raw results without NPU dependencies:
-
-```bash
-python -m tests.npu.mega_report results/mega-perf/result.json \
-  --reservation results/mega-perf-reservation/reservation.json \
-  --output results/mega-perf/summary.md
-```
-
-The report records reference/budgets, sample counts and reservation status.
-Invalid or unmatched reservations and profiled runs produce a diagnostic table
-and a nonzero exit status. A complete set of formal rounds is required.
-
-Gloo barriers/report gathering, input generation/transfers, weight/window setup
-and reference work are outside timing. Events wait for device completion and
-**include peer waiting**. Host maxima also include launch/scheduling overhead.
-Rounds are drained; this measures isolated round latency, while E2E measures
-ubatch throughput. Keep cards, clocks, shapes, seed and capacity fixed. Repeat
-TP1/TP2/TP1 to expose drift; retain all samples. Sweep tokens around 4096 and up
-to capacity; tracing establishes actual wave overlap.
-
-For separate profiling, run `mega_precision --iterations 3 --trace` with a new
-output directory. Each rank, including FFN, exports a `torch_npu` Chrome trace.
-Profiled timings are marked `diagnostic_trace`; use unprofiled measurements for
-comparisons. Traces show the fused kernel envelope. Internal AIV/AIC wave
-overlap requires engine evidence or an instrumented operator build.
+For the older CANN standalone commands and numerical contract, see the
+[qualification guide at `b5454a3a`](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md#standalone-precision).
 
 ## Model E2E matrix
 

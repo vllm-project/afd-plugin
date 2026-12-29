@@ -226,7 +226,6 @@ class MegaReportTests(unittest.TestCase):
     def _sample_result(
         *,
         status: str = "passed",
-        marker: str = "marker-1",
         measurement_mode: str = "unprofiled",
         include_warmup: bool = True,
     ) -> dict:
@@ -256,7 +255,6 @@ class MegaReportTests(unittest.TestCase):
         rounds.extend([make_round("timed", 6.0), make_round("timed", 7.0)])
         return {
             "status": status,
-            "reservation": marker,
             "measurement_mode": measurement_mode,
             "accuracy_reference": "mxfp8_bf16_contract",
             "config": {
@@ -270,19 +268,15 @@ class MegaReportTests(unittest.TestCase):
             "rounds": rounds,
         }
 
-    def _run_report(self, result_data: dict, reservation_data: dict) -> tuple[int, str]:
+    def _run_report(self, result_data: dict) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             result_path = base / "result.json"
-            res_path = base / "reservation.json"
             out_path = base / "summary.md"
             result_path.write_text(json.dumps(result_data))
-            res_path.write_text(json.dumps(reservation_data))
             argv = [
                 "mega_report",
                 str(result_path),
-                "--reservation",
-                str(res_path),
                 "--output",
                 str(out_path),
             ]
@@ -294,9 +288,7 @@ class MegaReportTests(unittest.TestCase):
             return code, out_path.read_text()
 
     def test_report_excludes_preflight_and_warmup_and_accepts_valid_run(self) -> None:
-        code, markdown = self._run_report(
-            self._sample_result(), {"status": "passed", "marker": "marker-1"}
-        )
+        code, markdown = self._run_report(self._sample_result())
         self.assertEqual(code, 0)
         self.assertIn("**yes**", markdown)
         self.assertIn("Included rounds: 2, exclusively `phase=timed`.", markdown)
@@ -305,27 +297,14 @@ class MegaReportTests(unittest.TestCase):
             "| all | max host-to-completion | 2 | 6.500 | 6.500 | 7.000 |", markdown
         )
 
-    def test_report_rejects_invalid_unmatched_or_profiled_runs(self) -> None:
+    def test_report_rejects_failed_or_profiled_runs(self) -> None:
         cases = (
-            (
-                "invalid_reservation",
-                self._sample_result(),
-                {"status": "invalid", "marker": "marker-1"},
-            ),
-            (
-                "mismatched_marker",
-                self._sample_result(marker="marker-1"),
-                {"status": "passed", "marker": "marker-2"},
-            ),
-            (
-                "profiled_run",
-                self._sample_result(measurement_mode="diagnostic_trace"),
-                {"status": "passed", "marker": "marker-1"},
-            ),
+            ("failed_run", self._sample_result(status="failed")),
+            ("profiled_run", self._sample_result(measurement_mode="diagnostic_trace")),
         )
-        for label, result_data, res_data in cases:
+        for label, result_data in cases:
             with self.subTest(case=label):
-                code, markdown = self._run_report(result_data, res_data)
+                code, markdown = self._run_report(result_data)
                 self.assertEqual(code, 1)
                 self.assertIn("**no**", markdown)
 
@@ -333,12 +312,12 @@ class MegaReportTests(unittest.TestCase):
         missing = self._sample_result()
         missing["config"]["iterations"] = 3
         with self.assertRaisesRegex(ValueError, "missing formal timing rounds"):
-            self._run_report(missing, {"status": "passed", "marker": "marker-1"})
+            self._run_report(missing)
 
         unordered = self._sample_result()
         unordered["rounds"][-1]["ranks"].reverse()
         with self.assertRaisesRegex(ValueError, "missing or unordered ranks"):
-            self._run_report(unordered, {"status": "passed", "marker": "marker-1"})
+            self._run_report(unordered)
 
 
 class MegaE2EContractTests(unittest.TestCase):
