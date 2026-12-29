@@ -29,37 +29,10 @@ from afd_plugin.model_executor.models.model_utils import (
 )
 from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
-    dequantize_glm54_mxfp8_kv_b_proj,
     filter_glm54_role_weights,
     flatten_glm54_runtime_quant_config,
     map_glm54_checkpoint_weight,
 )
-
-
-def _kv_b_proj_bf16_quant_config(quant_config):
-    """Keep the SFA-absorbed kv_b_proj unquantized for the A role.
-
-    GLM-5.4's SFA absorbs ``kv_b_proj`` into W_UK/W_UV and requires its
-    checkpoint weight to remain dense BF16.  The vLLM MLA attention forwards
-    the parent quant config to that projection, unlike the native GLM5Next
-    attention.  Use a role-private config view so only ``kv_b_proj`` takes the
-    unquantized path; every other linear keeps its checkpoint quant method and
-    the shared quant config is not mutated.
-    """
-    if quant_config is None:
-        return None
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-    attention_quant_config = copy(quant_config)
-    get_quant_method = quant_config.get_quant_method
-
-    def get_attention_quant_method(layer, prefix):
-        if prefix.rsplit(".", 1)[-1] == "kv_b_proj":
-            return UnquantizedLinearMethod()
-        return get_quant_method(layer, prefix)
-
-    attention_quant_config.get_quant_method = get_attention_quant_method
-    return attention_quant_config
 
 
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
@@ -127,11 +100,6 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             if attn_cls is native_v2.DeepseekV2MLAAttention
             else {}
         )
-        attention_quant_config = (
-            _kv_b_proj_bf16_quant_config(quant_config)
-            if attn_cls is native_v2.DeepseekV2MLAAttention
-            else quant_config
-        )
         self.self_attn = attn_cls(
             vllm_config=vllm_config,
             config=config,
@@ -144,7 +112,7 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             kv_lora_rank=kv_lora_rank,
             max_position_embeddings=max_position_embeddings,
             cache_config=cache_config,
-            quant_config=attention_quant_config,
+            quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.use_sequence_parallel_moe,
@@ -336,47 +304,9 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
     ) -> set[str]:
         layout = self.model.loop_layout
         quant_config = getattr(self, "quant_config", None)
-        pending_kv: dict[str, dict[str, torch.Tensor]] = {}
-
-        def canonical_name(raw_name: str, tensor: torch.Tensor) -> str | None:
-            mapped, _ = map_glm54_checkpoint_weight(
-                raw_name,
-                tensor,
-                quant_config,
-            )
-            mapped = native_glm.remap_glm54_weight_name(mapped, layout)
-            if mapped is None:
-                return None
-            if mapped.startswith("loop_region_gate_1_"):
-                gate, parameter = mapped.split(".", 1)
-                cycle = int(gate.rsplit("_", 1)[1])
-                return f"model.damp_gates.{cycle}.proj.{parameter}"
-            return mapped
 
         def physical_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
-                is_kv_weight = name.endswith(".self_attn.kv_b_proj.weight")
-                is_kv_scale = name.endswith(".self_attn.kv_b_proj.weight_scale_inv")
-                if is_kv_weight or is_kv_scale:
-                    raw_weight_name = (
-                        name.removesuffix("_scale_inv") if is_kv_scale else name
-                    )
-                    canonical = canonical_name(raw_weight_name, tensor)
-                    if canonical is None:
-                        continue
-                    entry = pending_kv.setdefault(canonical, {})
-                    entry["weight" if is_kv_weight else "scale"] = tensor
-                    if "weight" in entry and "scale" in entry:
-                        yield (
-                            canonical,
-                            dequantize_glm54_mxfp8_kv_b_proj(
-                                entry["weight"],
-                                entry["scale"],
-                            ),
-                        )
-                        del pending_kv[canonical]
-                    continue
-
                 name, tensor = map_glm54_checkpoint_weight(
                     name,
                     tensor,
@@ -390,23 +320,6 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
                     cycle = int(gate.rsplit("_", 1)[1])
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
                 yield name, tensor
-
-            for canonical, entry in pending_kv.items():
-                if "weight" in entry and "scale" not in entry:
-                    weight = entry["weight"]
-                    if weight.dtype != torch.bfloat16:
-                        raise ValueError(
-                            "GLM-5.4 kv_b_proj weight "
-                            f"{canonical} is {weight.dtype} but its weight_scale is "
-                            "missing; only dense torch.bfloat16 may omit the "
-                            "MXFP8 scale"
-                        )
-                    yield canonical, weight
-                    continue
-                raise ValueError(
-                    "Unpaired GLM-5.4 kv_b_proj checkpoint tensors for "
-                    f"{canonical}: {sorted(entry)}"
-                )
 
         filtered = filter_glm54_role_weights(
             physical_weights(),
