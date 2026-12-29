@@ -304,9 +304,47 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
     ) -> set[str]:
         layout = self.model.loop_layout
         quant_config = getattr(self, "quant_config", None)
+        pending_kv: dict[str, dict[str, object]] = {}
+
+        def canonical_name(raw_name: str, tensor: torch.Tensor) -> str | None:
+            mapped, _ = map_glm54_checkpoint_weight(
+                raw_name,
+                tensor,
+                quant_config,
+            )
+            return native_glm.remap_glm54_weight_name(mapped, layout)
+
+        def kv_scale_suffix(name: str) -> str | None:
+            for suffix in (
+                ".self_attn.kv_b_proj.weight_scale_inv",
+                ".self_attn.kv_b_proj.weight_scale",
+            ):
+                if name.endswith(suffix):
+                    return suffix
+            return None
+
+        def record_kv_tensor(
+            name: str, tensor: torch.Tensor, scale_suffix: str | None
+        ) -> None:
+            if name.endswith(".self_attn.kv_b_proj.weight"):
+                canonical = canonical_name(name, tensor)
+                if canonical is not None:
+                    pending_kv.setdefault(canonical, {})["weight"] = tensor
+                return
+            if scale_suffix is None:
+                return
+            raw_weight = name.removesuffix(scale_suffix) + ".weight"
+            canonical = canonical_name(raw_weight, tensor)
+            if canonical is None:
+                return
+            entry = pending_kv.setdefault(canonical, {})
+            scales = entry.setdefault("scales", set())
+            scales.add(scale_suffix)
 
         def physical_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
+                scale_suffix = kv_scale_suffix(name)
+                record_kv_tensor(name, tensor, scale_suffix)
                 name, tensor = map_glm54_checkpoint_weight(
                     name,
                     tensor,
@@ -320,6 +358,34 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
                     cycle = int(gate.rsplit("_", 1)[1])
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
                 yield name, tensor
+
+            for canonical, entry in pending_kv.items():
+                weight = entry.get("weight")
+                scales = entry.get("scales", set())
+                if weight is None:
+                    if scales:
+                        raise ValueError(
+                            "Unpaired GLM-5.4 kv_b_proj scale tensors for "
+                            f"{canonical}: {sorted(scales)}"
+                        )
+                    continue
+                if weight.dtype == torch.bfloat16:
+                    if scales:
+                        raise ValueError(
+                            "Dense GLM-5.4 kv_b_proj weight "
+                            f"{canonical} must not carry a scale"
+                        )
+                    continue
+                if not scales:
+                    raise ValueError(
+                        "GLM-5.4 kv_b_proj weight "
+                        f"{canonical} is {weight.dtype} but its weight_scale is missing"
+                    )
+                if len(scales) > 1:
+                    raise ValueError(
+                        "GLM-5.4 kv_b_proj weight "
+                        f"{canonical} has multiple scale layouts: {sorted(scales)}"
+                    )
 
         filtered = filter_glm54_role_weights(
             physical_weights(),

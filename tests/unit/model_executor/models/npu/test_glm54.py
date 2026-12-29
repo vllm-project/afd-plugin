@@ -418,3 +418,34 @@ def test_glm54_a_load_weights_preserves_kv_b_proj_quant_tensors(
     assert seen[0][1] is weight
     if scale_name is not None:
         assert seen[1][1] is weights[1][1]
+
+
+@pytest.mark.parametrize(
+    ("kind", "match"),
+    [
+        ("missing", r"weight_scale is missing"),
+        ("both", r"multiple scale layouts"),
+        ("dense_scale", r"must not carry a scale"),
+        ("scale_only", r"Unpaired GLM-5\.4 kv_b_proj scale"),
+    ],
+)
+def test_glm54_a_load_weights_rejects_invalid_kv_b_proj_scales(
+    monkeypatch, kind, match
+):
+    base = "model.layers.0.self_attn.kv_b_proj."
+    weight = torch.ones(2, 64, dtype=torch.float8_e4m3fn)
+    dense = torch.ones(2, 64, dtype=torch.bfloat16)
+    scale = torch.ones(2, 2, dtype=torch.uint8)
+    cases = {
+        "missing": [(base + "weight", weight)],
+        "both": [
+            (base + "weight", weight),
+            (base + "weight_scale", scale),
+            (base + "weight_scale_inv", scale),
+        ],
+        "dense_scale": [(base + "weight", dense), (base + "weight_scale", scale)],
+        "scale_only": [(base + "weight_scale", scale)],
+    }
+
+    with pytest.raises(ValueError, match=match):
+        _load_glm54_a_weights(monkeypatch, cases[kind])
