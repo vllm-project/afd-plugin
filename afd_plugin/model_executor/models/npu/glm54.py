@@ -171,6 +171,21 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
             layout,
             first_k_dense_replace=int(text_config.first_k_dense_replace),
         )
+        use_mha = text_config.model_type == "deepseek" or all(
+            (
+                getattr(text_config, "qk_nope_head_dim", 0) == 0,
+                getattr(text_config, "qk_rope_head_dim", 0) == 0,
+            )
+        )
+        # Match the 0.36 native DeepseekV2DecoderLayer. The A role keeps the
+        # native decoder's FP16 compensation; this F-only shell selects the
+        # same shared-MoE scale mode so both roles use the same convention.
+        if native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled():
+            routed_scale_mode = native.deepseek_v2.RoutedScaleMode.ROUTER
+        elif use_mha:
+            routed_scale_mode = native.deepseek_v2.RoutedScaleMode.OUTPUT
+        else:
+            routed_scale_mode = native.deepseek_v2.RoutedScaleMode.OUTPUT_FP16_GUARD
 
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
             return native.deepseek_v2.DeepseekV2MoE(
@@ -178,11 +193,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
                 parallel_config=role_vllm_config.parallel_config,
                 quant_config=role_vllm_config.quant_config,
                 prefix=descriptor.module_prefix,
-                # 0.34 DeepseekV2MoE applies the routed factor in its output
-                # exactly as the native decoder does.
-                apply_routed_scale_to_output=(
-                    not native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled()
-                ),
+                routed_scale_mode=routed_scale_mode,
             )
 
         super().__init__(plan=plan, build_moe=build_moe)
@@ -190,12 +201,7 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
         self.config = text_config
         self.quant_config = role_vllm_config.quant_config
         self.afd_config = afd_config
-        self.use_mha = text_config.model_type == "deepseek" or all(
-            (
-                getattr(text_config, "qk_nope_head_dim", 0) == 0,
-                getattr(text_config, "qk_rope_head_dim", 0) == 0,
-            )
-        )
+        self.use_mha = use_mha
         self.fused_shared_expert_layers: frozenset[int] = frozenset()
         self.num_redundant_experts = int(
             vllm_config.parallel_config.eplb_config.num_redundant_experts
