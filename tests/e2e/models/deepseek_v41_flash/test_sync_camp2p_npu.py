@@ -13,6 +13,9 @@ from tests.conftest import run_case_entry
 from tests.e2e.environment import devices_from_env, model_case_command, required_env
 from tests.e2e.models.deepseek_v41_flash.config import DSV41_WATCH_SCENARIO
 
+# Leave room for the FFN MoE communicator after loading the expert weights.
+WATCH_HCCL_BUFFER_MIB = 512
+
 
 def build_runner_command(scenario: str, output_path: Path) -> list[str]:
     if required_env("AFD_E2E_BACKEND") != "npu":
@@ -44,7 +47,7 @@ def build_environment() -> dict[str, str]:
     env.update(
         {
             "VLLM_USE_V1": "1",
-            "HCCL_BUFFSIZE": "1600",
+            "HCCL_BUFFSIZE": str(WATCH_HCCL_BUFFER_MIB),
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             "HCCL_CONNECT_TIMEOUT": "1200",
             "HCCL_EXEC_TIMEOUT": "2040",

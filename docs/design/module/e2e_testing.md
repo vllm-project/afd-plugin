@@ -381,7 +381,9 @@ distinguishes command cleanup from graceful internal worker termination.
 
 `afd-dsv41-flash-sync-camp2p-4a4f-watch` is a manual/periodic DeepSeek-V4.1
 watch over eight devices: Attention DP4/TP1, FFN DP4/TP1, synchronous CAMP2P,
-Engram only on Attention, and a full-decode graph launch. It sends three rounds
+Engram only on Attention, and a full-decode graph launch. The [watch launch](../../../tests/e2e/README.md#deepseek-v41-sync-camp2p-watch-local-a5-8-npus)
+reserves space for the FFN MoE communicator by limiting the HCCL buffer
+on both roles. It sends three rounds
 of four chat requests and verifies repeated non-empty answers, service liveness,
 and strict cleanup. It does not check answer correctness or qualify graph
 replay, and it is outside the four-device PR gate and the CI selections.
