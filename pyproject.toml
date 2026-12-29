@@ -74,7 +74,7 @@ exclude = ["afd_plugin._cann_ops_custom*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-afd_plugin = ["py.typed", "_cann_ops_custom/**/*"]
+afd_plugin = ["py.typed", "_cann_ops_custom/**/*", "compat/backports/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

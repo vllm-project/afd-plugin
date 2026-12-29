@@ -1,0 +1,1659 @@
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index 027df66e12d0c0a7f0f5268cc8733dd17d6e33ab..874f952f3e4be083030d518b8c5480e4aa70a522 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -966,7 +966,7 @@ class CompilationConfig:
+         "vllm::olmo_hybrid_gdn_full_forward",
+         "vllm::nemotron_shortcut_gdp",
+         "vllm::nemotron_shortcut_sdsa_indexer",
+-        "vllm::mistral_large5_gdp_attention",
++        "vllm::mistral5_gdp_attention",
+         "vllm::sparse_attn_indexer",
+         "vllm::rocm_aiter_sparse_attn_indexer",
+         "vllm::deepseek_v4_attention",
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 0d72d804d423236e321aa2c556f816f095561805..0593b7388933c59e27922e9cc1180a9c6746b17b 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -103,7 +103,7 @@ MTPModelTypes = Literal[
+     "gemma4_mtp",
+     "inkling_mtp",
+     "glm5_next_mtp",
+-    "mistral_large5_mtp",
++    "mistral5_mtp",
+ ]
+ NgramGPUTypes = Literal["ngram_gpu"]
+ DFlashModelTypes = Literal["dflash"]
+@@ -858,14 +858,14 @@ class SpeculativeConfig:
+             )
+ 
+             return get_mistral_large_4_dspark_config(text_config)
+-        if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
++        if getattr(text_config, "model_type", None) == "mistral5" and getattr(
+             text_config, "mtp_config", None
+         ):
+             from vllm.transformers_utils.configs.mistral import (
+-                get_mistral_large_5_mtp_config,
++                get_mistral5_mtp_config,
+             )
+ 
+-            return get_mistral_large_5_mtp_config(text_config)
++            return get_mistral5_mtp_config(text_config)
+         use_v32_mtp = hf_config.model_type in ("deepseek_v32", "glm_moe_dsa")
+         if hf_config.model_type == "dots3_note":
+             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 1b8b6bb0fa0e84565ed07cbddb696bb1d6dcb1e9..582cb734dd915249885c3e1edfcc31447c752935 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -138,9 +138,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
+         "MiniMaxM3SparseForCausalLM",
+         "MiniMaxM3SparseForConditionalGeneration",
+         "MistralLarge4ForCausalLM",
+-        "MistralLarge5ForCausalLM",
+-        "MistralLarge5ForConditionalGeneration",
+-        "MistralLarge5MTP",
++        "Mistral5ForCausalLM",
++        "Mistral5ForConditionalGeneration",
++        "Mistral5MTP",
+         "MuseSparkForCausalLM",
+         "MuseSparkForConditionalGeneration",
+         "Qwen4ExpForCausalLM",
+diff --git a/vllm/model_executor/layers/fused_moe/activation.py b/vllm/model_executor/layers/fused_moe/activation.py
+index 0783d1934f1ba0584710719efe1cc24cd158bd58..da78f6fd2f67196ea2bf268778943f9d5508da16 100644
+--- a/vllm/model_executor/layers/fused_moe/activation.py
++++ b/vllm/model_executor/layers/fused_moe/activation.py
+@@ -43,7 +43,7 @@ class MoEActivation(Enum):
+     GELU_NO_MUL = "gelu_no_mul"
+     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
+     RELU2_NO_MUL = "relu2_no_mul"
+-    # Tanh soft-clamped ReLU^2 used by Mistral Large 5 routed experts.
++    # Tanh soft-clamped ReLU^2 used by Mistral 5 routed experts.
+     CLAMPED_RELU2_NO_MUL = "clamped_relu2_no_mul"
+ 
+     @property
+diff --git a/vllm/model_executor/layers/quantization/__init__.py b/vllm/model_executor/layers/quantization/__init__.py
+index f87adf5c4dca27d6268c2fa02f17b4d1c5bf55a2..6022537732bbbd23790fd2a02c88bde5cb6a69d3 100644
+--- a/vllm/model_executor/layers/quantization/__init__.py
++++ b/vllm/model_executor/layers/quantization/__init__.py
+@@ -38,7 +38,7 @@ QuantizationMethods = Literal[
+     "gpt_oss_mxfp4",
+     "deepseek_v4_fp8",
+     "inkling2",
+-    "mistral_large5",
++    "mistral5",
+     "online",
+     # Below are online quant shorthand names (see vllm.config.quantization).
+     # Listed here as strings to avoid a circular import; kept in sync with
+@@ -137,7 +137,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+         deepseek_config = DeepseekV4FP8Config
+ 
+     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+-    from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
++    from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
+ 
+     from .auto_awq import AutoAWQConfig
+     from .auto_gptq import AutoGPTQConfig
+@@ -187,7 +187,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+         "gpt_oss_mxfp4": GptOssMxfp4Config,
+         "deepseek_v4_fp8": deepseek_config,
+         "inkling2": Inkling2QuantConfig,
+-        "mistral_large5": MistralLarge5QuantConfig,
++        "mistral5": Mistral5QuantConfig,
+         "humming": HummingConfig,
+         "online": OnlineQuantizationConfig,
+         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the
+diff --git a/vllm/model_executor/layers/quantization/utils/humming/activation.py b/vllm/model_executor/layers/quantization/utils/humming/activation.py
+index a4cbf707a03de73c2871c3248f469000e32b7740..872ad9f289dde58aaa54cee3fdb48dc055a913d2 100644
+--- a/vllm/model_executor/layers/quantization/utils/humming/activation.py
++++ b/vllm/model_executor/layers/quantization/utils/humming/activation.py
+@@ -94,7 +94,7 @@ _HUMMING_ACTIVATIONS: dict[MoEActivation, dict[str, str]] = {
+         "activation_type": "unary",
+         "activation_impl": _RELU2_IMPL,
+     },
+-    # Tanh soft-clamped ReLU^2 of Mistral Large 5 routed experts.
++    # Tanh soft-clamped ReLU^2 of Mistral 5 routed experts.
+     MoEActivation.CLAMPED_RELU2_NO_MUL: {
+         "activation_type": "unary",
+         "activation_impl": (
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index b774a801d8d8baf8534e40127b6738e95c211d1d..53f726fb7de869bdbdb016cd2e6bd3d0de579583 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -2075,8 +2075,8 @@ class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
+         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
+ 
+ 
+-class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+-    """Model config verification for vLLM-native Mistral Large 5."""
++class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
++    """Model config verification for vLLM-native Mistral 5."""
+ 
+     @staticmethod
+     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+@@ -2087,7 +2087,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+         if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+             kernel_config.enable_flashinfer_autotune = False
+             logger.info_once(
+-                "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
++                "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."
+             )
+ 
+         model_config = vllm_config.model_config
+@@ -2097,12 +2097,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+         cache_config = vllm_config.cache_config
+         if getattr(text_config, "index_topk", None):
+             _set_deepseek_indexer_logits_dtype(vllm_config)
+-            # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
++            # Default to fp8_ds_mla KV cache for Mistral5 DSA layers to
+             # halve KV-cache footprint with matching accuracy; pass
+             # --kv-cache-dtype to override.
+             if cache_config.cache_dtype == "auto":
+                 cache_config.cache_dtype = "fp8_ds_mla"
+-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
++                logger.info_once("Using fp8_ds_mla kv-cache for Mistral5 DSA")
+             if not cache_config.user_specified_block_size:
+                 cache_config.block_size = 64
+ 
+@@ -2115,7 +2115,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+             from vllm.v1.attention.backends.registry import AttentionBackendEnum
+ 
+             mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+-            logger.info_once("MistralLarge5: using TORCH_SDPA for ViT on Blackwell.")
++            logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
+ 
+ 
+ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
+@@ -2294,8 +2294,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+         MiniMaxM3SparseForConditionalGenerationConfig
+     ),
+     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+-    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
+-    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
++    "Mistral5ForCausalLM": Mistral5ForCausalLMConfig,
++    "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
+     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
+     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index 8f950b758249adce8d3a2bd81c54f8fa15b40d18..744579a602d3be0a643889b2d1c97d75ae79a7ad 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -177,13 +177,13 @@ _TEXT_GENERATION_MODELS = {
+         "vllm.models.mistral.mistral_large4",
+         "MistralLarge4ForCausalLM",
+     ),
+-    "MistralLarge5ForCausalLM": (
+-        "vllm.models.mistral.mistral_large5",
+-        "MistralLarge5ForCausalLM",
++    "Mistral5ForCausalLM": (
++        "vllm.models.mistral.mistral5",
++        "Mistral5ForCausalLM",
+     ),
+-    "MistralLarge5MTP": (
+-        "vllm.models.mistral.mistral_large5",
+-        "MistralLarge5MTP",
++    "Mistral5MTP": (
++        "vllm.models.mistral.mistral5",
++        "Mistral5MTP",
+     ),
+     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
+     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
+@@ -575,9 +575,9 @@ _MULTIMODAL_MODELS = {
+         "Mistral3ForConditionalGeneration",
+     ),
+     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
+-    "MistralLarge5ForConditionalGeneration": (
+-        "vllm.models.mistral.mistral_large5",
+-        "MistralLarge5ForConditionalGeneration",
++    "Mistral5ForConditionalGeneration": (
++        "vllm.models.mistral.mistral5",
++        "Mistral5ForConditionalGeneration",
+     ),
+     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
+     "Molmo3ForConditionalGeneration": ("molmo3", "Molmo3ForConditionalGeneration"),
+diff --git a/vllm/models/mistral/common/layer_pattern.py b/vllm/models/mistral/common/layer_pattern.py
+index a173a23d8277a8f8c8e36992dc037a42c4df7bf5..7e0e3386e4cb760c396f7d50b171f16ba44462c3 100644
+--- a/vllm/models/mistral/common/layer_pattern.py
++++ b/vllm/models/mistral/common/layer_pattern.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Hybrid layer-pattern parsing for Mistral Large 5."""
++"""Hybrid layer-pattern parsing for Mistral 5."""
+ 
+ from dataclasses import dataclass
+ 
+@@ -53,8 +53,8 @@ def blocks_of_sublayers(pattern: str) -> list[int]:
+ 
+ 
+ @dataclass(frozen=True)
+-class MistralLarge5LayerSpec:
+-    """Architecture choices of one ML5 decoder block."""
++class Mistral5LayerSpec:
++    """Architecture choices of one Mistral 5 decoder block."""
+ 
+     layer_idx: int
+     mixer_type: str  # "linear_attention" or "full_attention"
+@@ -75,8 +75,8 @@ class MistralLarge5LayerSpec:
+         return self.ffn_type != "none"
+ 
+ 
+-def get_ml5_layer_specs(config: PreTrainedConfig) -> list[MistralLarge5LayerSpec]:
+-    """Resolve per-block specs for Mistral Large 5 from its HF/Mistral config."""
++def get_mistral5_layer_specs(config: PreTrainedConfig) -> list[Mistral5LayerSpec]:
++    """Resolve per-block specs for Mistral 5 from its HF/Mistral config."""
+     num_layers = config.num_hidden_layers
+     layer_types = getattr(config, "layer_types", None)
+     ffn_layer_types = getattr(config, "ffn_layer_types", None)
+@@ -84,7 +84,7 @@ def get_ml5_layer_specs(config: PreTrainedConfig) -> list[MistralLarge5LayerSpec
+         pattern = getattr(config, "hybrid_layer_pattern", None)
+         if pattern is None:
+             raise ValueError(
+-                "MistralLarge5 config requires hybrid_layer_pattern or "
++                "Mistral5 config requires hybrid_layer_pattern or "
+                 "layer_types/ffn_layer_types"
+             )
+         layer_types, ffn_layer_types = parse_hybrid_layer_pattern(pattern)
+@@ -96,7 +96,7 @@ def get_ml5_layer_specs(config: PreTrainedConfig) -> list[MistralLarge5LayerSpec
+     index_topk_pattern = getattr(config, "index_topk_pattern", None)
+     index_sharing = getattr(config, "index_sharing", None)
+ 
+-    specs: list[MistralLarge5LayerSpec] = []
++    specs: list[Mistral5LayerSpec] = []
+     for i in range(num_layers):
+         mixer = layer_types[i]
+         if not use_dsa or mixer != "full_attention":
+@@ -114,7 +114,7 @@ def get_ml5_layer_specs(config: PreTrainedConfig) -> list[MistralLarge5LayerSpec
+             is_sparse = True
+             has_indexer = True
+         specs.append(
+-            MistralLarge5LayerSpec(
++            Mistral5LayerSpec(
+                 layer_idx=i,
+                 mixer_type=mixer,
+                 ffn_type=ffn_layer_types[i],
+diff --git a/vllm/models/mistral/mistral_large5/__init__.py b/vllm/models/mistral/mistral5/__init__.py
+similarity index 57%
+rename from vllm/models/mistral/mistral_large5/__init__.py
+rename to vllm/models/mistral/mistral5/__init__.py
+index eec76cb0581fd436adb0b99362432a71f2a8eedd..c757b6885d862ed160fb196d70d2e479f9ef7134 100644
+--- a/vllm/models/mistral/mistral_large5/__init__.py
++++ b/vllm/models/mistral/mistral5/__init__.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Mistral Large 5 (ML5) models. Exports load lazily, so that importing the
++"""Mistral 5 models. Exports load lazily, so that importing the
+ quantization config does not import the models."""
+ 
+ from importlib import import_module
+@@ -8,20 +8,20 @@ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:
+     from .nvidia.model import (
+-        MistralLarge5ForCausalLM,
+-        MistralLarge5ForConditionalGeneration,
++        Mistral5ForCausalLM,
++        Mistral5ForConditionalGeneration,
+     )
+-    from .nvidia.mtp import MistralLarge5MTP
++    from .nvidia.mtp import Mistral5MTP
+ 
+ __all__ = [
+-    "MistralLarge5ForCausalLM",
+-    "MistralLarge5ForConditionalGeneration",
+-    "MistralLarge5MTP",
++    "Mistral5ForCausalLM",
++    "Mistral5ForConditionalGeneration",
++    "Mistral5MTP",
+ ]
+ 
+ 
+ def __getattr__(name: str):
+     if name in __all__:
+-        module = "mtp" if name == "MistralLarge5MTP" else "model"
++        module = "mtp" if name == "Mistral5MTP" else "model"
+         return getattr(import_module(f"{__name__}.nvidia.{module}"), name)
+     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/__init__.py b/vllm/models/mistral/mistral5/nvidia/__init__.py
+similarity index 100%
+rename from vllm/models/mistral/mistral_large5/nvidia/__init__.py
+rename to vllm/models/mistral/mistral5/nvidia/__init__.py
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/_all_reduce_wide_residual_cutedsl.py b/vllm/models/mistral/mistral5/nvidia/_all_reduce_wide_residual_cutedsl.py
+similarity index 99%
+rename from vllm/models/mistral/mistral_large5/nvidia/_all_reduce_wide_residual_cutedsl.py
+rename to vllm/models/mistral/mistral5/nvidia/_all_reduce_wide_residual_cutedsl.py
+index f09bdbd67b5aad6785f84438a9251c64c17b7674..1bcd9bdd4476608beca18469d50d3ee50e22da54 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/_all_reduce_wide_residual_cutedsl.py
++++ b/vllm/models/mistral/mistral5/nvidia/_all_reduce_wide_residual_cutedsl.py
+@@ -1,9 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""CuTe DSL fused MNNVL Lamport all-reduce + ML5 wide-residual + RMSNorm (+ MXFP8).
++"""CuTe DSL MNNVL Lamport all-reduce + Mistral 5 wide-residual + RMSNorm (+ MXFP8).
+ 
+ Adapted from vLLM's `all_reduce_mhc.py` (FlashInfer LL/BT MNNVL CuTe DSL kernels)
+-for ML5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3,
++for Mistral 5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3,
+ residual_in_fp32=True).
+ 
+ Key adaptations over `all_reduce_mhc.py`:
+@@ -66,7 +66,7 @@ from vllm.models.deepseek_v41.nvidia.ops.cute_dsl.all_reduce_mhc import (
+     _OwnerReduceMulticastDeviceKernel,
+     _SharedOnlyPublishDeviceKernel,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
++from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
+     geometries_for_hidden,
+ )
+ 
+@@ -93,7 +93,7 @@ class WideResidualVariant:
+ 
+ 
+ class _LamportWideResidualDeviceKernel:
+-    """Single-trip Lamport all-reduce consumer fused with ML5 Flash wide-residual."""
++    """Single-trip Lamport all-reduce fused with Mistral 5 Flash wide-residual."""
+ 
+     def __init__(
+         self,
+@@ -692,7 +692,7 @@ class _LamportWideResidualDeviceKernel:
+ 
+ 
+ class AllReduceWideResidual:
+-    """Fused MNNVL Lamport TP all-reduce + ML5 FP32 wide-residual + RMSNorm (+ MXFP8).
++    """MNNVL Lamport TP all-reduce + Mistral 5 FP32 wide-residual + RMSNorm (+ MXFP8).
+ 
+     Supports both one-shot LL and two-shot BT protocols over shared `symm_mem`
+     mailboxes, with lazily compiled consumer variants and configurable grid geometries.
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py b/vllm/models/mistral/mistral5/nvidia/all_reduce_wide_residual.py
+similarity index 94%
+rename from vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+rename to vllm/models/mistral/mistral5/nvidia/all_reduce_wide_residual.py
+index 420aadbe348fb0329d8ddbd20cf14a9926d59523..2de66fc96138f70a0cebf89856505ffc5d8662eb 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
++++ b/vllm/models/mistral/mistral5/nvidia/all_reduce_wide_residual.py
+@@ -2,12 +2,12 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Fused TP all-reduce + wide-residual write/read + RMSNorm + MXFP8 custom op.
+ 
+-Provides `torch.ops.vllm.mistral_large5_fused_allreduce_wide_write_read_rms_norm`
++Provides `torch.ops.vllm.mistral5_fused_allreduce_wide_write_read_rms_norm`
+ plus lazy workspace initialization and warmup for Blackwell MNNVL GPUs. Whenever
+ an invocation is ineligible at run time (large prefill `M > max_tokens`, missing
+ MNNVL multicast, or non-Blackwell GPU), it falls back to
+ `get_tp_group().all_reduce(update)` followed by the existing Triton
+-`mistral_large5_fused_wide_write_read_rms_norm` kernel.
++`mistral5_fused_wide_write_read_rms_norm` kernel.
+ """
+ 
+ import importlib.util
+@@ -22,7 +22,7 @@ from vllm.distributed.parallel_state import (
+     get_dcp_world_size_and_rank,
+     model_parallel_is_initialized,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
++from vllm.models.mistral.mistral5.nvidia.wide_residual import (
+     _fused_wide_write_read_rms_norm,
+     _fused_wide_write_read_rms_norm_fake,
+     _Outputs,
+@@ -31,7 +31,7 @@ from vllm.platforms import current_platform
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ if TYPE_CHECKING:
+-    from vllm.models.mistral.mistral_large5.nvidia import (
++    from vllm.models.mistral.mistral5.nvidia import (
+         _all_reduce_wide_residual_cutedsl as _cutedsl,
+     )
+ 
+@@ -87,15 +87,15 @@ def geometries_for_hidden(hidden_size: int) -> tuple[tuple[bool, int, int], ...]
+     return tuple(seen)
+ 
+ 
+-# Canonical ML5 wide-residual variant flag tuples:
++# Canonical Mistral 5 wide-residual variant flag tuples:
+ # (has_extra_update, store_normed1, quantize1, read2, store_normed2, quantize2)
+-_ML5_BF16_VARIANTS: tuple[tuple[bool, bool, bool, bool, bool, bool], ...] = (
++_MISTRAL5_BF16_VARIANTS: tuple[tuple[bool, bool, bool, bool, bool, bool], ...] = (
+     (False, True, False, False, False, False),
+     (True, True, False, False, False, False),
+     (True, True, False, True, True, False),
+     (False, True, False, True, True, False),
+ )
+-_ML5_MXFP8_VARIANTS: tuple[tuple[bool, bool, bool, bool, bool, bool], ...] = (
++_MISTRAL5_MXFP8_VARIANTS: tuple[tuple[bool, bool, bool, bool, bool, bool], ...] = (
+     (False, False, True, False, False, False),
+     (False, True, True, False, False, False),
+     (True, True, True, False, False, False),
+@@ -173,7 +173,7 @@ def _get_or_create_workspace(
+     if torch.cuda.is_current_stream_capturing():
+         return None
+ 
+-    from vllm.models.mistral.mistral_large5.nvidia import (
++    from vllm.models.mistral.mistral5.nvidia import (
+         _all_reduce_wide_residual_cutedsl as _cutedsl,
+     )
+ 
+@@ -213,9 +213,9 @@ def warmup_fused_allreduce_wide_residual(
+     if op is None:
+         return False
+     combos = (
+-        _ML5_BF16_VARIANTS + _ML5_MXFP8_VARIANTS
++        _MISTRAL5_BF16_VARIANTS + _MISTRAL5_MXFP8_VARIANTS
+         if has_mxfp8 and hidden_size % 128 == 0
+-        else _ML5_BF16_VARIANTS
++        else _MISTRAL5_BF16_VARIANTS
+     )
+     op.warmup_variants(combos)
+     logger.info(
+@@ -299,7 +299,7 @@ def _fused_allreduce_wide_write_read_rms_norm(
+     )
+ 
+     if op is not None and num_tokens <= op.capacity:
+-        from vllm.models.mistral.mistral_large5.nvidia import (
++        from vllm.models.mistral.mistral5.nvidia import (
+             _all_reduce_wide_residual_cutedsl as _cutedsl,
+         )
+ 
+@@ -407,7 +407,7 @@ def _fused_allreduce_wide_write_read_rms_norm(
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_fused_allreduce_wide_write_read_rms_norm",
++    op_name="mistral5_fused_allreduce_wide_write_read_rms_norm",
+     op_func=_fused_allreduce_wide_write_read_rms_norm,
+     fake_impl=_fused_wide_write_read_rms_norm_fake,
+ )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral5/nvidia/gdp.py
+similarity index 98%
+rename from vllm/models/mistral/mistral_large5/nvidia/gdp.py
+rename to vllm/models/mistral/mistral5/nvidia/gdp.py
+index 324b147458809bc11b3bf344bbcca5b9d609f619..26a61c066e4038223eab481013562f78f65eb010 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral5/nvidia/gdp.py
+@@ -4,7 +4,7 @@
+ 
+ It covers one delta-rule update per token (GDN) and several Householder updates
+ per token (Gated DeltaProduct, `linear_num_householder > 1`): the linear-attention
+-mixer of ML5 and of native trunks whose ragged_attention has GDP layers.
++mixer of Mistral 5 and of native trunks whose ragged_attention has GDP layers.
+ KDA is in `mistral_kda_linear_attn`."""
+ 
+ import functools
+@@ -50,14 +50,14 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+ )
+ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
+ from vllm.model_executor.utils import set_weight_attrs
+-from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
++from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
+     MAX_NUM_LOGITS,
+     gdn_decode_prep,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
++from vllm.models.mistral.mistral5.nvidia.gdp_log_decay import (
+     bounded_log_decay,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
++from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
+ from vllm.platforms import current_platform
+ from vllm.third_party.flash_linear_attention.ops import (
+     chunk_gated_delta_rule,
+@@ -85,7 +85,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ logger = init_logger(__name__)
+ 
+ # Largest decode batch whose decay/beta projection runs on ll_bf16_gemm rather
+-# than cuBLAS (split-K wins up to 32 rows for ML5's K >= 2048 shapes).
++# than cuBLAS (split-K wins up to 32 rows for Mistral 5's K >= 2048 shapes).
+ LL_BF16_DISPATCH_MAX_TOKENS = 32
+ 
+ # Optional GPU-only kernels: CPU-only environments may lack cuDNN's frontend or
+@@ -920,7 +920,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+     def _warm_up_ll_bf16_decay_beta(self) -> None:
+         """Compile `w_decay_beta`'s ll_bf16 kernels in the profile run, not on
+         first use. kernel_warmup warms only GateLinear's fp32-output shapes; this
+-        GEMM outputs bf16. Only split-K shapes (K >= 2048, as in ML5) are warmed:
++        GEMM outputs bf16. Only split-K shapes (K >= 2048, as in Mistral 5) are warmed:
+         dot-product shapes compile a kernel per M, which would add boot time for
+         small test models, so they compile on first use."""
+         if not self.ll_bf16_decay_beta:
+@@ -1476,7 +1476,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         )
+         layer_name = _encode_layer_name(self.prefix)
+         decay_beta = (
+-            torch.ops.vllm.mistral_large5_gdp_decay_beta(
++            torch.ops.vllm.mistral5_gdp_decay_beta(
+                 hidden_states,
+                 layer_name=layer_name,
+                 num_outputs=self.local_v_heads * (1 + self.num_householder),
+@@ -1493,7 +1493,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         output = hidden_states.new_empty(
+             hidden_states.shape[0], self.output_dim // self.tp_size
+         )
+-        torch.ops.vllm.mistral_large5_gdp_attention(
++        torch.ops.vllm.mistral5_gdp_attention(
+             mixed_qkv,
+             decay,
+             beta,
+@@ -1507,7 +1507,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         return output
+ 
+ 
+-def mistral_large5_gdp_decay_beta(
++def mistral5_gdp_decay_beta(
+     hidden_states: torch.Tensor, layer_name: LayerNameType, num_outputs: int
+ ) -> torch.Tensor:
+     """A Gated DeltaNet layer's [tokens, num_outputs] decay and beta logits, in
+@@ -1521,21 +1521,21 @@ def mistral_large5_gdp_decay_beta(
+     return decay_beta
+ 
+ 
+-def _mistral_large5_gdp_decay_beta_fake(
++def _mistral5_gdp_decay_beta_fake(
+     hidden_states: torch.Tensor, layer_name: LayerNameType, num_outputs: int
+ ) -> torch.Tensor:
+     return hidden_states.new_empty(hidden_states.shape[0], num_outputs)
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_gdp_decay_beta",
+-    op_func=mistral_large5_gdp_decay_beta,
+-    fake_impl=_mistral_large5_gdp_decay_beta_fake,
++    op_name="mistral5_gdp_decay_beta",
++    op_func=mistral5_gdp_decay_beta,
++    fake_impl=_mistral5_gdp_decay_beta_fake,
+ )
+ 
+ 
+ @eager_break_during_capture
+-def mistral_large5_gdp_attention(
++def mistral5_gdp_attention(
+     mixed_qkv: torch.Tensor,
+     decay: torch.Tensor,
+     beta: torch.Tensor,
+@@ -1550,8 +1550,8 @@ def mistral_large5_gdp_attention(
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_gdp_attention",
+-    op_func=mistral_large5_gdp_attention,
++    op_name="mistral5_gdp_attention",
++    op_func=mistral5_gdp_attention,
+     mutates_args=["output"],
+ )
+ 
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_prep.py b/vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py
+similarity index 100%
+rename from vllm/models/mistral/mistral_large5/nvidia/gdp_decode_prep.py
+rename to vllm/models/mistral/mistral5/nvidia/gdp_decode_prep.py
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py b/vllm/models/mistral/mistral5/nvidia/gdp_log_decay.py
+similarity index 100%
+rename from vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py
+rename to vllm/models/mistral/mistral5/nvidia/gdp_log_decay.py
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/indexer.py b/vllm/models/mistral/mistral5/nvidia/indexer.py
+similarity index 95%
+rename from vllm/models/mistral/mistral_large5/nvidia/indexer.py
+rename to vllm/models/mistral/mistral5/nvidia/indexer.py
+index 716b5163156195c8044736f038d3c7e4a3e5cbb8..b721b013c4f8b5a4debea20346f7cd4871dea7e5 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral5/nvidia/indexer.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""DSA lightning indexer and self-addressed FP8 key cache for Mistral Large 5."""
++"""DSA lightning indexer and self-addressed FP8 key cache for Mistral 5."""
+ 
+ import math
+ from typing import Any
+@@ -27,7 +27,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
+     KimiK3IndexerBackend,
+     SelfAddressedMLASpec,
+ )
+-from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
++from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
+@@ -63,7 +63,7 @@ def _max_prefill_buffer_size(
+ 
+     Upstream's `get_max_prefill_buffer_size` assumes DeepSeek-V3.2's 132-byte fp8
+     index entry; this sizes the same flashmla_sparse latent budget
+-    (factor * max_model_len latents) in entries of ML5's cache row
++    (factor * max_model_len latents) in entries of Mistral 5's cache row
+     (`cache_head_dim` elements of `cache_dtype`).
+     """
+     max_model_len = vllm_config.model_config.max_model_len
+@@ -166,7 +166,7 @@ def _fused_indexer_q_quant_scale_kernel(
+             tl.store(topk_row + t_offs, neg_one, mask=t_offs < TOPK_TOKENS)
+ 
+ 
+-def _ml5_indexer_q_quant_scale(
++def _mistral5_indexer_q_quant_scale(
+     q: torch.Tensor,
+     weights: torch.Tensor,
+     n_heads_padded: int,
+@@ -238,7 +238,7 @@ def _ml5_indexer_q_quant_scale(
+     return q_fp8, weights_out
+ 
+ 
+-def _ml5_indexer_q_quant_scale_fake(
++def _mistral5_indexer_q_quant_scale_fake(
+     q: torch.Tensor,
+     weights: torch.Tensor,
+     n_heads_padded: int,
+@@ -361,7 +361,7 @@ def _fused_indexer_k_norm_cache_kernel(
+     )
+ 
+ 
+-def _ml5_indexer_k_norm_cache_write(
++def _mistral5_indexer_k_norm_cache_write(
+     index_k: torch.Tensor,
+     layer_norm_weight: torch.Tensor,
+     layer_norm_bias: torch.Tensor,
+@@ -420,7 +420,7 @@ def _ml5_indexer_k_norm_cache_write(
+     )
+ 
+ 
+-def _ml5_indexer_k_norm_cache_write_fake(
++def _mistral5_indexer_k_norm_cache_write_fake(
+     index_k: torch.Tensor,
+     layer_norm_weight: torch.Tensor,
+     layer_norm_bias: torch.Tensor,
+@@ -442,17 +442,17 @@ def _ml5_indexer_k_norm_cache_write_fake(
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_indexer_q_quant_scale",
+-    op_func=_ml5_indexer_q_quant_scale,
++    op_name="mistral5_indexer_q_quant_scale",
++    op_func=_mistral5_indexer_q_quant_scale,
+     mutates_args=["topk_indices_buffer"],
+-    fake_impl=_ml5_indexer_q_quant_scale_fake,
++    fake_impl=_mistral5_indexer_q_quant_scale_fake,
+ )
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_indexer_k_norm_cache_write",
+-    op_func=_ml5_indexer_k_norm_cache_write,
++    op_name="mistral5_indexer_k_norm_cache_write",
++    op_func=_mistral5_indexer_k_norm_cache_write,
+     mutates_args=["indexer_k_cache"],
+-    fake_impl=_ml5_indexer_k_norm_cache_write_fake,
++    fake_impl=_mistral5_indexer_k_norm_cache_write_fake,
+ )
+ 
+ 
+@@ -473,7 +473,7 @@ def _draft_row_bytes_per_token(
+         return 0
+     draft = spec_config.draft_model_config.hf_config.get_text_config()
+     if (
+-        getattr(draft, "model_type", None) != "mistral_large5_mtp"
++        getattr(draft, "model_type", None) != "mistral5_mtp"
+         or getattr(draft, "index_topk", None) is None
+     ):
+         return 0
+@@ -499,7 +499,7 @@ def packed_hybrid_block_size(
+     config = vllm_config.model_config.hf_text_config
+     if getattr(config, "index_topk", None) is None:
+         return None
+-    specs = get_ml5_layer_specs(config)
++    specs = get_mistral5_layer_specs(config)
+     num_states = sum(spec.is_linear_attention for spec in specs)
+     num_attn = sum(not spec.is_linear_attention for spec in specs)
+     num_indexers = sum(spec.has_indexer for spec in specs)
+@@ -520,7 +520,7 @@ def packed_hybrid_block_size(
+ 
+ 
+ class MistralIndexerCache(nn.Module, AttentionLayerBase):
+-    """Self-addressed FP8/BF16 key cache of the ML5 DSA indexer."""
++    """Self-addressed FP8/BF16 key cache of the Mistral 5 DSA indexer."""
+ 
+     def __init__(
+         self,
+@@ -567,8 +567,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
+         return DeepseekV32IndexerBackend
+ 
+ 
+-class MistralLarge5Indexer(nn.Module):
+-    """DSA lightning indexer for ML5 (NoPE, no SSMax, 8 heads padded to 32)."""
++class Mistral5Indexer(nn.Module):
++    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, 8 heads padded to 32)."""
+ 
+     quant_block_size = 128
+ 
+@@ -662,7 +662,7 @@ class MistralLarge5Indexer(nn.Module):
+         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+ 
+         if self.use_fused_fp8:
+-            q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
++            q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
+                 q,
+                 weights,
+                 self.n_heads_padded,
+@@ -671,7 +671,7 @@ class MistralLarge5Indexer(nn.Module):
+                 self.topk_indices_buffer,
+             )
+             assert self.k_norm.weight is not None and self.k_norm.bias is not None
+-            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
++            torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
+                 k,
+                 self.k_norm.weight,
+                 self.k_norm.bias,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mlp.py b/vllm/models/mistral/mistral5/nvidia/mlp.py
+similarity index 93%
+rename from vllm/models/mistral/mistral_large5/nvidia/mlp.py
+rename to vllm/models/mistral/mistral5/nvidia/mlp.py
+index dfa06b15bd652177b5585c20034bace41803dbb2..3c0d24383f41cec2e55f26b34b049ce595c468dc 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mlp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mlp.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Non-gated clamped squared-ReLU feed-forward network for Mistral Large 5."""
++"""Non-gated clamped squared-ReLU feed-forward network for Mistral 5."""
+ 
+ import torch
+ from torch import nn
+@@ -8,7 +8,7 @@ from torch import nn
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
++from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, tldevice, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+@@ -63,7 +63,7 @@ def _clamped_relu2_fake(
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_clamped_relu2",
++    op_name="mistral5_clamped_relu2",
+     op_func=_clamped_relu2,
+     fake_impl=_clamped_relu2_fake,
+ )
+@@ -104,6 +104,6 @@ class ClampedReLU2FeedForward(nn.Module):
+         self, hidden_states: torch.Tensor | QuantizedActivation
+     ) -> torch.Tensor:
+         x, _ = self.w1(hidden_states)
+-        x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
++        x = torch.ops.vllm.mistral5_clamped_relu2(x, self.clamp_scale)
+         x, _ = call_row_parallel(self.w2, x)
+         return x
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+similarity index 93%
+rename from vllm/models/mistral/mistral_large5/nvidia/model.py
+rename to vllm/models/mistral/mistral5/nvidia/model.py
+index 675db8786b72c65a82eb782e4585d2b0551f14a0..3fac5b7930e0aa1e568b21fb7bd5c2b2c9a63ee1 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -1,19 +1,19 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""vLLM-native Mistral Large 5 (ML5) model implementation for NVIDIA GPUs.
++"""vLLM-native Mistral 5 model implementation for NVIDIA GPUs.
+ 
+-Implements ML5's hybrid architecture purely on vLLM's modeling, attention,
++Implements Mistral 5's hybrid architecture purely on vLLM's modeling, attention,
+ linear-attention, MoE, and quantization stacks:
+ 
+ - 3-stream wide residual connections (`WideResidualConnection` / `WideResidualReadout`)
+   with fused write + next-read + RMSNorm + MXFP8 input quantization.
+ - Hybrid GDP linear-attention (`MistralGDPAttention`) and DSA sparse MQA
+-  (`MistralSparseMQAAttention` + `MistralLarge5Indexer`) blocks.
++  (`MistralSparseMQAAttention` + `Mistral5Indexer`) blocks.
+ - Clamped squared-ReLU dense FFNs (`ClampedReLU2FeedForward`) and shortcut
+   latent MoE (`MistralLatentMoE`) blocks.
+ - Consolidated Mistral sublayer weight loading with on-the-fly BF16 +
+   `qscale_weight` -> MXFP8 + UE8M0 conversion.
+-- Multimodal Pixtral wrapper (`MistralLarge5ForConditionalGeneration`).
++- Multimodal Pixtral wrapper (`Mistral5ForConditionalGeneration`).
+ """
+ 
+ from collections.abc import Callable, Iterable, Sequence
+@@ -67,21 +67,21 @@ from vllm.model_executor.models.utils import (
+     maybe_prefix,
+ )
+ from vllm.models.mistral.common.layer_pattern import (
+-    MistralLarge5LayerSpec,
++    Mistral5LayerSpec,
+     blocks_of_sublayers,
+-    get_ml5_layer_specs,
++    get_mistral5_layer_specs,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
++from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
+     is_fused_allreduce_wide_residual_enabled,
+     warmup_fused_allreduce_wide_residual,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
+-from vllm.models.mistral.mistral_large5.nvidia.indexer import (
++from vllm.models.mistral.mistral5.nvidia.gdp import MistralGDPAttention
++from vllm.models.mistral.mistral5.nvidia.indexer import (
+     packed_hybrid_block_size,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
++from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
++from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral5.nvidia.sp_residual import (
+     LocalPrologue,
+     SPResidual,
+     gather_mxfp8,
+@@ -90,10 +90,10 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
+     sp_residual_ops,
+     sp_shard,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+     MistralSparseMQAAttention,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
++from vllm.models.mistral.mistral5.nvidia.wide_residual import (
+     WideRead,
+     WideReadResult,
+     WideResidualConnection,
+@@ -187,7 +187,7 @@ def _make_empty_wide_residual_intermediate_tensors_factory(
+     return make_empty_intermediate_tensors
+ 
+ 
+-def _map_ml5_layer_subname(rest: str) -> str:
++def _map_mistral5_layer_subname(rest: str) -> str:
+     """Map a Mistral consolidated per-sublayer parameter path to vLLM-native names."""
+     conn_match = _CONNECTION_LOGIT.match(rest)
+     if conn_match is not None:
+@@ -229,8 +229,8 @@ def _map_ml5_layer_subname(rest: str) -> str:
+     return rest
+ 
+ 
+-def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None:
+-    """Map a Mistral consolidated ML5 weight name to `MistralLarge5ForCausalLM`."""
++def map_mistral5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None:
++    """Map a consolidated Mistral 5 weight name to `Mistral5ForCausalLM`."""
+     if name.startswith("mtp_") or ".image_tokens_fake_quantizer" in name:
+         return None
+     if name.startswith(_VISION_ONLY_PREFIXES):
+@@ -253,14 +253,14 @@ def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None
+                 f"length {len(sublayer_blocks)}"
+             )
+         block_idx = sublayer_blocks[sublayer_idx]
+-        mapped_rest = _map_ml5_layer_subname(match.group(2))
++        mapped_rest = _map_mistral5_layer_subname(match.group(2))
+         return f"model.layers.{block_idx}.{mapped_rest}"
+ 
+     return name
+ 
+ 
+-class MistralLarge5DecoderLayer(nn.Module):
+-    """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
++class Mistral5DecoderLayer(nn.Module):
++    """One fused Mistral 5 wide-residual block: GDP or DSA mixer + optional FFN/MoE."""
+ 
+     # Attached by `make_sp_residual` when local prologue is active.
+     sp_residual_local_prologue: LocalPrologue | None = None
+@@ -270,7 +270,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+         *,
+         vllm_config: VllmConfig,
+         config: PreTrainedConfig,
+-        spec: MistralLarge5LayerSpec,
++        spec: Mistral5LayerSpec,
+         layer_idx: int,
+         topk_indices_buffer: torch.Tensor | None,
+         fuse_wide_ar: bool,
+@@ -331,7 +331,7 @@ class MistralLarge5DecoderLayer(nn.Module):
+                 reduce_results=not self.fuse_wide_ar,
+             )
+ 
+-        # Populated by MistralLarge5Model to fuse this block's final write with
++        # Populated by Mistral5Model to fuse this block's final write with
+         # the next block's reads (or the final readout on the last block).
+         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
+ 
+@@ -529,8 +529,8 @@ class MistralLarge5DecoderLayer(nn.Module):
+ 
+ 
+ @support_torch_compile
+-class MistralLarge5Model(nn.Module):
+-    """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
++class Mistral5Model(nn.Module):
++    """Mistral 5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
+ 
+     sp_residual: SPResidual | None = None
+ 
+@@ -538,7 +538,7 @@ class MistralLarge5Model(nn.Module):
+         super().__init__()
+         config = vllm_config.model_config.hf_text_config
+         self.config = config
+-        self.layer_specs = get_ml5_layer_specs(config)
++        self.layer_specs = get_mistral5_layer_specs(config)
+         self.num_residual_streams = config.num_residual_streams
+         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
+ 
+@@ -576,7 +576,7 @@ class MistralLarge5Model(nn.Module):
+ 
+         self.start_layer, self.end_layer, self.layers = make_layers(
+             len(self.layer_specs),
+-            lambda prefix: MistralLarge5DecoderLayer(
++            lambda prefix: Mistral5DecoderLayer(
+                 vllm_config=vllm_config,
+                 config=config,
+                 spec=self.layer_specs[int(prefix.rsplit(".", 1)[-1])],
+@@ -597,13 +597,11 @@ class MistralLarge5Model(nn.Module):
+ 
+         # Wire cross-block wide-residual write+read fusion.
+         for idx in range(self.start_layer, self.end_layer - 1):
+-            cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
+-            next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
++            cur_layer = cast(Mistral5DecoderLayer, self.layers[idx])
++            next_layer = cast(Mistral5DecoderLayer, self.layers[idx + 1])
+             cur_layer.next_wide_reads = next_layer.input_reads
+         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
+-            last_layer = cast(
+-                MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]
+-            )
++            last_layer = cast(Mistral5DecoderLayer, self.layers[self.end_layer - 1])
+             last_layer.next_wide_reads = lambda: (
+                 WideRead(self.wide_residual_readout, self.norm),
+             )
+@@ -672,8 +670,8 @@ class MistralLarge5Model(nn.Module):
+         return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+ 
+ 
+-class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
+-    """Linear-attention state layout & hybrid block packing for ML5."""
++class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
++    """Linear-attention state layout & hybrid block packing for Mistral 5."""
+ 
+     @classmethod
+     def get_mamba_state_dtype_from_config(
+@@ -713,7 +711,7 @@ class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCachi
+         )
+ 
+ 
+-def prepare_ml5_weights(
++def prepare_mistral5_weights(
+     root: nn.Module,
+     packed_modules_mapping: dict[str, list[str]],
+     weights: Iterable[tuple[str, torch.Tensor]],
+@@ -752,13 +750,13 @@ def prepare_ml5_weights(
+     )
+ 
+ 
+-class MistralLarge5ForCausalLM(
++class Mistral5ForCausalLM(
+     nn.Module,
+-    MistralLarge5HybridState,
++    Mistral5HybridState,
+     SupportsPP,
+     MixtureOfExperts,
+ ):
+-    """vLLM-native text CausalLM for Mistral Large 5."""
++    """vLLM-native text CausalLM for Mistral 5."""
+ 
+     packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
+         "qkv_proj": ["wq", "wk", "wv"],
+@@ -773,7 +771,7 @@ class MistralLarge5ForCausalLM(
+         config = vllm_config.model_config.hf_text_config
+         self.config = config
+         self.quant_config = vllm_config.quant_config
+-        self.model = MistralLarge5Model(
++        self.model = Mistral5Model(
+             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+         )
+         if get_pp_group().is_last_rank:
+@@ -802,7 +800,7 @@ class MistralLarge5ForCausalLM(
+         self.moe_layers = []
+         example_moe: MistralLatentMoE | None = None
+         for layer in self.model.layers:
+-            if isinstance(layer, MistralLarge5DecoderLayer) and isinstance(
++            if isinstance(layer, Mistral5DecoderLayer) and isinstance(
+                 layer.mlp, MistralLatentMoE
+             ):
+                 example_moe = layer.mlp
+@@ -915,11 +913,11 @@ class MistralLarge5ForCausalLM(
+         self, weights: Iterable[tuple[str, torch.Tensor]]
+     ) -> Iterable[tuple[str, torch.Tensor]]:
+         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
+-        return prepare_ml5_weights(
++        return prepare_mistral5_weights(
+             self,
+             self.packed_modules_mapping,
+             weights,
+-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
++            lambda raw_name: map_mistral5_weight_name(raw_name, sublayer_blocks),
+         )
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -935,14 +933,14 @@ class MistralLarge5ForCausalLM(
+     info=PixtralProcessingInfo,
+     dummy_inputs=PixtralDummyInputsBuilder,
+ )
+-class MistralLarge5ForConditionalGeneration(
++class Mistral5ForConditionalGeneration(
+     PixtralForConditionalGeneration,
+-    MistralLarge5HybridState,
++    Mistral5HybridState,
+     MixtureOfExperts,
+ ):
+-    """Pixtral multimodal wrapper around vLLM-native `MistralLarge5ForCausalLM`."""
++    """Pixtral multimodal wrapper around vLLM-native `Mistral5ForCausalLM`."""
+ 
+-    language_model: MistralLarge5ForCausalLM
++    language_model: Mistral5ForCausalLM
+ 
+     _trainer_vision_mapper = WeightsMapper(
+         orig_to_new_regex={
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral5/nvidia/moe.py
+similarity index 96%
+rename from vllm/models/mistral/mistral_large5/nvidia/moe.py
+rename to vllm/models/mistral/mistral5/nvidia/moe.py
+index 507164c607afaf7e183c08bcb07cd3adf637e929..0a367b3389b8175fb64ebcce3be69f50350b1978 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral5/nvidia/moe.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
++"""Latent shortcut MoE with clamped squared-ReLU activation for Mistral 5."""
+ 
+ from collections.abc import Callable
+ from functools import partial
+@@ -22,9 +22,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
+-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
++from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
++from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
++from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+ from vllm.triton_utils import tl, triton
+ 
+ RouterBiasSpace = Literal["logit", "score"]
+@@ -146,9 +146,9 @@ def sigmoid_bias_routing(
+     bias_space: RouterBiasSpace,
+     is_padding: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    """Custom routing function for `FusedMoEFactory` matching ML5 training."""
++    """Custom routing function for `FusedMoEFactory` matching Mistral 5 training."""
+     del hidden_states
+-    assert renormalize, "ML5 sigmoid routing always renormalizes top-k weights"
++    assert renormalize, "Mistral 5 sigmoid routing always renormalizes top-k weights"
+     if is_padding is None:
+         is_padding = get_moe_padding_mask(gating_output.shape[0])
+     if router_biases is not None and gating_output.is_cuda:
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral5/nvidia/mtp.py
+similarity index 90%
+rename from vllm/models/mistral/mistral_large5/nvidia/mtp.py
+rename to vllm/models/mistral/mistral5/nvidia/mtp.py
+index 450e78deedb5fdd9ca4f429461fcf0b30c9719b8..4a27269c747dc51ae083e1afef981158b3c3014d 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mtp.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
++"""vLLM-native sequential MTP drafter (`Mistral5MTP`) for Mistral 5."""
+ 
+ import copy
+ from collections.abc import Iterable
+@@ -32,13 +32,13 @@ from vllm.model_executor.models.utils import (
+     get_draft_quant_config,
+     maybe_prefix,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.model import (
+-    _map_ml5_layer_subname,
+-    prepare_ml5_weights,
++from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
++from vllm.models.mistral.mistral5.nvidia.model import (
++    _map_mistral5_layer_subname,
++    prepare_mistral5_weights,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
++from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+     MistralSparseMQAAttention,
+ )
+ from vllm.platforms import current_platform
+@@ -46,13 +46,13 @@ from vllm.platforms import current_platform
+ _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
+ 
+ 
+-def map_ml5_mtp_weight_name(
++def map_mistral5_mtp_weight_name(
+     raw_name: str,
+     layer_offset: int,
+     *,
+     latent_moe_shortcut: bool,
+ ) -> str | None:
+-    """Map a consolidated `mtp_*` checkpoint weight to `MistralLarge5MTP`."""
++    """Map a consolidated `mtp_*` checkpoint weight to `Mistral5MTP`."""
+     if not raw_name.startswith("mtp_"):
+         return None
+     if ".shortcut_moe_" in raw_name and not latent_moe_shortcut:
+@@ -72,7 +72,7 @@ def map_ml5_mtp_weight_name(
+     if match is None:
+         return None
+     layer_idx = layer_offset + int(match.group(1))
+-    subname = _map_ml5_layer_subname(match.group(2))
++    subname = _map_mistral5_layer_subname(match.group(2))
+     return f"model.layers.{layer_idx}.{subname}"
+ 
+ 
+@@ -98,7 +98,7 @@ def _shard_eagle_inputs(
+     )
+ 
+ 
+-class MistralLarge5MTPInputProjection(RowParallelLinear):
++class Mistral5MTPInputProjection(RowParallelLinear):
+     """Project `[inputs_embeds, hidden_states]` -> `hidden_size`."""
+ 
+     def forward(  # ty: ignore[incompatible-method-override]
+@@ -114,8 +114,8 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
+         return out
+ 
+ 
+-class MistralLarge5MTPDecoderLayer(nn.Module):
+-    """Single-residual-stream SparseMQA + MoE/dense decoder block for ML5 MTP."""
++class Mistral5MTPDecoderLayer(nn.Module):
++    """Single-residual-stream SparseMQA + MoE/dense decoder block for Mistral 5 MTP."""
+ 
+     def __init__(
+         self,
+@@ -132,9 +132,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
+             config.hidden_size, eps=config.rms_norm_eps
+         )
+         if getattr(config, "index_topk", None) is None:
+-            raise ValueError(
+-                "MistralLarge5MTP requires mtp.dsa with index_topk configured"
+-            )
++            raise ValueError("Mistral5MTP requires mtp.dsa with index_topk configured")
+         self.self_attn = MistralSparseMQAAttention(
+             vllm_config=vllm_config,
+             config=config,
+@@ -197,8 +195,8 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
+         "inputs_embeds": 0,
+     }
+ )
+-class MistralLarge5MTPModel(nn.Module):
+-    """Inner model container for `MistralLarge5MTP` (shares target embeds/buffer)."""
++class Mistral5MTPModel(nn.Module):
++    """Inner model container for `Mistral5MTP` (shares target embeds/buffer)."""
+ 
+     def __init__(
+         self,
+@@ -227,9 +225,11 @@ class MistralLarge5MTPModel(nn.Module):
+             self.norm_e = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+             self.norm_h = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+         elif norm_strategy != "eagle":
+-            raise ValueError(f"Unsupported ML5 MTP norm_strategy={norm_strategy!r}")
++            raise ValueError(
++                f"Unsupported Mistral 5 MTP norm_strategy={norm_strategy!r}"
++            )
+ 
+-        self.eagle_linear = MistralLarge5MTPInputProjection(
++        self.eagle_linear = Mistral5MTPInputProjection(
+             hidden_size * 2,
+             hidden_size,
+             bias=False,
+@@ -252,7 +252,7 @@ class MistralLarge5MTPModel(nn.Module):
+         )
+         self.layers = nn.ModuleDict(
+             {
+-                str(layer_offset + i): MistralLarge5MTPDecoderLayer(
++                str(layer_offset + i): Mistral5MTPDecoderLayer(
+                     vllm_config=vllm_config,
+                     config=config,
+                     is_moe=(ffn_types[i] == "moe"),
+@@ -294,8 +294,8 @@ class MistralLarge5MTPModel(nn.Module):
+         return x
+ 
+ 
+-class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+-    """vLLM-native sequential MTP drafter for ML5 Nano and Flash."""
++class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
++    """vLLM-native sequential MTP drafter for Mistral 5 Nano and Flash."""
+ 
+     has_own_embed_tokens = False
+     has_own_lm_head = False
+@@ -308,9 +308,11 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+         speculative_config = vllm_config.speculative_config
+-        assert speculative_config is not None, "ML5 MTP requires a speculative config"
++        assert speculative_config is not None, (
++            "Mistral 5 MTP requires a speculative config"
++        )
+         assert speculative_config.draft_model_config is not None, (
+-            "ML5 MTP requires a draft model config"
++            "Mistral 5 MTP requires a draft model config"
+         )
+ 
+         target_model_config = vllm_config.model_config
+@@ -336,7 +338,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         vllm_config.model_config = draft_model_config
+         vllm_config.quant_config = draft_quant_config
+         try:
+-            self.model = MistralLarge5MTPModel(
++            self.model = Mistral5MTPModel(
+                 vllm_config=vllm_config,
+                 config=draft_hf_config,
+                 layer_offset=layer_offset,
+@@ -410,11 +412,11 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+             (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
+         )
+         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
+-        prepared = prepare_ml5_weights(
++        prepared = prepare_mistral5_weights(
+             self,
+             self.packed_modules_mapping,
+             mtp_weights,
+-            lambda raw_name: map_ml5_mtp_weight_name(
++            lambda raw_name: map_mistral5_mtp_weight_name(
+                 raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
+             ),
+         )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py b/vllm/models/mistral/mistral5/nvidia/sp_residual.py
+similarity index 98%
+rename from vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+rename to vllm/models/mistral/mistral5/nvidia/sp_residual.py
+index ca2b7c5b263e86dcb45ed9af2f488d7f4a8c3854..93bad4f6611278037d95446a742db46adce5d396 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral5/nvidia/sp_residual.py
+@@ -1,9 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Sequence-parallel wide-residual execution with fused SM100 GEMM+ReduceScatter (ML5).
++"""Mistral 5 sequence-parallel wide residual with fused SM100 GEMM+ReduceScatter.
+ 
+ On SM100-family GPUs with TP in {2, 4, 8, 16}, steps of at least
+-`SP_RESIDUAL_MIN_TOKENS` tokens keep ML5's wide residual streams sharded across
++`SP_RESIDUAL_MIN_TOKENS` tokens keep Mistral 5's wide residual streams sharded across
+ TP ranks (`ceil(T / tp)` rows per rank):
+ - wide-residual read, RMSNorm, and write run on local rows only;
+ - each sublayer input (mixer, FFN, MoE shortcut, final readout) is all-gathered
+@@ -88,7 +88,7 @@ __all__ = [
+ ]
+ 
+ _active_sp: ContextVar["SPResidual | None"] = ContextVar(
+-    "mistral_large5_active_sp_residual", default=None
++    "mistral5_active_sp_residual", default=None
+ )
+ 
+ 
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral5/nvidia/sparse_mqa.py
+similarity index 98%
+rename from vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+rename to vllm/models/mistral/mistral5/nvidia/sparse_mqa.py
+index f254be4669696d7ca5138e3abb8da58560cc8cc5..683f87741171b76921b25627cf7ab6af1506ed7e 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral5/nvidia/sparse_mqa.py
+@@ -42,13 +42,13 @@ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+-from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
++from vllm.models.mistral.mistral5.nvidia.indexer import Mistral5Indexer
++from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
+     FP8_ROW_BYTES,
+     write_fp8_rows,
+ )
+-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
+     triton_sparse_mqa_fp8_fwd,
+     triton_sparse_mqa_fp8_gather_bf16,
+     triton_sparse_mqa_fwd,
+@@ -716,7 +716,7 @@ if "MISTRAL_SPARSE_MQA" not in AttentionBackendEnum._member_map_:
+ 
+ 
+ class MistralSparseMQAAttention(nn.Module):
+-    """Sparse MQA (DSA) attention layer for Mistral Large 5 (NoPE)."""
++    """Sparse MQA (DSA) attention layer for Mistral 5 (NoPE)."""
+ 
+     def __init__(
+         self,
+@@ -766,8 +766,8 @@ class MistralSparseMQAAttention(nn.Module):
+             prefix=f"{prefix}.o_proj",
+         )
+ 
+-        self.indexer: MistralLarge5Indexer | None = (
+-            MistralLarge5Indexer(
++        self.indexer: Mistral5Indexer | None = (
++            Mistral5Indexer(
+                 vllm_config=vllm_config,
+                 config=config,
+                 topk_indices_buffer=topk_indices_buffer,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py
+similarity index 100%
+rename from vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py
+rename to vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
+similarity index 99%
+rename from vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+rename to vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
+index 838233288d4db54caca2136649a3424b8f25649c..3a25746065aa0997295755281a2512d187eba193 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
+@@ -19,7 +19,7 @@ import functools
+ 
+ import torch
+ 
+-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
+     FP8_ROW_BYTES,
+ )
+ from vllm.triton_utils import LOG2E, LOGE2, tl, triton
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py b/vllm/models/mistral/mistral5/nvidia/wide_residual.py
+similarity index 97%
+rename from vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+rename to vllm/models/mistral/mistral5/nvidia/wide_residual.py
+index 7245a01331c5d358635d9960676e50b26c27396a..e039c243ace3caa9250f8920a9f0ec4c4445ba35 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral5/nvidia/wide_residual.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
++"""Wide residual streams for Mistral 5: fused write + read + RMSNorm (+ MXFP8 quant)."""
+ 
+ from typing import NamedTuple
+ 
+@@ -389,7 +389,7 @@ def _fused_wide_write_read_rms_norm(
+ 
+ 
+ direct_register_custom_op(
+-    op_name="mistral_large5_fused_wide_write_read_rms_norm",
++    op_name="mistral5_fused_wide_write_read_rms_norm",
+     op_func=_fused_wide_write_read_rms_norm,
+     fake_impl=_fused_wide_write_read_rms_norm_fake,
+ )
+@@ -507,11 +507,11 @@ def wide_reads(
+     ]
+     if connection is not None and reduce_update:
+         # Ensure the fused AR+wide-residual custom op is registered.
+-        import vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual  # noqa: F401, E501
++        import vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual  # noqa: F401, E501
+ 
+-        op = torch.ops.vllm.mistral_large5_fused_allreduce_wide_write_read_rms_norm
++        op = torch.ops.vllm.mistral5_fused_allreduce_wide_write_read_rms_norm
+     else:
+-        op = torch.ops.vllm.mistral_large5_fused_wide_write_read_rms_norm
++        op = torch.ops.vllm.mistral5_fused_wide_write_read_rms_norm
+     new_streams, *outputs = op(
+         streams,
+         update,
+diff --git a/vllm/models/mistral/mistral_large5/quant_config.py b/vllm/models/mistral/mistral5/quant_config.py
+similarity index 89%
+rename from vllm/models/mistral/mistral_large5/quant_config.py
+rename to vllm/models/mistral/mistral5/quant_config.py
+index 0af2420ef7e472df6ed78ecf964a5ff2a590b52e..d5a27a0baaa345bf3154e284b04793a3866b2a1b 100644
+--- a/vllm/models/mistral/mistral_large5/quant_config.py
++++ b/vllm/models/mistral/mistral5/quant_config.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Quantization config for Mistral Large 5."""
++"""Quantization config for Mistral 5."""
+ 
+ from typing import Any
+ 
+@@ -17,7 +17,7 @@ from vllm.model_executor.layers.quantization.modelopt import build_linear_method
+ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+ 
+ 
+-class MistralLarge5QuantConfig(QuantizationConfig):
++class Mistral5QuantConfig(QuantizationConfig):
+     """Packed MXFP4 routed experts, with the other linears in MXFP8 or BF16.
+ 
+     Linears that checkpoints never quantize are built without a quant config.
+@@ -29,7 +29,7 @@ class MistralLarge5QuantConfig(QuantizationConfig):
+ 
+     @classmethod
+     def get_name(cls) -> QuantizationMethods:
+-        return "mistral_large5"
++        return "mistral5"
+ 
+     @classmethod
+     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+@@ -44,7 +44,7 @@ class MistralLarge5QuantConfig(QuantizationConfig):
+         return []
+ 
+     @classmethod
+-    def from_config(cls, config: dict[str, Any]) -> "MistralLarge5QuantConfig":
++    def from_config(cls, config: dict[str, Any]) -> "Mistral5QuantConfig":
+         return cls(config["mxfp8_linears"])
+ 
+     def get_quant_method(
+diff --git a/vllm/transformers_utils/configs/mistral.py b/vllm/transformers_utils/configs/mistral.py
+index 493421d983625e99878e8a2e5b05277a25ce61d2..1f38b544b043d39d20129b031710b70e9f48d471 100644
+--- a/vllm/transformers_utils/configs/mistral.py
++++ b/vllm/transformers_utils/configs/mistral.py
+@@ -13,15 +13,15 @@ from vllm.models.mistral.common.layer_pattern import parse_hybrid_layer_pattern
+ logger = init_logger(__name__)
+ 
+ 
+-class MistralLarge5Config(PreTrainedConfig):
+-    """PreTrainedConfig subclass for Mistral Large 5 with per-layer MoE lookup.
++class Mistral5Config(PreTrainedConfig):
++    """PreTrainedConfig subclass for Mistral 5 with per-layer MoE lookup.
+ 
+-    ML5 interleaves dense, no-FFN, and MoE blocks across the trunk, so
++    Mistral 5 interleaves dense, no-FFN, and MoE blocks across the trunk, so
+     `first_k_dense_replace` alone cannot identify which layers are MoE for
+     `ModelConfig.get_total_num_moe_layers` / EPLB accounting.
+     """
+ 
+-    model_type = "mistral_large5"
++    model_type = "mistral5"
+ 
+     def is_moe_layer(self, layer_idx: int) -> bool:
+         ffn_types = getattr(self, "ffn_layer_types", None)
+@@ -37,11 +37,11 @@ def adapt_config_dict(
+     config_dict = _remap_general_mistral_args(config_dict)
+     config_dict = _remap_mistral_sliding_window(config_dict)
+ 
+-    is_mistral_large_5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
++    is_mistral5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
+         config_dict.get("gdp")
+     )
+ 
+-    if bool(config_dict.get("quantization")) and not is_mistral_large_5:
++    if bool(config_dict.get("quantization")) and not is_mistral5:
+         config_dict = _remap_mistral_quantization_args(config_dict)
+ 
+     is_mla = bool(config_dict.get("qk_nope_head_dim"))
+@@ -50,16 +50,16 @@ def adapt_config_dict(
+ 
+     is_moe = bool(config_dict.get("moe"))
+     is_mistral_large_3 = (
+-        not is_mistral_large_5
++        not is_mistral5
+         and is_moe
+         and (config_dict["moe"].get("num_shared_experts") or 0) > 0
+     )
+     is_dsa = bool(config_dict.get("dsa"))
+     if config_dict.get("model_type") == "mamba":
+         config_dict["architectures"] = ["Mamba2ForCausalLM"]
+-    elif is_mistral_large_5:
+-        config_dict = _remap_mistral_large5_args(config_dict)
+-        config_dict["architectures"] = ["MistralLarge5ForCausalLM"]
++    elif is_mistral5:
++        config_dict = _remap_mistral5_args(config_dict)
++        config_dict["architectures"] = ["Mistral5ForCausalLM"]
+     elif is_dsa:
+         assert is_mla and is_mistral_large_3, "Mistral DSA requires MLA + MoE."
+         config_dict = _remap_moe_args(config_dict)
+@@ -124,8 +124,8 @@ def adapt_config_dict(
+         config_dict.setdefault(k, v)
+ 
+     config_cls: type[PreTrainedConfig] = (
+-        MistralLarge5Config
+-        if is_mistral_large_5 and not is_vision and not is_audio
++        Mistral5Config
++        if is_mistral5 and not is_vision and not is_audio
+         else PreTrainedConfig
+     )
+     config = config_cls.from_dict(config_dict)
+@@ -136,10 +136,10 @@ def adapt_config_dict(
+ 
+ 
+ def _remap_mistral_vision_args(config: dict) -> dict:
+-    is_ml5 = config.get("architectures") == ["MistralLarge5ForCausalLM"]
++    is_mistral5 = config.get("architectures") == ["Mistral5ForCausalLM"]
+     if config.get("multimodal"):
+         multimodal = config.pop("multimodal")
+-        if is_ml5 and "vision_encoder_args" in multimodal:
++        if is_mistral5 and "vision_encoder_args" in multimodal:
+             vision_config = dict(multimodal["vision_encoder_args"])
+             for old_name, new_name in (
+                 ("use_mlp_bias", "adapter_bias"),
+@@ -152,7 +152,7 @@ def _remap_mistral_vision_args(config: dict) -> dict:
+                     vision_config[new_name] = multimodal[old_name]
+                 elif old_name in vision_config:
+                     vision_config[new_name] = vision_config.pop(old_name)
+-            # Pixtral's VisionEncoderArgs requires these; ML5 stores the image
++            # Pixtral's VisionEncoderArgs requires these; Mistral 5 stores the image
+             # size cap as `max_image_size` and the token id next to the encoder.
+             vision_config.setdefault("image_size", vision_config["max_image_size"])
+             vision_config.setdefault("image_token_id", multimodal["image_token_id"])
+@@ -164,12 +164,12 @@ def _remap_mistral_vision_args(config: dict) -> dict:
+     quant_config = config.get("quantization_config")
+     head_dtype = config.get("head_dtype")
+     arch = (
+-        "MistralLarge5ForConditionalGeneration"
+-        if is_ml5
++        "Mistral5ForConditionalGeneration"
++        if is_mistral5
+         else "PixtralForConditionalGeneration"
+     )
+     text_config_cls: type[PreTrainedConfig] = (
+-        MistralLarge5Config if is_ml5 else PreTrainedConfig
++        Mistral5Config if is_mistral5 else PreTrainedConfig
+     )
+     config = {
+         "model_type": "pixtral",
+@@ -411,7 +411,7 @@ def _remap_mistral_mla_args(config: dict) -> dict:
+     return config
+ 
+ 
+-def _expand_ml5_layer_pattern(values: list[str], target_len: int) -> list[str]:
++def _expand_mistral5_layer_pattern(values: list[str], target_len: int) -> list[str]:
+     if len(values) == target_len:
+         return list(values)
+     if len(values) == 1:
+@@ -421,9 +421,9 @@ def _expand_ml5_layer_pattern(values: list[str], target_len: int) -> list[str]:
+     raise ValueError(f"Cannot expand pattern of length {len(values)} to {target_len}")
+ 
+ 
+-def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+-    """Map Mistral Large 5 params.json fields into vLLM-native config fields."""
+-    # Consolidated ML5 checkpoints store BF16 weights alongside FP32 scales and
++def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
++    """Map Mistral 5 params.json fields into vLLM-native config fields."""
++    # Consolidated Mistral 5 checkpoints store BF16 weights alongside FP32 scales and
+     # router biases, causing generic safetensors dtype inference to pick FP32.
+     if config.get("dtype") in (torch.float32, "float32"):
+         config["dtype"] = "bfloat16"
+@@ -432,15 +432,15 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+     quantization = config.pop("quantization", None)
+     if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
+         config["quantization_config"] = {
+-            "quant_method": "mistral_large5",
++            "quant_method": "mistral5",
+             "mxfp8_linears": bool(quantization),
+         }
+     elif quantization:
+         raise ValueError(
+-            "Quantized MistralLarge5 checkpoints need packed MXFP4 routed experts."
++            "Quantized Mistral5 checkpoints need packed MXFP4 routed experts."
+         )
+ 
+-    # ML5 params.json states its context as `max_seq_len` and has no
++    # Mistral 5 params.json states its context as `max_seq_len` and has no
+     # `max_position_embeddings`, which the generic remap defaults to 128000:
+     # serving the checkpoint's length then needs VLLM_ALLOW_LONG_MAX_MODEL_LEN.
+     config["max_position_embeddings"] = max(
+@@ -460,9 +460,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+         ("moe.expert_latent_rms_norm", moe.pop("expert_latent_rms_norm"), True),
+     ):
+         if value != required:
+-            raise ValueError(
+-                f"MistralLarge5 expects {name}={required!r}, got {value!r}."
+-            )
++            raise ValueError(f"Mistral5 expects {name}={required!r}, got {value!r}.")
+ 
+     config["hidden_act"] = "clamped_relu2"
+     config["activation_tanh_clamp_scale"] = float(
+@@ -495,7 +493,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+         or decay["activation"] != "softplus"
+     ):
+         raise ValueError(
+-            "MistralLarge5 GDP requires n_qk_heads == n_v_heads, "
++            "Mistral5 GDP requires n_qk_heads == n_v_heads, "
+             f"output_gate='mamba2', and softplus decay, got {gdp}."
+         )
+     config["linear_attention_type"] = "gdp"
+@@ -553,7 +551,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+         config["index_kv_dtype"] = "fp8" if config["dsa_fp8_indexer"] else "bf16"
+         sharing_str = dsa.get("sharing")
+         if sharing_str is not None:
+-            sublayer_sharing = _expand_ml5_layer_pattern(
++            sublayer_sharing = _expand_mistral5_layer_pattern(
+                 sharing_str.split(","), len(pattern)
+             )
+             block_sharing = [
+@@ -576,10 +574,10 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+     if isinstance(mtp, dict) and mtp:
+         if mtp.get("index_share_for_mtp_iteration", False):
+             raise NotImplementedError(
+-                "Mistral Large 5 MTP does not support index_share_for_mtp_iteration"
++                "Mistral 5 MTP does not support index_share_for_mtp_iteration"
+             )
+         config["mtp_config"] = mtp
+-    config["model_type"] = "mistral_large5"
++    config["model_type"] = "mistral5"
+     return config
+ 
+ 
+@@ -783,17 +781,17 @@ def get_mistral_large_4_dspark_config(
+     return config
+ 
+ 
+-def get_mistral_large_5_mtp_config(text_config: Any) -> Any:
+-    """Build the draft HF config for a Mistral Large 5 sequential MTP head."""
++def get_mistral5_mtp_config(text_config: Any) -> Any:
++    """Build the draft HF config for a Mistral 5 sequential MTP head."""
+     mtp = getattr(text_config, "mtp_config", None) or {}
+     if not mtp or mtp.get("dspark") is not None:
+         raise ValueError(
+-            "Mistral Large 5 MTP requires a sequential `mtp` block in params.json"
++            "Mistral 5 MTP requires a sequential `mtp` block in params.json"
+         )
+     norm_strategy = str(mtp.get("norm_strategy", "eagle"))
+     if norm_strategy not in ("eagle", "megatron"):
+         raise NotImplementedError(
+-            f"Mistral Large 5 MTP does not support norm_strategy={norm_strategy!r}"
++            f"Mistral 5 MTP does not support norm_strategy={norm_strategy!r}"
+         )
+     n_layers = int(mtp["n_layers"])
+     depth = int(mtp["depth"])
+@@ -820,10 +818,10 @@ def get_mistral_large_5_mtp_config(text_config: Any) -> Any:
+             delattr(config, inherited_field)
+ 
+     updates: dict[str, Any] = {
+-        "model_type": "mistral_large5_mtp",
+-        "architectures": ["MistralLarge5MTP"],
++        "model_type": "mistral5_mtp",
++        "architectures": ["Mistral5MTP"],
+         "num_hidden_layers": n_layers,
+-        # MistralLarge5MTP is a single shared sequential MTP module repeated
++        # Mistral5MTP is a single shared sequential MTP module repeated
+         # num_speculative_tokens times; n_predict=1 keeps vLLM on the single-
+         # module sequential MTP path instead of MultiModuleMTPSpeculator.
+         "n_predict": 1,

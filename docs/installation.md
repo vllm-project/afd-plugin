@@ -43,6 +43,19 @@ Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds with every
 transport. See [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
 in the connector guide.
 
+### Mistral 5 backport
+
+vLLM 0.36.0 does not include Mistral 5. To add it, patch the installed vLLM
+(this needs the `patch` command and write access to the installation):
+
+```bash
+python -m afd_plugin.compat.vllm_backport apply mistral5
+```
+
+Run it in every environment that serves the model, and again after reinstalling
+vLLM. `check` reports the state. Run `revert` before upgrading vLLM. See
+[vLLM source backports](design/module/compatibility_and_patches.md#vllm-source-backports).
+
 ## Ascend NPU installation
 
 Use the two source revisions together. The image contains development builds,

@@ -8,6 +8,7 @@ owners:
 primary_code_paths:
   - "afd_plugin/compat/__init__.py"
   - "afd_plugin/compat/vllm.py"
+  - "afd_plugin/compat/vllm_backport.py"
   - "afd_plugin/compat/npu/__init__.py"
   - "afd_plugin/compat/npu/feature_validation.py"
   - "afd_plugin/compat/npu/routing_ids.py"
@@ -42,7 +43,7 @@ verified_platform_refs:
 related_issues:
   - "#86"
   - "#129"
-last_reviewed: 2026-12-28
+last_reviewed: 2026-12-29
 ---
 
 # Compatibility and patches
@@ -78,6 +79,7 @@ pinned vLLM-Ascend commit and container image.
 | Area | Source | Focused validation |
 | --- | --- | --- |
 | Version policy | [`compat/vllm.py`](../../../afd_plugin/compat/vllm.py) | [`test_vllm.py`](../../../tests/unit/compat/test_vllm.py) |
+| vLLM source backports | [`compat/vllm_backport.py`](../../../afd_plugin/compat/vllm_backport.py) | [`test_vllm_backport.py`](../../../tests/unit/compat/test_vllm_backport.py) |
 | Core vLLM patches | [`compat/patches/`](../../../afd_plugin/compat/patches) | [`tests/unit/compat/patches/`](../../../tests/unit/compat/patches) |
 | CUDA benchmark routing | [`model_executor/routing_simulator.py`](../../../afd_plugin/model_executor/routing_simulator.py) | [`test_routing_simulator.py`](../../../tests/unit/model_executor/test_routing_simulator.py) |
 | NPU adapters | [`compat/npu/`](../../../afd_plugin/compat/npu) | [`test_runtime.py`](../../../tests/unit/compat/test_runtime.py), [`test_ascend_ops.py`](../../../tests/unit/compat/test_ascend_ops.py) |
@@ -132,6 +134,25 @@ not the package dependency policy.
 | [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves KV and retired-option checks before cache hits, typed EPLB resolution, config identity, singleton publication and cache refresh. DP children install the factory before native Ascend initialization. | Installed at NPU registration and rechecked by the config facade. Rebinds loaded aliases including the Mooncake SFA scheduler. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
 | [`v1/worker/npu/mla_graph.py`](../../../afd_plugin/v1/worker/npu/mla_graph.py): `UpdatableGraph.register_task` and `ModelAclGraphManager._updatable_graph_replay` | Capture tags each native provider with its ubatch ID. Replay supplies live per-ubatch Attention metadata to native task resolution. Ascend owns task handles, events, workspaces, and update order. | Bind the active graph instance during capture and the graph manager instance during replay. Each scope restores the prior method binding on exit. | [`test_npu_mla_graph.py`](../../../tests/unit/v1/worker/test_npu_mla_graph.py) covers equal-shape ubatches and restoration after a replay error. [Lite Graph + DBO E2E](../../../tests/npu/README.md) checks live two-stage replays on each A/F rank. | Remove when native capture and replay accept ubatch IDs and separate per-ubatch metadata. |
 | [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
+
+## vLLM source backports
+
+A backport brings merged upstream changes to the pinned release when they are
+too broad for a monkey patch: new files, new enum members, or modules that
+load before the plugin does. It is a directory under
+[`compat/backports/`](../../../afd_plugin/compat/backports) with one patch per
+upstream pull request and a `manifest.json` listing the pull requests, their
+merge commits and the hash of each file before and after.
+
+[`compat/vllm_backport.py`](../../../afd_plugin/compat/vllm_backport.py) edits
+the installed vLLM when an environment is built, never at import time. It
+patches a temporary copy, and writes to the installation only if every file
+matched its hash both before and after. Patches hold upstream code only: tests,
+docs and recipes are left out, and AFD changes stay in the plugin.
+
+| Backport | Upstream changes | Remove when |
+| --- | --- | --- |
+| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948) | The pinned vLLM release includes Mistral 5 |
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 
