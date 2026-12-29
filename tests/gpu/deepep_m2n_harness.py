@@ -1020,6 +1020,7 @@ def run_attention_step(
             x, attention_context(layer, stage, x.shape[0]), topk_ids=ids, topk_weights=w
         )
     for stage, out in enumerate(outs):
+        # The combined tensor is returned, not written into ``out``.
         outs[stage] = connector.recv_ffn_output(out, stage)
 
 
