@@ -30,6 +30,7 @@ from afd_plugin.config import (
     is_v41_attention,
     uses_private_engram,
 )
+from afd_plugin.distributed.cam_v2_pd import CAM_V2_PD_ROLE_KEY
 from afd_plugin.model_executor.models.model_utils import (
     configure_afd_dspark,
     get_afd_model_config,
@@ -107,7 +108,9 @@ class AFDNPUAttentionWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            ensure_afd_async_ops_available()
+            ensure_afd_async_ops_available(
+                cam_v2=afd_config.connector_extra_config.get(CAM_V2_PD_ROLE_KEY) is not None
+            )
         self.device = self._init_device()
         # FLA registration needs the selected device, before Runner construction.
         register_ascend_fla_customop()

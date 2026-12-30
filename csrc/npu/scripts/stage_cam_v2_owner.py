@@ -98,6 +98,21 @@ def adapt_remote_registration(data: bytes) -> bytes:
     )
 
 
+def topology_readers(topology: bytes) -> bytes:
+    # Share the native live JSON probe. Keep the pinned CLOS selection intact.
+    probe = span(topology, b"    size_t topo_json_size =", b"    const auto parsed_topology =")
+    clos = span(topology, b"    const auto parsed_topology =", b"int infer_scaleup_ranks(")
+    return (
+        b"std::string read_topology_json(int physical_device_id) {\n"
+        + probe
+        + b"    topo_json.resize(std::strlen(topo_json.c_str()));\n"
+        b"    return topo_json;\n}\n\n"
+        b"LocalTopology read_local_topology(const std::string& topo_json, "
+        b"int physical_device_id) {\n"
+        + clos
+    )
+
+
 def stage_owner(source: Path, output: Path) -> None:
     host = {}
     for name, expected_blob in PINNED_HOST_INPUTS.items():
@@ -141,11 +156,7 @@ def stage_owner(source: Path, output: Path) -> None:
             topology, b"struct LocalTopology {", b"using WeakGroup"
         )
         + b"\n"
-        + span(
-            topology,
-            b"LocalTopology read_local_topology()",
-            b"int infer_scaleup_ranks(",
-        ),
+        + topology_readers(topology),
         "native_owner_symmetric.hpp": adapt_allocator(
             host["csrc/kernels/comm/symmetric.hpp"]
         ),

@@ -39,6 +39,12 @@ SCALE_GROUP = 32
 LAYERS = (1, 9, 17)
 
 
+class FixtureSession(CamV2A5PDSession):
+    def prepare_force_eplb(self) -> None:
+        """The standalone fixture supplies expert IDs without a vLLM config."""
+        self._force_eplb_ids = None
+
+
 def emit(rank, **d):
     os.write(1, (json.dumps(dict(rank=rank, **d)) + "\n").encode())
 
@@ -211,7 +217,7 @@ def main():
         startup.plan = FFNGraphPlan(
             signature="transport-check", layer_ids=LAYERS, requires_service_start=True
         )
-    session = CamV2A5PDSession(
+    session = FixtureSession(
         startup,
         topology,
         width,
@@ -241,6 +247,7 @@ def main():
     identities: list[set[int]] = [set() for _ in range(7)]
     for path, owner in session._owners.items():
         audit = owner.audit()
+        assert audit["network_layer"] == int(os.getenv("EP_HCCL_NET_LAYER", "1"))
         lanes = audit["ctp_channel_lane_plan"]
         peers = audit["ctp_channel_peer_plan"]
         assert set(lanes) == set(range(64))
@@ -257,12 +264,24 @@ def main():
             active = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(
                 session._arenas[path]["device_context"]
             ).cpu()[:, 1:8]
-        assert torch.equal(channels, active[lanes]), (
-            "Channel did not share its assigned SQ/CQ"
-        )
-        for existing, column in zip(identities, active.T, strict=True):
+        if audit["network_layer"] == 0:
+            # A mesh lane can negotiate several endpoint-specific queues.
+            # Only its first queue is active. Each peer still has its own
+            # remote descriptor. Verify every active SQ/CQ and all extras.
+            canonical = [lanes.index(lane) for lane in range(64)]
+            assert torch.equal(channels[canonical], active)
+            assert audit["ctp_endpoint_count"] == len(lanes)
+            for peer in audit["opposite_role_peers"]:
+                assert peer["local_mem_port"] and peer["local_ctp_port"]
+                assert peer["local_eid"] != peer["eid"]
+        else:
+            assert torch.equal(channels, active[lanes]), (
+                "Channel did not share its assigned SQ/CQ"
+            )
+        queues = channels if audit["network_layer"] == 0 else active
+        for existing, column in zip(identities, queues.T, strict=True):
             observed = set(column.tolist())
-            assert 0 not in observed and len(observed) == 64
+            assert 0 not in observed and len(observed) == len(queues)
             assert not existing.intersection(observed), "PA/DA queues alias"
             existing.update(observed)
         emit(
@@ -271,7 +290,9 @@ def main():
             registered_bytes=audit["arena_bytes"],
             source_slots=session.source_slots,
             source_mask=audit["role_source_mask"],
-            endpoints=64,
+            network_layer=audit["network_layer"],
+            endpoints=audit["ctp_endpoint_count"],
+            active_queues=len(active),
             channels=len(lanes),
             peers=sorted(set(peers)),
             dp_width=tp,

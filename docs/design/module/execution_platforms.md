@@ -6,6 +6,7 @@ owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:
+  - "afd_plugin/_cam_v2_topology.py"
   - "afd_plugin/compat/profiler.py"
   - "afd_plugin/compat/npu/forward_context.py"
   - "afd_plugin/compat/npu/ops.py"
@@ -24,6 +25,8 @@ related_code_paths:
 depends_on:
   - "plugin_boundary.md"
 validation_paths:
+  - "tests/npu/test_cam_v2_mesh.py"
+  - "tests/e2e/operators/cam_v2_provider.py"
   - "tests/npu/check_pull_layout.cpp"
   - "tests/unit/compat/test_profiler.py"
   - "tests/unit/compat/test_ascend_ops.py"
@@ -354,6 +357,13 @@ On 950, the connector uses the four AFD_ASYNC registered-buffer operators bundle
 in the plugin and a paired DeepEP transaction scheduler. Attention owns shared
 experts and FFN owns routed experts. [910C protocol](../npu/cam_async_routed_ops.md) Â·
 [950 integration](../npu/ascend950_afd_async_registered.md).
+
+For CAM V2, `afd_plugin/_cam_v2_topology.py` selects the network layer and
+resolves direct mesh EIDs from the device reports and local wiring. The native
+owner validates the peer descriptors and owns the endpoint registrations.
+Both workers check the selected provider's ABI and operator exports before
+device initialization. See the [deployment guide](../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md)
+for the single-node opt-in.
 
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
