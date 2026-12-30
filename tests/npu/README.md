@@ -6,7 +6,7 @@ run in the PR and merge unit-test jobs. Each entry states whether it needs a
 device, a multi-rank launch, or only a host Python environment.
 
 Launch the standalone Mega runners directly with `torchrun` using the [A5 DeepGEMM build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe).
-See [4A4F qualification](../../docs/npu/MEGA_QUALIFICATION.md#deepgemm-4a4f) for their current scope.
+See [standalone qualification](../../docs/npu/MEGA_QUALIFICATION.md#deepgemm-4a4f) for their current scope.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ hardware follow-up:
 They use the compact routed-only protocol and do not use the external CAM
 connector, model weights, or shared-expert tensors.
 
-The bundled A5 Mega qualification uses its own harness and model E2E matrix.
+The A5 Mega model E2E matrix requires the legacy CANN runtime at `b5454a3a`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for precision
 budgets, rank layouts, timing boundaries and E2E reservation commands. The
 [950DT results](../../docs/support.md#ascend-950dt-results) apply to model

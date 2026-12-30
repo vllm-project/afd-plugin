@@ -2,104 +2,65 @@
 
 ## DeepGEMM 4A4F
 
-Install the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
-and run the standalone modules directly from the repository root on eight
-available devices. Choose a fresh output directory for each run.
+Use the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+on eight available devices. Launch from the repository root with a fresh
+output directory for each command. The caller manages device availability.
+These checks use H5120/I2304/E384/K6 and need no model service.
+All cases use four A ranks followed by four F ranks. `--tp` sets the
+number of A ranks per DP (1, 2 or 4).
+
+### Precision and merge membership
 
 ```bash
-torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_precision \
-  --layers 1 --tokens 16 --iterations 1 --output results/dg-precision
+export AFD_DG_COMBINE_TRANSPORT=urma AFD_DG_SOURCE_ORDER=interleaved
+unset AFD_DG_MERGE_LIMIT
+precision() {
+  torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_precision \
+    --layers 2 --uneven "$@"
+}
+precision --tp 1 --check-merge --tokens 4 --iterations 4 --output results/merge
+precision --tp 2 --tokens 8 --iterations 2 --output results/cp2
+precision --tp 4 --tokens 8 --iterations 2 --empty-member --output results/cp4
+```
+
+`--check-merge` selects merge limit 8. Its four rounds publish
+two slots on one DP, one slot per DP, both slots on all DPs, then two
+different layers. All Sends complete before the first claim. Every owner
+must fill each claim up to the limit from one layer. The runner compares
+per-owner receipts against the input routes including generation, lane,
+layer and rows, then checks every returned row against the CPU reference.
+The output records each actual claim. These barriers are for correctness only.
+
+### Single-slot timing
+
+Use a 4A4F build for these commands. Timing and ordinary CP1 precision
+select merge limit 1. For 32K, build with `AFD_MAX_MBT=65536` and set
+both `--tokens` and `--capacity` to 32768.
+
+```bash
+unset AFD_DG_MERGE_LIMIT
 torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_performance \
   --layers 1 --tokens 4096 --capacity 4096 --output results/dg-perf
 python -m tests.npu.mega_report results/dg-perf/result.json \
   --output results/dg-perf/summary.md
 ```
 
-Both modules use 4A4F, H5120/I2304/E384/K6. `--tp` is the number of
-A ranks per DP (1, 2 or 4). Capacity cannot exceed the built slot size.
-The report checks the operator status, timing mode, complete timed rounds,
-rank order and finite timings. It excludes preflight and warmup samples.
-The caller manages device availability for standalone runs.
-
-The harness uses one slot and disables dynamic merging to keep one FFN call
-per DP on each F. The reference includes the unweighted shared FP8 expert
-and applies route weights before the second MXFP8 quantization. Event
-times include peer waits and exclude input packing and CPU checks.
+The CPU reference includes the unweighted shared FP8 expert and applies
+route weights before the second MXFP8 quantization. Performance preflight
+checks up to 32 rows per A by default. Reported event times include peer
+waits and exclude input packing, CPU checks, preflight and warmup.
 
 ## Legacy CANN qualification
 
-The following commands, geometry and results apply to upstream `b5454a3a`.
-The DeepGEMM framework connector is pending.
-
-Device-test follow-up to [PR #603](https://github.com/vllm-project/afd-plugin/pull/603).
-The standalone harness exercises the bundled `afd_async_atten_send`,
-`afd_async_mega_ffn` and `afd_async_atten_recv`. Model cases exercise
-`CAMAsyncMegaAFDConnector`. Four-operator Async CAM tests remain separate.
-
-## Files and placement
-
-| Location | Purpose |
-| --- | --- |
-| `tests/npu/mega_precision.py` | Three-operator numerical acceptance |
-| `tests/npu/mega_performance.py` | Precision preflight, warmup and device timings |
-| `tests/npu/mega_common.py` | Window, layer banks, role launches and reports |
-| `tests/npu/mega_reference.py` | Independent CPU weight decoding and expert arithmetic |
-| `tests/npu/mega_device_guard.py` | Reservation locks, monitoring, timeout and invalidation |
-| `tests/npu/mega_report.py` | Regenerate standalone timing tables from formal rounds |
-| `tests/npu/test_mega_harness.py` | CPU-only checks for CLI, guard, report and optional-torch reference |
-| `tests/e2e/models/deepseek_v4_flash/mega_cases.py` | Mega-only deployments and acceptance phases |
-| `tests/e2e/models/deepseek_v4_flash/test_mega_npu.py` | Opt-in entries using the existing Case runner |
-
-Operator tests follow the placement of `afd_async_precision.py` and
-`afd_async_performance.py`. Model tests reuse service lifecycle, MRV2 evidence
-and GSM8K evaluation. Shared E2E declarations recognize Mega's launch order,
-`async_dp` and asynchronous Attention DBO layouts. The
-[Mega drain protocol](../design/module/connector_contracts.md#ascend-950-async-mega-shutdown)
-is specific to the three-operator connector.
+The following service cases, guard and historical results apply to upstream
+[`b5454a3a`](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md).
+The DeepGEMM model connector is pending.
 
 ## Environment and shared-machine reservation
 
-Use the [pinned Ascend stack](../installation.md#ascend-npu-installation)
-and the [A5 build](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#build-and-operator-dependencies)
-containing all three operators.
-Standalone tests import the packaged runtime directly; external UMDK,
-ops-transformer and model weights are unnecessary. E2E needs the native
-DeepSeek-V4-Flash checkpoint. Run from the repository root with fresh output
-directories. `--dry-run` and collection need no NPU.
-
-Agree an exclusive time window with other users. Reserve the **whole shared
-communication domain**, including idle cards, to exclude fabric contention.
-`--devices` selects active physical cards; `--reserve` lists all reserved cards.
-Slurm is unnecessary. Model E2E runs require the reservation launcher.
-
-The launcher takes sorted per-card `flock` locks, checks idle state, then polls
-`npu-smi` throughout execution. It records ownership by the run marker and
-`/proc/PID/stat` start time before and after inventory queries. Previously
-verified workers may disappear during a query; their stale device records are
-recognized for a bounded grace period. PID reuse, unknown PIDs, unreadable
-identities, failed telemetry, timeout or leftover workers invalidate the run.
-After command exit, `--drain-timeout` (default 30 seconds) allows owned workers
-and stale device records to disappear. Success requires an empty final device
-inventory and no live owned workers. It terminates only this run's
-process group and marked descendants. Commands, inventories, reservation ID
-and status are recorded. **Both reservation and inner test reports must pass.**
-
-All users must share the same lock directory/mount. An administrator can
-provide a group-writable directory through `--lock-dir`; the default is
-`/tmp/afd-npu-reservations`. The directory PIDs under `--proc-root` must match
-`npu-smi`. Use the host PID namespace, or mount host `/proc` read-only at
-`/host/proc` and pass `--proc-root /host/proc`; the container user must be able
-to read worker identities and run markers there. A private container's ordinary
-`/proc` cannot provide missing host PIDs. No process-name whitelist is used.
-Failed samples, PID classifications and known start times are saved in
-`inventory.jsonl` and `reservation.json:last_snapshot`. Unknown inventories
-fail closed. Locks are
-cooperative and periodic sampling can miss short jobs, so the agreed exclusive
-reservation remains necessary. Keep invalid results; do not silently retry or
-select the fastest samples.
-
-For the older CANN standalone commands and numerical contract, see the
-[qualification guide at `b5454a3a`](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md#standalone-precision).
+For legacy model E2E only, follow the
+[upstream reservation procedure](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation).
+The standalone DeepGEMM commands above run directly with `torchrun`.
 
 ## Model E2E matrix
 
