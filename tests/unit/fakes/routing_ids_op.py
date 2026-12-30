@@ -23,6 +23,7 @@ def registered_routing_ids_op(monkeypatch):
     from torch.library import _scoped_library, infer_schema
 
     stub = types.ModuleType("vllm.utils.torch_utils")
+    context = types.SimpleNamespace(additional_kwargs={})
 
     with contextlib.ExitStack() as stack:
         lib = stack.enter_context(_scoped_library("vllm", "FRAGMENT"))
@@ -39,6 +40,10 @@ def registered_routing_ids_op(monkeypatch):
             ("vllm", types.ModuleType("vllm")),
             ("vllm.utils", types.ModuleType("vllm.utils")),
             ("vllm.utils.torch_utils", stub),
+            (
+                "vllm.forward_context",
+                types.SimpleNamespace(get_forward_context=lambda: context),
+            ),
         ):
             monkeypatch.setitem(sys.modules, name, module)
 

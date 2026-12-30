@@ -55,6 +55,10 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 vllm serve "$MODEL_PATH" "${common[@]}" \
     --additional-config "${afd/ROLE/attention}"
 ```
 
+Keep these commands unchanged for accuracy. For a balanced benchmark only,
+enable [synthetic routing](../../../../docs/configuration.md#synthetic-routing-on-ascend)
+in the Attention configuration.
+
 Once Attention is ready, send a text completion to its API:
 
 ```bash

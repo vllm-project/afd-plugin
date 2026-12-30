@@ -18,6 +18,8 @@ Set `async_dp=true` and `compute_gate_on_attention=true`. Use TP1, PP1,
 DP4CP1 with FlashMLA on Attention, static EP4 on FFN, eager execution,
 BF16 activations and `enable_fused_mc2=0`. Leave the native MoE backend
 at its default so that AFD can bind the original projection weights.
+For balanced benchmarks use [synthetic routing](../configuration.md#synthetic-routing-on-ascend)
+on Attention. FFN keeps static EP4.
 
 ### MTE split geometry
 

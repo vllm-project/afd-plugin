@@ -139,7 +139,7 @@ def _cam_gate_topk(
             f"{experts.scoring_func!r}"
         )
 
-    # Read the profile flag inside the op so graph replay uses the live routes.
+    # Keep profiling and Ascend force-EPLB decisions inside the opaque op.
     torch.ops.vllm.afd_balance_routing_ids_(ids, logits.shape[1], False)
     return weights.to(torch.float32), ids
 

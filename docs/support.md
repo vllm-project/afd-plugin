@@ -8,6 +8,8 @@
 AFD is experimental. Registration and accepted configuration do not establish
 hardware qualification; evidence below is scoped to its model, topology and
 source revision. See [installation](installation.md) for the pinned runtime stack.
+For CAM Attention-side gates, [synthetic routing](configuration.md#synthetic-routing-on-ascend)
+is a benchmark option independent of expert migration.
 
 ## Models
 

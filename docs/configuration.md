@@ -101,6 +101,15 @@ CAMP2P transport quantization.
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
 
+## Synthetic routing on Ascend
+
+For CAM with an Attention-side gate, set `"enable_force_eplb": true` in
+Attention's `--additional-config` alongside `afd`. Ascend's
+`force_eplb_peak_to_mean` defaults to `1.0` for balanced FFN load. Larger
+values request skew under Ascend's linear placement constraints. This
+benchmark mode replaces expert IDs and retains the gate weights. Leave it
+disabled for accuracy and serving. Keep `--enable-eplb` off.
+
 ## Environment variables
 
 This section is the single reference for AFD-owned and AFD-required environment
@@ -125,7 +134,7 @@ defaults.
 | --- | --- | --- | --- |
 | `AFD_ASYNC_MOE_LAYOUT_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs shape-only parent token extent, CAM-local slice, padding, and TP gather state on Attention without device sync. |
 | `AFD_CAM_OP_IO_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs tensor shape, dtype, and device around Async CAM operator calls without reading device values; disable for performance runs. |
-| `AFD_FORCE_BALANCED_TOPK_IDS` | `0` | Both | Boolean (`1`/`true`/`yes`/`on`). Diagnostic balanced top-k routing override; disable for accuracy and performance runs. |
+| `AFD_FORCE_BALANCED_TOPK_IDS` | `0` | Legacy | The CAM Attention gate ignores this variable. Use [Ascend synthetic routing](#synthetic-routing-on-ascend). |
 | `VLLM_MOE_ROUTING_SIMULATION_STRATEGY` | unset | CUDA | Set to `afd_balanced` to select AFD's deterministic balanced routing simulator registered via vLLM's `RoutingSimulator` interface. |
 | `AFD_BENCHMARK_FORCE_LB_TOPN_PER_RANK` | `0` | CUDA | Optional non-negative integer limiting each rank's active expert pool when `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=afd_balanced` (`0` uses all local experts). |
 
