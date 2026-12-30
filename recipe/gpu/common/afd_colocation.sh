@@ -4,9 +4,9 @@
 # Shared launcher of the GPU prefill_decode_colocation recipes: placement
 # (LAYOUT/POD -> devices and DP flags), the AFD config, the Attention
 # `vllm serve` and the FFN. The FFN runs as the standalone FFN service under
-# torchrun (FFN_LAUNCH=faas, the DeepEPM2NAFDConnector default) or as
-# `vllm serve` (FFN_LAUNCH=worker). A recipe sets the variables below, sources
-# this file and calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
+# torchrun (FFN_LAUNCH=faas, the default) or as `vllm serve`
+# (FFN_LAUNCH=worker). A recipe sets the variables below, sources this file and
+# calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
 # afd_disaggregation.sh builds its decode roles with afd_colocation_commands.
 #
 # Set by the recipe:
@@ -16,8 +16,6 @@
 #   SERVE_ARGS                          array of model/tuning flags, both roles
 #                                       (the FFN service gets no request shaping)
 #   CONNECTOR_CONFIG                    optional connector_extra_config members
-#   FFN_LAUNCH                          optional; worker where the service
-#                                       cannot run the recipe (FP8)
 # Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
 #   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
 #   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
@@ -33,9 +31,7 @@ ATTN_SHUTDOWN_TIMEOUT_S=10
 # flags in DP, and in NODES and NODE_RANK the role's pod count and this pod's
 # index among them. A role spread over pods is led by its first pod; the
 # others run headless from their start rank (the leader must omit it, or vLLM
-# selects hybrid load balancing and rejects the headless peers). Headless pods
-# serve no API, and vLLM rejects --api-server-count > 0 with --headless, so they
-# get 0 (after SERVE_ARGS, so it overrides a recipe's --api-server-count 1).
+# selects hybrid load balancing and rejects the headless peers).
 role_dp() {
     local tp=$1 host=$2 port=$3 i pods=0 start=0 lead=-1 before=0
     shift 3
@@ -52,8 +48,7 @@ role_dp() {
     DP=(--tensor-parallel-size "$tp" --data-parallel-size $((TOTAL / tp)))
     ((pods > 1)) && DP+=(--data-parallel-size-local $((n[K] / tp))
         --data-parallel-address "$host" --data-parallel-rpc-port "$port")
-    ((pods > 1 && K != lead)) && DP+=(--headless --data-parallel-start-rank $((start / tp))
-        --api-server-count 0)
+    ((pods > 1 && K != lead)) && DP+=(--headless --data-parallel-start-rank $((start / tp)))
     return 0
 }
 
@@ -62,23 +57,20 @@ afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
 {"afd": {"role": "$1", "connector": "${AFD_CONNECTOR}",
  "host": "${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-p2p-service}}", "port": ${AFD_PORT},
  "num_attention_ranks": ${NUM_ATTN}, "num_ffn_ranks": ${NUM_FFN},
- "compute_gate_on_attention": ${GATE_ON_ATTENTION}, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
+ "compute_gate_on_attention": true, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
 JSON
 }
 
 # service_flags <flag>... -> FLAGS: the flags without Attention's request
-# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len) and
-# without --api-server-count. The FFN service plans every step and graph
-# capture from Attention's control payloads, so, as in the E2E harness
-# (tests/e2e/deployment.py), it gets none, and it runs no API server (its
-# engine parser rejects the front-end flag).
+# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len). The FFN
+# service plans every step and graph capture from Attention's control
+# payloads, so, as in the E2E harness (tests/e2e/deployment.py), it gets none.
 service_flags() {
     FLAGS=()
     while (($#)); do
         case $1 in
-            --max-num-seqs|--max-num-batched-tokens|--max-model-len|--api-server-count)
-                shift ;;  # and its value
-            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*|--api-server-count=*) ;;
+            --max-num-seqs|--max-num-batched-tokens|--max-model-len) shift ;;  # and its value
+            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*) ;;
             *) FLAGS+=("$1") ;;
         esac
         (($#)) && shift
@@ -95,7 +87,35 @@ launch() {
         echo "CUDA_VISIBLE_DEVICES=$devices $(printf '%q ' "$@")> $log"
     else
         CUDA_VISIBLE_DEVICES=$devices "$@" > "$log" 2>&1 &
+        SERVER_PIDS+=($!)
     fi
+}
+
+# wait_servers PID...: wait for every server of this pod and return the first
+# failure's exit status. A server that fails takes the others down: they would
+# wait for it forever. One that exits with 0 was stopped on purpose, and the
+# others keep running until they are stopped too. It polls, because `wait -n`
+# needs bash 4.3 and a trapped signal ends `wait` early.
+wait_servers() {
+    local pid status failed=0 running=("$@") left
+    while ((${#running[@]})); do
+        left=()
+        for pid in "${running[@]}"; do
+            if kill -0 "$pid" 2> /dev/null; then
+                left+=("$pid")
+                continue
+            fi
+            status=0
+            wait "$pid" || status=$?
+            ((status == 0 || failed)) && continue
+            failed=$status
+            echo "server process $pid failed with status $status; stopping this pod" >&2
+            kill -TERM "$@" 2> /dev/null
+        done
+        running=("${left[@]}")
+        ((${#running[@]})) && sleep 1
+    done
+    return "$failed"
 }
 
 # afd_colocation_commands "$@" -> FFN_CMD and ATTN_CMD, this pod's commands.
@@ -111,22 +131,14 @@ afd_colocation_commands() {
         *) echo "MODE must be graph or eager, got '${MODE:-}'" >&2; exit 1 ;;
     esac
 
-    GATE_ON_ATTENTION=true
     CONNECTOR_CONFIG=${CONNECTOR_CONFIG:-}${M2N_EXTRA_CONFIG:+${CONNECTOR_CONFIG:+, }$M2N_EXTRA_CONFIG}
-    # P2P routes on the FFN and takes no connector_extra_config.
-    [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
     [[ -n $CONNECTOR_CONFIG ]] && CONNECTOR_CONFIG=", \"connector_extra_config\": {${CONNECTOR_CONFIG}}"
 
-    # The FFN service runs DeepEPM2NAFDConnector at FFN TP 1, so that is its
-    # default; any other connector keeps `vllm serve`.
-    local default_launch=worker
-    [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector ]] && default_launch=faas
-    FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
+    FFN_LAUNCH=${FFN_LAUNCH:-faas}
     case $FFN_LAUNCH in
         worker) ;;
-        faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector ]] || ((${FFN_TP:-1} != 1)); then
-                  echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector and" \
-                       "FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
+        faas) if ((${FFN_TP:-1} != 1)); then
+                  echo "FFN_LAUNCH=faas (the FFN service) needs FFN_TP=1, got $FFN_TP" >&2
                   exit 1
               fi ;;
         *) echo "FFN_LAUNCH must be faas or worker, got '$FFN_LAUNCH'" >&2; exit 1 ;;
@@ -196,7 +208,8 @@ afd_colocation_serve() {
     afd_colocation_commands "$@"
     # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
     local F=${NUM_F[K]} A=${NUM_A[K]}
+    SERVER_PIDS=()
     ((F)) && launch ffn.log 0 "$F" "${FFN_CMD[@]}"
     ((A)) && launch attn.log "$F" "$A" "${ATTN_CMD[@]}"
-    wait
+    wait_servers "${SERVER_PIDS[@]}"
 }

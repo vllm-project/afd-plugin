@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 from vllm_ascend.models.deepseek_v4 import model as native
@@ -34,7 +34,7 @@ class RoutedParameterContainer(nn.Module):
     """Factory hook that retains native parameters without a forward runner.
 
     The explicit keyword contract matches the FusedMoEFactory runner hook in
-    vLLM 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca. Changes fail at construction
+    vLLM 770a0d5eab903ce8c34f7fd24334cb190dabae94. Changes fail at construction
     instead of disappearing in **kwargs.
     No MoERunner, MC2 dispatcher or opposite-role module is constructed.
     """
@@ -53,11 +53,13 @@ class RoutedParameterContainer(nn.Module):
         routed_input_transform: nn.Module | None,
         routed_output_transform: nn.Module | None,
         routed_scaling_factor: float,
+        routed_scale_mode: RoutedScaleMode,
     ) -> None:
         super().__init__()
         if (
             enable_dbo
             or routed_scaling_factor != 1.0
+            or routed_scale_mode is not RoutedScaleMode.ROUTER
             or any(
                 module is not None
                 for module in (
@@ -78,6 +80,8 @@ class RoutedParameterContainer(nn.Module):
 
 class V4RoutedWeightOwner(nn.Module):
     """Preserve native parameter paths without constructing opposite-role data."""
+
+    hf_to_vllm_mapper = native.AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper
 
     def __init__(
         self, checkpoint: V4CheckpointDescription, vllm_config: VllmConfig
@@ -137,12 +141,12 @@ class V4RoutedWeightOwner(nn.Module):
         layers[key] = layer
         return layer
 
-    # Upstream: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20,
+    # Upstream: vLLM-Ascend 86f638ed289d480cac305f2a94b1fdbfbe74f3b5,
     # vllm_ascend/models/deepseek_v4/model.py, AscendDeepseekV4ForCausalLM.
     # Adaptation reason: reuse its expert-aware name mapping/weight_loader
     # without constructing a CausalLM. The receiver contract is hf config,
-    # model.start_layer/end_layer/layers, named_parameters and redundant-expert
-    # count. Native factory construction supplies RoutedExperts' own mapping.
+    # model.start_layer/end_layer/layers, named_parameters, native checkpoint
+    # mapper and redundant-expert count. The signature is unchanged.
     # Delegation exception: do not copy the large native loader. Keep this
     # exact-signature adapter until upstream exposes a routed-only loader API;
     # qualify dependency upgrades with real checkpoint loading and numerics.
@@ -167,10 +171,9 @@ class V4RoutedWeightOwner(nn.Module):
             routed = layer.mlp.experts.routed_experts
             parallel = self.vllm_config.parallel_config
             validate_static_experts(
-                enable_eplb=parallel.enable_eplb,
+                enable_eplb=routed.moe_config.moe_parallel_config.enable_eplb,
                 enable_elastic_ep=parallel.enable_elastic_ep,
                 redundant_experts=parallel.eplb_config.num_redundant_experts,
-                dynamic_eplb=routed.dynamic_eplb,
             )
             scheme = routed.quant_method.quant_method
             if scheme.quant_type != QuantType.W4A8:

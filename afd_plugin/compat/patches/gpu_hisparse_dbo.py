@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""HiSparse under CUDA GLM-5.x DBO on vLLM 0.34.0.
+"""HiSparse under CUDA GLM-5.x DBO on vLLM 0.36.0.
 
-Upstream pin: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+Upstream pin: 770a0d5eab903ce8c34f7fd24334cb190dabae94.
 
 HiSparse keeps the attention KV on the host and a hot copy on the GPU. Each
 layer's runtime and cache handle hold the state of the running forward (batch
@@ -10,7 +10,7 @@ sizes, swap rows, staged-swap flags), and index rank-wide tables (request
 state, block tables, resident slot mapping) with the request and token rows of
 that forward. DBO micro-batches interleave layer by layer on those same
 objects and count their rows from zero, so the second micro-batch reads and
-overwrites the first one's rows. Native vLLM 0.34 DBO has the same gap.
+overwrites the first one's rows. Native vLLM 0.36 DBO has the same gap.
 
 ``install_hisparse_ubatch_state`` keeps the native runtimes, handles and
 index groups and makes their attributes resolve per micro-batch. Per-forward
@@ -78,7 +78,7 @@ def ubatch_rows(buffer: torch.Tensor, per_request: bool = False) -> torch.Tensor
 
 
 class _PerUBatch:
-    """Expose the flat v0.34 fields backed by one state per micro-batch.
+    """Expose the flat v0.36 fields backed by one state per micro-batch.
 
     Existing step-thread attributes stay in place, including those created
     before installation. Reset all related fields together between steps.
@@ -147,7 +147,7 @@ class _UBatchRows:
 # Patch functionality: a micro-batch takes the rows of its tokens in the parent
 # batch.
 # Signature: matches HiSparseRuntime._step_rows in vllm/v1/hisparse/runtime.py
-# at vLLM v0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+# at vLLM v0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94.
 def _step_rows(self, num_tokens: int) -> slice:
     start = self._swap_step * num_tokens
     # ### PATCH START: offset a micro-batch into the parent batch's rows.
@@ -170,8 +170,8 @@ def _step_rows(self, num_tokens: int) -> slice:
 # micro-batch staged and never consumed would be taken for the next forward's.
 # Patch functionality: reset the whole swap state of the calling forward.
 # Signature: matches HiSparseRuntime.begin_forward in
-# vllm/v1/hisparse/runtime.py at vLLM v0.34.0
-# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+# vllm/v1/hisparse/runtime.py at vLLM v0.36.0
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94.
 def begin_forward(self) -> None:
     self._swap_step = 0
     # ### PATCH START: reset the staged flag with the step.
@@ -194,8 +194,8 @@ def install_hisparse_ubatch_state() -> None:
     # tables from its first request.
     for name in ("request_state_indices", "hot_block_table"):
         setattr(HiSparseRuntime, name, _UBatchRows(name, per_request=True))
-    HiSparseCacheHandle.source_block_table = _UBatchRows(
-        "source_block_table", per_request=True
+    HiSparseCacheHandle.host_block_table = _UBatchRows(
+        "host_block_table", per_request=True
     )
     HiSparseCacheHandle.slot_mapping = _UBatchRows("slot_mapping")
     # Micro-batches interleave between a group's leader and its followers.
@@ -219,7 +219,7 @@ class _StepMetadata:
 # Patch reason: MRV2 omits step-wide attention metadata for DBO.
 # Patch functionality: reconstruct the uniform decode view before the native
 # connector prepares the host mirrors, as in vllm-project/vllm#71629.
-# Signature: HiSparseConnector.start_load_kv in vLLM 0.34.0
+# Signature: HiSparseConnector.start_load_kv in vLLM 0.36.0
 # vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py; no
 # parameters are added.
 # Expansion exception: the native body plans and issues the host mirroring of

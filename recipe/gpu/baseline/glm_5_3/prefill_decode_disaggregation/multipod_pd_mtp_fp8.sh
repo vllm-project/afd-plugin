@@ -13,10 +13,9 @@
 
 NUM_SPECULATIVE_TOKENS=${NUM_SPECULATIVE_TOKENS:-3}
 NUM_SPECULATIVE_TOKENS_PREFILL=${NUM_SPECULATIVE_TOKENS_PREFILL:-1}
-# Decode graphs for 1, 2, 4, 8 and 16 requests, as the graphs-1..16 native
-# decode. Capture sizes count tokens, and a decode step carries
-# 1 + NUM_SPECULATIVE_TOKENS (4) tokens per request; vLLM replays a graph only
-# for a multiple of that. Scale them with NUM_SPECULATIVE_TOKENS.
+# Decode graphs for 1, 2, 4, 8 and 16 requests. Capture sizes count tokens,
+# and a decode step carries 1 + NUM_SPECULATIVE_TOKENS (4) tokens per request;
+# vLLM replays a graph only for a multiple of that. Scale them with NUM_SPECULATIVE_TOKENS.
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-4,8,16,32,64}   # ascending
 MAX_NUM_SEQS_DECODE=${MAX_NUM_SEQS_DECODE:-16}
 

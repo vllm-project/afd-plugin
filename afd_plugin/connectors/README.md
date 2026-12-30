@@ -3,13 +3,13 @@
 AFD connector implementations are grouped by backend:
 
 - `gpu/`: GPU-only connector implementations.
-    - `P2pNcclAFDConnector` is implemented by `afd_plugin.connectors.gpu.p2p`.
     - `DeepEPM2NAFDConnector` is implemented by the
       `afd_plugin.connectors.gpu.deepep_m2n` package:
         - `connector.py`: the connector, its `connector_extra_config` schema,
           the startup handshake, the per-stage plan, and its control plane.
         - `transport.py`: the selectable `M2NTransport` interface and registry.
         - `afdep_comm.py`: the default `afdep` (afdEP-comm) transport backend.
+        - `nixl_afd.py`: the experimental `nixl_afd` (NIXL AFD) transport backend.
         - `layout.py`: rank ordering and expert ownership over the AFD world.
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
@@ -31,6 +31,13 @@ vLLM-Ascend stack and the
 [runtime matrix](../../docs/support.md#tested-runtime-matrix)
 for tested configurations and backend-specific validation limits.
 
+On the [four-card 950DT runs](../../docs/support.md#ascend-950dt-results),
+CAMP2P covered V2-Lite eager, decode graph and two-stage DBO plus a synchronous
+V4-Flash graph smoke test. Mega covered V4-Flash TP1 eager with Attention DBO
+off and on. These runs used PCP1. Layered Async CAM targets 910C, with
+historical A3 results only. Configuration support for other layouts is
+separate from device evidence.
+
 Shared connector contracts, metadata containers, factory registration, and
 backend-neutral helpers stay in `afd_plugin.connectors`:
 
@@ -43,7 +50,6 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
 - `factory.py`: connector registration and construction.
 
 User guides:
-[NCCL P2P](../../docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
 [DeepEP M2N](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P](../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async](../../docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and

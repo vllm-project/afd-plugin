@@ -4,22 +4,66 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
 
-def use_cpu_moe_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build CPU test runners with vLLM's factory even after Ascend patches it."""
-    ascend_patch = sys.modules.get("vllm_ascend.patch.platform.patch_fused_moe")
-    if ascend_patch is not None:
-        from afd_plugin.model_executor.ffn import remote
+@pytest.fixture
+def afd_vendor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Keep host tests independent of any native build in the checkout."""
+    monkeypatch.delenv("_AFD_A3_VENDOR", raising=False)
+    vendor = tmp_path / "afd-plugin"
+    vendor.mkdir()
+    monkeypatch.setattr(
+        "afd_plugin.compat.npu.ops.get_afd_cann_vendor_path", lambda: vendor
+    )
+    return vendor
 
-        factory = SimpleNamespace(FusedMoEFactory=ascend_patch._original_FusedMoE)
-        monkeypatch.setattr(remote, "fused_moe", factory)
+
+def install_a3_vendors(monkeypatch: pytest.MonkeyPatch, vendor: Path) -> str:
+    library = vendor / "op_api/lib/libcust_opapi.so"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    ascend = ModuleType("vllm_ascend")
+    ascend.__file__ = "/pkg/vllm_ascend/__init__.py"
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ascend)
+    utils = SimpleNamespace(
+        AscendDeviceType=SimpleNamespace(A3="A3"), get_ascend_device_type=lambda: "A3"
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
+    native = "/pkg/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", os.pathsep.join(["/override", native]))
+
+    def publish_kernels():
+        os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+            ["/flashinfer", "/override", "/old" + native, str(vendor), native]
+        )
+
+    sys.modules["vllm.platforms"].current_platform.import_kernels = publish_kernels
+    return native
+
+
+def use_cpu_moe_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build CPU test runners with vLLM's factory even after Ascend patches it.
+
+    vLLM-Ascend replaces the factory under several vLLM module names. Restore
+    every one: the experts-factory swap compares a model module's name with the
+    package's, and an FFN shell calls the package's directly.
+    """
+    ascend_patch = sys.modules.get("vllm_ascend.patch.platform.patch_fused_moe")
+    if ascend_patch is None:
+        return
+    for name, module in list(sys.modules.items()):
+        if name.startswith("vllm.") and hasattr(module, "FusedMoEFactory"):
+            monkeypatch.setattr(
+                module, "FusedMoEFactory", ascend_patch._original_FusedMoE
+            )
 
 
 def run_moe_runner_on_host(

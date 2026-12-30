@@ -54,18 +54,8 @@ fit the recipe's `--max-model-len`.
 
 ## Running with vanilla vLLM
 
-The connector is not AFD-specific. For a single vanilla vLLM process, pass
-the same `--kv-transfer-config`:
-
-```bash
-DECODE_BENCH='{}' \
-    bash recipe/gpu/baseline/qwen3_235b_a22b_fp8/vanilla_tp4.sh
-```
-
-The recipe adds the repository root to `PYTHONPATH`; set `AFD_REPO` when
-running it from outside the repository.
-
-For a direct `vllm serve` invocation, pass the same configuration:
+The connector is not AFD-specific. For a single vanilla vLLM process, put the
+repository root on `PYTHONPATH` and pass the same `--kv-transfer-config`:
 
 ```bash
 export PYTHONPATH=$PWD

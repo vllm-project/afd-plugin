@@ -17,7 +17,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from afd_plugin.compat.npu.ops import prepare_afd_ascend950_vendor
+from afd_plugin.compat.npu.ops import (
+    prepare_afd_a3_vendor,
+    prepare_afd_ascend950_vendor,
+)
 from afd_plugin.config import AFDConfig, parse_afd_config, parse_optional_afd_config
 
 
@@ -26,7 +29,6 @@ def __getattr__(name: str):
         "AFDAttentionModelRunnerV2",
         "AFDAttentionWorker",
         "AFDFFNWorker",
-        "GPUFFNModelRunner",
         "GPUFFNRoutedExpertsModelRunner",
     }:
         from afd_plugin.v1 import worker
@@ -120,6 +122,16 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
         if importlib.util.find_spec("torch_npu") is not None
         else "afd_plugin.model_executor.models.deepseek_v4:AFDDeepseekV4ForCausalLM"
     ),
+    # As for DeepSeek-V4, Ascend hosts get the NPU adapter and the others the
+    # CUDA DeepEP M2N adapter.
+    "DeepseekV41ForCausalLM": (
+        "afd_plugin.model_executor.models.npu.deepseek_v41:AFDDeepseekV41ForCausalLM"
+        if importlib.util.find_spec("torch_npu") is not None
+        else "afd_plugin.model_executor.models.deepseek_v41:AFDDeepseekV41ForCausalLM"
+    ),
+    "DeepseekV41RoutedExperts": (
+        "afd_plugin.model_executor.models.deepseek_v41:AFDDeepseekV41RoutedExperts"
+    ),
     "DSparkDraftModel": (
         "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
         "AFDDSparkDeepseekV4ForCausalLM"
@@ -161,17 +173,8 @@ _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
         "Qwen3_5MoeForConditionalGeneration": (
             "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeForConditionalGeneration"
         ),
-    }
-)
-
-# The native DeepSeek-V4.1 implementation is Ascend-only, so the architecture
-# resolves to the NPU adapter. Non-NPU hosts are rejected when the AFD model
-# config is built, before any model module is imported.
-_DEEPSEEK_V41_MODEL_REGISTRATIONS = MappingProxyType(
-    {
-        "DeepseekV41ForCausalLM": (
-            "afd_plugin.model_executor.models.npu.deepseek_v41:"
-            "AFDDeepseekV41ForCausalLM"
+        "Qwen3_5MoeRoutedExperts": (
+            "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeRoutedExperts"
         ),
     }
 )
@@ -182,9 +185,15 @@ _MODEL_REGISTRATIONS = MappingProxyType(
         **_GEMMA4_MODEL_REGISTRATIONS,
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
-        **_DEEPSEEK_V41_MODEL_REGISTRATIONS,
     }
 )
+
+
+def register_afd_ascend_ops() -> None:
+    """Order A3 vendors for native Prefill without registering AFD models."""
+    plugins = os.environ.get("VLLM_PLUGINS", "").split(",")
+    if "afd_ascend_ops" in plugins and "afd" not in plugins:
+        prepare_afd_a3_vendor()
 
 
 def register_afd() -> None:
@@ -214,6 +223,10 @@ def register_afd() -> None:
     from vllm.platforms import current_platform
 
     device_type = current_platform.device_type
+    if device_type == "npu" and multiprocessing.parent_process() is not None:
+        # Spawned workers register platform kernels before resolving worker_cls.
+        prepare_afd_a3_vendor(inherited=True)
+
     try:
         from afd_plugin.compat.vllm import assert_vllm_version_supported
 
@@ -276,17 +289,16 @@ __all__ = [
     "AFDAttentionModelRunnerV2",
     "AFDAttentionWorker",
     "AFDFFNWorker",
-    "GPUFFNModelRunner",
     "GPUFFNRoutedExpertsModelRunner",
     "assert_compatible_afd_stack",
     "parse_afd_config",
     "parse_optional_afd_config",
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
-    "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
     "_GEMMA4_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",
     "register_afd",
+    "register_afd_ascend_ops",
 ]

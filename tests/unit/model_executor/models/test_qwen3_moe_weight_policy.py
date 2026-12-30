@@ -109,16 +109,6 @@ def test_gate_on_attention_weight_role_policy(
     ("role", "uses_deepep_m2n", "expected_names"),
     [
         (
-            "attention",
-            False,
-            [
-                "model.embed_tokens.weight",
-                "model.layers.0.self_attn.q_proj.weight",
-                "model.layers.0.input_layernorm.weight",
-                "lm_head.weight",
-            ],
-        ),
-        (
             "ffn",
             False,
             [

@@ -19,12 +19,15 @@ from tests.conftest import (
 from tests.e2e.environment import model_case_command
 from tests.e2e.models.gemma4.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+    DEEPEP_M2N_MTP_SCENARIOS,
+    MTP_MODEL_ENV,
     SCENARIOS,
 )
 
 GSM8K_DATASET_ID = "openai/gsm8k"
 GSM8K_DATASET_CONFIG = "main"
 GEMMA4_REPO_ID = "google/gemma-4-26B-A4B-it"
+GEMMA4_MTP_REPO_ID = "google/gemma-4-26B-A4B-it-assistant"
 
 
 def _required_env(name: str) -> str:
@@ -86,5 +89,27 @@ def test_gemma4(scenario: str, tmp_path: Path) -> None:
     ids=DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
 )
 def test_gemma4_deepep_m2n_ffn_service(scenario: str, tmp_path: Path) -> None:
+    command = build_runner_command(scenario, tmp_path / scenario)
+    run_case_entry(command, tmp_path / scenario)
+
+
+def _mtp_model_path() -> str:
+    existing = os.environ.get(MTP_MODEL_ENV)
+    if existing:
+        print(f"[e2e] Using existing MTP assistant path {existing}", flush=True)
+        return existing
+    return str(download_model(GEMMA4_MTP_REPO_ID))
+
+
+@pytest.mark.e2e
+# As above: DeepEP and 4 GPUs, outside CI.
+@pytest.mark.parametrize(
+    "scenario", DEEPEP_M2N_MTP_SCENARIOS, ids=DEEPEP_M2N_MTP_SCENARIOS
+)
+def test_gemma4_deepep_m2n_mtp(
+    scenario: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attention drafts with the Gemma 4 MTP assistant, a second checkpoint."""
+    monkeypatch.setenv(MTP_MODEL_ENV, _mtp_model_path())
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)

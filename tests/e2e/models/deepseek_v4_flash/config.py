@@ -18,11 +18,10 @@ DSV4_ASYNC_CAM_MEGA_SCENARIO = "afd-dsv4-flash-async-cam-pull-mega-dp2tp4-ep8"
 DSV4_MEGA_SCENARIO = "afd-dsv4-flash-mega-eager-2a2f"
 DSV4_SYNC_CAMP2P_A5_SCENARIO = "afd-dsv4-flash-sync-camp2p-2a2f"
 DSV4_SYNC_CAMP2P_A3_SCENARIO = "afd-dsv4-flash-sync-camp2p-8a8f"
-DSV4_SYNC_CAMP2P_MXFP8_A5_SCENARIO = "afd-dsv4-flash-sync-camp2p-mxfp8-4a4f"
+# Restore A5 MXFP8 4A4F once the bundled A2E supports it (issue #802).
 DSV4_SYNC_CAMP2P_SCENARIOS = (
     DSV4_SYNC_CAMP2P_A5_SCENARIO,
     DSV4_SYNC_CAMP2P_A3_SCENARIO,
-    DSV4_SYNC_CAMP2P_MXFP8_A5_SCENARIO,
 )
 DSV4_SCENARIOS = (
     DSV4_ASYNC_CAM_SCENARIO,
@@ -35,8 +34,10 @@ DSV4_ATTENTION_TP_SIZE = 4
 
 
 DSV4_SYNC_CAMP2P_CONNECTOR = "CAMP2pAFDConnector"
-# CAMP2P sizes its AFD HCCL domains through this override; the A5 and A3 runs
-# used 2048 MB. The BF16 profiles keep quant_mode 0; the MXFP8 profile sets 4.
+# Each 2A2F FFN holds half the experts. Leave room on 950DT for FP4 weight
+# conversion and the connector's own communication domains.
+DSV4_2A2F_HCCL_BUFFER_SIZE_MB = 512
+# Larger CAMP2P profiles keep their original domain budget.
 DSV4_SYNC_HCCL_BUFFER_SIZE_MB = 2048
 DSV4_SYNC_QUANT_MODE = 0
 DSV4_ASCEND_QUANTIZATION = "ascend"
@@ -89,7 +90,7 @@ DSV4_SYNC_CONNECTOR_EXTRA_CONFIG = {
 #   capture over 16 decodes, and the script's 4096 context, but without the
 #   script's native DBO, with prefix caching off, and with the case's 128-token
 #   block. It omits `--quantization`, `connector_extra_config`,
-#   and the multithread loader, and exports HCCL_BUFFSIZE=2048 itself.
+#   and the multithread loader. Both roles share the 2A2F HCCL budget.
 # - A3 runs 8A8F on sixteen dies with the parallelism its recorded deployment
 #   uses — Attention DP2/TP4 and FFN DP8/TP1 with expert parallelism — eager,
 #   with the 8192/1024 budget. Eight dies do not fit the checkpoint there.
@@ -102,11 +103,9 @@ class DSV4SyncShape(NamedTuple):
     # multiprocessing so workers re-initialize the device in a fresh process, and
     # the A5 script relies on the platform default instead.
     force_spawn: bool = True
-    # CAMP2P sizes its own AFD domains, so an inherited global HCCL_BUFFSIZE must
-    # not leak in; A5 exports one instead of sizing per domain. The recorded A3
-    # rendezvous uses the caller's address and so requires the NIC variables,
-    # while the A5 script starts both roles on 127.0.0.1.
-    keep_hccl_buffsize: bool = False
+    # A5 uses a process-wide default. A3 sizes each domain separately and
+    # removes any global HCCL_BUFFSIZE inherited from the caller.
+    hccl_buffer_size_mb: int | None = None
     npu_alloc_conf: str = DSV4_SYNC_ALLOC_CONF_EXPANDABLE
     nic_env_required: bool = True
     # Tensor-parallel size of each role; the remaining ranks of a role shard by
@@ -126,10 +125,7 @@ class DSV4SyncShape(NamedTuple):
     multithread_load: bool = True
     connector_extra_config: dict[str, int] | None = DSV4_SYNC_CONNECTOR_EXTRA_CONFIG
     quantization_from_checkpoint: bool = True
-    # A profile whose host does not return reliable answers yet sets this false:
-    # the concurrent oracle then checks that the ten requests were served
-    # together and finished, without comparing the answer. The exact check stays
-    # on for the asynchronous case, which is the one host that answers it.
+    # The 2A2F and 8A8F smoke profiles opt out of exact answer checks.
     check_answer: bool = True
     # A profile whose host launch script is the validated deployment emits only
     # the flags that script passes, instead of the case's extra deployment
@@ -188,42 +184,7 @@ DSV4_SYNC_SHAPES = {
         # multiprocessing start method, and exports its own HCCL_BUFFSIZE.
         nic_env_required=False,
         force_spawn=False,
-        keep_hccl_buffsize=True,
-        npu_alloc_conf=DSV4_SYNC_ALLOC_CONF_PLAIN,
-        indexer_kv_dtype="fp8",
-    ),
-    DSV4_SYNC_CAMP2P_MXFP8_A5_SCENARIO: DSV4SyncShape(
-        # The measured A5 4A4F layout (Attention DP4/TP1, FFN DP4/TP1), with
-        # the router on Attention and the MXFP8 transport enabled end to end.
-        # Four dies per role are needed to hold this checkpoint. The batch budget
-        # stays at the measured 3072 tokens; a larger one can exceed the routing
-        # id budget the mode-4 handshake checks.
-        attention_ranks=4,
-        ffn_ranks=4,
-        enable_expert_parallel=True,
-        gate_on_attention=True,
-        use_graph=True,
-        cudagraph_capture_size=DSV4_SYNC_A5_CUDAGRAPH_CAPTURE_SIZE,
-        max_model_len=DSV4_SYNC_A5_MAX_MODEL_LEN,
-        max_num_batched_tokens="3072",
-        max_num_seqs=None,
-        memory_utilization=None,
-        multithread_load=False,
-        connector_extra_config={"quant_mode": 4},
-        quantization_from_checkpoint=True,
-        verbatim_launch=True,
-        disable_prefix_caching=True,
-        block_size=DSV4_BLOCK_SIZE,
-        compilation_config={
-            "cudagraph_capture_sizes": [DSV4_SYNC_A5_CUDAGRAPH_CAPTURE_SIZE],
-            "cudagraph_mode": "FULL_DECODE_ONLY",
-        },
-        # This profile must answer: the mode-4 path is only covered end to end
-        # when the generated answer is checked, not just that requests finished.
-        check_answer=True,
-        nic_env_required=False,
-        force_spawn=False,
-        keep_hccl_buffsize=True,
+        hccl_buffer_size_mb=DSV4_2A2F_HCCL_BUFFER_SIZE_MB,
         npu_alloc_conf=DSV4_SYNC_ALLOC_CONF_PLAIN,
         indexer_kv_dtype="fp8",
     ),
@@ -430,6 +391,7 @@ def configure_mega_scenario(args: argparse.Namespace) -> None:
         max_num_batched_tokens=DSV4_SYNC_MAX_NUM_BATCHED_TOKENS,
         memory_utilization=None,
         multithread_load=False,
+        indexer_kv_dtype="fp8",
     )
 
 
@@ -437,9 +399,8 @@ def configure_sync_camp2p_scenario(args: argparse.Namespace) -> None:
     """Configure a synchronous CAMP2P deployment from its host profile.
 
     The caller selects the A5 (2A2F) or A3 (8A8F) host through the scenario. The
-    BF16 profiles keep the gate on FFN, because CAMP2P carries the Hash-layer
-    token ids over the a2e ids channel, while the MXFP8 profile places the gate
-    on Attention with `quant_mode=4`; none needs a CAM vendor package. The rest
+    BF16 profiles keep the gate on FFN because CAMP2P carries the Hash-layer
+    token ids over the a2e ids channel. Neither needs a CAM vendor package. The rest
     of the deployment follows that host's recorded launch script: its rank
     layout, per-role tensor parallelism and expert parallelism, graph capture,
     the context and batch budget, the weight loader, and whether the case or the

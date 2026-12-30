@@ -1,9 +1,8 @@
 # Shared launchers for the GPU recipes
 
-Every GPU `prefill_decode_colocation` recipe (`DeepEPM2NAFDConnector` and
-`P2pNcclAFDConnector`) is a short script that states a model, a connector, a
-default layout and its `vllm serve` flags, and then hands over to
-[`afd_colocation.sh`](afd_colocation.sh). The launcher owns everything the
+Every GPU `prefill_decode_colocation` recipe is a short script that states a
+model, a connector, a default layout and its `vllm serve` flags, and then hands
+over to [`afd_colocation.sh`](afd_colocation.sh). The launcher owns everything the
 recipes share: the placement (`LAYOUT` and `POD` to GPUs and data-parallel
 flags), the `afd` additional config, the decode-only benchmark hook, the
 override variables, and the two role processes (see [FFN launch](#ffn-launch)).
@@ -41,7 +40,7 @@ afd_colocation_serve "$@"
 
 | Recipe variable | Meaning |
 | --- | --- |
-| `AFD_CONNECTOR` | Connector class. `P2pNcclAFDConnector` routes on the FFN and drops `CONNECTOR_CONFIG`; any other connector computes the gate on Attention. |
+| `AFD_CONNECTOR` | Connector class. |
 | `LAYOUT` | Default placement; see [Layout](#layout). |
 | `MODEL_PATH` | Default weights directory or HF id. |
 | `MODE` | `graph` (`FULL_DECODE_ONLY` CUDA graphs of `CUDAGRAPH_CAPTURE_SIZES`, the largest being the maximum capture size) or `eager` (`--enforce-eager`). |
@@ -91,8 +90,7 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `POD` | `AFD_0` | This pod's entry in `LAYOUT`, `AFD_<k>`. |
 | `ATTN_TP` / `FFN_TP` | recipe | TP size of the Attention / FFN role. |
 | `CUDAGRAPH_CAPTURE_SIZES` | recipe | Ascending decode graph sizes (graph recipes). |
-| `AFD_CONNECTOR` | recipe | Connector class, for example `P2pNcclAFDConnector` to run an M2N recipe on NCCL P2P. |
-| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
+| `FFN_LAUNCH` | `faas` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
 | `VLLM_ARGS` | empty | Extra engine flags for both roles. |
 | `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |
@@ -105,9 +103,9 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `AFD_RECIPE_LIB` | next to the recipe in the repository | Path of `afd_colocation.sh`, for a recipe copied out of the repository. |
 | `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
 
-Each personalized recipe encodes the DP/TP shape named in its filename. The
-`ATTN_TP` and `FFN_TP` defaults are therefore recipe-specific rather than
-always `1`; set them only when intentionally changing that shape.
+Each recipe encodes the DP/TP shape named in its filename. The `ATTN_TP`
+default is therefore recipe-specific rather than always `1`; set it only when
+intentionally changing that shape.
 
 `VLLM_ARGS`, `ATTN_ARGS`, `FFN_ARGS` and any arguments after the script name
 come after the recipe's flags, so a repeated flag overrides its default. They
@@ -120,21 +118,19 @@ VLLM_ARGS="--max-num-seqs 512" ATTN_ARGS="--no-enable-prefix-caching" \
 
 ## FFN launch
 
-`FFN_LAUNCH=faas`, the default for `DeepEPM2NAFDConnector`, starts the FFN on
-the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
+`FFN_LAUNCH=faas`, the default, starts the FFN on the
+[standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`, one
 `torchrun` node per pod with FFN GPUs). `FFN_LAUNCH=worker` starts
-`vllm serve`, the default for other connectors. The Qwen3-235B FP8 recipes
-set `worker`. The service runs at FFN TP 1 only, so `faas` with another
-connector or `FFN_TP` other than 1 stops with an error.
+`vllm serve`. The service runs FFN TP 1 only, so `faas` with `FFN_TP` other
+than 1 stops with an error.
 
 The service takes the same engine flags as `vllm serve`, except Attention's
 request shaping: it plans every step and graph capture from Attention's
 control payloads. As in the E2E harness, the launcher drops `--max-num-seqs`,
 `--max-num-batched-tokens` and `--max-model-len` from `SERVE_ARGS`,
 `VLLM_ARGS` and the command line, and leaves out the recipe's capture sizes
-(`CUDAGRAPH_CAPTURE_SIZES`). It also drops `--api-server-count`: the service
-runs no API server. Everything else reaches the service as given,
+(`CUDAGRAPH_CAPTURE_SIZES`). Everything else reaches the service as given,
 `FFN_ARGS` included. A capture size passed in `VLLM_ARGS` reaches it too, and
 the service ignores it.
 
@@ -154,7 +150,8 @@ bash recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a
 ```
 
 The script starts the FFN and Attention servers in the background, writes
-`ffn.log` and `attn.log`, and waits. Send traffic to port `18000` once
+`ffn.log` and `attn.log`, and waits. If one server fails, the script stops the
+other and exits with the failure's status. Send traffic to port `18000` once
 `attn.log` prints `Application startup complete`. To see what a pod would
 run without starting anything:
 
@@ -247,7 +244,7 @@ the DP rank).
 | `NIXL_HOST` | `hostname -i` | This pod's address as the KV peers reach it; never loopback. |
 | `UCX_TLS` | unset | NIXL transports; leave unset to let UCX pick NVLink or RDMA. |
 | `PREFILL_HOSTS` / `DECODE_HOSTS` | required for `proxy` | Instance leaders, `host` or `host:port`; the decoder port defaults to the recipe's (18303, or 18000 for an AFD decode). |
-| `PREFILL_INSTANCES` / `DECODE_INSTANCES` | recipe | Instance counts a recipe fixes (`2p2d_dp4tp1.sh`: 2 and 2); the proxy stops unless `PREFILL_HOSTS` / `DECODE_HOSTS` list exactly that many leaders. |
+| `PREFILL_INSTANCES` | recipe | Prefill instance count a recipe fixes (`multipod_2p_afd_mtp_fp8.sh`: 2); the proxy stops unless `PREFILL_HOSTS` lists exactly that many leaders. |
 | `PROXY_ARGS` | empty | Extra proxy flags, for example `--workers 4`. |
 | `VLLM_ARGS` | empty | Extra flags of a native instance (`ATTN_ARGS`, `FFN_ARGS` and `VLLM_ARGS` for `afd`, as in [Settings](#settings)). |
 | `SERVE_HOST` | `0.0.0.0` | Bind address of the API servers and the proxy. |
@@ -258,5 +255,5 @@ the DP rank).
 To run a recipe copied out of the repository, keep `pd_multipod.sh` and
 `afd_colocation.sh` together and point `PD_RECIPE_LIB` at that
 `pd_multipod.sh`. Each engine pod writes `<role>.log` (`attn.log` and
-`ffn.log` for `afd`) in its working directory and exits when its process does;
-SIGTERM to the launcher stops its servers.
+`ffn.log` for `afd`) in its working directory and exits when its process does,
+with its status; SIGTERM to the launcher stops its servers.

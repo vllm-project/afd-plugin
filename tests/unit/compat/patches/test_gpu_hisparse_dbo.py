@@ -122,7 +122,10 @@ def test_micro_batch_reads_rank_tables_from_its_first_row(run_as):
     assert not hasattr(runtime, "hot_block_table")
     runtime.hot_block_table = torch.arange(4).view(4, 1)
 
+    handle = _handle()
+    handle.host_block_table = torch.arange(4).view(4, 1)
     run_as(1)
+    assert handle.host_block_table.tolist() == [[2], [3]]
     assert runtime.request_state_indices.tolist() == [3, 1]
     assert runtime.hot_block_table.tolist() == [[2], [3]]
     # Swap rows are the micro-batch's token rows of the parent batch.

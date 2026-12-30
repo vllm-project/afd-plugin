@@ -15,7 +15,8 @@ with the FFN ranks either filling the first pods or the same count in every
 pod. The cases cover both afdEP-comm modes: the role split (Attention on one
 pod, FFN on the other: FFN prefix) and the interleaved layout (one Attention
 and one FFN rank per pod: per-domain mode). The ranks span two NVLink domains,
-so dispatch and combine cross pods over NCCL GIN (RDMA). The ``faas`` scenarios
+so dispatch and combine cross pods over RDMA (NCCL GIN with ``afdep``, NIXL
+hybrid AFD with ``nixl_afd``). The ``faas`` scenarios
 run the FFN role on the standalone FFN service, one ``torchrun`` node per pod
 holding FFN ranks.
 """

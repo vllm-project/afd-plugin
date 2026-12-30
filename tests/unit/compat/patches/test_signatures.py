@@ -174,20 +174,20 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="dbo-factory",
         ),
         pytest.param(
-            GPU_UBATCH,
-            "UBatchRunner",
-            "_make_forward_contexts",
-            "gpu_mrv2_ubatching",
-            None,
-            id="dbo-contexts",
-        ),
-        pytest.param(
             GPU_DP,
             None,
             "dispatch_cg_and_sync_dp",
             "gpu_mrv2_ubatching",
             None,
             id="dbo-dispatch",
+        ),
+        pytest.param(
+            "vllm.v1.worker.gpu.spec_decode.gemma4.speculator",
+            "Gemma4Speculator",
+            "_create_draft_vllm_config",
+            "gpu_gemma4_mtp",
+            None,
+            id="gemma4-assistant-config",
         ),
         pytest.param(
             GPU_DP,
@@ -222,20 +222,20 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="v4-workspace-slot",
         ),
         pytest.param(
-            GPU_UBATCH,
-            "UBatchRunner",
-            "prepare",
+            "vllm.v1.worker.gpu.spec_decode.dspark.speculator",
+            "DSparkSpeculator",
+            "load_draft_model",
             None,
-            "ubatch-prepare",
-            id="ubatch-prepare",
+            "v41-dspark-drafter",
+            id="v41-dspark-drafter",
         ),
         pytest.param(
             GPU_UBATCH,
             "UBatchRunner",
             "prepare",
             None,
-            "dsa-indexer-sm-budget",
-            id="dsa-indexer-sm-budget",
+            "ubatch-prepare",
+            id="ubatch-prepare",
         ),
         pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
@@ -326,8 +326,8 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="npu-dbo-slicing",
         ),
         pytest.param(
-            "vllm.v1.worker.gpu.cudagraph_utils",
-            "ModelCudaGraphManager",
+            "vllm_ascend.worker.v2.aclgraph_utils",
+            "ModelAclGraphManager",
             "run_fullgraph",
             None,
             "npu-fullgraph-replay",
@@ -373,9 +373,13 @@ def test_patch_preserves_upstream_signature(
     ):
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
-        adapter_module in {"gpu_mrv2_ubatching", "gpu_hisparse_dbo"}
+        adapter_module in {"gpu_mrv2_ubatching", "gpu_gemma4_mtp", "gpu_hisparse_dbo"}
         or scope_name
-        in {"fullgraph-replay", "v4-workspace-slot", "dsa-indexer-sm-budget"}
+        in {
+            "fullgraph-replay",
+            "v4-workspace-slot",
+            "v41-dspark-drafter",
+        }
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
@@ -383,7 +387,7 @@ def test_patch_preserves_upstream_signature(
     from vllm.config import VllmConfig  # noqa: F401
     from vllm.forward_context import ForwardContext  # noqa: F401
 
-    # 0.34 annotates UBatchRunner.prepare lazily; resolving that string needs
+    # vLLM annotates UBatchRunner.prepare lazily; resolving that string needs
     # the names in this frame's namespace.
     from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: F401
         BatchExecutionDescriptor,
@@ -455,14 +459,12 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter._use_flashmla_workspace_slot(binding, 0)
-    elif scope_name == "dsa-indexer-sm-budget":
-        # GLM-5.x DBO binds this inside the AFD preparation wrapper, which the
-        # ubatch-prepare case checks; check the inner replacement directly.
-        from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as adapter
+    elif scope_name == "v41-dspark-drafter":
+        from afd_plugin.compat.patches import gpu_deepseek_v41_dspark as adapter
 
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
-        scope = adapter.use_dsa_indexer_sm_budget(binding)
+        scope = adapter.use_v41_dspark_drafter(binding)
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

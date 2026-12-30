@@ -148,6 +148,7 @@ def test_router_logits_hooks_are_opt_in(model_utils):
         ("DeepseekV2ForCausalLM", "cuda"),
         ("DeepseekV2ForCausalLM", "npu"),
         ("DeepseekV4ForCausalLM", "cuda"),
+        ("DeepseekV41ForCausalLM", "cuda"),
         ("DeepseekV41ForCausalLM", "npu"),
         ("Qwen3MoeForCausalLM", "cuda"),
         ("Qwen3MoeForCausalLM", "npu"),
@@ -182,26 +183,39 @@ def test_model_config_rewrites_architecture_in_private_copy(
             "AFDDeepseekV2RoutedExperts",
         ),
         (
+            "DeepseekV41ForCausalLM",
+            "AFDDeepseekV41ForCausalLM",
+            "AFDDeepseekV41RoutedExperts",
+        ),
+        (
             "Gemma4ForCausalLM",
             "AFDGemma4ForCausalLM",
             "AFDGemma4RoutedExperts",
         ),
+        (
+            "Qwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeForConditionalGeneration",
+            "AFDQwen3_5MoeRoutedExperts",
+        ),
     ],
-    ids=["qwen3-moe", "deepseek-v2", "gemma4"],
+    ids=["qwen3-moe", "deepseek-v2", "deepseek-v41", "gemma4", "qwen3-5-moe"],
 )
 @pytest.mark.parametrize(
     "routed_experts_connector",
     [False, True],
     ids=["full-model", "routed-experts-shell"],
 )
+@pytest.mark.parametrize("alias_prefix", ["", "AFD"], ids=["native", "afd-alias"])
 def test_routed_connector_selects_the_ffn_only_shell(
     model_utils,
+    alias_prefix,
     architecture,
     full_architecture,
     routed_architecture,
     routed_experts_connector,
 ):
-    hf_config = SimpleNamespace(architectures=[architecture])
+    configured = alias_prefix + architecture
+    hf_config = SimpleNamespace(architectures=[configured])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
     mapped = model_utils.get_afd_model_config(
@@ -212,6 +226,23 @@ def test_routed_connector_selects_the_ffn_only_shell(
 
     expected = routed_architecture if routed_experts_connector else full_architecture
     assert mapped.hf_config.architectures == [expected]
+    assert hf_config.architectures == [configured]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"],
+    ids=["native", "afd-alias"],
+)
+def test_npu_keeps_the_role_aware_model_for_routed_experts(model_utils, architecture):
+    hf_config = SimpleNamespace(architectures=[architecture])
+    original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+
+    mapped = model_utils.get_afd_model_config(
+        original, device_type="npu", routed_experts_connector=True
+    )
+
+    assert mapped.hf_config.architectures == ["AFDDeepseekV41ForCausalLM"]
     assert hf_config.architectures == [architecture]
 
 
@@ -225,10 +256,19 @@ def test_routed_connector_selects_the_ffn_only_shell(
     ],
     ids=["cuda-full-model", "cuda-ffn-only-model", "npu-full-model"],
 )
+@pytest.mark.parametrize(
+    "architecture",
+    ["GlmMoeDsaForCausalLM", "AFDGlmMoeDsaForCausalLM"],
+    ids=["native", "afd-alias"],
+)
 def test_glm_routed_connector_selects_the_ffn_only_model_on_cuda(
-    model_utils, device_type, routed_experts_connector, expected_architecture
+    model_utils,
+    architecture,
+    device_type,
+    routed_experts_connector,
+    expected_architecture,
 ):
-    hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+    hf_config = SimpleNamespace(architectures=[architecture])
     original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
 
     mapped = model_utils.get_afd_model_config(
@@ -238,7 +278,18 @@ def test_glm_routed_connector_selects_the_ffn_only_model_on_cuda(
     )
 
     assert mapped.hf_config.architectures == [expected_architecture]
-    assert hf_config.architectures == ["GlmMoeDsaForCausalLM"]
+    assert hf_config.architectures == [architecture]
+
+
+def test_routed_experts_alias_maps_to_itself(model_utils):
+    hf_config = SimpleNamespace(architectures=["AFDGlmMoeDsaRoutedExperts"])
+    original = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+
+    mapped = model_utils.get_afd_model_config(
+        original, device_type="cuda", routed_experts_connector=True
+    )
+
+    assert mapped.hf_config.architectures == ["AFDGlmMoeDsaRoutedExperts"]
 
 
 def test_model_config_preserves_distinct_nested_text_config(model_utils):
@@ -264,7 +315,12 @@ def test_model_config_preserves_unregistered_architecture(model_utils):
 
 @pytest.mark.parametrize(
     "architecture",
-    ["Qwen3_5MoeForConditionalGeneration", "AFDQwen3_5MoeForConditionalGeneration"],
+    [
+        "Qwen3_5MoeForConditionalGeneration",
+        "AFDQwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeRoutedExperts",
+        "AFDQwen3_5MoeRoutedExperts",
+    ],
 )
 def test_model_config_rejects_qwen_on_npu_without_mutation(model_utils, architecture):
     hf_config = SimpleNamespace(architectures=[architecture])
@@ -299,18 +355,3 @@ def test_feature_a_model_does_not_declare_stays_allowed(model_utils):
     )
 
     model_utils.reject_unsupported_features(vllm_config, "Example")
-
-
-@pytest.mark.parametrize("device_type", ["cuda", "cpu"])
-@pytest.mark.parametrize(
-    "arch", ["DeepseekV41ForCausalLM", "AFDDeepseekV41ForCausalLM"]
-)
-def test_model_config_rejects_deepseek_v41_outside_npu(model_utils, device_type, arch):
-    hf_config = SimpleNamespace(architectures=[arch])
-    with pytest.raises(
-        ValueError, match="DeepSeek-V4.1 supports Ascend NPU execution only"
-    ):
-        model_utils.get_afd_model_config(
-            SimpleNamespace(hf_config=hf_config), device_type=device_type
-        )
-    assert hf_config.architectures == [arch]

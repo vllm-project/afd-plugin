@@ -3,14 +3,10 @@
 """Local NPU DSV4 Flash cases over the synchronous CAMP2P boundary.
 
 DeepSeek V4 does not fit on a single Attention or FFN die, so each host runs
-its own recorded launch profile. The A5 BF16 case keeps the gate on FFN over
-Attention DP2/TP1 and FFN DP2/TP1; the A5 MXFP8 case uses the measured 4A4F
-layout (Attention DP4/TP1, FFN DP4/TP1) with the gate on Attention and
-`quant_mode=4`, so one run covers the external routing, the quantized transport
-and the FFN consumer. The A3 case shards by tensor parallel on eight. The
-synchronous connector needs no CAM vendor package: the plugin's own a2e/e2a
-operators carry the activations and, for the DeepSeek V4 Hash layers, the token
-ids that the FFN-side gate routes with.
+its own recorded launch profile. A5 runs 2A2F with DP2/TP1 on both roles.
+A3 runs 8A8F with Attention DP2/TP4 and FFN DP8/TP1. Both profiles keep the
+gate on FFN. The plugin's a2e/e2a operators carry activations and Hash-layer
+token IDs without a CAM vendor package.
 """
 
 from __future__ import annotations
@@ -24,7 +20,6 @@ from tests.conftest import run_case_entry
 from tests.e2e.environment import devices_from_env, model_case_command, required_env
 from tests.e2e.models.deepseek_v4_flash.config import (
     DSV4_SYNC_CAMP2P_SCENARIOS,
-    DSV4_SYNC_HCCL_BUFFER_SIZE_MB,
     DSV4_SYNC_LOCAL_AFD_HOST,
     DSV4_SYNC_SHAPES,
     DSV4SyncShape,
@@ -85,8 +80,8 @@ def build_environment(scenario: str) -> dict[str, str]:
         required_env("HCCL_IF_IP")
     else:
         interface = os.environ.get("HCCL_SOCKET_IFNAME", "")
-    if shape.keep_hccl_buffsize:
-        env.setdefault("HCCL_BUFFSIZE", str(DSV4_SYNC_HCCL_BUFFER_SIZE_MB))
+    if shape.hccl_buffer_size_mb is not None:
+        env.setdefault("HCCL_BUFFSIZE", str(shape.hccl_buffer_size_mb))
     else:
         env.pop("HCCL_BUFFSIZE", None)
     if shape.force_spawn:

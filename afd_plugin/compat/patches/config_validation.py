@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Config normalization shim for AFD-owned runtime behavior.
 
-vLLM 0.34.0 validates native microbatching by requiring a supported all2all
+vLLM 0.36.0 validates native microbatching by requiring a supported all2all
 backend. AFD ubatching uses plugin connectors instead, so this patch only
 relaxes that assertion for configs with active ``additional_config["afd"]``.
 It also replaces the platform's default worker with the role-specific AFD
@@ -35,16 +35,20 @@ if TYPE_CHECKING:
 _ORIGINAL_CREATE_ENGINE_CONFIG_ATTR = "_afd_plugin_original_create_engine_config"
 _ORIGINAL_VLLM_CONFIG_POST_INIT_ATTR = "_afd_plugin_original_vllm_config_post_init"
 _AFD_TEMP_BACKEND = "deepep_low_latency"
+_AFD_DBO_SCHEDULE = "dispatch-combine-overlap"
+_AFD_ALL2ALL_BACKEND = "allgather_reducescatter"
 _original_create_engine_config: Callable[..., Any] | None = None
 _original_vllm_config_post_init: Callable[..., Any] | None = None
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
 # vllm/engine/arg_utils.py::EngineArgs.create_engine_config.
 # Patch reason: vLLM validates native ubatching against DeepEP backends and
 # selects a generic worker before AFD can bind its NPU child lifecycle.
 # Patch functionality: install the Ascend config shim before validation, use a
-# temporary backend only for AFD GPU validation, select the role worker when
+# temporary backend only for AFD GPU validation (restoring it on the target and
+# an expert-parallel draft), choose the connector handoff schedule on both
+# platforms, resolve GPU "auto" all2all, select the role worker when
 # worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
 # EngineCore hooks after the full config exists.
 # Removal plan: remove when vLLM supports connector-owned ubatching and
@@ -63,6 +67,9 @@ def create_engine_config(
     # ### PATCH START: AFD config preflight
     worker_cls_was_auto = _uses_auto_worker_value(self.worker_cls)
     is_afd_npu = _apply_afd_npu_config_patches(self)
+    if not is_afd_npu:
+        _select_afd_all2all_backend(self)
+    _select_afd_dbo_schedule(self)
     needs_engine_args_bypass = not is_afd_npu and _should_relax_engine_args_backend(
         self
     )
@@ -90,6 +97,8 @@ def create_engine_config(
         finally:
             self.all2all_backend = original_backend
         config.parallel_config.all2all_backend = original_backend
+        # An expert-parallel draft copied the temporary backend.
+        config._sync_draft_all2all_backend()
         # ### PATCH END: AFD ubatching all2all backend validation
 
     # ### PATCH START: AFD post-config setup
@@ -117,12 +126,13 @@ def create_engine_config(
     return config
 
 
-# Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
+# Upstream source: vLLM v0.36.0 (770a0d5eab903ce8c34f7fd24334cb190dabae94),
 # vllm/config/vllm.py::VllmConfig.__post_init__.
 # Patch reason: EngineCore handshakes explicitly rerun VllmConfig.__post_init__
 # after the config's actual AFD all2all backend has been restored.
 # Patch functionality: temporarily presents a validation-safe backend during
-# explicit AFD ubatching revalidation, then restores the actual backend.
+# explicit AFD ubatching revalidation, then restores the actual backend on the
+# target and an expert-parallel draft.
 # NPU platform normalization sees the real backend, including cached Ascend
 # config revalidation, so SP graph filtering cannot observe temporary DeepEP.
 # Install Ascend patches before fresh child-process validation, even in eager mode.
@@ -215,6 +225,7 @@ def _validate_backend(self, is_afd_npu):
         parallel_config.all2all_backend = original_backend
         if is_afd_npu:
             del self._afd_all2all_validation
+    self._sync_draft_all2all_backend()
     # ### PATCH END: AFD repeated ubatching backend validation
     return result
 
@@ -229,7 +240,9 @@ def _apply_afd_npu_config_patches(config: EngineArgs | VllmConfig) -> bool:
         return False
 
     from afd_plugin.compat.npu import apply_afd_ascend_config_patch_if_needed
+    from afd_plugin.compat.npu.ops import prepare_afd_a3_vendor
 
+    prepare_afd_a3_vendor()
     apply_afd_ascend_config_patch_if_needed()
     return True
 
@@ -259,6 +272,44 @@ def _select_afd_worker_for_auto(vllm_config: VllmConfig) -> None:
     )
 
 
+def _select_afd_all2all_backend(engine_args: EngineArgs) -> None:
+    """Resolve ``auto`` to the all2all backend AFD deployments run with.
+
+    vLLM resolves ``auto`` per platform, to a one-sided NVLink backend on B200
+    and GB200. AFD connectors move the MoE rows themselves and leave vLLM's
+    all2all on ``allgather_reducescatter``. Resolving it here also keeps the
+    temporary DBO validation backend from putting ``auto`` back afterwards.
+    """
+    if not _is_target_vllm_compatible():
+        return
+    if parse_optional_afd_config(engine_args.additional_config) is None:
+        return
+    if engine_args.all2all_backend == "auto":
+        engine_args.all2all_backend = _AFD_ALL2ALL_BACKEND
+
+
+def _select_afd_dbo_schedule(engine_args: EngineArgs) -> None:
+    """Keep AFD microbatches on the schedule its connectors yield for.
+
+    vLLM gives tensor parallelism on one DP rank without expert parallelism the
+    ``all-reduce-overlap`` schedule, which hands over at the TP all-reduces. AFD
+    hands over between a layer's send and receive.
+    """
+    if not _is_target_vllm_compatible():
+        return
+    if parse_optional_afd_config(engine_args.additional_config) is None:
+        return
+    if not engine_args.enable_dbo and engine_args.ubatch_size <= 1:
+        return
+    if engine_args.dbo_schedule is None:
+        engine_args.dbo_schedule = _AFD_DBO_SCHEDULE
+    elif engine_args.dbo_schedule != _AFD_DBO_SCHEDULE:
+        raise ValueError(
+            f"AFD DBO/ubatching requires --dbo-schedule {_AFD_DBO_SCHEDULE}, "
+            f"got {engine_args.dbo_schedule}"
+        )
+
+
 def _should_relax_engine_args_backend(engine_args: EngineArgs) -> bool:
     if not _is_target_vllm_compatible():
         return False
@@ -273,6 +324,7 @@ def _should_relax_engine_args_backend(engine_args: EngineArgs) -> bool:
         "deepep_low_latency",
         "deepep_high_throughput",
         "nixl_ep",
+        "mooncake_ep",
     }
 
 
@@ -291,6 +343,7 @@ def _should_relax_vllm_config_backend(vllm_config: VllmConfig) -> bool:
         "deepep_low_latency",
         "deepep_high_throughput",
         "nixl_ep",
+        "mooncake_ep",
     }
 
 

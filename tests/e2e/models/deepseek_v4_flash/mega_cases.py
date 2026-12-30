@@ -10,7 +10,7 @@ import math
 import os
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -30,6 +30,7 @@ from tests.e2e.case import (
     Role,
 )
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
+from tests.e2e.models.deepseek_v4_flash.config import DSV4_2A2F_HCCL_BUFFER_SIZE_MB
 
 
 class MegaShape(NamedTuple):
@@ -38,12 +39,17 @@ class MegaShape(NamedTuple):
     tp: int
     dbo: bool
     flashcomm1: bool
+    hccl_buffer_size_mb: int = 4096
 
 
 MEGA_CASES = MappingProxyType(
     {
-        "mega-2a2f-tp1": MegaShape(2, 2, 1, False, False),
-        "mega-2a2f-tp1-dbo": MegaShape(2, 2, 1, True, False),
+        "mega-2a2f-tp1": MegaShape(
+            2, 2, 1, False, False, DSV4_2A2F_HCCL_BUFFER_SIZE_MB
+        ),
+        "mega-2a2f-tp1-dbo": MegaShape(
+            2, 2, 1, True, False, DSV4_2A2F_HCCL_BUFFER_SIZE_MB
+        ),
         "mega-4a4f-tp1": MegaShape(4, 4, 1, False, False),
         "mega-4a4f-tp1-dbo": MegaShape(4, 4, 1, True, False),
         "mega-4a4f-tp2": MegaShape(4, 4, 2, False, False),
@@ -235,6 +241,16 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     # Evidence is collected on Attention only: the fused FFN executor has a
     # single device-selected lane, not the model runner's two-ubatch path.
     evidence = (Mrv2Check(("attention",), dbo=True),) if shape.dbo else ()
+    # An equation before the repeated numbers fails the exact reply check.
+    # State the output format before the arithmetic in all three decode phases.
+    decode = CompletionTask(
+        num_requests=32,
+        answer_repetitions=8,
+        prompt_prefix=(
+            "Output only one line of space-separated integers. "
+            "Do not show the equation or explain your answer. "
+        ),
+    )
     return Case(
         id=case_id,
         model="DeepSeek-V4-Flash",
@@ -292,21 +308,15 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         ),
         require_graceful_shutdown=True,
         phases=(
-            Phase(
-                "low-load-decode", CompletionTask(num_requests=1, answer_repetitions=8)
-            ),
+            Phase("low-load-decode", replace(decode, num_requests=1)),
             Phase(
                 "concurrent-decode",
-                CompletionTask(
-                    num_requests=32, answer_repetitions=8, first_request_index=1
-                ),
+                replace(decode, first_request_index=1),
                 evidence,
             ),
             Phase(
                 "repeat-decode",
-                CompletionTask(
-                    num_requests=32, answer_repetitions=8, first_request_index=33
-                ),
+                replace(decode, first_request_index=33),
                 evidence,
             ),
             Phase(

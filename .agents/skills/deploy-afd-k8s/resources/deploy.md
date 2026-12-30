@@ -216,7 +216,7 @@ pod becoming ready doesn't imply the others did.
 
 Startup markers are keyed on the launcher's fixed log names (`attn.log`,
 `ffn.log`) -- see `templates/pod.yaml`'s `ready_marker()` for the exact
-lines. The FFN service (the launcher's default for the BF16
+lines. The FFN service (the launcher's default for the
 `DeepEPM2NAFDConnector` recipes) logs no marker; `log_ready()` counts it as
 up once its local rank 0 answers `/ready` on the launcher's FFN port
 (`FFN_PORT`), after pairing with Attention.

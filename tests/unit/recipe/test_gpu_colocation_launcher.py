@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
-Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16, DeepSeek-V4-Flash
-and GLM-5.x DeepEP M2N recipes start the FFN on the standalone FFN service
-under ``torchrun``, the FP8 and P2P recipes keep ``vllm serve``, and Attention
-always runs ``vllm serve``.
+Dry runs (``AFD_DRY_RUN=1``) of the real recipes: they start the FFN on the
+standalone FFN service under ``torchrun`` and Attention as ``vllm serve``.
 """
 
 from __future__ import annotations
 
+import json
 import shlex
 import shutil
 from pathlib import Path
@@ -21,7 +20,6 @@ from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 STAGE = "prefill_decode_colocation"
 M2N = RECIPES / "DeepEPM2NAFDConnector"
-P2P = RECIPES / "P2pNcclAFDConnector"
 
 
 def launcher_recipes(*patterns: str) -> list[Path]:
@@ -34,27 +32,15 @@ def launcher_recipes(*patterns: str) -> list[Path]:
     )
 
 
-BF16_M2N_RECIPES = launcher_recipes(
-    f"DeepEPM2NAFDConnector/qwen3_30b_a3b/{STAGE}/*.sh",
-    f"DeepEPM2NAFDConnector/deepseek_v2_lite/{STAGE}/*.sh",
-    f"DeepEPM2NAFDConnector/gemma4_26b_a4b/{STAGE}/*.sh",
-)
-GEMMA4_RECIPES = [r for r in BF16_M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b"]
+M2N_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/*/{STAGE}/*.sh")
+GEMMA4_RECIPES = [r for r in M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b"]
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
-SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
-WORKER_RECIPES = launcher_recipes(
-    f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
-    f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
-)
+GEMMA4_GRAPH = M2N / "gemma4_26b_a4b" / STAGE / "2a2f_graph_dp2tp1.sh"
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
-GLM_GRAPH = M2N / "glm_5_3" / STAGE / "4a4f_graph_dp4tp1.sh"
-P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
-SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
 ATTENTION_STOP = "--shutdown-timeout 10 "
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -65,16 +51,15 @@ def recipe_id(recipe: Path) -> str:
 
 
 def test_recipe_sets_are_found() -> None:
-    assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 10
-    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
-    assert len(GEMMA4_RECIPES) == 2
+    assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 13
+    assert GEMMA4_GRAPH in GEMMA4_RECIPES and len(GEMMA4_RECIPES) == 3
     assert len(DSV4_FLASH_RECIPES) == 2
-    assert len(GLM_RECIPES) == 5
 
 
-@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
-    pod = commands(recipe)
+    # One layout for every recipe: DeepSeek-V4.1's default is 2A4F.
+    pod = commands(recipe, LAYOUT="2A2F")
     ffn, attention = pod["ffn.log"], pod["attn.log"]
 
     assert ffn.startswith(
@@ -92,7 +77,7 @@ def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
-@pytest.mark.parametrize("recipe", SERVICE_RECIPES + GLM_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     """As in the E2E harness: Attention's control payloads drive every FFN step
     and graph capture, so the batch, length and capture budgets stay there."""
@@ -106,35 +91,39 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     )
 
 
+NCCL_RECIPE = M2N / "deepseek_v2_lite" / STAGE / "2a2f_graph_dp2tp1_nccl.sh"
+
+
+def test_nccl_recipe_selects_the_nccl_transport_on_both_roles() -> None:
+    """Purpose: the NCCL recipe should start the FFN on the standalone FFN
+    service, as its E2E case does, and pass ``transport: nccl`` to both
+    roles."""
+    pod = commands(NCCL_RECIPE)
+
+    assert SERVICE in pod["ffn.log"]
+    for role in ("ffn.log", "attn.log"):
+        assert '"connector_extra_config": {"transport": "nccl"}' in pod[role]
+
+
+def test_nccl_recipe_still_takes_a_worker_launch() -> None:
+    """Purpose: ``FFN_LAUNCH=worker`` should still override the NCCL
+    recipe's service launch."""
+    ffn = commands(NCCL_RECIPE, FFN_LAUNCH="worker")["ffn.log"]
+
+    assert ffn.startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
+    assert '"connector_extra_config": {"transport": "nccl"}' in ffn
+
+
 @pytest.mark.parametrize("recipe", GEMMA4_RECIPES, ids=recipe_id)
 def test_gemma4_recipes_serve_the_text_model(recipe: Path) -> None:
     """The checkpoint names Gemma 4's multimodal class, so both roles, the FFN
-    service included, take the text-model override. Attention runs Triton
-    attention: vLLM 0.34's default FA4 corrupts Gemma 4's output on H100."""
+    service included, take the text-model override."""
     pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
 
     for args in pod.values():
         assert args[args.index("--hf-overrides") + 1] == (
             '{"architectures": ["Gemma4ForCausalLM"]}'
         )
-    attention = pod["attn.log"]
-    assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
-
-
-@pytest.mark.parametrize("recipe", GLM_RECIPES, ids=recipe_id)
-def test_glm_recipes_start_the_ffn_service(recipe: Path) -> None:
-    commands_by_log = commands(recipe, POD="AFD_0")
-    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
-
-    # FFN on the pod's first four GPUs, one torchrun node.
-    assert ffn.startswith(
-        "CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node=4 "
-        "--nnodes=1 --node-rank=0 --master-addr=127.0.0.1 "
-        "--master-port=6240 " + SERVICE
-    )
-    assert "--tensor-parallel-size 1 --data-parallel-size 4 " in ffn
-    assert attention.startswith("CUDA_VISIBLE_DEVICES=4,5,6,7 vllm serve /models/m ")
-    assert ATTENTION_STOP in attention
 
 
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
@@ -145,6 +134,32 @@ def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -
 
     assert "--moe-backend marlin " in pod["ffn.log"]
     assert "--moe-backend" not in pod["attn.log"]
+
+
+def test_gemma4_graph_recipe_adds_mtp_on_attention_only() -> None:
+    """MTP_MODEL_PATH turns MTP on. The assistant has no experts, so the FFN
+    service's command does not change. A decode step verifies 1 + K tokens per
+    request, which sizes the graphs: 64 requests of 3 tokens here. Attention
+    then runs Triton attention, which keeps full decode graphs with MTP. A
+    space in the assistant's path must not split the JSON."""
+    assistant = "/models/Gemma 4/assistant"
+    without = commands(GEMMA4_GRAPH, NUM_SPECULATIVE_TOKENS="2")
+    with_mtp = commands(
+        GEMMA4_GRAPH, MTP_MODEL_PATH=assistant, NUM_SPECULATIVE_TOKENS="2"
+    )
+    attention = shlex.split(with_mtp["attn.log"])
+
+    assert json.loads(attention[attention.index("--speculative-config") + 1]) == {
+        "method": "mtp",
+        "model": assistant,
+        "num_speculative_tokens": 2,
+    }
+    assert attention[attention.index("--max-cudagraph-capture-size") + 1] == "192"
+    assert attention[attention.index("--attention-backend") + 1] == "TRITON_ATTN"
+    assert with_mtp["ffn.log"] == without["ffn.log"]
+    assert "--speculative-config" not in without["attn.log"]
+    assert "--attention-backend" not in without["attn.log"]
+    assert "--max-cudagraph-capture-size 64 " in without["attn.log"]
 
 
 def test_ffn_args_reach_the_service_as_given() -> None:
@@ -163,15 +178,6 @@ def test_capture_size_in_vllm_args_reaches_the_service_as_given() -> None:
     assert "--max-cudagraph-capture-size 128 " in ffn
     assert "cudagraph_capture_sizes" not in ffn
     assert attention.count("--max-cudagraph-capture-size") == 2
-
-
-@pytest.mark.parametrize("recipe", WORKER_RECIPES, ids=recipe_id)
-def test_fp8_and_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
-    pod = commands(recipe, LAYOUT="2A2F")
-
-    assert pod["ffn.log"].startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
-    assert pod["ffn.log"].endswith("--port 18001 ")
-    assert "--shutdown-timeout" not in pod["attn.log"]
 
 
 def test_worker_launch_keeps_vllm_serve_for_m2n() -> None:
@@ -204,18 +210,6 @@ def test_ffn_service_runs_one_torchrun_node_per_ffn_pod(
     assert "--headless" not in ffn and "--data-parallel-size-local" not in ffn
 
 
-@pytest.mark.parametrize(("pod", "api_servers"), [("AFD_0", "1"), ("AFD_1", "0")])
-def test_only_the_lead_attention_pod_serves_the_api(pod: str, api_servers: str) -> None:
-    """vLLM rejects API servers on a headless pod, and the FFN service's parser
-    rejects the front-end flag, so the launcher overrides or drops the
-    recipe's ``--api-server-count``."""
-    commands_by_log = commands(GLM_GRAPH, LAYOUT="4A4F,4A4F", POD=pod)
-    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
-
-    assert attention.rsplit("--api-server-count ", 1)[1].startswith(api_servers)
-    assert "--api-server-count" not in ffn
-
-
 @pytest.mark.parametrize(
     ("env", "status_host"),
     [
@@ -243,18 +237,15 @@ def test_attention_only_pod_starts_no_ffn() -> None:
 
 
 @pytest.mark.parametrize(
-    ("recipe", "env", "error"),
+    ("env", "error"),
     [
-        (P2P_QWEN3, {"FFN_LAUNCH": "faas"}, SERVICE_ERROR),
-        (QWEN3_GRAPH, {"FFN_TP": "2"}, SERVICE_ERROR),
-        (QWEN3_GRAPH, {"FFN_LAUNCH": "service"}, "FFN_LAUNCH must be faas or worker"),
+        ({"FFN_TP": "2"}, "FFN_LAUNCH=faas (the FFN service) needs FFN_TP=1, got 2"),
+        ({"FFN_LAUNCH": "service"}, "FFN_LAUNCH must be faas or worker"),
     ],
-    ids=["p2p", "ffn-tp2", "unknown"],
+    ids=["ffn-tp2", "unknown"],
 )
-def test_ffn_service_launch_errors(
-    recipe: Path, env: dict[str, str], error: str
-) -> None:
-    result = run(recipe, **env)
+def test_ffn_service_launch_errors(env: dict[str, str], error: str) -> None:
+    result = run(QWEN3_GRAPH, **env)
 
     assert result.returncode == 1
     assert error in result.stderr

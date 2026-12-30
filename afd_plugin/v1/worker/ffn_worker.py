@@ -4,19 +4,21 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.worker.gpu_worker import Worker
 from vllm.v1.worker.worker_base import CompilationTimes
 
-from afd_plugin.config import AFDConfig, parse_afd_config
-from afd_plugin.connectors import AFDConnectorFactory, AFDRoutedExpertsConnector
 from afd_plugin.model_executor.models.model_utils import get_afd_model_config
-from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner
+from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
+    GPUFFNRoutedExpertsModelRunner,
+)
 from afd_plugin.validation import (
     assert_compatible_afd_stack,
     validate_gpu_model_runner_v2_config,
@@ -24,17 +26,12 @@ from afd_plugin.validation import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = logging.getLogger(__name__)
 FFN_LOOP_JOIN_TIMEOUT_S = 5
-
-
-def _uses_routed_experts_connector(afd_config: AFDConfig) -> bool:
-    connector_cls = AFDConnectorFactory.get_connector_class(afd_config.connector)
-    return issubclass(connector_cls, AFDRoutedExpertsConnector)
 
 
 class AFDFFNWorker(Worker):
@@ -70,9 +67,9 @@ class AFDFFNWorker(Worker):
     # or select its model architecture before allocating GPU resources.
     # Patch functionality: validate and select the AFD model before delegating
     # native device, distributed, workspace and runner initialization.
-    # Signature: matches vLLM v0.34.0 Worker.init_device exactly: (self).
+    # Signature: matches vLLM v0.36.0 Worker.init_device exactly: (self).
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker.init_device;
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 770a0d5eab903ce8c34f7fd24334cb190dabae94.
     # Delegation exception: the large native device/distributed setup remains
     # in super().init_device(); this override contains only AFD preflight.
     # Removal plan: remove when native worker startup supports AFD preflight.
@@ -80,7 +77,7 @@ class AFDFFNWorker(Worker):
         """Initialize the native GPU worker with the connector-driven runner."""
 
         # ### PATCH START: validate and select the AFD model.
-        afd_config = assert_compatible_afd_stack(
+        assert_compatible_afd_stack(
             self.vllm_config,
             caller="AFDFFNWorker.init_device",
             expected_role="ffn",
@@ -93,7 +90,7 @@ class AFDFFNWorker(Worker):
         afd_model_config = get_afd_model_config(
             self.vllm_config.model_config,
             device_type="cuda",
-            routed_experts_connector=_uses_routed_experts_connector(afd_config),
+            routed_experts_connector=True,
         )
         self.vllm_config.model_config = afd_model_config
         self.model_config = afd_model_config
@@ -103,30 +100,19 @@ class AFDFFNWorker(Worker):
         torch.accelerator.empty_cache()
 
     # Upstream source: vllm/v1/worker/gpu_worker.py, Worker._make_model_runner;
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # 770a0d5eab903ce8c34f7fd24334cb190dabae94.
     # Select the connector-driven runner before native model loading. The
     # native factory returns the native V2 runner, while AFD returns a
     # connector-driven runner.
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the connector-driven runner via the native factory hook."""
-        afd_config = parse_afd_config(self.vllm_config, expected_role="ffn")
-        if _uses_routed_experts_connector(afd_config):
-            from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
-                GPUFFNRoutedExpertsModelRunner,
-            )
-
-            return GPUFFNRoutedExpertsModelRunner(
-                self.vllm_config,
-                self.device,
-                afd_cudagraph_policy=self.afd_cudagraph_policy,
-            )  # type: ignore[return-value]
-        return GPUFFNModelRunner(
+        return GPUFFNRoutedExpertsModelRunner(
             self.vllm_config,
             self.device,
             afd_cudagraph_policy=self.afd_cudagraph_policy,
         )  # type: ignore[return-value]
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """FFN workers do not allocate KV cache."""
 
         return {}
@@ -137,6 +123,11 @@ class AFDFFNWorker(Worker):
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         self.model_runner.initialize_kv_cache(kv_cache_config)
         self.model_runner.initialize_afd_connector()
+        # Worker.init_device froze the heap and Worker.compile_or_warm_up_model,
+        # which the FFN replaces, refreezes it with the loaded model. Do that
+        # before the loop thread can capture a graph.
+        gc.unfreeze()
+        freeze_gc_heap()
         self.start_ffn_server_loop()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -227,8 +218,8 @@ class AFDFFNWorker(Worker):
         self._ffn_shutdown_event = None
         self.raise_ffn_loop_error_if_any()
 
-    # Upstream source: vLLM v0.34.0, vllm/v1/worker/gpu_worker.py,
-    # Worker.shutdown; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+    # Upstream source: vLLM v0.36.0, vllm/v1/worker/gpu_worker.py,
+    # Worker.shutdown; 770a0d5eab903ce8c34f7fd24334cb190dabae94.
     # Patch reason: the native worker does not own AFD's metadata receiver.
     # Patch functionality: stop that receiver before releasing native resources,
     # including when the joined loop reports an earlier failure.

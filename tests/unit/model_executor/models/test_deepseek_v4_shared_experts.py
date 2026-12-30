@@ -10,7 +10,6 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm_ascend.models.deepseek_v4.model")
 
 from vllm.forward_context import ForwardContext, override_forward_context  # noqa: E402
-from vllm_ascend import ascend_forward_context  # noqa: E402
 
 from afd_plugin.model_executor.models.npu import (  # noqa: E402
     deepseek_v4_shared_experts as shared,
@@ -30,7 +29,6 @@ def test_sp_shared_experts_gather_before_mlp_and_reduce_scatter_after(
     expert.is_sequence_parallel = True
     expert.weights_replicated = False
     monkeypatch.setattr(shared, "get_tensor_model_parallel_world_size", lambda: tp_size)
-    monkeypatch.setattr(ascend_forward_context, "_USE_V2_EXTRA_KWARGS", True)
     context = ForwardContext(
         no_compile_layers={},
         attn_metadata={},

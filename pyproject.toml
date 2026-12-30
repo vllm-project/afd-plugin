@@ -13,7 +13,7 @@ name = "vllm-afd-plugin"
 dynamic = ["version"]
 description = "vLLM external plugin for Attention-FFN Disaggregation (AFD)"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 license = "Apache-2.0"
 license-files = [
     "LICENSE",
@@ -29,6 +29,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = []
@@ -36,7 +37,7 @@ dependencies = []
 # Keep vLLM optional so macOS and CPU-only development can run import/config tests.
 # Install the runtime extra only in environments with a compatible vLLM wheel.
 [project.optional-dependencies]
-vllm = ["vllm==0.34.0"]
+vllm = ["vllm==0.36.0"]
 afdep = [
     "afdep-comm @ git+https://github.com/afdEP/afdEP-comm.git@v1.3.1",
 ]
@@ -49,6 +50,7 @@ Documentation = "https://github.com/vllm-project/afd-plugin#readme"
 
 [project.entry-points."vllm.general_plugins"]
 afd = "afd_plugin:register_afd"
+afd_ascend_ops = "afd_plugin:register_afd_ascend_ops"
 
 [dependency-groups]
 dev = [

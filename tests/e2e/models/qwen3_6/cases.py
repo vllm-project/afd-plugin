@@ -18,11 +18,7 @@ from tests.e2e.case import (
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 # Native hybrid GDN does not support DBO, so no case enables it.
-SCENARIOS = (
-    "baseline-graph",
-    "afd-eager-2a1f",
-    "afd-graph-2a1f",
-)
+SCENARIOS = ("baseline-graph",)
 # DeepEP M2N routes on Attention, which also runs the gated shared expert.
 DEEPEP_M2N_SCENARIOS = (
     "afd-deepep-m2n-eager-2a2f",
@@ -51,8 +47,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     # baseline, graph, Attention DP/TP, FFN ranks
     profiles = {
         "baseline-graph": (True, True, 4, 1, 0),
-        "afd-eager-2a1f": (False, False, 2, 1, 1),
-        "afd-graph-2a1f": (False, True, 2, 1, 1),
         "afd-deepep-m2n-eager-2a2f": (False, False, 2, 1, 2),
         "afd-deepep-m2n-graph-2a2f": (False, True, 2, 1, 2),
         "afd-deepep-m2n-graph-tp2-2a2f": (False, True, 1, 2, 2),
@@ -63,17 +57,12 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     baseline, graph, attention_dp, attention_tp, ffn_ranks = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
     deployment = execution.deployment(
         backend="gpu",
         attention=(attention_dp, attention_tp),
         ffn=None if baseline else (ffn_ranks, 1),
-        connector=None
-        if baseline
-        else "DeepEPM2NAFDConnector"
-        if deepep
-        else "P2pNcclAFDConnector",
-        compute_gate_on_attention=deepep,
+        connector=None if baseline else "DeepEPM2NAFDConnector",
+        compute_gate_on_attention=not baseline,
         capture_size=CAPTURE_SIZE,
     )
     if ffn_service:

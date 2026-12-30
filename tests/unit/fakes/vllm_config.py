@@ -63,7 +63,6 @@ def npu_vllm_config(
     connector="CAMP2pAFDConnector",
     extra_config=None,
     use_mla=False,
-    use_v2_model_runner=True,
     cudagraph_mode="FULL",
     speculative_config=None,
     **parallel_overrides,
@@ -91,7 +90,6 @@ def npu_vllm_config(
         n_routed_experts=4,
     )
     return SimpleNamespace(
-        use_v2_model_runner=use_v2_model_runner,
         additional_config={
             "afd": {
                 "role": role,
@@ -294,8 +292,8 @@ def m2n_vllm_config(
 
 def attention_moe_vllm_config(
     *,
-    connector: str = "P2pNcclAFDConnector",
-    compute_gate_on_attention: bool = False,
+    connector: str = "DeepEPM2NAFDConnector",
+    compute_gate_on_attention: bool = True,
     **model_fields: Any,
 ):
     """A real CPU ``VllmConfig`` for building Attention-role MoE runners.
@@ -350,12 +348,44 @@ def npu_dspark_config(*, role="attention", draft_eager=True, tp_size=1):
     return config
 
 
+V41_CHECKPOINT = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+
+def v41_speculative_config(
+    *,
+    method: str = "dspark",
+    architecture: str = "DSparkV41DraftModel",
+    adaptive: bool = False,
+    model: str = V41_CHECKPOINT,
+    revision: str | None = None,
+    target_revision: str | None = None,
+):
+    """A vLLM speculative config as DeepSeek-V4.1's checkpoint resolves it.
+
+    The defaults are ``{"method": "dspark"}``: vLLM points the draft at the
+    target checkpoint and names its architecture after the target's model
+    type. ``model`` and ``revision`` are the speculative config's own.
+    """
+    return SimpleNamespace(
+        use_dspark=lambda: method == "dspark",
+        speculator_config=None,
+        target_model_config=SimpleNamespace(
+            model=V41_CHECKPOINT, revision=target_revision
+        ),
+        draft_model_config=SimpleNamespace(
+            model=model,
+            revision=revision,
+            hf_config=SimpleNamespace(architectures=[architecture]),
+        ),
+        enable_adaptive_verification=adaptive,
+    )
+
+
 def mrv2_vllm_config(
     *,
     dtype=None,
     role: str = "attention",
     architecture: str = "DeepseekV2ForCausalLM",
-    use_v2: bool = True,
     num_attention_ranks: int = 1,
     num_ffn_ranks: int = 1,
     data_parallel_size: int = 1,
@@ -420,15 +450,14 @@ def mrv2_vllm_config(
         ),
     )
     return SimpleNamespace(
-        use_v2_model_runner=use_v2,
         is_mm_encoder_only=False,
         additional_config={
             "afd": {
                 "role": role,
-                "connector": "P2pNcclAFDConnector",
+                "connector": "DeepEPM2NAFDConnector",
                 "num_attention_ranks": num_attention_ranks,
                 "num_ffn_ranks": num_ffn_ranks,
-                "compute_gate_on_attention": False,
+                "compute_gate_on_attention": True,
             },
         },
         model_config=model_config,

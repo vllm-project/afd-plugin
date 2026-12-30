@@ -18,6 +18,7 @@ from torch import Tensor  # noqa: E402
 from afd_plugin.connectors.npu.async_mega import (  # noqa: E402
     connector as connector_module,
 )
+from afd_plugin.connectors.npu.async_mega.mega_layout import SplitLayout  # noqa: E402
 
 
 def _host_connector():
@@ -25,6 +26,7 @@ def _host_connector():
     # build the connector without process groups or device buffers.
     connector = object.__new__(connector_module.CAMAsyncMegaAFDConnector)
     connector.lane = connector_module.MegaLane(group=object(), buffer=SimpleNamespace())
+    connector.ubatch_tickets = []
     connector.layer_ids = [0]
     connector.layer_slots = {0: 0}
     connector.layered_weights = (object(),)
@@ -55,6 +57,50 @@ def host_close(monkeypatch):
     monkeypatch.setattr(
         connector_module.dist, "destroy_process_group", lambda *args, **kwargs: None
     )
+
+
+@pytest.mark.parametrize("attention_ranks", [1, 2, 127, 767])
+def test_stop_word_follows_attention_slots_inside_ffn_control_region(attention_ranks):
+    layout = SplitLayout(attention_ranks, 1, 8, 128, 1024, 1, is_attention=False)
+    # MTE reserves 60 KiB for dumps, followed by 48 KiB of 64-byte peer slots.
+    assert layout.ffn_stop_offset == 60 * 1024 + 64 * attention_ranks
+    assert layout.ffn_stop_offset + 4 <= (60 + 48) * 1024
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
+    connector = _host_connector()
+    connector.world_rank = connector.attn_size = 2
+    connector.ffn_size = 1
+    stopped = threading.Event()
+    connector.lane.buffer.stop_idle_ffn = stopped.set
+    store = connector._shutdown_store
+    monkeypatch.setattr(connector_module, "ATTENTION_DRAIN_TIMEOUT_SECONDS", 0.01)
+    store.set("drained/0", "1")
+    if ready:
+        store.set("drained/1", "1")
+        connector.stop_after_attention()
+        assert stopped.is_set()
+    else:
+        with pytest.raises(RuntimeError, match="Attention did not drain"):
+            connector.stop_after_attention()
+        # A late peer cannot reopen the failed drain on a duplicate stop RPC.
+        store.set("drained/1", "1")
+        with pytest.raises(RuntimeError, match="Attention did not drain"):
+            connector.stop_after_attention()
+        assert not stopped.is_set()
+
+
+def test_pending_receive_prevents_publication_of_drain(host_close):
+    connector = _host_connector()
+    connector.ubatch_tickets = [None, object()]
+    store = connector._shutdown_store
+
+    with pytest.raises(RuntimeError, match="receive is pending"):
+        connector.close()
+
+    assert not store.check(["drained/0"])
+    assert connector.is_initialized
 
 
 def test_no_step_submits_after_close(host_close):

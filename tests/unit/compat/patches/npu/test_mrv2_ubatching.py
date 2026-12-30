@@ -289,6 +289,7 @@ def execute_contract():
             skip_attn_for_dummy_run=False,
             is_profile=False,
             context_len=0,
+            num_dummy_reqs=None,
             valid_dummy_state_slots=False,
             randomize_inputs=False,
         ):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -21,11 +22,14 @@ from afd_plugin.validation import (
     VLLM_ASCEND_XLITE_WORKER_FQCN,
     VLLM_GPU_WORKER_FQCN,
 )
+from tests.unit.fakes.platform import install_a3_vendors
+
+pytestmark = pytest.mark.usefixtures("afd_vendor")
 
 
 def _install_fake_vllm_config(monkeypatch):
     vllm_module = types.ModuleType("vllm")
-    vllm_module.__dict__["__version__"] = "0.34.0"
+    vllm_module.__dict__["__version__"] = "0.36.0"
     config_package = types.ModuleType("vllm.config")
     config_module = types.ModuleType("vllm.config.vllm")
     engine_package = types.ModuleType("vllm.engine")
@@ -39,6 +43,7 @@ def _install_fake_vllm_config(monkeypatch):
     class VllmConfig:
         model_config: SimpleNamespace
         parallel_config: SimpleNamespace
+        draft_parallel_config: SimpleNamespace | None = None
         additional_config: dict
         platform_worker_cls = VLLM_GPU_WORKER_FQCN
 
@@ -51,11 +56,18 @@ def _install_fake_vllm_config(monkeypatch):
             if self.parallel_config.worker_cls == "auto":
                 self.parallel_config.worker_cls = self.platform_worker_cls
             self.post_init_backend = self.parallel_config.all2all_backend
+            self._sync_draft_all2all_backend()
+
+        def _sync_draft_all2all_backend(self):
+            draft = self.draft_parallel_config
+            if draft is not None:
+                draft.all2all_backend = self.parallel_config.all2all_backend
 
     class EngineArgs:
         enable_dbo: bool
         ubatch_size: int
         all2all_backend: str
+        dbo_schedule: str | None
         worker_cls: str
         additional_config: dict
 
@@ -71,9 +83,13 @@ def _install_fake_vllm_config(monkeypatch):
                 }, "native all2all backend assertion"
             cfg = VllmConfig()
             cfg.additional_config = self.additional_config
+            cfg.draft_parallel_config = SimpleNamespace(
+                all2all_backend=self.all2all_backend
+            )
             cfg.parallel_config = SimpleNamespace(
                 use_ubatching=self.enable_dbo or self.ubatch_size > 1,
                 all2all_backend=self.all2all_backend,
+                dbo_schedule=self.dbo_schedule,
                 worker_cls=self.worker_cls,
             )
             cfg.__post_init__()
@@ -121,6 +137,7 @@ def _engine_args(
     worker_cls="auto",
     enable_dbo=True,
     ubatch_size=0,
+    dbo_schedule=None,
     fail_update=False,
 ):
     args = sys.modules["vllm.engine.arg_utils"].EngineArgs()
@@ -128,6 +145,7 @@ def _engine_args(
     args.enable_dbo = enable_dbo
     args.ubatch_size = ubatch_size
     args.all2all_backend = "allgather_reducescatter"
+    args.dbo_schedule = dbo_schedule
     args.worker_cls = worker_cls
     args.enable_sp = False
     args.fail_update = fail_update
@@ -249,6 +267,9 @@ def _install_fake_npu_config(monkeypatch):
         config.compilation_config = SimpleNamespace(
             pass_config=SimpleNamespace(enable_sp=engine_args.enable_sp),
         )
+        config.vendor_order = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(
+            os.pathsep
+        )
         config.fail_update = engine_args.fail_update
         config.__post_init__()
         return config
@@ -293,7 +314,7 @@ def _cuda_case(
 ):
     engine_args.setdefault("active", True)
     if version is None:
-        version = "0.34.0"
+        version = "0.36.0"
     return pytest.param(
         platform,
         version,
@@ -314,7 +335,7 @@ def _cuda_case(
         _cuda_case("afd-auto-ffn", role="ffn", worker=FFN_WORKER_FQCN),
         _cuda_case(
             "vllm-dev-checkout",
-            version="0.34.0.dev14230+g62d4bc3c",
+            version="0.36.0.dev14230+g770a0d5e",
             worker=ATTENTION_WORKER_FQCN,
         ),
         _cuda_case(
@@ -345,6 +366,17 @@ def _cuda_case(
             "non-afd-native-validation",
             active=False,
             raises=(AssertionError, "native all2all"),
+        ),
+        _cuda_case(
+            "reject-all-reduce-schedule",
+            dbo_schedule="all-reduce-overlap",
+            raises=(ValueError, "dispatch-combine-overlap"),
+        ),
+        _cuda_case(
+            "npu-reject-all-reduce-schedule",
+            platform=_NPU,
+            dbo_schedule="all-reduce-overlap",
+            raises=(ValueError, "dispatch-combine-overlap"),
         ),
         _cuda_case(
             "npu-auto-attention", platform=_NPU, worker=NPU_ATTENTION_WORKER_FQCN
@@ -401,7 +433,56 @@ def test_config_validation_outcome(
         assert cfg.parallel_config.worker_cls == worker
         assert cfg.post_init_backend == post_init_backend
         assert cfg.parallel_config.all2all_backend == "allgather_reducescatter"
+        # Connectors yield between send and receive, whatever vLLM derives.
+        afd_dbo = engine_args["active"] and engine_args.get("enable_dbo", True)
+        assert cfg.parallel_config.dbo_schedule == (
+            "dispatch-combine-overlap" if afd_dbo else None
+        )
     assert args.all2all_backend == "allgather_reducescatter"
+
+
+@pytest.mark.parametrize(
+    ("active", "enable_dbo", "backend"),
+    [
+        (True, False, "allgather_reducescatter"),
+        (True, True, "allgather_reducescatter"),
+        (False, False, "auto"),
+    ],
+)
+def test_afd_resolves_the_auto_all2all_backend(
+    monkeypatch, active, enable_dbo, backend
+):
+    """AFD never leaves ``auto`` to vLLM; other deployments still do.
+
+    Why: vLLM resolves ``auto`` to a one-sided backend on B200 and GB200, and
+    workers reject an ``auto`` restored after DBO validation.
+    """
+    arg_utils_module, _ = _install_fake_vllm_config(monkeypatch)
+    _load_patch_module()
+    args = _engine_args(active=active, enable_dbo=enable_dbo)
+    args.all2all_backend = "auto"
+
+    config = arg_utils_module.EngineArgs.create_engine_config(args)
+
+    assert config.parallel_config.all2all_backend == backend
+
+
+@pytest.mark.parametrize("revalidate", [False, True])
+def test_moe_draft_keeps_the_afd_backend_with_dbo(monkeypatch, revalidate):
+    """A draft that shares the EP communicator never keeps the temporary backend.
+
+    Why: vLLM copies the target's backend to the draft during validation, while
+    AFD presents DeepEP there.
+    """
+    arg_utils_module, _ = _install_fake_vllm_config(monkeypatch)
+    _load_patch_module()
+
+    config = arg_utils_module.EngineArgs.create_engine_config(_engine_args(active=True))
+    if revalidate:
+        config.__post_init__()
+
+    assert config.post_init_backend == "deepep_low_latency"
+    assert config.draft_parallel_config.all2all_backend == "allgather_reducescatter"
 
 
 def _npu_case(case_id, *, worker, keeps_dbo, dbo=True, revalidate=False, **kwargs):
@@ -467,6 +548,19 @@ def test_config_validation_npu_outcome(
         assert cfg.post_init_backend == "deepep_low_latency"
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_a3_vendor_order_at_engine_config_creation(monkeypatch, afd_vendor, active):
+    _install_fake_npu_config(monkeypatch)
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    _load_patch_module()
+    cfg = _engine_args(active=active, enable_dbo=False).create_engine_config()
+    assert cfg.vendor_order == (
+        [native, str(afd_vendor), "/flashinfer", "/override", "/old" + native]
+        if active
+        else ["/override", native]
+    )
+
+
 def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     monkeypatch,
 ):
@@ -519,6 +613,7 @@ def test_v41_dbo_revalidation_uses_native_runner_checks(
         pipeline_parallel_size=1,
         distributed_executor_backend="mp",
         all2all_backend="flashinfer_all2allv",
+        dbo_schedule=None,
     )
     config.lora_config = object() if lora else None
     config.compilation_config = SimpleNamespace(

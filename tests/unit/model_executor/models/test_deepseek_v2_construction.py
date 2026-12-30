@@ -19,6 +19,8 @@ pytest.importorskip("vllm")
 
 from transformers import DeepseekV2Config  # noqa: E402
 from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
+from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
@@ -30,13 +32,15 @@ from tests.unit.fakes.model_layers import stage_type as _stage_type
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
+NATIVE_MOE = adapter.native.DeepseekV2MoE
+NATIVE_MLP = adapter.native.DeepseekV2MLP
+
 
 @pytest.fixture
 def construction_env(monkeypatch):
     calls: dict[str, list[str]] = {
         "attention": [],
         "dense": [],
-        "gate": [],
         "moe": [],
         "norm": [],
         "stage": [],
@@ -53,7 +57,6 @@ def construction_env(monkeypatch):
     attention_type = _stage_type("attention")
     dense_type = _stage_type("dense")
     moe_type = _stage_type("moe")
-    gate_type = _stage_type("gate")
     norm_type = _stage_type("norm")
 
     monkeypatch.setattr(adapter.native, "DeepseekAttention", bind(attention_type))
@@ -65,7 +68,6 @@ def construction_env(monkeypatch):
     )
     monkeypatch.setattr(adapter.native, "DeepseekV2MLP", bind(dense_type))
     monkeypatch.setattr(adapter.native, "DeepseekV2MoE", bind(moe_type))
-    monkeypatch.setattr(adapter.native, "GateLinear", bind(gate_type))
     monkeypatch.setattr(adapter.native, "RMSNorm", bind(norm_type))
     monkeypatch.setattr(
         adapter.native,
@@ -157,7 +159,7 @@ def _single_ep_rank():
 
 @pytest.fixture
 def cuda_construction_env(monkeypatch, construction_env):
-    """A real vLLM config and CUDA placement for native-factory MoE runners."""
+    """A real vLLM config, CUDA placement and vLLM's own MoE block."""
     use_cpu_moe_factory(monkeypatch)
     config = attention_moe_vllm_config(
         hf_config=_vllm_config().model_config.hf_config,
@@ -166,7 +168,12 @@ def cuda_construction_env(monkeypatch, construction_env):
     monkeypatch.setattr(
         adapter.native, "current_platform", SimpleNamespace(device_type="cuda")
     )
+    monkeypatch.setattr(adapter.native, "DeepseekV2MoE", NATIVE_MOE)
+    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
     monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
     with set_current_vllm_config(config):
         yield config
 
@@ -224,7 +231,7 @@ def test_v2_camp2p_sends_the_decoder_activation(
 
 
 def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
-    monkeypatch, cuda_construction_env
+    monkeypatch, construction_env
 ):
     model = object.__new__(adapter.AFDDeepseekV2Model)
     nn.Module.__init__(model)
@@ -234,116 +241,38 @@ def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
     assert model.get_experts_layer_indices() == (2,)
 
 
-def test_cuda_attention_gate_uses_native_gate_contract(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on Attention, the MoE builds the gate-applying native
-    factory runner, and its only parameters are the native gate's, at their
-    checkpoint names.
-
-    Why: the gate's weights load from ``mlp.gate.*``; the experts must
-    allocate no local weights.
-    """
-    config = cuda_construction_env
-    config.model_config.hf_config.moe_router_dtype = "float32"
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
-
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-        vllm_config=config,
-    )
-
-    assert isinstance(moe.mlp, adapter.AFDDeepseekV2RemoteExpertsMoE)
-    assert moe.mlp.gate.weight.dtype == torch.float32
-    assert {name for name in _parameter_names(moe) if name.startswith("mlp.")} == {
-        "mlp.gate.weight",
-        "mlp.gate.e_score_correction_bias",
-    }
-    assert list(moe.mlp.experts.buffers()) == []
-
-
-@pytest.mark.parametrize(
-    ("connector", "attention_gate", "message"),
-    [
-        ("P2pNcclAFDConnector", False, "Attention-local EPLB"),
-        ("P2pNcclAFDConnector", True, "Attention-local EPLB"),
-        (DEEPEP_M2N_CONNECTOR, True, "Attention-local EPLB"),
-    ],
-    ids=["p2p-ffn-gate", "p2p-attention-gate", "m2n"],
-)
 def test_cuda_remote_experts_reject_eplb_on_attention(
     monkeypatch,
     cuda_construction_env,
-    connector,
-    attention_gate,
-    message,
 ):
-    """Attention-side remote experts reject EPLB, with either transport.
-
-    Why: the Attention role owns no expert weights to balance.
-    """
+    """Why: the Attention role owns no expert weights to balance."""
     config = cuda_construction_env
     config.parallel_config.enable_eplb = True
 
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(RuntimeError, match="Attention-local EPLB"):
         _make_layer(
             monkeypatch,
             role="attention",
             layer_idx=1,
-            attention_gate=attention_gate,
+            attention_gate=True,
             vllm_config=config,
-            connector=connector,
+            connector=DEEPEP_M2N_CONNECTOR,
         )
 
     assert config.compilation_config.static_forward_context == {}
-
-
-def test_cuda_ffn_gate_shell_owns_no_mlp_parameters(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on FFN, the Attention MoE builds no gate and no weights.
-
-    Why: the FFN role owns the gate and all experts; the native factory
-    runner only sends hidden states.
-    """
-    monkeypatch.setattr(
-        adapter.native,
-        "GateLinear",
-        lambda *_args, **_kwargs: pytest.fail(
-            "FFN-side gate must not construct an Attention gate",
-        ),
-    )
-
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=False,
-        vllm_config=cuda_construction_env,
-    )
-
-    assert isinstance(moe.mlp, adapter.AFDDeepseekV2RemoteExpertsMoE)
-    assert moe.mlp.gate is None
-    assert not any(name.startswith("mlp.") for name in _parameter_names(moe))
-    assert list(moe.mlp.buffers()) == []
 
 
 def test_deepep_m2n_attention_owns_gate_and_shared_experts(
     monkeypatch,
     cuda_construction_env,
 ):
-    """Under DeepEP M2N, Attention builds the gate and the native shared MLP at
-    their checkpoint paths and no routed experts.
+    """Under DeepEP M2N, Attention builds the gate, in the router's dtype, and
+    the native shared MLP at their checkpoint paths and no routed experts.
 
     Why: the DeepEP M2N FFN runs routed experts only, so the shared experts'
     output must come from Attention.
     """
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
+    cuda_construction_env.model_config.hf_config.moe_router_dtype = "float32"
 
     layer = _make_layer(
         monkeypatch,
@@ -359,6 +288,7 @@ def test_deepep_m2n_attention_owns_gate_and_shared_experts(
         "mlp.gate.e_score_correction_bias",
         "mlp.shared_experts.weight",
     }
+    assert layer.mlp.gate.weight.dtype == torch.float32
     assert list(layer.mlp.buffers()) == []
 
 
@@ -369,36 +299,30 @@ def test_deepep_m2n_attention_tp_ranks_send_their_own_token_slice(
     tp_size,
 ):
     """With Attention TP > 1 the DeepEP M2N MoE is sequence-parallel, and its
-    shared MLP is built sequence-parallel (replicated weights, no all-reduce);
-    with TP 1 both are plain native.
+    shared experts are built whole, not split across the TP ranks.
 
     Why: TP peers hold the same tokens, so each must send a disjoint slice;
     a TP-sharded shared MLP would all-reduce partial sums of different tokens.
     """
-    shared_kwargs = []
-
-    class _RecordingMLP(nn.Module):
-        def __init__(self, **kwargs):
-            super().__init__()
-            shared_kwargs.append(kwargs)
-
-    monkeypatch.setattr(adapter.native, "DeepseekV2MLP", _RecordingMLP)
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
+    monkeypatch.setattr(adapter.native, "DeepseekV2MLP", NATIVE_MLP)
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=tp_size)
+    )
     cuda_construction_env.parallel_config.tensor_parallel_size = tp_size
 
-    layer = _make_layer(
+    block = _make_layer(
         monkeypatch,
         role="attention",
         layer_idx=1,
         attention_gate=True,
         vllm_config=cuda_construction_env,
         connector=DEEPEP_M2N_CONNECTOR,
-    )
+    ).mlp
 
-    assert layer.mlp.is_sequence_parallel is (tp_size > 1)
-    (kwargs,) = shared_kwargs
-    assert kwargs["prefix"] == "model.layers.1.mlp.shared_experts"
-    assert kwargs["is_sequence_parallel"] is (tp_size > 1)
+    assert block.is_sequence_parallel is (tp_size > 1)
+    # Hidden size and shared-expert width are 8; gate_up_proj fuses two layers.
+    assert block.shared_experts.gate_up_proj.weight.shape == (2 * 8, 8)
+    assert block.shared_experts.down_proj.weight.shape == (8, 8)
 
 
 def test_ffn_constructs_no_real_attention(
@@ -412,67 +336,6 @@ def test_ffn_constructs_no_real_attention(
     assert isinstance(moe.self_attn, adapter.native.PPMissingLayer)
     assert not any(name.startswith("self_attn.") for name in _parameter_names(dense))
     assert not any(name.startswith("self_attn.") for name in _parameter_names(moe))
-
-
-def _remote_experts_shell(monkeypatch, *, compute_gate_on_attention: bool):
-    """A CUDA P2P Attention MoE shell with its native factory runner."""
-    use_cpu_moe_factory(monkeypatch)
-    monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
-    monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
-    config = attention_moe_vllm_config(
-        compute_gate_on_attention=compute_gate_on_attention
-    )
-    with set_current_vllm_config(config):
-        return adapter.AFDDeepseekV2RemoteExpertsMoE(
-            config=_vllm_config().model_config.hf_config,
-            vllm_config=config,
-            prefix="model.layers.1.mlp",
-            compute_gate_on_attention=compute_gate_on_attention,
-            sends_routes=False,
-        )
-
-
-def test_attention_shell_computes_gate_before_transport(monkeypatch):
-    """CUDA compute_gate_on_attention=True ships real router logits.
-
-    The native MoE forward passes router_logits=hidden_states and lets the
-    experts runner's gate route. The Attention runner holds the shell's gate,
-    so it computes the logits before transport; shipping hidden states would
-    break the P2P width contract (hidden_size vs n_routed_experts) on the FFN.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events, stage_idx=0)
-    shell = _remote_experts_shell(monkeypatch, compute_gate_on_attention=True)
-    shell.gate.weight.data.fill_(1)
-    hidden_states = torch.ones((2, 8), dtype=torch.bfloat16)
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(
-        events[0][3]["router_logits"], torch.full((2, 4), 8.0, dtype=torch.bfloat16)
-    )
-    assert torch.equal(output, hidden_states * 0.25)
-
-
-def test_attention_shell_without_gate_keeps_native_delegation(monkeypatch):
-    """With the gate on the FFN side, the native forward ships hidden states
-    only.
-
-    Why: the FFN role runs its own native gate on the received rows.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    shell = _remote_experts_shell(monkeypatch, compute_gate_on_attention=False)
-    hidden_states = torch.ones((2, 8))
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(events[0][1], hidden_states)
-    assert events[0][3] == {}
-    assert torch.equal(output, hidden_states * 0.25)
 
 
 def test_npu_ffn_refreshes_native_fused_moe_factory(
@@ -498,14 +361,20 @@ def test_npu_ffn_refreshes_native_fused_moe_factory(
 
 
 @pytest.mark.parametrize(
-    ("aiter_enabled", "apply_routed_scale_to_output"),
-    [(False, True)],
+    ("mla_head_dim", "aiter_enabled", "routed_scale_mode"),
+    [
+        (0, False, RoutedScaleMode.OUTPUT),
+        (4, False, RoutedScaleMode.OUTPUT_FP16_GUARD),
+        (4, True, RoutedScaleMode.ROUTER),
+    ],
+    ids=["mha", "mla", "aiter"],
 )
 def test_ffn_moe_preserves_native_routed_scale_placement(
     monkeypatch,
     construction_env,
+    mla_head_dim,
     aiter_enabled,
-    apply_routed_scale_to_output,
+    routed_scale_mode,
 ):
     moe_calls = []
 
@@ -526,15 +395,21 @@ def test_ffn_moe_preserves_native_routed_scale_placement(
         "is_fused_moe_enabled",
         lambda: aiter_enabled,
     )
+    vllm_config = _vllm_config()
+    hf_config = vllm_config.model_config.hf_config
+    if mla_head_dim:
+        hf_config.model_type = "deepseek_v2"
+        hf_config.qk_nope_head_dim = hf_config.qk_rope_head_dim = mla_head_dim
 
     moe = _make_layer(
         monkeypatch,
         role="ffn",
         layer_idx=1,
         attention_gate=True,
+        vllm_config=vllm_config,
     )
 
-    assert moe_calls[0]["apply_routed_scale_to_output"] is apply_routed_scale_to_output
+    assert moe_calls[0]["routed_scale_mode"] is routed_scale_mode
     assert moe.mlp.experts.gate is None
 
 
@@ -819,7 +694,7 @@ def _make_fake_deepseek_moe_cls(
             parallel_config,
             quant_config,
             prefix="",
-            apply_routed_scale_to_output=False,
+            routed_scale_mode=None,
         ) -> None:
             super().__init__()
             records.append(
@@ -828,7 +703,7 @@ def _make_fake_deepseek_moe_cls(
                     "parallel_config": parallel_config,
                     "quant_config": quant_config,
                     "prefix": prefix,
-                    "apply_routed_scale_to_output": apply_routed_scale_to_output,
+                    "routed_scale_mode": routed_scale_mode,
                 }
             )
             self.gate = GateLinear(config.hidden_size, config.n_routed_experts)
@@ -909,7 +784,10 @@ def test_routed_experts_shell_builds_only_moe_blocks_without_shared_experts(
     ]
     assert all(record["config"] is not original for record in records)
     assert all(record["config"].n_shared_experts is None for record in records)
-    assert all(record["apply_routed_scale_to_output"] is True for record in records)
+    assert all(
+        record["routed_scale_mode"] is RoutedScaleMode.OUTPUT_FP16_GUARD
+        for record in records
+    )
     assert original.n_shared_experts == 1
     assert list(model.model.layers[0].parameters()) == []
     assert list(model.model.layers[0].children()) == []
@@ -1033,11 +911,11 @@ def test_routed_experts_shell_matches_role_aware_ffn_moe_construction(
         "model.layers.2.mlp",
     ]
     shell_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        (r["prefix"], r["config"].n_shared_experts, r["routed_scale_mode"])
         for r in shell_records
     ]
     full_calls = [
-        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        (r["prefix"], r["config"].n_shared_experts, r["routed_scale_mode"])
         for r in full_records
     ]
     assert shell_calls == full_calls

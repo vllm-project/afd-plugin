@@ -58,23 +58,26 @@ validation_paths:
   - "tests/unit/compat/patches/test_engine_core.py"
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
   - "tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v4_flash/test_mega_npu.py"
 upstream_refs:
-  - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "GPU: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  - "vLLM-Ascend target 86f638ed289d480cac305f2a94b1fdbfbe74f3b5"
   - "vLLM vllm.v1.worker.gpu_worker.Worker"
   - "vLLM vllm.v1.worker.gpu.model_runner.GPUModelRunner construction seam"
   - "vLLM vllm.v1.engine.core.EngineCore"
-  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker (tested environment evidence only)"
+  - "vLLM-Ascend vllm_ascend.worker.worker.NPUWorker"
 verified_platform_refs:
   - "CUDA paths marked gpu in tests/e2e"
-  - "Ascend E2E environment recorded in the installation and NPU guides"
+  - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#86"
   - "#88"
   - "#105"
   - "#107"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-28
 ---
 
 # FFN runtime
@@ -175,7 +178,9 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   launcher checks of `ffn_faas/platforms/launch.py`; with `GPUFFNConfig` it
   checks on the CPU, before any device work, the M2N connector, TP 1 with EP,
   the FULL_DECODE_ONLY or eager mode and lane parity with `--enable-dbo`. The
-  adapter resolves the model path but does not parse or name a model family.
+  adapter resolves a local model path and leaves a Hugging Face model ID to
+  vLLM's loaders, as `vllm serve` does; it does not parse or name a model
+  family.
   Like the `vllm serve` FFN, it leaves the wire format to the connector,
   which takes it from the experts kernels after the load.
 - `GPUFFNEnvironment` parses the connector options as the connector does
@@ -185,18 +190,19 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
   selects the FFN model (below), and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
 - The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE,
-  DeepSeek-V2 and Gemma 4 use the shared `AFDFFNExpertsModel` FFN-only shell
-  (`AFDQwen3MoeRoutedExperts`, `AFDDeepseekV2RoutedExperts` and
-  `AFDGemma4RoutedExperts`) for both standalone `ffn_faas` and the DeepEP M2N
-  `AFDFFNWorker` path. Each shell builds only the MoE layers' native sparse
-  blocks at `model.layers.<i>.mlp` (Gemma 4: only the experts, at
-  `model.layers.<i>.experts`). It leaves dense layers empty, omits shared
+  DeepSeek-V2, DeepSeek-V4.1, Gemma 4 and Qwen3.5/3.6 use the shared
+  `AFDFFNExpertsModel` FFN-only shell (`AFDQwen3MoeRoutedExperts`,
+  `AFDDeepseekV2RoutedExperts`, `AFDDeepseekV41RoutedExperts`,
+  `AFDGemma4RoutedExperts` and `AFDQwen3_5MoeRoutedExperts`) for both standalone
+  `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell builds only the
+  MoE layers' native sparse blocks at `model.layers.<i>.mlp` (DeepSeek-V4.1: only
+  the experts, at `model.layers.<i>.ffn.experts`; Gemma 4: only the
+  experts, at `model.layers.<i>.experts`; Qwen3.5/3.6: only the experts, at
+  `model.layers.<i>.mlp.experts`). It leaves dense layers empty, omits shared
   experts, embedding, final norm and LM head, and loads through vLLM's
   `DefaultModelLoader`, so the EP
   weight filter, FusedMoE expert loading, and strict loaded-weights check run
-  unchanged. Qwen3.5/3.6 has no shell, so F loads
-  `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
-  native MoE block and no embedding, norms or LM head.
+  unchanged.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the
   model through that runner, starts the connector, and delegates each step to
   `execute_connector_driven_step()`, the method the Worker loop also calls.
@@ -213,25 +219,23 @@ completes its release when Attention shuts down too. See the
 
 | Platform | Worker | Model runner | Current connectors |
 | --- | --- | --- | --- |
-| CUDA | `afd_plugin.v1.worker.AFDFFNWorker` | `GPUFFNModelRunner` | `P2pNcclAFDConnector` |
 | CUDA | `afd_plugin.v1.worker.AFDFFNWorker` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` (any `AFDRoutedExpertsConnector`) |
 | CUDA standalone (`ffn_faas`, no Worker) | `DeepEPM2NFFNBackend` | `GPUFFNRoutedExpertsModelRunner` | `DeepEPM2NAFDConnector` |
 | NPU standalone (`ffn_faas`, no Worker) | `CAMFFNBackend` | `AsyncNPUFFNModelRunner` | `CAMAsyncAFDConnector` |
 | NPU | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | `AFDNPUFFNModelRunner` (sync), `AsyncNPUFFNModelRunner` or `MegaNPUFFNModelRunner` | `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, `CAMAsyncMegaAFDConnector` |
 
-GPU and NPU FFN runners are independent, connector-driven owners. The CUDA
-FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the connector class
-is an `AFDRoutedExpertsConnector`; that runner keeps the experts kernels
-modular (see [Routed-experts forward](#routed-experts-forward)). Ascend
-selects the synchronous, Async or Mega runner in the FFN worker from the connector, with no
-MRV1 inheritance or fallback. Native model loading owns weight materialization and
-quantization postprocessing. The runner explicitly initializes Ascend MC2
+GPU and NPU FFN runners are independent, connector-driven owners. The CUDA FFN
+worker runs `GPUFFNRoutedExpertsModelRunner`, which requires an
+`AFDRoutedExpertsConnector` and keeps the experts kernels modular (see
+[Routed-experts forward](#routed-experts-forward)). Ascend selects the
+synchronous, Async or Mega runner in the FFN worker from the connector, with no
+MRV1 inheritance or fallback. Native model loading owns weight materialization
+and quantization postprocessing. The runner explicitly initializes Ascend MC2
 capacity/masks before construction, accounts for loaded memory, executes FFN
 work, and owns its graphs, profiler and cleanup. Request/KV/sampling state
 remains on Attention. Shared semantics live in configuration, metadata,
-validation and small helpers. See the
-[configuration reference](../../configuration.md) and connector guides for
-launch examples.
+validation and small helpers. See the [configuration
+reference](../../configuration.md) and connector guides for launch examples.
 
 ## GPU support matrix
 
@@ -239,25 +243,21 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 44 recipes,
-66 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 24 recipes,
+61 single-deployment cases and 12 multi-pod cases. Each recipe and case
 appears in exactly one row.
-A row is connector × model × layout, with one column per mode; graph means
+A row is model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
 
 Sources are E2E case IDs and recipe file names, which live under
-`recipe/gpu/<connector>/<model>/`. Braces abbreviate: `afd-{eager,graph}-2a1f`
-is `afd-eager-2a1f` and `afd-graph-2a1f`. Multi-pod IDs are the pytest IDs,
+`recipe/gpu/<connector>/<model>/`. Braces abbreviate: `baseline-{eager,graph}`
+is `baseline-eager` and `baseline-graph`. Multi-pod IDs are the pytest IDs,
 `<scenario>-<pod layout>`.
 
 ### DeepEP M2N
 
-On GPU, the standalone FFN service runs only over DeepEP M2N, so only this
-table marks service cases.
-
 - **S**: also has a `faas` twin, which runs the FFN role on the service.
 - **V**: service case only, no FFN Worker case.
-- **F**: FP8, FFN Worker; no service case yet; see [gaps](#gaps).
 - **–**: no recipe or case.
 - **R**: recipe only, no E2E case; its FFN runs on the service by default and
   on `vllm serve` with `FFN_LAUNCH=worker`.
@@ -267,52 +267,43 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
+| Qwen3-30B-A3B, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend auto` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-fp8-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
-| Qwen3-235B-A22B-FP8 | 2A2F | F | F | – | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
-| Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F | V | V | V | V | `afd-deepep-m2n-nccl-{eager,graph,eager-dbo,graph-dbo}-2a2f`, `2a2f_graph_dp2tp1_nccl.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F, Attention TP2 | V | V | – | – | `afd-deepep-m2n-nccl-{eager,graph}-tp2-2a2f` |
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
-| GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | R | R | `afd-deepep-m2n-faas-{eager,graph}-4a4f`, `4a4f_{eager,graph,graph_mtp,dbo,mtp_dbo}_dp4tp1.sh` |
-| GLM-5.3 (block-128 FP8), FFN `--moe-backend deep_gemm` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F` (gb200) or `0A8F,0A8F,8A0F,8A0F` (h100); two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
-| DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
-| Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
+| GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
+| DeepSeek-V4-Flash | 2A2F | V | V | – | V | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
+| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
+| Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
+| Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
 
-Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
-Attention TP2 rows because its adapter rejects both. The GLM-5.3 rows are not
-GPU-validated on the FFN service yet; their MTP recipes run the draft on
-Attention only. GLM-5.x runs its FFN on the service only; `FFN_LAUNCH=worker`
-(the `vllm serve` FFN Worker) is rejected.
-
-### P2P
-
-P2P rows run on the FFN Worker only. These layouts have no M2N row: 1A1F,
-2A1F, TP2 on both roles, 4A4F and three pods.
-
-| Model | Layout | Eager | Graph | Eager + DBO | Graph + DBO | Sources |
-| --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V2-Lite | 1A1F | ✓ | ✓ | – | – | `afd-v2-{eager,graph}-1a1f` |
-| DeepSeek-V2-Lite | 2A1F | ✓ | ✓ | – | ✓ | `afd-{eager,graph,graph-dbo}-2a1f` |
-| DeepSeek-V2-Lite | 2A2F | ✓ | ✓ | ✓ | ✓ | `afd-v2-{eager,graph,eager-dbo,graph-dbo}-dp2`, `2a2f_{eager,graph}_dbo_dp2tp1.sh` |
-| DeepSeek-V2-Lite | 2A2F, TP2 on both roles | ✓ | ✓ | ✓ | ✓ | `afd-v2-{eager,graph,graph-dbo}-tp2`, `2a2f_{eager,graph}_dbo_dp1tp2.sh` |
-| DeepSeek-V2-Lite | 4A4F, DP2 × TP2 | – | – | ✓ | ✓ | `4a4f_{eager,graph}_dbo_dp2tp2.sh` |
-| DeepSeek-V2-Lite | 2 pods: 2A0F,0A2F and 1A1F,1A1F | – | ✓ | – | ✓ | `afd-{graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
-| DeepSeek-V2-Lite | 2 pods: 2A0F,0A2F, TP2 on both roles | – | – | – | ✓ | `multipod_2a_2f_graph_dbo_dp1tp2.sh` |
-| DeepSeek-V2-Lite | 2P1A1F | – | – | ✓ | ✓ | `2p1a1f_{eager,graph}_dbo.sh` |
-| Qwen3-30B-A3B | 2A1F | ✓ | ✓ | – | ✓ | `afd-{eager,graph,graph-dbo}-2a1f` |
-| Qwen3-30B-A3B | 2A2F | – | ✓ | – | – | `2a2f_graph_dp2tp1.sh` |
-| Qwen3-235B-A22B-FP8 | 2A2F | – | ✓ | – | – | `2a2f_graph_dp2tp1.sh` |
-| Qwen3.5-122B-A10B-FP8 | 3 pods: 2A0F,2A0F,0A2F | – | ✓ | – | – | `multipod_2a_2a_2f_graph.sh` |
-| Qwen3.6-35B-A3B | 2A1F | ✓ | ✓ | – | – | `afd-{eager,graph}-2a1f` |
-| DeepSeek-V4-Flash | 2A2F | ✓ | ✓ | ✓ | ✓ | `afd-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}-2a2f` |
+Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
+Attention TP2 row because its adapter rejects Attention TP2. Its graph
+recipe, listed in the first Gemma 4 row, runs the MTP row when
+`MTP_MODEL_PATH` is set.
+The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
+experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
+SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
+both) pass on two GB200 trays. The cases pass Attention
+`--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
+linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
+ones.
+The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
+Attention, which this matrix has no column for. GLM-5.x and DeepSeek-V4.1 run
+their FFN on the service only; the `vllm serve` FFN Worker is rejected.
 
 ### Native baselines
 
-Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
-`ENABLE_DBO=1`.
+Runs without AFD, kept as references.
 
 | Model | Layout | Modes | Sources |
 | --- | --- | --- | --- |
@@ -320,28 +311,30 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | Qwen3-30B-A3B | DP4 | graph | `baseline-graph` |
 | Qwen3.6-35B-A3B | DP4 | graph | `baseline-graph` |
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
-| DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
-| Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
-| GLM-5.3-MXFP4xFP8 | DP8 | eager, graph | `baseline-eager`, `native_dp8.sh` |
-| GLM-5.3 (block-128 FP8) | P/D: DP8 (gb200) or DP32 (h100) instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
-| GLM-5.3 (block-128 FP8) | P/D: 1P1D and 2P2D, one DP4 engine per pod | eager prefill, graph decode, optional MTP | `1p1d_dp4tp1.sh`, `2p2d_dp4tp1.sh` |
+| DeepSeek-V4.1-Flash | DP6 | eager | `baseline-dsv41-flash-eager-dp6` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
+| GLM-5.3 (block-128 FP8) | P/D: DP8 instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
 
 ### Gaps
 
-- **FP8.** Qwen3-235B-A22B-FP8 runs over M2N with FP8 experts and the
-  `fp8_block128_fp32` payload. The service accepts block-FP8 checkpoints with
-  that payload too; only the GLM-5.3 recipes, not GPU-validated, run FP8 on it.
+- **FP8.** Only the GLM-5.3 multi-pod recipes run GLM's block-FP8 experts; no
+  E2E case does. The Qwen3-30B-A3B-FP8 cases run block-FP8 experts on vLLM's
+  `auto` kernel, Humming and Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is `fp8_block128_fp32` on Hopper. Where
+  DeepGEMM takes packed UE8M0 scales (Blackwell) or a kernel takes transposed
+  scales, the payload falls back to BF16; the service's `/status` reports the
+  `payload_format` in use.
 - **`--ubatch-size 2`.** No recipe or case runs it.
+- **Layouts and recipes.** No E2E case runs 1A1F, 2A1F or three pods.
+  Qwen3.6 has E2E cases but no recipe.
 - **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
   DeepEP M2N refuses it at startup (it is not in
   `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
-  runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
-  kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the
-  service, without DBO. `auto` picks Humming on Hopper, which no case runs.
-  The evidence for this path predates the FFN's `wires/` prepare/finalize, so
-  V4-Flash on the `standard` wire is carried over rather than re-validated.
+  runs V4-Flash's MXFP4 experts and their SwiGLU clamp. The E2E cases leave
+  the kernel to vLLM (`auto`: Humming on Hopper), as V4.1's do; the recipes of
+  both pass `--moe-backend marlin`, which no E2E case runs on MXFP4 experts.
+  V4's cases and recipes run the FFN on the service; no recipe uses DBO.
 
 ## Initialization and empty KV cache
 
@@ -360,10 +353,12 @@ vLLM worker construction
   -> start the background FFN loop
 ```
 
-FFN does not own request KV blocks. Both workers return an empty KV-cache spec,
-and both runners no-op KV-cache initialization. `compile_or_warm_up_model()`
-returns `0.0`; warmup and graph capture, when supported, are driven later by
-connector metadata. Because the FFN EngineCore skips that upstream warmup path,
+FFN owns no request KV blocks. Both workers return empty per-layer KV
+configurations. Their runners accept the empty cache initialization and
+expose the native no-op KV connector for inherited polling.
+`compile_or_warm_up_model()` returns zero language-model and encoder
+`CompilationTimes`. The connector drives any later warmup or capture.
+Because the FFN EngineCore skips that upstream warmup path,
 the NPU worker performs vLLM-Ascend's CPU-binding step once immediately before
 starting its connector daemon when `enable_cpu_binding` is enabled. The
 EngineCore compatibility patch keeps FFN daemon mode out of upstream
@@ -374,20 +369,25 @@ The worker owns the daemon thread, shutdown event, and captured loop error.
 The model runner owns the model, connector, profiler, and graph cache. The
 connector owns transport/process-group resources.
 
+The standalone Ascend V4 parameter owner uses the native
+`hf_to_vllm_mapper`. It accepts `RoutedScaleMode.ROUTER` because the
+Attention rank already scaled the routes. It rejects runner-applied scaling
+and expert relocation. The standalone 910C path has no device result on
+the current stack.
+
 ## ModelRunnerV2 pairing
 
 CUDA and Ascend require ModelRunnerV2 on both roles. FFN remains connector-driven and
 does not adopt native V2 request state or scheduler-driven execution:
 
 - CUDA overrides `Worker._make_model_runner()` to construct
-  `GPUFFNRoutedExpertsModelRunner` for routed-experts connectors, otherwise
-  `GPUFFNModelRunner`.
+  `GPUFFNRoutedExpertsModelRunner`.
 - Ascend constructs `AFDNPUFFNModelRunner` for CAMP2P or
   `AsyncNPUFFNModelRunner` for Async CAM. Both use the native MRV2
   forward-context shape and install Ascend state in `additional_kwargs`.
   Mega obtains `MegaNPUFFNModelRunner`, which submits fused FFN calls through
   the connector. The device operator selects a ready DP and layer; the host
-  checks completion of the preceding call before submitting another.
+  reuses queue slots in order as the oldest device events complete.
 - Both roles admit V2 topology and features in their Workers before device
   initialization. Runner constructors consume that admission without repeating it;
   communication resources are initialized after model loading.
@@ -407,7 +407,7 @@ the optional `connector.control_plane` interface:
 | Selection state | Connectors | Worker behavior |
 | --- | --- | --- |
 | Mega runner | `CAMAsyncMegaAFDConnector` | Queue up to eight fused receive/compute/send calls per FFN rank on one stream shared by all ubatches. Each call selects a ready DP and layer on the device. Shutdown bounds local device drain and peer acknowledgement before releasing resources. |
-| `control_plane is not None` | `P2pNcclAFDConnector`, `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
+| `control_plane is not None` | `DeepEPM2NAFDConnector`, `CAMP2pAFDConnector` | Call `control_plane.recv_dp_metadata_list()`, then profile, warm, capture, replay, or execute its stage map. |
 | `control_plane is None` | `CAMAsyncAFDConnector` (NPU only) | Block directly on a connector work item; no separate DP-metadata control plane. |
 
 The connector-driven path exists only on Ascend. GPU FFN supports
@@ -473,9 +473,11 @@ The Mega connector uses neither path: the worker calls
 without waiting for completion. Once the queue is full, it polls the oldest
 event and reuses it for the next call when that slot is free. The stream runs
 the calls in order. Each call scans DP publication flags and selects its layer
-when it starts on the device. At shutdown a queued call can remain waiting for
-publication after Attention stops. If the device drain times out, close reports
-an error and retains the communication windows until the worker process exits.
+when it starts on the device. During shutdown the worker keeps its loop live
+until `stop_after_attention()` observes all Attention drain acknowledgements.
+It signals idle polls, stops submissions and joins the loop before runner
+shutdown. The [Mega drain protocol](connector_contracts.md#ascend-950-async-mega-shutdown)
+protects queued work and holds the communication windows on failure.
 
 Async eager does not use the synchronous DP-metadata graph cache. Its FULL
 mode captures a complete original DR/FFN/CS transaction with device-side layer
@@ -528,7 +530,7 @@ graph and shutdown orchestration remain runner-owned.
 
 ## Control-plane-driven forward
 
-The current runner contract for one control payload is:
+On Ascend (CAMP2P), the current runner contract for one control payload is:
 
 1. Update connector state from the stage-indexed DP metadata.
 2. Build the minimal vLLM forward context required by model-side MoE compute.
@@ -544,21 +546,16 @@ The current runner contract for one control payload is:
    identity, passing the same `AFDTransferContext` back into
    `send_ffn_output()` so the connector can reuse its receive-time state.
 
-On Ascend, `is_profile` is also forwarded into the minimal forward context so
+`is_profile` is also forwarded into the minimal forward context so
 vLLM-Ascend preserves its balanced dummy-MoE and communication state during
 the split memory-profile run. CUDA carries the field in the common envelope
 but does not need a separate FFN profile-context branch.
 
-On CUDA, `GPUFFNModelRunner` is a plugin-owned minimal runner. It invokes
-`model.compute_ffn_output(hidden_states, layer_idx)` when provided and
-otherwise passes hidden states through; production AFD model paths are
-expected to provide the compute method. On Ascend, `AFDNPUFFNModelRunner`
-directly calls the role-aware model. The control-plane-driven path (CAMP2P)
-does not thread per-transfer payload fields through `compute_ffn_output`:
-CAMP2P's `CAMP2PTransferState` (operator sizes, the A2E-returned
-`atten_batch_size`, `x_active_mask`, and HCCL endpoint name) rides on
-`AFDTransferContext.states` and the forward context between the receive and
-send phases.
+`AFDNPUFFNModelRunner` directly calls the role-aware model. This path does not
+thread per-transfer payload fields through `compute_ffn_output`: CAMP2P's
+`CAMP2PTransferState` (operator sizes, the A2E-returned `atten_batch_size`,
+`x_active_mask`, and HCCL endpoint name) rides on `AFDTransferContext.states`
+and the forward context between the receive and send phases.
 
 Ascend translates AFD-level token counts to the DP-level token-count vector
 expected by the upstream forward context. When TP expands Attention rank
@@ -567,9 +564,9 @@ then aggregated for each FFN rank.
 
 ### Routed-experts forward
 
-`GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
-routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
-runner skips the DP metadata setup above and sets an empty forward context
+On CUDA, `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows
+already routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so
+the runner skips the DP metadata setup above and sets an empty forward context
 around the layers, which vLLM's Humming kernels read in `apply`.
 
 The runner builds the model inside `decomposed_routed_experts()`, which

@@ -13,8 +13,8 @@
 
 NUM_SPECULATIVE_TOKENS=${NUM_SPECULATIVE_TOKENS:-3}
 NUM_SPECULATIVE_TOKENS_PREFILL=${NUM_SPECULATIVE_TOKENS_PREFILL:-1}
-# Attention graphs for 1, 2, 4, 8, 16, 24, 32, 48 and 64 requests, as the
-# 64-request AFD decode. Capture sizes count tokens, and a decode step carries
+# Attention graphs for 1, 2, 4, 8, 16, 24, 32, 48 and 64 requests.
+# Capture sizes count tokens, and a decode step carries
 # 1 + NUM_SPECULATIVE_TOKENS (4) tokens per request; vLLM replays a graph only
 # for a multiple of that. Scale them with NUM_SPECULATIVE_TOKENS. The FFN
 # captures the sizes Attention asks for.

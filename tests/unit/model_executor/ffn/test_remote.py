@@ -15,6 +15,7 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.fused_moe import layer as fused_moe_layer  # noqa: E402
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode  # noqa: E402
 from vllm.model_executor.model_loader.utils import (  # noqa: E402
     process_weights_after_loading,
 )
@@ -87,6 +88,23 @@ def _build_runner(monkeypatch, config, *, device_type="cuda", gate=None, **kwarg
         )
 
 
+def _build_registered_runner(monkeypatch, runner_cls, **kwargs):
+    """Build the runner class that a test connector registers."""
+    monkeypatch.setattr(
+        AFDConnectorFactory, "_registry", dict(AFDConnectorFactory._registry)
+    )
+    AFDConnectorFactory.register_connector(
+        "RegisteredRunnerConnector",
+        "unused",
+        "unused",
+        attention_moe_runner=(runner_cls.__module__, runner_cls.__name__),
+    )
+    config = attention_moe_vllm_config(
+        connector="RegisteredRunnerConnector", compute_gate_on_attention=False
+    )
+    return _build_runner(monkeypatch, config, **kwargs)
+
+
 class _RegisteredRunner(remote.AFDRemoteMoERunner):
     """A runner a test connector registers; it marks its output."""
 
@@ -129,16 +147,10 @@ def _hidden_states(num_tokens: int):
 
 
 @pytest.mark.parametrize(
-    ("connector", "compute_gate_on_attention", "model_computes_router_logits"),
-    [
-        ("P2pNcclAFDConnector", False, False),
-        ("P2pNcclAFDConnector", True, False),
-        (DEEPEP_M2N_CONNECTOR, True, True),
-    ],
-    ids=["ffn-gate", "attention-gate", "model-router-logits"],
+    "model_computes_router_logits", [False, True], ids=["gate", "model-router-logits"]
 )
 def test_factory_registers_native_runner_without_expert_weights(
-    monkeypatch, connector, compute_gate_on_attention, model_computes_router_logits
+    monkeypatch, model_computes_router_logits
 ):
     """The runner registers like a native MoE layer and holds no expert weights.
 
@@ -146,11 +158,8 @@ def test_factory_registers_native_runner_without_expert_weights(
     parameters its MoE may hold are those of the model's own gate. A model
     that computes its router logits itself (Gemma 4) passes no gate.
     """
-    config = attention_moe_vllm_config(
-        connector=connector, compute_gate_on_attention=compute_gate_on_attention
-    )
-    takes_gate = compute_gate_on_attention and not model_computes_router_logits
-    gate = _gate() if takes_gate else None
+    config = attention_moe_vllm_config()
+    gate = None if model_computes_router_logits else _gate()
 
     runner = _build_runner(
         monkeypatch,
@@ -168,8 +177,8 @@ def test_factory_registers_native_runner_without_expert_weights(
 
 @pytest.mark.parametrize(
     ("device_type", "connector"),
-    [("cuda", "P2pNcclAFDConnector"), ("npu", CAMP2P_CONNECTOR)],
-    ids=["cuda-p2p", "ascend-camp2p"],
+    [("cuda", DEEPEP_M2N_CONNECTOR), ("npu", CAMP2P_CONNECTOR)],
+    ids=["cuda-m2n", "ascend-camp2p"],
 )
 def test_runner_stays_weightless_and_fails_on_expert_checkpoints(
     monkeypatch, device_type, connector
@@ -190,7 +199,9 @@ def test_runner_stays_weightless_and_fails_on_expert_checkpoints(
                 sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig()
             ),
         )
-    config = attention_moe_vllm_config(connector=connector)
+    config = attention_moe_vllm_config(
+        connector=connector, compute_gate_on_attention=False
+    )
     runner = _build_runner(monkeypatch, config, device_type=device_type)
     model_config = SimpleNamespace(
         quantization=None, word_embeddings_untied_by_checkpoint=False
@@ -209,8 +220,8 @@ def test_runner_stays_weightless_and_fails_on_expert_checkpoints(
     [
         ("cuda", "CAMP2pAFDConnector"),
         ("cuda", "CAMAsyncAFDConnector"),
-        ("npu", "P2pNcclAFDConnector"),
-        ("cpu", "P2pNcclAFDConnector"),
+        ("npu", DEEPEP_M2N_CONNECTOR),
+        ("cpu", DEEPEP_M2N_CONNECTOR),
     ],
 )
 def test_factory_rejects_unsupported_placement_before_registration(
@@ -231,17 +242,7 @@ def test_factory_builds_the_runner_its_connector_registers(monkeypatch):
     Why: each connector picks its Attention-side MoE runner, so every model
     builds its experts with the same call whatever the connector.
     """
-    monkeypatch.setattr(
-        AFDConnectorFactory, "_registry", dict(AFDConnectorFactory._registry)
-    )
-    AFDConnectorFactory.register_connector(
-        "RegisteredRunnerConnector",
-        "afd_plugin.connectors.gpu.p2p",
-        "P2pNcclAFDConnector",
-        attention_moe_runner=(__name__, _RegisteredRunner.__name__),
-    )
-    config = attention_moe_vllm_config(connector="RegisteredRunnerConnector")
-    runner = _build_runner(monkeypatch, config)
+    runner = _build_registered_runner(monkeypatch, _RegisteredRunner)
     hidden_states = _hidden_states(2)
 
     output = runner(hidden_states=hidden_states, router_logits=hidden_states)
@@ -260,9 +261,9 @@ def test_factory_rejects_gate_that_contradicts_gate_placement(
     """The model passes its gate exactly when Attention computes the gate and
     the model does not compute its router logits itself.
 
-    Why: the gate decides whether the FFN receives router logits; a mismatch
-    would send a payload the FFN role does not expect. Next to the model's own
-    logits, a gate would route from the experts' input instead.
+    Why: vLLM's runner routes with the gate it holds. Without one it would
+    route from the wrong tensor; next to the model's own logits, a gate would
+    route from the experts' input instead.
     """
     config = attention_moe_vllm_config(
         compute_gate_on_attention=compute_gate_on_attention
@@ -276,34 +277,6 @@ def test_factory_rejects_gate_that_contradicts_gate_placement(
             gate=gate,
             model_computes_router_logits=model_computes_router_logits,
         )
-
-    assert config.compilation_config.static_forward_context == {}
-
-
-@pytest.mark.parametrize(
-    ("connector", "compute_gate_on_attention"),
-    [
-        ("P2pNcclAFDConnector", False),
-        ("P2pNcclAFDConnector", True),
-        (DEEPEP_M2N_CONNECTOR, False),
-    ],
-    ids=["p2p-ffn-gate", "p2p-attention-gate", "m2n-ffn-gate"],
-)
-def test_factory_rejects_model_router_logits_where_attention_does_not_route(
-    monkeypatch, connector, compute_gate_on_attention
-):
-    """A model may compute its own router logits only where Attention routes.
-
-    Why: the P2P runner sends the experts' input, or its own gate's logits,
-    never the model's logits, so the FFN role would route from the wrong
-    tensor. Gemma 4's router reads the residual, not the experts' input.
-    """
-    config = attention_moe_vllm_config(
-        connector=connector, compute_gate_on_attention=compute_gate_on_attention
-    )
-
-    with pytest.raises(ValueError, match="model_computes_router_logits requires"):
-        _build_runner(monkeypatch, config, model_computes_router_logits=True)
 
     assert config.compilation_config.static_forward_context == {}
 
@@ -341,7 +314,7 @@ def test_factory_rejects_attention_local_expert_features(
     setattr(target, field, value)
 
     with pytest.raises(RuntimeError, match=message):
-        _build_runner(monkeypatch, config)
+        _build_runner(monkeypatch, config, gate=_gate())
 
     assert config.compilation_config.static_forward_context == {}
 
@@ -351,14 +324,17 @@ def test_factory_rejects_nonfinite_routed_scaling_factor(monkeypatch, factor):
     config = attention_moe_vllm_config()
 
     with pytest.raises(ValueError, match="routed_scaling_factor must be finite"):
-        _build_runner(monkeypatch, config, routed_scaling_factor=factor)
+        _build_runner(monkeypatch, config, gate=_gate(), routed_scaling_factor=factor)
 
     assert config.compilation_config.static_forward_context == {}
 
 
 @pytest.mark.parametrize(
     ("native_arguments", "runner_scale"),
-    [({}, ROUTED_SCALING_FACTOR), ({"apply_routed_scale_to_output": False}, 1.0)],
+    [
+        ({}, ROUTED_SCALING_FACTOR),
+        ({"routed_scale_mode": RoutedScaleMode.ROUTER}, 1.0),
+    ],
     ids=["output-scale", "native-router-scale"],
 )
 def test_factory_keeps_the_native_routed_scale_order(
@@ -373,6 +349,7 @@ def test_factory_keeps_the_native_routed_scale_order(
     runner = _build_runner(
         monkeypatch,
         attention_moe_vllm_config(),
+        gate=_gate(),
         routed_scaling_factor=ROUTED_SCALING_FACTOR,
         **native_arguments,
     )
@@ -390,7 +367,7 @@ def test_factory_rejects_reserved_native_arguments(monkeypatch, argument):
     config = attention_moe_vllm_config()
 
     with pytest.raises(ValueError, match=f"reserves these arguments: {argument}"):
-        _build_runner(monkeypatch, config, **{argument: None})
+        _build_runner(monkeypatch, config, gate=_gate(), **{argument: None})
 
     assert config.compilation_config.static_forward_context == {}
 
@@ -417,9 +394,9 @@ def test_runner_without_gate_sends_hidden_states_only(
     )
     events: list[tuple] = []
     install_proxy_context(monkeypatch, events, stage_idx=STAGE_IDX)
-    runner = _build_runner(
+    runner = _build_registered_runner(
         monkeypatch,
-        attention_moe_vllm_config(),
+        remote.AFDRemoteMoERunner,
         routed_scaling_factor=ROUTED_SCALING_FACTOR,
     )
     hidden_states = _hidden_states(num_tokens)
@@ -437,39 +414,6 @@ def test_runner_without_gate_sends_hidden_states_only(
     assert torch.equal(output, hidden_states * FFN_OUTPUT_SCALE)
 
 
-def test_runner_with_gate_sends_its_router_logits(monkeypatch):
-    """With the gate on Attention, the runner applies its gate once to the
-    hidden states and sends the logits with them, ignoring its router_logits
-    argument.
-
-    Why: native DeepseekV2MoE passes the hidden states as router_logits and
-    lets the runner's gate route, as native MoERunner does; the FFN role
-    needs the real logits for its external-router experts.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events, stage_idx=STAGE_IDX)
-    gate = _gate()
-    gate_inputs: list = []
-    gate.register_forward_hook(
-        lambda _module, args, _output: gate_inputs.append(args[0])
-    )
-    config = attention_moe_vllm_config(compute_gate_on_attention=True)
-    runner = _build_runner(monkeypatch, config, gate=gate)
-    hidden_states = _hidden_states(3)
-
-    output = runner(hidden_states=hidden_states, router_logits=hidden_states)
-
-    assert len(gate_inputs) == 1
-    assert gate_inputs[0] is hidden_states
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    _, sent_states, context, send_kwargs = events[0]
-    assert sent_states is hidden_states
-    assert context.states is None
-    assert set(send_kwargs) == {"router_logits"}
-    assert torch.equal(send_kwargs["router_logits"], hidden_states @ gate.weight.t())
-    assert torch.equal(output, hidden_states * FFN_OUTPUT_SCALE)
-
-
 def test_routed_experts_send_routes_and_combine_into_a_new_tensor(monkeypatch):
     """Under DeepEP M2N, the routed experts send the routes vLLM's runner
     selected with the hidden states and return the combined output in a new
@@ -483,9 +427,7 @@ def test_routed_experts_send_routes_and_combine_into_a_new_tensor(monkeypatch):
     events: list[tuple] = []
     afd_metadata = install_proxy_context(monkeypatch, events, stage_idx=STAGE_IDX)
     afd_metadata.connector = _InPlaceCombineConnector(events)
-    config = attention_moe_vllm_config(
-        connector=DEEPEP_M2N_CONNECTOR, compute_gate_on_attention=True
-    )
+    config = attention_moe_vllm_config()
     runner = _build_runner(
         monkeypatch, config, gate=_gate(), shared_experts=_ScaledSharedExperts()
     )
@@ -541,9 +483,7 @@ def test_routed_experts_unroute_tp_padding_rows(
     afd_metadata = install_proxy_context(monkeypatch, events, stage_idx=STAGE_IDX)
     afd_metadata.tokens_lens = tokens_lens
     monkeypatch.setattr(remote, "get_tensor_model_parallel_rank", lambda: tp_rank)
-    config = attention_moe_vllm_config(
-        connector=DEEPEP_M2N_CONNECTOR, compute_gate_on_attention=True
-    )
+    config = attention_moe_vllm_config()
     config.parallel_config.tensor_parallel_size = 2
     runner = _build_runner(monkeypatch, config, gate=_gate())
     topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
@@ -610,9 +550,7 @@ def test_routed_experts_keep_shared_output_per_microbatch(monkeypatch, enable_db
     """
     events: list[tuple] = []
     install_proxy_context(monkeypatch, events, stage_idx=0)
-    config = attention_moe_vllm_config(
-        connector=DEEPEP_M2N_CONNECTOR, compute_gate_on_attention=True
-    )
+    config = attention_moe_vllm_config()
     config.parallel_config.enable_dbo = enable_dbo
     config.parallel_config.ubatch_size = 0 if enable_dbo else 2
     runner = _build_runner(
@@ -672,7 +610,7 @@ def test_runner_rejects_shared_experts_input_before_sending(monkeypatch):
     """Why: the Attention role builds no shared experts to feed."""
     events: list[tuple] = []
     install_proxy_context(monkeypatch, events)
-    runner = _build_runner(monkeypatch, attention_moe_vllm_config())
+    runner = _build_registered_runner(monkeypatch, remote.AFDRemoteMoERunner)
     hidden_states = _hidden_states(2)
 
     with pytest.raises(NotImplementedError, match="no local shared experts"):
@@ -683,24 +621,6 @@ def test_runner_rejects_shared_experts_input_before_sending(monkeypatch):
         )
 
     assert events == []
-
-
-def test_runner_sends_input_ids(monkeypatch):
-    """Why: the FFN role of a hash-routed model routes by token id."""
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    runner = _build_runner(monkeypatch, attention_moe_vllm_config())
-    hidden_states = _hidden_states(2)
-    input_ids = torch.tensor([1, 2], dtype=torch.int32)
-
-    runner(
-        hidden_states=hidden_states,
-        router_logits=hidden_states,
-        input_ids=input_ids,
-    )
-
-    assert set(events[0][3]) == {"input_ids"}
-    assert events[0][3]["input_ids"] is input_ids
 
 
 def _vllm_factory(**_kwargs):

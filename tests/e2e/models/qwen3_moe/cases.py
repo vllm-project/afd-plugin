@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import replace
 
@@ -19,12 +20,7 @@ from tests.e2e.case import (
 )
 from tests.e2e.presets import DECODE_GRAPH, EAGER
 
-SCENARIOS = (
-    "baseline-graph",
-    "afd-eager-2a1f",
-    "afd-graph-2a1f",
-    "afd-graph-dbo-2a1f",
-)
+SCENARIOS = ("baseline-graph",)
 DEEPEP_M2N_SCENARIOS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -42,7 +38,19 @@ DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-tp2-2a2f",
     "afd-deepep-m2n-faas-graph-tp2-2a2f",
 )
+# The FFN service deployments with `transport: nccl`: no afdEP-comm, SM80+
+# GPUs. At FFN EP2 each rank holds ~29 GB of BF16 experts, so they need GPUs
+# larger than an L4 (validated on H100).
+DEEPEP_M2N_NCCL_SCENARIOS = (
+    "afd-deepep-m2n-nccl-eager-2a2f",
+    "afd-deepep-m2n-nccl-graph-2a2f",
+    "afd-deepep-m2n-nccl-graph-dbo-2a2f",
+)
+NCCL_TRANSPORT_CONFIG = (("transport", "nccl"),)
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
+# The block-FP8 checkpoint on the modular kernel vLLM's `auto` picks: DeepGEMM
+# on SM90, TRT-LLM on SM100.
+DEEPEP_M2N_FP8_AUTO_SCENARIOS = ("afd-deepep-m2n-faas-fp8-graph-2a2f",)
 # DeepEP M2N with the FFN service on vLLM's Humming experts
 # (`--moe-backend humming`) and the FP8 payload. Humming runs only quantized
 # experts, so these cases load the block-FP8 checkpoint (Qwen3-30B-A3B-FP8),
@@ -59,7 +67,11 @@ HUMMING_INPUT_QUANT_CONFIG = (
 # Marlin takes BF16 activations).
 DEEPEP_M2N_MARLIN_SCENARIOS = ("afd-deepep-m2n-faas-marlin-graph-2a2f",)
 # Cases that load Qwen3-30B-A3B-FP8.
-DEEPEP_M2N_FP8_SCENARIOS = DEEPEP_M2N_HUMMING_SCENARIOS + DEEPEP_M2N_MARLIN_SCENARIOS
+DEEPEP_M2N_FP8_SCENARIOS = (
+    DEEPEP_M2N_FP8_AUTO_SCENARIOS
+    + DEEPEP_M2N_HUMMING_SCENARIOS
+    + DEEPEP_M2N_MARLIN_SCENARIOS
+)
 MULTI_POD_IDS = (
     "afd-deepep-m2n-eager-2a2f",
     "afd-deepep-m2n-graph-2a2f",
@@ -110,9 +122,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         raise ValueError("Qwen3 MoE CUDA E2E requires the gpu backend")
     profiles = {
         "baseline-graph": (True, True, False, 4, 1, 0, 1),
-        "afd-eager-2a1f": (False, False, False, 2, 1, 1, 1),
-        "afd-graph-2a1f": (False, True, False, 2, 1, 1, 1),
-        "afd-graph-dbo-2a1f": (False, True, True, 2, 1, 1, 1),
         "afd-deepep-m2n-eager-2a2f": (False, False, False, 2, 1, 2, 1),
         "afd-deepep-m2n-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
@@ -123,33 +132,36 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-eager-tp2-2a2f": (False, False, False, 1, 2, 2, 1),
         "afd-deepep-m2n-faas-graph-tp2-2a2f": (False, True, False, 1, 2, 2, 1),
+        "afd-deepep-m2n-faas-fp8-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-humming-graph-2a2f": (False, True, False, 2, 1, 2, 1),
         "afd-deepep-m2n-faas-marlin-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-eager-2a2f": (False, False, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-2a2f": (False, True, False, 2, 1, 2, 1),
+        "afd-deepep-m2n-nccl-graph-dbo-2a2f": (False, True, True, 2, 1, 2, 1),
     }
     baseline, graph, dbo, a_dp, a_tp, f_dp, f_tp = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     humming = case_id in DEEPEP_M2N_HUMMING_SCENARIOS
     marlin = case_id in DEEPEP_M2N_MARLIN_SCENARIOS
+    nccl = case_id in DEEPEP_M2N_NCCL_SCENARIOS
     ffn_service = (
         case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
         or case_id in DEEPEP_M2N_FP8_SCENARIOS
+        or nccl
     )
-    deepep = case_id in DEEPEP_M2N_SCENARIOS or ffn_service
     deployment = execution.deployment(
         backend="gpu",
         attention=(a_dp, a_tp),
         ffn=None if baseline else (f_dp, f_tp),
-        connector=None
-        if baseline
-        else "DeepEPM2NAFDConnector"
-        if deepep
-        else "P2pNcclAFDConnector",
-        compute_gate_on_attention=deepep,
+        connector=None if baseline else "DeepEPM2NAFDConnector",
+        compute_gate_on_attention=not baseline,
         dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
         capture_size=CAPTURE_SIZE,
     )
     if ffn_service:
         deployment = replace(deployment, ffn_service=FfnService(FFN_SERVICE_BACKEND))
+    if nccl:
+        deployment = replace(deployment, connector_extra_config=NCCL_TRANSPORT_CONFIG)
     if humming:
         assert deployment.ffn is not None
         deployment = replace(
@@ -167,6 +179,20 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         deployment = replace(
             deployment,
             ffn=replace(deployment.ffn, vllm_args=("--moe-backend=marlin",)),
+        )
+    # The switch picks the transport of the other DeepEP M2N cases; the NCCL
+    # cases always run `transport: nccl`.
+    if (
+        not baseline
+        and not nccl
+        and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT"))
+    ):
+        deployment = replace(
+            deployment,
+            connector_extra_config=(
+                *deployment.connector_extra_config,
+                ("transport", transport),
+            ),
         )
     return Case(
         id=case_id,
@@ -210,6 +236,7 @@ if __name__ == "__main__":
                 *DEEPEP_M2N_SCENARIOS,
                 *DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
                 *DEEPEP_M2N_FP8_SCENARIOS,
+                *DEEPEP_M2N_NCCL_SCENARIOS,
             ),
         )
     )

@@ -1,6 +1,6 @@
 # Installation
 
-Requires Python **3.11-3.13** and [uv](https://docs.astral.sh/uv/).
+Requires Python **3.11-3.14** and [uv](https://docs.astral.sh/uv/).
 
 ## Source setup
 
@@ -22,87 +22,107 @@ command:
 uv sync --group dev --extra vllm
 ```
 
-The optional GPU extra pins `vllm==0.34.0`.
+The optional GPU extra pins `vllm==0.36.0`.
 
-`DeepEPM2NAFDConnector` also needs the `afdep` extra (afdEP-comm).
-Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds; see
-[Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation) in
-the connector guide.
+`DeepEPM2NAFDConnector` with its default transport (`afdep`, SM90+) also
+needs the `afdep` extra (afdEP-comm):
 
 ```bash
 uv sync --group dev --extra vllm --extra afdep
 ```
 
+With `transport: nccl` (SM80+), the `vllm` extra above is enough. It uses
+vLLM's NCCL and needs no afdEP-comm.
+
+The experimental `transport: nixl_afd` (SM90+) uses NIXL's `dev/nixl_afd`
+branch in place of afdEP-comm. Follow the
+[NIXL AFD installation steps](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#nixl-afd-transport-experimental)
+to build the tested commit.
+
+Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds with every
+transport. See [Installation](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)
+in the connector guide.
+
 ## Ascend NPU installation
 
-Use the pinned source pair and tested stack below. Install a compatible driver
-and firmware, then confirm device visibility with `npu-smi info`.
+Use the two source revisions together. The image contains development builds,
+so check the commits in its build metadata as well as the Python versions.
+The [950DT results](support.md#ascend-950dt-results) cover a single four-card host.
 
-| Component | Version |
+| Component | Recorded build |
 | --- | --- |
-| Python | Package range `3.11–3.13`; tested `3.12.13` |
-| vLLM | `0.34.0`, commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` |
-| vLLM-Ascend | commit [`7dcdb690`](https://github.com/vllm-project/vllm-ascend/commit/7dcdb690caf879a17ab07382880d5773f5202e20) |
-| Tested CANN / torch / torch-npu | `9.3.0` / `2.10.0+cpu` / `2.10.0.post7` |
-| Tested Triton Ascend / CAM | `3.6.0.post2` / `1.3.0` |
-
-See the [support reference](support.md#validation-limits) for hardware coverage
-and known shutdown limitations.
+| Python | `3.12.13` on Linux arm64 (package range `3.11–3.14`) |
+| vLLM | `v0.36.0` at [`770a0d5eab903ce8c34f7fd24334cb190dabae94`](https://github.com/vllm-project/vllm/commit/770a0d5eab903ce8c34f7fd24334cb190dabae94), distribution `0.36.0+empty` |
+| vLLM-Ascend | A5 build at [`86f638ed289d480cac305f2a94b1fdbfbe74f3b5`](https://github.com/vllm-project/vllm-ascend/commit/86f638ed289d480cac305f2a94b1fdbfbe74f3b5), distribution `0.30.0.post2.dev1120+g86f638ed2` |
+| CANN / driver | `9.3.0.P036` / `25.6.rc3` |
+| PyTorch / torch-npu | `2.13.0+cpu` / `2.13.0.post1+dev20261216` |
+| Triton Ascend | `3.6.0+dev20261215` |
+| AFD operators | Bundled A2E/E2A and three async Mega operators for Ascend 950 |
 
 ### Environment
 
-The recorded A3 environment uses the official Ubuntu 22.04 arm64 nightly
-from [vLLM-Ascend build 45558867839](https://github.com/vllm-project/vllm-ascend/actions/runs/45558867839).
-Pull the pinned manifest before installing AFD from the repository root.
+The `quay.io/ascend/vllm-ascend:nightly-main-a5` tag moves. Pin the image
+index below. The tested Linux arm64 manifest was
+`sha256:e8f36bb70d4655a27fab4dd5415425bcd59684299e9365f2c0c95f3de41d99e7`.
 
 ```text
-quay.io/ascend/vllm-ascend@sha256:daa1bc6a1d780b49678ba49fa7f296cdad3d8a16a1994784c02c4754a2d4d562
+quay.io/ascend/vllm-ascend@sha256:07333f01b2a82df4c1a6e566aea11132ce9879b29715da0dd9413d690de0732e
 ```
+
+Use a compatible host driver and firmware. Check `npu-smi info` and activate
+the CANN environment before building. On the validation host, rootless Docker
+could load the image but could not open the assigned devices. Tests used the
+exported image filesystem with relocated paths, the host driver and an
+isolated Python environment. In-container device access was not verified.
+The E2E environment also used CMake `3.31.10` and `lm-eval 0.4.12`.
 
 ### Install AFD
 
-From the AFD repository root:
+From the repository root in the prepared A5 environment, run
 
 ```bash
 AFD_BUILD_ASCEND_OPS=1 \
-SOC_VERSION=ascend910_9391 \
+SOC_VERSION=ascend950dt_9582 \
 python -m pip install -v --no-build-isolation --no-deps -e .
+python -m pip check
 ```
 
-`--no-deps` preserves the matched runtime; `--no-build-isolation` uses its
-CANN/torch-npu toolchain. `AFD_BUILD_ASCEND_OPS=1` forces the native build;
-`0` skips it. When unset, setup detects the Ascend environment. Both
-`SOC_VERSION=910c` and specific A3 SoC names such as `ascend910_9391` select
-the Ascend 910C/A3 build. See the
-[native build guide](../csrc/npu/README.md) for build controls and artifacts.
+The image toolchain's `ascend950dt_9582` setting targets the `ascend950`
+family. The device reported `Ascend950DT_9574`. Build both roles from the
+same AFD revision and rebuild the extension and vendor package whenever
+the device protocol changes. The 950 loader registers the bundled vendor
+and selects `libafd_cust_opapi.so` automatically. An A3 path override can
+load the wrong library.
 
-On the Ubuntu A3 image, expose the installed AFD vendor before launching a
-CAMP2P service so CANN can register the A2E/E2A tiling functions on startup.
-From the repository root used for the editable install, run the following
-with the CANN environment already activated.
-
-```bash
-afd_vendor="$PWD/afd_plugin/_cann_ops_custom/vendors/afd-plugin"
-export ASCEND_CUSTOM_OPP_PATH="$afd_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export LD_LIBRARY_PATH="$afd_vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export AFD_CUST_OPAPI_LIB_PATH="$afd_vendor/op_api/lib/libcust_opapi.so"
-```
+`--no-deps` preserves the matched runtime. `--no-build-isolation` uses its
+CANN and torch-npu toolchain. `AFD_BUILD_ASCEND_OPS=1` forces the native build,
+`0` skips it, and the default detects the Ascend environment. For A3/910C
+use the separate [native build guide](../csrc/npu/README.md) and a matching
+A3 environment. Earlier A3 results retain their original stack.
 
 ### Verify
 
 ```bash
 python - <<'PY'
+import os
+from pathlib import Path
+
 import torch
 import torch_npu
 import vllm_ascend
 
 from afd_plugin.compat.npu import ensure_afd_ascend_ops_loaded
+from afd_plugin.compat.npu.ops import ensure_mega_ops_available
 
 assert torch.npu.is_available(), "torch-npu cannot see an Ascend device"
 ensure_afd_ascend_ops_loaded()
-print("AFD_OPS_OK")
+ensure_mega_ops_available()
+assert Path(os.environ["AFD_CUST_OPAPI_LIB_PATH"]).name == "libafd_cust_opapi.so"
+print("AFD_OPS_OK", torch.npu.device_count(), torch.npu.get_device_name(0))
 PY
 ```
 
-After `AFD_OPS_OK`, choose a [deployment recipe](../recipe/README.md).
-Use the [NPU test guide](../tests/npu/README.md) to validate the runtime.
+This verifies both 950 operator families. Continue with the
+[four-card E2E commands](../tests/e2e/README.md#four-card-ascend-950dt)
+or choose a [deployment recipe](../recipe/README.md). The
+[NPU test guide](../tests/npu/README.md) covers separate operator checks.

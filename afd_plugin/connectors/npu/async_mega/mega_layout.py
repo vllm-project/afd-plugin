@@ -4,6 +4,8 @@
 
 from dataclasses import dataclass
 
+CONTROL_SLOT_BYTES = 64
+
 
 def align(value: int, multiple: int) -> int:
     return (value + multiple - 1) // multiple * multiple
@@ -89,6 +91,17 @@ class SplitLayout:
         return prefix + (
             ("inputs", align(self.capacity * record_bytes, 512)),
             ("results", align(self.capacity * self.top_k * result_bytes, 512)),
+        )
+
+    @property
+    def ffn_stop_offset(self) -> int:
+        """Byte offset of the first unused peer slot in an FFN control area."""
+        if self.is_attention:
+            raise ValueError("Only a Mega FFN window has a stop word")
+        # Only Attention sources write remote signals into this FFN window.
+        # At least one slot remains even at the 768-rank limit.
+        return (
+            dict(self.sections)["exception"] + self.attention_ranks * CONTROL_SLOT_BYTES
         )
 
     @property
