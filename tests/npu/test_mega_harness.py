@@ -246,6 +246,7 @@ class MegaReportTests(unittest.TestCase):
     def _sample_result(
         *,
         status: str = "passed",
+        marker: str | None = "marker-1",
         measurement_mode: str = "unprofiled",
         include_warmup: bool = True,
     ) -> dict:
@@ -275,6 +276,7 @@ class MegaReportTests(unittest.TestCase):
         rounds.extend([make_round("timed", 6.0), make_round("timed", 7.0)])
         return {
             "status": status,
+            "reservation": marker,
             "measurement_mode": measurement_mode,
             "accuracy_reference": "mxfp8_bf16_contract",
             "config": {
@@ -288,7 +290,9 @@ class MegaReportTests(unittest.TestCase):
             "rounds": rounds,
         }
 
-    def _run_report(self, result_data: dict) -> tuple[int, str]:
+    def _run_report(
+        self, result_data: dict, reservation: dict | None = None
+    ) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             result_path = base / "result.json"
@@ -300,6 +304,10 @@ class MegaReportTests(unittest.TestCase):
                 "--output",
                 str(out_path),
             ]
+            if reservation is not None:
+                evidence = base / "reservation.json"
+                evidence.write_text(json.dumps(reservation))
+                argv.extend(["--reservation", str(evidence)])
             with (
                 patch.object(sys, "argv", argv),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -308,7 +316,9 @@ class MegaReportTests(unittest.TestCase):
             return code, out_path.read_text()
 
     def test_report_excludes_preflight_and_warmup_and_accepts_valid_run(self) -> None:
-        code, markdown = self._run_report(self._sample_result())
+        code, markdown = self._run_report(
+            self._sample_result(), {"status": "passed", "marker": "marker-1"}
+        )
         self.assertEqual(code, 0)
         self.assertIn("**yes**", markdown)
         self.assertIn("Included rounds: 2, exclusively `phase=timed`.", markdown)
@@ -317,14 +327,27 @@ class MegaReportTests(unittest.TestCase):
             "| all | max host-to-completion | 2 | 6.500 | 6.500 | 7.000 |", markdown
         )
 
-    def test_report_rejects_failed_or_profiled_runs(self) -> None:
+    def test_report_without_reservation_is_diagnostic(self) -> None:
+        for marker in (None, "marker-1"):
+            with self.subTest(marker=marker):
+                code, markdown = self._run_report(self._sample_result(marker=marker))
+                self.assertEqual(code, 0)
+                self.assertIn("**diagnostic**", markdown)
+                self.assertIn("**no**", markdown)
+
+    def test_report_rejects_invalid_unmatched_or_profiled_runs(self) -> None:
+        guard = {"status": "passed", "marker": "marker-1"}
         cases = (
-            ("failed_run", self._sample_result(status="failed")),
-            ("profiled_run", self._sample_result(measurement_mode="diagnostic_trace")),
+            (self._sample_result(), dict(guard, status="invalid")),
+            (self._sample_result(), dict(guard, marker="marker-2")),
+            (self._sample_result(marker=None), guard),
+            (self._sample_result(marker=""), dict(guard, marker="")),
+            (self._sample_result(status="failed"), guard),
+            (self._sample_result(measurement_mode="diagnostic_trace"), guard),
         )
-        for label, result_data in cases:
-            with self.subTest(case=label):
-                code, markdown = self._run_report(result_data)
+        for result, evidence in cases:
+            with self.subTest(status=result["status"], evidence=evidence):
+                code, markdown = self._run_report(result, evidence)
                 self.assertEqual(code, 1)
                 self.assertIn("**no**", markdown)
 

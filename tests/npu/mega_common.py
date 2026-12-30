@@ -550,6 +550,7 @@ def run(performance: bool) -> int:
             else (
                 "device events include peer waits; host maxima include enqueue overhead"
             ),
+            "reservation": os.environ.get("AFD_MEGA_RESERVED_RUN"),
             "measurement_mode": "diagnostic_trace" if args.trace else "unprofiled",
         }
         timed = [r for r in rounds if r["phase"] == "timed"]

@@ -62,6 +62,13 @@ python -m tests.npu.mega_report results/dg-perf/result.json \
   --output results/dg-perf/summary.md
 ```
 
+Direct runs produce **diagnostic** timing reports. To qualify a run, launch
+the benchmark under `tests.npu.mega_device_guard` and pass its completed
+`--reservation path/to/reservation.json` to `tests.npu.mega_report`.
+The report requires an unprofiled, successful run and successful guard
+evidence with the same nonempty marker. This also applies to schema 2
+results saved before this change.
+
 The CPU reference includes the unweighted shared FP8 expert and applies
 route weights before the second MXFP8 quantization. Performance preflight
 checks up to 32 rows per A by default. Reported event times include peer
