@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-# Description: Validate Mega SoC selection and native operator registration keys.
+# Description: Validate SoC selection for the AsyncMega extension.
 # Create: 2026-11-27
 # Note: Host-only validation; device accuracy and execution require A5 tests.
 # History: 2026-11-30 align the operator test notice with the MIT implementation.

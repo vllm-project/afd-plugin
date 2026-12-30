@@ -3,11 +3,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Check source headers against the repository's license notices.
 # Create: 2026-08-26
-# Note: Explicitly licensed AFD tests have a separate MIT header.
+# Note: AsyncMega bindings and direct tests use Huawei MIT headers.
 # History: 2026-08-26 create
 """Require SPDX license headers on source files.
 
-The copyright line uses the AFD plugin project name. Shell scripts (``.sh``)
+The default copyright line names the AFD project. Shell scripts (``.sh``)
 and ``.pyi`` stubs use the same ``#`` header style as ``.py``.
 """
 
@@ -52,10 +52,9 @@ HUAWEI_MIT_TESTS = frozenset(
 HUAWEI_MIT_HEADER = (
     "# SPDX-License-Identifier: MIT\n"
     "# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.\n"
-    f"# {COPYRIGHT_TEXT}\n"
 )
-DG_DIRECTORY = REPO_ROOT / "afd_plugin/connectors/npu/async_mega/ops"
-DG_MIT_HEADER = f"# SPDX-License-Identifier: MIT\n# {COPYRIGHT_TEXT}\n"
+ASYNC_MEGA_OPS = REPO_ROOT / "afd_plugin/connectors/npu/async_mega/ops"
+MIT_FIELDS = ("Description", "Create", "Note", "History")
 FILE_STYLES = {
     ".py": HeaderStyle("#", preserve_shebang=True),
     ".pyi": HeaderStyle("#"),
@@ -162,6 +161,17 @@ def add_header(file_path, status):
             file.writelines(lines)
 
 
+def has_huawei_mit_header(path: Path) -> bool:
+    with path.open(encoding="utf-8") as source:
+        if source.readline() + source.readline() != HUAWEI_MIT_HEADER:
+            return False
+        for field in MIT_FIELDS:
+            name, _, value = source.readline().partition(": ")
+            if name != f"# {field}" or not value.strip():
+                return False
+    return True
+
+
 def main():
     """Main function"""
     files_missing_both = []
@@ -173,18 +183,13 @@ def main():
         if Path(file_path).suffix not in FILE_STYLES:
             continue
         path = Path(file_path)
-        # The DeepGEMM Python bindings retain the upstream MIT license.
-        if path.resolve().is_relative_to(DG_DIRECTORY):
-            text = path.read_text(encoding="utf-8")
-            if not text.startswith(DG_MIT_HEADER):
-                print(f"{file_path} requires the following header:")
-                print(DG_MIT_HEADER, end="")
-                invalid_mit_header = True
-            continue
-        if path.resolve() in HUAWEI_MIT_TESTS:
-            if not path.read_text(encoding="utf-8").startswith(HUAWEI_MIT_HEADER):
+        resolved = path.resolve()
+        if resolved in HUAWEI_MIT_TESTS or resolved.is_relative_to(ASYNC_MEGA_OPS):
+            if not has_huawei_mit_header(path):
                 print(f"{file_path} requires the following header:")
                 print(HUAWEI_MIT_HEADER, end="")
+                for field in MIT_FIELDS:
+                    print(f"# {field}: ...")
                 invalid_mit_header = True
             continue
         status = check_spdx_header_status(file_path)

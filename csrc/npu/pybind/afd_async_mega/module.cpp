@@ -1,4 +1,14 @@
 // DeepGEMM-Ascend fd5d22d, see LICENSE.
+
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * Description: Register the AsyncMega operators, runtime controls and JIT bindings.
+ * Create: 2026-12-22
+ * Note: Adapted from DeepGEMM-Ascend. See SOURCE_NOTES.md for the upstream MIT notice.
+ * History: 2026-12-30 document AsyncMega source attribution.
+ */
+
 // ### PATCH START: standalone MegaMoE extension and compile-only entry
 #include <hccl/hccl.h>
 #include <pybind11/pybind11.h>

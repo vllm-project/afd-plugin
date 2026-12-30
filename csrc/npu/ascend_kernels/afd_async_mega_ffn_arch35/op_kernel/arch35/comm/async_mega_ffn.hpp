@@ -1,3 +1,12 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * Description: Claim ready slots from one layer and record per-source routing counts.
+ * Create: 2026-12-22
+ * Note: Adapted from DeepGEMM-Ascend. See mega_utils/LICENSE for the upstream MIT notice.
+ * History: 2026-12-30 document AsyncMega source attribution.
+ */
+
 #pragma once
 
 #include <deep_gemm/comm/progress.hpp>

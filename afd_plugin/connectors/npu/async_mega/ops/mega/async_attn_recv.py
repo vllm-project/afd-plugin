@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# Description: Consume a matching ticket and release the Attention slot after reduction.
+# Create: 2026-12-22
+# Note: Adapted from DeepGEMM-Ascend. See SOURCE_NOTES.md for the upstream MIT notice.
+# History: 2026-12-30 document AsyncMega source attribution.
 
 """Compute the shared expert and combine a matching routed reply."""
 

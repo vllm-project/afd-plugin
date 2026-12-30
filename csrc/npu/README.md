@@ -103,6 +103,8 @@ The shared primitives come from [DeepGEMM-Ascend fd5d22d](https://github.com/dee
 and its DeepJIT submodule `18fe520b0473fc45d32d2f0e86923da707de19ab`.
 The wheel includes their [DeepGEMM](ascend_kernels/mega_utils/LICENSE)
 and [DeepJIT](ascend_kernels/third_party/deep_jit/LICENSE) MIT licenses.
+See [AsyncMega source attribution](ascend_kernels/SOURCE_NOTES.md) for the
+original files, local adaptations and operator test notices.
 
 ## Pull Mega MC2 dependency
 

@@ -1,3 +1,12 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * Description: Format unique identifiers with the fmt library bundled with Torch.
+ * Create: 2026-12-22
+ * Note: Adapted from DeepJIT. See third_party/deep_jit/LICENSE for the upstream MIT notice.
+ * History: 2026-12-30 document AsyncMega source attribution.
+ */
+
 #pragma once
 
 #include <chrono>

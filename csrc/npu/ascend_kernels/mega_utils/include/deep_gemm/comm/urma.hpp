@@ -1,5 +1,15 @@
 // DeepGEMM-Ascend fd5d22d, deep_gemm/include/deep_gemm/comm/urma.hpp.
 // Copyright (c) 2026 DeepSeek. SPDX-License-Identifier: MIT. See LICENSE.
+
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * Description: Check URMA completion errors before releasing Combine output slots.
+ * Create: 2026-12-24
+ * Note: Adapted from DeepGEMM-Ascend. See mega_utils/LICENSE for the upstream MIT notice.
+ * History: 2026-12-30 document AsyncMega source attribution.
+ */
+
 #pragma once
 
 #include <deep_gemm/ascend.hpp>

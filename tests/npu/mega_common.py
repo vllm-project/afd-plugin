@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Execute the bundled A5 Mega operator chain without a model service.
 # Create: 2026-12-01
 # Note: Launch standalone precision and timing directly with torchrun.

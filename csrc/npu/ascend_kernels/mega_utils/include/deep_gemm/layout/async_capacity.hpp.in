@@ -1,3 +1,12 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * Description: Generate the slot capacity shared by the host extension and device JIT.
+ * Create: 2026-12-29
+ * Note: MIT covers this AsyncMega code. See the repository LICENSE.
+ * History: 2026-12-30 document AsyncMega source attribution.
+ */
+
 #pragma once
 #include <cstdint>
 

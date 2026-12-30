@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Measure per-operator and complete-chain Mega latency on A5.
 # Create: 2026-12-01
 # Note: Precision preflight must pass before warmup and timed samples.

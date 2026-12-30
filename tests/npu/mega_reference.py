@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Generate reproducible Mega inputs and independent numerical references.
 # Create: 2026-12-01
 # Note: Reference arithmetic does not call Mega kernels or weight conversion helpers.
