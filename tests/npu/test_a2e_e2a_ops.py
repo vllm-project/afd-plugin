@@ -378,10 +378,10 @@ def test_a2e_mxfp8_meta_rejects_invalid_inputs() -> None:
             )
 
     invalid_topologies = (
-        (2, 1, 0, 3),   # Attention rank count below FFN rank count
-        (2, 3, 0, 3),   # Attention count not a multiple of FFN count
+        (2, 1, 0, 3),  # Attention rank count below FFN rank count
+        (2, 3, 0, 3),  # Attention count not a multiple of FFN count
         (2, 14, 0, 3),  # Attention/FFN ratio above 6
-        (33, 33, 0, 3), # Total rank count above 64
+        (33, 33, 0, 3),  # Total rank count above 64
     )
     for expert_ranks, attention_ranks, rank, aiv_num in invalid_topologies:
         try:
@@ -531,6 +531,14 @@ def _get_default_hccl_group_name(rank: int) -> str:
     return backend.get_hccl_comm_name(rank)
 
 
+def _get_new_hccl_group_name(rank: int, world_size: int):
+    import torch.distributed as dist
+
+    group = dist.new_group(backend="hccl", ranks=list(range(world_size)))
+    backend = group._get_backend(torch.device("npu"))
+    return group, backend.get_hccl_comm_name(rank)
+
+
 def test_a2e_e2a_runtime_roundtrip() -> None:
     if os.environ.get("AFD_RUN_ASCEND_OP_RUNTIME") != "1":
         _skip("set AFD_RUN_ASCEND_OP_RUNTIME=1 to run the two-rank NPU kernel test")
@@ -639,9 +647,17 @@ def test_a2e_mxfp8_runtime_transport() -> None:
         raise AssertionError("MXFP8 transport requires exactly two torchrun ranks")
     rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", str(rank))))
+    device_name = torch.npu.get_device_name()
+    if "950" not in device_name:
+        _skip(
+            "MXFP8 runtime transport requires an Ascend 950 (A5) build/device; "
+            f"got {device_name}"
+        )
     if not dist.is_initialized():
         dist.init_process_group(backend="hccl")
-    group_ep = _get_default_hccl_group_name(rank)
+    # Do not reuse the BF16 roundtrip's group: A2E magic counters are indexed
+    # by blockNum, and this probe uses four AIVs after the BF16 test used one.
+    _group, group_ep = _get_new_hccl_group_name(rank, dist.get_world_size())
     batch_size, hidden_size, topk = 4, 65, 2
     scale_width = (hidden_size + 31) // 32
     # Construct storage bytes directly: this test performs no quantization.

@@ -615,7 +615,9 @@ def test_mxfp8_construction_accepts_a_supported_topology(
     "attention,ffn,gate,match",
     [
         pytest.param(3, 2, True, "integer multiple", id="3a2f-not-multiple"),
-        pytest.param(14, 2, True, "at most 6 Attention ranks per FFN rank", id="ratio-7"),
+        pytest.param(
+            14, 2, True, "at most 6 Attention ranks per FFN rank", id="ratio-7"
+        ),
         pytest.param(40, 40, True, "supports at most 64 total", id="too-many-ranks"),
         pytest.param(4, 4, False, "compute_gate_on_attention=true", id="ffn-gate"),
     ],
@@ -805,8 +807,10 @@ def _init_pair(
     topk=2,
     gate=None,
     gates=None,
+    attention_size=1,
+    ffn_size=1,
 ):
-    """Drive the real startup handshake for a 1A1F pair and record every event."""
+    """Drive the startup handshake for an A/F pair and record every event."""
     import types as _types
 
     events = []
@@ -842,7 +846,7 @@ def _init_pair(
         target.copy_(torch.as_tensor(source, dtype=torch.int32).reshape_as(target))
         # Only the peers come from the preset: this rank's slot carries what it
         # actually published, so a wrong verdict cannot be masked by the preset.
-        local_slot = 0 if role == "ffn" else 1
+        local_slot = 0 if role == "ffn" else ffn_size
         target[local_slot].copy_(local)
 
     class _FakeTorch:
@@ -899,8 +903,8 @@ def _init_pair(
             AFDConfig(
                 connector="CAMP2pAFDConnector",
                 role=role,
-                num_attention_ranks=1,
-                num_ffn_ranks=1,
+                num_attention_ranks=attention_size,
+                num_ffn_ranks=ffn_size,
                 compute_gate_on_attention=gate,
             ),
             0,
@@ -1040,8 +1044,8 @@ def test_startup_handshake_stops_where_the_pair_is_refused(
         assert published[0] == [4, 0, 1], "the FFN must publish no batch bound"
 
 
-def test_startup_handshake_asks_the_selector_about_attentions_bound(monkeypatch, on_a5):
-    """FFN's own limit is irrelevant: the selector sees what Attention can send."""
+def test_startup_handshake_asks_for_the_ffn_aggregate_bound(monkeypatch, on_a5):
+    """The selector sees the FFN aggregate bound, not the FFN's own limit."""
     asked = []
 
     def selector(max_rows, vllm_config, **kwargs):
@@ -1061,6 +1065,76 @@ def test_startup_handshake_asks_the_selector_about_attentions_bound(monkeypatch,
     assert error is None
     assert asked == [1024]
     assert published[0] == [4, 0, 1]
+
+
+@pytest.mark.parametrize("role", ["ffn", "attention"])
+def test_startup_handshake_uses_the_padded_ffn_aggregate(monkeypatch, on_a5, role):
+    """16A8F: two 512-row senders cross a 512-row selector threshold at startup."""
+    asked = []
+
+    def selector(max_rows, vllm_config, **kwargs):
+        asked.append(max_rows)
+        return "ALLTOALL" if max_rows >= 1024 else "MC2"
+
+    # 16 Attention ranks + 8 FFN ranks, each sender bound to 512 rows:
+    # every FFN rank receives ratio=2 padded chunks, i.e. 1024 aggregate rows.
+    gathered_modes = [[4, 0]] * 8 + [[4, 512]] * 16
+    verdicts = [0] * 8 + [1] * 16
+    seen, published, error, _ = _init_pair(
+        monkeypatch,
+        role=role,
+        mode=4,
+        bound=512,
+        gathered_modes=gathered_modes,
+        verdicts=verdicts,
+        selector=selector,
+        attention_size=16,
+        ffn_size=8,
+        topk=6,
+    )
+
+    assert seen == ["afd", "mode_gather", "verdict_gather"]
+    assert error is not None
+    if role == "ffn":
+        assert asked == [1024]
+        assert "chose another path" in str(error)
+    else:
+        assert asked == []
+        assert "refused by the FFN role" in str(error)
+
+
+@pytest.mark.parametrize(
+    "role,expected_asked",
+    [("ffn", [8192]), ("attention", [])],
+)
+def test_padded_ffn_aggregate_does_not_inflate_the_per_sender_ub_bound(
+    monkeypatch, on_a5, role, expected_asked
+):
+    """16A8F/topk=6: 4096 sender rows fit routing UB; 8192 aggregate rows pass."""
+    asked = []
+
+    def selector(max_rows, vllm_config, **kwargs):
+        asked.append(max_rows)
+        return "MC2"
+
+    gathered_modes = [[4, 0]] * 8 + [[4, 4096]] * 16
+    verdicts = [1] * 24
+    seen, published, error, _ = _init_pair(
+        monkeypatch,
+        role=role,
+        mode=4,
+        bound=4096,
+        gathered_modes=gathered_modes,
+        verdicts=verdicts,
+        selector=selector,
+        attention_size=16,
+        ffn_size=8,
+        topk=6,
+    )
+
+    assert seen[:3] == ["afd", "mode_gather", "verdict_gather"]
+    assert error is None
+    assert asked == expected_asked
 
 
 def test_startup_handshake_reports_a_selector_failure_to_both_roles(monkeypatch, on_a5):

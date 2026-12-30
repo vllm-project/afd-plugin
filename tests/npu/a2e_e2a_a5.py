@@ -253,8 +253,10 @@ def run_once(local_rank_id, ep_world_size):
 
     quant_mode = int(os.environ.get("AFD_TEST_QUANT_MODE", "0"))
     if quant_mode == 4:
-        assert expert_rank_size > 0 and attention_rank_size >= expert_rank_size and (
-            attention_rank_size % expert_rank_size == 0
+        assert (
+            expert_rank_size > 0
+            and attention_rank_size >= expert_rank_size
+            and (attention_rank_size % expert_rank_size == 0)
         ), "MXFP8 requires Attention rank count to be a positive multiple of FFN ranks"
         assert attention_rank_size <= expert_rank_size * 6, (
             "MXFP8 supports at most 6 Attention ranks per FFN rank"
@@ -286,8 +288,7 @@ def run_once(local_rank_id, ep_world_size):
         def routing_ids(sender_rank):
             """Distinguishable legal ids for every sender row and slot."""
             return [
-                ((sender_rank * batch_size + row) * topk + slot)
-                % logical_expert_count
+                ((sender_rank * batch_size + row) * topk + slot) % logical_expert_count
                 for row in range(batch_size)
                 for slot in range(topk)
             ]
@@ -319,18 +320,16 @@ def run_once(local_rank_id, ep_world_size):
             ]
         )
         expected_ids_rows = [
-            value
-            for sender_rank in sender_ranks
-            for value in routing_ids(sender_rank)
+            value for sender_rank in sender_ranks for value in routing_ids(sender_rank)
         ]
         expected_weight_rows = [
             value
             for sender_rank in sender_ranks
             for value in routing_scales(sender_rank)
         ]
-        expected_ids = torch.tensor(
-            expected_ids_rows, dtype=torch.int32
-        ).reshape(batch_size * len(sender_ranks), topk)
+        expected_ids = torch.tensor(expected_ids_rows, dtype=torch.int32).reshape(
+            batch_size * len(sender_ranks), topk
+        )
         expected_weights = torch.tensor(
             expected_weight_rows, dtype=torch.float32
         ).reshape(batch_size * len(sender_ranks), topk)
@@ -341,6 +340,7 @@ def run_once(local_rank_id, ep_world_size):
             sender_scales = torch.tensor(
                 routing_scales(rank), dtype=torch.float32, device="npu"
             ).reshape(batch_size, topk)
+        atten_batch_size_out = None
         for fp8_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             if is_attention_side:
                 x_tensor = expected_x.to("npu").view(fp8_dtype)
@@ -384,6 +384,7 @@ def run_once(local_rank_id, ep_world_size):
                     assert output[1].dtype == torch.int32
                     assert output[2].dtype == torch.float32
                     assert output[5].dtype == torch.float8_e8m0fnu
+                    atten_batch_size_out = output[3]
                     if not is_attention_side:
                         assert torch.equal(
                             output[0].view(torch.uint8).cpu(), expected_x
@@ -408,8 +409,65 @@ def run_once(local_rank_id, ep_world_size):
                         assert tuple(output[0].shape) == (1, 1)
                         assert tuple(output[5].shape) == (1, 1)
                     dist.barrier()
+
+        # E2A BF16 return: FFN sends one chunk per paired Attention rank. Row
+        # columns carry the destination rank and row index so swaps are visible.
+        def return_chunk(attention_rank):
+            chunk = torch.zeros((batch_size, hidden_size), dtype=torch.bfloat16)
+            for row in range(batch_size):
+                chunk[row, 0] = float(attention_rank)
+                chunk[row, 1] = float(row)
+            return chunk
+
+        if is_attention_side:
+            expected_return = return_chunk(rank)
+            e2a_output = torch.ops.afd_ascend.e2a(
+                torch.empty(
+                    (batch_size, hidden_size), dtype=torch.bfloat16, device="npu"
+                ),
+                atten_batch_size_out,
+                batch_size,
+                hidden_size,
+                topk,
+                expert_rank_size,
+                attention_rank_size,
+                rank,
+                ep_hcomm_info,
+                aiv_num,
+            )
+        else:
+            return_rows = torch.cat(
+                [
+                    return_chunk(rank + (index + 1) * expert_rank_size)
+                    for index in range(rank_ratio)
+                ]
+            ).to("npu")
+            e2a_output = torch.ops.afd_ascend.e2a(
+                return_rows,
+                atten_batch_size_out,
+                a2e_batch_size,
+                hidden_size,
+                topk,
+                expert_rank_size,
+                attention_rank_size,
+                rank,
+                ep_hcomm_info,
+                aiv_num,
+            )
+        torch.npu.synchronize()
+        assert e2a_output.dtype == torch.bfloat16
+        if is_attention_side:
+            assert tuple(e2a_output.shape) == (batch_size, hidden_size)
+            assert torch.equal(e2a_output.cpu(), expected_return), (
+                f"Rank {rank} dev{physical_dev}: E2A BF16 return mismatch "
+                f"(ratio={rank_ratio})"
+            )
+        else:
+            assert tuple(e2a_output.shape) == (1, 1)
+        dist.barrier()
         print(
             f"Rank {rank} (dev{physical_dev}): MXFP8 A2E bytes/routing match "
+            f"and E2A BF16 return match "
             f"(E4M3/E5M2, gate=0/1, ratio={rank_ratio}, x_scale=None covered on FFN)"
         )
         dist.destroy_process_group()

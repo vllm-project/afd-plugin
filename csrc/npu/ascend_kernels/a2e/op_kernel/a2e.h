@@ -96,10 +96,12 @@ public:
                 epWinContextA5_->rankId == rank);
             const uint32_t transferBatch = rank < expertRankSize
                 ? static_cast<uint32_t>(recvBatchSize) : static_cast<uint32_t>(batchSize);
-            auto layout = Moe::GetA2EPacketLayout(transferBatch, hiddenSize, topk, sizeof(T),
-                Moe::A2E_QUANT_MODE_MXFP8);
-            uint64_t requiredBytes = IPC_DATA_OFFSET + (rankSize - 1) * OPT_RANK_OFFSET + layout.endOffset;
-            ascendc_assert(epWinContextA5_->winSize >= requiredBytes);
+            const uint64_t forwardBytes = Moe::A2EMxfp8WindowBytes(
+                transferBatch, hiddenSize, topk, rankSize, IPC_DATA_OFFSET, OPT_RANK_OFFSET);
+            const uint64_t returnBytes = Moe::A2EReturnWindowBytes(
+                transferBatch, hiddenSize, rankSize, IPC_DATA_OFFSET, OPT_RANK_OFFSET);
+            ascendc_assert(epWinContextA5_->winSize >= forwardBytes);
+            ascendc_assert(epWinContextA5_->winSize >= returnBytes);
             ascendc_assert(rankSize * OPT_RANK_OFFSET +
                 (WAIT_FLAG_OFFSET_4 + 1) * attnToMoeRatio * 32 < IPC_DATA_OFFSET - blockNum * 32);
             ascendc_assert(expertRankSize == 1 ||

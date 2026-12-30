@@ -80,7 +80,8 @@ def require_supported(
         )
     if attn_size <= 0 or ffn_size <= 0:
         raise RuntimeError(
-            f"quant_mode=4 requires positive rank counts; got A={attn_size}, F={ffn_size}",
+            "quant_mode=4 requires positive rank counts; "
+            f"got A={attn_size}, F={ffn_size}",
         )
     if attn_size < ffn_size or attn_size % ffn_size != 0:
         raise RuntimeError(
