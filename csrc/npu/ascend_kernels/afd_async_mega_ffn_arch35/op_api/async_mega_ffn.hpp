@@ -26,7 +26,7 @@ static void step(split::Endpoint& ep, uint64_t serial, const std::optional<torch
         DJ_HOST_ASSERT(profile->device() == ep.handle.buffer.device() && profile->scalar_type() == torch::kInt64);
         DJ_HOST_ASSERT(profile->is_contiguous() && profile->numel() == split::kProfileWords);
     }
-    launch_async_mega_ffn(ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
+    launch_async_mega_ffn(ep.shape, ep.width, ep.address(), ep.pointers.data_ptr<int64_t>(), ep.layers.size(),
                           serial, ep.clamp, receipt ? receipt->data_ptr<int32_t>() : nullptr,
                           ep.merge_limit, ep.interleaved, ep.channels, ep.p1_channels, ep.handle.registration->dispatch_routes,
                           ep.handle.registration->combine_routes, ep.mesh_aivs, ep.p1_aivs, ep.p1_readers, ep.mesh_writers,

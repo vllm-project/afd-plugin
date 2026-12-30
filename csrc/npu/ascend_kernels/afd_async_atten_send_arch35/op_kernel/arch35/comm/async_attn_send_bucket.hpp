@@ -21,16 +21,15 @@ namespace deep_gemm::mega_moe::async_attn_send::bucket {
 using namespace split;
 
 constexpr uint32_t kThreads = layout::kNumDispatchThreads;
-constexpr uint32_t kWarp = 32;
+constexpr uint32_t kWarp = kBucketWarp;
 constexpr uint32_t kExpertsPerCore = kExperts / kNumAIVs;
 // Keep all TopK positions for a token on the same core, even for uneven tails.
-constexpr uint32_t kStripeTokens = (kCapacity + kNumAIVs - 1) / kNumAIVs;
-constexpr uint32_t kStripe = kStripeTokens * kTopK;
+constexpr uint32_t kStripe = kGeometry.bucket_stripe();
 constexpr uint32_t kGrid = kNumAIVs * kExperts;
-constexpr uint32_t kOrdinalBits = 20;
-constexpr uint32_t kOrdinalMask = (1u << kOrdinalBits) - 1;
+constexpr uint32_t kOrdinalBits = kBucketOrdinalBits;
+constexpr uint32_t kOrdinalMask = kBucketOrdinalMask;
 constexpr uint32_t kMasked = ~0u;
-static_assert(kNumAIVs == 2 * kWarp && kExperts == 384 && kThreads == 512);
+static_assert(kNumAIVs == 2 * kWarp && kExperts <= kThreads && kThreads == 512);
 static_assert(kOwners == 4 && kExpertsPerCore * kNumAIVs == kExperts);
 static_assert(kRoutes <= kOrdinalMask && kExperts < (1u << (32 - kOrdinalBits)));
 constexpr uint32_t kScratchWords = 2 * kGrid;
@@ -46,6 +45,7 @@ constexpr uint32_t kDestination = kLocalIndex + kStripe;
 constexpr uint32_t kPosition = kDestination + kStripe;
 constexpr uint32_t kWeight = kPosition + kStripe;
 constexpr uint32_t kWorkWords = kWeight + kStripe;
+static_assert(kWorkWords == kGeometry.bucket_words());
 static_assert(kWorkWords * sizeof(uint32_t) <= UBSizeBytes);
 
 __simt_callee__ __aicore__ inline uint32_t inclusive(uint32_t x, uint32_t lane) {
@@ -108,7 +108,7 @@ inline void histogram(GM buffer, __gm__ uint32_t* scratch, __ubuf__ uint32_t* wo
     asc_threadfence();
 }
 
-// Each core scans six experts across all input stripes. Transpose in UB so
+// Each core scans kExpertsPerCore experts across all input stripes. Transpose in UB so
 // the two warps for an expert see consecutive stripe counts.
 __simt_vf__ __aicore__ __launch_bounds__(kThreads)
 inline void prefix(__gm__ uint32_t* scratch, __ubuf__ uint32_t* work, uint32_t core,

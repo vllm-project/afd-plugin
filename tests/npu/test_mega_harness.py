@@ -76,6 +76,27 @@ class MegaCliAndPlanningTests(unittest.TestCase):
                 self.assertEqual(payload["iterations"], expected_iters)
                 self.assertTrue(payload["dry_run"])
 
+    def test_flash_geometry_and_full_layer_table(self) -> None:
+        argv = [
+            "mega_precision",
+            "--hidden",
+            "4096",
+            "--intermediate",
+            "2048",
+            "--experts",
+            "256",
+            "--top-k",
+            "6",
+            "--layers",
+            "43",
+        ]
+        with patch.object(sys, "argv", argv):
+            args = mega_common.arguments(performance=False)
+        self.assertEqual(
+            (args.hidden, args.intermediate, args.experts, args.top_k, args.layers),
+            (4096, 2048, 256, 6, 43),
+        )
+
     def test_arguments_rejects_invalid_geometry_and_budgets(self) -> None:
         invalid_cases = (
             ["--attention-ranks", "3", "--tp", "2"],
@@ -87,6 +108,8 @@ class MegaCliAndPlanningTests(unittest.TestCase):
             ["--tokens", "64", "--capacity", "32"],
             ["--tp", "1", "--empty-member"],
             ["--hidden", "1000"],
+            ["--experts", "260"],
+            ["--top-k", "0"],
             ["--intermediate", "300"],
             ["--experts", "10", "--ffn-ranks", "4"],
             ["--relative-l2", "0"],

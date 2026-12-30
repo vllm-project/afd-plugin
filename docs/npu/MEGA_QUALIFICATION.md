@@ -5,12 +5,46 @@
 Use the [A5 build](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 on eight available devices. Launch from the repository root with a fresh
 output directory for each command. The caller manages device availability.
-These checks use H5120/I2304/E384/K6 and need no model service.
+These checks default to H5120/I2304/E384/K6 and need no model service.
 All cases use four A ranks followed by four F ranks. `--tp` sets the
 number of A ranks per DP (1, 2 or 4).
 
 Check the [link requirements and operator settings](../configuration.md#ascend-950-megamoe-operator-settings)
 on every rank. Each result records the selected operator options and compiled slot capacity.
+
+### Runtime dimensions
+
+Use the same installed wheel for both Flash shapes. The following runs exercise
+the 256-expert layout across the bucket threshold and a second 384-expert
+specialization in the same JIT cache. Use the same geometry flags for
+`tests.npu.mega_performance`. The small layer bank keeps this check short.
+
+```bash
+for spec in "4096 2048 256" "5120 2304 384"; do
+  read -r hidden intermediate experts <<< "$spec"
+  torchrun --standalone --nproc-per-node=8 -m tests.npu.mega_precision \
+    --hidden "$hidden" --intermediate "$intermediate" --experts "$experts" \
+    --top-k 6 --layers 2 --tp 1 --tokens 5121 --capacity 8192 --uneven \
+    --check-routing --iterations 1 --output "results/routing-$experts"
+done
+```
+
+For a build with `AFD_MAX_MBT=131072`, check the Send bucket limit before JIT
+compilation. Each slot holds 65536 rows. With top-k 16 the layout requires
+1048576 routes per slot and 264448 UB bytes per AIV, exceeding both limits.
+
+```bash
+AFD_DG_SEND_BUCKET=1 python - <<'PY'
+from afd_plugin.connectors.npu.async_mega import ops
+
+try:
+    ops.precompile_async(arch=3510, shape=ops.MegaShape(3072, 2048, 256, 16))
+except ValueError as exc:
+    assert "1048576 routes per slot and 264448 UB bytes per AIV" in str(exc)
+else:
+    raise AssertionError("Oversized Send bucket accepted")
+PY
+```
 
 ### Precision and merge membership
 

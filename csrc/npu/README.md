@@ -80,12 +80,19 @@ the following from outside the source checkout after installing the wheel.
 ```python
 from afd_plugin.connectors.npu.async_mega import ops
 
-for cp in (1, 2, 4):
-    ops.precompile_async(arch=3510, attn_ranks_per_dp=cp)
+for shape in (ops.MegaShape(4096, 2048, 256, 6), ops.MegaShape(5120, 2304, 384, 6)):
+    for cp in (1, 2, 4):
+        ops.precompile_async(arch=3510, shape=shape, attn_ranks_per_dp=cp)
 ```
 
-The 4A4F operators use two slots per Attention rank, 384 routed FP4
-experts and one shared FP8 expert. `async_attn_send` publishes the routing
+Pass the same `shape` to `ops.AsyncMegaBuffer(group, shape=shape)` on all
+eight ranks. The dimensions are hidden size, intermediate size, routed expert
+count and TopK. Omitting the shape selects 5120/2304/384/6. The host derives
+the window offsets and the JIT specializes all three kernels from that shape.
+Bind one shared FP8 expert per layer on A and a contiguous quarter of the
+routed FP4 experts on F. The bound table determines the layer count.
+
+The 4A4F operators use two slots per Attention rank. `async_attn_send` publishes the routing
 metadata. `async_mega_ffn` pulls the inputs and writes each routed result to
 its source slot. `async_attn_recv` computes the shared expert and reduces
 the returned rows. The [operator settings](../../docs/configuration.md#ascend-950-megamoe-operator-settings)

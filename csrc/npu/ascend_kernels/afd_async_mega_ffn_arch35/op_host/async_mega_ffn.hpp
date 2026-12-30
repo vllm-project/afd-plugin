@@ -14,11 +14,12 @@
 
 namespace deep_gemm {
 
-static std::string async_mega_ffn_source(uint32_t width, bool dispatch, bool combine, bool profile,
+static std::string async_mega_ffn_source(const mega_moe::split::Geometry& shape, uint32_t width, bool dispatch, bool combine, bool profile,
                                           bool mesh_urma, bool mesh_write, bool early_reduce) {
     DJ_HOST_ASSERT(!mesh_write || combine);
     DJ_HOST_ASSERT(!mesh_urma || dispatch);
     return fmt::format(R"(
+#define AFD_DG_GEOMETRY {}, {}, {}, {}
 #define AFD_DG_EARLY_REDUCE {}
 #define AFD_DG_URMA_DISPATCH {}
 #define AFD_DG_URMA_COMBINE {}
@@ -30,10 +31,11 @@ static std::string async_mega_ffn_source(uint32_t width, bool dispatch, bool com
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_mega_ffn::async_mega_ffn_impl<{}>);
 }}
-)", early_reduce ? 1 : 0, dispatch ? 1 : 0, combine ? 1 : 0, mesh_urma ? 1 : 0, mesh_write ? 1 : 0, profile ? 1 : 0, width);
+)", shape.hidden, shape.intermediate, shape.experts, shape.topk,
+    early_reduce ? 1 : 0, dispatch ? 1 : 0, combine ? 1 : 0, mesh_urma ? 1 : 0, mesh_write ? 1 : 0, profile ? 1 : 0, width);
 }
 
-static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers,
+static void launch_async_mega_ffn(const mega_moe::split::Geometry& shape, uint32_t width, mega_moe::layout::SymBuffer sym, int64_t* table, uint32_t layers,
                                   uint64_t step, float clamp, int32_t* receipt, uint32_t merge_limit,
                                   uint32_t interleaved, void* channels, void* p1_channels, void* routes,
                                   void* write_routes, uint32_t mesh_aivs, uint32_t p1_aivs,
@@ -45,7 +47,7 @@ static void launch_async_mega_ffn(uint32_t width, mega_moe::layout::SymBuffer sy
     DJ_HOST_ASSERT((!p1_readers || dispatch) && (!(mesh_writers || p1_aivs) || combine));
     DJ_HOST_ASSERT(mesh_aivs + p1_readers <= kNumAICores && mesh_writers + p1_aivs <= kNumAICores);
     DJ_HOST_ASSERT(!mesh_aivs || routes);
-    const auto code = async_mega_ffn_source(width, dispatch, combine, profile != nullptr,
+    const auto code = async_mega_ffn_source(shape, width, dispatch, combine, profile != nullptr,
                                             dispatch && mesh_aivs > 0, mesh_writers > 0, early_reduce);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_mega_ffn", code);

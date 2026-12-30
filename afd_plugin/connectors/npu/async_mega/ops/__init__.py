@@ -27,7 +27,9 @@ from .mega import transform_weights_for_mega_moe
 from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
 from .mega.async_mega import (
+    DEFAULT_SHAPE,
     AsyncMegaBuffer,
+    MegaShape,
     Ticket,
     profile_enabled,
     selected_transport,
@@ -49,6 +51,7 @@ __all__ = [
     "set_num_sms",
     "precompile_async",
     "AsyncMegaBuffer",
+    "MegaShape",
     "Ticket",
     "async_attn_send",
     "async_mega_ffn",
@@ -59,6 +62,7 @@ __all__ = [
 def precompile_async(
     *,
     arch: int,
+    shape: MegaShape = DEFAULT_SHAPE,
     attn_ranks_per_dp: int = 1,
     combine_transport: str | None = None,
     dispatch_transport: str | None = None,
@@ -81,5 +85,6 @@ def precompile_async(
             options.bucket,
             bool(options.combine_mesh),
             options.early_reduce,
+            _C._AsyncLayout(*shape),
         ).items()
     }

@@ -11,14 +11,28 @@
 
 #include "buffer.hpp"
 #include <deep_gemm/layout/async_mega.hpp>
+#include <fmt/format.h>
 
 namespace deep_gemm::mega_moe::split {
 
 using Pair = std::tuple<torch::Tensor, torch::Tensor>;
 using Layer = std::tuple<Pair, Pair>;
 
+static void validate_send_bucket(const Geometry& shape) {
+    const auto routes = uint64_t{kCapacity} * shape.topk;
+    const auto bytes = shape.bucket_words() * sizeof(uint32_t);
+    if (routes > kBucketOrdinalMask || bytes > UBSizeBytes)
+        throw py::value_error(fmt::format(
+            "AFD_DG_SEND_BUCKET=1 supports at most {} routes per slot and {} UB bytes per AIV. "
+            "The compiled layout needs {} routes per slot and {} UB bytes per AIV. "
+            "Reduce AFD_MAX_MBT or set AFD_DG_SEND_BUCKET=0.",
+            kBucketOrdinalMask, UBSizeBytes, routes, bytes));
+}
+
 struct Endpoint {
     const uint32_t rank, width;
+    const Geometry shape;
+    const layout::Workspace attention;
     PeerLinks links;
     SymmBuffer handle;
     // Own the tensors behind every pointer until the endpoint has drained.
@@ -77,6 +91,8 @@ struct Endpoint {
 
     void set_send_bucket(bool enabled) {
         DJ_HOST_ASSERT(layers.empty());
+        if (enabled)
+            validate_send_bucket(shape);
         send_bucket = enabled;
     }
 
@@ -85,8 +101,9 @@ struct Endpoint {
         merge_limit = limit;
     }
 
-    Endpoint(const PeerLinks& plan, float clamp, uint32_t width, uint32_t mesh_readers, bool paired_mte):
-        rank(plan.rank), width(width), links(plan), handle(plan, kBytes, paired_mte ? kAttention : 0),
+    Endpoint(const PeerLinks& plan, float clamp, uint32_t width, uint32_t mesh_readers, bool paired_mte, Geometry geometry):
+        rank(plan.rank), width(width), shape(geometry), attention(shape.attention()),
+        links(plan), handle(plan, shape.bytes(), paired_mte ? kAttention : 0),
         clamp(static_cast<float>(c10::BFloat16(clamp))), mesh_aivs(mesh_readers) {
         DJ_HOST_ASSERT(mesh_readers <= kNumAICores);
         if (paired_mte)
@@ -109,16 +126,16 @@ struct Endpoint {
             DJ_HOST_ASSERT(std::get<0>(*pair).device() == handle.buffer.device());
             DJ_HOST_ASSERT(std::get<1>(*pair).device() == handle.buffer.device());
         }
-        const uint32_t experts = rank < kAttention ? 0 : kLocal;
-        const auto l1 = check_weights(first, 2 * kIntermediate / layout::BLOCK_N, kHidden, experts);
-        const auto l2 = check_weights(second, kHidden / layout::BLOCK_N, kIntermediate, experts);
+        const uint32_t experts = rank < kAttention ? 0 : shape.local();
+        const auto l1 = check_weights(first, 2 * shape.intermediate / layout::BLOCK_N, shape.hidden, experts);
+        const auto l2 = check_weights(second, shape.hidden / layout::BLOCK_N, shape.intermediate, experts);
         if (rank < kAttention)
             return {{}, {}, l1, l2};
         return {l1, l2, {}, {}};
     }
 
     void bind(const std::vector<Layer>& packed) {
-        DJ_HOST_ASSERT(layers.empty() && !packed.empty() && packed.size() <= kLayers);
+        DJ_HOST_ASSERT(layers.empty() && !packed.empty() && packed.size() <= kMaxLayers);
         std::vector<int64_t> addresses;
         for (const auto& layer : packed) {
             const auto w = weights(layer);
@@ -137,12 +154,12 @@ struct Endpoint {
     auto inputs(uint32_t slot) const {
         DJ_HOST_ASSERT(rank < kAttention && slot < kSlots);
         const auto& buf = handle.buffer;
-        const auto offset = slot_offset(slot);
+        const auto offset = kStart + slot * attention.num_aligned_bytes;
         return std::make_tuple(
-            slice_buffer(buf, offset + kA.input.acts.data.offset, {kCapacity, kHidden}, torch::kFloat8_e4m3fn),
-            slice_buffer(buf, offset + kA.input.acts.sf.offset, {kCapacity, kA.config.num_input_sf_pairs}, torch::kInt16),
-            slice_buffer(buf, offset + kA.input.topk_idx.offset, {kCapacity, kTopK}, torch::kInt64),
-            slice_buffer(buf, offset + kA.input.topk_weights.offset, {kCapacity, kTopK}, torch::kFloat32));
+            slice_buffer(buf, offset + attention.input.acts.data.offset, {kCapacity, shape.hidden}, torch::kFloat8_e4m3fn),
+            slice_buffer(buf, offset + attention.input.acts.sf.offset, {kCapacity, attention.config.num_input_sf_pairs}, torch::kInt16),
+            slice_buffer(buf, offset + attention.input.topk_idx.offset, {kCapacity, shape.topk}, torch::kInt64),
+            slice_buffer(buf, offset + attention.input.topk_weights.offset, {kCapacity, shape.topk}, torch::kFloat32));
     }
 
     void check_ticket(uint32_t slot, uint64_t tag) const {

@@ -124,9 +124,14 @@ def arguments(performance: bool) -> argparse.Namespace:
         )
         and not (args.check_idle and args.check_merge)
         and 0 < args.tokens <= args.capacity
-        and 1 <= args.layers <= 40
-        and (args.hidden, args.intermediate, args.experts, args.top_k)
-        == (5120, 2304, 384, 6)
+        and args.layers >= 1
+        and args.hidden > 0
+        and args.hidden % 512 == 0
+        and args.intermediate >= 512
+        and args.intermediate % 256 == 0
+        and 0 < args.experts <= 512
+        and args.experts % 64 == 0
+        and 0 < args.top_k <= 32
         and args.iterations > 0
         and args.warmup >= 0
         and args.reference_tokens > 0
@@ -378,8 +383,14 @@ def direct_control(
             "AFD_DG_EARLY_REDUCE": "0",
         },
     ):
-        control = ops.AsyncMegaBuffer(group, clamp=args.clamp)
-        ops.precompile_async(arch=3510)
+        control = ops.AsyncMegaBuffer(
+            group,
+            shape=ops.MegaShape(
+                args.hidden, args.intermediate, args.experts, args.top_k
+            ),
+            clamp=args.clamp,
+        )
+        ops.precompile_async(arch=3510, shape=control.shape)
     control.bind_weights(bank)
     attention = control.rank < args.attention_ranks
     if attention:
@@ -409,11 +420,18 @@ def run(performance: bool) -> int:
     import torch_npu
 
     from afd_plugin.connectors.npu.async_mega import ops
-    from afd_plugin.connectors.npu.async_mega.ops.mega.async_mega import RECEIPT_WORDS
+    from afd_plugin.connectors.npu.async_mega.ops.mega.async_mega import (
+        CAPACITY,
+        MAX_LAYERS,
+        RECEIPT_WORDS,
+    )
 
     limit = ops._C._async_merge_capacity if args.check_merge else 1
     os.environ.setdefault("AFD_DG_MERGE_LIMIT", str(limit))
-    if args.capacity > ops._C._async_dims[3]:
+    shape = ops.MegaShape(args.hidden, args.intermediate, args.experts, args.top_k)
+    if args.layers > MAX_LAYERS:
+        raise ValueError("Requested layer count exceeds the ticket encoding")
+    if args.capacity > CAPACITY:
         raise ValueError("Requested capacity exceeds the built A-slot row limit")
     config.update(merge_limit=limit, transport=ops.selected_transport(None))
 
@@ -445,7 +463,7 @@ def run(performance: bool) -> int:
         dist.barrier()
     if args.check_reinit:
         store = dist.PrefixStore("reinit", dist.distributed_c10d._get_default_store())
-        first = ops.AsyncMegaBuffer(group, union_store=store, clamp=0.0)
+        first = ops.AsyncMegaBuffer(group, shape=shape, union_store=store, clamp=0.0)
         bank = weight_bank(args, rank)
         first.bind_weights(bank)
         first.finish()
@@ -455,7 +473,11 @@ def run(performance: bool) -> int:
             # Make rank zero publish the new settings before the last rank joins.
             store.wait(["dg/2/config/0"], timeout)
     buffer = ops.AsyncMegaBuffer(
-        group, attn_ranks_per_dp=args.tp, clamp=args.clamp, union_store=store
+        group,
+        shape=shape,
+        attn_ranks_per_dp=args.tp,
+        clamp=args.clamp,
+        union_store=store,
     )
     if args.check_routing and not (
         buffer.options.bucket
@@ -465,11 +487,11 @@ def run(performance: bool) -> int:
         raise ValueError("--check-routing requires URMA, bucketing and early reduction")
     if buffer.merge_limit != limit:
         raise ValueError(f"This measurement requires AFD_DG_MERGE_LIMIT={limit}")
-    ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
+    ops.precompile_async(arch=3510, shape=shape, attn_ranks_per_dp=args.tp)
     buffer.bind_weights(bank if bank is not None else weight_bank(args, rank))
     config["source_order"] = buffer.source_order
     config["operator_options"] = asdict(buffer.options)
-    config["compiled_rows_per_slot"] = ops._C._async_dims[3]
+    config["compiled_rows_per_slot"] = CAPACITY
     torch.npu.synchronize()
     rounds: list[dict] = []
     passed = True

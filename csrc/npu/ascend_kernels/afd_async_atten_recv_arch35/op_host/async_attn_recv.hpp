@@ -14,19 +14,21 @@
 
 namespace deep_gemm {
 
-static std::string async_attn_recv_source(uint32_t width, bool early_reduce) {
+static std::string async_attn_recv_source(const mega_moe::split::Geometry& shape, uint32_t width, bool early_reduce) {
     return fmt::format(R"(
+#define AFD_DG_GEOMETRY {}, {}, {}, {}
 #define AFD_DG_EARLY_REDUCE {}
 #include <deep_gemm/async_attn_recv.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_recv::async_attn_recv_impl<{}>);
 }}
-)", early_reduce ? 1 : 0, width);
+)", shape.hidden, shape.intermediate, shape.experts, shape.topk,
+    early_reduce ? 1 : 0, width);
 }
 
-static void launch_async_attn_recv(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output, bool early_reduce) {
-    const auto code = async_attn_recv_source(width, early_reduce);
+static void launch_async_attn_recv(const mega_moe::split::Geometry& shape, uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, mega_moe::layout::Weights weights, float clamp, void* output, bool early_reduce) {
+    const auto code = async_attn_recv_source(shape, width, early_reduce);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_recv", code);
         return;

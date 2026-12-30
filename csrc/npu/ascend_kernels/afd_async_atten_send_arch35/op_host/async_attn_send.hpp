@@ -14,19 +14,21 @@
 
 namespace deep_gemm {
 
-static std::string async_attn_send_source(uint32_t width, bool bucket) {
+static std::string async_attn_send_source(const mega_moe::split::Geometry& shape, uint32_t width, bool bucket) {
     return fmt::format(R"(
+#define AFD_DG_GEOMETRY {}, {}, {}, {}
 #define AFD_DG_SEND_BUCKET {}
 #include <deep_gemm/async_attn_send.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::async_attn_send::async_attn_send_impl<{}>);
 }}
-)", bucket ? 1 : 0, width);
+)", shape.hidden, shape.intermediate, shape.experts, shape.topk,
+    bucket ? 1 : 0, width);
 }
 
-static void launch_async_attn_send(uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, bool bucket) {
-    const auto code = async_attn_send_source(width, bucket);
+static void launch_async_attn_send(const mega_moe::split::Geometry& shape, uint32_t width, mega_moe::layout::SymBuffer sym, uint32_t slot, uint64_t tag, bool bucket) {
+    const auto code = async_attn_send_source(shape, width, bucket);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("async_attn_send", code);
         return;

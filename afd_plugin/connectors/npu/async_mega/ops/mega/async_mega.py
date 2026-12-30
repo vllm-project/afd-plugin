@@ -26,18 +26,19 @@ from .options import (
     switched_eids,
 )
 
-(
-    ATTENTION,
-    OWNERS,
-    SLOTS,
-    CAPACITY,
-    LAYERS,
-    HIDDEN,
-    TOPK,
-    LOCAL,
-    NBYTES,
-    RECEIPT_WORDS,
-) = _C._async_dims
+ATTENTION, OWNERS, SLOTS, CAPACITY, MAX_LAYERS, RECEIPT_WORDS = _C._async_dims
+
+
+class MegaShape(NamedTuple):
+    """Per-buffer dimensions. Defaults preserve the original standalone API."""
+
+    hidden: int = 5120
+    intermediate: int = 2304
+    experts: int = 384
+    top_k: int = 6
+
+
+DEFAULT_SHAPE = MegaShape()
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
@@ -107,7 +108,7 @@ class Slot:
 class AsyncMegaBuffer:
     """Construct collectively, bind packed weights once and drain together.
 
-    Ranks 0..3 serve attention. Ranks 4..7 own consecutive groups of 96 experts.
+    Ranks 0..3 serve attention. Ranks 4..7 own equal contiguous expert ranges.
     A slot has a single host producer. FFN submissions use one stream per F.
     """
 
@@ -115,6 +116,7 @@ class AsyncMegaBuffer:
         self,
         group: dist.ProcessGroup,
         *,
+        shape: MegaShape = DEFAULT_SHAPE,
         attn_ranks_per_dp: int = 1,
         clamp: float = DEFAULT_CLAMP,
         union_store: dist.Store | None = None,
@@ -151,7 +153,6 @@ class AsyncMegaBuffer:
             self.merge_limit,
             _clamp_code(clamp),
             *_C._async_dims,
-            *_C._async_workspace_bytes,
             _C._async_send_bucket_min_tokens,
             {"0": 1, "1": 2}.get(profile, 0),
             width if type(width) is int and width in (1, 2, 4) else 0,
@@ -159,10 +160,24 @@ class AsyncMegaBuffer:
             if source_order in SOURCE_ORDERS
             else 0,
         ]
+        # Check dimensions and derived workspace sizes before the first
+        # registration. Equal rounded window sizes can hide different layouts.
+        try:
+            if not isinstance(shape, MegaShape) or any(
+                type(n) is not int for n in shape
+            ):
+                raise TypeError("Expected integer MegaShape dimensions")
+            layout = _C._AsyncLayout(*shape)
+            config.extend((*shape, *layout.sizes))
+        except (TypeError, ValueError, OverflowError):
+            layout = None
+            config.extend([0] * (len(MegaShape._fields) + 5))
         # Always participate, even if one rank has a bad split or rootinfo.
         # Encode faults with the same vector length as a successful setup.
         try:
             options = OperatorOptions.resolve(dispatch_transport, transport)
+            if layout is not None and options.bucket:
+                layout.validate_send_bucket()
             p2_eids, p1_eids = switched_eids(options, group.size())
             route_config = options.agreement(p2_eids, p1_eids)
             problem = ""
@@ -180,12 +195,15 @@ class AsyncMegaBuffer:
         self._agree(
             "config",
             config,
-            "clamp, compiled layout, AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
+            "clamp, model dimensions, compiled layout, AFD_DG_FFN_PROFILE, "
+            "attn_ranks_per_dp (1/2/4), "
             f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
             f"AsyncMega transports, planes and kernel settings{problem}, "
             f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity})",
         )
         assert options is not None  # Invalid options fail collective agreement above.
+        assert layout is not None
+        self.shape = shape
         self.options = options
         backend = group._get_backend(torch.device("npu"))
         if union_store is None:
@@ -221,6 +239,7 @@ class AsyncMegaBuffer:
                 width,
                 options.dispatch_mesh or 0,
                 options.paired_mte,
+                layout,
             )
         self.endpoint.set_send_bucket(options.bucket)
         self.endpoint.set_early_reduce(options.early_reduce)
@@ -310,9 +329,10 @@ class AsyncMegaBuffer:
         if self.closed or self.layers:
             raise ValueError("Bind once on an open buffer")
         count = len(layers)
-        self._agree("layers", [count if 1 <= count <= LAYERS else 0], "layer count")
-        self.endpoint.bind(list(layers))
-        torch.npu.synchronize()
+        self._agree("layers", [count if 1 <= count <= MAX_LAYERS else 0], "layer count")
+        with setup_phase("weights", self._agree):
+            self.endpoint.bind(list(layers))
+            torch.npu.synchronize()
         self.layers = count
 
     def check_active(self) -> None:

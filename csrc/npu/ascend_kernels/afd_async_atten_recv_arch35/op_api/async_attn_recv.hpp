@@ -18,9 +18,9 @@ static void recv(split::Endpoint& ep, uint32_t slot, uint64_t tag, const torch::
     ep.check_ticket(slot, tag);
     DJ_HOST_ASSERT(y.device() == ep.handle.buffer.device() && y.is_contiguous());
     DJ_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 && y.dim() == 2);
-    DJ_HOST_ASSERT(y.size(0) == split::rows(tag) && y.size(1) == split::kHidden);
+    DJ_HOST_ASSERT(y.size(0) == split::rows(tag) && y.size(1) == ep.shape.hidden);
     const auto weights = ep.weights(ep.layers[split::layer(tag)]);
-    launch_async_attn_recv(ep.width, ep.address(), slot, tag, weights, ep.clamp, y.data_ptr(), ep.early_reduce);
+    launch_async_attn_recv(ep.shape, ep.width, ep.address(), slot, tag, weights, ep.clamp, y.data_ptr(), ep.early_reduce);
 }
 
 } // namespace deep_gemm::mega_moe::async_attn_recv
