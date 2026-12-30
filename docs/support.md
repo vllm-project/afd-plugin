@@ -72,3 +72,16 @@ for exact stack pins):
 - GPU/NPU rank topology and connector resource rules are owned by
   [connector contracts](design/module/connector_contracts.md). No canonical
   CUDA container image is recorded.
+
+## CAM V2 on Ascend 950
+
+For compact layouts the [V2 operators](../csrc/npu/README.md#cam-v2-vector-core-selection)
+can launch with 32 AIVs. Host tests check core selection and reject wider
+layouts when fewer than 64 AIVs are available.
+
+On 2026-12-30 an experimental Layer 0 build based on `8768c075` used these
+kernels on eight Ascend950DT_9574 devices with 56 AIVs each. It also used
+separate per-peer queue and service changes. BF16 transport matched 32
+reference outputs. With vLLM 0.34.0 and vLLM-Ascend `7dcdb690`, the
+2PA + 2DA + 4F persistent MegaFFN run completed 25 requests and drained all
+four FFN ranks. Layer 1 and model output accuracy remain unverified.

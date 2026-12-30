@@ -148,8 +148,7 @@ static ge::graphStatus TilingForAfdNativeDispatchSend(gert::TilingContext* conte
         !IsVectorWithCapacity(context->GetInputShape(kControl), sizeof(deep_ep::afd::AfdDispatchControl)) ||
         !IsStorageMatrix(context->GetOutputShape(kMetadataSendBuffer), rows, DispatchMetadataBytes(fp8, config.model)) ||
         !IsStorageMatrix(context->GetOutputShape(kDstBufferSlotIdx), rows, config.model.topK) ||
-        !IsStorageMatrix(context->GetOutputShape(kDstGsgeIdx), rows, config.model.topK) ||
-        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv() < kVecCores) {
+        !IsStorageMatrix(context->GetOutputShape(kDstGsgeIdx), rows, config.model.topK)) {
         return ge::GRAPH_FAILED;
     }
     auto* tiling = context->GetTilingData<AfdNativeDispatchSendTilingData>();
@@ -169,7 +168,10 @@ static ge::graphStatus TilingForAfdNativeDispatchSend(gert::TilingContext* conte
     tiling->modelLayer = config.modelLayer;
     tiling->paCommRoundTokens = config.paCommRoundTokens;
     workspace[0] = 0;
-    context->SetBlockDim(kVecCores);
+    const int cores = AfdNativeCapacity::TransportCores(config.ranks,
+        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv());
+    if (!cores) return ge::GRAPH_FAILED;
+    context->SetBlockDim(cores);
     const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
     if (!wire) return ge::GRAPH_FAILED;
     context->SetTilingKey(2 * wire - 1 + static_cast<uint32_t>(fp8));

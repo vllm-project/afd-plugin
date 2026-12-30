@@ -4,7 +4,9 @@ This directory contains deployment and benchmark recipes for AFD connectors.
 Both GPU and Ascend target vLLM 0.34.0. See the
 [installation guide](../docs/installation.md) for the runtime pins and the
 [Ascend upgrade record](https://github.com/vllm-project/afd-plugin/pull/651)
-for A3 validation.
+for A3 validation. For Ascend 950 CAM V2, check the
+[layout limits](../csrc/npu/README.md#cam-v2-vector-core-selection)
+and [hardware evidence](../docs/support.md#cam-v2-on-ascend-950).
 
 ## Directory layout
 
