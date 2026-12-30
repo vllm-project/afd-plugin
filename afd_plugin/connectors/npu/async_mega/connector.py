@@ -196,35 +196,13 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
 
         self.ops = ops
 
+        stores: list[dist.Store] = []
+        attention = self.afd_config.role == "attention"
+
         def initialize_startup(store: dist.Store) -> None:
             self._shutdown_store = dist.PrefixStore("shutdown", store)
-            self.layer_slots = agree_layer_selection(
-                store,
-                self.attn_size,
-                self.ffn_size,
-                self.world_rank,
-                self.layer_ids,
-                timeout=STARTUP_TIMEOUT,
-                preparation_error=preparation_error,
-            )
-            store.set_timeout(STARTUP_TIMEOUT)
-            stores.append(store)
-
-        stores: list[dist.Store] = []
-        group = init_afd_process_group(
-            backend="hccl",
-            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
-            world_size=self.attn_size + self.ffn_size,
-            rank=self.world_rank,
-            group_name="afd_mega",
-            timeout=STARTUP_TIMEOUT,
-            store_callback=initialize_startup,
-        )
-        try:
-            store = stores[0]
             # FFN TP can differ from Attention TP. Share actual widths and check
             # all explicit declarations before anyone enters buffer collectives.
-            attention = self.afd_config.role == "attention"
             parallel = self.vllm_config.parallel_config
             width = (
                 parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
@@ -266,10 +244,45 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             parent = max(int(store.get(f"capacity/{i}")) for i in range(self.attn_size))
             self.num_ubatches = 1 + int(use_ubatching)
             self.capacity = (parent + self.num_ubatches - 1) // self.num_ubatches
-            if self.capacity > CAPACITY:
-                raise ValueError(
-                    f"AsyncMega slot needs {self.capacity} rows, built for {CAPACITY}"
-                )
+            # Like native MegaMoE, finish cold JIT on every rank before any
+            # distributed launch. Reuse the weight handshake for compiler errors.
+            error = preparation_error
+            if error is None:
+                try:
+                    if self.capacity > CAPACITY:
+                        raise ValueError(
+                            f"AsyncMega slot needs {self.capacity} rows, "
+                            f"built for {CAPACITY}"
+                        )
+                    ops.precompile_async(
+                        arch=ops.get_npu_arch(),
+                        attn_ranks_per_dp=self.attn_ranks_per_dp,
+                    )
+                except Exception as exc:
+                    error = exc
+            self.layer_slots = agree_layer_selection(
+                store,
+                self.attn_size,
+                self.ffn_size,
+                self.world_rank,
+                self.layer_ids,
+                timeout=STARTUP_TIMEOUT,
+                preparation_error=error,
+            )
+            store.set_timeout(STARTUP_TIMEOUT)
+            stores.append(store)
+
+        group = init_afd_process_group(
+            backend="hccl",
+            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
+            world_size=self.attn_size + self.ffn_size,
+            rank=self.world_rank,
+            group_name="afd_mega",
+            timeout=STARTUP_TIMEOUT,
+            store_callback=initialize_startup,
+        )
+        try:
+            store = stores[0]
             with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
                 buffer = ops.AsyncMegaBuffer(
                     group,

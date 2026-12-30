@@ -10,6 +10,11 @@ Use the [native build guide](../../csrc/npu/README.md#ascend-950-asynchronous-me
 and install the same wheel on all ranks. Keep the extension, compiled slot
 capacity and packaged JIT headers together.
 
+At startup each rank checks the JIT cache and compiles missing Send, FFN and
+Recv kernels for its device and the negotiated Attention width. All ranks
+exchange preparation results through the host Store before creating the
+AsyncMega HCCL group. Attention follows the native Ascend warmup policy.
+
 ## Configuration contract
 
 Follow the [4A4F DSV4.1 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)

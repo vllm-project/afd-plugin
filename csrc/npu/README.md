@@ -75,8 +75,9 @@ The generated `async_capacity.hpp` is shared by the host and device compilers.
 Wheels and editable builds place the device headers in
 `afd_plugin/_mega_jit/include/deep_gemm/` beside the installed
 `afd_plugin/_C_afd_async_mega*.so`. Keep both artifacts together.
-The CANN compiler is required for a cold cache. The first launch compiles
-the specialization on demand. To precompile without an NPU context, run
+The CANN compiler is required for a cold cache. The AsyncMega connector
+precompiles at startup. Standalone calls compile on first use.
+To precompile without an NPU context, run
 the following from outside the source checkout after installing the wheel.
 
 ```python

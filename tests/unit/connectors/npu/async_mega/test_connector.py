@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,10 +16,13 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 
+from afd_plugin.config import AFDConfig  # noqa: E402
+from afd_plugin.connectors.npu import async_mega  # noqa: E402
 from afd_plugin.connectors.npu.async_mega import (  # noqa: E402
     connector as connector_module,
 )
 from afd_plugin.connectors.npu.async_mega.mega_layout import SplitLayout  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
 
 def _host_connector():
@@ -34,6 +40,54 @@ def _host_connector():
     connector.attn_size, connector.ffn_size = 1, 0
     connector._shutdown_store = torch.distributed.HashStore()
     return connector
+
+
+@pytest.mark.parametrize("failed_rank,cp", [(0, 1), (6, 2)])
+def test_precompile_failure_reaches_both_roles_before_hccl(
+    monkeypatch, failed_rank, cp
+):
+    store = torch.distributed.HashStore()
+    store.set_timeout(timedelta(seconds=5))
+    local = threading.local()
+
+    def precompile(*, arch, attn_ranks_per_dp):
+        if local.rank == failed_rank:
+            raise RuntimeError(f"compiler failed on {arch} CP{attn_ranks_per_dp}")
+
+    def rendezvous(*, store_callback, **kwargs):
+        store_callback(store)
+        pytest.fail("A rank entered HCCL after a peer failed to compile")
+
+    ops = SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=precompile)
+    monkeypatch.setattr(async_mega, "ops", ops, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        f"{async_mega.__name__}.ops.mega.async_mega",
+        SimpleNamespace(CAPACITY=4096),
+    )
+    monkeypatch.setattr(connector_module, "init_afd_process_group", rendezvous)
+    monkeypatch.setattr(connector_module, "STARTUP_TIMEOUT", timedelta(seconds=5))
+
+    def start(rank):
+        local.rank = rank
+        connector = _host_connector()
+        connector.lane = None
+        connector.attn_size = connector.ffn_size = 4
+        connector.world_rank, connector.role_rank = rank, rank % 4
+        connector.afd_config = AFDConfig(role="attention" if rank < 4 else "ffn")
+        connector.extra_info = connector_module.MegaExtraInfo()
+        connector.vllm_config = npu_vllm_config(
+            prefill_context_parallel_size=cp if rank < 4 else 1
+        )
+        with pytest.raises(
+            RuntimeError,
+            match=f"rank {failed_rank}: RuntimeError: compiler failed on 3510 CP{cp}",
+        ):
+            connector.init_afd_connector()
+        assert not connector.is_initialized
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(start, range(8)))
 
 
 class _CompletedEvent:
@@ -218,7 +272,6 @@ def test_owning_ubatch_receives_after_both_sends(monkeypatch):
 
 
 def test_factory_accepts_standard_mega_constructor_replacement(monkeypatch):
-    from afd_plugin.config import AFDConfig
     from afd_plugin.connectors.base import AFDConnectorBase
     from afd_plugin.connectors.factory import AFDConnectorFactory
     from tests.unit.fakes.vllm_config import camp2p_config as vllm_config

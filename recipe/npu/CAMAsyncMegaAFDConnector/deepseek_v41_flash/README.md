@@ -10,6 +10,8 @@ This eight-card template targets the [pinned A5 stack](../../../../docs/installa
 and the native MXFP4 expert checkpoint. It has no device run on this pair.
 Install the A5 operators and configure HCCL for the node before starting
 the services. See the [Mega connector guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
+Keep the image's `DG_JIT_CACHE_DIR` search path on both roles. If you need
+a separate writable cache, prepend its directory to the existing path.
 
 In both Bash terminals, set `MODEL_PATH` to the checkpoint directory and run:
 

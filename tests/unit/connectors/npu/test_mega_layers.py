@@ -80,7 +80,7 @@ def test_weight_conversion_failure_reaches_attention_and_all_ffn_peers(startup):
     assert len(outcomes) == 3
     assert all(isinstance(exc, RuntimeError) for exc in outcomes)
     assert {str(exc) for exc in outcomes} == {
-        "Mega weight preparation failed: rank 2: ValueError: invalid FP4 storage"
+        "Mega startup preparation failed: rank 2: ValueError: invalid FP4 storage"
     }
 
 

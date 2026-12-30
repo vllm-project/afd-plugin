@@ -26,7 +26,7 @@ def agree_layer_selection(
 ) -> dict[int, int]:
     """Publish preparation outcomes and adopt one layer map on all A/F ranks.
 
-    FFN joins even when weight conversion failed. Every rank reads and
+    All ranks join even if weight conversion or precompilation failed. Each
     acknowledges the outcomes before raising, so the Store owner cannot exit
     before peers have obtained the original failure.
     """
@@ -55,7 +55,7 @@ def agree_layer_selection(
         for rank, entry in enumerate(entries)
         if entry["error"]
     ]
-    error_message = "Mega weight preparation failed: " + "; ".join(errors)
+    error_message = "Mega startup preparation failed: " + "; ".join(errors)
     store.set_timeout(PREPARATION_ACK_TIMEOUT)
     try:
         store.set(f"prepare_read/{world_rank}", "1")
