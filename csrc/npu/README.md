@@ -72,6 +72,20 @@ The V2 OPP uses a separate install root, vendor name, and operator API library.
 The V1 wheel and its existing operator API resolver remain independent of
 the V2 install.
 
+### CAM V2 vector core selection
+
+The four Ascend 950 Dispatch and Combine operators select the launch width
+during tiling. Devices with at least 64 AIVs keep the 64-core implementation.
+For 32–63 available AIVs, a supported layout with at most eight physical
+rank slots (including unused source slots) uses 32 cores. Other combinations
+fail tiling. All participating cores must be resident at the global barriers.
+Both widths divide the 512-row and 32768-row dispatch tiles.
+
+The launch width leaves the transport layout and queue allocation unchanged.
+Rebuild the V2 OPP to install both variants. See the
+[hardware evidence](../../docs/support.md#cam-v2-on-ascend-950) for the
+scope of validation.
+
 ### CAM V2 expert IDs and transport shapes
 
 Pass the same `int64` model expert IDs to DispatchSend and CombineRecv.
