@@ -80,4 +80,8 @@ def mesh_routes(raw, device, peers):
             if not field or "\0" in field or len(field.encode()) >= 1024:
                 raise ValueError("Invalid mesh instance or plane")
         routes.append((instance, plane, src, dst, remote_device))
+    local_eids = {route[2] for route in routes}
+    remote_eids = {route[3] for route in routes}
+    if local_eids & remote_eids or len(remote_eids) != len(routes):
+        raise ValueError("Mesh peer EIDs must be distinct and disjoint from local EIDs")
     return routes

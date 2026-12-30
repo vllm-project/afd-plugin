@@ -53,3 +53,36 @@ def test_mesh_reverse_edge_and_fail_closed(tmp_path):
     b["rank_list"][0]["level_list"][0]["net_instance_id"] = "srv6"
     with pytest.raises(ValueError):
         resolve([edge])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_mesh_eid_collision_is_order_independent(tmp_path, reverse, collision):
+    path = tmp_path / "topo.json"
+    local = report(0, 40, "0/1", "a" * 32, path)
+    # report() also gives the local device EID c on port 1/0.
+    first = report(1, 41, "0/2", ("c" if collision else "b") * 32, path)
+    second = report(2, 42, "0/3", "d" * 32, path)
+    peers = [json.dumps([1, first]), json.dumps([2, second])]
+    if reverse:
+        peers.reverse()
+    edges = [
+        dict(
+            net_layer=0,
+            link_type="PEER2PEER",
+            local_a=40,
+            local_b=node,
+            local_a_ports=[src],
+            local_b_ports=[dst],
+            protocols=["UB_CTP", "UB_MEM"],
+        )
+        for node, src, dst in [(41, "0/1", "0/2"), (42, "1/0", "0/3")]
+    ]
+    path.write_text(json.dumps({"edge_list": edges}))
+    if collision:
+        with pytest.raises(ValueError, match="disjoint"):
+            mesh_routes(json.dumps(local), 0, peers)
+    else:
+        routes = mesh_routes(json.dumps(local), 0, peers)
+        expected = [("a" * 32, "b" * 32), ("c" * 32, "d" * 32)]
+        assert [r[2:4] for r in routes] == (expected[::-1] if reverse else expected)

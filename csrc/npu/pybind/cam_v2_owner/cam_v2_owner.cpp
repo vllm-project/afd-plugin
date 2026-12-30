@@ -646,7 +646,16 @@ private:
     std::vector<PeerEndpoints> read_peer_records(const std::vector<std::string>& bytes)
     {
         std::vector<PeerEndpoints> result(num_scaleup_ranks);
-        std::vector<std::string> raw_eids{from_hex(local_.eid)};
+        // A mesh peer must not alias any local port, regardless of peer order.
+        std::vector<std::string> raw_eids;
+        if (mesh_.empty()) {
+            raw_eids.emplace_back(from_hex(local_.eid));
+        } else {
+            for (const auto& link : mesh_) {
+                if (link.remote_device >= 0)
+                    raw_eids.emplace_back(from_hex(link.local.eid));
+            }
+        }
         result[rank_] = local_.endpoints;
         for (int index = 0; index < peer_count(rank_, wire_layout_, role_mask_); ++index) {
             const int peer = peer_at(rank_, wire_layout_, role_mask_, index);

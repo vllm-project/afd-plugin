@@ -481,7 +481,16 @@ CAM V2 PD transport registered path=pa role=pa rank=0 physical_device=0 network_
 CAM V2 PD transport registered path=da role=da rank=4 physical_device=4 network_layer=1
 ```
 
-`network_layer` must be 1. With `dispatch_dtype=mxfp8`, each owner also logs
+The examples above use Layer 1 CLOS, the default when `EP_HCCL_NET_LAYER`
+is unset or set to `1`. For single-node Layer 0 mesh, export
+`EP_HCCL_NET_LAYER=0` on **all Attention and FFN ranks** before startup.
+Each participating pair needs a direct link supporting both UB_CTP and UB_MEM.
+Check that every owner logs `network_layer=0` for mesh or `network_layer=1`
+for CLOS. Do not mix layers. Restart all ranks to change the setting.
+See the [CAM V2 regression guide](../../tests/e2e/operators/CAM_V2_REGRESSION.zh.md)
+for mesh checks.
+
+With `dispatch_dtype=mxfp8`, each owner also logs
 `CAM V2 MXFP8 owner rank=... path=... registered_bytes=...`, and shutdown
 logs `CAM V2 PD role owners released rank=...`. A V1 Mega deployment instead
 prints the `Async CAM layered GMM quant=... layers=...` banner described in

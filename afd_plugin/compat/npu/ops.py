@@ -299,16 +299,12 @@ def ensure_afd_async_ops_available(*, cam_v2: bool = False) -> None:
         if not hasattr(_C_ascend, "CamV2Owner"):
             raise RuntimeError("Rebuild the Ascend 950 extension with AFD_CAM_V2_ENABLE=1")
         _configure_provider()
-        provider = os.environ["AFD_CAM_V2_OPAPI_LIB_PATH"]
-        library = ctypes.CDLL(provider)
+        # The native resolver checks ABI markers and the defining DSO of each export.
+        _C_ascend.resolve_v2_operator_providers()
         for op in ("dispatch_send", "dispatch_recv", "combine_send", "combine_recv"):
             name = f"afd_async_op_lib::afd_async_{op}_arch35_v2"
             if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
                 raise RuntimeError(f"Missing CAM V2 NPU implementation for {name}")
-            symbol = "aclnnAfdAsync" + op.title().replace("_", "") + "V2"
-            for entry in (symbol, symbol + "GetWorkspaceSize"):
-                if not hasattr(library, entry):
-                    raise RuntimeError(f"Missing {entry} in CAM V2 provider {provider}")
         return
 
     try:
