@@ -307,10 +307,7 @@ def add_scenario_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--afd-connector",
         default=None,
-        help=(
-            "AFD connector name. Defaults to P2pNcclAFDConnector for GPU and "
-            "CAMP2pAFDConnector for NPU."
-        ),
+        help="AFD connector name. Defaults to CAMP2pAFDConnector.",
     )
     parser.add_argument(
         "--afd-async",
@@ -334,8 +331,8 @@ def add_scenario_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--device-backend",
         choices=["gpu", "npu"],
-        default="gpu",
-        help="Device backend. 'gpu' uses CUDA workers, 'npu' uses Ascend workers.",
+        default="npu",
+        help="Device backend. 'gpu' runs only the native baseline-graph scenario.",
     )
     parser.add_argument(
         "--common-vllm-arg",
@@ -388,6 +385,11 @@ def configure_scenario(args: argparse.Namespace) -> None:
             sync_profile.ffn_ranks,
         )
     baseline, graph, dbo, attention_ranks, ffn_ranks = settings[args.scenario]
+    if args.device_backend == "gpu" and not baseline:
+        raise ValueError(
+            f"{args.scenario} is an Ascend scenario; start GPU cases with "
+            "python -m tests.e2e.models.<model>.cases"
+        )
     args.baseline = baseline
     args.cuda_graph_full_decode_only = graph
     args.enable_dbo = dbo
@@ -461,10 +463,6 @@ def validate_topology(
         if role_tp_size(args, "attention") != 1:
             raise ValueError("baseline E2E requires Attention TP=1")
         return
-    if args.scenario == NPU_EAGER_DBO_SCENARIO and args.device_backend != "npu":
-        raise ValueError("Lite eager DBO scenario requires NPU")
-    if args.scenario in DSV4_SCENARIOS and args.device_backend != "npu":
-        raise ValueError("DSV4 scenarios require NPU")
     for role, rank_count in (
         ("attention", args.num_attention_ranks),
         ("ffn", args.num_ffn_ranks),
@@ -553,9 +551,7 @@ def build_vllm_command(
     role_dp_size = max(1, role_total_ranks // tp_size)
     is_npu = args.device_backend == "npu"
     sync_profile = sync_shape(args.scenario)
-    connector = args.afd_connector or (
-        "CAMP2pAFDConnector" if is_npu else "P2pNcclAFDConnector"
-    )
+    connector = args.afd_connector or "CAMP2pAFDConnector"
 
     afd_config: dict[str, Any] = {
         "afd": {
@@ -1026,14 +1022,8 @@ def build_env(
     env.setdefault("VLLM_ENGINE_READY_TIMEOUT_S", "18000")
     env[visible_devices_env_name(args.device_backend)] = visible_devices
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
-    env.pop("AFD_E2E_HASH_INPUT_IDS", None)
-    env.pop("AFD_E2E_HASH_REQUIRE_GRAPH", None)
     if needs_mrv2_execution_evidence(args):
         env["VLLM_SERVER_DEV_MODE"] = "1"
-        if args.baseline:
-            env["AFD_E2E_NATIVE_BASELINE"] = "1"
-        else:
-            env.pop("AFD_E2E_NATIVE_BASELINE", None)
         if mrv2_evidence_start is not None:
             env["AFD_E2E_MRV2_EVIDENCE_START"] = str(mrv2_evidence_start)
     if args.baseline:

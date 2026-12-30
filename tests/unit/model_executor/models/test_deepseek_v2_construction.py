@@ -235,115 +235,38 @@ def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
     assert model.get_experts_layer_indices() == (2,)
 
 
-def test_cuda_attention_gate_uses_native_gate_contract(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on Attention, the MoE builds the gate-applying native
-    factory runner, and its only parameters are the native gate's, at their
-    checkpoint names.
-
-    Why: the gate's weights load from ``mlp.gate.*``; the experts must
-    allocate no local weights.
-    """
-    config = cuda_construction_env
-    config.model_config.hf_config.moe_router_dtype = "float32"
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
-
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-        vllm_config=config,
-    )
-
-    assert isinstance(moe.mlp, adapter.AFDDeepseekV2RemoteExpertsMoE)
-    assert moe.mlp.gate.weight.dtype == torch.float32
-    assert {name for name in _parameter_names(moe) if name.startswith("mlp.")} == {
-        "mlp.gate.weight",
-        "mlp.gate.e_score_correction_bias",
-    }
-    assert list(moe.mlp.experts.buffers()) == []
-
-
-@pytest.mark.parametrize(
-    ("connector", "attention_gate", "message"),
-    [
-        ("P2pNcclAFDConnector", False, "Attention-local EPLB"),
-        ("P2pNcclAFDConnector", True, "Attention-local EPLB"),
-        (DEEPEP_M2N_CONNECTOR, True, "Attention-local EPLB"),
-    ],
-    ids=["p2p-ffn-gate", "p2p-attention-gate", "m2n"],
-)
 def test_cuda_remote_experts_reject_eplb_on_attention(
     monkeypatch,
     cuda_construction_env,
-    connector,
-    attention_gate,
-    message,
 ):
-    """Attention-side remote experts reject EPLB, with either transport.
-
-    Why: the Attention role owns no expert weights to balance.
-    """
+    """Why: the Attention role owns no expert weights to balance."""
     config = cuda_construction_env
     config.parallel_config.enable_eplb = True
 
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(RuntimeError, match="Attention-local EPLB"):
         _make_layer(
             monkeypatch,
             role="attention",
             layer_idx=1,
-            attention_gate=attention_gate,
+            attention_gate=True,
             vllm_config=config,
-            connector=connector,
+            connector=DEEPEP_M2N_CONNECTOR,
         )
 
     assert config.compilation_config.static_forward_context == {}
-
-
-def test_cuda_ffn_gate_shell_owns_no_mlp_parameters(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on FFN, the Attention MoE builds no gate and no weights.
-
-    Why: the FFN role owns the gate and all experts; the native factory
-    runner only sends hidden states.
-    """
-    monkeypatch.setattr(
-        adapter.native,
-        "GateLinear",
-        lambda *_args, **_kwargs: pytest.fail(
-            "FFN-side gate must not construct an Attention gate",
-        ),
-    )
-
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=False,
-        vllm_config=cuda_construction_env,
-    )
-
-    assert isinstance(moe.mlp, adapter.AFDDeepseekV2RemoteExpertsMoE)
-    assert moe.mlp.gate is None
-    assert not any(name.startswith("mlp.") for name in _parameter_names(moe))
-    assert list(moe.mlp.buffers()) == []
 
 
 def test_deepep_m2n_attention_owns_gate_and_shared_experts(
     monkeypatch,
     cuda_construction_env,
 ):
-    """Under DeepEP M2N, Attention builds the gate and the native shared MLP at
-    their checkpoint paths and no routed experts.
+    """Under DeepEP M2N, Attention builds the gate, in the router's dtype, and
+    the native shared MLP at their checkpoint paths and no routed experts.
 
     Why: the DeepEP M2N FFN runs routed experts only, so the shared experts'
     output must come from Attention.
     """
+    cuda_construction_env.model_config.hf_config.moe_router_dtype = "float32"
     monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
 
     layer = _make_layer(
@@ -360,6 +283,7 @@ def test_deepep_m2n_attention_owns_gate_and_shared_experts(
         "mlp.gate.e_score_correction_bias",
         "mlp.shared_experts.weight",
     }
+    assert layer.mlp.gate.weight.dtype == torch.float32
     assert list(layer.mlp.buffers()) == []
 
 
@@ -413,67 +337,6 @@ def test_ffn_constructs_no_real_attention(
     assert isinstance(moe.self_attn, adapter.native.PPMissingLayer)
     assert not any(name.startswith("self_attn.") for name in _parameter_names(dense))
     assert not any(name.startswith("self_attn.") for name in _parameter_names(moe))
-
-
-def _remote_experts_shell(monkeypatch, *, compute_gate_on_attention: bool):
-    """A CUDA P2P Attention MoE shell with its native factory runner."""
-    use_cpu_moe_factory(monkeypatch)
-    monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
-    monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
-    config = attention_moe_vllm_config(
-        compute_gate_on_attention=compute_gate_on_attention
-    )
-    with set_current_vllm_config(config):
-        return adapter.AFDDeepseekV2RemoteExpertsMoE(
-            config=_vllm_config().model_config.hf_config,
-            vllm_config=config,
-            prefix="model.layers.1.mlp",
-            compute_gate_on_attention=compute_gate_on_attention,
-            sends_routes=False,
-        )
-
-
-def test_attention_shell_computes_gate_before_transport(monkeypatch):
-    """CUDA compute_gate_on_attention=True ships real router logits.
-
-    The native MoE forward passes router_logits=hidden_states and lets the
-    experts runner's gate route. The Attention runner holds the shell's gate,
-    so it computes the logits before transport; shipping hidden states would
-    break the P2P width contract (hidden_size vs n_routed_experts) on the FFN.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events, stage_idx=0)
-    shell = _remote_experts_shell(monkeypatch, compute_gate_on_attention=True)
-    shell.gate.weight.data.fill_(1)
-    hidden_states = torch.ones((2, 8), dtype=torch.bfloat16)
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(
-        events[0][3]["router_logits"], torch.full((2, 4), 8.0, dtype=torch.bfloat16)
-    )
-    assert torch.equal(output, hidden_states * 0.25)
-
-
-def test_attention_shell_without_gate_keeps_native_delegation(monkeypatch):
-    """With the gate on the FFN side, the native forward ships hidden states
-    only.
-
-    Why: the FFN role runs its own native gate on the received rows.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    shell = _remote_experts_shell(monkeypatch, compute_gate_on_attention=False)
-    hidden_states = torch.ones((2, 8))
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(events[0][1], hidden_states)
-    assert events[0][3] == {}
-    assert torch.equal(output, hidden_states * 0.25)
 
 
 def test_npu_ffn_refreshes_native_fused_moe_factory(

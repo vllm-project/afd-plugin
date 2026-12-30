@@ -80,8 +80,9 @@ consistent with `docs/support.md`, GPU guides, recipes, and
 E2E evidence. State eager, CUDA Graph, DBO/uBatch, TP, asymmetric topology, and
 profiling evidence separately where their support differs.
 
-Review `docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md` against the target source and
-runtime. Confirm:
+Review `docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md` and
+`docs/gpu/STANDALONE_FFN_SERVICE.md` against the target source and runtime.
+Confirm:
 
 - process and rank topology;
 - producer, router, and consumer responsibilities;
@@ -126,7 +127,7 @@ appear related to the changed code:
 | `docs/design/module/index.md` | target runtime, upstream refs, validation entry points, ownership, and links |
 | `docs/design/module/compatibility_and_patches.md` | exact patch symbols/signatures, reasons, tests, dispositions, and removal/upstream plans |
 | `docs/design/module/execution_platforms.md` | GPU worker/runner initialization, device selection, CUDA Graph, DBO/uBatch, and profiling |
-| `docs/design/module/connector_contracts.md` | NCCL/P2P configuration, payload/metadata ownership, ordering, topology, lifecycle, and cleanup |
+| `docs/design/module/connector_contracts.md` | configuration, transports, payload/metadata ownership, ordering, topology, lifecycle, and cleanup |
 | `docs/design/module/attention_runtime.md` | Attention lifecycle, KV/scheduler ownership, forward context, connector handoff, graph, and ubatching |
 | `docs/design/module/ffn_runtime.md` | FFN daemon/EngineCore lifecycle, MoE execution, graph dispatch, failure propagation, and shutdown |
 | `docs/design/module/model_integration.md` | registration, role-aware construction/loading, gate/expert ownership, quantization, and weights |

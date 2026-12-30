@@ -240,7 +240,9 @@ def _apply_afd_npu_config_patches(config: EngineArgs | VllmConfig) -> bool:
         return False
 
     from afd_plugin.compat.npu import apply_afd_ascend_config_patch_if_needed
+    from afd_plugin.compat.npu.ops import prepare_afd_a3_vendor
 
+    prepare_afd_a3_vendor()
     apply_afd_ascend_config_patch_if_needed()
     return True
 

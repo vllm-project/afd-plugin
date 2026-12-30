@@ -26,9 +26,7 @@ RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 LAUNCHER = RECIPES / "common" / "afd_disaggregation.sh"
 STAGE = "deepseek_v2_lite/prefill_decode_disaggregation"
 M2N_RECIPES = sorted((RECIPES / "DeepEPM2NAFDConnector" / STAGE).glob("*.sh"))
-P2P_RECIPES = sorted((RECIPES / "P2pNcclAFDConnector" / STAGE).glob("*.sh"))
 M2N_GRAPH = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "2p1a1f_graph_dbo.sh"
-P2P_GRAPH = RECIPES / "P2pNcclAFDConnector" / STAGE / "2p1a1f_graph_dbo.sh"
 # The launcher's stop for the roles that started ($2), with kill and curl
 # recorded on fd 3. A process exits on its first SIGTERM, or when first waited
 # for (kill -0 PID), as the FFN service does.
@@ -95,7 +93,7 @@ def survivors(stand_ins: Path) -> list[int]:
     return pids
 
 
-@pytest.mark.parametrize("recipe", M2N_RECIPES + P2P_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", M2N_RECIPES, ids=recipe_id)
 def test_recipes_place_two_prefill_servers_a_decode_pair_and_the_proxy(
     recipe: Path,
 ) -> None:
@@ -141,15 +139,8 @@ def test_m2n_recipes_start_the_ffn_service_without_request_shaping(
     assert "--shutdown-timeout 10 " in pod["attn.log"]
 
 
-@pytest.mark.parametrize(
-    ("recipe", "env"),
-    [(M2N_GRAPH, {"FFN_LAUNCH": "worker"}), (P2P_GRAPH, {})],
-    ids=["m2n-worker", "p2p"],
-)
-def test_worker_launch_starts_the_ffn_as_vllm_serve(
-    recipe: Path, env: dict[str, str]
-) -> None:
-    pod = commands(recipe, **env)
+def test_worker_launch_starts_the_ffn_as_vllm_serve() -> None:
+    pod = commands(M2N_GRAPH, FFN_LAUNCH="worker")
 
     assert pod["ffn.log"].startswith("CUDA_VISIBLE_DEVICES=3 vllm serve /models/m ")
     assert pod["ffn.log"].endswith("--port 18304 ")

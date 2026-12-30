@@ -1603,7 +1603,7 @@ def test_v2_constructor_rejects_missing_control_plane_and_cleans_native(
             id="attention",
         ),
         pytest.param(
-            (ffn_worker, AFDFFNWorker, "GPUFFNModelRunner", "ffn"),
+            (ffn_worker, AFDFFNWorker, "GPUFFNRoutedExpertsModelRunner", "ffn"),
             id="ffn",
         ),
     ]
@@ -1631,12 +1631,17 @@ def test_v2_worker_factory_selects_plugin_runner_and_preserves_native_consumer(
     monkeypatch, gpu_worker_case
 ):
     worker = _prepare_gpu_worker_runtime(monkeypatch, gpu_worker_case, _RunnerRecorder)
+    expected = {
+        "attention": "AFDDeepseekV2ForCausalLM",
+        "ffn": "AFDDeepseekV2RoutedExperts",
+    }
 
     worker.init_device()
 
     assert type(worker.model_runner) is _RunnerRecorder
     assert worker.model_config is worker.vllm_config.model_config
-    assert worker.model_config.hf_config.architectures == ["AFDDeepseekV2ForCausalLM"]
+    role = gpu_worker_case[-1]
+    assert worker.model_config.hf_config.architectures == [expected[role]]
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
 
 
@@ -1655,21 +1660,30 @@ def test_worker_factory_failure_preserves_native_construction(
     assert type(_construct_like_native_worker(worker)) is _NativeRunnerSentinel
 
 
-def test_worker_rejects_routed_transport_only_model_on_p2p_before_native_init(
-    monkeypatch, gpu_worker_case
+@pytest.mark.parametrize(
+    ("afd", "message"),
+    [
+        ({"connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({"afd_connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({}, "requires compute_gate_on_attention=true"),
+    ],
+    ids=["p2p", "p2p-alias", "no-connector"],
+)
+def test_worker_rejects_config_before_native_init(
+    monkeypatch, gpu_worker_case, afd, message
 ):
-    """Why: vLLM's ``Worker.init_device`` starts distributed communication.
-    DeepSeek-V4.1 checks its connector only when the model is built, after
-    that, so the preflight of both roles must reject P2P first."""
-    worker_module = gpu_worker_case[0]
+    """Why: vLLM's ``Worker.init_device`` starts distributed communication, so
+    the preflight of both roles must reject a wrong config first, such as one
+    written for the removed GPU P2P connector."""
+    worker_module, _, _, role = gpu_worker_case
     worker = _prepare_gpu_worker_runtime(monkeypatch, gpu_worker_case, _RunnerRecorder)
-    worker.model_config.hf_config.architectures = ["DeepseekV41ForCausalLM"]
+    worker.vllm_config.additional_config["afd"] = {"role": role, **afd}
     native_inits: list[object] = []
     monkeypatch.setattr(
         worker_module.Worker, "init_device", lambda self: native_inits.append(self)
     )
 
-    with pytest.raises(RuntimeError, match="DeepSeek-V4.1 on CUDA supports only"):
+    with pytest.raises((RuntimeError, ValueError), match=message):
         worker.init_device()
 
     assert not native_inits
@@ -1677,9 +1691,6 @@ def test_worker_rejects_routed_transport_only_model_on_p2p_before_native_init(
 
 def _glm_ffn_config():
     config = _v2_config(role="ffn", architecture="GlmMoeDsaForCausalLM")
-    config.additional_config["afd"].update(
-        connector="DeepEPM2NAFDConnector", compute_gate_on_attention=True
-    )
     # torchrun: the executor both FFN hosts share.
     config.parallel_config.distributed_executor_backend = "external_launcher"
     return config
@@ -1701,10 +1712,7 @@ def test_glm_ffn_worker_is_rejected_where_the_ffn_service_is_admitted(monkeypatc
     ``external_launcher``, so only the caller can tell the hosts apart.
     """
     from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
-    from afd_plugin.model_executor.models import model_utils
 
-    # The fake config carries no checkpoint to register.
-    monkeypatch.setattr(model_utils, "has_afd_model_registration", lambda config: True)
     worker = _prepare_worker(AFDFFNWorker, _glm_ffn_config())
     monkeypatch.setattr(ffn_worker.Worker, "init_device", _reached_native_init)
     monkeypatch.setattr(

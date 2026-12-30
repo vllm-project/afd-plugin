@@ -153,7 +153,7 @@ def test_eager_launch_runs_one_lane(launch_env, configure):
         (
             {},
             ("--enforce-eager",),
-            {"connector": "P2pNcclAFDConnector"},
+            {"connector": "CAMP2pAFDConnector"},
             "requires DeepEPM2NAFDConnector",
         ),
         (

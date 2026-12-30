@@ -14,7 +14,6 @@ from torch import nn  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
 from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
@@ -31,9 +30,7 @@ class _FakeAttention(nn.Module):
         super().__init__()
 
 
-def _attention_layer(
-    monkeypatch, layer_idx: int, *, connector: str = "P2pNcclAFDConnector"
-):
+def _attention_layer(monkeypatch, layer_idx: int):
     """An Attention-role decoder layer around vLLM's real ``DeepseekV4MoE``."""
     hf_config = SimpleNamespace(
         hidden_size=HIDDEN_SIZE,
@@ -54,14 +51,9 @@ def _attention_layer(
         hc_sinkhorn_iters=3,
         hc_eps=1e-6,
     )
-    config = attention_moe_vllm_config(
-        connector=connector,
-        compute_gate_on_attention=connector == DEEPEP_M2N_CONNECTOR,
-        hf_config=hf_config,
-    )
+    config = attention_moe_vllm_config(hf_config=hf_config)
     native = adapter.native
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
-    # The native block builds its gate and shared experts before AFD drops them.
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
     )
@@ -79,21 +71,6 @@ def _attention_layer(
         return adapter.AFDDeepseekV4DecoderLayer(
             config, prefix=f"model.layers.{layer_idx}"
         )
-
-
-@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
-def test_v4_attention_moe_block_is_native_with_remote_experts(monkeypatch, layer_idx):
-    """Why: Attention runs vLLM's own MoE block and holds none of its weights."""
-    native_factory = adapter.native.FusedMoEFactory
-
-    layer = _attention_layer(monkeypatch, layer_idx)
-
-    assert type(layer.ffn) is adapter.native.DeepseekV4MoE
-    assert isinstance(layer.ffn.experts, remote.AFDRemoteMoERunner)
-    assert layer.ffn.experts.layer_idx == layer_idx
-    assert list(layer.ffn.parameters()) == []
-    assert list(layer.ffn.buffers()) == []
-    assert adapter.native.FusedMoEFactory is native_factory
 
 
 def test_v4_attention_restores_factory_after_failed_construction(monkeypatch):
@@ -118,42 +95,6 @@ def test_v4_attention_refuses_a_replaced_experts_factory(monkeypatch):
 
 
 @pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
-def test_v4_attention_moe_block_sends_token_ids(monkeypatch, layer_idx):
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    layer = _attention_layer(monkeypatch, layer_idx)
-    hidden_states = torch.full((2, HIDDEN_SIZE), 8.0)
-    input_ids = torch.tensor([11, 13], dtype=torch.int32)
-
-    # vLLM's decoder layer calls its MoE as ffn(x, input_ids, mega_gate_metadata).
-    output = layer.ffn(hidden_states, input_ids, None)
-
-    assert adapter.AFDDeepseekV4ForCausalLM.afd_requires_input_ids
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert events[0][2].metadata.layer_idx == layer_idx
-    assert set(events[0][3]) == {"input_ids"}
-    assert events[0][3]["input_ids"] is input_ids
-    # The DBO yield switches the microbatch; the receive keeps the sent stage.
-    assert events[2][2] == events[0][2].metadata.stage_idx
-    assert torch.equal(output, hidden_states * 0.25)
-
-
-@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
-def test_v4_attention_moe_block_requires_input_ids_before_sending(
-    monkeypatch, layer_idx
-):
-    """Why: the FFN role waits for the token IDs of every V4 layer."""
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    layer = _attention_layer(monkeypatch, layer_idx)
-
-    with pytest.raises(ValueError, match="requires input_ids"):
-        layer.ffn(torch.ones((2, HIDDEN_SIZE)), None, None)
-
-    assert events == []
-
-
-@pytest.mark.parametrize("layer_idx", [HASH_LAYER, GATED_LAYER])
 def test_v4_m2n_attention_block_keeps_gate_and_shared_experts(monkeypatch, layer_idx):
     """Under DeepEP M2N, Attention's native block keeps its gate (with the hash
     table on hash layers) and its shared experts, holds no routed experts, and
@@ -165,7 +106,7 @@ def test_v4_m2n_attention_block_keeps_gate_and_shared_experts(monkeypatch, layer
     """
     native_factory = adapter.native.FusedMoEFactory
 
-    moe = _attention_layer(monkeypatch, layer_idx, connector=DEEPEP_M2N_CONNECTOR).ffn
+    moe = _attention_layer(monkeypatch, layer_idx).ffn
 
     assert type(moe) is adapter.native.DeepseekV4MoE
     assert isinstance(moe.experts, remote.AFDRoutedExpertsMoERunner)
@@ -194,7 +135,7 @@ def test_v4_m2n_attention_block_routes_by_token_ids_and_sends_routes(
     """
     events: list[tuple] = []
     install_proxy_context(monkeypatch, events)
-    moe = _attention_layer(monkeypatch, layer_idx, connector=DEEPEP_M2N_CONNECTOR).ffn
+    moe = _attention_layer(monkeypatch, layer_idx).ffn
     runner = moe.experts
     shared_inputs: list = []
 
@@ -245,13 +186,6 @@ def test_v4_ffn_model_hands_each_layer_routed_experts_to_the_runner():
     causal_lm.model = model
 
     assert causal_lm.get_routed_experts(1) is routed
-
-
-def test_v4_ffn_compute_rejects_attention_role_before_input_ids(monkeypatch):
-    layer = _attention_layer(monkeypatch, HASH_LAYER)
-
-    with pytest.raises(RuntimeError, match="FFN compute is FFN-role only"):
-        layer.compute_ffn_output(torch.ones((2, HIDDEN_SIZE)), input_ids=None)
 
 
 def test_v4_ffn_compute_requires_input_ids(monkeypatch):

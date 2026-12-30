@@ -46,7 +46,7 @@ def test_parse_canonical_additional_config_namespace():
         {
             "afd": {
                 "role": "ffn",
-                "connector": "P2pNcclAFDConnector",
+                "connector": "DeepEPM2NAFDConnector",
                 "num_attention_ranks": 2,
                 "num_ffn_ranks": 2,
             },
@@ -64,7 +64,7 @@ def test_parse_vllm_like_config_object():
         additional_config={
             "afd": {
                 "role": "attention",
-                "connector": "P2pNcclAFDConnector",
+                "connector": "DeepEPM2NAFDConnector",
             },
         },
     )
@@ -147,14 +147,14 @@ def test_async_dp_requires_async_connector():
 def test_original_common_afd_field_aliases_are_supported():
     raw = {
         "afd_role": "ffn",
-        "afd_connector": "P2pNcclAFDConnector",
+        "afd_connector": "DeepEPM2NAFDConnector",
         "afd_host": "localhost",
         "afd_port": 2345,
     }
     config = afd_config_from_mapping(raw)
 
     assert config.role == "ffn"
-    assert config.connector == "P2pNcclAFDConnector"
+    assert config.connector == "DeepEPM2NAFDConnector"
     assert config.afd_host == "localhost"
     assert config.afd_port == 2345
 
@@ -221,6 +221,8 @@ def test_common_config_rejects_float_int_values():
     [
         ({"role": "decode"}, "AFD role must be one of"),
         ({"connector": "tcp"}, "AFD connector must be one of"),
+        ({"connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
+        ({"afd_connector": "P2pNcclAFDConnector"}, "AFD connector must be one of"),
         ({"unknown": True}, "unknown AFD config field"),
     ],
 )
@@ -239,6 +241,7 @@ def test_role_mismatch_fails_fast():
 
 def test_compute_hash_changes_for_graph_affecting_fields():
     attention = AFDConfig(role="attention")
+    assert attention.connector == "DeepEPM2NAFDConnector"
     ffn = AFDConfig(role="ffn")
 
     assert attention.compute_hash() != ffn.compute_hash()
