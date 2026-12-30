@@ -3,7 +3,7 @@
 Two-node deployment with 8 Attention NPUs and 8 FFN NPUs, using synchronous
 CAMP2P, DP8/TP1. The FFN role owns the gate and shared experts; the Attention
 role owns the text-only GLM-5.4 loop and serves the OpenAI endpoint. Start the
-FFN role first, wait for its existing role listener, then start Attention.
+FFN process first, then start Attention without waiting for FFN HTTP readiness.
 
 This is an Ascend-only recipe. The synchronous path is synchronous CAMP2P; the
 asynchronous Mega connector, asynchronous graph, DBO, multimodal input and
@@ -29,15 +29,21 @@ backport is not equivalent to this recipe.
 
 No CAM vendor package is required for CAMP2P. The plugin's A2E/E2A operators and
 the native GLM-5.4 module must be built for the node's Ascend 950 CANN and
-`torch_npu` environment. The 0.36 readiness check is architecture
-`GlmMoeDsaForCausalLM` (the AFD registered name is `AFDGlmMoeDsaForCausalLM`),
-not the older generic `GlmLoopForConditionalGeneration` loop.
+`torch_npu` environment. The 0.36 registrations are:
+
+| Checkpoint architecture | Attention registered name |
+| --- | --- |
+| `GlmLoopForCausalLM` | `AFDGlmLoopForCausalLM` |
+| `GlmLoopForConditionalGeneration` | `AFDGlm54TextOnlyConditionalGeneration` |
+
+The FFN registered name is `AFDGlm54SyncFFN` for both checkpoint architecture
+forms.
 
 ## Quantization and checkpoint
 
 The tested 0.36 synchronous record used the config-converted
-`GLM-5.4-OPD-w4a4-mxfp4-gptq-ceilx-r32-w4a8` checkpoint. Its 76 routed experts
-are all `W4A8_MXFP` (group-32 E8M0 scale, with 58,368 `.weight` and 58,368
+`GLM-5.4-OPD-w4a4-mxfp4-gptq-ceilx-r32-w4a8` checkpoint. The routed experts
+across its 76 layers are all `W4A8_MXFP` (group-32 E8M0 scale, with 58,368 `.weight` and 58,368
 `.weight_scale` entries; all routed entries are U8). Non-expert modules are not
 all W4A8: they include 1,150 W8A8_MXFP8 and 995 `FLOAT` entries. It is therefore
 **not** an official all-W4A8 checkpoint and must not be described as one.
@@ -77,9 +83,11 @@ HCCL_SOCKET_IFNAME=<hcc-data-interface> DEVICES=0,1,2,3,4,5,6,7 \
 MODE=eager bash recipe/npu/CAMP2pAFDConnector/glm_5_4/serve_ffn.sh
 ```
 
-Wait until the FFN role is ready (the existing `/health` listener or role log;
-do not start Attention before the FFN listener is up), then on the Attention
-node:
+Start the FFN processes first. Once they are running, start Attention without
+waiting for FFN HTTP readiness: the FFN enters its role busy loop and the
+multi-pod runner checks only that the FFN process is alive. Verify the
+deployment through the Attention `/health` endpoint. On the Attention node,
+start:
 
 ```bash
 cd /path/to/afd-plugin
@@ -130,6 +138,10 @@ shutdown and cleanup sequence through `tests/e2e/models/glm_5_4/`.
   reported as device qualification.
 - Full GSM8K, eager and graph runs can be used as extra accuracy evidence once
   the Attention graph capture is observed on the current head.
+- The retained multi-pod runner disables cross-node MRV2 execution-evidence
+  collection. The Graph E2E therefore proves request/accuracy behavior under the
+  graph launch configuration, not Graph replay by itself; device qualification
+  must separately retain both A-role and F-role Graph capture/replay logs.
 - The last 0.36 device results were collected on a previous AFD revision; the
   current PR head requires a fresh two-node run. Until then, this recipe
   documents the deployment and request contract, not current-head hardware

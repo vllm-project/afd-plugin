@@ -677,6 +677,16 @@ def build_vllm_command(
                 json.dumps(profile_compilation_config, separators=(",", ":")),
             ],
         )
+    elif args.scenario in GLM54_SYNC_SCENARIOS and args.cuda_graph_full_decode_only:
+        cmd.extend(
+            [
+                "--compilation-config",
+                json.dumps(
+                    glm54_config.graph_compilation_config(),
+                    separators=(",", ":"),
+                ),
+            ],
+        )
     elif args.cuda_graph_full_decode_only:
         capture_size = str(args.cudagraph_capture_size)
         # A scenario that fixes its own `--max-num-seqs` (the DSV4 launch

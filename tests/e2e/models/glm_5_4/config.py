@@ -23,6 +23,15 @@ GLM54_SYNC_MAX_NUM_BATCHED_TOKENS = "16384"
 GLM54_SYNC_MAX_NUM_SEQS = "128"
 GLM54_SYNC_ATTENTION_MEMORY_UTILIZATION = "0.5"
 GLM54_SYNC_FFN_MEMORY_UTILIZATION = "0.985"
+GLM54_SYNC_GRAPH_CAPTURE_SIZES = (8, 16, 32, 64, 128)
+
+
+def graph_compilation_config() -> dict[str, object]:
+    """Return the same synchronous full-decode graph config as the recipe."""
+    return {
+        "cudagraph_capture_sizes": list(GLM54_SYNC_GRAPH_CAPTURE_SIZES),
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+    }
 
 
 def configure_scenario(args: argparse.Namespace) -> None:
@@ -61,7 +70,9 @@ __all__ = [
     "GLM54_SYNC_CONNECTOR",
     "GLM54_SYNC_EAGER_SCENARIO",
     "GLM54_SYNC_FFN_RANKS",
+    "GLM54_SYNC_GRAPH_CAPTURE_SIZES",
     "GLM54_SYNC_GRAPH_SCENARIO",
     "GLM54_SYNC_SCENARIOS",
     "configure_scenario",
+    "graph_compilation_config",
 ]
