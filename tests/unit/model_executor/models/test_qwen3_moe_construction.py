@@ -17,7 +17,7 @@ else:
     nn = torch.nn
 pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
-from vllm.config import set_current_vllm_config  # noqa: E402
+from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.model_executor.layers import fused_moe  # noqa: E402
 
@@ -122,9 +122,8 @@ def _single_ep_rank() -> SimpleNamespace:
 def attention_moe_env(monkeypatch: pytest.MonkeyPatch):
     """A real vLLM config and CUDA placement for the Attention MoE runners."""
     use_cpu_moe_factory(monkeypatch)
-    config = attention_moe_vllm_config(
-        hf_text_config=_model_config().model_config.hf_text_config,
-    )
+    model_config = _model_config(layer_count=2).model_config
+    config = attention_moe_vllm_config(**vars(model_config))
     monkeypatch.setattr(remote, "current_platform", _platform(is_cuda=True))
     monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
     monkeypatch.setattr(
@@ -231,24 +230,23 @@ def test_attention_moe_refuses_a_replaced_experts_factory(
 
 def test_model_builds_its_layers_with_remote_experts(
     monkeypatch: pytest.MonkeyPatch,
+    cuda_construction_env,
 ) -> None:
-    """vLLM's model constructor gets AFD's decoder layer class."""
-    seen: list[type] = []
+    """Every MoE layer of the Attention model has its gate and no expert weights.
 
-    def fake_native_init(self, *, decoder_layer_type, **_kwargs) -> None:
-        seen.append(decoder_layer_type)
-
+    Why: the FFN owns the experts; native layers would load them here too.
+    """
+    cuda_construction_env.compilation_config.mode = CompilationMode.NONE
     monkeypatch.setattr(adapter, "current_platform", _platform(is_cuda=True))
-    monkeypatch.setattr(
-        adapter,
-        "parse_afd_config",
-        lambda *_args, **_kwargs: AFDConfig(role="attention"),
-    )
-    monkeypatch.setattr(adapter.native.Qwen3MoeModel, "__init__", fake_native_init)
+    monkeypatch.setattr(adapter.native, "VocabParallelEmbedding", nn.Identity)
 
-    adapter.AFDQwen3MoeModel(vllm_config=_model_config())
+    model = adapter.AFDQwen3MoeModel(vllm_config=cuda_construction_env)
 
-    assert seen == [adapter.AFDQwen3MoeDecoderLayer]
+    assert model.get_experts_layer_indices() == (0, 1)
+    assert {name for name, _ in model.named_parameters() if ".mlp." in name} == {
+        "layers.0.mlp.gate.weight",
+        "layers.1.mlp.gate.weight",
+    }
 
 
 def test_routed_experts_shell_builds_only_native_moe_blocks(
