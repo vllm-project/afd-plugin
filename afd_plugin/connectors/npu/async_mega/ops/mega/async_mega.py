@@ -102,8 +102,6 @@ class AsyncMegaBuffer:
         # Agree before registering memory, including on invalid settings. No
         # host collective or environment lookup in Send, FFN or Recv.
         width = attn_ranks_per_dp
-        # The VA035 connector at 74ce8f70 supplied these settings. Keep
-        # fixed-count single-operator builds and static CP groups unchanged.
         self.merge_capacity = _C._async_merge_capacity
         dynamic = width == 1 and self.merge_capacity > 1
         self.merge_limit = 1
@@ -117,11 +115,13 @@ class AsyncMegaBuffer:
             default = "interleaved" if self.merge_capacity > 1 else "contiguous"
             source_order = os.environ.get("AFD_DG_SOURCE_ORDER", default)
         transport = selected_transport(combine_transport)
-        self.ffn_profile = profile_enabled()
+        # An invalid value must participate in agreement too. Raising on
+        # just one rank here strands its peers in the collective or Store.
+        profile = os.environ.get("AFD_DG_FFN_PROFILE", "0")
         config = [
             self.merge_capacity,
             self.merge_limit,
-            1 + int(self.ffn_profile),
+            {"0": 1, "1": 2}.get(profile, 0),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
@@ -139,15 +139,11 @@ class AsyncMegaBuffer:
             )
             dist.all_gather_into_tensor(configs, local, group=group)
             agreed = configs.view(group.size(), -1).cpu().tolist()
-            name = backend.get_hccl_comm_name(self.rank)
         else:
-            # The VA035 workers have separate four-rank default groups. Use
-            # their common TCPStore to bootstrap the eight AIV peer mappings
-            # without issuing an AICPU collective on the union communicator.
+            # Workers with separate role groups bootstrap all AIV peer
+            # mappings through their common TCPStore.
             union_store.set(f"config/{self.rank}", bytes(config))
             agreed = [list(union_store.get(f"config/{i}")) for i in range(group.size())]
-            name = backend.get_hccl_comm_name(self.rank, init_comm=True)
-            self._barrier("comm")
         if 0 in config or any(item != config for item in agreed):
             raise ValueError(
                 "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
@@ -156,6 +152,12 @@ class AsyncMegaBuffer:
                 f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity}), "
                 f"got {width}/{source_order}/{transport}: {agreed}"
             )
+        if union_store is None:
+            name = backend.get_hccl_comm_name(self.rank)
+        else:
+            name = backend.get_hccl_comm_name(self.rank, init_comm=True)
+            self._barrier("comm")
+        self.ffn_profile = profile == "1"
         self.source_order = source_order
         self.combine_transport = transport
         self.attn_ranks_per_dp = width
@@ -181,8 +183,7 @@ class AsyncMegaBuffer:
         self._barrier("registered")
 
     def _exchange_ports(self, port: int) -> list[int]:
-        # VA035 has two default process groups, so the port exchange must
-        # use the same eight-rank Store as the peer mapping handshake.
+        # Use the same bootstrap mechanism as the peer mapping handshake.
         size = self.group.size()
         if self.union_store is not None:
             self.union_store.set(f"dg/urma/{self.rank}", str(port))
