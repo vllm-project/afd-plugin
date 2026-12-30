@@ -7,6 +7,8 @@
 
 """Single-node 4A4F UBMEM endpoint and two independent DBO slot lifetimes."""
 
+import json
+import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,6 +37,21 @@ SOURCE_ORDERS = ("contiguous", "interleaved")
 COMBINE_TRANSPORTS = ("mte", "urma")
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
+
+
+def _clamp_code(value: float) -> int:
+    # Mirror the endpoint's float -> BF16 conversion. Reserve zero for invalid
+    # inputs, including finite floats that overflow when rounded to BF16.
+    try:
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            return 0
+        scalar = torch.tensor(
+            value or 0.0, dtype=torch.float32, device="cpu"
+        ).bfloat16()
+    except (TypeError, ValueError, OverflowError, RuntimeError):
+        return 0
+    return int(scalar.view(torch.int16).item()) + 1 if scalar.isfinite().item() else 0
 
 
 def profile_enabled() -> bool:
@@ -125,6 +142,9 @@ class AsyncMegaBuffer:
         config = [
             self.merge_capacity,
             self.merge_limit,
+            _clamp_code(clamp),
+            *_C._async_dims,
+            *_C._async_workspace_bytes,
             {"0": 1, "1": 2}.get(profile, 0),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
@@ -135,27 +155,15 @@ class AsyncMegaBuffer:
             else 0,
         ]
         self.union_store = union_store
+        self._agree(
+            "config",
+            config,
+            "clamp, compiled layout, AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
+            f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
+            f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
+            f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity})",
+        )
         backend = group._get_backend(torch.device("npu"))
-        if union_store is None:
-            local = torch.tensor(config, dtype=torch.int32, device="npu")
-            configs = torch.empty(
-                group.size() * len(config), dtype=torch.int32, device="npu"
-            )
-            dist.all_gather_into_tensor(configs, local, group=group)
-            agreed = configs.view(group.size(), -1).cpu().tolist()
-        else:
-            # Workers with separate role groups bootstrap all AIV peer
-            # mappings through their common TCPStore.
-            union_store.set(f"config/{self.rank}", bytes(config))
-            agreed = [list(union_store.get(f"config/{i}")) for i in range(group.size())]
-        if 0 in config or any(item != config for item in agreed):
-            raise ValueError(
-                "Ranks must agree on AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
-                f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
-                f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
-                f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity}), "
-                f"got {width}/{source_order}/{transport}: {agreed}"
-            )
         if union_store is None:
             name = backend.get_hccl_comm_name(self.rank)
         else:
@@ -168,7 +176,7 @@ class AsyncMegaBuffer:
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
-        self.endpoint = _C._AsyncEndpoint(self.rank, name, clamp, width)
+        self.endpoint = _C._AsyncEndpoint(self.rank, name, float(clamp), width)
         self.endpoint.interleaved = source_order == "interleaved"
         if dynamic and self.rank >= ATTENTION:
             self.endpoint.set_merge_limit(self.merge_limit)
@@ -185,6 +193,22 @@ class AsyncMegaBuffer:
         self.closed = False
         torch.npu.synchronize()
         self._barrier("registered")
+
+    def _agree(self, phase: str, values: list[int], fields: str) -> None:
+        # Workspace sizes can exceed 4 GiB. Both transports carry full integers.
+        size = self.group.size()
+        if self.union_store is None:
+            local = torch.tensor(values, dtype=torch.int64, device="npu")
+            peers = torch.empty(size * len(values), dtype=torch.int64, device="npu")
+            dist.all_gather_into_tensor(peers, local, group=self.group)
+            agreed = peers.view(size, -1).cpu().tolist()
+        else:
+            self.union_store.set(f"{phase}/{self.rank}", json.dumps(values))
+            agreed = [
+                json.loads(self.union_store.get(f"{phase}/{i}")) for i in range(size)
+            ]
+        if 0 in values or any(peer != values for peer in agreed):
+            raise ValueError(f"Ranks must agree on valid {fields}, got {agreed}")
 
     def _exchange_ports(self, port: int) -> list[int]:
         # Use the same bootstrap mechanism as the peer mapping handshake.
@@ -213,12 +237,14 @@ class AsyncMegaBuffer:
         return tuple(range(start, start + self.attn_ranks_per_dp))
 
     def bind_weights(self, layers: Sequence[Layer]) -> None:
-        """Supply DG-transformed L1/L2 pairs, shared on A and routed on F."""
-        if self.closed or self.layers or not 1 <= len(layers) <= LAYERS:
-            raise ValueError("Bind once with one to forty ordered layers")
+        """Collectively bind the same number of shared (A) and routed (F) layers."""
+        if self.closed or self.layers:
+            raise ValueError("Bind once on an open buffer")
+        count = len(layers)
+        self._agree("layers", [count if 1 <= count <= LAYERS else 0], "layer count")
         self.endpoint.bind(list(layers))
         torch.npu.synchronize()
-        self.layers = len(layers)
+        self.layers = count
 
     def check_active(self) -> None:
         if self.closed or not self.layers or self.device != torch.npu.current_device():
