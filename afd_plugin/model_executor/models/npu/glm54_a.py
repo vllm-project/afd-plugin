@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import copy
+from dataclasses import dataclass, field
 
 import torch
 from torch import nn
@@ -34,6 +35,12 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     glm54_kv_b_proj_weight_name,
     map_glm54_checkpoint_weight,
 )
+
+
+@dataclass
+class _PendingKv:
+    weight: torch.Tensor | None = None
+    scales: set[str] = field(default_factory=set)
 
 
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
@@ -298,6 +305,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
         validate_glm54_afd_common_config(vllm_config)
         self.afd_config = afd_config
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._loaded_cycle_gates: set[str] | None = None
 
     def load_weights(
         self,
@@ -305,7 +313,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
     ) -> set[str]:
         layout = self.model.loop_layout
         quant_config = getattr(self, "quant_config", None)
-        pending_kv: dict[str, dict[str, object]] = {}
+        pending_kv: dict[str, _PendingKv] = {}
 
         def canonical_name(raw_name: str, tensor: torch.Tensor) -> str | None:
             mapped, _ = map_glm54_checkpoint_weight(
@@ -333,12 +341,11 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
             canonical = canonical_name(raw_weight, tensor)
             if canonical is None:
                 return
-            entry = pending_kv.setdefault(canonical, {})
+            entry = pending_kv.setdefault(canonical, _PendingKv())
             if scale_suffix is None:
-                entry["weight"] = tensor
+                entry.weight = tensor
                 return
-            scales = entry.setdefault("scales", set())
-            scales.add(scale_suffix)
+            entry.scales.add(scale_suffix)
 
         def physical_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
@@ -359,8 +366,8 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
                 yield name, tensor
 
             for canonical, entry in pending_kv.items():
-                weight = entry.get("weight")
-                scales = entry.get("scales", set())
+                weight = entry.weight
+                scales = entry.scales
                 if weight is None:
                     if scales:
                         raise ValueError(

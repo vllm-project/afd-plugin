@@ -369,7 +369,7 @@ def _load_glm54_a_weights(monkeypatch, weights):
     pytest.importorskip("vllm_ascend")
     from afd_plugin.model_executor.models.npu import glm54_a
 
-    seen: list[tuple[str, torch.Tensor]] = []
+    seen: list[tuple[str, object]] = []
 
     def fake_load_weights(_self, stream):
         seen.extend(stream)
