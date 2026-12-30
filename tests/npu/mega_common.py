@@ -83,6 +83,11 @@ def arguments(performance: bool) -> argparse.Namespace:
         action="store_true",
         help="Reuse the Store with changed settings and one delayed peer.",
     )
+    parser.add_argument(
+        "--check-idle",
+        action="store_true",
+        help="Hold A1's first publication until each F reports an idle return.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     valid = (
@@ -97,6 +102,7 @@ def arguments(performance: bool) -> argparse.Namespace:
                 and args.iterations >= len(MERGE_PATTERNS)
             )
         )
+        and not (args.check_idle and args.check_merge)
         and 0 < args.tokens <= args.capacity
         and 1 <= args.layers <= 40
         and (args.hidden, args.intermediate, args.experts, args.top_k)
@@ -340,6 +346,7 @@ def run(performance: bool) -> int:
     import torch_npu
 
     from afd_plugin.connectors.npu.async_mega import ops
+    from afd_plugin.connectors.npu.async_mega.ops.mega.async_mega import RECEIPT_WORDS
 
     limit = ops._C._async_merge_capacity if args.check_merge else 1
     os.environ.setdefault("AFD_DG_MERGE_LIMIT", str(limit))
@@ -391,6 +398,17 @@ def run(performance: bool) -> int:
     total = (
         preflight + args.warmup + args.iterations if performance else args.iterations
     )
+    # A fixed group has a single receipt. CP1 keeps the full compiled layout
+    # even when merging is disabled. Allocate before the timing window.
+    calls = args.attention_ranks // args.tp
+    if rank >= args.attention_ranks and not args.check_merge:
+        receipts = torch.empty(
+            (calls, buffer.merge_capacity if args.tp == 1 else 1, RECEIPT_WORDS),
+            device="npu",
+            dtype=torch.int32,
+        )
+    idle_store = dist.distributed_c10d._get_default_store() if args.check_idle else None
+    idle_keys = [f"mega-idle/{r}" for r in range(args.attention_ranks, world)]
     profiler = None
     if args.trace:
         profiler = torch_npu.profiler.profile(
@@ -418,24 +436,50 @@ def run(performance: bool) -> int:
         dist.barrier()
         begin = time.perf_counter()
         events = []
-        calls = 2 if rank < args.attention_ranks else args.attention_ranks // args.tp
-        for _ in range(calls + 1):
+        for _ in range(3 if cpu_input is not None else calls + 1):
             events.append(torch.npu.Event(enable_timing=True))
         events[0].record()
         output = None
         if cpu_input is not None:
+            if idle_store is not None and iteration == 0 and rank == 1:
+                idle_store.wait(idle_keys, timeout)
             ticket = ops.async_attn_send(buffer, 0, layer)
             events[1].record()
             output = ops.async_attn_recv(buffer, ticket)
             events[2].record()
+            events[-1].synchronize()
+            end = time.perf_counter()
         else:
-            for call in range(calls):
-                # Exactly one call per published DP. The kernel selects the
-                # ready DP/layer; the host does not pass a source or generation.
-                ops.async_mega_ffn(buffer)
-                events[call + 1].record()
-        events[-1].synchronize()
-        wall_ms = (time.perf_counter() - begin) * 1000
+            # Prepost the whole batch. Read receipts once after its last event,
+            # outside the normal timing window, and only replace idle calls.
+            remaining = calls
+            completed = []
+            attempts = 0
+            while remaining:
+                if time.perf_counter() - begin >= args.timeout_seconds:
+                    raise TimeoutError(f"F rank {rank} still needs {remaining} claims")
+                for receipt in receipts[:remaining]:
+                    ops.async_mega_ffn(buffer, receipt)
+                    attempts += 1
+                    if attempts == len(events):
+                        events.append(torch.npu.Event(enable_timing=True))
+                    events[attempts].record()
+                events[-1].synchronize()
+                end = time.perf_counter()
+                for index, batch in enumerate(
+                    receipts[:remaining].cpu().tolist(), start=attempts - remaining
+                ):
+                    generation, lane = batch[0][:2]
+                    if generation:
+                        completed.append(index)
+                    elif lane != -1:
+                        raise RuntimeError("FFN closed before consuming all tickets")
+                remaining = calls - len(completed)
+                if idle_store is not None and iteration == 0 and attempts == calls:
+                    if not remaining:
+                        raise RuntimeError("Expected an idle FFN receipt")
+                    idle_store.set(f"mega-idle/{rank}", "1")
+        wall_ms = (end - begin) * 1000
         item: dict = {
             "rank": rank,
             "iteration": iteration,
@@ -451,8 +495,9 @@ def run(performance: bool) -> int:
                 assert cpu_input is not None
                 item.update(check_output(args, cpu_input, output, layer, performance))
         else:
+            item["idle_returns"] = attempts - calls
             item["mega_ffn_calls_ms"] = [
-                events[i].elapsed_time(events[i + 1]) for i in range(calls)
+                events[i].elapsed_time(events[i + 1]) for i in completed
             ]
         reports: list[dict | None] = [None] * world
         dist.all_gather_object(reports, item)

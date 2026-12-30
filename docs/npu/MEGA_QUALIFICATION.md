@@ -31,6 +31,23 @@ per-owner receipts against the input routes including generation, lane,
 layer and rows, then checks every returned row against the CPU reference.
 The output records each actual claim. These barriers are for correctness only.
 
+For a delayed publisher, add `--check-idle` to ordinary precision or
+performance runs. On the first round A1 waits for every F to return idle.
+This delays one DP at CP1 and one group member at CP2 or CP4. Use a fresh
+output directory per run. For example:
+
+```bash
+for cp in 1 2 4; do
+  precision --tp "$cp" --check-idle --tokens 8 --iterations 2 --output "results/idle-$cp"
+done
+```
+
+Each F submits all expected calls before reading their receipts together.
+Idle returns are counted and replaced within the round timeout. Per-call
+statistics include only useful claims. Round times include any idle waits
+and retries. Use `--check-reinit` to reuse the same Store with a changed
+clamp and one delayed rank before the measured run.
+
 ### Single-slot timing
 
 Use a 4A4F build for these commands. Timing and ordinary CP1 precision
