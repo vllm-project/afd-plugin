@@ -508,8 +508,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     # model_runner.py at 86f638ed289d480cac305f2a94b1fdbfbe74f3b5. Ascend
     # consumes num_dummy_reqs before delegating to vLLM 0.36.0, whose
     # GPUModelRunner.execute_model defines the return type.
-    # Delegation exception: the upstream method is intentionally not copied;
-    # only this narrow provider/profiler wrapper is AFD-specific.
+    # Delegation exception: keep native execution and use its metadata bypass
+    # for idle DBO steps until Ascend supports lightweight V4.1 idle metadata.
     # Async CAM uses the native DP opt-out for requests and profile/dummy
     # execution. The scope leaves TP collectives and the configured topology intact.
     # Removal/upstream plan: delete this wrapper when vLLM exposes a plugin
@@ -529,6 +529,20 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # ### PATCH START: scope AFD metadata provider/replay and profiler step.
         step_afd_npu_profiler(self.prof)
+        if (
+            dummy_run
+            and not is_profile
+            and self.vllm_config.parallel_config.enable_dbo
+            and is_v41_mega_attention(self.vllm_config, self.afd_config)
+            and self.model.use_flashmla
+            and self.model_state.is_runtime_idle_dp_run
+        ):
+            # Keep Engram and A/F handoffs, but avoid initializing a third
+            # set of full-capacity metadata for an idle, non-DBO forward.
+            # An active parent replay still needs prepare() to reset its rows.
+            replay = self.model_state.decoder_replay_state
+            if replay is None or replay.slots is None:
+                skip_attn_for_dummy_run = True
         use_fullgraph_replay_hook = (
             self.vllm_config.compilation_config.cudagraph_mode
             in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY)
