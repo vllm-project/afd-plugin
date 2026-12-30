@@ -20,6 +20,9 @@ namespace deep_gemm::urma {
 
 // CANN 9.2 UBC_CTP descriptors, matching the validated DeepEP WRITE/NOP path
 constexpr uint32_t kNumWQEBBBytes = 64;
+// UMDK udma_u_jfs.h: UDMA_OPCODE_READ=6, WRITE=3 (SQE bits 40..47).
+// Both use one SGE. READ uses the remote token/VA as source and the local SGE as destination.
+constexpr uint64_t kReadHeader = 0x0000060030010000ULL;
 constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
 
@@ -122,7 +125,7 @@ struct Jetty {
         }
     }
 
-    // Acquire the stage before filling WRITEs from its first slot.
+    // Acquire the stage before filling transfers from its first slot.
     __aicore__ void begin_stage(uint32_t head) {
         if constexpr (kNumRanks > 1)
             wait<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
@@ -132,22 +135,32 @@ struct Jetty {
     }
 
     __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+        return transfer_at(kWriteHeader, head, peer_idx, dst_offset, src, num_bytes);
+    }
+
+    __aicore__ uint32_t read_at(uint32_t head, uint32_t peer_idx, uint64_t src_offset, __gm__ void* dst, uint32_t num_bytes) {
+        return transfer_at(kReadHeader, head, peer_idx, src_offset, dst, num_bytes);
+    }
+
+    __aicore__ uint32_t transfer_at(uint64_t header, uint32_t head, uint32_t peer_idx, uint64_t remote_offset,
+                                    __gm__ const void* local, uint32_t num_bytes) {
         assert(peer_idx < kNumRanks and peer_idx != rank_idx);
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
-        assert(dst_offset <= peer.size and num_bytes <= peer.size - dst_offset);
+        assert(remote_offset <= peer.size and num_bytes <= peer.size - remote_offset);
+        assert(num_written_wqes < kNumWQEPerStage - 1);
         const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) * kNumWQEBBBytes / sizeof(uint64_t);
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
-        wqe[0] = kWriteHeader | owner | slot_idx;
-        // Words 1..7: token, EID[0..1], token value, destination, byte count, source
+        wqe[0] = header | owner | slot_idx;
+        // Words 1..7: token, EID[0..1], token value, remote VA, byte count, local VA
         wqe[1] = peer.tp_token;
         wqe[2] = peer.eid[0];
         wqe[3] = peer.eid[1];
         wqe[4] = peer.token_value;
-        wqe[5] = peer.base + dst_offset;
+        wqe[5] = peer.base + remote_offset;
         wqe[6] = num_bytes;
-        wqe[7] = reinterpret_cast<uint64_t>(src);
+        wqe[7] = reinterpret_cast<uint64_t>(local);
         ++ num_written_wqes;
         return head + 1;
     }
@@ -166,7 +179,7 @@ struct Jetty {
     __aicore__ uint32_t append_checkpoint(uint32_t head) {
         if constexpr (kNumRanks == 1)
             return head;
-        // One NOP fences prior WRITEs and requests completion.
+        // One NOP fences prior transfers and requests completion.
         assert(head - state->start_head < state->sq_depth);
         const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
         const uint64_t position_mask = (1ULL << 31) | (state->sq_depth - 1);
@@ -176,11 +189,11 @@ struct Jetty {
         return head + 1;
     }
 
-    // Copy WRITEs across at most one SQ wrap, then copy the optional NOP separately.
-    __aicore__ void flush_stage() {
+    // Copy descriptors across at most one SQ wrap, then copy the optional NOP separately.
+    __aicore__ void flush_stage(bool release_credit = true) {
         const uint32_t num_wqes = num_written_wqes + has_nop;
         if (num_wqes == 0) {
-            if constexpr (kNumRanks > 1)
+            if (kNumRanks > 1 && release_credit)
                 notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
             return;
         }
@@ -206,13 +219,14 @@ struct Jetty {
                                 src + (kNumWQEPerStage - 1) * kNumWQEBBBytes, 1, kNumWQEBBBytes,
                                 static_cast<asc_store_l2_cache_mode>(12), kNumWQEBBBytes, kNumWQEBBBytes);
         }
-        notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
+        if (release_credit)
+            notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
         stage_idx = (stage_idx + 1) % kNumWQEStages;
         num_written_wqes = 0;
         has_nop = false;
     }
 
-    // Consume the NOP already prepared by pull; the caller commits this ready prefix
+    // Consume the NOP already prepared by the caller; the caller commits this ready prefix
     __aicore__ void advance_checkpoint() {
         state->head += kNumRanks == 1 ? 0 : 1;
         ++ state->completions;
@@ -232,7 +246,7 @@ struct Jetty {
             return tail;
         // Never release the output ring or publish a successful ticket on an error CQE.
         if (header >> 16) {
-            __asc_aicore::printf("URMA Combine CQ error rank=%u tail=%u header=%x\n", rank_idx, tail, header);
+            __asc_aicore::printf("URMA CQ error rank=%u tail=%u header=%x\n", rank_idx, tail, header);
             trap();
         }
         const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(state->sq_tail);
@@ -240,6 +254,8 @@ struct Jetty {
         // CQEs count checkpoints; recover the completed SQ WQEBB from the CQE
         const uint32_t completed_slot = asc_load_dev(cqe + 1) & (state->sq_depth - 1);
         const uint32_t completed_head = sq_tail + ((completed_slot - sq_tail) & (state->sq_depth - 1)) + 1;
+        // A reader may have later blocks in flight. Only reclaim this prefix.
+        state->start_head = completed_head;
         ++ state->completed;
         asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail), state->completed);
         asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_doorbell), state->completed & 0x00ffffffu);

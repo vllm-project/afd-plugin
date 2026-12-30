@@ -42,30 +42,7 @@ struct UrmaChannels {
 
     using ExchangePorts = std::function<std::vector<uint16_t>(uint16_t)>;
 
-    UrmaChannels() = default;
-    UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
-                 uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const ExchangePorts& exchange_ports): UrmaChannels() {
-        if (num_ranks == 1)
-            return;
-        uint32_t* layers = nullptr;
-        uint32_t num_layers = 0;
-        DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers >= 2);
-        const auto layer = layers[1];
-        std::vector<CommLink> peers;
-        for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
-            if (peer_idx == rank_idx)
-                continue;
-            CommLink* links = nullptr;
-            uint32_t num_links = 0;
-            DG_HCOMM_CHECK(HcclRankGraphGetLinks(comm, layer, rank_idx, peer_idx, &links, &num_links));
-            uint32_t link_idx = 0;
-            while (link_idx < num_links and links[link_idx].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP)
-                ++ link_idx;
-            DJ_HOST_ASSERT(link_idx < num_links, "No UBC_CTP link to rank {}", peer_idx);
-            peers.push_back(links[link_idx]);
-        }
+    static void validate_local_endpoint(const std::vector<CommLink>& peers) {
         const auto& local = peers.front().srcEndpointDesc;
         for (const auto& peer: peers) {
             DJ_HOST_ASSERT(peer.srcEndpointDesc.protocol == local.protocol and
@@ -74,6 +51,14 @@ struct UrmaChannels {
                            peer.srcEndpointDesc.loc.locType == local.loc.locType and
                            std::memcmp(peer.srcEndpointDesc.loc.raws, local.loc.raws, sizeof(local.loc.raws)) == 0);
         }
+    }
+
+    UrmaChannels() = default;
+    UrmaChannels(void* buffer, uint64_t num_bytes, uint32_t rank_idx, uint32_t num_ranks,
+                 uint32_t num_jetties, const std::string& buffer_name,
+                 const ExchangePorts& exchange_ports, const std::vector<CommLink>& peers): UrmaChannels() {
+        DJ_HOST_ASSERT(num_ranks > 1 && peers.size() == num_ranks - 1);
+        const auto& local = peers.front().srcEndpointDesc;
         DG_HCOMM_CHECK(HcommEndpointCreate(&local, &endpoint));
         CommMem region{};
         region.type = COMM_MEM_TYPE_DEVICE;

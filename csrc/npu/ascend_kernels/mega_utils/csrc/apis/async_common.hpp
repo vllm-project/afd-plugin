@@ -19,6 +19,7 @@ using Layer = std::tuple<Pair, Pair>;
 
 struct Endpoint {
     const uint32_t rank, width;
+    PeerLinks links;
     SymmBuffer handle;
     // Own the tensors behind every pointer until the endpoint has drained.
     std::vector<Layer> layers;
@@ -26,14 +27,57 @@ struct Endpoint {
     const float clamp;
     uint32_t merge_limit = 1;
     bool interleaved = false;
-    void* combine_channels = nullptr;
+    bool send_bucket = false;
+    bool early_reduce = false;
+    void* channels = nullptr;
+    void* p1_channels = nullptr;
+    uint32_t mesh_aivs = 0, p1_aivs = 0;
+    uint32_t p1_readers = 0, mesh_writers = 0;
+    bool urma_dispatch = false;
+    bool urma_combine = false;
 
-    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports) {
-        DJ_HOST_ASSERT(handle.registration && combine_channels == nullptr && layers.empty());
-        // Each AIV1 owns one send queue. All ranks also expose a registered peer buffer.
-        handle.registration->init_urma(kNumAICores, exchange_ports);
-        combine_channels = handle.registration->urma->device_channels;
-        DJ_HOST_ASSERT(combine_channels != nullptr);
+    void init_urma(const UrmaChannels::ExchangePorts& exchange_ports, bool dispatch, bool combine) {
+        DJ_HOST_ASSERT(handle.registration && channels == nullptr && layers.empty() && (dispatch || combine));
+        // The channel table starts with one mapping per peer. Use independent
+        // SQ/CQ pairs for each active direction, with one writer per AIV1.
+        handle.registration->init_urma(kNumAICores * (dispatch + combine), exchange_ports, links.p2);
+        channels = handle.registration->urma->device_channels;
+        DJ_HOST_ASSERT(channels != nullptr);
+        urma_dispatch = dispatch;
+        urma_combine = combine;
+    }
+
+    void init_mesh(const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange,
+                   uint32_t readers, uint32_t writers) {
+        DJ_HOST_ASSERT(handle.registration && layers.empty() && writers <= kNumAICores && (!writers || urma_combine));
+        DJ_HOST_ASSERT(!readers || (readers == mesh_aivs && (urma_dispatch || readers == kNumAICores)));
+        if (readers)
+            urma_dispatch = true;
+        handle.registration->init_mesh_channels(links.mesh, kAttention, readers, writers, exchange);
+        mesh_writers = writers;
+    }
+
+    void init_p1(const UrmaChannels::ExchangePorts& exchange_ports,
+                 uint32_t writers, uint32_t readers) {
+        DJ_HOST_ASSERT(handle.registration && channels && !p1_channels && layers.empty() && (writers || readers));
+        DJ_HOST_ASSERT(!writers || (urma_combine && writers <= kNumAICores - mesh_writers));
+        DJ_HOST_ASSERT(!readers || (urma_dispatch && readers <= kNumAICores - mesh_aivs));
+        // Use the same core offsets as P2. With Combine enabled, reads start at 32.
+        handle.registration->init_urma(kNumAICores * (urma_combine + (readers != 0)), exchange_ports, links.p1, true);
+        p1_channels = handle.registration->urma_p1->device_channels;
+        DJ_HOST_ASSERT(p1_channels);
+        p1_aivs = writers;
+        p1_readers = readers;
+    }
+
+    void set_early_reduce(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        early_reduce = enabled;
+    }
+
+    void set_send_bucket(bool enabled) {
+        DJ_HOST_ASSERT(layers.empty());
+        send_bucket = enabled;
     }
 
     void set_merge_limit(uint32_t limit) {
@@ -41,8 +85,12 @@ struct Endpoint {
         merge_limit = limit;
     }
 
-    Endpoint(uint32_t rank, const std::string& name, float clamp, uint32_t width):
-        rank(rank), width(width), handle(rank, kWorld, name, kBytes), clamp(static_cast<float>(c10::BFloat16(clamp))) {
+    Endpoint(const PeerLinks& plan, float clamp, uint32_t width, uint32_t mesh_readers, bool paired_mte):
+        rank(plan.rank), width(width), links(plan), handle(plan, kBytes, paired_mte ? kAttention : 0),
+        clamp(static_cast<float>(c10::BFloat16(clamp))), mesh_aivs(mesh_readers) {
+        DJ_HOST_ASSERT(mesh_readers <= kNumAICores);
+        if (paired_mte)
+            handle.registration->init_mte_reads();
         DJ_HOST_ASSERT(valid_width(width));
         DJ_HOST_ASSERT(std::isfinite(clamp) && clamp >= 0);
     }

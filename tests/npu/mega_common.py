@@ -17,9 +17,11 @@ import statistics
 import subprocess
 import time
 from collections import Counter
+from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from tests.npu import mega_reference
 
@@ -88,8 +90,26 @@ def arguments(performance: bool) -> argparse.Namespace:
         action="store_true",
         help="Hold A1's first publication until each F reports an idle return.",
     )
+    parser.add_argument(
+        "--check-routing",
+        action="store_true",
+        help="Compare one uneven CP1 round with the original routing path.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.check_routing and (
+        performance
+        or args.tp != 1
+        or not args.uneven
+        or args.iterations != 1
+        or args.check_idle
+        or args.check_merge
+        or args.check_reinit
+        or args.trace
+    ):
+        parser.error(
+            "--check-routing requires CP1 precision, --uneven and --iterations 1"
+        )
     valid = (
         (args.attention_ranks, args.ffn_ranks) == (4, 4)
         and args.tp in (1, 2, 4)
@@ -335,6 +355,49 @@ def merge_round(
     )
 
 
+def direct_control(
+    args: argparse.Namespace, group: torch.distributed.ProcessGroup, bank: list
+) -> torch.Tensor | None:
+    """Replay the same layer, weights and seeds through the original transport."""
+    import torch
+    import torch.distributed as dist
+
+    from afd_plugin.connectors.npu.async_mega import ops
+
+    with patch.dict(
+        os.environ,
+        {
+            "AFD_DG_MERGE_LIMIT": "1",
+            "AFD_DG_DISPATCH_TRANSPORT": "mte",
+            "AFD_DG_DISPATCH_MESH_AIVS": "auto",
+            "AFD_DG_DISPATCH_P1_AIVS": "0",
+            "AFD_DG_COMBINE_TRANSPORT": "urma",
+            "AFD_DG_COMBINE_MESH_AIVS": "0",
+            "AFD_DG_COMBINE_P1_AIVS": "0",
+            "AFD_DG_SEND_BUCKET": "0",
+            "AFD_DG_EARLY_REDUCE": "0",
+        },
+    ):
+        control = ops.AsyncMegaBuffer(group, clamp=args.clamp)
+        ops.precompile_async(arch=3510)
+    control.bind_weights(bank)
+    attention = control.rank < args.attention_ranks
+    if attention:
+        prepare_input(args, control, 0, 0)
+        ticket = ops.async_attn_send(control, 0, 0)
+    # All four Sends must be visible for the four limit-one claims on each F.
+    torch.npu.synchronize()
+    dist.barrier()
+    result = None
+    if attention:
+        result = ops.async_attn_recv(control, ticket).cpu()
+    else:
+        for _ in range(args.attention_ranks):
+            ops.async_mega_ffn(control)
+    control.finish()
+    return result
+
+
 def run(performance: bool) -> int:
     args = arguments(performance)
     config = vars(args) | {"output": str(args.output), "performance": performance}
@@ -372,6 +435,14 @@ def run(performance: bool) -> int:
     dist.barrier()
     store = None
     bank = None
+    control_output = None
+    if args.check_routing:
+        threshold = ops._C._async_send_bucket_min_tokens
+        if args.tokens != threshold + 1:
+            raise ValueError(f"--check-routing needs --tokens {threshold + 1}")
+        bank = weight_bank(args, rank)
+        control_output = direct_control(args, group, bank)
+        dist.barrier()
     if args.check_reinit:
         store = dist.PrefixStore("reinit", dist.distributed_c10d._get_default_store())
         first = ops.AsyncMegaBuffer(group, union_store=store, clamp=0.0)
@@ -386,11 +457,19 @@ def run(performance: bool) -> int:
     buffer = ops.AsyncMegaBuffer(
         group, attn_ranks_per_dp=args.tp, clamp=args.clamp, union_store=store
     )
+    if args.check_routing and not (
+        buffer.options.bucket
+        and buffer.options.early_reduce
+        and buffer.options.dispatch == buffer.options.combine == "urma"
+    ):
+        raise ValueError("--check-routing requires URMA, bucketing and early reduction")
     if buffer.merge_limit != limit:
         raise ValueError(f"This measurement requires AFD_DG_MERGE_LIMIT={limit}")
     ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
     buffer.bind_weights(bank if bank is not None else weight_bank(args, rank))
     config["source_order"] = buffer.source_order
+    config["operator_options"] = asdict(buffer.options)
+    config["compiled_rows_per_slot"] = ops._C._async_dims[3]
     torch.npu.synchronize()
     rounds: list[dict] = []
     passed = True
@@ -494,6 +573,14 @@ def run(performance: bool) -> int:
             if validate:
                 assert cpu_input is not None
                 item.update(check_output(args, cpu_input, output, layer, performance))
+                if control_output is not None:
+                    item["vs_direct"] = mega_reference.compare(
+                        output.cpu(),
+                        control_output,
+                        relative_l2=args.relative_l2,
+                        peak_error=args.peak_error,
+                        atol=args.atol,
+                    )
         else:
             item["idle_returns"] = attempts - calls
             item["mega_ffn_calls_ms"] = [
@@ -502,7 +589,11 @@ def run(performance: bool) -> int:
         reports: list[dict | None] = [None] * world
         dist.all_gather_object(reports, item)
         records = [record for record in reports if record is not None]
-        good = all(record.get("accuracy", {}).get("passed", True) for record in records)
+        good = all(
+            record.get("accuracy", {}).get("passed", True)
+            and record.get("vs_direct", {}).get("passed", True)
+            for record in records
+        )
         passed = passed and good
         if rank == 0:
             rounds.append(

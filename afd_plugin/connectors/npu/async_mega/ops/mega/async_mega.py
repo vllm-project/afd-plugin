@@ -18,6 +18,13 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
+from .options import (
+    AGREEMENT_WORDS,
+    OperatorOptions,
+    check_agreement,
+    setup_phase,
+    switched_eids,
+)
 
 (
     ATTENTION,
@@ -34,7 +41,6 @@ from .. import _C
 MAX_GENERATION = (1 << 32) - 1
 DEFAULT_CLAMP = 10.0
 SOURCE_ORDERS = ("contiguous", "interleaved")
-COMBINE_TRANSPORTS = ("mte", "urma")
 Pair = tuple[torch.Tensor, torch.Tensor]
 Layer = tuple[Pair, Pair]
 
@@ -114,6 +120,7 @@ class AsyncMegaBuffer:
         union_store: dist.Store | None = None,
         source_order: str | None = None,
         combine_transport: str | None = None,
+        dispatch_transport: str | None = None,
     ):
         if group.size() != ATTENTION + OWNERS or not 0 <= group.rank() < group.size():
             raise ValueError("Expected an ordered A0..3,F0..3 HCCL group")
@@ -145,15 +152,25 @@ class AsyncMegaBuffer:
             _clamp_code(clamp),
             *_C._async_dims,
             *_C._async_workspace_bytes,
+            _C._async_send_bucket_min_tokens,
             {"0": 1, "1": 2}.get(profile, 0),
             width if type(width) is int and width in (1, 2, 4) else 0,
             SOURCE_ORDERS.index(source_order) + 1
             if source_order in SOURCE_ORDERS
             else 0,
-            COMBINE_TRANSPORTS.index(transport) + 1
-            if transport in COMBINE_TRANSPORTS
-            else 0,
         ]
+        # Always participate, even if one rank has a bad split or rootinfo.
+        # Encode faults with the same vector length as a successful setup.
+        try:
+            options = OperatorOptions.resolve(dispatch_transport, transport)
+            p2_eids, p1_eids = switched_eids(options, group.size())
+            route_config = options.agreement(p2_eids, p1_eids)
+            problem = ""
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            options = None
+            problem = f" ({exc})"
+            route_config = [0] * AGREEMENT_WORDS
+        config.extend(route_config)
         # Collective constructions run in the same order on every rank.
         # A delayed peer gets the same ordinal without reading a stale epoch.
         if union_store is not None:
@@ -165,9 +182,11 @@ class AsyncMegaBuffer:
             config,
             "clamp, compiled layout, AFD_DG_FFN_PROFILE, attn_ranks_per_dp (1/2/4), "
             f"AFD_DG_SOURCE_ORDER {SOURCE_ORDERS}, "
-            f"AFD_DG_COMBINE_TRANSPORT {COMBINE_TRANSPORTS}, "
+            f"AsyncMega transports, planes and kernel settings{problem}, "
             f"merge capacity and AFD_DG_MERGE_LIMIT (1..{self.merge_capacity})",
         )
+        assert options is not None  # Invalid options fail collective agreement above.
+        self.options = options
         backend = group._get_backend(torch.device("npu"))
         if union_store is None:
             name = backend.get_hccl_comm_name(self.rank)
@@ -177,16 +196,38 @@ class AsyncMegaBuffer:
         self.ffn_profile = profile == "1"
         self.source_order = source_order
         self.combine_transport = transport
+        self.dispatch_transport = options.dispatch
         self.attn_ranks_per_dp = width
         self.dp_size = ATTENTION // width
         self.dp_id = self.rank // width if self.rank < ATTENTION else None
         self.cp_rank = self.rank % width if self.rank < ATTENTION else None
-        self.endpoint = _C._AsyncEndpoint(self.rank, name, float(clamp), width)
+        # Identical rootinfo does not guarantee an identical live HCCL graph.
+        # Keep the selected links for registration and every Mesh pairing round.
+        with setup_phase("links", self._agree):
+            links = _C._AsyncLinks(
+                name,
+                self.rank,
+                options.switched_read or options.combine == "urma",
+                bool(options.mesh_readers or options.combine_mesh),
+                p2_eids,
+                p1_eids,
+            )
+        # Paired UB_MEM aliases can only be checked after mapping. Reject a
+        # missing alias on every rank before starting any port exchange.
+        with setup_phase("mapping", self._agree):
+            self.endpoint = _C._AsyncEndpoint(
+                links,
+                float(clamp),
+                width,
+                options.dispatch_mesh or 0,
+                options.paired_mte,
+            )
+        self.endpoint.set_send_bucket(options.bucket)
+        self.endpoint.set_early_reduce(options.early_reduce)
         self.endpoint.interleaved = source_order == "interleaved"
         if dynamic and self.rank >= ATTENTION:
             self.endpoint.set_merge_limit(self.merge_limit)
-        if transport == "urma":
-            self.endpoint.init_urma(self._exchange_ports)
+        self._init_channels()
         self.slots = (
             [Slot(Inputs(*self.endpoint.inputs(i))) for i in range(SLOTS)]
             if self.rank < ATTENTION
@@ -212,15 +253,38 @@ class AsyncMegaBuffer:
             agreed = [
                 json.loads(self.union_store.get(f"{phase}/{i}")) for i in range(size)
             ]
-        if 0 in values or any(peer != values for peer in agreed):
-            raise ValueError(f"Ranks must agree on valid {fields}, got {agreed}")
+        check_agreement(agreed, fields)
 
-    def _exchange_ports(self, port: int) -> list[int]:
-        # Use the same bootstrap mechanism as the peer mapping handshake.
+    def _init_channels(self) -> None:
+        routes = self.options
+        switched_read = routes.switched_read
+        if switched_read or routes.combine == "urma":
+            self.endpoint.init_urma(
+                self._exchange_ports,
+                routes.dispatch == "urma",
+                routes.combine == "urma",
+            )
+        if routes.mesh_readers or routes.combine_mesh:
+            self.endpoint.init_mesh(
+                lambda r, port: self._exchange_ports(port, f"mesh/{r}"),
+                routes.mesh_readers,
+                routes.combine_mesh,
+            )
+        if routes.combine_p1 or routes.dispatch_p1:
+            self.endpoint.init_p1(
+                lambda port: self._exchange_ports(port, "p1"),
+                routes.combine_p1,
+                routes.dispatch_p1,
+            )
+
+    def _exchange_ports(self, port: int, plane: str = "p2") -> list[int]:
+        # P1, P2 and each Mesh pairing round need distinct keys in this epoch.
         size = self.group.size()
         if self.union_store is not None:
-            self.union_store.set(f"dg/urma/{self.rank}", str(port))
-            return [int(self.union_store.get(f"dg/urma/{i}")) for i in range(size)]
+            self.union_store.set(f"dg/urma/{plane}/{self.rank}", str(port))
+            return [
+                int(self.union_store.get(f"dg/urma/{plane}/{i}")) for i in range(size)
+            ]
         local = torch.tensor([port], dtype=torch.int32, device="npu")
         ports = torch.empty(size, dtype=torch.int32, device="npu")
         dist.all_gather_into_tensor(ports, local, group=self.group)

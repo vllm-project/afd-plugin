@@ -21,10 +21,13 @@ function(stage_mega_op directory name)
   configure_file("${src}/op_kernel/arch35/comm/${name}.hpp" "${MEGA_INCLUDE}/comm/${name}.hpp" COPYONLY)
 endfunction()
 stage_mega_op(atten_send async_attn_send)
+configure_file(
+  "${MEGA_SRC}/afd_async_atten_send_arch35/op_kernel/arch35/comm/async_attn_send_bucket.hpp"
+  "${MEGA_INCLUDE}/comm/async_attn_send_bucket.hpp" COPYONLY)
 stage_mega_op(mega_ffn async_mega_ffn)
 stage_mega_op(atten_recv async_attn_recv)
 
-set(AFD_MAX_MBT "8192" CACHE STRING "Maximum total rows across two A5 DBO slots")
+set(AFD_MAX_MBT "32768" CACHE STRING "Maximum total rows across two A5 DBO slots")
 if(NOT AFD_MAX_MBT MATCHES "^[1-9][0-9]*$" OR AFD_MAX_MBT GREATER 131072)
   message(FATAL_ERROR "AFD_MAX_MBT must be an integer in 1..131072")
 endif()

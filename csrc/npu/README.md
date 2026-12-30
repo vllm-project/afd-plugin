@@ -89,7 +89,9 @@ experts and one shared FP8 expert. `async_attn_send` publishes the routing
 metadata. `async_mega_ffn` pulls the inputs and writes each routed result to
 its source slot. `async_attn_recv` computes the shared expert and reduces
 the returned rows. The [operator settings](../../docs/configuration.md#ascend-950-megamoe-operator-settings)
-control capacity, merging, read order and Combine transport.
+control capacity, merging, routing and both transports. The default
+three-way URMA split requires a node inventory at `AFD_DG_ROOTINFO`
+(default `/etc/hccl_rootinfo.json`) when constructing a buffer.
 
 On CP1 each F can claim ready slots of the same layer across DPs and both
 DBO slots. Post FFN work on one ordered stream per F. A CP1 receipt is a

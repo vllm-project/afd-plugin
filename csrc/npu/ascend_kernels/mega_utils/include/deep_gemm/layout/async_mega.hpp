@@ -21,6 +21,8 @@ constexpr uint32_t kSlots = 2, kLanes = kAttention * kSlots;
 constexpr uint32_t kLayers = 40, kLocal = 96, kExperts = kLocal * kOwners;
 constexpr uint32_t kTopK = 6, kHidden = 5120, kIntermediate = 2304;
 constexpr uint32_t kRoutes = kCapacity * kTopK;
+// Apply the bucketing threshold per A slot, before any FFN merge.
+constexpr uint32_t kSendBucketMinTokens = 5120;
 constexpr uint32_t kTicketWords = 5;
 constexpr uint32_t kProfileWords = 32;  // Separate int64 record, never part of the peer window.
 // VA035 CP1 reserves all eight sources even when a launch claims fewer.
@@ -54,6 +56,14 @@ constexpr __aicore__ uint64_t ticket(uint32_t generation, uint32_t layer, uint32
 constexpr __aicore__ uint32_t generation(uint64_t value) { return value >> 32; }
 constexpr __aicore__ uint32_t layer(uint64_t value) { return static_cast<uint32_t>(value) >> kRowBits; }
 constexpr __aicore__ uint32_t rows(uint64_t value) { return value & kRowMask; }
+
+// Each A slot already reserves one Native DG prefix array. One cache sector
+// per F avoids shared writes. The low bits hold an exclusive local expert
+// bound instead of rows. Generation and layer identify the original member.
+static_assert(kOwners <= layout::kNumMaxRanks);
+constexpr __aicore__ uint64_t expert_prefix(uint64_t tag, uint32_t end) {
+    return (tag & ~uint64_t{kRowMask}) | end;
+}
 
 // Logical queue order: (DP, slot). Physical order: (A rank, slot).
 template <uint32_t CP>

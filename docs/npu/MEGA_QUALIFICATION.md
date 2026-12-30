@@ -9,6 +9,9 @@ These checks use H5120/I2304/E384/K6 and need no model service.
 All cases use four A ranks followed by four F ranks. `--tp` sets the
 number of A ranks per DP (1, 2 or 4).
 
+Check the [link requirements and operator settings](../configuration.md#ascend-950-megamoe-operator-settings)
+on every rank. Each result records the selected operator options and compiled slot capacity.
+
 ### Precision and merge membership
 
 ```bash
@@ -41,6 +44,22 @@ for cp in 1 2 4; do
   precision --tp "$cp" --check-idle --tokens 8 --iterations 2 --output "results/idle-$cp"
 done
 ```
+
+To check the Send threshold and Recv reduction, run the following from a
+clean environment with the default operator settings. Each A rank needs
+a slot capacity of at least 5121 rows.
+
+```bash
+precision --check-routing --tp 1 --tokens 5121 --capacity 8192 --iterations 1 --output results/routing
+```
+
+The four A ranks process 5121, 5120, 5119 and 5118 rows. The first two
+use buckets and the last two send directly. The control uses MTE Dispatch,
+single-plane URMA Combine, direct Send and final reduction. Both runs
+use the same weights, seeds, layer and merge limit of one. Each A compares
+all output rows with both the CPU reference (`accuracy`) and the control
+(`vs_direct`). Both comparisons must pass the same error limits.
+This is a precision check. Use the timing runner for performance results.
 
 Each F submits all expected calls before reading their receipts together.
 Idle returns are counted and replaced within the round timeout. Per-call

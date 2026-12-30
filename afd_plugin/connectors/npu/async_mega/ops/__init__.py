@@ -27,13 +27,13 @@ from .mega import transform_weights_for_mega_moe
 from .mega.async_attn_recv import async_attn_recv
 from .mega.async_attn_send import async_attn_send
 from .mega.async_mega import (
-    COMBINE_TRANSPORTS,
     AsyncMegaBuffer,
     Ticket,
     profile_enabled,
     selected_transport,
 )
 from .mega.async_mega_ffn import async_mega_ffn
+from .mega.options import OperatorOptions
 
 __version__ = "0.1.6+afd.fd5d22d"
 _ROOT = str(Path(_C.__file__).resolve().parent / "_mega_jit")
@@ -57,14 +57,16 @@ __all__ = [
 
 
 def precompile_async(
-    *, arch: int, attn_ranks_per_dp: int = 1, combine_transport: str | None = None
+    *,
+    arch: int,
+    attn_ranks_per_dp: int = 1,
+    combine_transport: str | None = None,
+    dispatch_transport: str | None = None,
 ) -> dict[str, Path]:
     """Build the 4A4F kernels without creating a process group or loading an ELF."""
-    transport = selected_transport(combine_transport)
-    if transport not in COMBINE_TRANSPORTS:
-        raise ValueError(
-            f"AFD_DG_COMBINE_TRANSPORT must be one of {COMBINE_TRANSPORTS}"
-        )
+    options = OperatorOptions.resolve(
+        dispatch_transport, selected_transport(combine_transport)
+    )
     return {
         name: Path(entry)
         for name, entry in _C._precompile_async(
@@ -72,7 +74,12 @@ def precompile_async(
             _ROOT,
             arch,
             attn_ranks_per_dp,
-            transport == "urma",
+            options.dispatch == "urma",
+            options.combine == "urma",
             profile_enabled(),
+            bool(options.mesh_readers),
+            options.bucket,
+            bool(options.combine_mesh),
+            options.early_reduce,
         ).items()
     }

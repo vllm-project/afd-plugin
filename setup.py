@@ -134,7 +134,7 @@ class BuildNativeOps(build_ext):
         if ext.name == "afd_plugin._C_ascend" and any(
             item.name == "afd_plugin._C_afd_async_mega" for item in self.extensions
         ):
-            cmake_args.append(f"-DAFD_MAX_MBT={os.environ.get('AFD_MAX_MBT', '8192')}")
+            cmake_args.append(f"-DAFD_MAX_MBT={os.environ.get('AFD_MAX_MBT', '32768')}")
         if os.environ.get("ASCEND_HOME_PATH"):
             cmake_args.append(f"-DASCEND_HOME_PATH={os.environ['ASCEND_HOME_PATH']}")
         if os.environ.get("TORCH_NPU_PATH"):

@@ -39,14 +39,13 @@ struct SymmBuffer {
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
 
-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
-        DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        registration = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+    SymmBuffer(const PeerLinks& links, int64_t num_bytes, uint32_t paired_attention) {
+        registration = HCCLSymmetricBuffer::acquire(links, num_bytes, paired_attention);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(registration->peer_ptrs.begin(), registration->peer_ptrs.end());
-        buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
+        buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[links.rank]).to(device);
         buffer = torch::from_blob(registration->buffer, {num_bytes},
                                   torch::TensorOptions().dtype(torch::kInt8).device(device));
     }

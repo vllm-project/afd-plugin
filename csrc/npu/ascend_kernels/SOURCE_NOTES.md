@@ -43,7 +43,7 @@ records the renamed copies before the split.
 | `op_api/*.hpp` | `csrc/apis/mega_moe.hpp` |
 | `op_host/*.hpp` | `csrc/jit_kernels/mega_moe.hpp` |
 | `op_kernel/arch35/*.hpp` | `deep_gemm/include/deep_gemm/mega_moe.hpp` |
-| `op_kernel/arch35/comm/*.hpp` | `deep_gemm/include/deep_gemm/comm/mega_moe.hpp` |
+| `op_kernel/arch35/comm/async_attn_send.hpp`, `async_mega_ffn.hpp` and `async_attn_recv.hpp` | `deep_gemm/include/deep_gemm/comm/mega_moe.hpp` |
 
 Additional DeepGEMM-Ascend adaptations include the following files.
 
@@ -58,6 +58,12 @@ Additional DeepGEMM-Ascend adaptations include the following files.
   `__init__.py` adapts package initialization. The three operator wrappers
   and `mega/weights.py` derive from `deep_gemm/mega/inference.py`.
 
+The Send helper `op_kernel/arch35/comm/async_attn_send_bucket.hpp` adapts
+[puxiaokun3721's dual_mte_bucket.patch](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/docs/megaffn-optimizations/mte/dual_mte_bucket.patch)
+under the [source repository's Apache-2.0 license](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/LICENSE).
+The Huawei MIT notice covers the local CP-aware inbox selection and
+integration with the independent Dispatch and Combine transports.
+
 Seven DeepJIT headers retain their original relative paths.
 `backend/ascend/{kernel,options}.hpp`, `cache/disk.hpp`, `runtime/runtime.hpp`
 and `utils/{exception,hash,uuid}.hpp` contain marked changes for offline
@@ -67,7 +73,7 @@ compilation, bundled fmt or optional libdwfl support.
 
 - Local native code includes `mega_utils/csrc/apis/{async_common,async_mega}.hpp`
   and `mega_utils/include/deep_gemm/layout/{async_mega.hpp,async_capacity.hpp.in}`.
-  The Python slot manager `mega/async_mega.py` and the export list in
+  The slot manager `mega/async_mega.py`, settings in `mega/options.py` and exports in
   `mega/__init__.py` are local to AsyncMega.
 - The Huawei MIT headers on the four direct runners and reference helpers
   in `tests/npu/mega_{common,reference,precision,performance}.py` and the

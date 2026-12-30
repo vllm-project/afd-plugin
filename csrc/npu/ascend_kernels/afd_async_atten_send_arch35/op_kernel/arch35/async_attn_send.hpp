@@ -10,6 +10,9 @@
 #pragma once
 
 #include <deep_gemm/comm/async_attn_send.hpp>
+#if AFD_DG_SEND_BUCKET
+#include <deep_gemm/comm/async_attn_send_bucket.hpp>
+#endif
 
 namespace deep_gemm::mega_moe::async_attn_send {
 using namespace split;
@@ -28,9 +31,17 @@ __global__ __vector__ void async_attn_send_impl(layout::SymBuffer sym, uint32_t 
         return;
     }
     const uint32_t lane = sym.rank_idx * kSlots + slot;
-    const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
-    asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
-        local_base(sym) + slot_offset(slot), inbox<CP>(target, lane), rows(tag), core);
+#if AFD_DG_SEND_BUCKET
+    if (rows(tag) >= kSendBucketMinTokens) {
+        bucket::build_metadata<CP>(sym, slot, lane, rows(tag), core);
+    } else
+#endif
+    {
+        const auto target = peer(sym, kAttention + core / (kNumAIVs / kOwners));
+        asc_vf_call<comm::build_metadata>(dim3(layout::kNumDispatchThreads, 1, 1),
+            local_base(sym) + slot_offset(slot), inbox<CP>(target, lane),
+            rows(tag), core);
+    }
     // Fence every VF's remote writes, including explicit counts of zero.
     constexpr uint32_t kPublished = 12;
     asc_sync_inter_arrive(PIPE_V, kPublished);
