@@ -291,18 +291,17 @@ def register_afd() -> None:
         )
 
         apply_afd_ascend_config_patch()
-        if importlib.util.find_spec("vllm_ascend") is not None:
-            try:
-                from afd_plugin.compat.patches.npu.glm54_config import (
-                    register_glm54_model_configs,
-                )
-            except ImportError:
-                _logger.debug(
-                    "AFD plugin: GLM-5.4 config registration skipped",
-                    exc_info=True,
-                )
-            else:
-                register_glm54_model_configs()
+        try:
+            from afd_plugin.compat.patches.npu.glm54_config import (
+                register_glm54_model_configs,
+            )
+        except ImportError:
+            _logger.debug(
+                "AFD plugin: GLM-5.4 config registration skipped",
+                exc_info=True,
+            )
+        else:
+            register_glm54_model_configs()
 
     from vllm.model_executor.models import ModelRegistry
 

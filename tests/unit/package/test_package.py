@@ -210,7 +210,7 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
     assert sorted(registration.sent) == sorted(expected.items())
 
 
-def test_register_glm_configs_tracks_ascend_dependency(registration):
+def test_register_glm_configs_are_npu_only(registration):
     from afd_plugin.compat.patches.npu.glm54_config import (
         GLM54_AFD_CAUSAL_LM_ARCHITECTURE,
         GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE,
@@ -229,7 +229,7 @@ def test_register_glm_configs_tracks_ascend_dependency(registration):
             GLM54_SYNC_FFN_ARCHITECTURE,
             GLM54_MEGA_FFN_ARCHITECTURE,
         }
-        if registration.ascend_available
+        if registration.device == "npu"
         else set()
     )
 
