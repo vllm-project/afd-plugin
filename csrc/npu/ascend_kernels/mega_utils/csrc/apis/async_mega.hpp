@@ -19,6 +19,12 @@ static void register_apis(py::module_& m) {
     py::class_<Endpoint>(m, "_AsyncEndpoint", py::module_local())
         .def(py::init<uint32_t, const std::string&, float, uint32_t>())
         .def("init_urma", &Endpoint::init_urma)
+        .def("release_after_drain", [](Endpoint& ep) {
+            auto& lease = ep.handle.registration;
+            DJ_HOST_ASSERT(lease != nullptr);
+            lease->release_after_drain();
+            lease = nullptr;
+        })
         .def("inputs", &Endpoint::inputs)
         .def("bind", &Endpoint::bind)
         .def("send", &async_attn_send::send)

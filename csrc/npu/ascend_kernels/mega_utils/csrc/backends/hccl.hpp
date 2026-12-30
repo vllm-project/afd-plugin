@@ -65,7 +65,7 @@ public:
                                                   memory_tag, exchange_ports);
     }
 
-    static std::shared_ptr<HCCLSymmetricBuffer> acquire(
+    static HCCLSymmetricBuffer* acquire(
         const std::string& group_name,
         uint32_t rank_idx,
         uint32_t num_ranks,
@@ -93,14 +93,16 @@ public:
             DJ_ACL_CHECK(aclrtMemset(selected->buffer, num_bytes, 0, num_bytes));
         }
         selected->leased = true;
-        return std::shared_ptr<HCCLSymmetricBuffer>(selected, [](HCCLSymmetricBuffer* symmetric_buffer) {
-            auto& pool = HCCLSymmetricBuffer::get_pool();
-            std::lock_guard lock(pool.mutex);
-            DJ_HOST_ASSERT(symmetric_buffer->leased);
-            // Release URMA queues with the lease; keep HCCL registrations and peer mappings
-            symmetric_buffer->urma.reset();
-            symmetric_buffer->leased = false;
-        });
+        // The pool owns the allocation for the process lifetime. Failed or
+        // abandoned drains leave it leased, including any live URMA queues.
+        return selected;
+    }
+
+    void release_after_drain() {
+        std::lock_guard lock(get_pool().mutex);
+        DJ_HOST_ASSERT(leased);
+        urma.reset();
+        leased = false;
     }
 
     HCCLSymmetricBuffer(const HCCLSymmetricBuffer&) = delete;

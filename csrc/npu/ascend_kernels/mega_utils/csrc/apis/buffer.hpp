@@ -18,7 +18,6 @@
 #include <tuple>
 #include <vector>
 
-#include <c10/core/DeviceGuard.h>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -33,9 +32,8 @@ namespace deep_gemm::mega_moe {
 
 namespace py = pybind11;
 
-// The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
+// Tensor views borrow pool memory until the collective finish.
 struct SymmBuffer {
-    // The root tensor holds the lease, including any URMA channels.
     HCCLSymmetricBuffer* registration;
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
@@ -43,18 +41,14 @@ struct SymmBuffer {
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        registration = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
-        registration = allocation.get();
-        buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
+        buffer_ptrs.assign(registration->peer_ptrs.begin(), registration->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
-            // Wait for device work before the last owner returns the lease to the pool
-            const c10::DeviceGuard guard(device);
-            DJ_ACL_CHECK(aclrtSynchronizeDevice());
-        }, torch::TensorOptions().dtype(torch::kInt8).device(device));
+        buffer = torch::from_blob(registration->buffer, {num_bytes},
+                                  torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 };
 

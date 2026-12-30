@@ -29,7 +29,7 @@ struct Endpoint {
     void* combine_channels = nullptr;
 
     void init_urma(const UrmaChannels::ExchangePorts& exchange_ports) {
-        DJ_HOST_ASSERT(combine_channels == nullptr && layers.empty());
+        DJ_HOST_ASSERT(handle.registration && combine_channels == nullptr && layers.empty());
         // Each AIV1 owns one send queue. All ranks also expose a registered peer buffer.
         handle.registration->init_urma(kNumAICores, exchange_ports);
         combine_channels = handle.registration->urma->device_channels;
@@ -48,6 +48,7 @@ struct Endpoint {
     }
 
     layout::SymBuffer address() const {
+        DJ_HOST_ASSERT(handle.registration != nullptr);
         int32_t device;
         DJ_ACL_CHECK(aclrtGetDevice(&device));
         DJ_HOST_ASSERT(device == handle.buffer.get_device());

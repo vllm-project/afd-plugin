@@ -282,6 +282,9 @@ class AsyncMegaBuffer:
         self.check_active()
         if any(s.rows is not None for s in self.slots):
             raise RuntimeError("Drain all outstanding tickets before shutdown")
+        # A failed drain is terminal. Only a successful device sync and peer
+        # barrier permit reuse of the registered segment and its URMA channels.
+        self.closed = True
         if self.rank < ATTENTION:
             stream = torch.npu.current_stream()
             for s in self.slots:
@@ -290,4 +293,4 @@ class AsyncMegaBuffer:
             self.endpoint.send(0, 0)
         torch.npu.synchronize()
         self._barrier("finished")
-        self.closed = True
+        self.endpoint.release_after_drain()
