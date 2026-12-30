@@ -41,8 +41,9 @@ Qwen3.6 MoE; see
 is unsupported.
 
 Ordinary cases evaluate the first 7 GSM8K samples, with the existing
-24-sample minimum for DBO. The V2-Lite NCCL eager, eager DBO and graph DBO cases
-keep 128 samples, concurrency 12 and the 0.27 accuracy threshold. GPU cases check accuracy,
+24-sample minimum for DBO and for every Gemma 4 case. The V2-Lite NCCL eager,
+eager DBO and graph DBO cases keep 128 samples, concurrency 12 and the 0.27
+accuracy threshold. GPU cases check accuracy,
 service liveness and cleanup. AFD GPU graph/DBO cases also use a test-only
 worker extension: after readiness, native collective RPC resets Attention
 counters and a shared marker arms FFN at its next call entry. Attention reports
@@ -200,16 +201,20 @@ export AFD_GPU_E2E_MODEL=/path/to/gemma-4-26B-A4B-it
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4
 python -m pytest -q -s \
   tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
+# Optional: the assistant path; unset downloads it from the Hub.
+export AFD_GPU_E2E_MTP_MODEL=/path/to/gemma-4-26B-A4B-it-assistant
+python -m pytest -q -s \
+  tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_mtp
 ~~~
 
 The Gemma 4 suite uses `google/gemma-4-26B-A4B-it` and passes
 `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` to every runner
-invocation and to the FFN service, and `--attention-backend TRITON_ATTN` to
-every `vllm serve` invocation (vLLM 0.34's default FA4 attention corrupts
-Gemma 4 output on H100, even without AFD). `baseline-{eager,graph}` are native
+invocation and to the FFN service. `baseline-{eager,graph}` are native
 DP4/TP1/EP4 without the preset's 8-token batch budget; the AFD cases are 2A2F
-with the FFN role on the standalone FFN service and have no `vllm serve` twin,
-no DBO and no Attention TP2.
+with the FFN role on the standalone FFN service (eager, graph and graph + DBO,
+plus graph + MTP in `test_gemma4_deepep_m2n_mtp`, with the MTP assistant
+`google/gemma-4-26B-A4B-it-assistant` on Attention, which then runs Triton
+attention) and have no `vllm serve` twin and no Attention TP2.
 
 Do not add backend markers or run scenarios in parallel; they share devices.
 
@@ -227,7 +232,8 @@ full GSM8K run (`export AFD_GSM8K_LIMIT=all` on this revision).
 
 Success means all selected cases pass with zero skips: seven for the GPU
 DeepSeek gate; four for the NPU DeepSeek gate; six for Qwen3 MoE and four for
-Qwen3.6 MoE with the commands above; two for each Gemma 4 entry.
+Qwen3.6 MoE with the commands above; for Gemma 4, two native, three on the
+FFN service and one with MTP.
 The `test_deepseek_v2_lite` entry collects one case on GPU or seven on NPU. The
 module's DeepEP M2N entries (`test_deepseek_v2_lite_deepep_m2n*`) add sixteen
 GPU-only IDs even to an unfiltered NPU collection; select the intended entry or

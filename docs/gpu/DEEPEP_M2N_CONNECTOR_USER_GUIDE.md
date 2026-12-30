@@ -75,8 +75,9 @@ Supported models:
   and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through
   `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
-  at Attention TP1 and without DBO. Attention runs the dense MLP and the
-  router of every layer.
+  at Attention TP1. Attention runs the dense MLP and the router of every
+  layer. It can also draft with the Gemma 4 MTP assistant, which has no
+  experts: pass `--speculative-config` to the Attention role only.
 
 DeepSeek-V3 is rejected with this connector.
 
@@ -627,8 +628,8 @@ the DeepSeek-V2-Lite
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
   service. The `afd-deepep-m2n-nccl-*` cases of Qwen3 MoE and
   DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
-  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
-  on the standalone FFN service only.
+  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager, graph, graph +
+  DBO and graph + MTP cases on the standalone FFN service only.
 - CI: ready and merge run the six DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
   cases on 4x L4. Weekly runs, on H100, the Qwen3 MoE and Qwen3.6 MoE eager and
   graph cases on the FFN service and the Qwen3 MoE graph + DBO case both ways,
@@ -639,8 +640,9 @@ the DeepSeek-V2-Lite
 All transports:
 
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
-  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only DeepSeek-V4.1 or
-  Gemma 4 MoE at Attention TP1 without DBO, or DeepSeek-V4 at Attention TP1.
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only DeepSeek-V4.1 at
+  Attention TP1 without DBO, text-only Gemma 4 MoE at Attention TP1, or
+  DeepSeek-V4 at Attention TP1.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

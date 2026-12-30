@@ -35,15 +35,17 @@ Key environment variables:
 | `AFD_E2E_DEVICES` | Comma-separated device IDs (default `0,1,2,3` for 4-device gates; 2A1F uses the first 3). |
 | `AFD_GPU_E2E_MODEL` / `AFD_NPU_E2E_MODEL` | Local checkpoint path; when unset, V2-Lite / Qwen / Gemma 4 suites download into `HF_HOME` (DSV4 suites require an explicit local path). |
 | `AFD_GPU_E2E_FP8_MODEL` | Local `Qwen3-30B-A3B-FP8` path for the Qwen3 MoE Humming case; when unset, it downloads into `HF_HOME`. |
+| `AFD_GPU_E2E_MTP_MODEL` | Local `gemma-4-26B-A4B-it-assistant` path for the Gemma 4 MTP case; when unset, it downloads into `HF_HOME`. |
 | `HF_HOME` | Hugging Face cache root; set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` for offline runs. |
 | `AFD_GSM8K_LIMIT` / `AFD_GSM8K_THRESHOLD` | Local debug overrides (`all` runs all 1319 samples). Lowering either marks the run as debug and fails pytest acceptance. |
 | `AFD_E2E_API_PORT_BASE` / `AFD_E2E_AFD_PORT` | Offset API (default `8000`) and AFD rendezvous ports on shared hosts. |
 
 Default GSM8K settings: 8-shot, `max_model_len=4096`, first 7 samples (DBO
-floors at 24 samples with 12 concurrent requests; the V2-Lite NCCL eager,
-eager DBO and graph DBO cases use 128). Minimum exact-match threshold: `0.27`
-(`0.25` for V2-Lite pytest smoke runs up to 24 samples). The V2-Lite eager DBO
-CLI uses `0.27`. The A5 Mega matrix uses 300 samples and `0.85`.
+floors at 24 samples with 12 concurrent requests, as does every Gemma 4 case;
+the V2-Lite NCCL eager, eager DBO and graph DBO cases use 128). Minimum
+exact-match threshold: `0.27` (`0.25` for V2-Lite pytest smoke runs up to 24
+samples). The V2-Lite eager DBO CLI uses `0.27`. The A5 Mega matrix uses
+300 samples and `0.85`.
 
 ### Inspecting Cases and host integration tests
 
@@ -134,13 +136,16 @@ run 2A2F with `compute_gate_on_attention=true`:
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
-- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager and
-  graph text-only (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
-  on the FFN service only, without DBO or Attention TP2; `test_gemma4` runs
-  its native `baseline-{eager,graph}` controls. Every case passes
-  `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
-  corrupts Gemma 4 output even without AFD. The baselines drop the preset's
-  8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
+- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager, graph
+  and graph + DBO text-only
+  (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
+  on the FFN service only, without Attention TP2; `test_gemma4` runs
+  its native `baseline-{eager,graph}` controls, and
+  `test_gemma4_deepep_m2n_mtp` runs graph + MTP on Triton attention (vLLM's
+  default H100 backend gives no full decode graphs with the assistant) and
+  requires accepted draft tokens on every Attention engine. The baselines
+  drop the preset's 8-token batch budget, with which vLLM 0.34 cannot
+  compile Gemma 4's router.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
@@ -171,6 +176,7 @@ python -m pytest -q -s tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.p
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
+python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_mtp
 ```
 
 See the [runtime matrix](../../docs/support.md#tested-runtime-matrix) for tested

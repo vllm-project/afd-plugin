@@ -274,7 +274,8 @@ on NPU. GPU-only entries add the DeepEP M2N cases: with the FFN role on
 each of these has a standalone FFN service twin (`afd-deepep-m2n-faas-*`). The
 NCCL-transport entries add six cases for DeepSeek and three for Qwen3 MoE, and
 the FP8-experts entry three for Qwen3 MoE. Gemma 4 MoE has native eager and graph
-controls and two standalone FFN service cases, with no `vllm serve` M2N case.
+controls and four standalone FFN service cases (one with the MTP assistant on
+Attention), with no `vllm serve` M2N case.
 Unfiltered DeepSeek module collection includes its sixteen GPU-only IDs even
 on NPU; NPU runs select `test_deepseek_v2_lite` or explicit node IDs. The `vllm
 serve` M2N cases remain for comparison until the GPU FFN Worker path is removed
@@ -287,7 +288,8 @@ twin, next to a native DP8 baseline. vLLM's `auto` picks the experts kernel.
 Its MTP cases also wrap GSM8K in `SpeculativeTask` (`checks/speculative.py`),
 which reads `/metrics` before and after the task: every Attention engine must
 draft and accept tokens, and accept no more than it drafted. They set no
-acceptance-rate or throughput threshold.
+acceptance-rate or throughput threshold. Gemma 4's MTP case uses it the same
+way.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
