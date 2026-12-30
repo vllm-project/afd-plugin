@@ -391,3 +391,29 @@ def test_two_stages_can_reuse_one_retired_window(cam_v2_attention):
         session.combine(1, second)
     assert sends == returns == [(sends[0][0], 1), (sends[0][0], 2)]
     assert not session.has_pending_attention
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
+@pytest.mark.parametrize("rows,valid", [(8, 8), (8, 3), (8, 0), (0, 0)])
+def test_da_contiguous_batch_and_padding(cam_v2_attention, rows, valid):
+    torch = pytest.importorskip("torch")
+    session, ctx, x, ids, weights = cam_v2_attention
+    x, ids, weights = (tensor.repeat(rows, 1) for tensor in (x, ids, weights))
+    received = x.new_ones((max(1, valid), x.size(1)))
+
+    def send(payload, sf, routes, scores, *args):
+        if valid and valid == rows:
+            assert payload is x and routes is ids and scores is weights
+        assert payload.size(0) == routes.size(0) == scores.size(0) == max(1, valid)
+        return payload, scores
+
+    session.comm_ops.afd_async_dispatch_send_arch35_v2 = send
+    session.comm_ops.afd_async_combine_recv_arch35_v2 = lambda *args: (received, None)
+    with session.attention_step():
+        session.dispatch(ctx, x, ids, weights, valid)
+        result = session.combine(0, ctx)
+    if valid and valid == rows:
+        assert result is received
+    assert result.shape == x.shape
+    assert torch.equal(result[:valid], x[:valid])
+    assert not torch.count_nonzero(result[valid:])

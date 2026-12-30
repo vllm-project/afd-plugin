@@ -530,11 +530,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 pending.generation,
                 self.pa_round_tokens,
             )
-            if pending.output_rows == pending.logical_rows:
-                output = values[: pending.output_rows]
-            else:
-                output = values.new_zeros((pending.output_rows, self.hidden))
-                output[: pending.logical_rows].copy_(values[: pending.logical_rows])
+            output = pending.restore_output(values)
         # A DBO peer can submit CR to free the shared PA window. Fence the
         # stream that consumes the result, not the thread executing the hook.
         self._submit_attention_return(output, pending.consumer_stream)
