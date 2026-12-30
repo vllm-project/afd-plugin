@@ -17,7 +17,9 @@ latency can be read side by side.
 A cell whose run failed, was cancelled, or never finished keeps its row and
 every number it did collect; it is marked incomplete in ``summary.md`` and in
 the table's status column. That column also shows the current InferenceX verdict:
-a complete cell is ``ok`` only when ``inferencex.py score`` accepted it.
+a complete cell is ``ok`` only when ``inferencex.py score`` accepted it with the
+settings ``run.env`` holds now. A ``summary.json`` made from other settings is not
+used: the row is computed again.
 
 Standard library only, so it runs in any Python 3.9+.
 """
@@ -232,6 +234,23 @@ def summarize(cell: Path) -> dict[str, Any]:
     return summary
 
 
+def current_summary(cell: Path) -> dict[str, Any]:
+    """The cell's ``summary.json``, or a new summary when there is none or
+    ``run.env`` changed since: the per-GPU numbers depend on its GPU counts."""
+    cached = read_json(cell / "summary.json")
+    env = read_env(cell / "run.env")
+    if cached is None or (env and cached["settings"] != env):
+        return summarize(cell)
+    return cached
+
+
+def write_summary(cell: Path, summary: dict[str, Any]) -> None:
+    (cell / "summary.json").write_text(
+        json.dumps(summary, indent=2, default=str) + "\n"
+    )
+    (cell / "summary.md").write_text(cell_markdown(summary))
+
+
 def fmt(value: Any, digits: int = 2) -> str:
     if isinstance(value, float):
         return "—" if math.isnan(value) else f"{value:,.{digits}f}"
@@ -338,6 +357,8 @@ def status_text(summary: dict[str, Any], validation: dict[str, Any] | None) -> s
         return f"incomplete ({', '.join(reasons)})"
     if validation is None:
         return "unscored"
+    if validation.get("settings") != summary["settings"]:
+        return "unscored (run.env changed since)"
     if not validation["valid"]:
         why = "; ".join(validation["rejected"]) or validation["message"]
         # The validator's message is free text; keep it inside one table cell.
@@ -371,7 +392,7 @@ def table(cells: list[Path]) -> str:
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
     for cell in cells:
-        summary = read_json(cell / "summary.json") or summarize(cell)
+        summary = current_summary(cell)
         # Scoring runs after the summary is written, and can be repeated.
         validation = read_json(cell / SCORE_DIR / VALIDATION_FILE)
         lines.append("| " + " | ".join(table_row(summary, validation)) + " |")
@@ -397,10 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     for cell in args.cells:
         summary = summarize(cell)
-        (cell / "summary.json").write_text(
-            json.dumps(summary, indent=2, default=str) + "\n"
-        )
-        (cell / "summary.md").write_text(cell_markdown(summary))
+        write_summary(cell, summary)
         sys.stdout.write(cell_markdown(summary))
     return 0
 

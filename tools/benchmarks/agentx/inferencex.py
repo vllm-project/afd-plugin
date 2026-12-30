@@ -11,8 +11,9 @@ verifies that DIR holds that commit and that the cell's ``run.env`` can be score
 ``inferencex.py score --source DIR CELL...`` runs InferenceX's scorer
 (``process_agentic_result``) and validator (``validate_agentic_result``) on cells
 written by ``run_agentx.sh``. Each cell gets ``inferencex/result.json``, the
-aggregate InferenceX publishes per point, and ``inferencex/validation.json``. The
-exit status is 1 when a cell cannot be scored or is not valid.
+aggregate InferenceX publishes per point, and ``inferencex/validation.json``. A
+summary made before ``run.env`` changed is written again. The exit status is 1 when
+a cell cannot be scored or is not valid.
 
 ``inferencex.py preview --out DIR --run-id N --label NAME CELL...`` writes
 ``DIR/N.json``, the file InferenceX's dashboard reads in local preview mode; see
@@ -40,8 +41,10 @@ from summarize import (
     AGENTX_EXPORT,
     SCORE_DIR,
     VALIDATION_FILE,
+    current_summary,
     incomplete_reasons,
     read_env,
+    write_summary,
 )
 
 INFERENCEX_COMMIT = "a7d5629ba49b5cf54ba25c3c1b8c49046ebeea09"
@@ -242,6 +245,7 @@ def score(cell: Path, source: Path) -> bool:
     clear(cell)
     settings = read_env(cell / "run.env")
     env = scorer_env(settings)
+    write_summary(cell, current_summary(cell))
     env |= {key: os.environ[key] for key in INHERITED_ENV if key in os.environ}
     env |= {
         "PYTHONPATH": str((source / PACKAGE_DIR).resolve()),

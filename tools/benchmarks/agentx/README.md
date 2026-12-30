@@ -193,7 +193,9 @@ python3 tools/benchmarks/agentx/summarize.py --table /artifacts/agentx/gb200-* -
 
 The `Status` column reads the cell's current verdict: `ok` for a complete cell that
 was scored and accepted, `rejected` with the reason, `unscored` when there is no
-verdict (never scored, or the last scoring failed), or `incomplete`.
+verdict (never scored, the last scoring failed, or `run.env` changed since), or
+`incomplete`. The numbers always follow the current `run.env`: after correcting a
+setting there, such as `DECODE_GPUS`, run `inferencex.py score` again.
 
 ## Metrics
 

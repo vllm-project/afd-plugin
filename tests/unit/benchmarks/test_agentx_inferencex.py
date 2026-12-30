@@ -218,6 +218,31 @@ def test_table_shows_the_current_verdict(scorer, tmp_path: Path):
     assert status(stopped) == "incomplete (agentx exit 1)"
 
 
+def test_table_follows_corrected_settings(scorer, tmp_path: Path):
+    def row(cell: Path) -> dict[str, str]:
+        header, _, values = summarize.table([cell]).splitlines()
+        return dict(zip(header.split(" | "), values.split(" | "), strict=True))
+
+    def shown(cell: Path) -> tuple[str, ...]:
+        columns = ("Status", "GPUs (P / D)", "Out tok/s / decode GPU")
+        return tuple(row(cell)[column] for column in columns)
+
+    export = {"output_token_throughput": {"avg": 8000.0}}
+    cell = write_cell(tmp_path / "cell", export, DECODE_GPUS="8")
+    assert summarize.main([str(cell)]) == 0  # cached before scoring, as in a run
+    assert inferencex.score(cell, tmp_path)
+    assert shown(cell) == ("ok", "16 / 8", "1,000.00")
+    with (cell / "run.env").open("a") as run_env:
+        run_env.write("DECODE_GPUS=4\n")
+    changed = "unscored (run.env changed since)"
+    assert shown(cell) == (changed, "16 / 4", "2,000.00")
+    assert inferencex.score(cell, tmp_path)
+    assert shown(cell) == ("ok", "16 / 4", "2,000.00")
+    cached = json.loads((cell / "summary.json").read_text())
+    assert cached["metrics"]["output_tok_s_per_decode_gpu"] == 2000.0
+    assert "decode / prefill GPUs 4 / 16" in (cell / "summary.md").read_text()
+
+
 def test_preview_takes_one_curve(scorer, tmp_path: Path):
     first = write_cell(tmp_path / "a")
     second = write_cell(tmp_path / "b", CONCURRENCY="96")
