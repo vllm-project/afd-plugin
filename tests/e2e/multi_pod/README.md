@@ -9,10 +9,9 @@ for provisioning, resources and completion handling.
 
 ## Entry and ownership
 
-The 16 GPU entries are four DeepSeek-V2-Lite scenario/layout pairs and twelve
-Qwen3 MoE DeepEP M2N pairs, six of them with the FFN role on the standalone FFN
-service. Their pytest entrypoints call `model_multi_pod_command()` and
-`run_case_entry()`:
+The 12 GPU entries are Qwen3 MoE DeepEP M2N scenario/layout pairs, six of them
+with the FFN role on the standalone FFN service. Their pytest entrypoint calls
+`model_multi_pod_command()` and `run_case_entry()`:
 
 ```text
 models/<model>/test_*_multi_pod.py
@@ -29,9 +28,9 @@ For example, invoke the following in each of the two pre-existing pods, with
 its own output directory and device visibility:
 
 ```bash
-python -m tests.e2e.models.deepseek_v2_lite.cases multi-pod \
-  --scenario afd-graph-2a2f --pod-layout 2A0F,0A2F \
-  --run-id example-run --model /models/DeepSeek-V2-Lite \
+python -m tests.e2e.models.qwen3_moe.cases multi-pod \
+  --scenario afd-deepep-m2n-graph-2a2f --pod-layout 2A0F,0A2F \
+  --run-id example-run --model /models/Qwen3-30B-A3B \
   --device-backend gpu --output-path /work/results \
   --store-host afd-e2e-0.afd-e2e
 ```
@@ -129,13 +128,11 @@ Migration preserves existing GPU multi-pod acceptance:
 
 | Suite | Workload | Threshold | Execution probes |
 | --- | --- | --- | --- |
-| V2 graph | 7 GSM8K samples | 0.27 | None |
-| V2 graph + DBO | 24 GSM8K samples, concurrency 12 | 0.27 | None |
 | Qwen3 DeepEP M2N | 100 GSM8K samples; DBO concurrency 12 | 0.27 | None |
 
 These Cases explicitly declare no execution checks. Accuracy, local service
 liveness, peer coordination and cleanup are checked, plus the clean stop of an
-FFN service; graph/DBO/Hash execution across pods is not proved. The executor
+FFN service; graph/DBO execution across pods is not proved. The executor
 rejects a Case requesting unsupported cross-pod execution checks instead of
 silently dropping them.
 

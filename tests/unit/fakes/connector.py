@@ -98,7 +98,7 @@ class FakeRoutedConnector(AFDRoutedExpertsConnector):
         return ref_tensor
 
     def recv_attn_output(self, ubatch_idx=0, **kwargs):
-        assert not kwargs, "the routed path passes no P2P receive options"
+        assert not kwargs, "the routed path passes no receive options"
         self.events.append(("recv", ubatch_idx))
         return AFDA2FTransferPayload(
             hidden_states=f"rows{ubatch_idx}",

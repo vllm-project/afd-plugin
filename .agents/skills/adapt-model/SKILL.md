@@ -234,7 +234,7 @@ Separate ownership into three questions:
 
 | Ownership | Rule |
 | --- | --- |
-| Execution | Attention executes Attention; FFN executes dense MLP or native MoE. |
+| Execution | Attention executes Attention; FFN executes dense MLP or native MoE. On CUDA the FFN executes only the routed experts. |
 | Large parameters | Do not construct/load non-owner Attention projections, gates, routed/shared experts, or dense/MoE weights. |
 | Lifecycle | Embedding, decoder norms, final norm, lm_head, PP placeholders, and tied weights follow native lifecycle needs; a documented dual-role exception is valid. |
 
@@ -248,8 +248,8 @@ For the model adapter:
 - keep native ordinary forward whenever the role boundary permits it;
 - implement only role-aware construction, model-specific runner entry
   delegation, stage/proxy integration, and path-to-role classification;
-- keep gate-on-FFN as the default unless the target and requested scope prove
-  an Attention-side gate contract;
+- on CUDA the gate runs on Attention; on Ascend keep gate-on-FFN as the default
+  unless the target and requested scope prove an Attention-side gate contract;
 - fail closed for unsupported gate, MTP, topology, or backend combinations;
 - on CUDA, reject unsupported vLLM features with
   `reject_unsupported_features()` from `model_utils.py`; do not repeat the PP,
@@ -397,7 +397,7 @@ controls, contracts, commands, logs, and readiness results.
 
 ### GPU extension lane
 
-For GPU claims, inspect and validate the exact GPU worker/runner, P2P
+For GPU claims, inspect and validate the exact GPU worker/runner, DeepEP M2N
 connector, CUDA eager/graph path, TP/EP/DBO settings when claimed, and
 model-specific GPU E2E evidence.
 

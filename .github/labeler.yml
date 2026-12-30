@@ -55,9 +55,6 @@ NVIDIA:
           - ".buildkite/cuda/**"
           # CUDA CI image (vllm-openai base). docker/ is not labeled as a whole.
           - "docker/Dockerfile.ci"
-          # NCCL P2P unit tests. A broad *p2p* glob would also match CAMP2P
-          # and docs/npu/CAM_P2P, which are Ascend.
-          - "tests/unit/connectors/test_p2p_*.py"
           # These E2E suites reject a non-GPU backend.
           - "tests/e2e/models/qwen3_moe/**"
           - "tests/e2e/models/qwen3_6/**"

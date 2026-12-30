@@ -202,18 +202,10 @@ class PullMegaCheck:
 
 
 @dataclass(frozen=True)
-class HashInputCheck:
-    roles: tuple[str, ...] = (ATTENTION_ROLE, FFN_ROLE)
-    graph: bool = False
-    dbo: bool = False
-    compare_with: str | None = None
-
-
-@dataclass(frozen=True)
 class Phase:
     name: str
     task: Task
-    checks: tuple[Mrv2Check | HashInputCheck | PullMegaCheck, ...] = ()
+    checks: tuple[Mrv2Check | PullMegaCheck, ...] = ()
 
 
 @dataclass(frozen=True)

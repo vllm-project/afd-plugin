@@ -29,7 +29,6 @@ def __getattr__(name: str):
         "AFDAttentionModelRunnerV2",
         "AFDAttentionWorker",
         "AFDFFNWorker",
-        "GPUFFNModelRunner",
         "GPUFFNRoutedExpertsModelRunner",
     }:
         from afd_plugin.v1 import worker
@@ -290,7 +289,6 @@ __all__ = [
     "AFDAttentionModelRunnerV2",
     "AFDAttentionWorker",
     "AFDFFNWorker",
-    "GPUFFNModelRunner",
     "GPUFFNRoutedExpertsModelRunner",
     "assert_compatible_afd_stack",
     "parse_afd_config",

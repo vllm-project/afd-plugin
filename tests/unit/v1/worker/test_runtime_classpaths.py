@@ -88,7 +88,6 @@ loaded = sorted(
     name
     for name in sys.modules
     if name.startswith("afd_plugin.connectors.gpu.deepep_m2n")
-    or name == "afd_plugin.v1.worker.ffn_routed_experts_model_runner"
 )
 assert not loaded, loaded
 """
@@ -96,11 +95,9 @@ assert not loaded, loaded
 
 @pytest.mark.vllm_runtime
 def test_gpu_workers_and_runners_import_no_connector_backend():
-    """Importing the GPU workers and the Attention runner loads no DeepEP M2N
-    module and not the routed-experts runner.
+    """Importing the GPU workers and runners loads no DeepEP M2N module.
 
-    Why: workers and runners stay connector-agnostic; P2P deployments must
-    not pay for, or depend on, another connector's backend.
+    Why: workers and runners stay connector-agnostic.
     """
     pytest.importorskip("torch")
     pytest.importorskip("vllm")

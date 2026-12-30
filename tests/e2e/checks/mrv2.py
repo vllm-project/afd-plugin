@@ -14,7 +14,6 @@ from pathlib import Path
 from tests.e2e.case import (
     Case,
     CaseEnvironment,
-    HashInputCheck,
     Mrv2Check,
     Phase,
     PullMegaCheck,
@@ -30,7 +29,6 @@ from tests.e2e.process_utils import (
 MRV2_EVIDENCE_RPC_TIMEOUT_S = 30
 MRV2_EVIDENCE_REPLAY_MIN_COUNT = 2
 PROCESS_POLL_INTERVAL_S = 0.2
-DBO_NUM_STAGES = 2
 
 
 def uses_pull_mega(case: Case) -> bool:
@@ -57,9 +55,6 @@ class Mrv2Session:
         self.run_id = run_id
         self.directory: tempfile.TemporaryDirectory[str] | None = None
         self.start_marker: Path | None = None
-        self.hash_samples: dict[
-            str, dict[tuple[int, int, int, int], set[tuple[int, ...]]]
-        ] = {}
         layouts = dict(case.deployment.roles)
         checks = [check for phase in case.phases for check in phase.checks]
         only_pull_mega = all(isinstance(check, PullMegaCheck) for check in checks)
@@ -106,24 +101,10 @@ class Mrv2Session:
     def worker_environment(self) -> dict[str, str]:
         if self.start_marker is None:
             return {}
-        env = {
+        return {
             "VLLM_SERVER_DEV_MODE": "1",
             "AFD_E2E_MRV2_EVIDENCE_START": str(self.start_marker),
         }
-        if self.case.deployment.is_baseline:
-            env["AFD_E2E_NATIVE_BASELINE"] = "1"
-        hash_checks = [
-            check
-            for phase in self.case.phases
-            for check in phase.checks
-            if isinstance(check, HashInputCheck)
-        ]
-        if hash_checks:
-            env["AFD_E2E_HASH_INPUT_IDS"] = "1"
-            env["AFD_E2E_HASH_REQUIRE_GRAPH"] = (
-                "1" if any(check.graph for check in hash_checks) else "0"
-            )
-        return env
 
     def rpc(self, method: str, window: str | None = None) -> None:
         env = self.environment
@@ -219,7 +200,7 @@ class Mrv2Session:
                             f"{role} rank {(dp, tp)} lacks live "
                             "Pull native Mega evidence"
                         )
-            elif isinstance(check, Mrv2Check):
+            else:
                 assert_execution_evidence(
                     list(snapshot),
                     check,
@@ -228,21 +209,6 @@ class Mrv2Session:
                     asynchronous=self.case.deployment.connector
                     in ("CAMAsyncAFDConnector", "CAMAsyncMegaAFDConnector"),
                 )
-            else:
-                samples = assert_hash_inputs(
-                    list(snapshot),
-                    role_layouts=layouts,
-                    graph=check.graph,
-                    dbo=check.dbo,
-                )
-                if check.compare_with is not None:
-                    assert_hash_freshness(
-                        self.hash_samples[check.compare_with],
-                        samples,
-                        attention_ranks=layouts["attention"].rank_count,
-                        dbo=check.dbo,
-                    )
-                self.hash_samples[phase.name] = samples
         return snapshot
 
     def close(self) -> None:
@@ -338,109 +304,3 @@ def assert_execution_evidence(
         f"[execution-coverage] live {metric}>={minimum} "
         "confirmed on every participating rank"
     )
-
-
-def assert_hash_inputs(
-    evidence: list[tuple[str, str]],
-    *,
-    role_layouts: dict[str, Role],
-    graph: bool,
-    dbo: bool,
-) -> dict[tuple[int, int, int, int], set[tuple[int, ...]]]:
-    """Pair bounded successful live A/F samples in original control/peer order."""
-    samples: dict[str, dict[tuple[int, int, int], dict]] = {
-        "attention": {},
-        "ffn": {},
-    }
-    observed_ranks: dict[str, set[tuple[int, int]]] = {
-        "attention": set(),
-        "ffn": set(),
-    }
-    for role, line in evidence:
-        match = re.search(r"dp_rank=(\d+) tp_rank=(\d+)", line)
-        assert match is not None
-        rank = (int(match[1]), int(match[2]))
-        payload = json.loads(line.split(" layouts=", 1)[1])
-        for sample in payload["hash_ids"]:
-            if not sample["completed"] or sample["control"] <= 0:
-                raise RuntimeError(
-                    "Hash ID sample did not complete a live control transaction"
-                )
-            if graph and not sample["replayed"]:
-                raise RuntimeError("Hash ID sample lacks completed graph replay")
-            key = (sample["control"], sample["stage"], sample["peer"])
-            if key in samples[role]:
-                raise RuntimeError(f"Duplicate {role} Hash ID sample: {key}")
-            if role == "attention" and sample["peer"] != rank[0]:
-                raise RuntimeError(
-                    f"Attention Hash ID peer does not match DP rank: {key}"
-                )
-            samples[role][key] = sample
-            observed_ranks[role].add(rank)
-    for role, ranks in observed_ranks.items():
-        rank_count = role_layouts[role].rank_count
-        expected = {(dp, 0) for dp in range(rank_count)}
-        if ranks != expected:
-            raise RuntimeError(
-                f"{role} lacks bounded Hash ID samples on ranks {expected - ranks}"
-            )
-    if samples["attention"].keys() != samples["ffn"].keys():
-        raise RuntimeError("A/F Hash ID samples do not pair by control/stage/peer")
-    values: dict[tuple[int, int, int, int], set[tuple[int, ...]]] = {}
-    covered = set()
-    for key, attention in samples["attention"].items():
-        ffn = samples["ffn"][key]
-        real = attention["real_tokens"]
-        bucket = attention["bucket"]
-        if (
-            ffn["bucket"] != bucket
-            or len(ffn["input_ids"]) != bucket
-            or len(attention["input_ids"]) != real
-            or not 0 <= real <= bucket
-            or attention["input_ids"] != ffn["input_ids"][:real]
-        ):
-            raise RuntimeError(
-                f"Native A / actual Hash-layer F input IDs differ: {key}"
-            )
-        if real:
-            _, stage, peer = key
-            covered.add((peer, stage))
-            values.setdefault((peer, stage, bucket, real), set()).add(
-                tuple(attention["input_ids"])
-            )
-    stages = range(DBO_NUM_STAGES if dbo else 1)
-    required = {
-        (peer, stage)
-        for peer in range(role_layouts["attention"].rank_count)
-        for stage in stages
-    }
-    if missing := required - covered:
-        raise RuntimeError(
-            f"Hash ID samples lack real tokens for peer/stage {sorted(missing)}"
-        )
-    print("[hash-inputs] native A and actual Hash-layer F IDs match on every rank")
-    return values
-
-
-def assert_hash_freshness(
-    previous: dict[tuple[int, int, int, int], set[tuple[int, ...]]],
-    current: dict[tuple[int, int, int, int], set[tuple[int, ...]]],
-    *,
-    attention_ranks: int,
-    dbo: bool,
-) -> None:
-    """Require new real IDs across rounds at the same padded and real size."""
-    changed = {
-        (peer, stage)
-        for (peer, stage, bucket, real), values in current.items()
-        if (peer, stage, bucket, real) in previous
-        and values - previous[(peer, stage, bucket, real)]
-    }
-    stages = range(DBO_NUM_STAGES if dbo else 1)
-    required = {(peer, stage) for peer in range(attention_ranks) for stage in stages}
-    if missing := required - changed:
-        raise RuntimeError(
-            "Hash input IDs did not change across concurrent rounds with the same "
-            f"bucket and real token count: {sorted(missing)}"
-        )
-    print("[hash-inputs] both concurrent windows show fresh IDs at the same bucket")
