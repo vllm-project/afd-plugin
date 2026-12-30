@@ -31,6 +31,7 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     build_glm54_execution_plan,
     filter_glm54_role_weights,
     flatten_glm54_runtime_quant_config,
+    glm54_kv_b_proj_weight_name,
     map_glm54_checkpoint_weight,
 )
 
@@ -326,18 +327,16 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
         def record_kv_tensor(
             name: str, tensor: torch.Tensor, scale_suffix: str | None
         ) -> None:
-            if name.endswith(".self_attn.kv_b_proj.weight"):
-                canonical = canonical_name(name, tensor)
-                if canonical is not None:
-                    pending_kv.setdefault(canonical, {})["weight"] = tensor
+            raw_weight = glm54_kv_b_proj_weight_name(name)
+            if raw_weight is None:
                 return
-            if scale_suffix is None:
-                return
-            raw_weight = name.removesuffix(scale_suffix) + ".weight"
             canonical = canonical_name(raw_weight, tensor)
             if canonical is None:
                 return
             entry = pending_kv.setdefault(canonical, {})
+            if scale_suffix is None:
+                entry["weight"] = tensor
+                return
             scales = entry.setdefault("scales", set())
             scales.add(scale_suffix)
 
