@@ -42,7 +42,7 @@ verified_platform_refs:
   - "DeepSeek V2 Lite GPU and NPU model E2E paths"
   - "DeepSeek V2 Lite DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, Attention TP2)"
   - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
-  - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph) on the standalone FFN service, with TRITON_ATTN"
+  - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
@@ -239,13 +239,15 @@ needed by the split execution.
 | --- | --- | --- |
 | Attention module and KV-facing computation | Constructed and executed. | Not constructed. |
 | MoE with `compute_gate_on_attention=false` (Ascend) | DeepSeek V2 constructs the native MoE shell without a gate; its experts are a `FusedMoEFactory` runner without expert weights that sends the hidden states. The other models of this family send through `RemoteFFNProxy`. | Native gate and experts are constructed and executed from connector input. |
-| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA keeps the native gate and builds the native shared-expert MLP on the shell. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the shell is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, only the routed experts for Qwen3.5/3.6 (`AFDQwen3_5MoeRoutedExperts`), or the full native block of DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
+| MoE with `compute_gate_on_attention=true`, DeepEP M2N (CUDA) | CUDA builds the native `DeepseekV2MoE`, with its gate and shared-expert MLP. Its experts are vLLM's runner, which selects top-k and runs the shared MLP while the routes are in flight; its weightless routed experts send the top-k IDs and weights with the hidden states and return the combined output. With TP > 1 the block is sequence-parallel: each TP rank sends its slice, with the padding rows unrouted, and runs a replicated shared MLP on it; the TP group then all-gathers the output. | Native `DeepseekV2MoE` without shared experts, only the routed experts for Qwen3.5/3.6 (`AFDQwen3_5MoeRoutedExperts`), or the full native block of DeepSeek-V4, whose gate and shared experts stay unused; runs only the routed experts on the dispatched top-k IDs and weights. |
 | Dense MLP, normal mode | Not constructed; output is sent after post-Attention normalization. | Constructed and executed from connector input. |
 | Dense MLP with `compute_gate_on_attention=true` | Constructed and executed locally because there is no routed MoE handoff. | Not constructed. |
 | Embedding, final norm, pipeline placeholders | Created according to the pinned pipeline-rank rules. | Same wrapper lifecycle rules; only role-required parameters are loaded. |
 
-CUDA MoE splits at the remote-experts boundary. Attention keeps native
-`DeepseekV2MoE.forward`, and `build_expert()` in `ffn/remote.py` builds its
+CUDA MoE splits at the remote-experts boundary. Attention builds the native
+`DeepseekV2MoE` under `use_remote_experts_factory()` in `ffn/remote.py`, as for
+[DeepSeek V4](#deepseek-v4-cuda-boundary); at TP > 1 a config view turns on
+vLLM's token split. `build_expert()` builds the block's
 experts with vLLM's `FusedMoEFactory`: no expert weights, and the runner named
 by the connector's registration. DeepEP M2N registers vLLM's
 runner, through a subclass that keeps a shared-experts output per microbatch
@@ -283,12 +285,11 @@ left un-reduced until the next layer's fused all-reduce + RMSNorm.
 gives each role its own model. On Attention, `AFDGlmMoeDsaForCausalLM`
 subclasses vLLM's DSA causal LM and copies no constructor. vLLM's
 `DeepseekV2MoE` builds its routed experts through DeepSeek-V2's
-`FusedMoEFactory` name; while vLLM's constructor runs, that name builds
-remote experts with `build_expert()`, given the block's gate and shared
-experts (vLLM's MoE runner routes, dispatches and combines). The swap is held
-under a lock, applies to the constructing thread only, refuses to run if the
-name is already replaced, refuses fused shared experts, and is restored
-afterwards; the MTP draft, built later, keeps local experts. A one-pass
+`FusedMoEFactory` name. The whole Attention model is constructed under
+`use_remote_experts_factory()`, as for DeepSeek V4.1, so that name builds remote
+experts with `build_expert()`, given the block's gate and shared experts
+(vLLM's MoE runner routes, dispatches and combines). Fused shared experts are
+refused, and the MTP draft, built later, keeps local experts. A one-pass
 checkpoint filter keeps `self_attn` (indexer included), dense MLP,
 shared-expert, gate and common paths. On the FFN, the routed-experts
 architecture map selects `AFDGlmMoeDsaRoutedExperts`, the experts-only shell
@@ -573,17 +574,23 @@ config names the multimodal class: every role and the native control run with
 decoder layer runs the dense MLP and the MoE branch side by side, and its
 router reads the residual, not the experts' input. Attention therefore keeps
 vLLM's whole model, constructor and forward. While vLLM's `Gemma4ForCausalLM`
-constructor runs, `gemma4.FusedMoEFactory` builds the experts through
-`build_expert()` without a gate (`model_computes_router_logits`): they pick
+constructor runs under `use_remote_experts_factory()`, as for Qwen3 MoE,
+`gemma4.FusedMoEFactory` builds the experts through `build_expert()`
+without a gate (`model_computes_router_logits`): they pick
 the top-k from the router's logits and send the routes. The FFN role builds
 only the experts (`AFDGemma4RoutedExperts`, `gelu_tanh`) and loads the fused
 3-D expert tensors. On Attention, `hf_to_vllm_mapper` maps those tensors to
 `None`, so vLLM's loader skips them and loads everything else.
 
 This path is CUDA-only and DeepEP M2N only, with Attention TP1: the native MoE
-branch has no sequence-parallel split. It rejects DBO and ubatching,
-quantized checkpoints, the dense Gemma 4 sizes, speculative decoding and LoRA
-during construction.
+branch has no sequence-parallel split. It rejects quantized checkpoints, the
+dense Gemma 4 sizes and LoRA during construction. Speculative decoding is
+accepted only as the Gemma 4 MTP assistant on the Attention role: the
+assistant has no experts, so vLLM's speculator loads and runs it there. With
+the assistant, vLLM's default H100 attention backend allows only piecewise
+CUDA graphs and AFD's Attention needs full decode graphs, so MTP runs with
+`--attention-backend TRITON_ATTN`. DBO runs only with `--enable-dbo` and
+without MTP.
 
 ## Forward-context contract
 

@@ -11,7 +11,7 @@ hidden states between the Attention and FFN roles through the AFD connector.
 from collections.abc import Iterable
 from copy import copy
 from functools import partial
-from typing import TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
 import torch.nn as nn
@@ -27,7 +27,13 @@ from afd_plugin.model_executor.ffn.experts_shell import (
     FFNExpertsSpec,
     is_routed_block_weight,
 )
-from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    BUILD_EXPERT_FIXED_ARGS,
+    RemoteFFNProxy,
+    TokenSplitMoEParallelConfig,
+    build_expert,
+    use_remote_experts_factory,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -40,6 +46,9 @@ from afd_plugin.model_executor.models.model_utils import (
     AFDModelHooks,
     reject_unsupported_features,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 logger = init_logger(__name__)
 
@@ -84,20 +93,37 @@ def _checkpoint_weight_roles(
     return FFN_ROLE
 
 
-class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
-    """DeepSeek MoE with a remote runner and no local expert weights."""
+def _without_shared_experts(config: _DeepseekAdapterConfig) -> _DeepseekAdapterConfig:
+    """A copy of ``config`` from which vLLM's MoE block builds no shared experts."""
+    moe_config = copy(config)
+    # HF validates this public field as int, while vLLM's block uses only None
+    # to omit the shared experts (0 builds a zero-width MLP).
+    object.__setattr__(moe_config, "n_shared_experts", None)
+    return moe_config
 
-    # Patch reason: native DeepseekV2MoE constructs local routed/shared experts
-    # through FusedMoEFactory.
-    # Patch functionality: construct only the gate owned by Attention
-    # and build the experts through FusedMoEFactory
-    # with a runner whose experts run on the FFN role and allocate no expert
-    # weights. As native, the runner holds the gate and applies it. With the
-    # gate, Attention also builds the shared experts, and with TP > 1 each TP
-    # rank sends only its slice.
-    # Signature: AFD-owned; takes vllm_config for the factory, adds
-    # compute_gate_on_attention, and omits quant_config because no local expert
-    # kernel is constructed.
+
+def _remote_experts(vllm_config: VllmConfig, **kwargs: Any) -> "MoERunner":
+    """Remote experts for vLLM's ``DeepseekV2MoE``, from the arguments it passes
+    to its experts factory; see ``use_remote_experts_factory()``."""
+    # The runner runs the shared experts it is given; fused into the experts
+    # kernel, they would run nowhere.
+    if kwargs["fuse_shared_experts"]:
+        raise RuntimeError("AFD does not support fused shared experts")
+    for name in (*BUILD_EXPERT_FIXED_ARGS, "n_shared_experts", "fuse_shared_experts"):
+        del kwargs[name]
+    return build_expert(vllm_config, **kwargs)
+
+
+class AFDDeepseekV2CAMP2PMoE(native.DeepseekV2MoE):
+    """DeepSeek-V2 MoE of Ascend's Attention role under CAM P2P, where the FFN
+    role runs the whole block: only a remote runner, without weights."""
+
+    # Patch reason: native DeepseekV2MoE constructs the gate and the shared and
+    # routed experts locally.
+    # Patch functionality: construct only the runner that sends the hidden
+    # states to the FFN role, and the expert counts the native model reads.
+    # Signature: AFD-owned; takes vllm_config for the factory, and omits
+    # quant_config because no local expert kernel is constructed.
     # Upstream: vLLM v0.36.0, vllm/model_executor/models/deepseek_v2.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
     def __init__(
@@ -106,67 +132,20 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
         config: _DeepseekAdapterConfig,
         vllm_config: VllmConfig,
         prefix: str,
-        compute_gate_on_attention: bool,
     ) -> None:
         # ### PATCH START: construct a remote-experts native MoE shell.
         nn.Module.__init__(self)
-        parallel_config = vllm_config.parallel_config
-        # Every Attention TP rank holds the same tokens; sending routes from
-        # each would make the FFN run every token TP times.
-        self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe or (
-            compute_gate_on_attention and parallel_config.tensor_parallel_size > 1
-        )
-
-        router_dtype = native._get_moe_router_dtype(config)
-        self.router_dtype = router_dtype
-        # The experts runner holds this same gate, as native does. Assign it
-        # before the experts so its parameters keep their checkpoint names
-        # (mlp.gate.*).
-        if compute_gate_on_attention:
-            self.gate = native.GateLinear(
-                config.hidden_size,
-                config.n_routed_experts,
-                out_dtype=router_dtype,
-                prefix=f"{prefix}.gate",
-            )
-            if getattr(config, "topk_method", None) == "noaux_tc":
-                self.gate.e_score_correction_bias = nn.Parameter(
-                    torch.empty(config.n_routed_experts, dtype=torch.float32),
-                )
-            else:
-                self.gate.e_score_correction_bias = None
-        else:
-            self.gate = None
-
+        eplb_config = vllm_config.parallel_config.eplb_config
         ep_size = native.get_ep_group().device_group.size()
         self.n_routed_experts = int(config.n_routed_experts)
         self.n_shared_experts = int(config.n_shared_experts)
-        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        self.n_redundant_experts = eplb_config.num_redundant_experts
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // ep_size
-        # Shared experts are never fused into this shell's remote experts.
-        self.is_fused_shared_expert_enabled = False
-        # With the gate on Attention, the FFN runs only the routed experts;
-        # otherwise it runs the whole MoE.
-        self.shared_experts = (
-            native.DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.moe_intermediate_size
-                * config.n_shared_experts,
-                hidden_act=config.hidden_act,
-                quant_config=vllm_config.quant_config,
-                is_sequence_parallel=self.is_sequence_parallel,
-                reduce_results=False,
-                prefix=f"{prefix}.shared_experts",
-            )
-            if compute_gate_on_attention and config.n_shared_experts
-            else None
-        )
         self.experts = build_expert(
             vllm_config,
-            gate=self.gate,
-            shared_experts=self.shared_experts,
+            gate=None,
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
@@ -178,12 +157,8 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
             prefix=f"{prefix}.experts",
             scoring_func=getattr(config, "scoring_func", "softmax"),
             routed_scaling_factor=getattr(config, "routed_scaling_factor", 1.0),
-            routed_scale_mode=_routed_scale_mode(_uses_mha(config)),
-            e_score_correction_bias=(
-                None if self.gate is None else self.gate.e_score_correction_bias
-            ),
             shared_expert_prefix=f"{prefix}.shared_experts",
-            router_logits_dtype=self.router_dtype,
+            router_logits_dtype=native._get_moe_router_dtype(config),
         )
         # ### PATCH END: construct a remote-experts native MoE shell.
 
@@ -196,12 +171,8 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         # ### PATCH START: preserve the CAMP2P graph reference.
-        if native.current_platform.device_type == "npu":
-            return self.experts(
-                hidden_states=hidden_states, router_logits=hidden_states
-            )
+        return self.experts(hidden_states=hidden_states, router_logits=hidden_states)
         # ### PATCH END: preserve the CAMP2P graph reference.
-        return super().forward(hidden_states, already_sequence_parallel)
 
 
 def _uses_mha(config: _DeepseekAdapterConfig) -> bool:
@@ -227,6 +198,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
 
     # Patch reason: native DeepSeek constructs both Attention and FFN modules.
     # Patch functionality: construct only the modules owned by the active AFD role.
+    # CUDA Attention builds vLLM's MoE block with remote experts and, at TP > 1,
+    # with the token split.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.36.0, vllm/model_executor/models/deepseek_v2.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
@@ -327,12 +300,29 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 and afd_config.connector == CAMP2P_CONNECTOR
                 and config.model_type == "deepseek_v2"
             )
-            if self.is_moe_layer and (device_type == "cuda" or uses_camp2p_moe_runner):
-                self.mlp = AFDDeepseekV2RemoteExpertsMoE(
+            if self.is_moe_layer and device_type == "cuda":
+                # vLLM's own MoE block; for this one constructor call,
+                # use_remote_experts_factory() sends its FusedMoEFactory call to
+                # build_expert() (RFC #630, option B).
+                moe_parallel_config = parallel_config
+                if parallel_config.tensor_parallel_size > 1:
+                    # TP peers hold the same tokens, so each sends only its slice.
+                    moe_parallel_config = TokenSplitMoEParallelConfig(parallel_config)
+                with use_remote_experts_factory(
+                    native, partial(_remote_experts, vllm_config)
+                ):
+                    self.mlp = native.DeepseekV2MoE(
+                        config=config,
+                        parallel_config=moe_parallel_config,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.mlp",
+                        routed_scale_mode=_routed_scale_mode(use_mha),
+                    )
+            elif self.is_moe_layer and uses_camp2p_moe_runner:
+                self.mlp = AFDDeepseekV2CAMP2PMoE(
                     config=config,
                     vllm_config=vllm_config,
                     prefix=f"{prefix}.mlp",
-                    compute_gate_on_attention=compute_gate_on_attention,
                 )
             elif compute_gate_on_attention:
                 self.mlp = native.DeepseekV2MLP(
@@ -567,10 +557,7 @@ def _build_deepseek_v2_sparse_block(
     _layer_idx: int,
     prefix: str,
 ) -> nn.Module:
-    moe_config = copy(vllm_config.model_config.hf_text_config)
-    # HF validates this public field as int, while pinned native MoE uses
-    # only None to omit shared-expert construction (0 builds a zero-width MLP).
-    object.__setattr__(moe_config, "n_shared_experts", None)
+    moe_config = _without_shared_experts(vllm_config.model_config.hf_text_config)
     return native.DeepseekV2MoE(
         config=moe_config,
         parallel_config=vllm_config.parallel_config,

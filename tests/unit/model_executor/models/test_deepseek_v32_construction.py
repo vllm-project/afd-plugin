@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -190,53 +189,6 @@ def test_attention_construction_fails_closed_and_keeps_the_experts_factory(
         _build(adapter.AFDGlmMoeDsaForCausalLM, _m2n_config("attention"))
 
     assert native_v2.FusedMoEFactory is factory
-
-
-def test_models_built_on_other_threads_keep_vllm_experts(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """While one thread builds the Attention model, another thread calling
-    the experts factory gets vLLM's experts.
-
-    Why: the swap rebinds a vLLM module attribute that every thread sees.
-    """
-
-    def vllm_factory(**kwargs):
-        return "vllm experts"
-
-    monkeypatch.setattr(fused_moe, "FusedMoEFactory", vllm_factory)
-    monkeypatch.setattr(native_v2, "FusedMoEFactory", vllm_factory)
-    in_swap, release = threading.Event(), threading.Event()
-
-    def paused_build_expert(vllm_config, **kwargs):
-        if not in_swap.is_set():
-            in_swap.set()
-            assert release.wait(timeout=30)
-        return nn.Identity()
-
-    monkeypatch.setattr(adapter, "build_expert", paused_build_expert)
-    config = _m2n_config("attention")
-    built: list[nn.Module | BaseException] = []
-
-    def build() -> None:
-        try:
-            built.append(_build(adapter.AFDGlmMoeDsaForCausalLM, config))
-        except BaseException as error:
-            built.append(error)
-
-    # Daemon: a thread stuck on a broken lock must not hang the test session.
-    builder = threading.Thread(target=build, daemon=True)
-    builder.start()
-    try:
-        assert in_swap.wait(timeout=30)
-        assert native_v2.FusedMoEFactory(num_experts=1) == "vllm experts"
-    finally:
-        release.set()
-        builder.join(timeout=30)
-
-    [model] = built
-    assert isinstance(model, nn.Module), model
-    assert native_v2.FusedMoEFactory is vllm_factory
 
 
 def _small_glm_config():

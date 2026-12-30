@@ -64,6 +64,15 @@ def has_v41_dspark_drafter(speculative_config: SpeculativeConfig | None) -> bool
     )
 
 
+def has_gemma4_mtp_drafter(speculative_config: SpeculativeConfig | None) -> bool:
+    """Whether speculative decoding runs with the Gemma 4 MTP assistant."""
+    from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
+
+    return speculative_config is not None and isinstance(
+        speculative_config.speculator_config, Gemma4MTPSpeculatorConfig
+    )
+
+
 def has_afd_model_registration(model_config: ModelConfig) -> bool:
     """Return whether the architecture has an AFD registration mapping."""
 

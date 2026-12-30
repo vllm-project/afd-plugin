@@ -23,10 +23,14 @@ from vllm.v1.worker.gpu import cudagraph_utils, dp_utils  # noqa: E402
 from vllm.v1.worker.gpu import model_runner as native_v2  # noqa: E402
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers  # noqa: E402
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import (  # noqa: E402
+    Gemma4MTPSpeculatorConfig,
+)
 from vllm.v1.worker.gpu.ubatch_utils import UBatchState  # noqa: E402
 from vllm.v1.worker.ubatch_utils import UBatchSlice  # noqa: E402
 
 from afd_plugin import forward_context as afd_forward_context  # noqa: E402
+from afd_plugin.compat.patches import gpu_gemma4_mtp  # noqa: E402
 from afd_plugin.config import AFDConfig, parse_afd_config  # noqa: E402
 from afd_plugin.v1.worker import (  # noqa: E402
     attention_model_runner_v2 as v2_runner_module,
@@ -1506,6 +1510,57 @@ def test_v2_load_model_loads_only_a_v41_dspark_drafter_in_its_scope(
 
     loads = ["scope_enter", "native_load", "scope_exit"] if scoped else ["native_load"]
     assert events == [*loads, "connector_init"]
+
+
+def test_v2_load_model_builds_the_gemma4_assistant_without_expert_parallelism(
+    monkeypatch,
+):
+    """Why: vLLM builds the MTP assistant's config inside native loading as a
+    copy of Attention's, and rejects expert parallelism for a model without
+    experts. The rest of Attention's config still applies to the assistant."""
+
+    def config(model: str, expert_parallel: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            model_config=model,
+            parallel_config=SimpleNamespace(
+                enable_expert_parallel=expert_parallel, data_parallel_index=1
+            ),
+            attention_config=SimpleNamespace(backend="TRITON_ATTN"),
+        )
+
+    class Speculator:
+        vllm_config = config("target", True)
+        speculative_config = SimpleNamespace(
+            draft_model_config="assistant",
+            apply_draft_eplb_overrides=lambda target: target,
+        )
+
+        def _create_draft_vllm_config(self):
+            return "native"
+
+    def native_load(self, load_dummy_weights=False, *args, model=None, **kwargs):
+        built.append(self.speculator._create_draft_vllm_config())
+
+    built: list[SimpleNamespace] = []
+    runner = object.__new__(AFDAttentionModelRunnerV2)
+    runner.connector = SimpleNamespace(is_initialized=True)
+    runner.speculator = Speculator()
+    runner.speculative_config = SimpleNamespace(
+        use_dspark=lambda: False,
+        speculator_config=Gemma4MTPSpeculatorConfig(None),
+    )
+    monkeypatch.setattr(native_v2.GPUModelRunner, "load_model", native_load)
+    monkeypatch.setattr(
+        gpu_gemma4_mtp,
+        "replace",
+        lambda config, **changes: SimpleNamespace(**{**vars(config), **changes}),
+    )
+
+    runner.load_model()
+
+    assert built == [config("assistant", False)]
+    assert runner.speculator.vllm_config == config("target", True)
+    assert runner.speculator._create_draft_vllm_config() == "native"
 
 
 def test_v2_constructor_rejects_missing_control_plane_and_cleans_native(
