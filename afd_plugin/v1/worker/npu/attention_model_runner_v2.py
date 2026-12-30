@@ -52,6 +52,7 @@ from afd_plugin.v1.worker.attention_model_runner_v2 import (
     _use_afd_ubatch_preparation,
 )
 from afd_plugin.v1.worker.npu.dspark_speculator import AFDDSparkSpeculator
+from afd_plugin.validation import is_v41_mega_attention
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
@@ -218,6 +219,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     """
 
     afd_expected_role = "attention"
+    max_num_tokens: int
+    dbo_slot_rows: int
     ubatch_runner: NPUUBatchRunner | None
     speculator: BaseSpeculator | None
 
@@ -340,8 +343,57 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         **kwargs,
     ) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
-        if not self.connector.is_initialized:
+        if self.connector.is_initialized:
+            return
+        from afd_plugin.connectors.npu.async_mega import CAMAsyncMegaAFDConnector
+
+        if isinstance(self.connector, CAMAsyncMegaAFDConnector):
+            error = None
+            try:
+                self.connector.prepare_layers(
+                    self.model.get_mega_expert_weights(self.connector.role_rank)
+                )
+            except Exception as exc:
+                # Publish conversion failures before peers enter HCCL.
+                error = exc
+            self.connector.init_afd_connector(preparation_error=error)
+            self.dbo_slot_rows = self.connector.capacity
+        else:
             self.connector.init_afd_connector()
+
+    # Upstream vllm-ascend 86f638ed worker/v2/model_runner.py::profile_run.
+    # Before KV binding the native dummy forward has no ubatch runner. Limit
+    # only this profile to one slot and reserve both scratch lanes before the
+    # snapshot. Delegate the full native profile to preserve sampler and MC2
+    # setup. Remove once profiling understands connector slot capacities.
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        # ### PATCH START: pre-KV single-slot profile
+        if not (
+            is_v41_mega_attention(self.vllm_config, self.afd_config)
+            and self.parallel_config.use_ubatching
+        ):
+            return super().profile_run(randomize_inputs=randomize_inputs)
+        parent = self.max_num_tokens
+        self.max_num_tokens = min(parent, self.dbo_slot_rows)
+        try:
+            if self.model.use_flashmla:
+                from vllm.v1.worker.workspace import current_workspace_manager
+
+                attn = self.model.model.layers[0].self_attn
+                attn.flashmla_prefill_workspace.reserve(attn.head_dim)
+                current_workspace_manager().reserve_ubatch_workspaces(lane=0)
+            super().profile_run(randomize_inputs=randomize_inputs)
+            torch.npu.synchronize()
+            free, total = torch.npu.mem_get_info()
+            self.dbo_cold_peak = (
+                total
+                - free
+                - torch.npu.memory_reserved()
+                + torch.npu.max_memory_reserved()
+            )
+        finally:
+            self.max_num_tokens = parent
+        # ### PATCH END: pre-KV single-slot profile
 
     # Native MRV2 imports its factory by value; scope that binding while
     # preserving Ascend's KV initialization (too large to copy). The native

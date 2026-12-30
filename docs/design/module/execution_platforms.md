@@ -385,8 +385,8 @@ For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
 The original single-window `CAMAsyncMegaAFDConnector` at `b5454a3a` used
-the A5 CANN vendor package. The new extension exposes the DeepGEMM operator
-API only. Connector integration is pending.
+the A5 CANN vendor package. DSV4.1 Flash now binds two A slots and one F stream
+through the packaged AsyncMega extension and its device JIT headers.
 
 ### NPU profiling
 

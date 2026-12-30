@@ -2,7 +2,7 @@
 
 > **A5 operator migration**  The legacy CANN Async Mega service and its
 > qualification commands apply to the upstream `b5454a3a` checkout. This branch
-> removes that native ABI. Framework integration is pending.
+> uses the [V4.1 Flash 4A4F path](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
 
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
@@ -170,8 +170,7 @@ prefixes:
 
 The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
 uses the following environment variables. Apply identical runtime settings
-on all eight ranks before creating the buffer. These are independent of
-the vLLM service configuration.
+on all eight ranks before creating the buffer.
 
 | Variable | Default | Scope |
 | --- | --- | --- |
@@ -185,7 +184,7 @@ the vLLM service configuration.
 | `AFD_DG_COMBINE_MESH_AIVS`, `AFD_DG_COMBINE_P1_AIVS` | `10`, `6` for URMA | Assign the same 32 cores independently for Combine. |
 | `AFD_DG_SEND_BUCKET` | `1` | Bucket routes by expert for each A slot with at least 5120 input rows. The compiled slot must fit 20-bit route indices and 256 KiB of metadata per AIV. Reduce `AFD_MAX_MBT` at build time or set this flag to `0` for larger layouts. |
 | `AFD_DG_EARLY_REDUCE` | `1` | Reduce completed expert contributions on A while the shared expert runs. |
-| `AFD_DG_FFN_PROFILE` | `0` | Set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
+| `AFD_DG_FFN_PROFILE` | `0` | In standalone tests, set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
 
 For each URMA direction, setting either AIV count replaces both defaults.
 An omitted count becomes zero. The sum must be at most 32. For three-way

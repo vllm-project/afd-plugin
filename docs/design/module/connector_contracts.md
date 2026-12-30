@@ -330,24 +330,22 @@ metadata is present.
 | CUDA DeepEP M2N | AFD process group, a CPU bootstrap group for the handshake, a CPU transport group when the physical rank order differs from the role order, the connector's NCCL control group, and per lane an afdEP-comm transport buffer with compiled dispatch/combine kernels per bucket (`afdep`), a vLLM `PyNcclCommunicator` over the role world (`nccl`), or a NIXL AFD `ElasticBuffer` (`nixl_afd`). | FFN-first role ordering, any `A/F`, `num_experts % F == 0`, FFN TP 1. With `afdep` and `nixl_afd`, every NVLink domain must hold the same number of ranks, and either the FFN ranks fill the first domains (afdEP-comm FFN prefix) or every domain holds the same number of FFN ranks (afdEP-comm per-domain mode); the transport sees the ranks domain by domain, FFN first in each. With `nccl`, any placement; the lanes see the role world and the FFN receives token-major rows. The startup handshake checks payload format, model shapes, lanes, network settings, the transport's GPU generation (SM90+ for `afdep` and `nixl_afd`, SM80+ for `nccl`), and the FFN expert deployment on every rank before buffers are allocated. Before any communicator exists, `nccl` also gathers every rank's PyNCCL availability and whether its allocator runs with `expandable_segments:True`; a rank that cannot run the transport then fails its peers instead of leaving them blocked. |
 | Ascend CAMP2P | AFD process group, one HCCL communication group per ubatch, FFN HCCL state, Gloo metadata group, custom-op state and transfer handles. | FFN-first ordering and `A >= F`; group construction derives each FFN/Attention mapping. |
 | Ascend CAM async | Attention-first HCCL group, plugin-owned routed-only CAM operator state, per-stage pending Attention payload queues, and connector work-item state. | Role ranks map into a combined Attention-first world; Compact metadata determines the actual layer and expert interval; counts.sum() gives this chunk’s routed token count. |
-| Ascend Async Mega | One shared window and HCCL group per rank, Attention tickets and one fused FFN queue. | Attention-first ordering, static experts, sequential claims across microbatches. |
+| Ascend Async Mega | Two Attention slots per rank in one group and one ordered FFN queue. | Attention-first ordering, static experts, same-layer claims across slots. |
 
 ### Ascend 950 Async Mega shutdown
 
+The Attention worker drains AsyncMega before native shared Engram teardown.
+This keeps host memory unregistration outside the FFN peer deadline.
 The Attention rank rejects a close with an outstanding receive. Once the
 device is idle it publishes `drained/<world_rank>`. FFN keeps its daemon
 active until every Attention rank has published. A failed wait is final,
 including on a repeated stop request.
 
-The FFN host then sets a stop word in the first non-Attention slot of its
-local control region. Only the claim leader writes the terminal device
-cursor, after a final sweep of every DP finds no work. An empty route
-can still be pending when Attention finishes. The existing barrier lets all
-cores retire the same unclaimed call and queued calls observe the terminal
-cursor. After the worker joins, device drain and peer acknowledgement
-precede window destruction. A timeout retains the resources. See the
-[Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol)
-for the timeouts and rebuild requirement.
+The FFN daemon stops preposting after producer drain. Pending claims return
+on idle. Worker join, device drain and peer acknowledgement precede the
+collective `finish()`. Attention publishes close, and all ranks synchronize
+before releasing the registered window. A timeout retains resources.
+See the [Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol).
 
 ### Ascend 910C Async CAM sessions
 

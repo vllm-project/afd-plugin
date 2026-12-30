@@ -399,7 +399,7 @@ selects the runner when the layer is built.
 | CAMP2P, gate on FFN | Every layer sends its normalized activation and rank-local token IDs, then receives the complete MoE output. |
 | CAMP2P, gate on Attention | Send the activation and top-k IDs/weights, run shared experts on the original rows, yield, receive on the sending stage, then add shared once. FFN runs external routing. Both roles use TP 1. DBO requires Attention DP > 1, two microbatches and speculative decoding disabled. |
 | Async CAM, gate on Attention | Dispatch rank-local rows and routes, run shared experts and yield. The owning microbatch restores the combined result's TP/SP layout before adding shared. The connector-driven FFN executor uses `dynamicQuant=1`. |
-| Async Mega, gate on Attention | Send rows and routes through the shared window. The FFN operator selects the published layer and computes from its MXFP4 expert bank. Attention restores the layout and adds shared experts once. |
+| Async Mega, gate on Attention | Publish MXFP8 rows and routes per slot. FFN claims ready slots of one layer and executes its MXFP4 bank. Attention receives and combines the shared expert once inside Recv. |
 
 The common `compute_gate_on_attention` field selects the placement.
 With the gate on Attention, the CAM runners project the local token rows in
@@ -506,11 +506,11 @@ before the parent commits Engram resources. Each stage retains its own replay
 layers, request floors and writable attention state across DBO yields.
 Dummy Hash tables use distinct expert IDs per token. These V4.1 contracts
 have host coverage only on the current source pair. The model
-supplies the text gate, Hash IDs and shared experts to the Mega runner. FFN
+binds its shared MXFP8 projection to Recv after native loading. FFN
 loads the local routed experts and exports their layer-indexed
 MXFP4 weights through `get_mega_expert_weights(rank)`.
 See the [V4.1 Flash recipe](../../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
-for the eager Attention DP2/PCP2 and FFN EP4 configuration.
+for the eager Attention DP4/PCP1 and FFN EP4 configuration.
 
 ### DeepSeek V4.1 CUDA boundary
 

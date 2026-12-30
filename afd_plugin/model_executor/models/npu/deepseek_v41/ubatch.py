@@ -61,6 +61,14 @@ def _write_stage_kv(model, layers, write_batch_kv, hidden, pre_mix, positions, i
     if layers.skip_decoder:
         # Native replay produces the empty outputs. Every Mega layer must
         # still yield to its peer even when this stage precedes the suffix.
+        if model.vllm_config.parallel_config.prefill_context_parallel_size == 1:
+            from vllm.v1.worker.ubatching import dbo_yield
+
+            # CP1 has no peer lane to publish for a skipped decoder. Preserve
+            # exactly one handoff per layer, with neither Send nor Recv.
+            for _ in range(model.decoder_replay_start, model.end_layer):
+                dbo_yield()
+            return
         empty = hidden.new_empty((0, hidden.shape[-1]))
         for i in range(model.decoder_replay_start, model.end_layer):
             model.layers[i].mlp(empty, input_ids=None if ids is None else ids[:0])

@@ -131,7 +131,7 @@ waits and exclude input packing, CPU checks, preflight and warmup.
 
 The following service cases, guard and historical results apply to upstream
 [`b5454a3a`](https://github.com/vllm-project/afd-plugin/blob/b5454a3a36349a5e0b781eea2f7fc7fd1e6cff93/docs/npu/MEGA_QUALIFICATION.md).
-The DeepGEMM model connector is pending.
+For the current connector use the [DSV4.1 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md).
 
 ## Environment and shared-machine reservation
 

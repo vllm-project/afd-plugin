@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
@@ -36,8 +37,29 @@ from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
 from afd_plugin.validation import (
     NPU_ATTENTION_WORKER_FQCN,
     assert_compatible_afd_stack,
+    is_v41_mega_attention,
     validate_npu_model_runner_v2_config,
 )
+
+
+def _dbo_kv_budget(runner: AFDNPUAttentionModelRunnerV2, limit: int) -> int:
+    """Bound physical KV by the additional live tensors during a DBO yield."""
+    model = runner.model.model
+    # DeepseekV41UBatchRunner clones these stage-local tensors after KV creation.
+    indices = sum(
+        t.nbytes
+        for t in vars(model.shared_attention_state).values()
+        if isinstance(t, torch.Tensor)
+    )
+    # BF16 residual + FP32 cast and product in hc_collapse. The reserved
+    # FlashMLA workspaces and both registered slots are already in cold_peak.
+    collapse = (
+        runner.dbo_slot_rows * model.config.hidden_size * model.hc_mult * (2 + 4 + 4)
+    )
+    budget = limit - runner.dbo_cold_peak - indices - collapse
+    if budget <= 0:
+        raise ValueError(f"Invalid AsyncMega DBO KV budget: {budget=}")
+    return budget
 
 
 class AFDNPUAttentionWorker(NPUWorker):
@@ -74,6 +96,42 @@ class AFDNPUAttentionWorker(NPUWorker):
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
             ensure_afd_async_ops_available()
         super().init_device()
+
+    # Ascend NPUWorker.shutdown unregisters shared Engram before
+    # calling runner.shutdown. This can outlast the FFN peer drain deadline.
+    # Remove the early drain once native shutdown supports connector ordering.
+    def shutdown(self) -> None:
+        # ### PATCH START: release the union while both roles are alive
+        runner = getattr(self, "model_runner", None)
+        afd = getattr(runner, "afd_config", None)
+        if (
+            runner is not None
+            and is_v41_mega_attention(self.vllm_config, afd)
+            and runner.connector.is_initialized
+        ):
+            runner.connector.close()
+        # ### PATCH END: normal runner cleanup can close an idle connector again
+        super().shutdown()
+
+    # Upstream vllm-ascend 86f638ed worker/worker.py::determine_available_memory.
+    # Delegate the native profile and its offload limits. Cap only automatic KV
+    # until native profiling includes both live DSV4.1 AsyncMega microbatches.
+    def determine_available_memory(self) -> int:
+        available = super().determine_available_memory()
+        # ### PATCH START: account for the second microbatch
+        runner = self.model_runner
+        if (
+            self.cache_config.kv_cache_memory_bytes is not None
+            or self.cache_config.num_gpu_blocks_override is not None
+            or not self.parallel_config.use_ubatching
+            or not is_v41_mega_attention(self.vllm_config, runner.afd_config)
+            or not runner.model.use_flashmla
+        ):
+            return available
+        cap = _dbo_kv_budget(runner, int(self.requested_memory))
+        self.available_kv_cache_memory_bytes = min(available, cap)
+        return self.available_kv_cache_memory_bytes
+        # ### PATCH END: account for the second microbatch
 
     # vLLM 770a0d5e Worker._init_workspace_and_model_runner only counts DBO.
     # AFD also needs separate workspaces for explicit ubatch_size. Keep the

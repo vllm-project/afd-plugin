@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """Send attention output and build the FFN receive closure for the Mega connector.
 
-Both ubatches share one window and one sequence ring. The connector runs the
-native DBO receive hook inside send_attn_output before it writes the next input,
-so this helper only sends once and returns the closure that takes this ubatch's
-result back.
+Each ubatch owns its slot from publication until the resumed owner receives
+the result, including the fused shared expert.
 """
 
 from collections.abc import Callable
@@ -24,7 +22,7 @@ def send_and_build_receive(
     """Send once and return the closure that receives the FFN output.
 
     The returned closure belongs to this call. Layout restoration, TP
-    collectives and shared/HC/scaling remain with the resumed owner.
+    collectives and HC/scaling remain with the resumed owner.
     """
     connector.send_attn_output(hidden_states, context, **send_kwargs)
     owner_stage = context.metadata.stage_idx

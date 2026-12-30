@@ -2,7 +2,7 @@
 
 > **A5 operator migration**  The legacy CANN Async Mega service and its
 > qualification commands apply to the upstream `b5454a3a` checkout. This branch
-> removes that native ABI. Framework integration is pending.
+> removes that native ABI. This V4-Flash recipe still requires the legacy version.
 
 Single-host, eight-NPU deployment using `CAMAsyncMegaAFDConnector` and the three
 operators bundled in AFD. The primary example assigns four cards to Attention

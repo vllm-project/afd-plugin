@@ -121,7 +121,10 @@ def test_extraction_preserves_native_axes_and_reuses_converted_storage(
     # Isolate device format conversion; the adapter still handles native axes
     # and replaces the model's original parameter storage itself.
     def convert(w1, w2, s1, s2, **dimensions):
-        return [w1.contiguous() + 1], [w2.contiguous() + 2], [s1], [s2]
+        return (w1.contiguous() + 1, s1.contiguous()), (
+            w2.contiguous() + 2,
+            s2.contiguous(),
+        )
 
     monkeypatch.setattr(adapter, "convert_expert_weights", convert)
     weights = adapter.extract_mega_expert_weights([native_fp4_layer], 1, 8, 3)
@@ -133,4 +136,4 @@ def test_extraction_preserves_native_axes_and_reuses_converted_storage(
         owner.w13_weight.untyped_storage().data_ptr()
         == weights[7][0][0].untyped_storage().data_ptr()
     )
-    assert torch.equal(weights[7][2][0], owner.w13_weight_scale.transpose(1, 2))
+    assert weights[7][0][1].data_ptr() == owner.w13_weight_scale.data_ptr()

@@ -71,9 +71,9 @@ def agree_layer_selection(
         raise
     if errors:
         raise RuntimeError(error_message) from preparation_error
-    configs = [entry["layers"] for entry in entries[attn_size:]]
+    configs = [entry["layers"] for entry in entries]
     if any(config != configs[0] for config in configs[1:]):
-        raise ValueError("All Mega FFN ranks must agree on layer IDs")
+        raise ValueError("All Mega Attention and FFN ranks must agree on layer IDs")
     ids = configs[0]
     if not ids or ids[0] < 0 or len(set(ids)) != len(ids):
         raise ValueError("Mega requires unique nonnegative FFN layer IDs")

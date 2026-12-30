@@ -223,6 +223,9 @@ def staged_replay(runtime):
     )
     model = SimpleNamespace(
         shared_attention_state=shared,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=2)
+        ),
         decoder_replay_start=1,
         end_layer=3,
         layers=[layer(i) for i in range(3)],
@@ -236,10 +239,18 @@ def staged_replay(runtime):
 
 
 @pytest.mark.parametrize("has_ids", [False, True])
+@pytest.mark.parametrize("pcp", [1, 2])
 def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(
-    staged_replay, has_ids
+    staged_replay, has_ids, pcp, monkeypatch
 ):
     runner, _, messages = staged_replay
+    cfg = runner.model_state.model.model.vllm_config.parallel_config
+    cfg.prefill_context_parallel_size = pcp
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.ubatching",
+        SimpleNamespace(dbo_yield=lambda: messages.append("yield")),
+    )
     hidden, pre_mix = torch.ones(3, 2, 4), torch.ones(3, 2)
     positions = torch.arange(3)
     ids = positions if has_ids else None
@@ -250,7 +261,10 @@ def test_empty_replay_writes_kv_then_hands_off_zero_rows_per_layer(
     kv, *handoffs = messages
     assert kv[0] == "kv"
     torch.testing.assert_close(kv[1:], (hidden, pre_mix, positions, ids))
-    assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
+    if pcp == 1:
+        assert handoffs == ["yield", "yield"]
+    else:
+        assert handoffs == [(1, (0, 4), id_shape), (2, (0, 4), id_shape)]
 
 
 def test_stage_one_replay_and_attention_share_only_their_own_rows(staged_replay):
