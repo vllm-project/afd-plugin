@@ -352,12 +352,17 @@ pytest and both CLI lists pending [issue #802](https://github.com/vllm-project/a
 The GLM-5.4 retained NPU multi-pod entry is the two-node 8A8F deployment:
 Attention DP8/TP1 and FFN DP8/TP1 with synchronous CAMP2P, gate on FFN, eager
 or `FULL_DECODE_ONLY` ACL Graph. Each node runs the same in-pod runner with
-layout `8A0F,0A8F`; the Attention leader executes the small GSM8K request gate
-and the runner owns startup, readiness and cleanup. The host-only
-[configuration check](../../../tests/e2e/test_glm54_sync_config.py) covers
-scenario and runner argv only and is not device evidence. Full GSM8K remains
-additional accuracy evidence. The current-head device qualification is tracked
-in the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
+layout `8A0F,0A8F`; FFN starts first and the runner checks only FFN process
+liveness before starting Attention, whose endpoint provides readiness. The
+Attention leader executes the small GSM8K request gate and the runner owns
+startup, readiness and cleanup. The Graph profile uses the recipe capture sizes
+`[8,16,32,64,128]`. The retained runner disables cross-node MRV2 execution
+evidence, so the Graph E2E does not by itself prove Graph replay; device
+qualification retains both A-role and F-role capture/replay logs separately.
+The host-only [configuration check](../../../tests/e2e/test_glm54_sync_config.py)
+covers scenario and runner argv only and is not device evidence. Full GSM8K
+remains additional accuracy evidence. The current-head device qualification is
+tracked in the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
 the historical results in `docs/support.md` retain their earlier head.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)

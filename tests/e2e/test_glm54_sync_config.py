@@ -8,6 +8,7 @@ touching an NPU. They are not device E2E evidence.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +57,36 @@ def test_configure_scenario_pins_glm54_two_node_sync_camp2p(scenario, graph):
     assert "--kv-cache-dtype" in args.attention_vllm_arg
     assert "--gpu-memory-utilization" in args.attention_vllm_arg
     assert "--gpu-memory-utilization" in args.ffn_vllm_arg
+
+
+def test_graph_command_uses_the_recipe_capture_sizes():
+    args = SimpleNamespace(
+        scenario=GLM54_SYNC_GRAPH_SCENARIO,
+        gsm8k_output_path="/tmp/glm54-gsm8k",
+        common_vllm_arg=[],
+        attention_vllm_arg=[],
+        ffn_vllm_arg=[],
+        device_backend="npu",
+        afd_host="ffn-node",
+        afd_port=6456,
+        vllm_bin="vllm",
+        model="/models/glm54",
+        api_host="0.0.0.0",
+        api_port_base=19380,
+        served_model_name_prefix="glm54",
+        use_decode_bench_connector=False,
+    )
+
+    runner.configure_scenario(args)
+    command = runner.build_vllm_command(args, role="attention")
+
+    compilation = json.loads(command[command.index("--compilation-config") + 1])
+    assert compilation == {
+        "cudagraph_capture_sizes": [8, 16, 32, 64, 128],
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+    }
+    assert "--max-cudagraph-capture-size" not in command
+    assert command[command.index("--max-num-seqs") + 1] == "128"
 
 
 def test_runner_argv_is_the_two_node_8a8f_case(monkeypatch):

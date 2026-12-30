@@ -441,9 +441,15 @@ python -m pytest -q -s \
   tests/e2e/models/glm_5_4/test_sync_camp2p_multi_pod.py
 ```
 
-The two scenarios are eager and `FULL_DECODE_ONLY` ACL Graph. The runner uses
-the `CAMP2pAFDConnector`; async Mega, async graph and DBO stay out of scope.
-API ports default to `19380`, AFD port to `6456`, and startup timeout to
+The two scenarios are eager and `FULL_DECODE_ONLY` ACL Graph. The runner starts
+FFN first without waiting for FFN HTTP readiness, then starts Attention and
+checks the Attention endpoint. The Graph profile uses the recipe's capture
+sizes `[8,16,32,64,128]`. The retained multi-pod runner disables cross-node
+MRV2 execution-evidence collection, so the Graph E2E checks requests/accuracy
+under the graph launch configuration and does not by itself prove Graph replay;
+device qualification must retain both A-role and F-role capture/replay logs.
+The runner uses the `CAMP2pAFDConnector`; async Mega, async graph and DBO stay
+out of scope. API ports default to `19380`, AFD port to `6456`, and startup timeout to
 `1800s` (override via `AFD_NPU_GLM54_E2E_API_PORT`,
 `AFD_NPU_GLM54_E2E_AFD_PORT`, `AFD_NPU_E2E_STARTUP_TIMEOUT`, and
 `AFD_NPU_E2E_VLLM_BIN`). The recipe is
