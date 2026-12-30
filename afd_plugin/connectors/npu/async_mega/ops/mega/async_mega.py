@@ -154,6 +154,11 @@ class AsyncMegaBuffer:
             if transport in COMBINE_TRANSPORTS
             else 0,
         ]
+        # Collective constructions run in the same order on every rank.
+        # A delayed peer gets the same ordinal without reading a stale epoch.
+        if union_store is not None:
+            epoch = union_store.add(f"dg/epoch/{self.rank}", 1)
+            union_store = dist.PrefixStore(f"dg/{epoch}", union_store)
         self.union_store = union_store
         self._agree(
             "config",

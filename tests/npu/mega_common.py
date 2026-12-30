@@ -78,6 +78,11 @@ def arguments(performance: bool) -> argparse.Namespace:
         action="store_true",
         help="CP1 precision only. Check dual-slot, cross-DP and mixed-layer claims.",
     )
+    parser.add_argument(
+        "--check-reinit",
+        action="store_true",
+        help="Reuse the Store with changed settings and one delayed peer.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     valid = (
@@ -358,11 +363,26 @@ def run(performance: bool) -> int:
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=False)
     dist.barrier()
-    buffer = ops.AsyncMegaBuffer(group, attn_ranks_per_dp=args.tp, clamp=args.clamp)
+    store = None
+    bank = None
+    if args.check_reinit:
+        store = dist.PrefixStore("reinit", dist.distributed_c10d._get_default_store())
+        first = ops.AsyncMegaBuffer(group, union_store=store, clamp=0.0)
+        bank = weight_bank(args, rank)
+        first.bind_weights(bank)
+        first.finish()
+        del first
+        dist.barrier()
+        if rank == world - 1:
+            # Make rank zero publish the new settings before the last rank joins.
+            store.wait(["dg/2/config/0"], timeout)
+    buffer = ops.AsyncMegaBuffer(
+        group, attn_ranks_per_dp=args.tp, clamp=args.clamp, union_store=store
+    )
     if buffer.merge_limit != limit:
         raise ValueError(f"This measurement requires AFD_DG_MERGE_LIMIT={limit}")
     ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
-    buffer.bind_weights(weight_bank(args, rank))
+    buffer.bind_weights(bank if bank is not None else weight_bank(args, rank))
     config["source_order"] = buffer.source_order
     torch.npu.synchronize()
     rounds: list[dict] = []
