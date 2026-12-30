@@ -77,10 +77,15 @@ runtime extension surfaces stable.
 
 ## Import and packaging boundary
 
-The installed vLLM entry point is `afd = "afd_plugin:register_afd"` in the
+The main vLLM entry point is `afd = "afd_plugin:register_afd"` in the
 `vllm.general_plugins` group. The package has no mandatory runtime dependency;
 the `vllm` extra pins the supported vLLM release, and the supported Python
 range is declared in `pyproject.toml`.
+
+For native A3 Prefill, explicitly listing `afd_ascend_ops` in `VLLM_PLUGINS`
+without `afd` runs only the Ascend vendor setup. This keeps the native model
+and worker registrations intact. Discovering or selecting `afd` alone
+preserves the native A3 vendor order.
 
 Importing `afd_plugin`, `afd_plugin.config`, or `afd_plugin.validation` is
 CPU-safe. The package root uses standard-library/package metadata helpers and
@@ -142,6 +147,14 @@ presence is the activation signal: `parse_optional_afd_config()` returns
 `None` when it is absent, while role runtimes call `parse_afd_config()` and
 raise if the required namespace is missing. Unknown top-level AFD keys are rejected and connector-specific values
 must be placed under `connector_extra_config`.
+
+On A3, the AFD NPU config preflight runs before upstream engine configuration
+and child config validation. It lets Ascend import its kernels, then puts the
+active vLLM-Ascend vendor and AFD first. The private `_AFD_A3_VENDOR` marker
+identifies this installation to spawned children. During plugin discovery, a
+child with a matching marker restores that order before vLLM registers platform
+kernels and resolves the worker class. A native launch without the marker keeps
+its inherited priority.
 
 Public fields, defaults and aliases are defined in the
 [configuration reference](../../configuration.md). Parsing normalizes

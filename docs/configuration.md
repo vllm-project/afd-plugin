@@ -108,7 +108,7 @@ defaults.
 | Variable | Default | Scope | Meaning and constraint |
 | --- | --- | --- | --- |
 | `VLLM_USE_V2_MODEL_RUNNER` | unset | Both | Leave unset. Upstream accepts the redundant value `1` and rejects other values. |
-| `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. |
+| `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. Automatic A3 vendor ordering requires an AFD config. Native A3 Prefill can explicitly include `afd_ascend_ops` to order CANN vendors without enabling `afd` model registration. |
 | `AFD_FORCE_SPAWN_MULTIPROCESSING` | unset | NPU | Set to `1` to force `multiprocessing` `spawn` start method on package import for affected CAM async recipes. |
 | `BATCH_SIZE_FACTOR` | `1` | NPU | Decimal in `(0, 1]` scaling native Async CAM receive capacity (`floor(262144 * BATCH_SIZE_FACTOR)` rows); must allocate at least one row and cover Push dispatch envelopes. |
 | `AFD_CUST_OPAPI_LIB_PATH` | auto-detected / `libopapi.so` | NPU | Path to the packaged AFD custom ACLNN `libcust_opapi.so` (or A5 `libafd_cust_opapi.so`) library; populated automatically by the AFD loader when installed. |

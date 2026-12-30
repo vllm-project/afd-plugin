@@ -474,6 +474,12 @@ fixed serial + concurrent + abort workloads):
 | `afd-dspark-graph` | 6 | Attention target/draft `FULL_DECODE_ONLY` + FFN `FULL` vs qualified DSpark eager (`AFD_DSPARK_EAGER_REFERENCE` optionally reuses a matching run) |
 | `pd-afd-dspark-graph` | 10 | Native Prefill TP4 + MooncakeHybridConnector/proxy + A/F graph vs PD+A/F without DSpark |
 
+On A3, the plugin puts the active vLLM-Ascend vendor and AFD ahead of
+inherited vendors after Ascend registers its kernels. Native PD
+Prefill selects the [`afd_ascend_ops` entry point](../../docs/configuration.md)
+for this setup and keeps native model registration. Reinstall the plugin
+after updating its entry points.
+
 ```bash
 export AFD_E2E_BACKEND=npu
 export AFD_E2E_DEVICES=0,1,2,3,4,5,6,7,8,9   # A, F, then P order

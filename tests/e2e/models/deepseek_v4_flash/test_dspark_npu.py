@@ -56,7 +56,6 @@ def build_environment() -> dict[str, str]:
             "VLLM_HOST_IP": required_env("HCCL_IF_IP"),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
-            "ASCEND_CUSTOM_OPP_PATH": str(vendor),
             "AFD_CUST_OPAPI_LIB_PATH": str(vendor / "op_api/lib/libcust_opapi.so"),
             "LD_LIBRARY_PATH": str(vendor / "op_api/lib")
             + os.pathsep

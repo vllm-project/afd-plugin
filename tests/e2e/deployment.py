@@ -633,9 +633,10 @@ class ServiceDeployment:
         )
         if backend == "npu" and resolved.case.deployment.prefill is not None:
             if role == "prefill":
+                # Native Prefill needs vendor ordering without AFD model registration.
                 process_env["VLLM_PLUGINS"] = (
                     "ascend,ascend_model,ascend_model_loader,"
-                    "ascend_service_profiling,ascend_kv_connector"
+                    "ascend_service_profiling,ascend_kv_connector,afd_ascend_ops"
                 )
             elif role == "attention":
                 process_env["VLLM_PLUGINS"] += ",ascend_kv_connector"
