@@ -19,9 +19,25 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
     filter_glm54_role_weights,
     flatten_glm54_runtime_quant_config,
     glm54_checkpoint_weight_roles,
+    glm54_kv_b_proj_weight_name,
     map_glm54_checkpoint_weight,
 )
 from tests.unit.fakes.glm54 import Glm54TestLayout
+
+
+@pytest.mark.parametrize("scale_suffix", ["_scale", "_scale_inv"])
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_kv_b_proj_weight_and_scale_pair_to_same_key(scale_suffix, scale_first):
+    weight_name = "model.layers.4.self_attn.kv_b_proj.weight"
+    scale_name = weight_name + scale_suffix
+    names = (scale_name, weight_name) if scale_first else (weight_name, scale_name)
+    pairs: dict[str, list[str]] = {}
+    for name in names:
+        key = glm54_kv_b_proj_weight_name(name)
+        assert key is not None
+        pairs.setdefault(key, []).append(name)
+
+    assert pairs == {weight_name: list(names)}
 
 
 def test_full_fixture_manifest_uses_logical_physical_and_canonical_identities():

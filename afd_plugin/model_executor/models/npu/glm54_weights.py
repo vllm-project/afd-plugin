@@ -508,6 +508,19 @@ def dequantize_glm54_mxfp8_kv_b_proj(
     return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
 
 
+def glm54_kv_b_proj_weight_name(name: str) -> str | None:
+    """Return the owning kv_b_proj weight name for a weight or either scale."""
+    if name.endswith(".self_attn.kv_b_proj.weight"):
+        return name
+    for suffix in (
+        ".self_attn.kv_b_proj.weight_scale_inv",
+        ".self_attn.kv_b_proj.weight_scale",
+    ):
+        if name.endswith(suffix):
+            return name.rsplit(".", 1)[0] + ".weight"
+    return None
+
+
 __all__ = [
     "Glm54ExecutionPlan",
     "Glm54FfnCall",
@@ -518,6 +531,7 @@ __all__ = [
     "filter_glm54_role_weights",
     "flatten_glm54_runtime_quant_config",
     "glm54_checkpoint_weight_roles",
+    "glm54_kv_b_proj_weight_name",
     "map_glm54_checkpoint_weight",
     "validate_glm54_routed_expert_exclusions",
 ]
