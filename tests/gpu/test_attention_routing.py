@@ -234,20 +234,19 @@ def _check_attention_moe_parity(
         ),
         vllm_config,
     )
+    # The parity covers the MoE block, not the MLA Attention.
+    native.DeepseekV2MLAAttention = lambda **_kwargs: nn.Identity()
     # Equal shapes get equal values, so the gate and the shared experts match
     # the native ones.
-    attention_moe = _built_moe(
+    attention_layer = _built_moe(
         partial(
-            adapter.AFDDeepseekV2RemoteExpertsMoE,
-            config=hf_config,
-            vllm_config=vllm_config,
-            prefix="model.layers.1.mlp",
-            compute_gate_on_attention=True,
-            sends_routes=True,
+            adapter.AFDDeepseekV2DecoderLayer,
+            vllm_config,
+            prefix="model.layers.1",
         ),
         vllm_config,
     )
-    _assert_matches_native(attention_moe, native_moe, vllm_config)
+    _assert_matches_native(attention_layer.mlp, native_moe, vllm_config)
 
 
 def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:

@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 import torch
 from torch import nn
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
@@ -394,6 +394,25 @@ def use_remote_experts_factory(
             native_model.FusedMoEFactory = native_factory
 
 
+class TokenSplitMoEParallelConfig:
+    """vLLM's parallel config with the MoE token split on.
+
+    The GPU validator rejects ``use_sequence_parallel_moe``, so vLLM never
+    splits Attention's tokens itself. Under DeepEP M2N at Attention TP > 1,
+    each TP rank sends only its slice of the tokens, so the block splits them
+    and, as vLLM does then, builds the shared experts unsplit.
+    """
+
+    use_sequence_parallel_moe = True
+
+    def __init__(self, parallel_config: ParallelConfig) -> None:
+        self._parallel_config = parallel_config
+
+    def __getattr__(self, name: str) -> Any:
+        # Every other field is vLLM's.
+        return getattr(self._parallel_config, name)
+
+
 def build_expert(
     vllm_config: VllmConfig,
     *,
@@ -501,6 +520,7 @@ __all__ = [
     "AFDRemoteRoutedExperts",
     "AFDRoutedExpertsMoERunner",
     "RemoteFFNProxy",
+    "TokenSplitMoEParallelConfig",
     "build_expert",
     "use_remote_experts_factory",
 ]
