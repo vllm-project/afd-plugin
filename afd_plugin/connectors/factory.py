@@ -128,15 +128,6 @@ AFDConnectorFactory.register_connector(
     attention_moe_device="npu",
 )
 AFDConnectorFactory.register_connector(
-    "P2pNcclAFDConnector",
-    "afd_plugin.connectors.gpu.p2p",
-    "P2pNcclAFDConnector",
-    attention_moe_runner=(
-        "afd_plugin.model_executor.ffn.remote",
-        "AFDRemoteMoERunner",
-    ),
-)
-AFDConnectorFactory.register_connector(
     "DeepEPM2NAFDConnector",
     "afd_plugin.connectors.gpu.deepep_m2n.connector",
     "DeepEPM2NAFDConnector",

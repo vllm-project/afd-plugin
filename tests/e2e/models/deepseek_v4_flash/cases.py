@@ -29,7 +29,6 @@ from tests.e2e.case import (
     FfnService,
     Gsm8kSettings,
     Gsm8kTask,
-    HashInputCheck,
     Mrv2Check,
     Phase,
     PullMegaCheck,
@@ -38,8 +37,6 @@ from tests.e2e.case import (
 from tests.e2e.models.deepseek_v4_flash import config, gpu_config
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 
-GPU_BASIC_IDS = gpu_config.DSV4_GPU_BASIC_SCENARIOS
-GPU_DBO_IDS = gpu_config.DSV4_GPU_DBO_SCENARIOS
 GPU_DEEPEP_M2N_IDS = gpu_config.DSV4_GPU_DEEPEP_M2N_SCENARIOS
 GPU_NATIVE_REFERENCE_ID = gpu_config.DSV4_GPU_NATIVE_REFERENCE_SCENARIO
 NPU_ASYNC_IDS = (
@@ -80,9 +77,7 @@ def _profile_arguments(
         gsm8k_output_path=environment.output_path / "gsm8k",
         use_decode_bench_connector=False,
     )
-    if environment.device_backend == "gpu":
-        gpu_config.configure_scenario(args)
-    elif case_id in NPU_ASYNC_IDS:
+    if case_id in NPU_ASYNC_IDS:
         config.configure_scenario(args)
     else:
         config.configure_sync_camp2p_scenario(args)
@@ -90,8 +85,11 @@ def _profile_arguments(
 
 
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
-    if environment.device_backend == "gpu":
-        return _gpu_case(case_id, environment)
+    if environment.device_backend == "gpu" and case_id in (
+        GPU_NATIVE_REFERENCE_ID,
+        *GPU_DEEPEP_M2N_IDS,
+    ):
+        return _gpu_case(case_id)
     if environment.device_backend == "npu" and case_id in (
         *NPU_ASYNC_IDS,
         *NPU_SYNC_IDS,
@@ -100,81 +98,41 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     raise ValueError(f"unsupported DSV4 {environment.device_backend} case {case_id!r}")
 
 
-def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
-    baseline, graph, dbo, attention_ranks, ffn_ranks = (
-        gpu_config.DSV4_GPU_SCENARIO_SETTINGS[case_id]
-    )
-    attention_tp = (
-        gpu_config.DSV4_GPU_DEVICE_COUNT // attention_ranks if baseline else 1
-    )
-    args = _profile_arguments(case_id, environment)
-    attention_environment: tuple[tuple[str, str], ...] = ()
-    if baseline and dbo:
-        # Native DBO rejects the backend vLLM picks by default. DeepEP needs an
-        # NVSHMEM queue of at least 2 * (max_num_batched_tokens + 1) entries.
-        args.common_vllm_arg += ["--all2all-backend", "deepep_low_latency"]
-        attention_environment = (("NVSHMEM_QP_DEPTH", "4096"),)
-    max_num_seqs = _budget(args.common_vllm_arg, "--max-num-seqs")
-    max_num_batched_tokens = _budget(args.common_vllm_arg, "--max-num-batched-tokens")
+def _gpu_case(case_id: str) -> Case:
+    baseline = case_id == GPU_NATIVE_REFERENCE_ID
+    dbo = case_id == gpu_config.DSV4_GPU_DEEPEP_M2N_GRAPH_DBO_SCENARIO
+    graph = dbo or case_id == gpu_config.DSV4_GPU_DEEPEP_M2N_GRAPH_SCENARIO
     execution = EXECUTION_FULL_DECODE_GRAPH if graph else EXECUTION_EAGER
-    deepep_m2n = case_id in GPU_DEEPEP_M2N_IDS
-    roles = ("baseline",) if baseline else ("attention", "ffn")
     checks = (
-        (Mrv2Check(roles, graph=graph, dbo=dbo),)
-        if not baseline or graph or dbo
-        else ()
+        () if baseline else (Mrv2Check(("attention", "ffn"), graph=graph, dbo=dbo),)
     )
-    phases = []
-    for index, name in enumerate(gpu_config.DSV4_GPU_HASH_WINDOWS):
-        # Over DeepEP M2N the FFN gets routes, not token IDs, so there is no
-        # A/F Hash input to pair; the comparison with the native control
-        # covers the Hash layers instead.
-        hash_checks = (
-            ()
-            if baseline or deepep_m2n
-            else (
-                HashInputCheck(
-                    graph=graph,
-                    dbo=dbo,
-                    compare_with=gpu_config.DSV4_GPU_HASH_WINDOWS[index - 1]
-                    if index
-                    else None,
-                ),
-            )
-        )
-        phases.append(
-            Phase(
-                name,
-                CompletionTask(
-                    first_request_index=index * config.DSV4_CONCURRENT_REQUESTS,
-                    answer_repetitions=gpu_config.DSV4_GPU_ANSWER_REPETITIONS,
-                    top_logprobs=gpu_config.DSV4_GPU_TOP_LOGPROBS
-                    if case_id in gpu_config.DSV4_GPU_LOGPROB_SCENARIOS
-                    else 0,
-                    logprob_tolerance=gpu_config.DSV4_GPU_LOGPROB_TOLERANCE
-                    if deepep_m2n
-                    else None,
-                    candidate_overlap=gpu_config.DSV4_GPU_CANDIDATE_OVERLAP
-                    if deepep_m2n
-                    else 0.0,
-                ),
-                (*checks, *hash_checks),
-            )
-        )
-    phases.append(
+    # The comparison with the native control also covers the Hash layers, whose
+    # token IDs stay on Attention.
+    phases = [
         Phase(
-            "gsm8k",
-            Gsm8kTask(
-                Gsm8kSettings(
-                    sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
-                    threshold=GSM8K_THRESHOLD,
-                    num_concurrent=DBO_CONCURRENCY if dbo else None,
-                    minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
-                )
+            f"concurrent-{index + 1}",
+            CompletionTask(
+                first_request_index=index * config.DSV4_CONCURRENT_REQUESTS,
+                answer_repetitions=gpu_config.DSV4_GPU_ANSWER_REPETITIONS,
+                top_logprobs=gpu_config.DSV4_GPU_TOP_LOGPROBS,
+                logprob_tolerance=None
+                if baseline
+                else gpu_config.DSV4_GPU_LOGPROB_TOLERANCE,
+                candidate_overlap=0.0
+                if baseline
+                else gpu_config.DSV4_GPU_CANDIDATE_OVERLAP,
             ),
             checks,
         )
+        for index in range(gpu_config.DSV4_GPU_CONCURRENT_ROUNDS)
+    ]
+    gsm8k = Gsm8kSettings(
+        sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
+        threshold=GSM8K_THRESHOLD,
+        num_concurrent=DBO_CONCURRENCY if dbo else None,
+        minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
     )
+    phases.append(Phase("gsm8k", Gsm8kTask(gsm8k), checks))
     return Case(
         id=case_id,
         model="DeepSeek-V4-Flash",
@@ -182,28 +140,26 @@ def _gpu_case(case_id: str, environment: CaseEnvironment) -> Case:
         deployment=Deployment(
             backend="gpu",
             attention=Role(
-                attention_ranks,
-                attention_tp,
+                gpu_config.DSV4_GPU_DEVICE_COUNT
+                if baseline
+                else gpu_config.DSV4_GPU_ROLE_RANKS,
                 execution=execution,
-                environment=attention_environment,
             ),
-            ffn=None if baseline else Role(ffn_ranks, execution=execution),
-            connector=None
+            ffn=None
             if baseline
-            else "DeepEPM2NAFDConnector"
-            if deepep_m2n
-            else "P2pNcclAFDConnector",
-            compute_gate_on_attention=deepep_m2n,
-            connector_extra_config=AUTOTUNE_CONNECTOR_CONFIG if deepep_m2n else (),
-            ffn_service=FfnService(gpu_config.DSV4_GPU_FFN_SERVICE_BACKEND)
-            if deepep_m2n
-            else None,
+            else Role(gpu_config.DSV4_GPU_ROLE_RANKS, execution=execution),
+            connector=None if baseline else "DeepEPM2NAFDConnector",
+            compute_gate_on_attention=not baseline,
+            connector_extra_config=() if baseline else AUTOTUNE_CONNECTOR_CONFIG,
+            ffn_service=None
+            if baseline
+            else FfnService(gpu_config.DSV4_GPU_FFN_SERVICE_BACKEND),
             dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
             cudagraph_capture_size=gpu_config.DSV4_GPU_CAPTURE_SIZE if graph else None,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=gpu_config.DSV4_GPU_CAPTURE_SIZE,
+            max_num_batched_tokens=gpu_config.DSV4_GPU_MAX_BATCHED_TOKENS,
         ),
-        common_vllm_args=tuple(args.common_vllm_arg),
+        common_vllm_args=gpu_config.DSV4_GPU_VLLM_ARGS,
         phases=tuple(phases),
     )
 
@@ -316,8 +272,6 @@ if __name__ == "__main__":
         case_main(
             build_case,
             (
-                *GPU_BASIC_IDS,
-                *GPU_DBO_IDS,
                 GPU_NATIVE_REFERENCE_ID,
                 *GPU_DEEPEP_M2N_IDS,
                 *NPU_ASYNC_IDS,

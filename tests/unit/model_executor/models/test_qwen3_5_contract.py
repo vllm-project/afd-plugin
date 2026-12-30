@@ -76,7 +76,7 @@ def build_attention_qwen_layer(monkeypatch):
     )
 
     def build(
-        connector: str = P2P_CONNECTOR,
+        connector: str = DEEPEP_M2N_CONNECTOR,
         tp_size: int = 1,
         shared_expert_size: int = QWEN_SHARED_EXPERT_SIZE,
     ) -> SimpleNamespace:
@@ -100,43 +100,6 @@ def build_attention_qwen_layer(monkeypatch):
         return SimpleNamespace(layer=layer, config=config)
 
     return build
-
-
-@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
-def test_attention_moe_sends_hidden_states_through_weightless_runner(
-    monkeypatch, build_attention_qwen_layer, tp_size
-):
-    """With P2P, vLLM's MoE block keeps no gate, shared-expert or expert
-    weights; its forward sends only the hidden states, tagged with the decoder
-    layer, and returns the FFN output with no TP collective at any TP size.
-
-    Why: the FFN role owns the gate, routed experts and shared expert, runs its
-    native internal-router MoE on the rows it receives, and returns the
-    completed output.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    monkeypatch.setattr(
-        adapter.next_native,
-        "tensor_model_parallel_all_gather",
-        lambda *_args, **_kwargs: pytest.fail("unexpected TP collective"),
-    )
-    built = build_attention_qwen_layer(tp_size=tp_size)
-    moe = built.layer.mlp
-    hidden_states = torch.ones(2, QWEN_HIDDEN_SIZE)
-
-    output = moe(hidden_states)
-
-    assert list(moe.parameters()) == []
-    assert moe.experts.shared_experts is None
-    assert built.config.compilation_config.static_all_moe_layers == [
-        f"{QWEN_LAYER_PREFIX}.mlp.experts"
-    ]
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(events[0][1], hidden_states)
-    assert events[0][2].metadata.layer_idx == QWEN_LAYER_IDX
-    assert events[0][3] == {}
-    assert torch.equal(output, hidden_states * FFN_OUTPUT_SCALE)
 
 
 def test_attention_moe_with_routes_owns_gate_and_gated_shared_expert(
@@ -185,9 +148,8 @@ def test_m2n_attention_rejects_a_shared_expert_fused_into_the_experts(
     [
         (DEEPEP_M2N_CONNECTOR, 1, False),
         (DEEPEP_M2N_CONNECTOR, 2, True),
-        (P2P_CONNECTOR, 2, False),
     ],
-    ids=["m2n-tp1", "m2n-tp2", "p2p-tp2"],
+    ids=["m2n-tp1", "m2n-tp2"],
 )
 def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
     build_attention_qwen_layer, connector, tp_size, sequence_parallel
@@ -257,22 +219,6 @@ def test_m2n_attention_tp2_builds_the_shared_expert_whole(
     assert moe.shared_expert.down_proj.weight.shape == (
         QWEN_HIDDEN_SIZE,
         QWEN_SHARED_EXPERT_SIZE,
-    )
-
-
-def test_p2p_attention_tp2_builds_no_shared_expert(build_with_vllm_shared_expert):
-    """With P2P at Attention TP 2, Attention builds no shared expert, even one
-    that TP 2 cannot split, and the model config keeps its size.
-
-    Why: the FFN runs it; vLLM's TP linear layers reject the size.
-    """
-    odd_size = 3
-    built = build_with_vllm_shared_expert(tp_size=2, shared_expert_size=odd_size)
-
-    assert built.layer.mlp.shared_expert is None
-    assert (
-        built.config.model_config.hf_text_config.shared_expert_intermediate_size
-        == odd_size
     )
 
 

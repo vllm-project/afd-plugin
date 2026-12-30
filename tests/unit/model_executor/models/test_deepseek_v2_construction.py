@@ -241,129 +241,39 @@ def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
     assert model.get_experts_layer_indices() == (2,)
 
 
-def test_cuda_attention_gate_uses_native_gate_contract(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on Attention, the MoE builds the gate-applying native
-    factory runner, and its only parameters are the native gate's, at their
-    checkpoint names.
-
-    Why: the gate's weights load from ``mlp.gate.*``; the experts must
-    allocate no local weights.
-    """
-    config = cuda_construction_env
-    config.model_config.hf_config.moe_router_dtype = "float32"
-
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-        vllm_config=config,
-    )
-
-    assert moe.mlp.gate.weight.dtype == torch.float32
-    assert {name for name in _parameter_names(moe) if name.startswith("mlp.")} == {
-        "mlp.gate.weight",
-        "mlp.gate.e_score_correction_bias",
-    }
-    assert list(moe.mlp.experts.buffers()) == []
-
-
-@pytest.mark.parametrize(
-    ("connector", "attention_gate", "message"),
-    [
-        ("P2pNcclAFDConnector", False, "Attention-local EPLB"),
-        ("P2pNcclAFDConnector", True, "Attention-local EPLB"),
-        (DEEPEP_M2N_CONNECTOR, True, "Attention-local EPLB"),
-    ],
-    ids=["p2p-ffn-gate", "p2p-attention-gate", "m2n"],
-)
 def test_cuda_remote_experts_reject_eplb_on_attention(
     monkeypatch,
     cuda_construction_env,
-    connector,
-    attention_gate,
-    message,
 ):
-    """Attention-side remote experts reject EPLB, with either transport.
-
-    Why: the Attention role owns no expert weights to balance.
-    """
+    """Why: the Attention role owns no expert weights to balance."""
     config = cuda_construction_env
     config.parallel_config.enable_eplb = True
 
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(RuntimeError, match="Attention-local EPLB"):
         _make_layer(
             monkeypatch,
             role="attention",
             layer_idx=1,
-            attention_gate=attention_gate,
+            attention_gate=True,
             vllm_config=config,
-            connector=connector,
+            connector=DEEPEP_M2N_CONNECTOR,
         )
 
     assert config.compilation_config.static_forward_context == {}
-
-
-def test_cuda_ffn_gate_shell_owns_no_mlp_parameters(
-    monkeypatch,
-    cuda_construction_env,
-):
-    """With the gate on FFN, the Attention MoE keeps no gate and no weights.
-
-    Why: the FFN role owns the gate and all experts; the native factory
-    runner only sends hidden states.
-    """
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=False,
-        vllm_config=cuda_construction_env,
-    )
-
-    assert moe.mlp.gate is None
-    assert not any(name.startswith("mlp.") for name in _parameter_names(moe))
-    assert list(moe.mlp.buffers()) == []
-
-
-@pytest.mark.parametrize(
-    "attention_gate", [False, True], ids=["gate-on-ffn", "gate-on-attention"]
-)
-def test_p2p_attention_reports_the_shared_experts_the_ffn_runs(
-    monkeypatch, cuda_construction_env, attention_gate
-):
-    """Over P2P, vLLM's MoE metadata keeps the shared-expert count, though
-    Attention builds none.
-
-    Why: vLLM copies the count from the block, which is built without them.
-    """
-    block = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=attention_gate,
-        vllm_config=cuda_construction_env,
-    ).mlp
-    model = object.__new__(adapter.native.DeepseekV2MixtureOfExperts)
-    model.extract_moe_parameters(block)
-
-    assert block.shared_experts is None
-    assert model.num_shared_experts == 1
 
 
 def test_deepep_m2n_attention_owns_gate_and_shared_experts(
     monkeypatch,
     cuda_construction_env,
 ):
-    """Under DeepEP M2N, Attention builds the gate and the native shared MLP at
-    their checkpoint paths and no routed experts.
+    """Under DeepEP M2N, Attention builds the gate, in the router's dtype, and
+    the native shared MLP at their checkpoint paths and no routed experts.
 
     Why: the DeepEP M2N FFN runs routed experts only, so the shared experts'
     output must come from Attention.
     """
+    cuda_construction_env.model_config.hf_config.moe_router_dtype = "float32"
+
     layer = _make_layer(
         monkeypatch,
         role="attention",
@@ -378,66 +288,41 @@ def test_deepep_m2n_attention_owns_gate_and_shared_experts(
         "mlp.gate.e_score_correction_bias",
         "mlp.shared_experts.weight",
     }
+    assert layer.mlp.gate.weight.dtype == torch.float32
     assert list(layer.mlp.buffers()) == []
 
 
-@pytest.mark.parametrize(
-    ("connector", "tp_size", "sequence_parallel"),
-    [
-        (DEEPEP_M2N_CONNECTOR, 1, False),
-        (DEEPEP_M2N_CONNECTOR, 2, True),
-        ("P2pNcclAFDConnector", 2, False),
-    ],
-    ids=["m2n-tp1", "m2n-tp2", "p2p-tp2"],
-)
-def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
-    monkeypatch, cuda_construction_env, connector, tp_size, sequence_parallel
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_deepep_m2n_attention_tp_ranks_send_their_own_token_slice(
+    monkeypatch,
+    cuda_construction_env,
+    tp_size,
 ):
-    """Only with routes and Attention TP > 1 is the MoE block sequence-parallel.
+    """With Attention TP > 1 the DeepEP M2N MoE is sequence-parallel, and its
+    shared experts are built whole, not split across the TP ranks.
 
-    Why: TP peers hold the same tokens, so each must send a disjoint slice.
-    """
-    cuda_construction_env.parallel_config.tensor_parallel_size = tp_size
-
-    layer = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=connector == DEEPEP_M2N_CONNECTOR,
-        vllm_config=cuda_construction_env,
-        connector=connector,
-    )
-
-    assert layer.mlp.is_sequence_parallel is sequence_parallel
-
-
-def test_m2n_attention_tp2_builds_the_shared_experts_whole(
-    monkeypatch, cuda_construction_env
-):
-    """Under DeepEP M2N at Attention TP 2, Attention builds the shared experts
-    whole, not split across the TP pair.
-
-    Why: each TP rank runs them on its own slice of the tokens, and no TP
-    reduction completes split ones.
+    Why: TP peers hold the same tokens, so each must send a disjoint slice;
+    a TP-sharded shared MLP would all-reduce partial sums of different tokens.
     """
     monkeypatch.setattr(adapter.native, "DeepseekV2MLP", NATIVE_MLP)
     monkeypatch.setattr(
-        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=2)
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=tp_size)
     )
-    cuda_construction_env.parallel_config.tensor_parallel_size = 2
+    cuda_construction_env.parallel_config.tensor_parallel_size = tp_size
 
-    shared_experts = _make_layer(
+    block = _make_layer(
         monkeypatch,
         role="attention",
         layer_idx=1,
         attention_gate=True,
         vllm_config=cuda_construction_env,
         connector=DEEPEP_M2N_CONNECTOR,
-    ).mlp.shared_experts
+    ).mlp
 
+    assert block.is_sequence_parallel is (tp_size > 1)
     # Hidden size and shared-expert width are 8; gate_up_proj fuses two layers.
-    assert shared_experts.gate_up_proj.weight.shape == (2 * 8, 8)
-    assert shared_experts.down_proj.weight.shape == (8, 8)
+    assert block.shared_experts.gate_up_proj.weight.shape == (2 * 8, 8)
+    assert block.shared_experts.down_proj.weight.shape == (8, 8)
 
 
 def test_ffn_constructs_no_real_attention(
@@ -451,64 +336,6 @@ def test_ffn_constructs_no_real_attention(
     assert isinstance(moe.self_attn, adapter.native.PPMissingLayer)
     assert not any(name.startswith("self_attn.") for name in _parameter_names(dense))
     assert not any(name.startswith("self_attn.") for name in _parameter_names(moe))
-
-
-def test_attention_shell_computes_gate_before_transport(
-    monkeypatch, cuda_construction_env
-):
-    """CUDA compute_gate_on_attention=True ships real router logits.
-
-    The native MoE forward passes router_logits=hidden_states and lets the
-    experts runner's gate route. The Attention runner holds the shell's gate,
-    so it computes the logits before transport; shipping hidden states would
-    break the P2P width contract (hidden_size vs n_routed_experts) on the FFN.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events, stage_idx=0)
-    shell = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-        vllm_config=cuda_construction_env,
-    ).mlp
-    shell.gate.weight.data.fill_(1)
-    hidden_states = torch.ones((2, 8), dtype=torch.bfloat16)
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(
-        events[0][3]["router_logits"], torch.full((2, 4), 8.0, dtype=torch.bfloat16)
-    )
-    assert torch.equal(output, hidden_states * 0.25)
-
-
-def test_attention_shell_without_gate_keeps_native_delegation(
-    monkeypatch, cuda_construction_env
-):
-    """With the gate on the FFN side, the native forward ships hidden states
-    only.
-
-    Why: the FFN role runs its own native gate on the received rows.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events)
-    shell = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=False,
-        vllm_config=cuda_construction_env,
-    ).mlp
-    hidden_states = torch.ones((2, 8))
-
-    output = shell(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert torch.equal(events[0][1], hidden_states)
-    assert events[0][3] == {}
-    assert torch.equal(output, hidden_states * 0.25)
 
 
 def test_npu_ffn_refreshes_native_fused_moe_factory(

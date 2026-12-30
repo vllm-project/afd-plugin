@@ -123,9 +123,6 @@ def _remote_experts(vllm_config: VllmConfig, **kwargs: Any) -> "MoERunner":
         raise RuntimeError("AFD does not support fused shared experts")
     for name in (*BUILD_EXPERT_FIXED_ARGS, "n_shared_experts", "fuse_shared_experts"):
         del kwargs[name]
-    if not parse_afd_config(vllm_config, validate=False).compute_gate_on_attention:
-        # GPU P2P: the FFN role runs the gate.
-        kwargs["gate"] = kwargs["e_score_correction_bias"] = None
     return build_expert(vllm_config, **kwargs)
 
 
@@ -213,8 +210,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
 
     # Patch reason: native DeepSeek constructs both Attention and FFN modules.
     # Patch functionality: construct only the modules owned by the active AFD role.
-    # CUDA Attention builds vLLM's MoE block with remote experts, from a config
-    # without the shared experts (P2P) or with the token split (M2N, TP > 1).
+    # CUDA Attention builds vLLM's MoE block with remote experts and, at TP > 1,
+    # with the token split.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.36.0, vllm/model_executor/models/deepseek_v2.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
@@ -321,28 +318,20 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 # vLLM's own MoE block; for this one constructor call,
                 # use_remote_experts_factory() sends its FusedMoEFactory call to
                 # build_expert() (RFC #630, option B).
-                moe_config, moe_parallel_config = config, parallel_config
-                if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
-                    # GPU P2P: the FFN runs the shared experts.
-                    moe_config = _without_shared_experts(config)
-                elif parallel_config.tensor_parallel_size > 1:
-                    # Attention sends the routes. TP peers hold the same tokens,
-                    # so each sends only its slice.
+                moe_parallel_config = parallel_config
+                if parallel_config.tensor_parallel_size > 1:
+                    # TP peers hold the same tokens, so each sends only its slice.
                     moe_parallel_config = TokenSplitMoEParallelConfig(parallel_config)
                 with use_remote_experts_factory(
                     native, partial(_remote_experts, vllm_config)
                 ):
                     self.mlp = native.DeepseekV2MoE(
-                        config=moe_config,
+                        config=config,
                         parallel_config=moe_parallel_config,
                         quant_config=quant_config,
                         prefix=f"{prefix}.mlp",
                         routed_scale_mode=_routed_scale_mode(use_mha),
                     )
-                # The model reports this count; P2P's config copy has none.
-                self.mlp.n_shared_experts = config.n_shared_experts
-                if not self.compute_gate_on_attention:
-                    self.mlp.gate = None
             elif self.is_moe_layer and uses_camp2p_moe_runner:
                 self.mlp = AFDDeepseekV2CAMP2PMoE(
                     config=config,

@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
-Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the DeepEP M2N recipes start
-the FFN on the standalone FFN service under ``torchrun``, the P2P recipes keep
-``vllm serve``, and Attention always runs ``vllm serve``.
+Dry runs (``AFD_DRY_RUN=1``) of the real recipes: they start the FFN on the
+standalone FFN service under ``torchrun`` and Attention as ``vllm serve``.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 STAGE = "prefill_decode_colocation"
 M2N = RECIPES / "DeepEPM2NAFDConnector"
-P2P = RECIPES / "P2pNcclAFDConnector"
 
 
 def launcher_recipes(*patterns: str) -> list[Path]:
@@ -38,12 +36,9 @@ GEMMA4_RECIPES = [r for r in M2N_RECIPES if r.parents[1].name == "gemma4_26b_a4b
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-P2P_RECIPES = launcher_recipes(f"P2pNcclAFDConnector/*/{STAGE}/*.sh")
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
-P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
-SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
 ATTENTION_STOP = "--shutdown-timeout 10 "
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -55,7 +50,6 @@ def recipe_id(recipe: Path) -> str:
 
 def test_recipe_sets_are_found() -> None:
     assert QWEN3_GRAPH in M2N_RECIPES and len(M2N_RECIPES) >= 13
-    assert P2P_QWEN3 in P2P_RECIPES and len(P2P_RECIPES) >= 9
     assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
 
@@ -161,15 +155,6 @@ def test_capture_size_in_vllm_args_reaches_the_service_as_given() -> None:
     assert attention.count("--max-cudagraph-capture-size") == 2
 
 
-@pytest.mark.parametrize("recipe", P2P_RECIPES, ids=recipe_id)
-def test_p2p_recipes_keep_vllm_serve(recipe: Path) -> None:
-    pod = commands(recipe, LAYOUT="2A2F")
-
-    assert pod["ffn.log"].startswith("CUDA_VISIBLE_DEVICES=0,1 vllm serve /models/m ")
-    assert pod["ffn.log"].endswith("--port 18001 ")
-    assert "--shutdown-timeout" not in pod["attn.log"]
-
-
 def test_worker_launch_keeps_vllm_serve_for_m2n() -> None:
     pod = commands(QWEN3_GRAPH, FFN_LAUNCH="worker")
 
@@ -227,18 +212,15 @@ def test_attention_only_pod_starts_no_ffn() -> None:
 
 
 @pytest.mark.parametrize(
-    ("recipe", "env", "error"),
+    ("env", "error"),
     [
-        (P2P_QWEN3, {"FFN_LAUNCH": "faas"}, SERVICE_ERROR),
-        (QWEN3_GRAPH, {"FFN_TP": "2"}, SERVICE_ERROR),
-        (QWEN3_GRAPH, {"FFN_LAUNCH": "service"}, "FFN_LAUNCH must be faas or worker"),
+        ({"FFN_TP": "2"}, "FFN_LAUNCH=faas (the FFN service) needs FFN_TP=1, got 2"),
+        ({"FFN_LAUNCH": "service"}, "FFN_LAUNCH must be faas or worker"),
     ],
-    ids=["p2p", "ffn-tp2", "unknown"],
+    ids=["ffn-tp2", "unknown"],
 )
-def test_ffn_service_launch_errors(
-    recipe: Path, env: dict[str, str], error: str
-) -> None:
-    result = run(recipe, **env)
+def test_ffn_service_launch_errors(env: dict[str, str], error: str) -> None:
+    result = run(QWEN3_GRAPH, **env)
 
     assert result.returncode == 1
     assert error in result.stderr

@@ -10,7 +10,7 @@ import math
 import os
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -241,6 +241,16 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     # Evidence is collected on Attention only: the fused FFN executor has a
     # single device-selected lane, not the model runner's two-ubatch path.
     evidence = (Mrv2Check(("attention",), dbo=True),) if shape.dbo else ()
+    # An equation before the repeated numbers fails the exact reply check.
+    # State the output format before the arithmetic in all three decode phases.
+    decode = CompletionTask(
+        num_requests=32,
+        answer_repetitions=8,
+        prompt_prefix=(
+            "Output only one line of space-separated integers. "
+            "Do not show the equation or explain your answer. "
+        ),
+    )
     return Case(
         id=case_id,
         model="DeepSeek-V4-Flash",
@@ -298,21 +308,15 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         ),
         require_graceful_shutdown=True,
         phases=(
-            Phase(
-                "low-load-decode", CompletionTask(num_requests=1, answer_repetitions=8)
-            ),
+            Phase("low-load-decode", replace(decode, num_requests=1)),
             Phase(
                 "concurrent-decode",
-                CompletionTask(
-                    num_requests=32, answer_repetitions=8, first_request_index=1
-                ),
+                replace(decode, first_request_index=1),
                 evidence,
             ),
             Phase(
                 "repeat-decode",
-                CompletionTask(
-                    num_requests=32, answer_repetitions=8, first_request_index=33
-                ),
+                replace(decode, first_request_index=33),
                 evidence,
             ),
             Phase(
