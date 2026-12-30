@@ -17,6 +17,7 @@ import os
 import statistics
 import subprocess
 import time
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,11 @@ from typing import TYPE_CHECKING
 from tests.npu import mega_reference
 
 if TYPE_CHECKING:
-    pass
+    import torch
+
+    from afd_plugin.connectors.npu.async_mega.ops import AsyncMegaBuffer
+
+MERGE_PATTERNS = ("same-dp", "cross-dp", "both", "mixed-layer")
 
 
 def arguments(performance: bool) -> argparse.Namespace:
@@ -69,11 +74,25 @@ def arguments(performance: bool) -> argparse.Namespace:
         action="store_true",
         help="Export a separate per-rank torch_npu trace; timings are diagnostic",
     )
+    parser.add_argument(
+        "--check-merge",
+        action="store_true",
+        help="CP1 precision only. Check dual-slot, cross-DP and mixed-layer claims.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     valid = (
         (args.attention_ranks, args.ffn_ranks) == (4, 4)
         and args.tp in (1, 2, 4)
+        and (
+            not args.check_merge
+            or (
+                not performance
+                and args.tp == 1
+                and args.layers >= 2
+                and args.iterations >= len(MERGE_PATTERNS)
+            )
+        )
         and 0 < args.tokens <= args.capacity
         and 1 <= args.layers <= 40
         and (args.hidden, args.intermediate, args.experts, args.top_k)
@@ -147,6 +166,163 @@ def token_count(args: argparse.Namespace, rank: int) -> int:
     return max(1, args.tokens - rank % 7) if args.uneven else args.tokens
 
 
+def prepare_input(
+    args: argparse.Namespace, buffer: AsyncMegaBuffer, iteration: int, slot: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rank = buffer.rank
+    cpu_input = mega_reference.request(
+        seed=args.seed,
+        rank=rank,
+        iteration=iteration,
+        tokens=token_count(args, rank),
+        hidden=args.hidden,
+        experts=args.experts,
+        top_k=args.top_k,
+        routing=args.routing,
+    )
+    # The DG send operator consumes a populated MXFP8 slot.
+    x, ids, scores = cpu_input
+    data, sf = mega_reference.mxfp8(x)
+    device_input = buffer.acquire(slot, len(x))
+    sf = sf.reshape(len(x), args.hidden // 32).view(torch.int16)
+    for dst, src in zip(device_input, (data, sf, ids.long(), scores), strict=True):
+        dst.copy_(src.to("npu"))
+    return cpu_input
+
+
+def check_output(
+    args: argparse.Namespace,
+    cpu_input: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    layer: int,
+    performance: bool,
+) -> dict:
+    item: dict = {}
+    count = (
+        min(args.reference_tokens, output.shape[0]) if performance else output.shape[0]
+    )
+    inputs = tuple(value[:count] for value in cpu_input)
+    expected, fp32_reference = mega_reference.references(
+        *inputs,
+        seed=args.seed,
+        layer=layer,
+        hidden=args.hidden,
+        intermediate=args.intermediate,
+        precision=args.weight_precision,
+        clamp=args.clamp,
+    )
+    actual = output[:count].cpu()
+    item["accuracy"] = mega_reference.compare(
+        actual,
+        expected,
+        relative_l2=args.relative_l2,
+        peak_error=args.peak_error,
+        atol=args.atol,
+    )
+    item["quantization_loss_vs_fp32"] = mega_reference.error_metrics(
+        expected, fp32_reference
+    )
+    item["total_error_vs_fp32"] = mega_reference.error_metrics(actual, fp32_reference)
+    item["checked_rows"] = count
+    return item
+
+
+def check_claims(
+    published: list[list[int]], claims: list[list[list[int]]], owner: int, limit: int
+) -> None:
+    # Each publication carries one independent route count per F after
+    # (generation, physical lane, layer, rows). Claim order is owner-local.
+    expected = [row[:4] + [row[4 + owner]] for row in published]
+    actual = [row for claim in claims for row in claim]
+    if sorted(expected) != sorted(actual):
+        raise ValueError(f"F{owner} expected {expected}, claimed {claims}")
+    remaining = Counter(row[2] for row in expected)
+    for claim in claims:
+        if not claim or len({row[2] for row in claim}) != 1:
+            raise ValueError(f"F{owner} idle or mixed-layer claim {claim}")
+        layer = claim[0][2]
+        if len(claim) != min(limit, remaining[layer]):
+            raise ValueError(f"F{owner} partial claim {claim}, remaining={remaining}")
+        remaining[layer] -= len(claim)
+
+
+def merge_round(
+    args: argparse.Namespace, buffer: AsyncMegaBuffer, iteration: int
+) -> dict:
+    """Publish all inputs before claiming to test deterministic membership."""
+    import torch
+    import torch.distributed as dist
+
+    from afd_plugin.connectors.npu.async_mega import ops
+    from afd_plugin.connectors.npu.async_mega.ops.mega.async_mega import (
+        RECEIPT_WORDS,
+        SLOTS,
+    )
+
+    rank = buffer.rank
+    pattern = MERGE_PATTERNS[iteration % len(MERGE_PATTERNS)]
+    pending = []
+    posts = []
+    if rank < args.attention_ranks and (pattern != "same-dp" or rank == 0):
+        for slot in range(1 if pattern == "cross-dp" else SLOTS):
+            layer = (
+                iteration + (slot if pattern == "mixed-layer" else 0)
+            ) % args.layers
+            inputs = prepare_input(args, buffer, iteration * SLOTS + slot, slot)
+            ticket = ops.async_attn_send(buffer, slot, layer)
+            pending.append((ticket, inputs))
+            owners = inputs[1].long().flatten() // (args.experts // args.ffn_ranks)
+            counts = torch.bincount(owners, minlength=args.ffn_ranks).tolist()
+            posts.append(
+                [ticket.generation, rank * SLOTS + slot, layer, ticket.rows, *counts]
+            )
+    torch.npu.synchronize()
+    world = dist.get_world_size()
+    gathered: list[list[list[int]]] = [[] for _ in range(world)]
+    dist.all_gather_object(gathered, posts)
+    published = [row for group in gathered for row in group]
+    per_layer = Counter(row[2] for row in published)
+    calls = sum(math.ceil(n / buffer.merge_limit) for n in per_layer.values())
+    claims = []
+    if rank >= args.attention_ranks:
+        receipts = torch.empty(
+            (calls, buffer.merge_capacity, RECEIPT_WORDS),
+            device="npu",
+            dtype=torch.int32,
+        )
+        for receipt in receipts:
+            ops.async_mega_ffn(buffer, receipt)
+        claims = [
+            [row for row in group if any(row)] for group in receipts.cpu().tolist()
+        ]
+        check_claims(published, claims, rank - args.attention_ranks, buffer.merge_limit)
+    # Don't start a blocking Recv until all owners checked their receipts.
+    dist.barrier()
+    slots = []
+    for ticket, inputs in pending:
+        output = ops.async_attn_recv(buffer, ticket)
+        slots.append(
+            dict(
+                slot=ticket.slot,
+                layer=ticket.layer,
+                **check_output(args, inputs, output, ticket.layer, False),
+            )
+        )
+    reports: list[dict] = [{} for _ in range(world)]
+    dist.all_gather_object(reports, dict(rank=rank, slots=slots, claims=claims))
+    passed = all(
+        slot["accuracy"]["passed"] for report in reports for slot in report["slots"]
+    )
+    return dict(
+        phase="precision",
+        pattern=pattern,
+        iteration=iteration,
+        ranks=reports,
+        passed=passed,
+        published=published,
+    )
+
+
 def run(performance: bool) -> int:
     args = arguments(performance)
     config = vars(args) | {"output": str(args.output), "performance": performance}
@@ -159,12 +335,11 @@ def run(performance: bool) -> int:
 
     from afd_plugin.connectors.npu.async_mega import ops
 
-    # This harness posts exactly one call per DP and round.
-    if args.tp == 1 and os.environ.setdefault("AFD_DG_MERGE_LIMIT", "1") != "1":
-        raise ValueError("Fixed-count Mega measurements require AFD_DG_MERGE_LIMIT=1")
+    limit = ops._C._async_merge_capacity if args.check_merge else 1
+    os.environ.setdefault("AFD_DG_MERGE_LIMIT", str(limit))
     if args.capacity > ops._C._async_dims[3]:
         raise ValueError("Requested capacity exceeds the built A-slot row limit")
-    config.update(merge_limit=1, transport=ops.selected_transport(None))
+    config.update(merge_limit=limit, transport=ops.selected_transport(None))
 
     rank = int(os.environ["RANK"])
     world = args.attention_ranks + args.ffn_ranks
@@ -182,8 +357,10 @@ def run(performance: bool) -> int:
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=False)
     dist.barrier()
-    ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
     buffer = ops.AsyncMegaBuffer(group, attn_ranks_per_dp=args.tp, clamp=args.clamp)
+    if buffer.merge_limit != limit:
+        raise ValueError(f"This measurement requires AFD_DG_MERGE_LIMIT={limit}")
+    ops.precompile_async(arch=3510, attn_ranks_per_dp=args.tp)
     buffer.bind_weights(weight_bank(args, rank))
     config["source_order"] = buffer.source_order
     torch.npu.synchronize()
@@ -203,30 +380,19 @@ def run(performance: bool) -> int:
         )
         profiler.start()
     for iteration in range(total):
+        if args.check_merge:
+            evidence = merge_round(args, buffer, iteration)
+            if rank == 0:
+                rounds.append(evidence)
+            passed = evidence["passed"]
+            if not passed:
+                break
+            continue
         layer = iteration % args.layers
         validate = not performance or iteration < preflight
         cpu_input = None
-        device_input = None
         if rank < args.attention_ranks:
-            cpu_input = mega_reference.request(
-                seed=args.seed,
-                rank=rank,
-                iteration=iteration,
-                tokens=token_count(args, rank),
-                hidden=args.hidden,
-                experts=args.experts,
-                top_k=args.top_k,
-                routing=args.routing,
-            )
-            # The DG send operator consumes a populated MXFP8 slot.
-            x, ids, scores = cpu_input
-            data, sf = mega_reference.mxfp8(x)
-            device_input = buffer.acquire(0, len(x))
-            sf = sf.reshape(len(x), args.hidden // 32).view(torch.int16)
-            for dst, src in zip(
-                device_input, (data, sf, ids.long(), scores), strict=True
-            ):
-                dst.copy_(src.to("npu"))
+            cpu_input = prepare_input(args, buffer, iteration, 0)
         torch.npu.synchronize()
         dist.barrier()
         begin = time.perf_counter()
@@ -236,7 +402,7 @@ def run(performance: bool) -> int:
             events.append(torch.npu.Event(enable_timing=True))
         events[0].record()
         output = None
-        if device_input is not None:
+        if cpu_input is not None:
             ticket = ops.async_attn_send(buffer, 0, layer)
             events[1].record()
             output = ops.async_attn_recv(buffer, ticket)
@@ -262,36 +428,7 @@ def run(performance: bool) -> int:
             item["atten_recv_ms"] = events[1].elapsed_time(events[2])
             if validate:
                 assert cpu_input is not None
-                count = (
-                    min(args.reference_tokens, output.shape[0])
-                    if performance
-                    else output.shape[0]
-                )
-                inputs = tuple(value[:count] for value in cpu_input)
-                expected, fp32_reference = mega_reference.references(
-                    *inputs,
-                    seed=args.seed,
-                    layer=layer,
-                    hidden=args.hidden,
-                    intermediate=args.intermediate,
-                    precision=args.weight_precision,
-                    clamp=args.clamp,
-                )
-                actual = output[:count].cpu()
-                item["accuracy"] = mega_reference.compare(
-                    actual,
-                    expected,
-                    relative_l2=args.relative_l2,
-                    peak_error=args.peak_error,
-                    atol=args.atol,
-                )
-                item["quantization_loss_vs_fp32"] = mega_reference.error_metrics(
-                    expected, fp32_reference
-                )
-                item["total_error_vs_fp32"] = mega_reference.error_metrics(
-                    actual, fp32_reference
-                )
-                item["checked_rows"] = count
+                item.update(check_output(args, cpu_input, output, layer, performance))
         else:
             item["mega_ffn_calls_ms"] = [
                 events[i].elapsed_time(events[i + 1]) for i in range(calls)
@@ -342,7 +479,9 @@ def run(performance: bool) -> int:
             "plugin_commit": head,
             "sequence_max": (1 << 32) - 1,
             "rounds": rounds,
-            "timing_scope": (
+            "timing_scope": "untimed merge verification"
+            if args.check_merge
+            else (
                 "device events include peer waits; host maxima include enqueue overhead"
             ),
             "measurement_mode": "diagnostic_trace" if args.trace else "unprofiled",

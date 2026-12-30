@@ -79,6 +79,11 @@ class MegaCliAndPlanningTests(unittest.TestCase):
     def test_arguments_rejects_invalid_geometry_and_budgets(self) -> None:
         invalid_cases = (
             ["--attention-ranks", "3", "--tp", "2"],
+            ["--attention-ranks", "2"],
+            ["--ffn-ranks", "2"],
+            ["--check-merge", "--tp", "2"],
+            ["--check-merge", "--layers", "1"],
+            ["--check-merge", "--iterations", "3"],
             ["--tokens", "64", "--capacity", "32"],
             ["--tp", "1", "--empty-member"],
             ["--hidden", "1000"],
@@ -96,6 +101,21 @@ class MegaCliAndPlanningTests(unittest.TestCase):
             ):
                 mega_common.arguments(performance=False)
             self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_merge_rejects_wrong_receipts_even_with_matching_total_routes(self) -> None:
+        # Two slots from DP0 and one slot from DP1, then a second layer.
+        posts = [[1, lane, layer, 2, 7, 5] for lane, layer in enumerate((0, 0, 0, 1))]
+        a, b, c, d = [post[:4] + [5] for post in posts]
+        mega_common.check_claims(posts, [[d], [c, a, b]], owner=1, limit=4)
+        for claims in (
+            [[a, b, b], [d]],
+            [[a, b, d], [c]],
+            [[a, b], [c], [d]],
+            [[a, b, [2, *c[1:]]], [d]],
+            [[a, b[:-1] + [4], c[:-1] + [6]], [d]],
+        ):
+            with self.subTest(claims=claims), self.assertRaises(ValueError):
+                mega_common.check_claims(posts, claims, owner=1, limit=4)
 
     def test_token_count_handles_uniform_uneven_and_empty_member(self) -> None:
         uniform = argparse.Namespace(tokens=16, tp=2, uneven=False, empty_member=False)
