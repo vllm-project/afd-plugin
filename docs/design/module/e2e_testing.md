@@ -44,6 +44,9 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_dspark_graph_checker.py"
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/glm_5_4/config.py"
+  - "tests/e2e/models/glm_5_4/test_sync_camp2p_multi_pod.py"
+  - "tests/e2e/test_glm54_sync_config.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
@@ -156,8 +159,9 @@ requires every pod's acceptance entry to pass. With the standalone FFN service,
 each pod holding FFN ranks runs one `torchrun` node, and every pod stops its
 service ranks before any pod stops Attention, as on one host.
 
-The two NPU multi-pod entries and older dedicated FFN/DSpark callers retain
-their legacy path. Remaining legacy CLI scenario configuration is NPU-only;
+The original two NPU multi-pod entries, the GLM-5.4 two-node entry and older
+dedicated FFN/DSpark callers retain their legacy path. Remaining legacy CLI
+scenario configuration is NPU-only;
 GPU-specific tables and evaluation/Hash branches have been removed. Three opt-in
 DSpark core Cases add same-topology eager, graph and PD+graph comparisons. Their
 model-owned orchestration runs each reference and target as a separate
@@ -363,6 +367,17 @@ liveness. Earlier A5 failures with DBO disabled are recorded in the
 These profiles do not gate answer correctness. The async concurrent completion
 tests check exact answers. The synchronous MXFP8 profile is excluded from
 pytest and both CLI lists pending [issue #802](https://github.com/vllm-project/afd-plugin/issues/802).
+
+The GLM-5.4 retained NPU multi-pod entry is the two-node 8A8F deployment:
+Attention DP8/TP1 and FFN DP8/TP1 with synchronous CAMP2P, gate on FFN, eager
+or `FULL_DECODE_ONLY` ACL Graph. Each node runs the same in-pod runner with
+layout `8A0F,0A8F`; the Attention leader executes the small GSM8K request gate
+and the runner owns startup, readiness and cleanup. The host-only
+[configuration check](../../../tests/e2e/test_glm54_sync_config.py) covers
+scenario and runner argv only and is not device evidence. Full GSM8K remains
+additional accuracy evidence. The current-head device qualification is tracked
+in the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
+the historical results in `docs/support.md` retain their earlier head.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
 adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite

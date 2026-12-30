@@ -17,6 +17,11 @@ TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
 These opt-in cases are outside CI. The two TP1 2A2F entries have
 [950DT functional results](../../docs/support.md#ascend-950dt-results).
 
+The GLM-5.4 two-node 8A8F synchronous CAMP2P entry is also a retained multi-pod
+case outside CI; its [section](#glm-54-sync-camp2p-two-node-acceptance-8a8f)
+separates the host-only configuration check from the device E2E and links the
+[two-node recipe](../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md).
+
 For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
 [E2E testing design](../../docs/design/module/e2e_testing.md). For multi-pod
@@ -430,6 +435,42 @@ python -m pytest -q -s \
 Defaults: API ports `19380`/`19381`, AFD port `6456`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_SYNC_E2E_API_PORT`, `AFD_NPU_DSV4_SYNC_E2E_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
+
+## GLM-5.4 sync CAMP2P two-node acceptance (8A8F)
+
+`tests/e2e/models/glm_5_4/test_sync_camp2p_multi_pod.py` runs the retained
+multi-pod E2E path for a two-node deployment with 8 Attention NPUs and 8 FFN
+NPUs, synchronous CAMP2P, DP8/TP1. Each pod invokes the same pytest case once;
+the in-pod runner owns its launch, readiness, the small GSM8K request check on
+the Attention leader, and cleanup. The pod layout is `8A0F,0A8F` (Attention
+node and FFN node). Start no service outside the runner.
+
+This is the device E2E case. The separate host-only parser test
+`tests/e2e/test_glm54_sync_config.py` checks scenario and command construction;
+it is not a device qualification. Full GSM8K remains additional accuracy
+evidence, not a replacement for this request/lifecycle check.
+
+```bash
+export AFD_E2E_BACKEND=npu
+export AFD_NPU_E2E_MODEL=/path/to/GLM-5.4
+export AFD_E2E_RUN_ID=<shared-run-id>
+export AFD_E2E_STORE_HOST=<pod-0-address>
+export AFD_E2E_GSM8K_OUTPUT=/shared/results/glm54-gsm8k
+export HCCL_SOCKET_IFNAME=<hcc-data-interface>
+
+# Run once in each of the two already-provisioned pods, with its own
+# AFD_E2E_POD_INDEX (or JOB_COMPLETION_INDEX/HOSTNAME index).
+python -m pytest -q -s \
+  tests/e2e/models/glm_5_4/test_sync_camp2p_multi_pod.py
+```
+
+The two scenarios are eager and `FULL_DECODE_ONLY` ACL Graph. The runner uses
+the `CAMP2pAFDConnector`; async Mega, async graph and DBO stay out of scope.
+API ports default to `19380`, AFD port to `6456`, and startup timeout to
+`1800s` (override via `AFD_NPU_GLM54_E2E_API_PORT`,
+`AFD_NPU_GLM54_E2E_AFD_PORT`, `AFD_NPU_E2E_STARTUP_TIMEOUT`, and
+`AFD_NPU_E2E_VLLM_BIN`). The recipe is
+[`recipe/npu/CAMP2pAFDConnector/glm_5_4`](../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md).
 
 ## DeepSeek-V4.1 sync CAMP2P watch (local A5, 8 NPUs)
 
