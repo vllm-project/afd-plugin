@@ -34,6 +34,7 @@ from tests.e2e.models.deepseek_v2_lite import cases as v2_cases
 from tests.e2e.models.deepseek_v4_flash import cases as dsv4_cases
 from tests.e2e.models.deepseek_v4_flash import completions as dsv4_completions
 from tests.e2e.models.deepseek_v4_flash import gpu_config as dsv4_gpu_config
+from tests.e2e.models.deepseek_v4_flash import mega_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.glm_5_3 import cases as glm_cases
@@ -157,6 +158,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -206,9 +208,11 @@ class Handler(BaseHTTPRequestHandler):
         answer = str(int(operands[1]) + int(operands[2]))
         if os.environ.get("AFD_HOST_OUTCOME") == "wrong-answer":
             answer = "incorrect"
-        choice = {"message": {"content": " ".join([answer] * count)},
-                  "finish_reason": "stop"}
-        response = {"choices": [choice]}
+        content = " ".join([answer] * count)
+        if os.environ.get("AFD_HOST_OUTCOME") == "equation" and operands[1] == "45":
+            content = "45 + 7 = 52  \n" + content
+        choice = {"message": {"content": content}, "finish_reason": "stop"}
+        response = {"choices": [choice], "received_prompt": prompt}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(response).encode())
@@ -216,7 +220,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class HostServer(ThreadingHTTPServer):
+    # The default queue of five can refuse connections in a 32-request round.
+    request_queue_size = socket.SOMAXCONN
+
+HostServer(("127.0.0.1", port), Handler).serve_forever()
 """
 
 HOST_EVALUATOR = r"""
@@ -362,7 +370,7 @@ def test_role_dbo_reaches_service_cli_before_requiring_device_evidence(
 ):  # long-test: exercise configuration through launched service CLIs and the probe RPC
     environment = host_case_runtime
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
-    source = v2_cases.build_case("afd-v2-eager-dp2", environment)
+    source = v2_cases.build_case("afd-deepep-m2n-eager-2a2f", environment)
     case = replace(
         source,
         deployment=replace(
@@ -446,7 +454,11 @@ def test_case_runs_public_clis_and_records_qualification(
         monkeypatch.setenv("AFD_GSM8K_LIMIT", limit)
     if threshold is not None:
         monkeypatch.setenv("AFD_GSM8K_THRESHOLD", threshold)
-    source_id = "afd-v2-eager-dp2" if outcome == "startup-failure" else "baseline-graph"
+    source_id = (
+        "afd-deepep-m2n-eager-2a2f"
+        if outcome == "startup-failure"
+        else "baseline-graph"
+    )
     source = v2_cases.build_case(source_id, environment)
     case = replace(
         source,
@@ -488,9 +500,12 @@ def test_case_comparison_debug_preserves_floor_without_qualifying(
     """Exercise the published evaluator CLI with the existing debug policy."""
     monkeypatch.setenv("AFD_GSM8K_LIMIT", "7")
     environment = host_case_runtime
+    source = v2_cases.build_case("afd-deepep-m2n-nccl-eager-2a2f", environment)
+    # The stub stands in for `vllm serve`, not for the FFN service.
     case = replace(
-        v2_cases.build_case("afd-v2-eager-dp2", environment),
+        source,
         id="host-comparison-debug",
+        deployment=replace(source.deployment, ffn_service=None),
     )
     record = runner.run_case(case, environment)
     canonical = record["canonical"]["phases"][0]["task"]["settings"]
@@ -584,48 +599,69 @@ def test_case_cancellation_reaps_evaluator_and_service(
                     os.killpg(int(pid), signal.SIGKILL)
 
 
-@pytest.mark.parametrize("outcome", ["pass", "wrong-answer"])
+@pytest.mark.parametrize("outcome", ["pass", "wrong-answer", "equation"])
 def test_case_sequences_model_tasks_and_gsm8k(
     monkeypatch, host_case_runtime, outcome
 ):  # long-test: real concurrent HTTP task, evaluator subprocess and cleanup
     environment = host_case_runtime
     monkeypatch.setenv("AFD_HOST_OUTCOME", outcome)
     source = v2_cases.build_case("baseline-graph", environment)
+    mega = mega_cases.build_case(
+        "mega-2a2f-tp1", replace(environment, device_backend="npu")
+    )
+    repeat = next(phase for phase in mega.phases if phase.name == "repeat-decode")
     case = replace(
         source,
         id="host-model-tasks",
         phases=(
             Phase("first", CompletionTask(answer_repetitions=8)),
-            Phase(
-                "second", CompletionTask(first_request_index=10, answer_repetitions=8)
-            ),
+            repeat,
             replace(source.phases[0], name="gsm8k"),
         ),
     )
-    if outcome == "wrong-answer":
+    if outcome == "pass":
+        runner.run_case(case, environment)
+    else:
         with pytest.raises(RuntimeError, match="wrong answer"):
             runner.run_case(case, environment)
-    else:
-        runner.run_case(case, environment)
     record = json.loads((environment.output_path / "run.json").read_text())
     assert record["cleanup"]["status"] == "passed"
     assert record["acceptance_passed"] is (outcome == "pass")
     if outcome == "pass":
         assert [phase["name"] for phase in record["phases"]] == [
             "first",
-            "second",
+            "repeat-decode",
             "gsm8k",
         ]
-        for name, start in (("first", 0), ("second", 10)):
+        for name, indices, prefix in (
+            ("first", range(10), "Compute 12 + 7."),
+            (
+                "repeat-decode",
+                range(33, 65),
+                "Output only one line of space-separated integers. "
+                "Do not show the equation or explain your answer. Compute 45 + 7.",
+            ),
+        ):
             results = json.loads(
                 (environment.output_path / name / "completions.json").read_text()
             )
-            assert [item["index"] for item in results] == list(range(start, start + 10))
+            assert [item["index"] for item in results] == list(indices)
+            assert results[0]["response"]["received_prompt"].startswith(prefix)
             assert all("error" not in item for item in results)
         assert record["phases"][-1]["result"]["sample_count"] == 7
+    elif outcome == "equation":
+        results = json.loads(
+            (environment.output_path / "repeat-decode" / "completions.json").read_text()
+        )
+        assert results[0]["index"] == 33
+        assert "wrong answer" in results[0]["error"]
+        assert results[0]["response"]["choices"][0]["message"]["content"] == (
+            "45 + 7 = 52  \n52 52 52 52 52 52 52 52"
+        )
+        assert not (environment.output_path / "gsm8k").exists()
     else:
         assert [phase["name"] for phase in record["phases"]] == ["first"]
-        assert not (environment.output_path / "second").exists()
+        assert not (environment.output_path / "repeat-decode").exists()
         assert not (environment.output_path / "gsm8k").exists()
 
 
@@ -677,7 +713,7 @@ def test_dsv4_native_parity_fails_when_the_other_candidates_differ(
 def multi_pod_runtime(host_case_runtime, tmp_path):
     """Real TCPStore peers and owned service/evaluator CLIs; no device simulation."""
 
-    def run(model, scenario, layout, outcome):
+    def run(layout, outcome):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             store_port = listener.getsockname()[1]
@@ -687,7 +723,7 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
         lines: list[list[str]] = [[], []]
         waiting = threading.Event()
         other_run = None
-        if model == "deepseek_v2_lite" and layout == "2A0F,0A2F" and outcome == "pass":
+        if layout == "2A0F,0A2F" and outcome == "pass":
             # A different marker is not proof of a stale process or ownership
             # of this deployment's devices/ports on a shared host.
             other_run = subprocess.Popen(
@@ -717,10 +753,10 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
                 command = [
                     sys.executable,
                     "-m",
-                    f"tests.e2e.models.{model}.cases",
+                    "tests.e2e.models.qwen3_moe.cases",
                     "multi-pod",
                     "--scenario",
-                    scenario,
+                    "afd-deepep-m2n-graph-2a2f",
                     "--model",
                     environment.model,
                     "--vllm-bin",
@@ -806,28 +842,20 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "model,scenario,layout,outcome,samples",
+    "layout,outcome,samples",
     [
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "pass", 7),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "1A1F,1A1F", "pass", 7),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "2A0F,0A2F", "pass", 100),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "1A1F,1A1F", "pass", 100),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "debug", 3),
-        (
-            "deepseek_v2_lite",
-            "afd-graph-2a2f",
-            "1A1F,1A1F",
-            "peer-startup-failure",
-            None,
-        ),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "evaluator-error", None),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "cancel", None),
+        ("2A0F,0A2F", "pass", 100),
+        ("1A1F,1A1F", "pass", 100),
+        ("2A0F,0A2F", "debug", 3),
+        ("1A1F,1A1F", "peer-startup-failure", None),
+        ("2A0F,0A2F", "evaluator-error", None),
+        ("2A0F,0A2F", "cancel", None),
     ],
 )
 def test_multi_pod_case_coordinates_workload_and_owned_cleanup(
-    multi_pod_runtime, model, scenario, layout, outcome, samples
+    multi_pod_runtime, layout, outcome, samples
 ):
-    children, records, lines = multi_pod_runtime(model, scenario, layout, outcome)
+    children, records, lines = multi_pod_runtime(layout, outcome)
     succeeded = samples is not None
     for child, record, log in zip(children, records, lines, strict=True):
         assert (child.returncode == 0) is succeeded, "".join(log)
@@ -976,12 +1004,13 @@ def test_nccl_cases_launch_their_ffn_service_twin_on_the_nccl_transport(
         devices=tuple(map(str, range(4))),
         output_path=tmp_path,
     )
-    twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
     case = cases.build_case(case_id, environment)
     _, record = runner.prepare_case(case, environment)
 
     assert case.deployment.ffn_service is not None
-    assert replace(case.deployment, connector_extra_config=()) == twin.deployment
+    if "-eager-dbo-" not in case_id:  # the one NCCL case without a twin
+        twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
+        assert replace(case.deployment, connector_extra_config=()) == twin.deployment
     for command in record["commands"].values():
         config = json.loads(command[command.index("--additional-config") + 1])
         assert config["afd"]["connector_extra_config"] == {"transport": "nccl"}
@@ -1007,6 +1036,28 @@ def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
 
     assert case.deployment.connector_extra_config == (("transport", "nccl"),)
     assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
+
+
+@pytest.mark.parametrize(
+    ("entry", "options"),
+    [
+        (runner, ()),
+        (
+            multi_pod_runner,
+            ("--pod-layout=2A0F,0A2F", "--run-id=r", "--store-host=127.0.0.1"),
+        ),
+    ],
+    ids=["single-host", "multi-pod"],
+)
+def test_scenario_runners_reject_gpu_afd_scenarios(monkeypatch, entry, options):
+    """Why: they launch Ascend connectors, so a GPU run must stop before it
+    starts a process or waits for the other pods."""
+    argv = ["runner", "--model=m", "--scenario=afd-eager-2a2f", *options]
+    argv += ["--device-backend=gpu", "--gsm8k-output-path=out"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(ValueError, match="is an Ascend scenario"):
+        entry.main()
 
 
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():

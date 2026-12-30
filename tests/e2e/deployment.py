@@ -57,7 +57,6 @@ FFN_SERVICE_MODULE = "afd_plugin.ffn_faas"
 FFN_SERVICE_PROBE_MODULE = "tests.e2e.ffn_service_evidence"
 # Starting the first role is not waiting for its connector rendezvous or API.
 CONNECTOR_PROTOCOLS = (
-    ("gpu", "P2pNcclAFDConnector", ("ffn", "attention")),
     ("gpu", "DeepEPM2NAFDConnector", ("ffn", "attention")),
     ("npu", "CAMP2pAFDConnector", ("ffn", "attention")),
     ("npu", "CAMAsyncAFDConnector", ("attention", "ffn")),
@@ -634,9 +633,10 @@ class ServiceDeployment:
         )
         if backend == "npu" and resolved.case.deployment.prefill is not None:
             if role == "prefill":
+                # Native Prefill needs vendor ordering without AFD model registration.
                 process_env["VLLM_PLUGINS"] = (
                     "ascend,ascend_model,ascend_model_loader,"
-                    "ascend_service_profiling,ascend_kv_connector"
+                    "ascend_service_profiling,ascend_kv_connector,afd_ascend_ops"
                 )
             elif role == "attention":
                 process_env["VLLM_PLUGINS"] += ",ascend_kv_connector"
@@ -649,9 +649,6 @@ class ServiceDeployment:
         if worker_timeout is not None:
             process_env.setdefault(WORKER_SHUTDOWN_TIMEOUT_ENV, str(worker_timeout))
         process_env.pop("AFD_PLUGIN_EARLY_ENGINE_PATCH", None)
-        process_env.pop("AFD_E2E_HASH_INPUT_IDS", None)
-        process_env.pop("AFD_E2E_HASH_REQUIRE_GRAPH", None)
-        process_env.pop("AFD_E2E_NATIVE_BASELINE", None)
         process_env.pop("AFD_E2E_MRV2_EVIDENCE_START", None)
         if backend == "npu":
             process_env.pop("VLLM_ASCEND_ENABLE_FLASHCOMM1", None)

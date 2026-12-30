@@ -1,8 +1,7 @@
 # 1. Resolve the recipe, model, and pod resources
 
 Take the recipe path from the user, or ask. It must be a colocation recipe
-under `recipe/gpu/P2pNcclAFDConnector/**/prefill_decode_colocation/` or
-`recipe/gpu/DeepEPM2NAFDConnector/**/prefill_decode_colocation/` (GPU
+under `recipe/gpu/DeepEPM2NAFDConnector/**/prefill_decode_colocation/` (GPU
 only; prefill/decode disaggregation recipes are out of scope -- see
 `SKILL.md` Scope).
 
@@ -19,8 +18,8 @@ default. It is either a HF Hub id or the placeholder
 `/path/model_weights/<name>` used by every colocation recipe.
 Never pass this through verbatim: derive the real `MODEL_ID` as
 `/models/<name>` (`/models` is the PVC mount point fixed by
-`templates/pod.yaml`), e.g. `/path/model_weights/Qwen3.5-122B-A10B-FP8`
-resolves to `/models/Qwen3.5-122B-A10B-FP8`. Before deploying, confirm that
+`templates/pod.yaml`), e.g. `/path/model_weights/Qwen3-30B-A3B`
+resolves to `/models/Qwen3-30B-A3B`. Before deploying, confirm that
 directory exists on the target `PVC_NAME` (`kubectl exec` into any pod
 already mounting it, e.g. `ls /models`, or a short-lived busybox pod
 mounting the PVC); a mismatch fails inside the pod with a confusing

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CUDA DeepSeek-V4-Flash correctness, DBO and DeepEP M2N qualification cases."""
+"""CUDA DeepSeek-V4-Flash DeepEP M2N qualification cases."""
 
 from __future__ import annotations
 
@@ -12,12 +12,6 @@ import pytest
 from tests.conftest import download_dataset, run_case_entry
 from tests.e2e.environment import devices_from_env, model_case_command, required_env
 from tests.e2e.models.deepseek_v4_flash.cases import (
-    GPU_BASIC_IDS as DSV4_GPU_BASIC_SCENARIOS,
-)
-from tests.e2e.models.deepseek_v4_flash.cases import (
-    GPU_DBO_IDS as DSV4_GPU_DBO_SCENARIOS,
-)
-from tests.e2e.models.deepseek_v4_flash.cases import (
     GPU_DEEPEP_M2N_IDS as DSV4_GPU_DEEPEP_M2N_SCENARIOS,
 )
 from tests.e2e.models.deepseek_v4_flash.cases import (
@@ -26,18 +20,6 @@ from tests.e2e.models.deepseek_v4_flash.cases import (
 from tests.e2e.models.deepseek_v4_flash.completions import NATIVE_REFERENCE_ENV
 from tests.e2e.models.deepseek_v4_flash.gpu_config import (
     DSV4_GPU_DEVICE_COUNT,
-)
-
-# vLLM 0.36 slices each DBO stage's positions at any token, but its V4 CuTe
-# compressor needs them aligned. AFD aligns them itself
-# (compat/patches/gpu_deepseek_v4_dbo.py), so only the native controls fail.
-NATIVE_DBO_XFAIL = pytest.mark.xfail(
-    reason="vLLM 0.36 native DBO passes misaligned positions to the V4 compressor",
-    strict=True,
-)
-DBO_PARAMS = tuple(
-    pytest.param(name, marks=NATIVE_DBO_XFAIL) if name.startswith("baseline-") else name
-    for name in DSV4_GPU_DBO_SCENARIOS
 )
 
 GSM8K_DATASET_ID = "openai/gsm8k"
@@ -70,21 +52,6 @@ def build_runner_command(scenario: str, output_dir: Path) -> list[str]:
         ]
     )
     return command
-
-
-@pytest.mark.e2e
-@pytest.mark.slow
-@pytest.mark.parametrize("scenario", DSV4_GPU_BASIC_SCENARIOS)
-def test_deepseek_v4_flash_gpu(scenario: str, tmp_path: Path) -> None:
-    run_case_entry(build_runner_command(scenario, tmp_path), tmp_path)
-
-
-@pytest.mark.e2e
-@pytest.mark.slow
-@pytest.mark.parametrize("scenario", DBO_PARAMS)
-def test_deepseek_v4_flash_gpu_dbo(scenario: str, tmp_path: Path) -> None:
-    """Qualify DBO separately with the shared nonempty-stage execution oracle."""
-    run_case_entry(build_runner_command(scenario, tmp_path), tmp_path)
 
 
 @pytest.fixture(scope="module")

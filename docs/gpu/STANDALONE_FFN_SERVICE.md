@@ -13,7 +13,7 @@ and DBO path.
 | Supported | Rejected at startup |
 | --- | --- |
 | A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, the MXFP4 experts of DeepSeek-V4-Flash or V4.1 (`--moe-backend auto` or `marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend auto`: Humming on SM90, TRT-LLM on SM100); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
-| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel (BF16 rows for MXFP4 experts on Marlin) | P2P, afdEP-direct, flexible placement |
+| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel (BF16 rows for MXFP4 experts on Marlin) | Other connectors, afdEP-direct, flexible placement |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding (V4.1's DSpark runs on Attention alone) |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) with the default `afdep` transport; SM80 or newer (for example A100, L4) with `transport: nccl` | GPUs older than the selected transport accepts |
