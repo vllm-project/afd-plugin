@@ -169,6 +169,8 @@ def token_count(args: argparse.Namespace, rank: int) -> int:
 def prepare_input(
     args: argparse.Namespace, buffer: AsyncMegaBuffer, iteration: int, slot: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    import torch
+
     rank = buffer.rank
     cpu_input = mega_reference.request(
         seed=args.seed,
