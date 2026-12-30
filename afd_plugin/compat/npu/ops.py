@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     import torch
 
+    from afd_plugin.config import AFDConfig
+
 AFD_ASCEND_OPS_NAMESPACE = "afd_ascend"
 AFD_ASCEND_VENDOR_NAME = "afd-plugin"
 AFD_CUST_OPAPI_ENV = "AFD_CUST_OPAPI_LIB_PATH"
@@ -283,6 +285,38 @@ def has_afd_ascend_ops() -> bool:
     return True
 
 
+def ensure_async_cam_transport(config: AFDConfig) -> None:
+    """Preflight the selected owner before the worker starts HCCL."""
+    if os.environ.get("AFD_CAM_V2_MESH") != "1":
+        ensure_afd_async_ops_available()
+        return
+
+    from afd_plugin.config_utils import cam_version
+
+    if cam_version(config.connector_extra_config, role=config.role) != "v2":
+        ensure_afd_async_ops_available()
+        return
+
+    # The direct transport uses CamV2Owner. It does not create a V1 AFDBuffer.
+    import torch
+
+    from afd_plugin import _C_ascend
+    from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
+        _configure_provider,
+    )
+
+    if not hasattr(_C_ascend, "CamV2Owner") or not getattr(
+        _C_ascend, "cam_v2_mesh", False
+    ):
+        raise RuntimeError("Rebuild the CAM V2 extension with AFD_CAM_V2_MESH=1")
+    _configure_provider()
+    _C_ascend.resolve_v2_operator_providers()
+    for op in ("dispatch_send", "dispatch_recv", "combine_send", "combine_recv"):
+        name = f"afd_async_{op}_arch35_v2"
+        if not hasattr(torch.ops.afd_async_op_lib, name):
+            raise RuntimeError(f"Missing CAM V2 transport operator {name}")
+
+
 @lru_cache(maxsize=1)
 def ensure_afd_async_ops_available() -> None:
     """Resolve the matching transport before constructing the HCCL domain."""
@@ -484,6 +518,7 @@ __all__ = [
     "CAM_OP_NAMESPACE",
     "ensure_afd_ascend_ops_loaded",
     "ensure_afd_async_ops_available",
+    "ensure_async_cam_transport",
     "ensure_cam_async_ops_available",
     "ensure_mega_ops_available",
     "ensure_cam_p2p_ops_available",

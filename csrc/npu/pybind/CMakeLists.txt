@@ -169,6 +169,9 @@ if((AFD_SOC_VERSION STREQUAL "950" OR AFD_SOC_VERSION MATCHES "^[Aa]scend950")
   target_sources(afd_plugin_ascend_C PRIVATE
     cam_v2_owner/register.cpp cam_v2_owner/cam_v2_owner.cpp torch_binding_cam_v2.cpp)
   target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_CAM_V2_ENABLED=1)
+  if("$ENV{AFD_CAM_V2_MESH}" STREQUAL "1")
+    target_compile_definitions(afd_plugin_ascend_C PRIVATE AFD_CAM_V2_MESH=1)
+  endif()
   set_source_files_properties(torch_binding_cam_v2.cpp PROPERTIES
     COMPILE_DEFINITIONS AFD_CAM_V2_PROVIDER=1)
   target_include_directories(afd_plugin_ascend_C PRIVATE

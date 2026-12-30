@@ -267,6 +267,11 @@ class CamV2A5PDSession(CamV2A5Session):
             raise ValueError("CAM V2 PD requires eager execution")
         from afd_plugin import _C_ascend
 
+        mesh = os.environ.get("AFD_CAM_V2_MESH", "0")
+        if mesh not in ("0", "1") or (mesh == "1") != getattr(
+            _C_ascend, "cam_v2_mesh", False
+        ):
+            raise RuntimeError("AFD_CAM_V2_MESH must match the CAM V2 extension")
         _configure_provider()
         self.device = torch.device(device)
         self.group = group_name
@@ -315,7 +320,7 @@ class CamV2A5PDSession(CamV2A5Session):
             audit = owner.audit()
             capacity = DA_WINDOW_TOKENS if path == _DA else CAM_V2_SOURCE_ROWS
             if (
-                audit["network_layer"] != 1
+                audit["network_layer"] != (0 if mesh == "1" else 1)
                 or audit["capacity"] != capacity
                 or not audit["logical_expert_ids"]
                 or (audit["hidden"], audit["routed_experts"], audit["top_k"])

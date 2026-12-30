@@ -7,6 +7,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -407,6 +408,124 @@ def transform_dispatch(original: bytes) -> tuple[bytes, list[str]]:
         b"reinterpret_cast<uint64_t>(workspace) +\n"
         b"                remote_window_delta,\n",
     )
+
+    if os.environ.get("AFD_CAM_V2_MESH") == "1":
+        # Keep the global SGE indices and per-F contiguous ranges from Native.
+        # Only physical SQ slots, completions and doorbells become peer-local.
+        replace(
+            "mesh_dispatch_queues",
+            b"    handle::HcommJettyInfo jetty_info;\n",
+            b"    handle::HcommJettyInfo jetty_info[kNumRanks];\n"
+            b"    int peer_sqes[kNumRanks];\n",
+        )
+        replace_span(
+            "mesh_save_peer_sqes_before_prefix",
+            b"               "
+            b" ub_layout->lsqe_base_idx[peer_rank_idx] = asc_atomic_add(\n",
+            b"            }\n        }\n\n        // Reduce all"
+            b" vector cores' expert histogram results.",
+            b"""                const int sqes = math::ceil_div(
+                    ub_layout->rank_histogram[peer_rank_idx], kNumSGEPairsPerSQE);
+                ub_layout->peer_sqes[peer_rank_idx] = sqes;
+                ub_layout->lsqe_base_idx[peer_rank_idx] = asc_atomic_add(&ub_layout->lsqe_counter, sqes);
+""",  # noqa: E501
+        )
+        replace_span(
+            "mesh_load_channel_per_ffn_and_aiv",
+            b"    // Load descriptors while the scalar pipeline"
+            b" copies local payloads.\n",
+            b"    // Use the Native AIV that owns the completed"
+            b" prefix for each physical F.\n",
+            b"""    // A single channel supplies both the remote registration and local SQ/CQ.
+    constexpr int kSourceSlots = kNumRanks - kNumExperts / kNumExpertsPerRank;
+    EP_STATIC_ASSERT(kNumRanks - kSourceSlots <= kNumWarps);
+    const int mesh_peer = kSourceSlots + warp_idx;
+    if (mesh_peer < kNumRanks) {
+        const int channel = (mesh_peer - kSourceSlots) * kNumVecCores + vec_core_idx;
+        handle::HcommJettyInfo::load_jetty_info(ub_layout->jetty_info + mesh_peer,
+            device_context->scaleup_jetties, channel, lane_idx, error_status);
+        if (lane_idx == 0) {
+            handle::HcommPeerInfo::load_peer_info(ub_layout->peer_info + mesh_peer,
+                device_context->scaleup_jetties, channel, error_status);
+            if (static_cast<uint64_t>(ub_layout->peer_sqes[mesh_peer]) * kNumWQEBBsPerSQESlot > handle::kSQDepth)
+                record_error_and_trap_simt(error_status, layout::kSQCapacityExceeded);
+        }
+    }
+    asc_syncthreads();
+    if (mesh_peer < kNumRanks and lane_idx == 0 and
+        static_cast<uint32_t>(ub_layout->jetty_info[mesh_peer].packed_head) % kSQEBBAlignment != 0)
+        record_error_and_trap_simt(error_status, layout::kSQAlignmentError);
+
+""",  # noqa: E501
+        )
+        replace(
+            "mesh_rebase_peer_sqe",
+            b"        const auto peer_info = ub_layout->peer_info +"
+            b" sqe_dst_rank_idx;\n",
+            b"""        if (sqe_dst_rank_idx < kSourceSlots or sqe_dst_rank_idx >= kNumRanks)
+            record_error_and_trap_simt(error_status, layout::kInvalidCommMetadata);
+        const int peer_sqe_idx = psqe_idx - ub_layout->lsqe_base_idx[sqe_dst_rank_idx];
+        const int peer_sqes = ub_layout->peer_sqes[sqe_dst_rank_idx];
+        if (peer_sqe_idx < 0 or peer_sqe_idx >= peer_sqes)
+            record_error_and_trap_simt(error_status, layout::kInvalidCommMetadata);
+        const auto jetty_info = ub_layout->jetty_info + sqe_dst_rank_idx;
+        const auto peer_info = ub_layout->peer_info + sqe_dst_rank_idx;
+""",  # noqa: E501
+        )
+        replace(
+            "mesh_local_slot_head",
+            b"            static_cast<uint32_t>(ub_layout->jetty_info.packed_head) +\n"
+            b"            psqe_idx * kNumWQEBBsPerSQESlot;",
+            b"            static_cast<uint32_t>(jetty_info->packed_head) +\n"
+            b"            peer_sqe_idx * kNumWQEBBsPerSQESlot;",
+        )
+        replace(
+            "mesh_last_write_per_peer",
+            b"if (psqe_idx + 1 == num_sqes)",
+            b"if (peer_sqe_idx + 1 == peer_sqes)",
+        )
+        replace(
+            "mesh_peer_sq_base",
+            b"ub_layout->jetty_info.sq_base_addr",
+            b"jetty_info->sq_base_addr",
+        )
+        replace(
+            "mesh_dispatch_bound",
+            b"    handle::HcommJetty jetty(&ub_layout->jetty_info, nullptr, nullptr, "
+            b"vec_core_idx, error_status);\n",
+            b"""    EP_STATIC_ASSERT(kNumVecCores == 64);
+    if constexpr (afd::FfnCount<kWireId>() * kNumVecCores > kNumMaxScaleupRanks) {
+        record_error_and_trap(error_status, layout::kInvalidCommMetadata);
+        return;
+    }
+""",
+        )
+        replace_span(
+            "mesh_ring_then_drain_all_peers",
+            b"    const auto num_sqes = ub_layout->lsqe_counter;\n  "
+            b"  if (num_sqes > 0) {\n",
+            b"    // One writer per target peer. Keep the local"
+            b" all-AIV completion fence.\n",
+            b"""    // Post all nonempty queues before polling any one of them.
+    for (int peer = afd::FfnStart<kWireId>(); peer < kNumRanks; ++peer) {
+        const int sqes = ub_layout->peer_sqes[peer];
+        if (sqes == 0)
+            continue;
+        auto* info = ub_layout->jetty_info + peer;
+        handle::HcommJetty jetty(info, nullptr, nullptr, vec_core_idx, error_status);
+        jetty.advance_sq(sqes * kNumWQEBBsPerSQESlot);
+        EP_DEVICE_ASSERT(static_cast<uint32_t>(info->packed_head) % kSQEBBAlignment == 0);
+        jetty.ring_doorbell();
+    }
+    for (int peer = afd::FfnStart<kWireId>(); peer < kNumRanks; ++peer) {
+        if (ub_layout->peer_sqes[peer] == 0)
+            continue;
+        handle::HcommJetty jetty(ub_layout->jetty_info + peer, nullptr, nullptr, vec_core_idx, error_status);
+        jetty.template drain<kNumTimeoutCycles>();
+    }
+
+""",  # noqa: E501
+        )
 
     restored = staged
     for name, old, new in reversed(edits):

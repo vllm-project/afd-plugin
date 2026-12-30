@@ -888,13 +888,13 @@ def npu_worker(request, ffn_owners, monkeypatch):
         events.append("device")
         return SimpleNamespace(type="npu", index=0)
 
-    def load_ops():
+    def load_ops(_config):
         events.append("ops")
         if harness.fail_ops:
             raise RuntimeError("transport operators unavailable")
 
     worker._init_device = initialize_device
-    monkeypatch.setattr(module, "ensure_afd_async_ops_available", load_ops)
+    monkeypatch.setattr(module, "ensure_async_cam_transport", load_ops)
     monkeypatch.setattr(
         module, "init_workspace_manager", lambda *args: events.append("workspace")
     )

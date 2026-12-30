@@ -31,10 +31,13 @@ TRANSPORTS = {"flash": (4096, 256), "flash41": (5120, 384)}
 TOPK = 6
 DA_WINDOWS = 3
 PA_ROWS = 257
+CROSS_FFN_PA_ROWS = 128
 FULL_PA_ROWS = 32768
 DA_ROWS = 512
 SCALE_GROUP = 32
 LAYERS = (1, 9, 17)
+QUEUE_LANES = 64
+SCALEUP_JETTIES = 256
 
 
 def emit(rank, **d):
@@ -47,7 +50,7 @@ def expert_tag(ids):
     return torch.stack([ids % 8, ids // 8 % 8, ids // 64], dim=-1).float()
 
 
-def inputs(device, role, slot, batch, pa_rows, session, balanced):
+def inputs(device, role, slot, batch, pa_rows, session, args):
     # Keep DA rows contiguous and aligned on each actual F, including
     # FFN counts that do not divide the 512-token window.
     block = 32 * session.topology.ffn_size
@@ -59,7 +62,15 @@ def inputs(device, role, slot, batch, pa_rows, session, balanced):
     shifts = (torch.arange(session.hidden) // SCALE_GROUP) % 7 - 3
     x = (base * (2.0**shifts)[None, :]).bfloat16().to(device)
     routes = torch.arange(TOPK).repeat(size, 1)
-    if balanced:
+    if args.mixed_cross_ffn:
+        # Rotate the six local expert IDs across four F ranks. Each token
+        # reaches every F and each active group is aligned even at TP1.
+        local = session.topology.expert_per_rank
+        destinations = (key[:, None] + routes) % session.topology.ffn_size
+        routes += destinations * local
+        for peer in range(session.topology.ffn_size):
+            assert (routes // local == peer).any(dim=1).all()
+    elif args.balanced:
         # Straddle F boundaries while touching all local experts equally.
         groups = min(TOPK, session.topology.ffn_size)
         offsets = routes % groups * session.topology.expert_per_rank + routes // groups
@@ -100,6 +111,29 @@ def to_bf16(x, packed):
     )
 
 
+def audit_layer0_queues(context, source_slots, peers, channels):
+    # DeviceContext starts with uint64_t scaleup_jetties[256]. The audit
+    # kernel reads only the first 64 entries, so page a copy on the owner
+    # stream. A DA peer at source 2 still occupies page 2 on the F side.
+    page_bytes = QUEUE_LANES * 8
+    reports = []
+    for index, peer in enumerate(peers):
+        page = peer - source_slots if peer >= source_slots else peer
+        assert 0 <= page < SCALEUP_JETTIES // QUEUE_LANES
+        offset = page * page_bytes
+        handles = context[offset : offset + page_bytes]
+        start = index * QUEUE_LANES
+        expected = channels[start : start + QUEUE_LANES, :8]
+        # Check the handles before the kernel dereferences the device table.
+        assert torch.equal(handles.cpu().view(torch.int64), expected[:, 0]), peer
+        probe = context.clone()
+        probe[:page_bytes].copy_(handles)
+        report = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(probe).cpu()[:, :8]
+        assert torch.equal(report, expected), f"Layer 0 queue mismatch for peer {peer}"
+        reports.append(report)
+    return torch.cat(reports)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
@@ -129,6 +163,11 @@ def main():
         "--balanced",
         action="store_true",
         help="exercise all PA experts and up to six destinations per token",
+    )
+    parser.add_argument(
+        "--mixed-cross-ffn",
+        action="store_true",
+        help="route every PA and DA token to all four F ranks in 2PA+2DA+4F",
     )
     parser.add_argument("--attention-ranks", type=int)
     parser.add_argument("--dp-width", type=int)
@@ -167,6 +206,12 @@ def main():
             parser.error("mixed test needs at least one DP in each role")
     elif args.num_pa_dps is not None:
         parser.error("--num-pa-dps requires mixed roles")
+    if args.mixed_cross_ffn and (
+        args.attention_topology != "mixed"
+        or args.full_pa_round
+        or (n, ffn, tp, pa_dps) != (4, 4, 1, 2)
+    ):
+        parser.error("--mixed-cross-ffn requires 2PA+2DA+4F, TP=1 and short PA")
     if args.full_pa_round and (n != 2 or ffn != 2):
         parser.error("the 32K full-round fixture uses 2A2F")
     if args.steps < 1 or args.warmup_steps < 0:
@@ -209,6 +254,13 @@ def main():
         startup.plan = FFNGraphPlan(
             signature="transport-check", layer_ids=LAYERS, requires_service_start=True
         )
+    pa_comm_round_tokens = 128
+    if args.full_pa_round:
+        pa_comm_round_tokens = FULL_PA_ROWS
+    elif args.balanced:
+        pa_comm_round_tokens = args.repeats * experts * tp
+    elif args.mixed_cross_ffn:
+        pa_comm_round_tokens = CROSS_FFN_PA_ROWS * tp
     session = CamV2A5PDSession(
         startup,
         topology,
@@ -220,9 +272,7 @@ def main():
         attention_topology=mode,
         num_pa_dps=args.num_pa_dps,
         dispatch_dtype=args.dispatch_dtype,
-        pa_comm_round_tokens=FULL_PA_ROWS
-        if args.full_pa_round
-        else (args.repeats * experts * tp if args.balanced else 128),
+        pa_comm_round_tokens=pa_comm_round_tokens,
     )
     startup.initialize(
         store,
@@ -231,31 +281,47 @@ def main():
     )
     session.initialize(str(device), "")
     assert session.da_window_count == windows
-    identities = [set() for _ in range(7)]
+    identities = [set() for _ in range(8)]
     for path, owner in session._owners.items():
         audit = owner.audit()
         lanes = audit["ctp_channel_lane_plan"]
         peers = audit["ctp_channel_peer_plan"]
-        assert set(lanes) == set(range(64))
+        opposite = sorted(p["rank"] for p in audit["opposite_role_peers"])
+        assert set(lanes) == set(range(QUEUE_LANES))
         assert (
             len(lanes)
             == len(set(zip(lanes, peers, strict=True)))
             == audit["ctp_ready_queue_count"]
         )
-        assert set(peers) == {p["rank"] for p in audit["opposite_role_peers"]}
-        assert audit["local_jetty_count"] == 64
+        assert sorted(set(peers)) == opposite
+        assert audit["network_layer"] in (0, 1)
+        layer0 = audit["network_layer"] == 0
+        endpoints = QUEUE_LANES * len(opposite) if layer0 else QUEUE_LANES
+        assert audit["local_jetty_count"] == endpoints
         assert audit["dp_width"] == tp
         with torch.npu.stream(session.stream):
-            channels = owner.audit_role_queues()[:, 1:8]
-            active = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(
-                session._arenas[path]["device_context"]
-            ).cpu()[:, 1:8]
-        assert torch.equal(channels, active[lanes]), (
-            "Channel did not share its assigned SQ/CQ"
-        )
-        for existing, column in zip(identities, active.T, strict=True):
-            observed = set(column.tolist())
-            assert 0 not in observed and len(observed) == 64
+            channels = owner.audit_role_queues()
+            assert len(channels) == len(lanes)
+            if layer0:
+                assert peers == [p for p in opposite for _ in range(QUEUE_LANES)]
+                assert lanes == list(range(QUEUE_LANES)) * len(opposite)
+                active = audit_layer0_queues(
+                    session._arenas[path]["device_context"],
+                    session.source_slots,
+                    opposite,
+                    channels,
+                )
+            else:
+                active = torch.ops.afd_ascend.afd_ffn_queue_audit_v2(
+                    session._arenas[path]["device_context"]
+                ).cpu()
+                assert torch.equal(channels[:, 1:8], active[lanes, 1:8]), (
+                    "Channel did not share its assigned SQ/CQ"
+                )
+        for index in range(0 if layer0 else 1, 8):
+            existing = identities[index]
+            observed = set(active[:, index].tolist())
+            assert 0 not in observed and len(observed) == endpoints
             assert not existing.intersection(observed), "PA/DA queues alias"
             existing.update(observed)
         emit(
@@ -264,7 +330,8 @@ def main():
             registered_bytes=audit["arena_bytes"],
             source_slots=session.source_slots,
             source_mask=audit["role_source_mask"],
-            endpoints=64,
+            network_layer=audit["network_layer"],
+            endpoints=endpoints,
             channels=len(lanes),
             peers=sorted(set(peers)),
             dp_width=tp,
@@ -290,6 +357,7 @@ def main():
         rank,
         transport=args.transport,
         dispatch_dtype=args.dispatch_dtype,
+        mixed_cross_ffn=args.mixed_cross_ffn,
         pa_rows=session.pa_rows,
         da_rows=session.da_rows,
     )
@@ -332,7 +400,9 @@ def run_attention(session, device, role, rank, batches, args, profiler, store):
     mode = args.attention_topology
     stages = (0,) if role == "pa" else range(session.da_window_count)
     pa_rows = FULL_PA_ROWS if args.full_pa_round else PA_ROWS
-    if mode == "pa":
+    if args.mixed_cross_ffn:
+        pa_rows = CROSS_FFN_PA_ROWS
+    elif mode == "pa":
         pa_rows = args.repeats * session.routed_experts if args.balanced else 65
     ready = []
     for batch in range(batches):
@@ -340,7 +410,7 @@ def run_attention(session, device, role, rank, batches, args, profiler, store):
             # With PA TP2, 129 tokens split into 65 and 64 valid rows.
             # Both ranks must publish the second round, including the empty tail.
             ctx, x, ids, w, n = inputs(
-                device, role, slot, batch + rank, pa_rows, session, args.balanced
+                device, role, slot, batch + rank, pa_rows, session, args
             )
             if mode == "pa" and not args.balanced:
                 n -= rank
@@ -358,10 +428,25 @@ def run_attention(session, device, role, rank, batches, args, profiler, store):
                 expected = to_bf16(q, packed)
             expected[n:] = 0
             expected = (expected * 2).bfloat16()
-            if args.balanced:
+            if args.balanced or args.mixed_cross_ffn:
                 outgoing = expert_tag(ids.cpu()) * w.cpu().unsqueeze(-1)
                 expected[:, :3] = outgoing.sum(dim=1).bfloat16()
             ready.append((ctx, x, ids, w, n, expected))
+    # Make stale returns observable even on the last step or a reused DA slot.
+    # Use the final columns so that F keeps the source tag alongside its expert tag.
+    stamp_batches = os.getenv("AFD_CAM_V2_MESH") == "1" and not session.dispatch_fp8
+    if stamp_batches:
+        stamps = torch.tensor(
+            [
+                [
+                    [[rank, step, batch, slot] for slot in stages]
+                    for batch in range(batches)
+                ]
+                for step in range(args.steps + args.warmup_steps)
+            ],
+            dtype=torch.bfloat16,
+        )
+        device_stamps = stamps.to(device)
     producer = torch.npu.current_stream(device)
     consumer = (
         torch.npu.Stream(device=device) if args.check_attention_step else producer
@@ -384,7 +469,12 @@ def run_attention(session, device, role, rank, batches, args, profiler, store):
                         ]
                         # Drop the cross-stream temporaries before CR completes.
                         routes = ids.clone()
-                        session.dispatch(ctx, x.clone(), routes, w.clone(), n)
+                        payload = x.clone()
+                        if stamp_batches:
+                            payload[:n, -4:] = device_stamps[step, batch, offset]
+                            expected = expected.clone()
+                            expected[:n, -4:] = stamps[step, batch, offset] * 2
+                        session.dispatch(ctx, payload, routes, w.clone(), n)
                         if args.skew_dp and rank == 0 and not (step or batch or offset):
                             # Publish one member and prove it is already visible
                             # before releasing either rank of the other DP.
@@ -397,18 +487,19 @@ def run_attention(session, device, role, rank, batches, args, profiler, store):
                         before = perf_counter_ns()
                         y = session.combine(ctx.metadata.stage_idx, ctx)
                         submit_us.append((perf_counter_ns() - before) / 1000)
-                        outputs.append((ctx, y.clone(), expected))
+                        outputs.append((batch, ctx, y.clone(), expected))
             step_submit_us = (perf_counter_ns() - begin) / 1000
             producer.wait_stream(consumer)
             for routes, original in padded_inputs:
                 assert torch.equal(routes.cpu(), original.cpu())
-            for ctx, y, expected in outputs:
+            for batch, ctx, y, expected in outputs:
                 actual = y.cpu()
                 assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
                 if step >= args.warmup_steps:
                     emit(
                         rank,
                         step=step,
+                        batch=batch,
                         slot=ctx.metadata.stage_idx,
                         layer=ctx.metadata.layer_idx,
                         rows=len(actual),
@@ -435,8 +526,6 @@ def run_ffn(session, device, rank, batches, args, profiler, store):
     one_da = session.dp_width * (DA_ROWS // (32 * t.ffn_size)) * 32 * TOPK
     sizes = []
     if mode == "mixed" and not args.full_pa_round:
-        # Only F0 receives PA records. Every other F owes one empty
-        # receipt per round. Split hot expert rows at the aligned budget.
         pa_dps = (
             args.num_pa_dps
             if args.num_pa_dps is not None
@@ -446,15 +535,23 @@ def run_ffn(session, device, rank, batches, args, profiler, store):
         assert session.pa_rows != session.da_rows
         # Keep a ledger per complete DP. Arrival order and DA coalescing
         # can differ between F ranks without changing the output contract.
-        max_tokens = (session.pa_rows // TOPK // 32) * 32
-        for start in range(0, PA_ROWS, session.pa_round_tokens):
-            if rank != t.attn_size:
-                sizes.append(0)
-                continue
-            tokens = min(session.pa_round_tokens, PA_ROWS - start) * session.dp_width
-            for begin in range(0, tokens, max_tokens):
-                end = min(max_tokens, tokens - begin)
-                sizes.append(((end + 31) // 32 * 32) * TOPK)
+        if args.mixed_cross_ffn:
+            # One aligned PA piece per DP on every F.
+            assert session.pa_round_tokens == CROSS_FFN_PA_ROWS
+            sizes = [CROSS_FFN_PA_ROWS * session.dp_width * TOPK // t.ffn_size]
+        else:
+            # Only F0 receives PA records. Every other F owes one empty
+            # receipt per round. Split hot expert rows at the aligned budget.
+            max_tokens = (session.pa_rows // TOPK // 32) * 32
+            for start in range(0, PA_ROWS, session.pa_round_tokens):
+                if rank != t.attn_size:
+                    sizes.append(0)
+                    continue
+                valid = min(session.pa_round_tokens, PA_ROWS - start)
+                tokens = valid * session.dp_width
+                for begin in range(0, tokens, max_tokens):
+                    end = min(max_tokens, tokens - begin)
+                    sizes.append(((end + 31) // 32 * 32) * TOPK)
         pa_pieces = sizes * pa_dps
         sizes = pa_pieces + [one_da] * (DA_WINDOWS * da_dps)
     if args.balanced:
@@ -515,11 +612,19 @@ def run_ffn(session, device, rank, batches, args, profiler, store):
                 is_da = mode == "da" or (mode == "mixed" and rows == session.da_rows)
                 if is_da:
                     assert used > 0 and used % one_da == 0
+                    if mode == "mixed" and not args.full_pa_round:
+                        assert used // one_da <= da_dps
                     remaining -= used // one_da
                     da_seen.append((layer, used))
                 else:
                     remaining -= 1
                     pa_seen.append((layer, used))
+                if args.mixed_cross_ffn:
+                    if not is_da:
+                        assert used == pa_pieces[0]
+                    expected_counts = [used // TOPK] * TOPK
+                    expected_counts.extend([0] * (t.expert_per_rank - TOPK))
+                    assert state.device_group_list.tolist() == expected_counts
                 assert layer in (0, 1, 2)
                 x = result.hidden_states
                 if session.dispatch_fp8:
@@ -538,13 +643,14 @@ def run_ffn(session, device, rank, batches, args, profiler, store):
                         (rows, session.hidden), dtype=x.dtype, device=device
                     )
                     output[:used].copy_(x)
-                if args.balanced:
+                if args.balanced or args.mixed_cross_ffn:
                     # Equal counts alone cannot detect a permutation of the
                     # experts. Mark rows by the actual F and local group.
                     local = session.topology.expert_per_rank
                     first = (rank - session.topology.attn_size) * local
-                    tags = expert_tag(torch.arange(first, first + local))
-                    tagged = tags.repeat_interleave(used // local, dim=0)
+                    groups = TOPK if args.mixed_cross_ffn else local
+                    tags = expert_tag(torch.arange(first, first + groups))
+                    tagged = tags.repeat_interleave(used // groups, dim=0)
                     output[:used, :3].copy_(tagged.to(device, dtype=output.dtype))
                 session.send_ffn(output, ctx)
                 if args.skew_dp and len(seen) == 1:

@@ -7,6 +7,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -36,6 +37,14 @@ class SourceEdits:
             raise RuntimeError(f"{self.name}: {seam!r} did not match exactly once")
         self.staged = self.staged.replace(old, new)
         self.changes.append((seam, old, new))
+
+    def replace_block(self, seam: str, start: bytes, stop: bytes, new: bytes) -> None:
+        """Replace a block of the pinned source, leaving the stop marker intact."""
+        if self.staged.count(start) != 1 or self.staged.count(stop) != 1:
+            raise RuntimeError(f"{self.name}: {seam!r} block markers were not unique")
+        begin = self.staged.index(start)
+        end = self.staged.index(stop, begin)
+        self.replace(seam, self.staged[begin:end], new)
 
     def add_protocol_includes(self) -> None:
         self.replace(
@@ -304,8 +313,10 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         (
             "dual_cs_root_mask",
             b"(expected_sources >> (kNumRanks / 2)) == 0",
-            b"(uint64_t(expected_sources) >> "
-            b"(kDaDual ? kNumRanks : kNumRanks / 2)) == 0",
+            (
+                b"(uint64_t(expected_sources) >> "
+                b"(kDaDual ? kNumRanks : kNumRanks / 2)) == 0"
+            ),
         ),
         (
             "dual_cs_prefix_mask",
@@ -369,7 +380,185 @@ def transform_send(original: bytes) -> tuple[bytes, list[str]]:
         b"expected_sources >> (kNumRanks / 2) : 0));\n"
         b"        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);\n",
     )
+    if os.environ.get("AFD_CAM_V2_MESH") == "1":
+        stage_mesh_send(edits)
     return edits.finish()
+
+
+# Native interleaves tasks from multiple sources on one SQ. Mesh channels bind
+# the local SQ/CQ and the remote transport descriptor to the same physical peer.
+def stage_mesh_send(edits: SourceEdits) -> None:
+    # ### PATCH START: peer-local CombineSend queues
+    edits.replace(
+        "mesh_cs_queue_storage",
+        b"    handle::HcommJettyInfo jetty_info;\n",
+        b"""    struct PeerQueue {
+        handle::HcommJettyInfo info;
+        uint32_t next_sqebb;
+        uint32_t before_final_head;
+        int issued_tasks;
+    };
+    PeerQueue queues[kNumRanks / 2];
+""",
+    )
+    edits.replace(
+        "mesh_cs_queue_ub_budget",
+        b"static_cast<int>(sizeof(handle::HcommJettyInfo))",
+        b"(kNumRanks / 2) * static_cast<int>(sizeof(PeerQueue))",
+    )
+    edits.replace_block(
+        "mesh_cs_load_matching_channel",
+        b"template <int kNumRanks>\n__simt_vf__",
+        b"template <int kNumRanks, int kFfnRanks, int kNumTopk, int kHidden,",
+        b"""template <int kNumSourceSlots, int kNumVecCores, typename ub_layout_t>
+__simt_vf__ __aicore__ __launch_bounds__(kNumSourceSlots * warpSize)
+void load_combine_peers(__ubuf__ ub_layout_t* ub, __gm__ const uint64_t* jetties, const int vec_core_idx,
+                        __gm__ layout::ErrorStatusSlot* error_status, const uint32_t peer_mask) {
+    const auto thread_idx = static_cast<int>(threadIdx.x);
+    const auto peer = thread_idx / warpSize;
+    const auto lane = thread_idx % warpSize;
+    if ((peer_mask & (1u << peer)) == 0)
+        return;
+    const auto channel = peer * kNumVecCores + vec_core_idx;
+    handle::HcommJettyInfo::load_jetty_info(&ub->queues[peer].info, jetties, channel, lane, error_status);
+    if (lane == 0)
+        handle::HcommPeerInfo::load_peer_info(ub->peer_infos + peer, jetties, channel, error_status);
+}
+
+""",  # noqa: E501
+    )
+    edits.replace_block(
+        "mesh_cs_bound_physical_peers",
+        b"    handle::HcommJetty jetty(&ub->jetty_info, nullptr,",
+        b"    const auto remaining_tokens = ub->remaining_tokens;",
+        b"""    constexpr int kNumSourceSlots = kNumRanks / 2;
+    EP_STATIC_ASSERT(kNumVecCores == AfdNativeCapacity::kVectorCores);
+    const uint32_t sources = expected_sources | (kDaDual ? expected_sources >> kNumSourceSlots : 0);
+    const uint32_t physical_sources = sources & ((1u << kNumSourceSlots) - 1);
+    if (vec_core_idx >= kNumVecCores or
+        (uint64_t(physical_sources) >> (kNumMaxScaleupRanks / kNumVecCores)) != 0) {
+        record_error_and_trap(error_status, layout::kInvalidCommMetadata);
+        return;
+    }
+    Bitset<kNumRanks> active_ranks = {};
+    uint32_t active_peers = 0;
+    int num_total_tasks = 0;
+
+""",  # noqa: E501
+    )
+    edits.replace_block(
+        "mesh_cs_active_peers",
+        b"        if (num_iters > 0)\n            active_ranks.set(src_rank_idx);",
+        b"    // Stagger the round-robin peer order",
+        b"""        if (num_iters > 0) {
+            active_ranks.set(src_rank_idx);
+            // DA windows share one physical channel but retain distinct task ranks.
+            active_peers |= 1u << (src_rank_idx % kNumSourceSlots);
+            num_total_tasks += math::ceil_div(num_iters, kNumTokensPerTask);
+        }
+    }
+
+""",  # noqa: E501
+    )
+    edits.replace_block(
+        "mesh_cs_initialize_active_queues",
+        b"    const auto sq_base_addr = kNumRanks > 1 ?",
+        b"    uint32_t fetched_sq_ends[kNumStages];",
+        b"""    if (active_peers != 0) {
+        asc_vf_call<load_combine_peers<kNumSourceSlots, kNumVecCores, UBLayout>>(
+            dim3(kNumSourceSlots * warpSize, 1, 1), ub, device_context->scaleup_jetties, vec_core_idx,
+            error_status, active_peers);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+    }
+    for (int peer = 0; peer < kNumSourceSlots; ++peer) {
+        if ((active_peers & (1u << peer)) == 0)
+            continue;
+        auto* queue = &ub->queues[peer];
+        queue->next_sqebb = static_cast<uint32_t>(queue->info.packed_head);
+        queue->issued_tasks = 0;
+        if (queue->next_sqebb % kSQEBBAlignment != 0)
+            record_error_and_trap(error_status, layout::kSQAlignmentError);
+        auto tasks = math::ceil_div(remaining_tokens[peer], kNumTokensPerTask);
+        if constexpr (kDaDual)
+            tasks += math::ceil_div(remaining_tokens[peer + kNumSourceSlots], kNumTokensPerTask);
+        if (static_cast<int64_t>(tasks) * kNumWQEBBsPerTask + kSQEBBAlignment > handle::kSQDepth)
+            record_error_and_trap(error_status, layout::kSQCapacityExceeded);
+    }
+    HiddenReducer reducer(&ub->hidden);
+    CombineTask fetched_tasks[kNumStages];
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_wqe_sq",
+        b"ub->jetty_info.sq_base_addr +",
+        b"ub->queues[task.rank_idx % (kNumRanks / 2)].info.sq_base_addr +",
+    )
+    edits.replace(
+        "mesh_cs_task_head",
+        b"        const auto task_sqebb_idx = next_remote_sqebb_idx;",
+        b"        auto* queue = &ub->queues[task.rank_idx % kNumSourceSlots];\n"
+        b"        const auto task_sqebb_idx = queue->next_sqebb;",
+    )
+    edits.replace(
+        "mesh_cs_advance_task_head",
+        b"            next_remote_sqebb_idx += task.num_tokens * kNumWQEBBsPerToken;\n"
+        b"        fetched_sq_ends[stage_idx] = next_remote_sqebb_idx;",
+        b"            queue->next_sqebb += task.num_tokens * kNumWQEBBsPerToken;\n"
+        b"        fetched_sq_ends[stage_idx] = queue->next_sqebb;",
+    )
+    edits.replace(
+        "mesh_cs_doorbell_counter",
+        b"    int num_issued_remote_tasks = 0;\n    uint8_t stage_idx = 0;",
+        b"    uint8_t stage_idx = 0;",
+    )
+    edits.replace(
+        "mesh_cs_doorbell_queue",
+        b"        if (not is_local and (++ num_issued_remote_tasks % kNumTasksPerDoorbell == 0)) {\n",  # noqa: E501
+        b"""        const auto peer = current_task.rank_idx % kNumSourceSlots;
+        auto* queue = &ub->queues[peer];
+        if (not is_local and (++queue->issued_tasks % kNumTasksPerDoorbell == 0)) {
+            handle::HcommJetty jetty(&queue->info, nullptr, nullptr, peer * kNumVecCores + vec_core_idx, error_status);
+""",  # noqa: E501
+    )
+    edits.replace_block(
+        "mesh_cs_final_nop_per_queue",
+        b"    // Append a strong-order NOP requesting CQE;",
+        b"        const auto new_head = math::align(final_sqebb_idx",
+        b"""    // Post a strong-order NOP on every nonempty SQ before polling any CQ.
+    for (int peer = 0; peer < kNumSourceSlots; ++peer) {
+        if ((active_peers & (1u << peer)) == 0)
+            continue;
+        auto* queue = &ub->queues[peer];
+        handle::HcommJetty jetty(&queue->info, nullptr, nullptr, peer * kNumVecCores + vec_core_idx, error_status);
+        const auto sq_base_addr = reinterpret_cast<__gm__ uint8_t*>(queue->info.sq_base_addr);
+        const auto final_sqebb_idx = queue->next_sqebb;
+""",  # noqa: E501
+    )
+    edits.replace(
+        "mesh_cs_capture_doorbell_head",
+        b"        const auto old_head = static_cast<uint32_t>(ub->jetty_info.packed_head);\n",  # noqa: E501
+        b"        const auto old_head = static_cast<uint32_t>(queue->info.packed_head);\n"  # noqa: E501
+        b"        queue->before_final_head = old_head;\n",
+    )
+    edits.replace(
+        "mesh_cs_drain_all_before_receipts",
+        b"        jetty.template drain<kNumTimeoutCycles>();\n",
+        b"""    }
+    for (int peer = 0; peer < kNumSourceSlots; ++peer) {
+        if ((active_peers & (1u << peer)) == 0)
+            continue;
+        auto* queue = &ub->queues[peer];
+        handle::HcommJetty jetty(&queue->info, nullptr, nullptr, peer * kNumVecCores + vec_core_idx, error_status);
+        const auto sq_base_addr = reinterpret_cast<__gm__ uint8_t*>(queue->info.sq_base_addr);
+        const auto last_data = queue->next_sqebb - kNumWQEBBsPerToken;
+        const auto wqe_addr = sq_base_addr + (last_data & (handle::kSQDepth - 1)) * handle::kNumWQEBBBytes;
+        const auto old_head = queue->before_final_head;
+        const auto new_head = static_cast<uint32_t>(queue->info.packed_head);
+        jetty.template drain<kNumTimeoutCycles>();
+""",  # noqa: E501
+    )
+    # ### PATCH END: peer-local CombineSend queues
 
 
 def transform_recv(original: bytes) -> tuple[bytes, list[str]]:
