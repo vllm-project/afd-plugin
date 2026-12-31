@@ -116,6 +116,8 @@ private:
     uint32_t topk_{0};
     uint64_t totalUbSize_{0};
     uint64_t totalWorkspaceSize_{0};
+    GM_ADDR cancel_{nullptr};
+    GM_ADDR decision_{nullptr};
     uint64_t workspaceSizePerAttn_{0};
     uint32_t layerIndex_{0};
     int32_t idsPageIndex_{0};
@@ -333,7 +335,8 @@ __aicore__ inline void AfdAsyncDispatchSend<TemplateMC2TypeFunc>::Init(
 
     xGMTensor_.SetGlobalBuffer((__gm__ XType*)x);
     idsGMTensor_.SetGlobalBuffer((__gm__ int32_t *)expertIds);
-    // commArgs is an ABI placeholder; MC2 initializes the HCCL resource context.
+    cancel_ = tilingData->moeDistributeDispatchInfo.cancelEnabled ? commArgs : nullptr;
+    decision_ = cancel_ == nullptr ? nullptr : GetUserWorkspace(workspaceGM);
     epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 
     // split work across cores
@@ -447,6 +450,9 @@ __aicore__ inline void AfdAsyncDispatchSend<TemplateMC2TypeFunc>::Process()
         return;
     }
 
+    if (PushSendCancelled(cancel_, decision_, batchInfoTensor_.template ReinterpretCast<uint32_t>())) {
+        return;
+    }
     DispatchSend();
 }
 
@@ -755,6 +761,9 @@ template <TemplateMC2TypeClass>
 __aicore__ inline void AfdAsyncDispatchSend<TemplateMC2TypeFunc>::SetFlags()
 {
     SyncAll<true>();
+    if (PushSendCancelled(cancel_, decision_, batchInfoTensor_.template ReinterpretCast<uint32_t>())) {
+        return;
+    }
 
     uint64_t attnWorkspaceOffset = workspaceSizePerAttn_ * attnRankId_;
     uint64_t expertRecvTokenNumOffset =

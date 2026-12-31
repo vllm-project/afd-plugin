@@ -75,13 +75,14 @@ private:
             epWinContext_->remoteRes[rankId].nextDevicePtr)->windowsIn;
     }
 
-    __aicore__ inline void DispatchRecv();
+    __aicore__ inline bool ReadChunk(uint32_t tpAttnRankId, uint32_t &startExpert, uint32_t &endExpert);
+    __aicore__ inline void PublishChunk(uint32_t tpAttnRankId, uint32_t startExpert, uint32_t endExpert);
     __aicore__ inline void DispatchRecvRouted(uint32_t tpAttnRankId, uint32_t tpIndex,
                                                uint32_t startExpert, uint32_t endExpert);
 
     __aicore__ inline uint32_t WaitFromAttn();
 
-    __aicore__ inline void ClearFlags(uint32_t attnRankId);
+    __aicore__ inline void UpdateFlags(uint32_t attnRankId, uint32_t endExpert);
 
     uint32_t aivId_{0};
     uint32_t aivNum_{0};
@@ -98,7 +99,8 @@ private:
     uint64_t totalWorkspaceSize_{0};
     uint64_t workspaceSizePerAttn_{0};
     uint64_t maxTokenNum_{0};
-    uint32_t layerIndex_{0};
+    uint32_t emptyLayer_{0};
+    __aicore__ inline void EmptyTransaction();
     uint16_t tpSize_{0};
 
     GlobalTensor<ExpandXOutType> xOutGMTensor_;
@@ -132,6 +134,8 @@ private:
     bool rowPipeline_{false};      // ROW_STAGE_NUM buffers allocated
     LocalTensor<ExpandXOutType> rowStageTensor_;
 
+    GM_ADDR cancel_{nullptr};
+    GM_ADDR decision_{nullptr};
     bool isError_{false};
 
     __aicore__ inline LocalTensor<ExpandXOutType> RowStage(uint32_t rowIndex)
@@ -172,6 +176,7 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Init(
     totalUbSize_ = tilingData->moeDistributeDispatchInfo.totalUbSize;
     totalWorkspaceSize_ = tilingData->moeDistributeDispatchInfo.totalWorkspaceSize;  // total shared mem
     tpSize_ = tilingData->moeDistributeDispatchInfo.tpSize;
+    emptyLayer_ = tilingData->moeDistributeDispatchInfo.magic;
     maxTokenNum_ = tilingData->moeDistributeDispatchInfo.maxTokenNum;
 
     uint32_t maxSeqLenPerRank = maxSeqLen_ / tpSize_;
@@ -194,7 +199,8 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Init(
     quantScaleGMTensor_.SetGlobalBuffer((__gm__ float *)dynamicScalesOut);
     epRecvCountRoutedGMTensor_.SetGlobalBuffer((__gm__ int64_t *)epRecvCountRoutedOut);
     batchInfoGMTensor_.SetGlobalBuffer((__gm__ int64_t *)batchInfoOut);
-    // commArgs is an ABI placeholder; MC2 initializes the HCCL resource context.
+    cancel_ = tilingData->moeDistributeDispatchInfo.cancelEnabled ? commArgs : nullptr;
+    decision_ = cancel_ == nullptr ? nullptr : GetUserWorkspace(workspaceGM);
     epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 
     tpipe_ = pipe;
@@ -280,16 +286,86 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Process()
         return;
     }
 
-    DispatchRecv();
+    uint32_t tpAttnRankId = attnRankNum_;
+    if (cancel_ == nullptr) {
+        tpAttnRankId = WaitFromAttn();
+    } else {
+        // Only the selector polls. Race a complete TP header against Cancel
+        // once for the whole transaction, never independently on each AIV.
+        auto scratch = tpBatchInfoTensor_.template ReinterpretCast<uint32_t>();
+        if (aivId_ == 0 && !PushReceiveCancelled(cancel_, scratch)) {
+            tpAttnRankId = WaitFromAttn();
+        }
+        tpAttnRankId = BroadcastPushDecision(decision_, scratch, tpAttnRankId);
+        if (tpAttnRankId == attnRankNum_) {
+            EmptyTransaction();
+            return;
+        }
+    }
+    uint32_t startExpert = expertNumPerMoe_;
+    uint32_t endExpert = expertNumPerMoe_;
+    bool ready = tpAttnRankId != attnRankNum_ && ReadChunk(tpAttnRankId, startExpert, endExpert);
+
+    // Once selected, finish the entire read. A later cancellation is
+    // handled by CS before it can publish any result to the old window.
+    SyncAll<true>();
+    if (ready && aivId_ == 0) {
+        PublishChunk(tpAttnRankId, startExpert, endExpert);
+    }
+}
+
+// Replay reuses every output. Overwrite even the unused tail, including
+// scales and compact routing fields, without consuming an old peer slot.
+template <TemplateMC2TypeClass>
+__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::EmptyTransaction()
+{
+    constexpr uint32_t tileBytes = 16 * 1024;
+    constexpr uint32_t tileElements = tileBytes / sizeof(ExpandXOutType);
+    constexpr uint32_t words = tileBytes / sizeof(uint32_t);
+    auto tile = ubBuffer_.GetWithOffset<uint32_t>(words, 0);
+    Duplicate(tile, (uint32_t)0, words);
+    SyncFunc<HardEvent::V_MTE3>();
+    auto zeros = tile.template ReinterpretCast<ExpandXOutType>();
+    const uint64_t elements = maxTokenNum_ * hiddenSize_;
+    for (uint64_t i = aivId_ * tileElements; i < elements; i += aivNum_ * tileElements) {
+        uint32_t n = elements - i < tileElements ? elements - i : tileElements;
+        DataCopyPad(xOutGMTensor_[i], zeros, {1U, (uint32_t)(n * sizeof(ExpandXOutType)), 0U, 0U, 0U});
+    }
+    PipeBarrier<PIPE_ALL>();
+    auto ones = tile.template ReinterpretCast<float>();
+    Duplicate(ones, 1.0f, words);
+    SyncFunc<HardEvent::V_MTE3>();
+    const uint64_t scales = DynamicQuant ? maxTokenNum_ : 1;
+    for (uint64_t i = aivId_ * words; i < scales; i += aivNum_ * words) {
+        uint32_t n = scales - i < words ? scales - i : words;
+        DataCopyPad(quantScaleGMTensor_[i], ones, {1U, (uint32_t)(n * sizeof(float)), 0U, 0U, 0U});
+    }
+    PipeBarrier<PIPE_ALL>();
+    if (aivId_ == 0) {
+        uint32_t fields = INFO_NUM + tpSize_ + expertNumPerMoe_ * tpSize_;
+        for (uint32_t i = 0; i < fields; ++i) {
+            tpBatchInfoTensor_(i) = i == LAYER_INDEX_INDEX ? emptyLayer_ : 0;
+        }
+        for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
+            epRecvCountOutTensor_(i) = 0;
+        }
+        SyncFunc<HardEvent::S_MTE3>();
+        DataCopyPad(batchInfoGMTensor_, tpBatchInfoTensor_,
+            {1U, (uint32_t)(fields * sizeof(int64_t)), 0U, 0U, 0U});
+        DataCopyPad(epRecvCountRoutedGMTensor_, epRecvCountOutTensor_,
+            {1U, (uint32_t)(expertNumPerMoe_ * sizeof(int64_t)), 0U, 0U, 0U});
+        SyncFunc<HardEvent::MTE3_S>();
+    }
 }
 
 template <TemplateMC2TypeClass>
-__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecv()
+__aicore__ inline bool AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::ReadChunk(
+    uint32_t tpAttnRankId, uint32_t &startExpert, uint32_t &endExpert)
 {
-    uint32_t tpAttnRankId = WaitFromAttn();
-
     tpBatchInfoTensor_(ATTN_RANK_ID_INDEX) = tpAttnRankId;  // attnRankId
-    tpBatchInfoTensor_(LAYER_INDEX_INDEX) = batchInfoTensor_(LAYER_INDEX_INDEX);  // layerIndex
+    if (aivId_ == 0) {
+        tpBatchInfoTensor_(LAYER_INDEX_INDEX) = batchInfoTensor_(LAYER_INDEX_INDEX);
+    }
 
     // count tokens received by each expert within the tp group
     GM_ADDR dstGM = GetPeerAddrByRankId(moeRankId_);
@@ -323,9 +399,6 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecv()
     SyncFunc<HardEvent::MTE2_S>();
     SyncFunc<HardEvent::S_MTE2>();
 
-    // expertNumPerMoe_ is an invalid ID; expert 0 is a valid routed expert.
-    uint32_t startExpert = expertNumPerMoe_;  // inclusive once selected
-    uint32_t endExpert = expertNumPerMoe_;    // inclusive once selected
     bool foundExpert = false;
     uint32_t tokenCnt = 0;
     for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
@@ -343,57 +416,60 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecv()
         }
     }
     // Whole-expert chunking requires each pending expert to fit maxTokenNum_.
-    // All AIVs see the same counts/flags. Do not treat an unselected chunk as
-    // expert 0, read an invalid expert, or publish a completion for missing data.
+    // Never treat an unselected chunk as expert 0 or publish missing data.
     if (!foundExpert) {
-        isError_ = true;
-        return;
+        return false;
     }
-    SyncAll<true>();
-
-
     for (uint32_t tpIndex = 0; tpIndex < tpSize_; ++tpIndex) {
         DispatchRecvRouted(tpAttnRankId, tpIndex, startExpert, endExpert);
     }
+    return true;
+}
 
-    if (aivId_ == 0) {
-        uint32_t tokenNum = 0;
-        for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
-            tokenNum += tpExpertRecvTokenNumTensor_(i);
-        }
-        tpBatchInfoTensor_(TOKEN_NUM_INDEX) = tokenNum;
-        tpBatchInfoTensor_(START_EXPERT_INDEX) = startExpert;
-        tpBatchInfoTensor_(END_EXPERT_INDEX) = endExpert;
-
-
-        SyncFunc<HardEvent::S_MTE3>();
-        DataCopyPad(batchInfoGMTensor_, tpBatchInfoTensor_,
-            {1U, (uint32_t)(sizeof(int64_t) * (INFO_NUM + tpSize_ + expertNumPerMoe_ * tpSize_)), 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE3_S>();
-
-        for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
-            // final count each expert receives
-            epRecvCountOutTensor_(i) = tpExpertRecvTokenNumTensor_(expertNumPerMoe_ + i);
-        }
-
-        SyncFunc<HardEvent::S_MTE3>();
-        DataCopyPad(epRecvCountRoutedGMTensor_, epRecvCountOutTensor_,
-            {1U, (uint32_t)(sizeof(int64_t) * routeExpertNumPerMoe_), 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE3_S>();
-
-        // record the last-processed attn at the end of shared mem
-        GlobalTensor<int64_t> dstBatchInfoGMTensor;
-        dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + (totalWorkspaceSize_ - UB_ALIGN)));
-        // all experts received this round; start over next time
-        if (endExpert == expertNumPerMoe_ - 1) {
-            batchInfoTensor_(0) = (tpAttnRankId + tpSize_) % attnRankNum_;
-        } else {
-            batchInfoTensor_(0) = tpAttnRankId;
-        }
-        SyncFunc<HardEvent::S_MTE3>();
-        DataCopy(dstBatchInfoGMTensor, batchInfoTensor_, UB_ALIGN / sizeof(int64_t));
-        SyncFunc<HardEvent::MTE3_S>();
+template <TemplateMC2TypeClass>
+__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::PublishChunk(
+    uint32_t tpAttnRankId, uint32_t startExpert, uint32_t endExpert)
+{
+    GM_ADDR dstGM = GetPeerAddrByRankId(moeRankId_);
+    for (uint32_t tpIndex = 0; tpIndex < tpSize_; ++tpIndex) {
+        UpdateFlags(tpAttnRankId + tpIndex, endExpert);
     }
+
+    uint32_t tokenNum = 0;
+    for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
+        tokenNum += tpExpertRecvTokenNumTensor_(i);
+    }
+    tpBatchInfoTensor_(TOKEN_NUM_INDEX) = tokenNum;
+    tpBatchInfoTensor_(START_EXPERT_INDEX) = startExpert;
+    tpBatchInfoTensor_(END_EXPERT_INDEX) = endExpert;
+
+    SyncFunc<HardEvent::S_MTE3>();
+    DataCopyPad(batchInfoGMTensor_, tpBatchInfoTensor_,
+        {1U, (uint32_t)(sizeof(int64_t) * (INFO_NUM + tpSize_ + expertNumPerMoe_ * tpSize_)), 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE3_S>();
+
+    for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
+        // final count each expert receives
+        epRecvCountOutTensor_(i) = tpExpertRecvTokenNumTensor_(expertNumPerMoe_ + i);
+    }
+
+    SyncFunc<HardEvent::S_MTE3>();
+    DataCopyPad(epRecvCountRoutedGMTensor_, epRecvCountOutTensor_,
+        {1U, (uint32_t)(sizeof(int64_t) * routeExpertNumPerMoe_), 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE3_S>();
+
+    // record the last-processed attn at the end of shared mem
+    GlobalTensor<int64_t> dstBatchInfoGMTensor;
+    dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + (totalWorkspaceSize_ - UB_ALIGN)));
+    // all experts received this round; start over next time
+    if (endExpert == expertNumPerMoe_ - 1) {
+        batchInfoTensor_(0) = (tpAttnRankId + tpSize_) % attnRankNum_;
+    } else {
+        batchInfoTensor_(0) = tpAttnRankId;
+    }
+    SyncFunc<HardEvent::S_MTE3>();
+    DataCopy(dstBatchInfoGMTensor, batchInfoTensor_, UB_ALIGN / sizeof(int64_t));
+    SyncFunc<HardEvent::MTE3_S>();
 }
 
 template <TemplateMC2TypeClass>
@@ -547,24 +623,8 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecvRo
         }
     }
     if (pipelined) {
-        // The completion flags below must not publish before the last store lands.
+        // Finish the last store before reporting completion.
         SyncFunc<HardEvent::MTE3_S>();
-    }
-
-    if (aivId_ == 0) {
-        GlobalTensor<int32_t> dstExpertRecvChunkFlagGMTensor;
-        dstExpertRecvChunkFlagGMTensor.SetGlobalBuffer((__gm__ int32_t *)(dstGM + expertRecvChunkFlagOffset));
-        for (uint32_t i = 0; i <= endExpert; ++i) {
-            expertRecvChunkFlagTensor_(i) = 1;
-        }
-        SyncFunc<HardEvent::S_MTE3>();
-        DataCopyPad(dstExpertRecvChunkFlagGMTensor, expertRecvChunkFlagTensor_,
-            {1U, (uint32_t)sizeof(int32_t) * expertNumPerMoe_, 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE3_S>();
-    }
-
-    if (endExpert == expertNumPerMoe_ - 1) {  // all experts received this round; clear flag
-        ClearFlags(attnRankId);
     }
 
     for (uint32_t i = startExpert; i <= endExpert; ++i) {
@@ -584,72 +644,65 @@ __aicore__ inline uint32_t AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::WaitFromAt
     uint32_t attnRankId = batchInfoTensor_(0);
     SyncFunc<HardEvent::S_MTE2>();
 
-    bool isAllRecv = false;
-    if (aivId_ == 0) {
-        while (isAllRecv == false) {
-            for (uint32_t i = 0; i < (attnRankNum_ / tpSize_); ++i) {
-                isAllRecv = true;
-                for (uint32_t j = tpSize_; j > 0; --j) {
-                    uint32_t srcRankId = (attnRankId + (tpSize_ * i + j - 1)) % attnRankNum_;
-                    uint64_t offset = workspaceSizePerAttn_ * srcRankId;
-                    dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + offset));
-
-                    DataCopyPad(batchInfoTensor_, dstBatchInfoGMTensor,
-                        {1U, (uint32_t)(sizeof(int64_t) * BATCH_INFO_VAL_NUM), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-                    SyncFunc<HardEvent::MTE2_S>();
-                    SyncFunc<HardEvent::S_MTE2>();
-
-                    if (batchInfoTensor_(TOKEN_NUM_INDEX) == 0) {
-                        isAllRecv = false;
-                        break;
-                    }
+    // AIV 0 checks each TP group in reverse order, leaving the first
+    // rank's header in UB. Other cores only check that rank's marker.
+    const uint32_t ranksToCheck = aivId_ == 0 ? tpSize_ : 1;
+    const uint32_t readyIndex = aivId_ == 0 ? TOKEN_NUM_INDEX : BATCH_INFO_VAL_NUM - 1;
+    while (true) {
+        for (uint32_t i = 0; i < attnRankNum_ / tpSize_; ++i) {
+            uint32_t groupStart = attnRankId + tpSize_ * i;
+            uint32_t srcRankId = 0;
+            bool ready = true;
+            for (uint32_t j = ranksToCheck; j > 0; --j) {
+                srcRankId = (groupStart + j - 1) % attnRankNum_;
+                uint64_t offset = workspaceSizePerAttn_ * srcRankId;
+                dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + offset));
+                DataCopyPad(batchInfoTensor_, dstBatchInfoGMTensor,
+                    {1U, sizeof(int64_t) * BATCH_INFO_VAL_NUM, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                SyncFunc<HardEvent::MTE2_S>();
+                ready = batchInfoTensor_(readyIndex) != 0;
+                SyncFunc<HardEvent::S_MTE2>();
+                if (!ready) {
+                    break;
                 }
-                // aiv0 confirms a dp group is fully received; writes a marker at card 0 of each
-                // dp group so other aivs see it ready
-                if (isAllRecv == true) {
-                    attnRankId = (attnRankId + (tpSize_ * i)) % attnRankNum_;
-
+            }
+            if (ready) {
+                if (aivId_ == 0) {
                     DataCopyPad(dstBatchInfoGMTensor[BATCH_INFO_VAL_NUM - 1],
                         batchInfoTensor_, {1U, sizeof(int64_t), 0U, 0U, 0U});
                     SyncFunc<HardEvent::MTE3_S>();
-                    break;
                 }
+                return srcRankId;
             }
         }
-    } else {
-        while (isAllRecv == false) {
-            for (uint32_t i = 0; i < (attnRankNum_ / tpSize_); ++i) {
-                uint32_t srcRankId = (attnRankId + (tpSize_ * i)) % attnRankNum_;
-                uint64_t offset = workspaceSizePerAttn_ * srcRankId;
-                dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + offset));
-
-                DataCopyPad(batchInfoTensor_, dstBatchInfoGMTensor,
-                    {1U, (uint32_t)(sizeof(int64_t) * BATCH_INFO_VAL_NUM), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-                SyncFunc<HardEvent::MTE2_S>();
-                SyncFunc<HardEvent::S_MTE2>();
-
-                if (batchInfoTensor_(BATCH_INFO_VAL_NUM - 1) != 0) {
-                    attnRankId = srcRankId;
-                    isAllRecv = true;
-                    break;
-                }
-            }
+        if (PushReceiveCancelled(cancel_, batchInfoTensor_.template ReinterpretCast<uint32_t>())) {
+            return attnRankNum_;  // Never use this sentinel to address a peer slot.
         }
     }
-
-    return attnRankId;
 }
 
 template <TemplateMC2TypeClass>
-__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::ClearFlags(uint32_t attnRankId)
+__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::UpdateFlags(
+    uint32_t attnRankId, uint32_t endExpert)
 {
-    SyncAll<true>();
-    if (aivId_ != 0) {
+    uint64_t attnWorkspaceOffset = workspaceSizePerAttn_ * attnRankId;
+    GM_ADDR dstGM = GetPeerAddrByRankId(moeRankId_);
+    uint64_t expertRecvChunkFlagOffset = attnWorkspaceOffset +
+        MathCeil(sizeof(int64_t) * BATCH_INFO_VAL_NUM, UB_ALIGN) +
+        MathCeil(sizeof(int32_t) * expertNumPerMoe_, UB_ALIGN);
+    GlobalTensor<int32_t> dstExpertRecvChunkFlagGMTensor;
+    dstExpertRecvChunkFlagGMTensor.SetGlobalBuffer((__gm__ int32_t *)(dstGM + expertRecvChunkFlagOffset));
+    for (uint32_t i = 0; i <= endExpert; ++i) {
+        expertRecvChunkFlagTensor_(i) = 1;
+    }
+    SyncFunc<HardEvent::S_MTE3>();
+    DataCopyPad(dstExpertRecvChunkFlagGMTensor, expertRecvChunkFlagTensor_,
+        {1U, (uint32_t)sizeof(int32_t) * expertNumPerMoe_, 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE3_S>();
+    if (endExpert != expertNumPerMoe_ - 1) {
         return;
     }
 
-    uint64_t attnWorkspaceOffset = workspaceSizePerAttn_ * attnRankId;
-    GM_ADDR dstGM = GetPeerAddrByRankId(moeRankId_);
     GlobalTensor<int64_t> dstBatchInfoGMTensor;
     dstBatchInfoGMTensor.SetGlobalBuffer((__gm__ int64_t *)(dstGM + attnWorkspaceOffset));
 

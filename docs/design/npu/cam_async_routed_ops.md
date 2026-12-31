@@ -151,10 +151,9 @@ expert count per MoE rank, and `T` the Attention TP size.
 - `expert_ids` is `int32[B, K]`; combine weights are
   `float32[B, K]`. Routing values themselves must satisfy the protocol;
   shape checks do not validate every device-side expert ID.
-- `comm_id` is a retained reserved argument and is not used to select
-  communication resources. `comm_args` remains a float16 tensor placeholder;
-  the kernels obtain communication windows through the HCCL context selected
-  by `group_name`.
+- `group_name` selects the HCCL context. Ordinary Push keeps `comm_id=0`
+  and an unused FP16 placeholder. Recovery-enabled Push operations interpret
+  `comm_args` as a [cancellation word](#push-receive-cancellation).
 - All participating ranks must use the same protocol, topology, quantization,
   dimensions, window configuration, and lifetime rules.
 
@@ -198,6 +197,48 @@ with the same allocation logic, and rejects gradient-bearing inputs instead
 of importing the candidate's placeholder autograd backward. Meta execution
 checks registration, shapes, and allocation contracts; it performs no
 communication and proves no device correctness or graph support.
+
+## Push receive cancellation
+
+Both Push modes use `comm_id=0`. Push tiling enables cancellation only
+for a one-dimensional `float16[2]` input. Ordinary Push uses `float16[1]`
+and its contents are never read. Recoverable Push sessions
+reserve the two elements for a single 4-byte aligned, zero-initialized word.
+The session copies integer one into that word on a separate stream. Raw
+callers must reserve this shape for cancellation. Rebuild the PyTorch
+extension and ACLNN package together. Older kernels ignore the signal.
+
+DS and CS use a local workspace word per launch. AIV 0 samples cancellation
+by DMA and broadcasts the decision before remote payload and again before
+publishing readiness. No core takes an independent early exit. These checks
+are admission decisions, not atomic with the following peer stores. A cancel
+between them can suppress publication after payload or offsets were written;
+one after the second check can still allow publication. Even a destination
+with zero routed tokens receives a DS header on a normal publish.
+
+Local synchronization and the retirement handshake precede destruction of
+survivors' groups. Safe reuse also depends on the transport protecting the
+old mapping until peer stores complete or are irrevocably revoked. This
+applies to both surviving writers targeting a killed receiver and writes
+issued by a writer that dies. A local MTE3 event, a completed replay or a
+replacement joining the new Store alone is not evidence of that guarantee.
+See the [deployment limits](../../support.md).
+
+In recovery mode the DR leader selects a complete TP source or cancellation
+for all cores. A selected transaction completes its reads; a later cancel is
+handled at CS. On cancellation DR writes zero payload, unit scales, zero counts
+and compact metadata with only the first valid MoE layer populated. The optional
+`empty_layer_id` binding uses the reserved DR scalar in the vendor ABI.
+The following layered GMMs therefore see a legal zero-work transaction even
+when replaying old output buffers. CS checks cancellation independently, even
+on a single-expert shard. A normal empty transaction can still publish readiness.
+
+CR keeps its per-core polling and zero placeholders. A race with ready data
+can leave mixed rows; the complete output is discarded after the native TP
+sequence finishes.
+
+The [two-device cancellation check](../../../tests/npu/README.md#push-receive-cancellation)
+covers live peers only.
 
 ## Validation
 

@@ -22,6 +22,8 @@ constexpr static int ONE_DIM = 1;
 constexpr static int TWO_DIMS = 2;
 
 constexpr static int INPUT_X_INDEX = 0;
+constexpr static int INPUT_COMM_ARGS_INDEX = 3;
+constexpr static int PUSH_CANCEL_FP16_ELEMENTS = sizeof(uint32_t) / sizeof(uint16_t);
 constexpr static int INPUT_EXPERT_IDS_INDEX = 1;
 constexpr static int INPUT_EXPERT_SCALES_INDEX = 2;
 
@@ -171,6 +173,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     SetHcommCfg(tilingData, groupName);
 
     tilingData->moeDistributeCombineInfo.magic = magic;
+    // Only the two-element FP16 tensor holds a cancellation word.
+    const auto *args = context->GetInputShape(INPUT_COMM_ARGS_INDEX);
+    tilingData->moeDistributeCombineInfo.cancelEnabled = args != nullptr &&
+        args->GetOriginShape().GetDimNum() == ONE_DIM &&
+        args->GetOriginShape().GetDim(0) == PUSH_CANCEL_FP16_ELEMENTS;
     tilingData->moeDistributeCombineInfo.batchSize = batchSize;
     tilingData->moeDistributeCombineInfo.hiddenSize = hiddenSize;
     tilingData->moeDistributeCombineInfo.topk = topk;

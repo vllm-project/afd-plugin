@@ -22,7 +22,7 @@ constexpr int64_t MAGIC = 0x41464401;
 constexpr int64_t INIT_MAGIC = 0x41464402;
 constexpr uint32_t WORDS_PER_LINE = ALIGNMENT / sizeof(int64_t);
 enum State : uint32_t {
-    SESSION = 0, SOURCE_CAPACITY = 8, TP_SIZE = 9, MAP_SIZE = 16, FAILURE = 24,
+    SESSION = 0, SOURCE_CAPACITY = 8, TP_SIZE = 9, INBOX_STRIDE = 10, MAP_SIZE = 16, FAILURE = 24,
     SOURCE = 32, ACTIVE_SEQUENCE = 40, ROUND_BEGIN = 48, ROUND_END = 56,
     IDLE_BUDGET = 64, ACTIVE_LAYER = 72, CURSOR = 80, NEXT_SOURCE = 88,
     COMPLETED = 96, STOP = 104, LAST_SEQUENCE = 112
@@ -51,6 +51,22 @@ AFD_PULL_DEVICE constexpr uint64_t Align(uint64_t n) {
 struct Layout {
     uint64_t stats, flags, returned, header, errors, counts, payload, rowStride, bytes;
 };
+
+// Recovery mirrors only the publication suffix, one disjoint slot per A on each F.
+// Global row numbers are unchanged, even when a destination gets no assignments.
+AFD_PULL_DEVICE constexpr uint64_t InboxStride(const Layout &layout) {
+    return layout.bytes - layout.header;
+}
+
+AFD_PULL_DEVICE constexpr bool FitsInbox(const Shape &shape, const Layout &layout,
+                                        uint64_t stride, uint64_t bytes) {
+    return (shape.tp == 1 || shape.tp == 2) && stride == InboxStride(layout) &&
+           shape.attnRanks * stride <= bytes;
+}
+
+AFD_PULL_DEVICE constexpr uint64_t PublicationOffset(const Layout &layout, uint64_t stride, uint32_t source) {
+    return stride ? source * stride : layout.header;
+}
 
 // The old Combine reads 32B-aligned statistics and flags at these exact offsets.
 AFD_PULL_DEVICE constexpr uint64_t Align32(uint64_t n) { return (n + 31) / 32 * 32; }
