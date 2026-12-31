@@ -18,7 +18,8 @@ static_assert(sizeof(deep_ep::layout::EPSignals) == kNativeWorkspaceBytes);
 static_assert(sizeof(deep_ep::layout::DeviceContext) == kNativeContextBytes);
 
 constexpr int kSmallDispatchTokens = 512;
-static_assert(kSmallDispatchTokens % kVecCores == 0);
+static_assert(kSmallDispatchTokens % AfdNativeCapacity::kVectorCores == 0);
+static_assert(kSmallDispatchTokens % AfdNativeCapacity::kSmallVectorCores == 0);
 
 template <int Ranks, class Spec, int BytesPerElement, int ScalePacks, int TokensPerAiv>
 __aicore__ inline void RunNativeDispatchSendTile(
@@ -29,7 +30,7 @@ __aicore__ inline void RunNativeDispatchSendTile(
     uint64_t roundTokens = 0)
 {
     deep_ep::afd_dispatch_send_impl<Ranks, Spec::kExperts, Spec::kTopK, kExpertAlignment,
-        false, false, kVecCores, Spec::kHidden * BytesPerElement, ScalePacks,
+        false, false, Spec::kCores, Spec::kHidden * BytesPerElement, ScalePacks,
         kMaxTokensPerRank, kNativeUbBytes, kNativeTimeoutCycles, false, TokensPerAiv>(
         x, ScalePacks == 0 ? nullptr : reinterpret_cast<__gm__ deep_ep::sf_pack_t*>(sf),
         reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ float*>(topkWeights),
@@ -139,11 +140,11 @@ __aicore__ inline void RunPaDeviceDispatch(GM_ADDR x, GM_ADDR sf, GM_ADDR topkId
         const auto slots = dstBufferSlotIdx + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(int32_t);
         const auto sges = dstGsgeIdx + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(int32_t);
         if (slice.numTokens <= kSmallDispatchTokens) {
-            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
+            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / Spec::kCores>(
                 rows, sfSlice, topkSlice, weightSlice, recvBuffer, nativeWorkspace, deviceContext, control,
                 metadata, slots, sges, slice, args.generation, round, args.numTokens, roundTokens);
         } else {
-            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kPhysicalRoundStride / kVecCores>(
+            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kPhysicalRoundStride / Spec::kCores>(
                 rows, sfSlice, topkSlice, weightSlice, recvBuffer, nativeWorkspace, deviceContext, control,
                 metadata, slots, sges, slice, args.generation, round, args.numTokens, roundTokens);
         }
@@ -188,11 +189,11 @@ __aicore__ inline void RunNativeDispatchSend(
     // Keep the full PA inbox geometry. Only the native local AIV tile is smaller
     // for short batches, so all lanes can write the same transport record format.
     if (args.numTokens <= kSmallDispatchTokens) {
-        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
+        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / Spec::kCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
             metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args);
     } else {
-        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, (kMaxTokensPerRank + kVecCores - 1) / kVecCores>(
+        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, (kMaxTokensPerRank + Spec::kCores - 1) / Spec::kCores>(
             x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
             metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args);
     }
@@ -211,12 +212,18 @@ extern "C" __global__ __aicore__ void afd_async_dispatch_send_v2(
     (void)workspace;
 #define RUN_CAM_V2(key, world, model, bf, fp) \
     if (TILING_KEY_IS(bf)) { \
-        RunNativeDispatchSend<world, AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>, 2, 0>(x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, \
-            deviceContext, control, metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeDispatchSend<world, decltype(spec), 2, 0>(x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, \
+                    deviceContext, control, metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, tilingData); \
+            }); \
     } \
     if (TILING_KEY_IS(fp)) { \
-        RunNativeDispatchSend<world, AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>, 1, AfdNativeCapacity::model::kFp8ScalePacks>(x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, \
-            deviceContext, control, metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeDispatchSend<world, decltype(spec), 1, AfdNativeCapacity::model::kFp8ScalePacks>(x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, \
+                    deviceContext, control, metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, tilingData); \
+            }); \
     }
     CAM_V2_WIRE_SPECS(RUN_CAM_V2)
 #undef RUN_CAM_V2

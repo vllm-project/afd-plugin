@@ -258,3 +258,39 @@ python3 -B -m torch.distributed.run --nnodes 2 --node-rank "$NODE_RANK" \
 - 纯 DA 使用 `--attention-topology da --skew-dp`，去掉 `--balanced`。每个来源均分给 12 张 F，输入为 `floor(512 / (32 × 12)) × 32 × 12 = 384` 行，保留 512 的窗口上限。
 - 混部使用 `--attention-topology mixed`，去掉 `--balanced` 和 `--skew-dp`。两个角色各一个 DP。PA 热点专家触发计算分片，DA 同源三窗按相反顺序收回。没有本地路由的 F 也必须发送回执。
 - 读回 `queue_identities_match`、`bits_match`、`finished`、`clean_exit`。4A12F 全 PA 或全 DA 时，四张 A 每张 192 条 Channel，十二张 F 每张 64 条。1A12F 时 A 每张 768 条，单卡独立发送队列数仍为 64。单机 3A4F 时 A 侧三个计数依次为 86、85、85。所有场景都应按每个角色通信域独立核对，两端 Channel 总数均为 `64 × max(A角色卡数, F卡数)`。
+
+### CAM V2 单机 Layer 0
+
+所有参与进程在创建 Owner 前统一设置 `EP_HCCL_NET_LAYER`。缺省或
+`1` 选择 Layer 1 CLOS，`0` 选择单机 Layer 0 Mesh。其他值或对端层级
+不一致都会导致初始化失败。使用同一版本的扩展和 Python 包，不要在存活
+的 Session 上切换层级。
+
+Layer 0 使用 TopoAddrInfoGet 返回的物理设备、local_id 和本机拓扑文件。
+每个 A/F 对必须属于同一实例，具有唯一的 PEER2PEER 边且同时声明 UB_CTP
+与 UB_MEM。分别从边两侧的端口解析本端和对端 EID，并交叉检查描述符。
+不按 rank 推断物理卡号，也不依赖 rank_addr_list 的顺序。
+
+`owner.audit()["opposite_role_peers"]` 中的 `local_eid`、`eid` 和监听端口
+按对端报告。顶层 EID、平面和端口仅描述首个对端。Mesh 模式下端点数
+`ctp_endpoint_count` 可以大于活跃队列数。例如 1PA+1DA+2F 每个 A 有
+128 个 CTP 端点和 64 个活跃发送队列。逐通道检查独立的 SQ/CQ，逐 lane
+检查实际使用的队列，PA/DA 间不得复用。CLOS 继续检查同 lane 的共享队列。
+
+完成上面的 V2 扩展和 OPP 编译，设置网络接口和可见卡后，在仓库根目录运行以下命令。
+
+```bash
+export EP_HCCL_NET_LAYER=0 HCCL_OP_EXPANSION_MODE=AIV BATCH_SIZE_FACTOR=1.2
+export AFD_FIXTURE_STORE_PORT=27921
+for shape in flash flash41; do
+  for dtype in bf16 mxfp8; do
+    python3 -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+      tests/e2e/operators/cam_v2_transport_session.py --check-attention-step \
+      --transport "$shape" --dispatch-dtype "$dtype" || exit 1
+  done
+done
+```
+
+每组确认 `network_layer=0`，8 条 `bits_match=true`、4 条
+`clean_exit=true`，且 torchrun 返回 0。实模按服务手册另行启动，两侧
+均导出 `EP_HCCL_NET_LAYER=0`，不要沿用通信测试的 BATCH_SIZE_FACTOR。
