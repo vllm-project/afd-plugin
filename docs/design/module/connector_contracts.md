@@ -8,7 +8,6 @@ owners:
   - "@ronenkat"
 primary_code_paths:
   - "afd_plugin/connectors/**/*.py"
-  - "afd_plugin/connectors/npu/bin/**"
   - "afd_plugin/distributed/**/*.py"
 related_code_paths:
   - "afd_plugin/v1/worker/**"
