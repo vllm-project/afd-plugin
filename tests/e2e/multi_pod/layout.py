@@ -25,7 +25,8 @@ ASYNC_AFD_CONNECTOR = "CAMAsyncAFDConnector"
 # The synchronous connectors rendezvous at the first FFN rank: DeepEP M2N puts
 # the FFN ranks first, so its world rank 0 (the gloo store) is the first FFN
 # rank. The async CAM connector rendezvous at the Attention side instead
-# (tools/itask/launch_dsv4_afd_cross_node.sh).
+# (see afd_plugin/connectors/npu/async_cam.py and
+# docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md).
 RENDEZVOUS_ROLE_BY_CONNECTOR = {
     "DeepEPM2NAFDConnector": FFN_ROLE,
     "CAMP2pAFDConnector": FFN_ROLE,

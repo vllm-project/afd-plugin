@@ -130,13 +130,6 @@ def devices_from_env(name: str, expected_count: int) -> list[str]:
     return devices
 
 
-def prepend_env_paths(env: dict[str, str], name: str, *paths: Path) -> None:
-    existing = [path for path in env.get(name, "").split(os.pathsep) if path]
-    env[name] = os.pathsep.join(
-        dict.fromkeys([*(str(path) for path in paths), *existing]),
-    )
-
-
 def model_multi_pod_command(module: str, scenario: str, layout: str) -> list[str]:
     """Bind an existing GPU pod to a model-owned case; provisioning stays outside."""
     command = [

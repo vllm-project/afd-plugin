@@ -112,6 +112,7 @@ defaults.
 | `AFD_FORCE_SPAWN_MULTIPROCESSING` | unset | NPU | Set to `1` to force `multiprocessing` `spawn` start method on package import for affected CAM async recipes. |
 | `BATCH_SIZE_FACTOR` | `1` | NPU | Decimal in `(0, 1]` scaling native Async CAM receive capacity (`floor(262144 * BATCH_SIZE_FACTOR)` rows); must allocate at least one row and cover Push dispatch envelopes. |
 | `AFD_CUST_OPAPI_LIB_PATH` | auto-detected / `libopapi.so` | NPU | Path to the packaged AFD custom ACLNN `libcust_opapi.so` (or A5 `libafd_cust_opapi.so`) library; populated automatically by the AFD loader when installed. |
+| `ASCEND_CUSTOM_OPP_PATH` | unset (updated by loader) | NPU | Colon-separated CANN custom-OPP vendor search path. Set native and AFD vendor paths before launching Python when using layered operators; see [vLLM-Ascend coexistence](../csrc/npu/README.md#vllm-ascend-coexistence). |
 | `NVSHMEM_HOME` | unset | CUDA | Explicit NVSHMEM root (`include/` and `lib/`) used at build time and runtime by the opt-in `_C_gpu_async` extension when not loading from the `nvidia.nvshmem` wheel. |
 
 ### Diagnostics and routing simulation
@@ -150,6 +151,13 @@ prefixes:
 | `AFD_BUILD_ASCEND_OPS` | auto-detect | NPU | Force (`1`) or skip (`0`) building the Ascend custom ops and `_C_ascend` extension during install. |
 | `AFD_SKIP_ACLNN_BUILD` | `0` | NPU | Set to `1` to skip rebuilding the ACLNN operator run package while compiling `_C_ascend`. |
 | `SOC_VERSION` | `910c` | NPU | Target Ascend SoC for native builds (`910c` / `ascend910_93*` for A3; `950` or `ascend950*` for A5). See [native Ascend builds](../csrc/npu/README.md). |
+| `ASCEND_HOME_PATH` | `/usr/local/Ascend/ascend-toolkit/latest` | NPU | CANN toolkit root used for Ascend auto-detection (when non-empty) and native extension headers/libraries (falls back to `ASCEND_TOOLKIT_HOME`). |
+| `ASCEND_TOOLKIT_HOME` | unset | NPU | Fallback CANN toolkit root when `ASCEND_HOME_PATH` is unset; setting a non-empty value also triggers Ascend auto-detection in `setup.py`. |
+| `ASCEND_OPP_PATH` | unset | NPU | CANN OPP path; setting a non-empty value triggers Ascend auto-detection in `setup.py` when `AFD_BUILD_ASCEND_OPS` is unset. |
+| `ASCEND_CANN_PACKAGE_PATH` | `ASCEND_HOME_PATH` → `ASCEND_TOOLKIT_HOME` → `/usr/local/Ascend/ascend-toolkit/latest` | NPU | CANN package installation providing `ops-transformer` and MC2 headers required by A3 Pull Mega and A5 async Mega builds. |
+| `TORCH_NPU_PATH` | auto-detected from `torch_npu` | NPU | Optional path to the installed `torch_npu` package for Ascend extension headers and libraries. |
+| `AFD_BUILD_JOBS` | `8` | NPU | Parallel CMake build jobs for the ACLNN operator package (`csrc/npu/scripts/compile_ascend_proj.sh`). |
+| `CMAKE_BUILD_TYPE` | `Release` | Both | CMake build type (`Release` or `Debug`) for native extensions and the Ascend ACLNN operator package. |
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
-| `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |
+| `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |

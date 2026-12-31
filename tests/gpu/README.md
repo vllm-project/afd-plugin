@@ -167,7 +167,11 @@ The model-level E2E cases (`afd-deepep-m2n-*`, Qwen3-30B-A3B with GSM8K) are in
 - A failing rank's traceback appears in the assertion message, prefixed with
   its world rank and role. With `-s`, each rank also prints its metrics
   (worst errors and timings).
-- A skip means too few visible GPUs or a GPU older than SM90.
+- A skip means too few visible GPUs, a GPU older than the suite's minimum
+  compute capability (SM90 for `test_deepep_m2n_gpu.py`, SM80 for
+  `test_deepep_m2n_nccl_gpu.py`, or SM89 for that suite's FP8 cases), or
+  missing optional support (DeepGEMM cases where vLLM does not support
+  DeepGEMM, or `combine_sm_handoff` cases under `nixl_afd`).
 - Each run is killed after 900 seconds (`RANK_TIMEOUT_S`); ranks still alive
   then are reported as timed out. A timeout usually means a rank did not reach
   a collective, for example after a failed peer. The first run on a node can

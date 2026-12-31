@@ -438,13 +438,6 @@ Unknown keys are rejected. All keys are optional. There is no experts or
 layout setting: the FFN runs the kernel vLLM builds for `--moe-backend`, and
 that kernel decides the receive layout (see [Data path](#data-path)).
 
-Removed options: `expert_backend` is rejected as an unknown key. Remove it
-from both roles' configs and choose the FFN kernel with `--moe-backend` on
-the FFN: `deep_gemm` or `auto` for a block-FP8 checkpoint, `triton` in place
-of `fused_experts`, and `auto` (or nothing) in place of `deepgemm` on a BF16
-checkpoint. Restart every Attention and FFN rank together: the handshake
-rejects ranks on an older plugin version.
-
 Deprecated: `payload_format` is ignored with a warning. The wire format
 follows the FFN's experts kernel (see [Data path](#data-path)); remove the key.
 
@@ -665,6 +658,11 @@ All transports:
 - SM90 or newer on every rank; the handshake rejects older GPUs.
 - afdEP-comm installed (see [Installation](#installation)).
 - Rank placement as in [Supported layouts](#supported-layouts).
+- GLM-5.x (`GlmMoeDsaForCausalLM`): Attention TP1, standalone FFN service only
+  (rejects the `vllm serve` FFN Worker), MXFP4 (Humming on SM90, TRT-LLM on
+  SM100) or block-128 FP8 experts, optional MTP on Attention, and decode-only
+  DBO with or without MTP (not run on `nccl` or `nixl_afd`; see
+  [supported configurations](../support.md#models)).
 - `cpu_timeout_s` and `gpu_timeout_s` bound host waits and kernel spins. See
   [Recovering from a startup failure](#recovering-from-a-startup-failure) for
   failures during collective construction.

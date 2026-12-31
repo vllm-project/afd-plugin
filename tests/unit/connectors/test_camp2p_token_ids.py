@@ -784,16 +784,6 @@ def test_the_control_payload_mode_is_checked_against_the_local_one(
         assert connector.control_plane.recv_dp_metadata_list() is payload
 
 
-class _FakeGathered:
-    """Stand-in for the int32 mode tensor the handshake writes back."""
-
-    def __init__(self, modes):
-        self._modes = list(modes)
-
-    def tolist(self):
-        return list(self._modes)
-
-
 def _init_pair(
     monkeypatch,
     *,

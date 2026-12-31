@@ -513,7 +513,7 @@ static ge::graphStatus Tile(gert::TilingContext *context)
         config[11] < 1 || config[11] > AfdAsync::SPLIT_SEQUENCE_MAX || config[12] < 0 || config[12] > 4 ||
         config[13] < 0 || config[13] > config[3] || config[14] < 1 || config[14] > AfdAsync::SPLIT_SEQUENCE_MAX ||
         config[15] < 0 || config[15] > 3 || config[16] < 0 || config[16] > 1) {
-        OP_LOGE(nodeName, "Invalid split configuration; see docs/mega_split/README.md");
+        OP_LOGE(nodeName, "Invalid split configuration; see docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#mte-split-geometry");
         return ge::GRAPH_FAILED;
     }
     for (size_t index = 0; index < members->GetSize(); ++index) {
