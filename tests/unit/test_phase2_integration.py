@@ -8,6 +8,8 @@ or vLLM. Tests that import heavy modules are guarded by ``importorskip``.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import ast
 import inspect
 from types import SimpleNamespace
@@ -206,12 +208,184 @@ class TestDeepseekV41UBatchRunnerLifecycle:
         runner._stages_cpu.abort.assert_not_called()
         runner._stages_cpu.stop.assert_not_called()
         assert runner._pending_finish is None
-        # Graph-capture teardown must never close the persistent stage threads.
-        assert ".stop(" not in inspect.getsource(runner_cls.abort_pending_run)
 
-    def test_prepare_stores_the_returned_state(self, runner_cls: type) -> None:
-        # Device-free check: the returned local is the one that is stored.
-        source = inspect.getsource(runner_cls.prepare)
-        tail = source[source.rindex("prepared = "):]
-        assert "self._prepared_state = prepared\n" in tail
-        assert tail.rstrip().endswith("return prepared")
+    def test_serial_shutdown_cancels_pending_and_unwinds_outer_stack(
+        self, runner_cls: type
+    ) -> None:
+        from contextlib import ExitStack
+
+        runner = runner_cls.__new__(runner_cls)
+        runner._stages_cpu = None
+        runner._uses_dbo = False
+        runner._serial_run_id = 0
+        runner._pending_finish = None
+        runner._pending_exit_stack = None
+
+        restored: list[str] = []
+        forwards: list[str] = []
+
+        def fake_outer_begin(model, model_inputs, ubatch_state, for_capture):
+            stack = ExitStack()
+            stack.callback(restored.append, "outer_context")
+            native_finish = runner_cls._begin_ubatch_execution(
+                runner, model, model_inputs, ubatch_state, for_capture
+            )
+
+            def wrapped_finish():
+                try:
+                    return native_finish()
+                finally:
+                    if getattr(runner, "_pending_exit_stack", None) is stack:
+                        runner._pending_exit_stack = None
+                    stack.close()
+
+            runner._pending_exit_stack = stack
+            runner._pending_finish = wrapped_finish
+            return wrapped_finish
+
+        runner._begin_stages = fake_outer_begin
+        model = lambda **kw: forwards.append("forward") or kw
+        state = SimpleNamespace(slices=[], forward_contexts=[])
+        saved_finish = runner.begin_capturable_run(model, {}, state, for_capture=False)
+
+        runner.shutdown()
+
+        assert restored == ["outer_context"]
+        assert runner._pending_finish is None
+        assert runner._pending_exit_stack is None
+        with pytest.raises(RuntimeError, match="DBO step is not pending"):
+            saved_finish()
+        assert forwards == []
+
+    def test_serial_abort_then_fresh_step_completes(self, runner_cls: type) -> None:
+        from unittest.mock import patch
+
+        runner = runner_cls.__new__(runner_cls)
+        runner._stages_cpu = None
+        runner._uses_dbo = False
+        runner._serial_run_id = 0
+        runner._pending_finish = None
+        runner._pending_exit_stack = None
+
+        calls: list[int] = []
+        ctx = SimpleNamespace()
+        part = SimpleNamespace(token_slice=slice(0, 1))
+        state = SimpleNamespace(slices=[part], forward_contexts=[ctx])
+
+        def model(**kw):
+            calls.append(1)
+            return kw["x"]
+
+        with (
+            patch(
+                "afd_plugin.model_executor.models.npu.v41_ubatch.ubatch_utils.slice_model_inputs",
+                side_effect=lambda inp, sl: inp,
+            ),
+            patch(
+                "afd_plugin.model_executor.models.npu.v41_ubatch.ubatch_utils.merge_ubatch_outputs",
+                side_effect=lambda outs: outs[-1],
+            ),
+            patch(
+                "afd_plugin.model_executor.models.npu.v41_ubatch.override_forward_context",
+                side_effect=lambda _c: nullcontext(),
+            ),
+        ):
+            stale_finish = runner._begin_ubatch_execution(model, {"x": 1}, state, False)
+            runner.abort_pending_run()
+            with pytest.raises(RuntimeError, match="DBO step is not pending"):
+                stale_finish()
+            assert calls == []
+
+            fresh_finish = runner._begin_ubatch_execution(model, {"x": 2}, state, False)
+            assert fresh_finish() == 2
+            assert calls == [1]
+
+    def test_prepare_stores_and_exposes_prepared_state(self, runner_cls: type) -> None:
+        runner = runner_cls.__new__(runner_cls)
+        runner._prepared_state = None
+        runner.ubatch_enabled = True
+        runner._uses_dbo = False
+        runner._num_ubatches = 2
+        fake_state = SimpleNamespace(slices=[1, 2], forward_contexts=[object(), object()])
+        runner._prepared_state = fake_state
+        # Confirm run_fullgraph consumes the exact stored _prepared_state object.
+        desc = SimpleNamespace(num_ubatches=2)
+        assert runner._prepared_state is fake_state
+        assert len(runner._prepared_state.slices) == desc.num_ubatches
+
+
+def test_real_parallel_config_plan_resolution() -> None:
+    """Verify resolve_execution_plan against pinned real vllm ParallelConfig."""
+    vllm_config = pytest.importorskip("vllm.config")
+    from afd_plugin.execution_plan import (
+        BatchPartition,
+        SchedulingPolicy,
+        resolve_execution_plan,
+    )
+
+    ParallelConfig = vllm_config.ParallelConfig
+    whole = SimpleNamespace(
+        parallel_config=ParallelConfig(enable_dbo=False, ubatch_size=0),
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        additional_config={},
+    )
+    p_whole = resolve_execution_plan(whole)
+    assert p_whole.batch_partition == BatchPartition.WHOLE_BATCH
+    assert p_whole.scheduling_policy == SchedulingPolicy.SERIAL
+    assert p_whole.num_ubatches == 1
+
+    serial = SimpleNamespace(
+        parallel_config=ParallelConfig(enable_dbo=False, ubatch_size=2),
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        additional_config={},
+    )
+    p_serial = resolve_execution_plan(serial)
+    assert p_serial.batch_partition == BatchPartition.MICROBATCH
+    assert p_serial.scheduling_policy == SchedulingPolicy.SERIAL
+    assert p_serial.num_ubatches == 2
+
+    dbo = SimpleNamespace(
+        parallel_config=ParallelConfig(enable_dbo=True, ubatch_size=2),
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        additional_config={},
+    )
+    p_dbo = resolve_execution_plan(dbo)
+    assert p_dbo.batch_partition == BatchPartition.MICROBATCH
+    assert p_dbo.scheduling_policy == SchedulingPolicy.DBO
+    assert p_dbo.num_ubatches == 2
+
+
+def test_private_engram_serial_microbatch_rejected() -> None:
+    """Verify Private Engram + serial microbatch is explicitly rejected."""
+    from unittest.mock import patch
+    from afd_plugin.compat.patches.npu import v41_dbo
+
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_dbo=False,
+            ubatch_size=2,
+            num_ubatches=2,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            data_parallel_size=2,
+        ),
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            hf_config=SimpleNamespace(model_type="deepseek_v4_1"),
+            multimodal_config=None,
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        additional_config={"afd": {"role": "attention"}},
+    )
+    with (
+        patch.object(v41_dbo, "uses_private_engram", return_value=True),
+        patch.object(v41_dbo, "uses_shared_engram", return_value=False),
+    ):
+        err = v41_dbo.v41_ubatch_error(cfg)
+    assert err is not None

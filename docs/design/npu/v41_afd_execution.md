@@ -307,3 +307,25 @@ recovery and repeated shutdown stress remain unverified.
 - Which shared Engram and shutdown hooks should be owned by #775?
 - Should host staging ship separately given its host memory requirement?
 - What same-input reference should gate release while raw EOS remains open?
+
+## Native Execution Configuration Precedence
+
+AFD exposes no separate `execution_plan` config field and removes the legacy
+`AFD_V41_DBO_GRAPH`, `AFD_V41_DECODE_GRAPH`, and `P2_V41_DBO` environment
+variables. The internal `ExecutionPlan` is resolved solely from native vLLM
+flags:
+
+| Native flags | `BatchPartition` | `SchedulingPolicy` | `num_ubatches` |
+|---|---|---|---|
+| Default (`--no-enable-dbo`, `ubatch_size=0/1`) | `WHOLE_BATCH` | `SERIAL` | `1` |
+| `--no-enable-dbo --ubatch-size 2` | `MICROBATCH` | `SERIAL` | `2` |
+| `--enable-dbo` | `MICROBATCH` | `DBO` | `2` |
+
+- `enforce_eager=True` always selects the `EAGER` backend.
+- Supported V4.1 roles on this PR are eager `PA` and `DA` with `TP=1, PP=1,
+  DCP=1, PCP=1`; serial microbatch currently requires shared Engram (private
+  Engram + serial microbatch is rejected).
+- DA window count defaults from `connector_extra_config.window_count` (`1` for
+  whole-batch/serial single-window reuse, `2` for dual-window DBO).
+- Non-V4.1 generic `ubatch_size > 1` mappings (such as CAM V2 DA 3-window)
+  remain allowed outside `v41_ubatch_error()`.

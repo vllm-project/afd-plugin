@@ -333,15 +333,22 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         # Upstream abort invokes the pending finish. Cancel parked stages before
         # releasing them. An already running pair drains before device teardown.
         if self._stages_cpu is None:
+            self._serial_run_id = getattr(self, "_serial_run_id", 0) + 1
             self._pending_finish = None
+            stack = getattr(self, "_pending_exit_stack", None)
+            self._pending_exit_stack = None
+            if stack is not None:
+                stack.close()
             return
         if self._pending_finish is None:
             return
         self._stages_cpu.abort(super().abort_pending_run)
 
     def shutdown(self) -> None:
-        if self._stages_cpu is not None:
-            self._stages_cpu.stop(super().abort_pending_run)
+        if self._stages_cpu is None:
+            self.abort_pending_run()
+            return
+        self._stages_cpu.stop(super().abort_pending_run)
 
     # vLLM 62d4bc3c, vllm/v1/worker/gpu/ubatch_utils.py::begin_capturable_run.
     # Keep the eager Attention stage threads across steps to reuse host tiling. Keep
@@ -350,12 +357,19 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         # ### PATCH START: only the V4.1 eager runner reuses its stage threads.
         if not self._uses_dbo:
             used = False
+            run_id = getattr(self, "_serial_run_id", 0) + 1
+            self._serial_run_id = run_id
 
             def finish():
                 nonlocal used
-                if used or self._pending_finish is None:
+                if (
+                    used
+                    or self._pending_finish is None
+                    or getattr(self, "_serial_run_id", 0) != run_id
+                ):
                     raise RuntimeError("DBO step is not pending")
                 used = True
+                self._serial_run_id = run_id + 1
                 self._pending_finish = None
                 outputs = []
                 for part, ctx in zip(

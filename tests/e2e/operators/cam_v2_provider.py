@@ -26,15 +26,17 @@ def _probe(expected_error: str) -> None:
     import torch_npu  # noqa: F401
 
     from afd_plugin import _C_ascend
+    from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 
     assert not torch.npu.is_initialized()
     try:
-        resolved = _C_ascend.resolve_v2_operator_providers()
+        ensure_afd_async_ops_available(cam_v2=True)
     except RuntimeError as exc:
         if not expected_error or expected_error not in str(exc):
             raise
     else:
         assert not expected_error, f"Unexpectedly accepted {expected_error}"
+        resolved = _C_ascend.resolve_v2_operator_providers()
         assert set(resolved) == set(_SYMBOLS)
         provider = os.environ["AFD_CAM_V2_OPAPI_LIB_PATH"]
         assert all(os.path.samefile(path, provider) for path in resolved.values())
@@ -54,7 +56,10 @@ def main() -> None:
         # Make the real provider a dependency. Even a non-null dlsym result
         # for an omitted export must not be accepted from that dependency.
         stub = Path(tmp) / "incomplete.so"
-        for missing in (_MARKERS[-1], *_SYMBOLS[:2]):
+        # The packaged library may retain the original SONAME after renaming.
+        # Resolve that dependency in the probe directory, never a system OPP.
+        (Path(tmp) / "libcust_opapi.so").symlink_to(provider)
+        for missing in (*_MARKERS, *_SYMBOLS[:2]):
             code = "\n".join(
                 f"void {symbol}(void) {{}}"
                 for symbol in (*_MARKERS, *_SYMBOLS)
@@ -71,6 +76,7 @@ def main() -> None:
                     "-x",
                     "none",
                     "-Wl,--no-as-needed",
+                    "-Wl,-rpath,$ORIGIN",
                     str(provider),
                     "-o",
                     str(stub),

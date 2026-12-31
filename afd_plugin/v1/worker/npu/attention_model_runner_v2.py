@@ -747,8 +747,13 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         try:
             stop_afd_npu_profiler(self.prof)
         finally:
-            if self.ubatch_runner is not None:
-                self.ubatch_runner.abort_pending_run()
+            runner = self.ubatch_runner
+            if runner is not None:
+                shutdown = getattr(runner, "shutdown", None)
+                if shutdown is None:
+                    runner.abort_pending_run()
+                else:
+                    shutdown()
             if drain_first:
                 # Only a successful quiet handshake allows us to retire KV.
                 self.connector.close()

@@ -67,6 +67,17 @@ class CamV2Source:
     wire: tuple[torch.Tensor, torch.Tensor] | None = None
     consumer_stream: torch.npu.Stream | None = None
 
+    def restore_output(self, values: torch.Tensor) -> torch.Tensor:
+        """Keep the native CR tensor on full batches and clear padding otherwise."""
+        if self.logical_rows == self.output_rows:
+            if values.size(0) == self.output_rows:
+                return values
+            # An empty source still submits a one-row transport placeholder.
+            return values[: self.output_rows]
+        output = values.new_zeros((self.output_rows, values.size(1)))
+        output[: self.logical_rows].copy_(values[: self.logical_rows])
+        return output
+
 
 @dataclass(slots=True)
 class CamV2Slice(RegisteredBufferSlice):
@@ -451,9 +462,13 @@ class CamV2A5Session(RegisteredBufferSession):
                 self._da_pending[stage] = pending
             else:
                 if valid_rows:
-                    x_input = x[:valid_rows].contiguous()
-                    topk = self.dispatch_ids(indices[:valid_rows], valid_rows)
-                    topk_weights = weights[:valid_rows].contiguous()
+                    if valid_rows < rows:
+                        x = x[:valid_rows]
+                        indices = indices[:valid_rows]
+                        weights = weights[:valid_rows]
+                    x_input = x.contiguous()
+                    topk = self.dispatch_ids(indices, valid_rows)
+                    topk_weights = weights.contiguous()
                 else:
                     x_input = x.new_zeros((1, self.hidden))
                     topk = indices.new_full((1, self.topk), -1)
@@ -515,7 +530,11 @@ class CamV2A5Session(RegisteredBufferSession):
                     0,
                     0,
                 )
-                output = values[: pending.output_rows]
+                output = (
+                    values
+                    if values.size(0) == pending.output_rows
+                    else values[: pending.output_rows]
+                )
             else:
                 values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
                     pending.indices,
@@ -529,11 +548,7 @@ class CamV2A5Session(RegisteredBufferSession):
                     (1 << t.ffn_size) - 1,
                     pending.generation,
                 )
-                if pending.logical_rows == pending.output_rows:
-                    output = values[: pending.output_rows]
-                else:
-                    output = values.new_zeros((pending.output_rows, self.hidden))
-                    output[: pending.logical_rows].copy_(values[: pending.logical_rows])
+                output = pending.restore_output(values)
         # Same-window successors use the same stream, after CR has retired
         # the device generation. DS scratch and CR inputs were allocated or
         # recorded on that stream and can drop their Python references here.
