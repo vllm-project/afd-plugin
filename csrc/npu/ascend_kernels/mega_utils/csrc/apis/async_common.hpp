@@ -61,13 +61,13 @@ struct Endpoint {
         urma_combine = combine;
     }
 
-    void init_mesh(const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange,
+    void init_mesh(const UrmaChannels::ExchangePorts& exchange, uint32_t round,
                    uint32_t readers, uint32_t writers) {
         DJ_HOST_ASSERT(handle.registration && layers.empty() && writers <= kNumAICores && (!writers || urma_combine));
         DJ_HOST_ASSERT(!readers || (readers == mesh_aivs && (urma_dispatch || readers == kNumAICores)));
         if (readers)
             urma_dispatch = true;
-        handle.registration->init_mesh_channels(links.mesh, kAttention, readers, writers, exchange);
+        handle.registration->init_mesh_round(links.mesh, kAttention, round, readers, writers, exchange);
         mesh_writers = writers;
     }
 

@@ -193,7 +193,9 @@ routing each card needs disjoint two-port P1 and six-port P2 EIDs in the
 layer-1 inventory. Before registering memory, every rank checks its local HCCL graph for
 the required UB_MEM and CTP links. All ranks must accept the configuration
 and link selection. They also verify the resulting mappings before exchanging
-URMA ports. Offline compilation only needs the settings.
+URMA ports. P2, each Mesh pairing round and P1 exchange a zero port on
+local registration failure. All ranks confirm channel setup before entering
+the next round. Offline compilation only needs the settings.
 
 MTE Dispatch uses the original single mapping by default. Setting
 `AFD_DG_DISPATCH_MESH_AIVS` to 0 through 32 requests paired UB_MEM mappings

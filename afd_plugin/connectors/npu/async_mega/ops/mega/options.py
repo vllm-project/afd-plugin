@@ -143,6 +143,39 @@ def setup_phase(
         agree(name, [1], name)
 
 
+@contextmanager
+def channel_setup(
+    plane: str,
+    exchange: Callable[[int, str], list[int]],
+    agree: Callable[[str, list[int], str], None],
+) -> Iterator[Callable[[int], list[int]]]:
+    """Every rank publishes one port or failure, then agrees on completion."""
+    published = False
+
+    def publish(port: int) -> list[int]:
+        nonlocal published
+        published = True
+        ports = exchange(port, plane)
+        # Check the entire round before Mesh selects its two local peers.
+        if 0 in ports:
+            raise RuntimeError(
+                f"URMA {plane} endpoint setup failed on ranks "
+                f"{[i for i, p in enumerate(ports) if not p]}"
+            )
+        return ports
+
+    with setup_phase(f"channels/{plane}", agree):
+        try:
+            yield publish
+            if not published:
+                raise RuntimeError(f"URMA {plane} did not publish a port")
+        finally:
+            # Registration can throw before the native port callback. Match
+            # the peers' Store or HCCL exchange without re-entering it.
+            if not published:
+                exchange(0, plane)
+
+
 def switched_eids(
     routes: OperatorOptions, world: int
 ) -> tuple[list[bytes], list[bytes]]:

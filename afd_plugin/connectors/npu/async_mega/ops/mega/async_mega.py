@@ -21,6 +21,7 @@ from .. import _C
 from .options import (
     AGREEMENT_WORDS,
     OperatorOptions,
+    channel_setup,
     check_agreement,
     setup_phase,
     switched_eids,
@@ -276,27 +277,24 @@ class AsyncMegaBuffer:
 
     def _init_channels(self) -> None:
         routes = self.options
-        switched_read = routes.switched_read
-        if switched_read or routes.combine == "urma":
-            self.endpoint.init_urma(
-                self._exchange_ports,
-                routes.dispatch == "urma",
-                routes.combine == "urma",
-            )
+        if routes.switched_read or routes.combine == "urma":
+            with channel_setup("p2", self._exchange_ports, self._agree) as publish:
+                self.endpoint.init_urma(
+                    publish, routes.dispatch == "urma", routes.combine == "urma"
+                )
         if routes.mesh_readers or routes.combine_mesh:
-            self.endpoint.init_mesh(
-                lambda r, port: self._exchange_ports(port, f"mesh/{r}"),
-                routes.mesh_readers,
-                routes.combine_mesh,
-            )
+            for pair in range(ATTENTION):
+                with channel_setup(
+                    f"mesh/{pair}", self._exchange_ports, self._agree
+                ) as publish:
+                    self.endpoint.init_mesh(
+                        publish, pair, routes.mesh_readers, routes.combine_mesh
+                    )
         if routes.combine_p1 or routes.dispatch_p1:
-            self.endpoint.init_p1(
-                lambda port: self._exchange_ports(port, "p1"),
-                routes.combine_p1,
-                routes.dispatch_p1,
-            )
+            with channel_setup("p1", self._exchange_ports, self._agree) as publish:
+                self.endpoint.init_p1(publish, routes.combine_p1, routes.dispatch_p1)
 
-    def _exchange_ports(self, port: int, plane: str = "p2") -> list[int]:
+    def _exchange_ports(self, port: int, plane: str) -> list[int]:
         # P1, P2 and each Mesh pairing round need distinct keys in this epoch.
         size = self.group.size()
         if self.union_store is not None:

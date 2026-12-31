@@ -160,3 +160,49 @@ def test_local_failure_stops_every_rank_before_next_phase(options, phase):
         options.check_agreement([words for _, words in messages], phase)
     with pytest.raises(ValueError, match=phase):
         options.check_agreement([[0]] * 8, phase)
+
+
+@pytest.mark.parametrize("plane", ["p2", "mesh/2", "p1"])
+def test_registration_failure_rejects_all_pairs(options, plane):
+    ports = [6000, 6001, 0, 6003]
+    messages = []
+    completed = []
+
+    def exchange(port, key):
+        messages.append((key, port))
+        return ports
+
+    def agree(name, words, fields):
+        completed.append((name, words))
+
+    for port in ports:
+        with (
+            pytest.raises(RuntimeError, match="registration|endpoint setup"),
+            options.channel_setup(plane, exchange, agree) as publish,
+        ):
+            if not port:
+                raise RuntimeError("registration failed")
+            publish(port)
+    assert messages == [(plane, port) for port in ports]
+    assert completed == [(f"channels/{plane}", [0])] * len(ports)
+
+
+def test_channel_failure_after_port_exchange_does_not_republish(options):
+    ports = []
+    results = []
+
+    def exchange(port, plane):
+        ports.append(port)
+        return [port, 6001]
+
+    def agree(name, words, fields):
+        results.append(words)
+
+    with (
+        pytest.raises(RuntimeError, match="connect failed"),
+        options.channel_setup("p1", exchange, agree) as publish,
+    ):
+        publish(6000)
+        raise RuntimeError("connect failed")
+    assert ports == [6000]
+    assert results == [[0]]

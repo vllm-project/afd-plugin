@@ -184,37 +184,35 @@ public:
                                                secondary ? memory_tag + "_p1" : memory_tag, exchange_ports, links);
     }
 
-    void init_mesh_channels(const std::vector<CommLink>& mesh, uint32_t attention, uint32_t readers, uint32_t writers,
-                            const std::function<std::vector<uint16_t>(uint32_t, uint16_t)>& exchange) {
-        DJ_HOST_ASSERT(mesh_channels.empty() && attention * 2 == num_ranks && readers + writers > 0);
-        DJ_HOST_ASSERT(mesh.size() == num_ranks);
-        std::vector<uint64_t> routes(attention), writes(attention);
+    // The caller agrees on success across the world between pairing rounds.
+    void init_mesh_round(const std::vector<CommLink>& mesh, uint32_t attention, uint32_t round,
+                         uint32_t readers, uint32_t writers, const UrmaChannels::ExchangePorts& exchange) {
+        DJ_HOST_ASSERT(round == mesh_channels.size() && round < attention);
+        DJ_HOST_ASSERT(attention * 2 == num_ranks && readers + writers > 0 && mesh.size() == num_ranks);
         const uint32_t local = rank_idx < attention ? 0 : 1;
-        // A_i pairs with F_(i+r) in round r. All ranks enter one port
-        // exchange per round, including when using the union TCPStore.
+        // A_i pairs with F_(i+r) in round r.
+        const uint32_t a = local ? (rank_idx - round) % attention : rank_idx;
+        const uint32_t f = attention + (a + round) % attention;
+        const std::vector<CommLink> pair{mesh[local ? a : f]};
+        auto ports = [&](uint16_t port) {
+            const auto all = exchange(port);
+            DJ_HOST_ASSERT(all.size() == num_ranks);
+            return std::vector<uint16_t>{all[a], all[f]};
+        };
+        const auto tag = memory_tag + "_mesh_" + std::to_string(a) + "_" + std::to_string(f);
+        mesh_channels.push_back(std::make_unique<UrmaChannels>(
+            buffer, num_bytes, local, 2, readers + writers, tag, ports, pair));
+        if (!local || mesh_channels.size() != attention)
+            return;
+        std::vector<uint64_t> routes(attention), writes(attention);
         for (uint32_t r = 0; r < attention; ++r) {
-            const uint32_t a = local ? (rank_idx - r) % attention : rank_idx;
-            const uint32_t f = attention + (a + r) % attention;
-            const uint32_t peer = local ? a : f;
-            const std::vector<CommLink> pair{mesh[peer]};
-            auto ports = [&](uint16_t port) {
-                const auto all = exchange(r, port);
-                DJ_HOST_ASSERT(all.size() == num_ranks);
-                return std::vector<uint16_t>{all[a], all[f]};
-            };
-            const auto tag = memory_tag + "_mesh_" + std::to_string(a) + "_" + std::to_string(f);
-            mesh_channels.push_back(std::make_unique<UrmaChannels>(
-                buffer, num_bytes, local, 2, readers + writers, tag, ports, pair));
-            if (local) {
-                // Each two-rank table contains only this A-F pair. Keep separate SQ/CQs
-                // for READ and WRITE, including when both use the same AIV1.
-                routes[a] = reinterpret_cast<uint64_t>(mesh_channels.back()->device_channels);
-                writes[a] = routes[a] + readers * sizeof(uint64_t);
-            }
+            const auto source = (rank_idx - r) % attention;
+            routes[source] = reinterpret_cast<uint64_t>(mesh_channels[r]->device_channels);
+            writes[source] = routes[source] + readers * sizeof(uint64_t);
         }
-        if (local && readers)
+        if (readers)
             upload_routes(routes, dispatch_routes);
-        if (local && writers)
+        if (writers)
             upload_routes(writes, combine_routes);
     }
 
