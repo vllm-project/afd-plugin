@@ -186,7 +186,10 @@ class CamV2A5Session(RegisteredBufferSession):
             self._graph_valid_tokens_packed is None
             or self._graph_valid_tokens_packed.numel() < needed
         ):
+            old_packed = self._graph_valid_tokens_packed
             packed = torch.zeros(needed, dtype=torch.int32, device=device)
+            if old_packed is not None:
+                packed[: old_packed.numel()].copy_(old_packed)
             self._graph_valid_tokens_packed = packed
             self._graph_valid_tokens = [packed[i : i + 1] for i in range(needed)]
             try:
