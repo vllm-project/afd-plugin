@@ -38,6 +38,7 @@ from tests.e2e.models.glm_5_4.test_sync_camp2p_multi_pod import (
 def test_configure_scenario_pins_glm54_two_node_sync_camp2p(scenario, graph):
     args = argparse.Namespace(
         scenario=scenario,
+        device_backend="npu",
         gsm8k_output_path="/tmp/glm54-gsm8k",
         common_vllm_arg=[],
         attention_vllm_arg=[],
