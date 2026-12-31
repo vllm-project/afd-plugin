@@ -327,6 +327,8 @@ def runtime(monkeypatch):
         AscendDSAMetadata=_DSAMetadata,
         AscendDSAMetadataBuilder=object,
     )
+    # V4.1 has its own metadata type. Keep the V4 fixture on the V4 branch.
+    stub("vllm_ascend.attention.dsa_v41", AscendDSAV41Metadata=type("DSAV41", (), {}))
     stub(
         "vllm_ascend.attention.sfa_v1",
         AscendSFAMetadata=type("SFA", (), {}),
