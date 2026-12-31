@@ -24,6 +24,7 @@ validation_paths:
   - "tests/unit/config/**"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
+  - "tests/unit/test_sync_attention_gate_validation.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:

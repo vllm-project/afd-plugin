@@ -87,6 +87,9 @@ def registration(monkeypatch, request):
         "afd_plugin.compat.patches.npu.ascend_config": {
             "apply_afd_ascend_config_patch": lambda: None
         },
+        "afd_plugin.compat.patches.npu.v41_dbo": {
+            "install_config_checks": lambda: None
+        },
     }
     for name in (
         "async_dp_engine",
@@ -133,6 +136,16 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
             "afd_plugin.model_executor.models.npu.deepseek_v4:AFDDeepseekV4ForCausalLM"
             if registration.device == "npu"
             else "afd_plugin.model_executor.models.deepseek_v4:AFDDeepseekV4ForCausalLM"
+        ),
+        "AFDDeepseekV41ForCausalLM": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41:AFDDeepseekV41ForCausalLM"
+        ),
+        "AFDV41DraftExperts": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41_dspark:AFDV41DraftExperts"
+        ),
+        "AFDDeepseekV41DSparkModel": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41_dspark:"
+            "AFDDeepseekV41DSparkModel"
         ),
         "AFDDSparkDraftModel": (
             "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"

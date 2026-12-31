@@ -215,6 +215,25 @@ def test_resolve_role_rank_linearizes_global_dp_and_local_pcp_tp(
     assert role_rank == expected
 
 
+@pytest.mark.parametrize(
+    "role,offsets,tp_size,tp_rank,expected",
+    [
+        ("attention", {"dp_rank_offset": 0}, 1, 0, 1),
+        ("attention", {"dp_rank_offset": 2}, 2, 1, 7),
+        ("ffn", {"ep_rank_offset": 2}, 1, 0, 3),
+        ("ffn", {"ep_rank_offset": 2}, 2, 1, 5),
+    ],
+)
+def test_independent_service_maps_native_worker_to_role_rank(
+    monkeypatch, role, offsets, tp_size, tp_rank, expected
+):
+    _install_parallel_state(monkeypatch, tp_rank=tp_rank)
+    native = _vllm_config(dp_size=2, dp_rank=1, tp_size=tp_size)
+    config = AFDConfig(role=role, num_attention_ranks=8, num_ffn_ranks=8, **offsets)
+    assert resolve_role_rank(native, config) == expected
+    assert native.parallel_config.data_parallel_rank == 1
+
+
 def test_resolve_role_rank_rejects_derived_rank_outside_role_size(monkeypatch):
     _install_parallel_state(monkeypatch, tp_rank=0)
     with pytest.raises(ValueError, match="out of range"):

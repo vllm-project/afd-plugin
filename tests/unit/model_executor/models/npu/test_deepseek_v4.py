@@ -95,6 +95,8 @@ def construct_model(torch):
                 role=role,
                 connector="CAMP2pAFDConnector",
                 compute_gate_on_attention=False,
+                dp_rank_offset=None,
+                ep_rank_offset=None,
             ),
             model_config=SimpleNamespace(hf_config=config, dtype=torch.float16),
             scheduler_config=SimpleNamespace(max_num_batched_tokens=8),

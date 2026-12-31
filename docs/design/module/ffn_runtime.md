@@ -14,10 +14,11 @@ primary_code_paths:
   - "afd_plugin/v1/worker/npu/ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_mega_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/ffn_compute_backend.py"
   - "afd_plugin/v1/worker/npu/ffn_worker.py"
 related_code_paths:
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_layered.py"
-  - "afd_plugin/connectors/npu/async_cam_runtime/afd_async_mxfp.py"
+  - "afd_plugin/model_executor/ffn/npu/afd_async_mxfp.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_mega.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py"
@@ -32,6 +33,7 @@ depends_on:
   - "compatibility_and_patches.md"
 validation_paths:
   - "tests/unit/ffn_faas/test_*.py"
+  - "tests/unit/ffn_faas/platforms/ffn_model/deepseek_v4/npu/test_*.py"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_afd_async_layout.py"
@@ -45,6 +47,7 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
   - "tests/unit/v1/worker/npu/test_async_mega_ffn_model_runner.py"
+  - "tests/unit/v1/worker/npu/test_ffn_compute_backend.py"
   - "tests/unit/v1/worker/npu/test_mega_ffn_worker.py"
   - "tests/unit/connectors/npu/async_mega/test_startup_wiring.py"
   - "tests/unit/connectors/npu/test_async_cam_startup_wiring.py"
@@ -643,8 +646,6 @@ optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
 open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
-
-
 
 ## Optional MegaFFN Service Graph binding
 

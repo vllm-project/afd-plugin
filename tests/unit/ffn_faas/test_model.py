@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
-import torch
 
-from afd_plugin.ffn_faas.platforms.npu.model import CAMRoutedModel
-from tests.unit.fakes.ffn_faas import MetadataModelAdapter
+torch = pytest.importorskip("torch")
+
+from afd_plugin.ffn_faas.platforms.npu.model import CAMRoutedModel  # noqa: E402
+from tests.unit.fakes.ffn_faas import MetadataModelAdapter  # noqa: E402
 
 
 def test_resource_uses_adapter_routed_layers_and_loading_estimate(tmp_path):
