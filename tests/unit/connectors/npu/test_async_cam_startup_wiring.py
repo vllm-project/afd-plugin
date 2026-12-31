@@ -1448,3 +1448,120 @@ def test_runner_shutdown_retains_model_and_communication_on_unsafe_session(
         runner.shutdown()
     assert runner.get_model() is model
     assert connector.is_initialized and connector.comm_args is resource
+
+
+@pytest.mark.parametrize(
+    "capacity,available,expected",
+    [
+        (256, True, "layered"),
+        (4096, True, "layered"),
+        (257, True, "native"),
+        (256, False, "native"),
+    ],
+)
+@pytest.mark.parametrize("chip", ["Ascend910B3", "Ascend910B2", "Ascend910_9391"])
+def test_bf16_backend_selection(
+    ffn_owners, monkeypatch, capacity, available, expected, chip
+):
+    from pathlib import Path
+
+    _, runtime, _ = ffn_owners
+    monkeypatch.setattr(
+        runtime.torch.npu, "get_device_name", lambda: chip, raising=False
+    )
+    if chip != "Ascend910B3":
+        expected = "native"
+    cls = runtime.AsyncNPUFFNModelRunner
+    runner = cls.__new__(cls)
+    owner = SimpleNamespace(w13_weight=SimpleNamespace(shape=(16, 2048, 2816)))
+    runner.model = SimpleNamespace(get_bf16_expert_owners=lambda: [owner] * 26)
+    runner.layer_ids = tuple(range(1, 27))
+    monkeypatch.setattr(runtime, "cam_receive_capacity", lambda: capacity)
+    original = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: available if p.name == "_layered_bf16.so" else original(p),
+    )
+    for name, tag in (
+        ("AsyncCAMBF16Executor", "native"),
+        ("AsyncCAMLayeredBF16Executor", "layered"),
+    ):
+        monkeypatch.setattr(
+            runtime, name, MagicMock(return_value=SimpleNamespace(signature=tag))
+        )
+    assert runner._initialize_ffn_executor() == expected
+
+
+def test_layered_library_contract(monkeypatch):
+    import ctypes
+
+    pytest.importorskip("torch")
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
+        _load_layered_library,
+    )
+
+    library = SimpleNamespace()
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: library)
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        _load_layered_library("missing-symbol")
+    identity = MagicMock(return_value=b"910B2:v1:" + b"a" * 64)
+    library.afd_layered_identity_v1 = identity
+    with pytest.raises(RuntimeError, match="Incompatible"):
+        _load_layered_library("wrong-target")
+    identity.return_value = b"910B3:v1:" + b"a" * 64
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        _load_layered_library("missing-enqueue")
+    library.afd_layered_enqueue_v1 = MagicMock()
+    enqueue, build = _load_layered_library("valid")
+    assert enqueue is library.afd_layered_enqueue_v1
+    assert build == identity.return_value.decode()
+    monkeypatch.setattr(ctypes, "CDLL", MagicMock(side_effect=OSError))
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        _load_layered_library("broken")
+
+
+def test_layered_rejects_nz_before_packing():
+    torch = pytest.importorskip("torch")
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
+        _validate_layered_weights,
+    )
+
+    owners = [
+        SimpleNamespace(
+            w13_weight=torch.empty(16, 2048, 2816, dtype=torch.bfloat16, device="meta"),
+            w2_weight=torch.empty(16, 1408, 2048, dtype=torch.bfloat16, device="meta"),
+        )
+        for _ in range(26)
+    ]
+
+    def fmt(param):
+        return 29 if param is owners[-1].w2_weight else 2
+
+    with pytest.raises(ValueError, match="ND BF16 w2_weight"):
+        _validate_layered_weights(owners, torch.device("meta"), fmt)
+
+
+def test_layered_enqueue_failure(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
+        AsyncCAMLayeredBF16Executor,
+    )
+
+    executor = AsyncCAMLayeredBF16Executor.__new__(AsyncCAMLayeredBF16Executor)
+    executor.device = torch.device("cpu")
+    executor.w13 = executor.w2 = torch.empty(1)
+    executor.enqueue = MagicMock(return_value=-1)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda device: SimpleNamespace(npu_stream=1)),
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="Failed to enqueue"):
+        executor(
+            torch.empty((1, 2048), dtype=torch.bfloat16),
+            None,
+            torch.zeros(16, dtype=torch.int64),
+            torch.zeros(5, dtype=torch.int64),
+        )

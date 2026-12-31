@@ -169,6 +169,7 @@ __aicore__ inline void GMMProcess<ComputeType>::Init(const GMMBaseParams* __rest
         groupListGm.SetGlobalBuffer((__gm__ int64_t*)groupList);
     }
     mListGm = gmmArrayAddrIn;
+    if (gmmArrayAddrIn == nullptr) return;  // static MKN fields
     kListGm = gmmArrayAddrIn + MKN_LIST_LEN;
     nListGm = gmmArrayAddrIn + MKN_LIST_LEN * 2;
 }
@@ -537,7 +538,11 @@ __aicore__ inline void GMMCompute<mmType, sync>::MMCompute(uint32_t groupIdx, MN
     if (singleX == 0) {
         xGm.SetGlobalBuffer(GetTensorAddr<AT>(groupIdx, xTensorPtr));
     } else {
+#ifdef AFD_DIRECT_BF16_IO
+        xGm.SetGlobalBuffer(reinterpret_cast<__gm__ AT*>(xTensorPtr) + mnConfig.xBaseOffset);
+#else
         xGm.SetGlobalBuffer(GetTensorAddr<AT>(0, xTensorPtr) + mnConfig.xBaseOffset);
+#endif
     }
     GlobalTensor<BT> weightGmLocal = SetGlobalBufferW(groupIdx, tailN, mnConfig);
     mm.SetOrgShape(mnConfig.m, mnConfig.n, mnConfig.k);
@@ -556,7 +561,11 @@ __aicore__ inline void GMMCompute<mmType, sync>::MMCompute(uint32_t groupIdx, MN
     if (singleY == 0) {
         yGm.SetGlobalBuffer(GetTensorAddr<CT>(groupIdx, yTensorPtr));
     } else {
+#ifdef AFD_DIRECT_BF16_IO
+        yGm.SetGlobalBuffer(reinterpret_cast<__gm__ CT*>(yTensorPtr) + mnConfig.yBaseOffset);
+#else
         yGm.SetGlobalBuffer(GetTensorAddr<CT>(0, yTensorPtr) + mnConfig.yBaseOffset);
+#endif
     }
     #if defined(GMM_ANTI_QUANT)
         mm.template IterateAll<false>(yGm[outOffset], 0, false, true);

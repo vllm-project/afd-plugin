@@ -22,8 +22,16 @@
 
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
+#ifdef AFD_DIRECT_BF16_IO
+namespace GroupedMatmulDequantSwigluQuant {
+struct GMMSwigluQuantV2TilingFusionData {
+    int N = 2816, K = 2048, groupNum = 16, groupListType = 1, cubeBlockDim = 20, layerNum = 26;
+};
+}
+#else
 #include "grouped_matmul_swiglu_quant_v2_layered_utils.h"
 
+#endif
 namespace GroupedMatmulDequantSwigluQuant {
 using namespace AscendC;
 constexpr int64_t BLOCK_SIZE = 32;
@@ -38,11 +46,17 @@ constexpr uint64_t RESRERVE_MEM_SIZE = 192;
 
 class GroupedMatmulDequantSwigluQuantFusion {
   public:
+#ifdef AFD_DIRECT_BF16_IO
+    using matmulType = GROUPED_MATMUL::MMImplType<AfdGmm::ND,
+        matmul::MatmulType<TPosition::GM, CubeFormat::NZ, bfloat16_t, false>,
+        AfdGmm::ND, AfdGmm::Bias, GROUPED_MATMUL::matmulCFGUnitFlag>;
+#else
     using aType = MatmulType<TPosition::GM, CubeFormat::ND, int8_t>;
     using bType = MatmulType<TPosition::GM, CubeFormat::NZ, int8_t>;
     using cType = MatmulType<TPosition::GM, CubeFormat::ND, int32_t>;
     using biasType = MatmulType<TPosition::GM, CubeFormat::ND, int32_t>;
     using matmulType = MMImplType<aType, bType, cType, biasType, matmulCFGUnitFlag>;
+#endif
     matmulType::MT mm;
 
     __aicore__ inline GroupedMatmulDequantSwigluQuantFusion(TPipe *pipe,
@@ -64,6 +78,17 @@ class GroupedMatmulDequantSwigluQuantFusion {
                                 GM_ADDR weightAssistanceMatrix, GM_ADDR group_list, int64_t curLayer, GM_ADDR y,
                                 GM_ADDR scale, GM_ADDR workspace)
     {
+#ifdef AFD_DIRECT_BF16_IO
+        xGm_.SetGlobalBuffer((__gm__ bfloat16_t *)x);
+        groupListGm_.SetGlobalBuffer((__gm__ int64_t *)group_list);
+        weightGm_.SetGlobalBuffer(GetLayerTensorAddr<bfloat16_t>(curLayer, tilingData_->layerNum, weight));
+        workspaceGm_.SetGlobalBuffer((__gm__ bfloat16_t *)workspace);
+        yGm_.SetGlobalBuffer((__gm__ bfloat16_t *)y);
+        if ASCEND_IS_AIC {
+            mm.SetSubBlockIdx(0);
+            mm.Init(matmulTilingData_, pipe_);
+        }
+#else
         xGm_.SetGlobalBuffer((__gm__ int8_t *)x);
         groupListGm_.SetGlobalBuffer((__gm__ int64_t *)group_list);
         // layered: bind to the current layer of the all-layer tensor list
@@ -74,6 +99,7 @@ class GroupedMatmulDequantSwigluQuantFusion {
         scaleGm_.SetGlobalBuffer((__gm__ float *)scale);
         yGm_.SetGlobalBuffer((__gm__ int8_t *)y);
 
+#endif
         nBasicsBlocks = CeilDiv(tilingData_->N, matmulTilingData_->baseN);
         totalBasicBlocks = 0;
         for (int groupId = 0; groupId < tilingData_->groupNum; groupId++) {
@@ -87,6 +113,9 @@ class GroupedMatmulDequantSwigluQuantFusion {
 
         totalSyncTimes = CeilDiv(totalBasicBlocks, tilingData_->cubeBlockDim);
         if ASCEND_IS_AIV {
+#ifdef AFD_DIRECT_BF16_IO
+            activation_.Init(*pipe_);
+#else
             pipe_->InitBuffer(xActQueue_, 1,
                               (tilingData_->ubFactorDimx * (tilingData_->N / SPILI_NUM) * SWI_FACTOR +
                                tilingData_->ubFactorDimx * BLOCK_ELEM) *
@@ -99,6 +128,7 @@ class GroupedMatmulDequantSwigluQuantFusion {
                                   tilingData_->ubFactorDimx * sizeof(float) + RESRERVE_MEM_SIZE);
             pipe_->InitBuffer(tmpBuf1_,
                               tilingData_->ubFactorDimx * (tilingData_->N / SPILI_NUM) * SWI_FACTOR * sizeof(float));
+#endif
         }
     }
 
@@ -222,6 +252,23 @@ class GroupedMatmulDequantSwigluQuantFusion {
         }
     }
 
+#ifdef AFD_DIRECT_BF16_IO
+    // Each BF16 workspace tile holds 128 gate columns followed by 128 up columns.
+    __aicore__ inline void ProcessVectorBlock(uint32_t sync, bool &, uint32_t &)
+    {
+        uint32_t block = sync * tilingData_->cubeBlockDim + GetBlockIdx() / 2;
+        CrossCoreWaitFlag(0x8);
+        if (block >= totalBasicBlocks) return;
+        uint32_t group = 0, row = 0, preceding = 0;
+        FindCurrentGroup(block, group, row, preceding);
+        int start = (block - preceding) / nBasicsBlocks * matmulTilingData_->baseM;
+        int rows = groupListGm_.GetValue(group) - start;
+        if (rows > matmulTilingData_->baseM) rows = matmulTilingData_->baseM;
+        activation_.VectorCompute(workspaceGm_, yGm_, row + start, rows,
+                                  (block - preceding) % nBasicsBlocks * 128);
+    }
+
+#else
     __aicore__ inline void CalculateEndGroupInfo(int endBasicBlockId, int endGroupId, int &endGroupMOffset,
                                                  int &basicBlockCountBeforeEndGroup)
     {
@@ -280,6 +327,7 @@ class GroupedMatmulDequantSwigluQuantFusion {
         ProcessGroupRange(startGroupId, endGroupId, endGroupMOffset, globalMOffset, isSyncAll);
     }
 
+#endif
     __aicore__ inline void VectorProcess()
     {
         if ASCEND_IS_AIV {
@@ -320,6 +368,7 @@ class GroupedMatmulDequantSwigluQuantFusion {
         VectorProcess();
     }
 
+#ifndef AFD_DIRECT_BF16_IO
     __aicore__ inline int GetGroupId(int basicBlockId)
     {
         int processedBasicBlock = 0;
@@ -578,10 +627,15 @@ class GroupedMatmulDequantSwigluQuantFusion {
         inScaleQueue_.FreeTensor(inScaleLocal);
     }
 
+#endif
   private:
     TPipe *pipe_ = nullptr;
     const GMMSwigluQuantV2TilingFusionData *__restrict tilingData_;
     const TCubeTiling *__restrict matmulTilingData_;
+#ifdef AFD_DIRECT_BF16_IO
+    VectorPart activation_;
+    GlobalTensor<bfloat16_t> xGm_, weightGm_, yGm_, workspaceGm_;
+#else
     GlobalTensor<int8_t> xGm_;
     GlobalTensor<int8_t> weightGm_;
     GlobalTensor<int8_t> yGm_;
@@ -589,6 +643,7 @@ class GroupedMatmulDequantSwigluQuantFusion {
     GlobalTensor<float> weightScaleGm_;
     GlobalTensor<float> activateScaleGm_;
     GlobalTensor<float> scaleGm_;
+#endif
     GlobalTensor<int64_t> groupListGm_;
     int nBasicsBlocks = 0;
     int totalBasicBlocks = 0;

@@ -25,6 +25,7 @@ from afd_plugin.connectors.npu.async_cam import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
     AsyncCAMBF16Executor,
+    AsyncCAMLayeredBF16Executor,
     AsyncCAMLayeredExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
@@ -81,7 +82,10 @@ class AsyncNPUFFNModelRunner:
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
         self._layered_executor: (
-            AsyncCAMLayeredExecutor | AsyncCAMBF16Executor | None
+            AsyncCAMLayeredExecutor
+            | AsyncCAMBF16Executor
+            | AsyncCAMLayeredBF16Executor
+            | None
         ) = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
@@ -350,8 +354,21 @@ class AsyncNPUFFNModelRunner:
         get_bf16_owners = getattr(self.model, "get_bf16_expert_owners", None)
         if get_bf16_owners is not None:
             owners = get_bf16_owners()
-            executor = AsyncCAMBF16Executor(
-                self.layer_ids, owners, cam_receive_capacity()
+            from pathlib import Path
+
+            capacity = cam_receive_capacity()
+            library = Path(__file__).resolve().parents[3] / "_layered_bf16.so"
+            use_layered = (
+                (1 <= capacity <= 256 or capacity == 4096)
+                and len(owners) == 26
+                and owners[0].w13_weight.shape[0] == 16
+                and library.is_file()
+                and torch.npu.get_device_name() == "Ascend910B3"
+            )
+            executor: AsyncCAMLayeredBF16Executor | AsyncCAMBF16Executor = (
+                AsyncCAMLayeredBF16Executor(self.layer_ids, owners, capacity)
+                if use_layered
+                else AsyncCAMBF16Executor(self.layer_ids, owners, capacity)
             )
             self._layered_executor = executor
             logger.info("Async CAM BF16 layered GMM: %s", executor.signature)

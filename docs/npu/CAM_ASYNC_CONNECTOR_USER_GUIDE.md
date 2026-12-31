@@ -436,3 +436,18 @@ If a combine is pending or device synchronization fails, Attention retains
 its communication resources and reports the error through the shared Store
 without announcing quiet. If the Store itself is down, the original error
 remains visible locally and peer notification cannot be guaranteed.
+
+### Experimental 910B3 BF16 Layered GMM
+
+Build the device kernels from the plugin root with
+`bash csrc/npu/layered_bf16/build.sh` after the CAM build. Set
+`ASCEND_HOME_PATH`, `PYTHONHOME` and `SP` (Python site-packages) for the
+matching CANN and torch-npu installation. This implementation uses device
+layer indices, fused gate/up and SwiGLU, and a separate down projection.
+The current shape is 26 routed layers, 16 local experts, 2048 hidden
+dimensions, 1408 intermediate dimensions and 1–256 or 4096 receive rows.
+Without the optional library or outside these capacities the BF16 runner
+keeps native BF16 grouped matmul. Automatic selection requires Ascend910B3.
+Use ND BF16 weights on all layers. Disable NZ conversion for these weights.
+An installed library must export the v1 ABI and every FFN rank must load the
+same build. Incompatible binaries and non-ND weights fail during startup.
