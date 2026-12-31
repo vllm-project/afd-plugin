@@ -26,6 +26,7 @@ validation_paths:
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
   - "tests/unit/test_sync_attention_gate_validation.py"
+  - "tests/unit/v1/fault_tolerance/**"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:
@@ -69,6 +70,8 @@ runtime extension surfaces stable.
 | --- | --- | --- |
 | Package import and registration | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py), [`pyproject.toml`](../../../pyproject.toml) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
+| Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
+| Worker cancellation and Attention output ordering | [Worker control channel](../../../afd_plugin/v1/fault_tolerance/worker_control_channel.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_worker_control_channel.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
 | Lazy runtime exports | [`afd_plugin/v1/worker/__init__.py`](../../../afd_plugin/v1/worker/__init__.py), [`afd_plugin/v1/worker/npu/__init__.py`](../../../afd_plugin/v1/worker/npu/__init__.py) | [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
@@ -87,6 +90,24 @@ worker, and model modules are loaded lazily through `__getattr__`, connector
 factory loaders, or `register_afd()`. This separation supports package and
 configuration inspection on development hosts without vLLM or a device
 backend.
+
+## Engine recovery control
+
+One `AFDTopologyManager` per API event loop serializes local changes and
+retains targets, results and Store addresses for the frontend lifetime.
+It separates admission from change status: deferred cancellation keeps the
+old service open until candidate consensus. Only unanimous pre-group plan
+rejection preserves the prior admission state and permits a fresh attempt.
+An already fenced retry reuses the completed fence without advancing the
+generation. Ambiguous failures and expiry close admission, even if a pending
+RPC cannot be cancelled.
+
+All phases share one monotonic deadline.
+Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
+before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
+plan exchange precedes reading the minimum across local DP and TP Workers.
+After engine startup the frontend consumes the same records before probing.
+Missing, duplicate or invalid records reject startup. No remote clock is read.
 
 ## Registration lifecycle
 
