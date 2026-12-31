@@ -336,15 +336,18 @@ metadata is present.
 
 The Attention worker drains AsyncMega before native shared Engram teardown.
 This keeps host memory unregistration outside the FFN peer deadline.
-The Attention rank rejects a close with an outstanding receive. Once the
-device is idle it publishes `drained/<world_rank>`. FFN keeps its daemon
-active until every Attention rank has published. A failed wait is final,
-including on a repeated stop request.
+Attention serializes close with Send and rejects an outstanding receive.
+The closing stream waits for the last Recv event of each used slot and
+publishes the device close signal once. Only after that stream completes
+does Attention publish `drained/<world_rank>` in the Store.
 
-The FFN daemon stops preposting after producer drain. Pending claims return
-on idle. Worker join, device drain and peer acknowledgement precede the
-collective `finish()`. Attention publishes close, and all ranks synchronize
-before releasing the registered window. A timeout retains resources.
+FFN keeps its daemon active until every Attention rank has published.
+A failed producer wait is final, including on a repeated stop request.
+Once all device close flags are visible, queued claims without work can
+return immediately. Worker join, device drain and peer acknowledgement
+precede the collective `finish()`. Standalone operators still signal close
+from `finish()`. All ranks synchronize before releasing the registered
+window. A timeout retains resources.
 See the [Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#architecture-and-protocol).
 
 ### Ascend 910C Async CAM sessions

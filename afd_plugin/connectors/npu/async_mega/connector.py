@@ -167,13 +167,11 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         self.num_ubatches = 1
         self.ubatch_tickets: list[Ticket | None] = []
         self._recv_locks: list[threading.Lock] = []
-        self._send_lock = threading.Lock()
         self.layer_ids: list[int] = []
         self.layered_weights: list[LayerWeights] = []
         self.layer_slots: dict[int, int] = {}
-        # The FFN loop and shutdown run on different threads. A step must finish
-        # before close destroys the windows it submits into, and no step may
-        # submit once close started.
+        # Each rank submits either Attention sends or FFN claims. Serialize
+        # those submissions with close while keeping Recv independent.
         self._step_lock = threading.Lock()
         self._closed = False
         self._shutdown_store: dist.Store | None = None
@@ -313,9 +311,11 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         stage = context.metadata.stage_idx
         if not 0 <= stage < self.num_ubatches:
             raise RuntimeError("Unexpected Mega Attention ubatch")
-        lane = self.lane
-        assert lane is not None
-        with self._send_lock:
+        with self._step_lock:
+            if self._closed:
+                raise RuntimeError("Cannot send on a closed Mega connector")
+            lane = self.lane
+            assert lane is not None
             if self.ubatch_tickets[stage] is not None:
                 raise RuntimeError(
                     "Mega eager supports one outstanding ticket per ubatch"
@@ -402,7 +402,8 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             raise RuntimeError(
                 "Mega Attention did not drain; retain resources"
             ) from exc
-        # Claims return on idle. Stop preposting only after all producers drained.
+        # All producers have now signalled the device. Queued claims can
+        # retire immediately, including those posted before the daemon stops.
 
     def close(self) -> None:
         # Wait for an in-flight step and block later ones: this connector is
@@ -416,6 +417,10 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             if self.lane is not None:
                 if any(ticket is not None for ticket in self.ubatch_tickets):
                     raise RuntimeError("Mega receive is pending; retain resources")
+                if self.world_rank < self.attn_size:
+                    # Order the close signal after both Recvs. The stream
+                    # marker below fences it before publishing drained/<rank>.
+                    self.lane.buffer.signal_attention_close()
                 self._wait_device_idle()
                 self._wait_peer_drain()
                 self.lane.buffer.finish()

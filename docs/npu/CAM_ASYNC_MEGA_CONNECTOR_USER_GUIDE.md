@@ -91,8 +91,9 @@ Explicit KV sizes bypass the extra cap.
 - Each F owner preposts up to eight claims on one stream. The device selects
   ready slots of the same layer. CP1 supports a merge limit of 1 through 8.
   Recv combines the routed result and shared projection once.
-- Stop after all Attention ranks drain. Idle claims retire without a host
-  readback per call. A failed drain retains the window. See the
+- Each Attention rank signals closure on device after its last Recv on both
+  slots, before acknowledging the drain on the host. Idle FFN claims exit
+  once all producers have closed. A failed drain retains the window. See the
   [shutdown contract](../design/module/connector_contracts.md#ascend-950-async-mega-shutdown).
 
 ## Host regression checks

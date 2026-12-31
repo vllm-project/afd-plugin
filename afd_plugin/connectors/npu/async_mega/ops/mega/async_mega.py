@@ -257,6 +257,7 @@ class AsyncMegaBuffer:
         self.serial = 0
         self.consumer: int | None = None
         self.closed = False
+        self._close_posted = False
         torch.npu.synchronize()
         self._barrier("registered")
 
@@ -341,6 +342,8 @@ class AsyncMegaBuffer:
 
     def attention_slot(self, index: int) -> Slot:
         self.check_active()
+        if self._close_posted:
+            raise RuntimeError("Attention has already signalled close")
         if not 0 <= index < len(self.slots):
             raise ValueError("Expected attention rank and slot 0 or 1")
         return self.slots[index]
@@ -359,20 +362,31 @@ class AsyncMegaBuffer:
         state.producer = stream.npu_stream
         return Inputs(*(tensor[:rows] for tensor in state.inputs))
 
-    def finish(self) -> None:
-        """A signals close only after its last Recv. F finishes already posted work."""
+    def signal_attention_close(self) -> None:
+        """Wake queued FFN claims after both slots' last Recvs. Keep the window."""
         self.check_active()
+        if self.rank >= ATTENTION:
+            raise RuntimeError("Only Attention can signal close")
+        if self._close_posted:
+            return
         if any(s.rows is not None for s in self.slots):
             raise RuntimeError("Drain all outstanding tickets before shutdown")
-        # A failed drain is terminal. Only a successful device sync and peer
-        # barrier permit reuse of the registered segment and its URMA channels.
-        self.closed = True
+        stream = torch.npu.current_stream()
+        for slot in self.slots:
+            if slot.last is not None:
+                stream.wait_event(slot.last)
+        self.endpoint.send(0, 0)
+        self._close_posted = True
+
+    def finish(self) -> None:
+        """Release resources collectively, also supporting standalone operators."""
         if self.rank < ATTENTION:
-            stream = torch.npu.current_stream()
-            for s in self.slots:
-                if s.last is not None:
-                    stream.wait_event(s.last)
-            self.endpoint.send(0, 0)
+            self.signal_attention_close()
+        else:
+            self.check_active()
+        # Only a successful device sync and peer barrier permit reuse of
+        # the registered segment and its URMA channels.
+        self.closed = True
         torch.npu.synchronize()
         self._barrier("finished")
         self.endpoint.release_after_drain()

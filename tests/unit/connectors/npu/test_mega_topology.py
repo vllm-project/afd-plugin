@@ -179,7 +179,8 @@ def test_two_sends_can_precede_either_receive(connector_class):
     rank.num_ubatches = 2
     rank.ubatch_tickets = [None, None]
     rank._recv_locks = [threading.Lock(), threading.Lock()]
-    rank._send_lock = threading.Lock()
+    rank._step_lock = threading.Lock()
+    rank._closed = False
     rank.ops = SimpleNamespace(async_attn_recv=lambda buf, ticket: ticket)
     rank.lane = SimpleNamespace(buffer=0)
     for stage in (0, 1):
@@ -278,12 +279,30 @@ def closing_connector(connector_class):
             stream=SimpleNamespace(
                 record_event=lambda: SimpleNamespace(query=lambda: device_done)
             ),
-            buffer=SimpleNamespace(finish=lambda: released.append("window")),
+            buffer=SimpleNamespace(
+                signal_attention_close=lambda: None,
+                finish=lambda: released.append("window"),
+            ),
             group=SimpleNamespace(destroy=lambda: released.append("group")),
         )
         return connector, released
 
     return make
+
+
+def test_attention_close_reaches_device_before_host_ack(closing_connector):
+    store = _ShutdownStore(peers=(1,))
+    connector, released = closing_connector(store)
+    events = []
+
+    def signal_close():
+        assert "drained/0" not in store.messages
+        events.append("closed")
+
+    connector.lane.buffer.signal_attention_close = signal_close
+    connector.close()
+    assert events == ["closed"]
+    assert released == ["window", "group"]
 
 
 @pytest.mark.parametrize("disconnected", [False, True])

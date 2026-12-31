@@ -30,6 +30,7 @@ def _host_connector():
     # build the connector without process groups or device buffers.
     connector = object.__new__(connector_module.CAMAsyncMegaAFDConnector)
     connector.lane = connector_module.MegaLane(group=object(), buffer=SimpleNamespace())
+    connector.lane.buffer.signal_attention_close = lambda: None
     connector.ubatch_tickets = []
     connector.layer_ids = [0]
     connector.layer_slots = {0: 0}
@@ -141,14 +142,19 @@ def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
 
 def test_pending_receive_prevents_publication_of_drain(host_close):
     connector = _host_connector()
+    connector.num_ubatches = 2
     connector.ubatch_tickets = [None, object()]
     store = connector._shutdown_store
+    connector.lane.buffer.signal_attention_close = lambda: pytest.fail("early close")
 
     with pytest.raises(RuntimeError, match="receive is pending"):
         connector.close()
 
     assert not store.check(["drained/0"])
     assert connector.is_initialized
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    with pytest.raises(RuntimeError, match="closed"):
+        connector.send_attn_output(None, context)
 
 
 def test_no_step_submits_after_close(host_close):
@@ -243,7 +249,6 @@ def test_owning_ubatch_receives_after_both_sends(monkeypatch):
     connector.num_ubatches = 2
     connector.ubatch_tickets = [None, None]
     connector._recv_locks = [threading.Lock(), threading.Lock()]
-    connector._send_lock = threading.Lock()
     events = []
 
     def send(hidden, ids, weights, buffer, slot, layer):
