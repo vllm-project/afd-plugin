@@ -91,6 +91,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
     "target_module, owner, symbol, adapter_module, scope_name",
     [
         pytest.param(
+            "vllm.v1.engine.async_llm",
+            "AsyncLLM",
+            "check_admission",
+            "async_llm",
+            None,
+            id="failed-attention-admission",
+        ),
+        pytest.param(
             ENGINE_CORE, "EngineCore", "__init__", "engine_core", None, id="engine-init"
         ),
         pytest.param(

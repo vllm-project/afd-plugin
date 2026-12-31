@@ -8,6 +8,7 @@ import pytest
 
 pytest.importorskip("vllm_ascend")
 
+from vllm import envs, plugins  # noqa: E402
 from vllm.v1.engine.core import EngineCoreProc  # noqa: E402
 from vllm_ascend.patch.platform import patch_engine_core  # noqa: E402
 
@@ -63,8 +64,14 @@ def test_early_ascend_config_binding_skips_non_afd(monkeypatch):
     assert EngineCoreProc.run_engine_core is original.__func__
 
 
-def test_child_installs_afd_factory_before_ascend_config_init(monkeypatch):
+@pytest.mark.parametrize("recovery", [False, True])
+def test_child_installs_afd_factory_before_ascend_config_init(monkeypatch, recovery):
     calls = []
+    enabled = ["ascend", "afd"] + (["afd_recovery"] if recovery else [])
+    monkeypatch.setattr(envs, "VLLM_PLUGINS", enabled)
+    monkeypatch.setattr(
+        plugins, "load_general_plugins", lambda: calls.append("plugins")
+    )
     monkeypatch.setattr(
         afd_ascend_config,
         "apply_afd_ascend_config_patch",
@@ -73,7 +80,11 @@ def test_child_installs_afd_factory_before_ascend_config_init(monkeypatch):
 
     def native_entry(*args, dp_rank, local_dp_rank, **kwargs):
         calls.append("ascend_entry")
-        assert calls == ["afd_factory", "ascend_entry"]
+        assert calls == [
+            "afd_factory",
+            *(["plugins"] if recovery else []),
+            "ascend_entry",
+        ]
         return (args, dp_rank, local_dp_rank, kwargs)
 
     monkeypatch.setattr(patch_engine_core, "_run_engine_core_patch_func", native_entry)
