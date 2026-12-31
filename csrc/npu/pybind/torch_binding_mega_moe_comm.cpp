@@ -176,7 +176,8 @@ at::Tensor combine_recv(
 
 at::Tensor pull_init(const at::Tensor &anchor, at::IntArrayRef config,
                      at::IntArrayRef layer_ids, int64_t epoch, c10::string_view group_name) {
-  TORCH_CHECK(config.size() == 8, "pull config must be [Ncap,H,K,F,A,E,rank,TP]");
+  TORCH_CHECK(config.size() == 8 || config.size() == 9,
+              "pull config must be [Ncap,H,K,F,A,E,rank,TP,optional inbox stride]");
   const auto c = config.data();
   Cam::Pull::Layout layout{};
   TORCH_CHECK(Cam::Pull::MakeLayout({uint64_t(c[0]), uint64_t(c[1]), uint64_t(c[2]),
@@ -184,6 +185,10 @@ at::Tensor pull_init(const at::Tensor &anchor, at::IntArrayRef config,
       "invalid pull layout or uint16 Combine bound");
   TORCH_CHECK(c[6] >= 0 && c[6] < c[3] + c[4] && epoch > 0,
               "pull rank/epoch is invalid");
+  const int64_t stride = config.size() == 9 ? c[8] : 0;
+  TORCH_CHECK(config.size() == 8 || ((c[7] == 1 || c[7] == 2) &&
+              stride == int64_t(Cam::Pull::InboxStride(layout))),
+              "invalid Mega recovery inbox stride or TP");
   TORCH_CHECK(anchor.scalar_type() == at::kBFloat16, "pull requires BF16");
   int64_t map_size = 0;
   for (auto layer : layer_ids) {
@@ -210,7 +215,7 @@ at::Tensor pull_init(const at::Tensor &anchor, at::IntArrayRef config,
   auto ids = at::empty({1}, anchor.options().dtype(at::kInt));
   auto probs = at::empty({1}, anchor.options().dtype(at::kFloat));
   run_comm<true>(anchor, ids, probs, state,
-      {0,c[0]*c[7],c[1],c[2],c[3],c[4],c[5],c[6],c[7],0,0}, group_name);
+      {0,c[0]*c[7],c[1],c[2],c[3],c[4],c[5],c[6],c[7],stride,0}, group_name);
   return state;
 }
 

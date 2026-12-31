@@ -9,6 +9,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
+from uuid import UUID
 
 from afd_plugin.config_utils import cam_version
 from afd_plugin.config_utils import coerce_extra_bool as _coerce_bool
@@ -83,6 +84,28 @@ class AFDConfig:
         default_factory=dict, repr=False, hash=False
     )
 
+    # Service-local numbering is opt-in, including at offset zero.
+    dp_rank_offset: int | None = None
+    ep_rank_offset: int | None = None
+
+    # Frontend control metadata. Neither value changes the captured model graph.
+    change_id: str | None = None
+    control_timeout_s: int = 30
+
+    def __post_init__(self) -> None:
+        # Both direct construction and mapping input use one canonical wire ID.
+        if self.change_id is not None:
+            if not isinstance(self.change_id, str):
+                raise ValueError("change_id must be a UUID string")
+            try:
+                object.__setattr__(self, "change_id", str(UUID(self.change_id)))
+            except ValueError as exc:
+                raise ValueError("change_id must be a UUID string") from exc
+
+    @property
+    def role_rank_offset(self) -> int | None:
+        return self.dp_rank_offset if self.is_attention_server else self.ep_rank_offset
+
     @property
     def afd_connector(self) -> str:
         return self.connector
@@ -120,6 +143,8 @@ class AFDConfig:
             self.num_ffn_ranks,
             self.compute_gate_on_attention,
         ]
+        if self.role_rank_offset is not None:
+            factors.append(self.role_rank_offset)
         extra = (
             json.dumps(self.connector_extra_config, sort_keys=True)
             if self.connector_extra_config
@@ -175,11 +200,13 @@ def _normalize_mapping(
                 field_name=field_name,
             )
 
-    if "afd_process_group_timeout_s" in normalized:
-        normalized["afd_process_group_timeout_s"] = _coerce_positive_int(
-            normalized["afd_process_group_timeout_s"],
-            field_name="afd_process_group_timeout_s",
-        )
+    for key in ("dp_rank_offset", "ep_rank_offset"):
+        if key in normalized and normalized[key] is None:
+            raise ValueError(f"{key} must be a nonnegative integer")
+
+    for key in ("afd_process_group_timeout_s", "control_timeout_s"):
+        if key in normalized:
+            normalized[key] = _coerce_positive_int(normalized[key], field_name=key)
 
     if "compute_gate_on_attention" in normalized:
         normalized["compute_gate_on_attention"] = _coerce_bool(
@@ -221,9 +248,8 @@ def _additional_config_from_source(source: Any) -> Mapping[str, Any] | None:
     if source is None:
         return None
     if isinstance(source, Mapping):
-        additional_config = source
-    else:
-        additional_config = getattr(source, "additional_config", None)
+        return source
+    additional_config = getattr(source, "additional_config", None)
     if additional_config is None:
         return None
     if not isinstance(additional_config, Mapping):
@@ -430,6 +456,26 @@ def validate_afd_config(
         from afd_plugin.distributed import validate_p2p_topology
 
         validate_p2p_topology(config)
+    if config.dp_rank_offset is not None or config.ep_rank_offset is not None:
+        if config.connector != AFD_ASYNC_CONNECTOR:
+            raise ValueError("AFD rank offsets require CAMAsyncAFDConnector")
+        if (
+            config.connector_extra_config.get("cam_v2_pd_role") is not None
+            or config.ffn_compute_backend != "native"
+        ):
+            raise ValueError("AFD rank offsets require compact native Async CAM")
+        other_offset = (
+            config.ep_rank_offset
+            if config.is_attention_server
+            else config.dp_rank_offset
+        )
+        if other_offset is not None:
+            raise ValueError(
+                "only dp_rank_offset on Attention or ep_rank_offset on FFN is valid"
+            )
+        offset = config.role_rank_offset
+        if type(offset) is not int or offset < 0:
+            raise ValueError("AFD rank offset must be a nonnegative integer")
     if not config.host:
         raise ValueError("AFD host must be non-empty")
     if not 0 < config.port < 65536:
@@ -442,6 +488,20 @@ def validate_afd_config(
         raise ValueError(
             f"num_ffn_ranks must be positive, got {config.num_ffn_ranks}",
         )
+    if type(config.control_timeout_s) is not int or config.control_timeout_s <= 0:
+        raise ValueError("control_timeout_s must be a positive integer")
+    if config.change_id is not None:
+        validate_recovery_config(config)
+
+
+def validate_recovery_config(config: AFDConfig) -> None:
+    """Require an independently numbered Async CAM service for control operations."""
+    if (
+        config.connector != AFD_ASYNC_CONNECTOR
+        or not config.async_dp
+        or config.role_rank_offset is None
+    ):
+        raise ValueError("AFD recovery requires Async CAM with a rank offset")
 
 
 __all__ = [

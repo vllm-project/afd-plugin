@@ -1,6 +1,37 @@
+---
+title: MRV2 Async CAM FFN eager/FULL runtime
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+primary_code_paths: []
+related_code_paths:
+  - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/ffn_compute_backend.py"
+  - "afd_plugin/v1/worker/npu/ffn_worker.py"
+  - "afd_plugin/connectors/npu/async_cam.py"
+  - "afd_plugin/connectors/npu/async_cam_runtime/**"
+depends_on:
+  - "../module/ffn_runtime.md"
+  - "../module/connector_contracts.md"
+  - "../module/execution_platforms.md"
+validation_paths:
+  - "tests/unit/v1/worker/test_async_ffn_graph.py"
+  - "tests/unit/v1/worker/test_async_ffn_runtime.py"
+  - "tests/unit/v1/worker/npu/test_ffn_compute_backend.py"
+  - "tests/npu/async_cam_runtime.py"
+  - "tests/e2e/models/deepseek_v4_flash/ffn_graph.py"
+upstream_refs:
+  - "vLLM 62d4bc3c and vLLM-Ascend 7dcdb690"
+verified_platform_refs:
+  - "Ascend A3/910C: deployment-specific evidence in docs/support.md"
+last_reviewed: 2026-12-29
+---
+
 # MRV2 Async CAM FFN eager/FULL runtime
 
-FULL captures one routed-expert transaction: dispatch receive (DR),
+On A3, FULL captures one routed-expert transaction: dispatch receive (DR),
 W4A8/W8A8 FFN, and combine send (CS). Attention uses MRV2 eager or native target decode graphs.
 
 `AsyncNPUFFNModelRunner` owns Async CAM model loading, eager/FULL transactions
@@ -16,7 +47,7 @@ experts. The return is written to the owner's `combine_x` at the original
 physical offsets. An empty slice still completes ComputeReady and CombineSend.
 [Eight-NPU case](../../../tests/e2e/README.md#dsv4-flash-async-cam-on-ascend-950-local-8-npus).
 
-The target is the [pinned Ascend A3 stack](../../installation.md#ascend-npu-installation)
+The compact Push and Pull paths target the [pinned Ascend A3 stack](../../installation.md#ascend-npu-installation)
 with vLLM 0.34, using
 homogeneous DeepSeek-V4 W4A8 or W8A8 layers, dynamicQuant=1, static expert placement,
 F TP=1 and Attention-side gating. Both roles select

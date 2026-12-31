@@ -132,12 +132,19 @@ setting or separate pull DispatchRecv/CombineSend operator. MegaMoE requires
 Per-group weights are not supported by MegaMoE.
 
 The A3 `AfdMegaMoePullNative` kernel directly includes the installed CANN MC2
-W4A8 `BlockMmad`. The build supports the CANN 9.1 MegaMoE header layout and
-the CANN 9.2 layout with Catlass under `ascendc/common/catlass/include`. Set
+W4A8 `BlockMmad`. The build recognizes the CANN 9.1 MegaMoE header layout and
+the 9.2/9.3 layout with Catlass under `ascendc/common/catlass/include`. Set
 `ASCEND_CANN_PACKAGE_PATH` or `ASCEND_HOME_PATH` to the CANN installation.
 When this operator is selected, configuration fails if its MC2 headers are
 missing; builds that exclude it do not need this dependency. The dependency
 tree is not copied into this repository.
+
+The [activation adapter](ascend_kernels/afd_mega_moe_pull_native/op_kernel/afd_mega_moe_patch_activation.py)
+generates a local header without modifying the SDK. In addition to the
+single-path layouts, it recognizes the two row multipliers, one batched
+multiplier and two tile conversions observed on CANN 9.3.0.P257. Partial or
+mixed layouts fail configuration. Header adaptation alone does not establish
+native compilation or device accuracy.
 
 One native launch selects a layer and drains one source transaction. Receive
 capacity follows ordinary CAM: `int(262144 * BATCH_SIZE_FACTOR)`, default 262144

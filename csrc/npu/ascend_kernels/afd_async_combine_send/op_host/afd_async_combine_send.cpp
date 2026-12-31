@@ -22,6 +22,8 @@ constexpr static int ONE_DIM = 1;
 constexpr static int TWO_DIMS = 2;
 
 constexpr static int INPUT_X_INDEX = 0;
+constexpr static int INPUT_COMM_ARGS_INDEX = 1;
+constexpr static int PUSH_CANCEL_FP16_ELEMENTS = sizeof(uint32_t) / sizeof(uint16_t);
 constexpr static int INPUT_BATCH_INFO_INDEX = 2;
 
 constexpr static int ATTR_ENUM_MAGIC = 0;
@@ -149,6 +151,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     SetHcommCfg(tilingData, groupName);
 
     tilingData->moeDistributeCombineInfo.magic = magic;
+    const auto *args = context->GetInputShape(INPUT_COMM_ARGS_INDEX);
+    tilingData->moeDistributeCombineInfo.cancelEnabled = args != nullptr &&
+        args->GetOriginShape().GetDimNum() == 1 &&
+        args->GetOriginShape().GetDim(0) == PUSH_CANCEL_FP16_ELEMENTS;
     tilingData->moeDistributeCombineInfo.maxSeqLen = maxSeqLen;
     tilingData->moeDistributeCombineInfo.hiddenSize = hiddenSize;
     tilingData->moeDistributeCombineInfo.topk = topk;
@@ -166,6 +172,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, 0, aivNum);
     context->SetBlockDim(blockDim);
+    if (tilingData->moeDistributeCombineInfo.cancelEnabled) {
+        context->GetWorkspaceSizes(1)[0] = ascendcPlatform.GetLibApiWorkSpaceSize() + UB_ALIGN;
+    }
 
     tilingData->moeDistributeCombineInfo.aivNum = aivNum;
     tilingData->moeDistributeCombineInfo.totalUbSize = ubSize;

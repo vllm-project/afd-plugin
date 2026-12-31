@@ -137,7 +137,21 @@ class AsyncNPUFFNModelRunner:
             decode_query_len,
         )
         set_mc2_mask(self.vllm_config, self.device)
-        loader = get_model_loader(self.vllm_config.load_config)
+        load_config = self.vllm_config.load_config
+        loader = get_model_loader(load_config)
+        if self.afd_config.ep_rank_offset is not None:
+            from vllm.model_executor.model_loader import DefaultModelLoader
+
+            from afd_plugin.model_executor.models.npu.deepseek_v4_cam_shard import (
+                CAMShardModelLoader,
+            )
+
+            if type(loader) is not DefaultModelLoader:
+                raise ValueError("FFN ep_rank_offset requires the default model loader")
+            topology = self.connector.topology
+            loader = CAMShardModelLoader(
+                load_config, topology.role_rank, topology.expert_per_rank
+            )
         with DeviceMemoryProfiler() as profiler:
             self.model = cast(
                 FFNModel,

@@ -220,7 +220,7 @@ __aicore__ inline void Process(GM_ADDR state, GM_ADDR layerMap, GM_ADDR scratch,
                     Compute<Plan>(scratch, w, t, round, w2, s2, layer, true, resource);
                 }
                 if ASCEND_IS_AIV {
-                    PullAndPrepare<Plan>(scratch, w, t, round, resource);
+                    PullAndPrepare<Plan>(scratch, w, t, round, resource, Load(state, Cam::Pull::INBOX_STRIDE));
                     Activate<Plan>(scratch, w, t, round, Plan::kPackedInt4 ? b13 : s13, layer, resource);
                     Combine<Plan>(scratch, w, t, round, Plan::kPackedInt4 ? b2 : s2, layer, resource);
                 }
