@@ -833,7 +833,7 @@ def test_attention_finishes_communication_before_opening(modules, mode):
         ),
         send_attn_output=lambda *a, **k: calls.append("send"),
         recv_ffn_output=lambda *a, **k: calls.append("receive"),
-        wait_graph_device=lambda event: calls.append("device-done"),
+        wait_graph_device=lambda event, deadline: calls.append("device-done"),
     )
     connector._run_attention_startup()
     assert calls == ["send", "receive", "device-done"] + (

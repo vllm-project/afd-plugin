@@ -412,6 +412,23 @@ def test_config_validation_outcome(
     assert args.all2all_backend == "allgather_reducescatter"
 
 
+def test_replacement_requires_explicitly_enabled_recovery_endpoint(monkeypatch):
+    _install_fake_vllm_config(monkeypatch)
+    monkeypatch.setitem(
+        vars(sys.modules["vllm"]), "envs", SimpleNamespace(VLLM_PLUGINS=["afd"])
+    )
+    _load_patch_module()
+    args = _engine_args(active=True, enable_dbo=False)
+    args.additional_config["afd"].update(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        dp_rank_offset=0,
+        change_id="4ff3de0f-c22f-495e-9470-432cf18bf696",
+    )
+    with pytest.raises(ValueError, match="afd_recovery"):
+        args.create_engine_config()
+
+
 def test_explicit_zero_offset_rejects_shifted_native_dp_start(monkeypatch):
     _install_fake_vllm_config(monkeypatch)
     _load_patch_module()
