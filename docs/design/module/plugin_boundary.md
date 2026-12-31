@@ -13,6 +13,7 @@ primary_code_paths:
   - "afd_plugin/validation.py"
   - "afd_plugin/py.typed"
   - "afd_plugin/v1/__init__.py"
+  - "afd_plugin/v1/fault_tolerance/**/*.py"
   - "afd_plugin/v1/worker/__init__.py"
   - "afd_plugin/v1/worker/npu/__init__.py"
   - "pyproject.toml"

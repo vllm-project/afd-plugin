@@ -45,7 +45,8 @@ _original_vllm_config_post_init: Callable[..., Any] | None = None
 # Patch functionality: install the Ascend config shim before validation, use a
 # temporary backend only for AFD GPU validation, select the role worker when
 # worker_cls is auto, finalize the NPU backend, and bind Ascend async-DP and
-# EngineCore hooks after the full config exists.
+# EngineCore hooks after the full config exists. Require the control endpoint
+# for replacement launches so a new slot cannot silently serve as a cold start.
 # Removal plan: remove when vLLM supports connector-owned ubatching and
 # role-aware worker and child-process setup.
 # Expansion exception: upstream create_engine_config is a large config builder;
@@ -93,6 +94,11 @@ def create_engine_config(
 
     # ### PATCH START: AFD post-config setup
     afd = parse_optional_afd_config(config)
+    if afd is not None and afd.change_id is not None:
+        from vllm import envs
+
+        if "afd_recovery" not in (envs.VLLM_PLUGINS or ()):
+            raise ValueError("AFD change_id requires afd_recovery in VLLM_PLUGINS")
     if afd is not None and afd.role_rank_offset is not None:
         # Here data_parallel_rank still denotes the service's first EngineCore.
         # After spawn it denotes this worker's own DP rank.
