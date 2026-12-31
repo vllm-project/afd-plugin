@@ -2695,6 +2695,26 @@ def test_cam_v2_da_rows_cover_local_expert_padding(cam_v2_session, n, expected):
 
 
 @pytest.mark.parametrize(
+    "n,windows,full,compact",
+    [(4, 2, 15264, 6144), (8, 2, 26080, 4608), (2, 1, 9024, 9024)],
+)
+def test_persistent_da_budget_preserves_wire_geometry(
+    cam_v2_session, monkeypatch, n, windows, full, compact
+):
+    monkeypatch.delenv("AFD_V41_COMPACT_DA_FFN", raising=False)
+    session = cam_v2_session(
+        n=n, tp=1, windows=windows, shape=(5120, 384, 6), persistent=True,
+        dispatch_dtype="bf16", attention_topology="mixed", num_pa_dps=n // 2,
+    )
+    wire = session.allocation_signature("")
+    assert session.persistent_da_rows == full
+    monkeypatch.setenv("AFD_V41_COMPACT_DA_FFN", "1")
+    assert session.persistent_da_rows == compact
+    assert session.da_rows == full
+    assert session.allocation_signature("") == wire
+
+
+@pytest.mark.parametrize(
     "shape", [(4096, 384, 6), (5120, 256, 6), (4096, 256, 8), (5120, 512, 6)]
 )
 def test_cam_v2_rejects_missing_specialization(cam_v2_session, shape):

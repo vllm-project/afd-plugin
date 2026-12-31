@@ -246,6 +246,17 @@ class CamV2A5PDSession(CamV2A5Session):
             * EXPERT_ALIGNMENT
         )
 
+    @property
+    def persistent_da_rows(self) -> int:
+        """Bound the Persistent consumer, without shrinking registered DA windows."""
+        if os.getenv("AFD_V41_COMPACT_DA_FFN") != "1":
+            return self.da_rows
+        # BatchPoll::take_da checks per-expert padding before coalescing
+        # publications. One complete publication must always fit on its own.
+        member = DA_WINDOW_TOKENS * self.topk
+        reserve = self.topology.expert_per_rank * EXPERT_ALIGNMENT
+        return min(self.da_rows, member + reserve)
+
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
         # DA ranks negotiate their window count separately via da_offer.
         return (
@@ -394,7 +405,12 @@ class CamV2A5PDSession(CamV2A5Session):
 
         self._check_owner()
         roles = []
-        for path, rows in ((_PA, self.pa_rows), (_DA, self.da_rows)):
+        da_rows = self.persistent_da_rows
+        if da_rows != self.da_rows:
+            cam_logger.info(
+                "Persistent CAM V2 DA rows=%d full=%d", da_rows, self.da_rows
+            )
+        for path, rows in ((_PA, self.pa_rows), (_DA, da_rows)):
             owner = self._owners[path]
             mask = self._source_masks[path]
             audit = owner.audit()
