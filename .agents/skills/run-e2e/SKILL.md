@@ -16,8 +16,11 @@ Run one of the model suites:
 - `tests/e2e/models/gemma4/test_gemma4.py` on CUDA (text-only Gemma 4
   26B-A4B; DeepEP M2N on the standalone FFN service only)
 
-The following Mega model cases require the legacy CANN checkout at `b5454a3a`.
-This branch only provides standalone DeepGEMM operators for Async Mega.
+For DeepSeek-V4.1 Flash on eight Ascend 950 devices, use the
+[4A4F AsyncMega online cases](../../../tests/e2e/README.md#deepseek-v41-asyncmega-local-a5-8-npus).
+These cases are opt-in and use the current connector.
+
+The following V4-Flash Mega cases require the legacy CANN checkout at `b5454a3a`.
 For a complete **four-card 950DT** request on that checkout, follow the
 [serial E2E commands](../../../tests/e2e/README.md#four-card-ascend-950dt)
 and [Mega reservation procedure](../../../docs/npu/MEGA_QUALIFICATION.md#environment-and-shared-machine-reservation).
