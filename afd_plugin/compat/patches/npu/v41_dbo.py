@@ -61,6 +61,9 @@ def _engram_error(config: VllmConfig, afd: AFDConfig, version: str) -> str | Non
 
 
 def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
+    # The runtime facade imports this module when registering the plugin.
+    from afd_plugin.compat.npu.runtime_config import uses_shared_dspark_dbo
+
     extra = afd.connector_extra_config
     parallel = config.parallel_config
     spec = config.speculative_config
@@ -90,7 +93,10 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
             version == "v1"
             or (
                 placement is not None
-                and placement.role == "da"
+                and (
+                    placement.role == "da"
+                    or (placement.role == "pa" and uses_shared_dspark_dbo(config))
+                )
                 and parallel.prefill_context_parallel_size == 1
             )
         )
@@ -99,7 +105,11 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
         and getattr(spec, "draft_model_config", None) is not None
         and config.model_config.hf_text_config.model_type
         in ("deepseek_v41", "deepseek_v41_text")
-        and (parallel.data_parallel_size == 1 or not config.engram_config.cpu_offload)
+        and (
+            parallel.data_parallel_size == 1
+            or not config.engram_config.cpu_offload
+            or uses_shared_dspark_dbo(config)
+        )
     ):
         return "unsupported speculative layout for V4.1 microbatches"
     return None

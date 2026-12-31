@@ -157,11 +157,17 @@ IDs and routed expert count. Use one Attention rank per DP replica (TP=1),
 with PP, PCP and DCP set to 1. The FFN rank count must divide the routed
 expert count. Keep prefix caching, prompt embeddings and decoder replay disabled.
 
-Each asynchronous Attention rank needs a complete private Engram table so a
-lookup never waits for an idle DP peer. Budget for one copy per Attention
-rank in HBM or, for standalone DBO with private CPU offload, in host memory.
-With eager DSpark, the FFN rank count must also divide the draft expert
-count and multi-rank Attention requires HBM tables.
+Asynchronous Attention requires local lookups that never wait for an idle
+DP peer. Private tables need one copy per rank. With eager DSpark, the FFN
+rank count must also divide the draft expert count.
+
+CAM V2 PA and DA with persistent MegaFFN support eager DSpark with
+two target microbatches and shared CPU Engram on local DP ranks. Set
+`cpu_offload=true`, `dp_shared_memory=true`, `embedding_across_dp=false`
+and disable SWA bounded replay. Use the parent token sequence for lookups
+and split uniform multi-token verification queries at request boundaries.
+The draft runs once on the merged target output.
+Other multi-rank DSpark DBO placements still require private HBM tables.
 
 For HBM storage, pass
 `--engram-config '{"cpu_offload":false,"dp_shared_memory":false}'` to both

@@ -445,8 +445,10 @@ the draft weights, pass the following option to each launch command.
 --speculative-config "{\"method\":\"dspark\",\"model\":\"$MODEL\",\"num_speculative_tokens\":4,\"enforce_eager\":true}"
 ```
 
-PA can serve only the target or use the same draft with PCP=1. Keep PA
-and F DBO off. V4.1 DA can use two-way target DBO under the existing
+With MooncakeHybridConnector, configure the same DSpark draft on PA and DA
+so that both sides allocate matching KV groups. CAM alone can also serve
+a target-only PA if the KV transport supports that layout. Keep DBO off on F.
+V4.1 PA and DA can use two-way target DBO with PCP=1 and shared CPU tables under the
 [Engram requirements](../design/module/compatibility_and_patches.md#experimental-v41-engram-microbatching-on-ascend).
 The draft runs on the merged batch. Keep the DA scheduler budget within
 512 rows per Attention rank and leave room for all draft queries.
