@@ -185,7 +185,16 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         has_layout = pcp is not None and not input_batch.is_dummy
         global_batch = pcp.global_batch if has_layout else input_batch
         parent_rows = global_batch.num_tokens_after_padding
-        slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
+        # Match vLLM's verification split. Odd request counts must not put
+        # half of a uniform draft query in the other target microbatch.
+        uniform = (
+            batch_desc.uniform_token_count
+            if dp_sync_state is None or batch_desc.cg_mode == CUDAGraphMode.FULL
+            else dp_sync_state.uniform_token_count
+        )
+        slices = ubatch_utils.create_ubatch_slices(
+            global_batch, self.num_ubatches, uniform
+        )
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
             pcp.build_attention_context(input_batch, block_tables, slot_mappings)

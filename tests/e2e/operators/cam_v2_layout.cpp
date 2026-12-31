@@ -33,6 +33,11 @@ static_assert(DispatchMetadataBytes(true, kFlash41) == 256);
 static_assert(kFlash41.LocalExperts(4) == 192 && kFlash41.LocalExperts(8) == 96);
 static_assert(kFlash.LocalExperts(4) == 128 && kFlash.LocalExperts(8) == 64);
 static_assert(Flash41::kExperts < kSimtThreads && Flash::kExperts < kSimtThreads);
+static_assert(TransportCores(8, 56) == 32 && TransportCores(8, 64) == 64);
+static_assert(TransportCores(4, 32) == 32 && TransportCores(4, 31) == 0);
+static_assert(TransportCores(10, 56) == 0 && TransportCores(10, 64) == 64);
+static_assert(TransportCores(LayoutId(8, 4), 56) == 0);
+static_assert(TransportCores(LayoutId(16, 16), 64) == 64);
 
 void check_rectangular_layout()
 {
@@ -90,6 +95,13 @@ void check_rectangular_layout()
 int main()
 {
     check_rectangular_layout();
+    // The device dispatch must select the same width that tiling launched.
+    for (int available : {32, 56, 63, 64}) {
+        const int blocks = TransportCores(8, available);
+        int selected = 0;
+        RunTransport<Flash41, 8>(blocks, [&](auto spec) { selected = decltype(spec)::kCores; });
+        assert(selected == (available < 64 ? 32 : 64));
+    }
     // Include non-contiguous sources. Check endpoints with different strides
     // and the last accessible byte, not just the nominal payload.
     for (int ranks : {4, 8}) {

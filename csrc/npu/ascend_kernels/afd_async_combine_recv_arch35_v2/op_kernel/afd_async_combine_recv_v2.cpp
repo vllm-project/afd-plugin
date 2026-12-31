@@ -108,7 +108,7 @@ __aicore__ inline void RunPaDeviceCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, G
 
     // The return ledger covers the whole microbatch, so perform Native reduction once.
     deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, kPaMaxTokensPerRank, kNativeUbBytes,
-        kVecCores, kNativeTimeoutCycles, false, true>(
+        Spec::kCores, kNativeTimeoutCycles, false, true>(
         reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
         reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
         nullptr, nullptr, nullptr, deviceContext, reinterpret_cast<const __gm__ AfdReturnControl*>(returnControl),
@@ -148,7 +148,7 @@ __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_
     const auto role = deep_ep::afd::read_role_layout(reinterpret_cast<__gm__ void*>(ownerBase));
     if (role.source_mask) {
         deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, deep_ep::afd::kDaWindowTokens,
-            kNativeUbBytes, kVecCores, kNativeTimeoutCycles, false, true>(
+            kNativeUbBytes, Spec::kCores, kNativeTimeoutCycles, false, true>(
             reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
             reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
             nullptr, nullptr, nullptr, deviceContext, localReturns, tiling.rank, tiling.numTokens,
@@ -167,7 +167,7 @@ __aicore__ inline void RunNativeCombineRecv(GM_ADDR topkIdx, GM_ADDR buffer, GM_
         expectedF = 0;
     }
     deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden, kMaxTokensPerRank, kNativeUbBytes,
-        kVecCores, kNativeTimeoutCycles, false>(
+        Spec::kCores, kNativeTimeoutCycles, false>(
         reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
         reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
         nullptr, nullptr, nullptr, deviceContext,
@@ -188,7 +188,10 @@ extern "C" __global__ __aicore__ void afd_async_combine_recv_v2(GM_ADDR topkIdx,
     (void)workspace;
 #define RUN_CAM_V2(key, world, model, bf, fp) \
     if (TILING_KEY_IS(key)) { \
-        RunNativeCombineRecv<world, AfdNativeCapacity::WireSpec<AfdNativeCapacity::model, world>>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData); \
+        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+            [&](auto spec) __aicore__ { \
+                RunNativeCombineRecv<world, decltype(spec)>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData); \
+            }); \
     }
     CAM_V2_WIRE_SPECS(RUN_CAM_V2)
 #undef RUN_CAM_V2

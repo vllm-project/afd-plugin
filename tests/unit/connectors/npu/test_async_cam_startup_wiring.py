@@ -882,14 +882,15 @@ def npu_worker(request, ffn_owners, monkeypatch):
     worker.vllm_config = config
     worker.model_config = config.model_config
     harness = SimpleNamespace(
-        worker=worker, module=module, events=events, fail_ops=False
+        worker=worker, module=module, events=events, fail_ops=False, cam_v2=None
     )
 
     def initialize_device():
         events.append("device")
         return SimpleNamespace(type="npu", index=0)
 
-    def load_ops():
+    def load_ops(*, cam_v2):
+        harness.cam_v2 = cam_v2
         events.append("ops")
         if harness.fail_ops:
             raise RuntimeError("transport operators unavailable")
@@ -1009,14 +1010,51 @@ def test_engram_group_follows_storage_independently_of_dbo(
     assert config.engram_config is engram
 
 
-def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
+@pytest.fixture(params=[False, True], ids=["v1", "v2"])
+def worker_transport(npu_worker, request, monkeypatch):
+    if request.param:
+        import torch
+
+        monkeypatch.setattr(
+            sys.modules["afd_plugin.compat.npu.ops"],
+            "uses_afd_async_registered_buffers",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            sys.modules["afd_plugin.compat.npu.feature_validation"],
+            "check_afd_async_mxfp_stack",
+            lambda: None,
+        )
+        sys.modules["vllm_ascend.utils"].get_ascend_device_type.return_value = "A5"
+        worker = npu_worker.worker
+        config = worker.vllm_config
+        config.model_config.dtype = torch.bfloat16
+        config.parallel_config.use_ubatching = False
+        extra = config.additional_config["afd"]["connector_extra_config"]
+        extra.update(
+            cam_version="v2",
+            cam_v2_pd_role=(
+                "pa" if worker.afd_expected_role == "attention" else "shared_ffn"
+            ),
+            attention_topology="pa",
+            dynamicQuant=0,
+        )
+    return request.param
+
+
+def test_worker_prepares_role_config_and_dbo_before_native_device(
+    npu_worker, worker_transport
+):
     worker = npu_worker.worker
     worker.init_device()
+    assert npu_worker.cam_v2 is worker_transport
     assert npu_worker.events == ["ops", "device", "workspace", "runner"]
     assert worker.model_config is worker.vllm_config.model_config
     assert worker.model_config.hf_config.architectures == ["AFDDeepseekV4ForCausalLM"]
     parallel = worker.vllm_config.parallel_config
-    assert parallel.enable_dbo == (worker.afd_expected_role == "attention")
+    assert parallel.enable_dbo == (
+        worker.afd_expected_role == "attention" and not worker_transport
+    )
     assert parallel.all2all_backend == "flashinfer_all2allv"
 
 
@@ -1039,10 +1077,13 @@ def test_dspark_transport_dimensions_fail_before_device(npu_worker):
     assert npu_worker.events == []
 
 
-def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_worker):
+def test_missing_transport_operators_fail_before_native_device_and_hccl(
+    npu_worker, worker_transport
+):
     npu_worker.fail_ops = True
     with pytest.raises(RuntimeError, match="transport operators unavailable"):
         npu_worker.worker.init_device()
+    assert npu_worker.cam_v2 is worker_transport
     assert npu_worker.events == ["ops"]
 
 

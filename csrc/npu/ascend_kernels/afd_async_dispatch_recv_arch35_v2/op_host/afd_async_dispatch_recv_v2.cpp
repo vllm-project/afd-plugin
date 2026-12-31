@@ -136,8 +136,7 @@ static ge::graphStatus TilingForAfdNativeDispatchRecv(gert::TilingContext* conte
         return ge::GRAPH_FAILED;
     }
     const auto* output = context->GetOutputDesc(kRecvX);
-    if (output == nullptr || output->GetDataType() != config.OutputType() ||
-        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv() < kVecCores) {
+    if (output == nullptr || output->GetDataType() != config.OutputType()) {
         return ge::GRAPH_FAILED;
     }
     const auto* groupList = context->GetOptionalInputShape(kGroupList);
@@ -172,7 +171,10 @@ static ge::graphStatus TilingForAfdNativeDispatchRecv(gert::TilingContext* conte
     tiling->rows = config.Bounded() ? static_cast<uint32_t>(config.rows) : 0;
     tiling->withGroupList = groupList != nullptr;
     workspace[0] = 0;
-    context->SetBlockDim(kVecCores);
+    const int cores = AfdNativeCapacity::TransportCores(config.ranks,
+        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv());
+    if (!cores) return ge::GRAPH_FAILED;
+    context->SetBlockDim(cores);
     const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);
     if (!wire) return ge::GRAPH_FAILED;
     context->SetTilingKey(2 * wire - 1 + static_cast<uint32_t>(config.fp8));
