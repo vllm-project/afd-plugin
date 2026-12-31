@@ -513,9 +513,13 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
 
     def __init__(self, *, vllm_config, prefix=""):
         from afd_plugin.compat.patches.npu.engram_uva import use_chunked_registration
+        from afd_plugin.compat.patches.npu.engram_shared import (
+            install_cross_service_engram_loaders,
+        )
 
         with use_chunked_registration(vllm_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+            install_cross_service_engram_loaders(self)
         self.uses_local_replay = uses_v41_local_replay(vllm_config)
         if (
             self.uses_local_replay
