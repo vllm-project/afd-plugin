@@ -3,17 +3,20 @@
 AFD connector implementations are grouped by backend:
 
 - `gpu/`: GPU-only connector implementations.
-    - `P2pNcclAFDConnector` is implemented by `afd_plugin.connectors.gpu.p2p`.
     - `DeepEPM2NAFDConnector` is implemented by the
       `afd_plugin.connectors.gpu.deepep_m2n` package:
         - `connector.py`: the connector, its `connector_extra_config` schema,
           the startup handshake, the per-stage plan, and its control plane.
         - `transport.py`: the selectable `M2NTransport` interface and registry.
         - `afdep_comm.py`: the default `afdep` (afdEP-comm) transport backend.
+        - `nccl.py`: the `nccl` (NCCL point-to-point only, SM80+) transport
+          backend.
         - `nixl_afd.py`: the experimental `nixl_afd` (NIXL AFD) transport backend.
         - `layout.py`: rank ordering and expert ownership over the AFD world.
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
+        - `capture_edges.py`: CUDA-graph launch-completion capture edges used
+          by `combine_sm_handoff`.
 
       The connector hands the received rows (`RoutedRows`) to the FFN's
       experts in `model_executor/ffn/gpu/routed_experts.py`, which run
@@ -51,7 +54,6 @@ backend-neutral helpers stay in `afd_plugin.connectors`:
 - `factory.py`: connector registration and construction.
 
 User guides:
-[NCCL P2P](../../docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
 [DeepEP M2N](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P](../../docs/npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async](../../docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), and

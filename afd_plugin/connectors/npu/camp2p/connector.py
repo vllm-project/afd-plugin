@@ -476,8 +476,8 @@ def _require_one_path_verdict(
     if is_attention:
         raise RuntimeError(
             "CAMP2P quant_mode=4 was refused by the FFN role: its MoE selector "
-            "does not resolve to ALLGATHER or MC2 for the largest batch "
-            "Attention can send, and the external-routing consumer supports "
+            "does not resolve to ALLGATHER or MC2 for the largest FFN "
+            "aggregate batch, and the external-routing consumer supports "
             "only those paths",
         )
     if failure is not None:
@@ -487,7 +487,7 @@ def _require_one_path_verdict(
         ) from failure
     raise RuntimeError(
         "CAMP2P quant_mode=4 needs an FFN that runs ALLGATHER or MC2; the MoE "
-        "selector chose another path for the largest batch Attention can send",
+        "selector chose another path for the largest FFN aggregate batch",
     )
 
 
@@ -595,7 +595,9 @@ class CAMP2pAFDConnector(AFDConnectorBase):
 
         Only the FFN role asks the selector, and only the Attention role
         publishes a batch bound; the aggregate is ordered FFN first, so the bound
-        is read from the Attention rows alone. The selector's import, capacity
+        is read from the Attention rows alone and scaled by the balanced
+        Attention/FFN ratio: one FFN rank receives a padded chunk from every
+        strided Attention sender. The selector's import, capacity
         lookup and call all sit inside the guard: a failure has to reach the
         other ranks through the verdict collective rather than leaving them
         waiting for an answer that never comes.
@@ -605,7 +607,13 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         try:
             # Reading the bound out of the device aggregate can fail too, and a
             # rank that stops here never publishes a verdict.
-            max_rows = int(rows[self.ffn_size :, 1].max())
+            attention_bound = int(rows[self.ffn_size :, 1].max())
+            if self.attn_size % self.ffn_size == 0:
+                # Balanced mapping: one padded chunk from every strided sender.
+                max_rows = attention_bound * (self.attn_size // self.ffn_size)
+            else:
+                # Unbalanced fallback: the FFN runner uses its own token budget.
+                max_rows = self.max_num_batched_tokens
             from vllm_ascend.ascend_forward_context import (
                 MoECommType,
                 select_moe_comm_method,
@@ -1446,8 +1454,8 @@ def _register_camp2p_custom_ops() -> None:
 
         if quant_mode == A2E_QUANT_MODE_MXFP8:
             # Quantize the final wire tensor so the scale always covers exactly
-            # the rows the operator sends. Mode 4 requires equal Attention and
-            # FFN rank counts, so it cannot reach the padding branch above.
+            # the rows the operator sends, including any padding to the strided
+            # FFN group's physical token count.
             outputs = mxfp8_transport.send(
                 wire_hidden_states,
                 expert_ids,

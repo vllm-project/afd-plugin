@@ -2,7 +2,6 @@
 default_install_hook_types:
   - pre-commit
   - commit-msg
-exclude: ^(afd_plugin/connectors/npu/bin/.*\.(run|whl))$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0

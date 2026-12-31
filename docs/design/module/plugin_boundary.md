@@ -77,10 +77,15 @@ runtime extension surfaces stable.
 
 ## Import and packaging boundary
 
-The installed vLLM entry point is `afd = "afd_plugin:register_afd"` in the
+The main vLLM entry point is `afd = "afd_plugin:register_afd"` in the
 `vllm.general_plugins` group. The package has no mandatory runtime dependency;
 the `vllm` extra pins the supported vLLM release, and the supported Python
 range is declared in `pyproject.toml`.
+
+For native A3 Prefill, explicitly listing `afd_ascend_ops` in `VLLM_PLUGINS`
+without `afd` runs only the Ascend vendor setup. This keeps the native model
+and worker registrations intact. Discovering or selecting `afd` alone
+preserves the native A3 vendor order.
 
 Importing `afd_plugin`, `afd_plugin.config`, or `afd_plugin.validation` is
 CPU-safe. The package root uses standard-library/package metadata helpers and
@@ -143,6 +148,14 @@ presence is the activation signal: `parse_optional_afd_config()` returns
 raise if the required namespace is missing. Unknown top-level AFD keys are rejected and connector-specific values
 must be placed under `connector_extra_config`.
 
+On A3, the AFD NPU config preflight runs before upstream engine configuration
+and child config validation. It lets Ascend import its kernels, then puts the
+active vLLM-Ascend vendor and AFD first. The private `_AFD_A3_VENDOR` marker
+identifies this installation to spawned children. During plugin discovery, a
+child with a matching marker restores that order before vLLM registers platform
+kernels and resolves the worker class. A native launch without the marker keeps
+its inherited priority.
+
 Public fields, defaults and aliases are defined in the
 [configuration reference](../../configuration.md). Parsing normalizes
 boolean-like strings and integer-like values; invalid types fail.
@@ -152,10 +165,9 @@ coordinates. It is resolved once by the connector factory and is not an
 `AFDConfig` field.
 
 Connector construction parses `connector_extra_config` through the selected
-connector class. P2P accepts only an empty mapping; the other connectors
-define closed, typed schemas and reject unknown fields. The detailed schemas
-belong to [connector contracts](connector_contracts.md) and the operational
-connector guides.
+connector class. Every connector defines a closed, typed schema and rejects
+unknown fields. The detailed schemas belong to [connector
+contracts](connector_contracts.md) and the operational connector guides.
 
 `AFDConfig.compute_hash()` includes connector, async mode, role, both role
 counts, and connector-specific configuration. It is used by graph-affecting
@@ -164,10 +176,10 @@ configuration paths, not as a complete serialization or public identity.
 ## Validation and worker selection
 
 Common configuration validation is CPU-safe and checks role, optional expected
-role, supported connector name, async/connector pairing, P2P topology,
-endpoint and positive role counts. Actual role-rank resolution is a separate
-runtime boundary. The factory uses the selected connector's schema; NPU
-feature validation follows deployment admission.
+role, supported connector name, async/connector pairing, endpoint and positive
+role counts. Actual role-rank resolution is a separate runtime boundary. The
+factory uses the selected connector's schema; NPU feature validation follows
+deployment admission.
 When `worker_cls="auto"`, config normalization selects the AFD worker from the
 active platform and configured role after upstream platform normalization.
 Role mismatches, unsupported platforms, non-standard Ascend workers, and
@@ -179,13 +191,13 @@ CPU-safe deployment validator before
 communication resources are created. Both roles require PP and DCP size 1,
 role ranks equal to DP x TP x PCP, static EP, and a registered AFD model.
 PCP greater than 1 is supported only on text-only DeepSeek V4.1 Async Mega
-Attention. Elastic EP and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
-`DeepEPM2NAFDConnector`, with connector-specific gate and topology rules. When
-DBO or ubatching is enabled, it requires exactly two microbatches.
-See the [runtime matrix](../../support.md#tested-runtime-matrix) for
-tested configurations and known DeepSeek-V2-Lite DBO shutdown failures.
-Ascend V2 accepts synchronous `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`,
-or experimental Ascend A5 `CAMAsyncMegaAFDConnector`.
+Attention. Elastic EP and EPLB are rejected. CUDA V2 accepts only
+`DeepEPM2NAFDConnector`, with `compute_gate_on_attention=true`, FFN TP1 and a
+model that routes on Attention. When DBO or ubatching is enabled, it requires
+exactly two microbatches. See the [runtime
+matrix](../../support.md#tested-runtime-matrix) for tested configurations.
+Ascend V2 accepts synchronous `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`, or
+experimental Ascend A5 `CAMAsyncMegaAFDConnector`.
 Async CAM and Async Mega require `async_dp=true` and Attention-side gating;
 the supported sync Attention-side gate has additional feature restrictions.
 Async Mega is eager-only on both roles and admits Attention-only native DBO;
@@ -207,7 +219,7 @@ commands:
 
 | Platform | Attention | FFN | Related runtime path |
 | --- | --- | --- | --- |
-| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `afd_plugin.v1.worker.AFDFFNWorker` | `AFDAttentionModelRunnerV2` and connector-driven `GPUFFNModelRunner` are lazy exports; no GPU V1 fallback exists |
+| CUDA | `afd_plugin.v1.worker.AFDAttentionWorker` | `afd_plugin.v1.worker.AFDFFNWorker` | `AFDAttentionModelRunnerV2` and connector-driven `GPUFFNRoutedExpertsModelRunner` are lazy exports; no GPU V1 fallback exists |
 | NPU | `afd_plugin.v1.worker.npu.AFDNPUAttentionWorker` | `afd_plugin.v1.worker.npu.AFDNPUFFNWorker` | Native `AFDNPUAttentionModelRunnerV2`; independent `AFDNPUFFNModelRunner` (sync), `AsyncNPUFFNModelRunner`, or `MegaNPUFFNModelRunner` selected by connector; no MRV1 fallback |
 
 New commands should omit `--worker-cls`. These paths may change with the pinned

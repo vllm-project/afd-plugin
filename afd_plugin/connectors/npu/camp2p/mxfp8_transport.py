@@ -24,8 +24,11 @@ A2E_QUANT_MODE_MXFP8: Final[int] = 4
 # quantized transport was verified with.
 A2E_MX_GROUP_SIZE: Final[int] = 32
 A2E_MX_MIN_AIV_NUM: Final[int] = 3
-# Each side of the A2E pair must fit the operator's rank addressing.
-A2E_MX_MAX_RANKS_PER_SIDE: Final[int] = 32
+# The A2E operator addresses at most 64 ranks in total; the Attention rank
+# count must be an integer multiple of the FFN rank count (the balanced CAMP2P
+# strided mapping). The per-rank flag slot budget caps the ratio at 6.
+A2E_MX_MAX_TOTAL_RANKS: Final[int] = 64
+A2E_MX_MAX_RATIO: Final[int] = 6
 
 #: Activation dtype carried end to end in MXFP8 mode.
 A2E_MX_ACTIVATION_DTYPE: Final[torch.dtype] = torch.float8_e4m3fn
@@ -75,17 +78,28 @@ def require_supported(
             "quant_mode=4 carries a pre-quantized Attention activation, so it "
             "needs the common compute_gate_on_attention=true on both roles",
         )
-    if attn_size != ffn_size:
+    if attn_size <= 0 or ffn_size <= 0:
         raise RuntimeError(
-            "quant_mode=4 requires equal Attention and FFN rank counts; got "
+            "quant_mode=4 requires positive rank counts; "
+            f"got A={attn_size}, F={ffn_size}",
+        )
+    if attn_size < ffn_size or attn_size % ffn_size != 0:
+        raise RuntimeError(
+            "quant_mode=4 requires the Attention rank count to be an integer "
+            f"multiple of the FFN rank count; got A={attn_size}, F={ffn_size}",
+        )
+    if attn_size > ffn_size * A2E_MX_MAX_RATIO:
+        raise RuntimeError(
+            "quant_mode=4 requires at most "
+            f"{A2E_MX_MAX_RATIO} Attention ranks per FFN rank; got "
             f"A={attn_size}, F={ffn_size}",
         )
-    for side, size in (("Attention", attn_size), ("FFN", ffn_size)):
-        if not 1 <= size <= A2E_MX_MAX_RANKS_PER_SIDE:
-            raise RuntimeError(
-                "quant_mode=4 requires 1.."
-                f"{A2E_MX_MAX_RANKS_PER_SIDE} {side} ranks; got {size}",
-            )
+    if attn_size + ffn_size > A2E_MX_MAX_TOTAL_RANKS:
+        raise RuntimeError(
+            "quant_mode=4 supports at most "
+            f"{A2E_MX_MAX_TOTAL_RANKS} total Attention+FFN ranks; got "
+            f"A={attn_size}, F={ffn_size}",
+        )
     if aiv_num < A2E_MX_MIN_AIV_NUM:
         raise RuntimeError(
             "quant_mode=4 requires at least "

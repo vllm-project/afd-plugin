@@ -7,17 +7,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from afd_plugin.connectors.gpu.async_nvshmem.connector import GpuAsyncAFDConnector
-    from afd_plugin.connectors.gpu.p2p import P2pNcclAFDConnector
 
 
 def __getattr__(name: str):
-    if name == "P2pNcclAFDConnector":
-        module = "p2p"
-    elif name == "GpuAsyncAFDConnector":
-        module = "async_nvshmem.connector"
-    else:
+    if name != "GpuAsyncAFDConnector":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(import_module(f"{__name__}.{module}"), name)
+    return getattr(import_module(f"{__name__}.async_nvshmem.connector"), name)
 
 
-__all__ = ["P2pNcclAFDConnector", "GpuAsyncAFDConnector"]
+__all__ = ["GpuAsyncAFDConnector"]

@@ -52,6 +52,7 @@ Documentation = "https://github.com/vllm-project/afd-plugin#readme"
 
 [project.entry-points."vllm.general_plugins"]
 afd = "afd_plugin:register_afd"
+afd_ascend_ops = "afd_plugin:register_afd_ascend_ops"
 
 [dependency-groups]
 dev = [

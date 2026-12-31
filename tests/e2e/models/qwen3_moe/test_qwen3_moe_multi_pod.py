@@ -35,7 +35,7 @@ from tests.conftest import (
     preserve_environment_variable,
     run_case_entry,
 )
-from tests.e2e.environment import model_multi_pod_command
+from tests.e2e.environment import model_multi_pod_command, required_env
 from tests.e2e.models.qwen3_moe.cases import MULTI_POD_IDS
 
 GSM8K_DATASET_ID = "openai/gsm8k"
@@ -50,13 +50,6 @@ POD_LAYOUTS = {
 MULTI_POD_CASES = tuple(
     (scenario, layout) for layout in POD_LAYOUTS for scenario in MULTI_POD_IDS
 )
-
-
-def _required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise RuntimeError(f"{name} must be set")
-    return value
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -94,5 +87,5 @@ def build_runner_command(scenario: str, layout_name: str) -> list[str]:
 def test_multi_pod_deepep_m2n(scenario: str, layout_name: str) -> None:
     run_case_entry(
         build_runner_command(scenario, layout_name),
-        Path(_required_env("AFD_E2E_GSM8K_OUTPUT")),
+        Path(required_env("AFD_E2E_GSM8K_OUTPUT")),
     )

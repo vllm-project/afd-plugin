@@ -18,14 +18,14 @@ Send requests only to the Attention API.
 {
   "afd": {
     "role": "attention",
-    "connector": "P2pNcclAFDConnector",
+    "connector": "DeepEPM2NAFDConnector",
     "async_dp": false,
     "host": "127.0.0.1",
     "port": 1239,
     "afd_process_group_timeout_s": 120,
     "num_attention_ranks": 2,
     "num_ffn_ranks": 1,
-    "compute_gate_on_attention": false,
+    "compute_gate_on_attention": true,
     "connector_extra_config": {}
   }
 }
@@ -34,14 +34,14 @@ Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `connector` | `DeepEPM2NAFDConnector` | One of the four connectors linked below. |
 | `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
 | `num_attention_ranks` | `1` | Positive total Attention worker count, including DP/TP ranks. |
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
-| `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
+| `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. The default connector requires `true`. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
 The example describes Attention in a 2A1F deployment. Set `role` to `ffn` on
@@ -56,12 +56,30 @@ model loading or rank placement delays group initialization.
 canonical key together is rejected. Unknown top-level AFD keys are rejected;
 put connector-specific settings under `connector_extra_config`.
 
+## Moving from the GPU P2P connector
+
+`P2pNcclAFDConnector` was removed. A config that names it, as `connector` or
+`afd_connector`, is rejected. A config that names no connector used to select
+it on CUDA and now selects `DeepEPM2NAFDConnector`, which is rejected until the
+gate runs on Attention. Change both roles together:
+
+- `connector`: `DeepEPM2NAFDConnector`, or leave it out.
+- `compute_gate_on_attention`: `true`.
+- `connector_extra_config`: `{"transport": "nccl"}` to stay on NCCL, for
+  example on SM80 GPUs or over PCIe, with the FFN on the
+  [standalone FFN service](gpu/STANDALONE_FFN_SERVICE.md). The default, `afdep`,
+  needs afdEP-comm, SM90 or newer, and NVLink or RDMA between the GPUs.
+- vLLM flags: `--enable-expert-parallel` on both roles, and
+  `--tensor-parallel-size 1` on the FFN, with one DP rank per FFN GPU.
+
+DeepSeek-MoE and DeepSeek-V3/V3.2 no longer run with AFD on CUDA. The other
+models and layouts are in [supported configurations](support.md) and the
+[DeepEP M2N guide](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#requirements-and-limitations).
+
 ## Connector-specific settings
 
 Each guide owns its extra fields, topology rules and launch examples:
 
-- [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
-  extra config must be empty.
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   Attention-side routing and FFN TP1; `transport` selects afdEP-comm (`afdep`,
   default), NCCL point-to-point only (`nccl`, SM80+, any placement) or NIXL
@@ -94,10 +112,11 @@ defaults.
 | Variable | Default | Scope | Meaning and constraint |
 | --- | --- | --- | --- |
 | `VLLM_USE_V2_MODEL_RUNNER` | unset | Both | Leave unset. Upstream accepts the redundant value `1` and rejects other values. |
-| `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. |
+| `VLLM_PLUGINS` | auto-discovery | Both | Optional comma-separated allow-list (for example `afd` on CUDA, or `ascend,afd` on Ascend) when restricting loaded vLLM plugins. Automatic A3 vendor ordering requires an AFD config. Native A3 Prefill can explicitly include `afd_ascend_ops` to order CANN vendors without enabling `afd` model registration. |
 | `AFD_FORCE_SPAWN_MULTIPROCESSING` | unset | NPU | Set to `1` to force `multiprocessing` `spawn` start method on package import for affected CAM async recipes. |
 | `BATCH_SIZE_FACTOR` | `1` | NPU | Decimal in `(0, 1]` scaling native Async CAM receive capacity (`floor(262144 * BATCH_SIZE_FACTOR)` rows); must allocate at least one row and cover Push dispatch envelopes. |
 | `AFD_CUST_OPAPI_LIB_PATH` | auto-detected / `libopapi.so` | NPU | Path to the packaged AFD custom ACLNN `libcust_opapi.so` (or A5 `libafd_cust_opapi.so`) library; populated automatically by the AFD loader when installed. |
+| `ASCEND_CUSTOM_OPP_PATH` | unset (updated by loader) | NPU | Colon-separated CANN custom-OPP vendor search path. Set native and AFD vendor paths before launching Python when using layered operators; see [vLLM-Ascend coexistence](../csrc/npu/README.md#vllm-ascend-coexistence). |
 | `NVSHMEM_HOME` | unset | CUDA | Explicit NVSHMEM root (`include/` and `lib/`) used at build time and runtime by the opt-in `_C_gpu_async` extension when not loading from the `nvidia.nvshmem` wheel. |
 
 ### Diagnostics and routing simulation
@@ -136,9 +155,16 @@ prefixes:
 | `AFD_BUILD_ASCEND_OPS` | auto-detect | NPU | Force (`1`) or skip (`0`) building the Ascend custom ops and `_C_ascend` extension during install. |
 | `AFD_SKIP_ACLNN_BUILD` | `0` | NPU | Set to `1` to skip rebuilding the ACLNN operator run package while compiling `_C_ascend`. |
 | `SOC_VERSION` | `910c` | NPU | Target Ascend SoC for native builds (`910c` / `ascend910_93*` for A3; `950` or `ascend950*` for A5). See [native Ascend builds](../csrc/npu/README.md). |
+| `ASCEND_HOME_PATH` | `/usr/local/Ascend/ascend-toolkit/latest` | NPU | CANN toolkit root used for Ascend auto-detection (when non-empty) and native extension headers/libraries (falls back to `ASCEND_TOOLKIT_HOME`). |
+| `ASCEND_TOOLKIT_HOME` | unset | NPU | Fallback CANN toolkit root when `ASCEND_HOME_PATH` is unset; setting a non-empty value also triggers Ascend auto-detection in `setup.py`. |
+| `ASCEND_OPP_PATH` | unset | NPU | CANN OPP path; setting a non-empty value triggers Ascend auto-detection in `setup.py` when `AFD_BUILD_ASCEND_OPS` is unset. |
+| `ASCEND_CANN_PACKAGE_PATH` | `ASCEND_HOME_PATH` → `ASCEND_TOOLKIT_HOME` → `/usr/local/Ascend/ascend-toolkit/latest` | NPU | CANN package installation providing `ops-transformer` and MC2 headers required by A3 Pull Mega and A5 async Mega builds. |
+| `TORCH_NPU_PATH` | auto-detected from `torch_npu` | NPU | Optional path to the installed `torch_npu` package for Ascend extension headers and libraries. |
+| `AFD_BUILD_JOBS` | `8` | NPU | Parallel CMake build jobs for the ACLNN operator package (`csrc/npu/scripts/compile_ascend_proj.sh`). |
+| `CMAKE_BUILD_TYPE` | `Release` | Both | CMake build type (`Release` or `Debug`) for native extensions and the Ascend ACLNN operator package. |
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
-| `MAX_JOBS` | CPU count | Both | Parallel build jobs passed to CMake when building native extensions. |
+| `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |
 
 ## Ascend 950 MegaMoE operator settings
 

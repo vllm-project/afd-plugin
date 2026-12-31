@@ -28,7 +28,7 @@ csrc/npu/scripts          # build drivers
 ```
 
 `ascend_kernels/` is organised by operator, with shared headers deduplicated
-into `utils/`:
+into `utils/` and `mega_utils/`:
 
 ```text
 ascend_kernels/
@@ -39,6 +39,8 @@ ascend_kernels/
   a2e/{op_api,op_host,op_kernel}
   e2a/{op_api,op_host,op_kernel}
   afd_async_{dispatch,combine}_{send,recv}/  # 910C compact CAM operators
+  afd_mega_moe_pull_native/{op_api,op_host,op_kernel} # 910C Pull MegaMoE operator
+  afd_mega_moe_comm/{op_api,op_host,op_kernel}        # 910C Pull MegaMoE comm helper
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
   afd_async_{atten_send,mega_ffn,atten_recv}_arch35/  # A5 DeepGEMM
   mega_utils/              # shared Ascend primitives, layout, HCCL, URMA and JIT
@@ -153,10 +155,15 @@ includes a 2 GiB buffer for BF16 output staging.
 
 ## Default Behavior
 
-Ascend custom ops build by default. Set `AFD_BUILD_ASCEND_OPS=0` only when
-intentionally skipping the NPU extension, for example on local CPU or macOS
-development machines. The Python package remains import-safe when the extension
-is not built.
+When `AFD_BUILD_ASCEND_OPS` is unset, `setup.py` auto-detects whether an Ascend
+environment is present (`torch_npu` discoverable via `importlib.util.find_spec`,
+any of `ASCEND_HOME_PATH` / `ASCEND_OPP_PATH` / `ASCEND_TOOLKIT_HOME` /
+`TORCH_NPU_PATH` set to a non-empty value, or
+`/usr/local/Ascend/ascend-toolkit/latest` present) and builds the Ascend custom
+ops and native extension only when detected. Set `AFD_BUILD_ASCEND_OPS=1` to
+force the build or `AFD_BUILD_ASCEND_OPS=0` to skip it (for example on local
+CPU or macOS development machines). The Python package remains import-safe when
+the extension is not built.
 
 ## Build In An Ascend Environment
 
@@ -170,18 +177,19 @@ SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
 python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
-Common environment variables:
+Common environment variables (see
+[native build controls](../../docs/configuration.md#native-build-controls) for
+the full reference and defaults):
 
-- `ASCEND_HOME_PATH`: CANN toolkit path. Defaults to
-  `/usr/local/Ascend/ascend-toolkit/latest`.
+- `ASCEND_HOME_PATH`: CANN toolkit path.
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
   `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the DeepGEMM extension for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
-  project. Defaults to `8`.
-- `CMAKE_BUILD_TYPE`: ACLNN operator build type, `Release` (default) or `Debug`.
+  project.
+- `CMAKE_BUILD_TYPE`: ACLNN operator build type (`Release` or `Debug`).
 - `AFD_SKIP_ACLNN_BUILD=1`: skip rebuilding the ACLNN operator package and
   build the PyTorch extension against an existing custom-op installation.
   At async CAM startup, each worker checks the four compact operator schemas

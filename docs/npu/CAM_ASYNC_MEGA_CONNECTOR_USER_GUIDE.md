@@ -50,6 +50,45 @@ The [V4.1 Flash recipe](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_f
 eager execution with TP1, PP1 and decode CP1. Attention can use prefill CP,
 bounded decoder replay and Engram with two DBO microbatches. FFN uses PCP1.
 
+### MTE split geometry
+
+The Python layout builder (`afd_plugin/connectors/npu/async_mega/mega_layout.py`)
+and the native Ascend 950 tiling checks (`atten_send`, `atten_recv`, and
+`mega_ffn`) enforce the following registered-window geometry and launch limits:
+
+Shared layout limits (`SplitLayout` and all three native tiling checks):
+
+- `attention_ranks >= 1`, `moe_ranks >= 1`, and `attention_ranks + moe_ranks <= 768`.
+- `moe_ranks <= experts <= 2048`, `experts % moe_ranks == 0`,
+  `local_experts = experts // moe_ranks <= 1024`, and
+  `local_experts * (attention_ranks + moe_ranks) <= 16384`.
+- `1 <= capacity < 2**24` (maximum routed tokens per Attention rank).
+- `1024 <= hidden <= 8192` with `hidden % 64 == 0`.
+- `1 <= top_k <= min(32, experts)`.
+- `combine_quant_mode in {0, 3, 4}`.
+
+Native tiling configuration limits (`atten_send`, `atten_recv`, and `mega_ffn`):
+
+- `256 <= intermediate <= 4096` with `intermediate % 128 == 0` in Python
+  (`mega_runtime.py`). Native `config[5]` (`hiddenDim`) stores twice this width
+  (gate and up), so it must satisfy `512 <= config[5] <= 8192` and
+  `config[5] % 256 == 0`.
+- Dispatch quant mode (`config[7]`) in `{3, 4}` and `topk_weights_prefetch`
+  (`config[9]`) in `{0, 1}`.
+- Shared experts (`config[12]`) in `0..4`, batch size / tokens (`config[13]`)
+  in `0..capacity`, launch index (`config[14]`) in `1..SPLIT_SEQUENCE_MAX`
+  (`32`), activation mode (`config[15]`) in `0..3`, and activation submode
+  (`config[16]`) in `0..1`.
+
+Operator-specific checks:
+
+- `SplitLayout` and `mega_ffn` (`config[11]`, `splitDpSize`):
+  `attn_ranks_per_dp` must be a positive integer dividing `attention_ranks`.
+- `atten_send` and `atten_recv` (`config[11]`, `splitSequence`): sequence index
+  in `1..SPLIT_SEQUENCE_MAX` (`32`). `mega_ffn` reads the active sequence from
+  device claims instead.
+- `atten_send` only: layer index attribute in `0 <= layer_index < 2**24`.
+
 ### Native DBO
 
 Enable `--enable-dbo` on **Attention only**, with two ubatches and native
