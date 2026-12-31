@@ -7,7 +7,8 @@ FFN uses EP4 on devices 4–7 with one ordered stream per owner. Install the
 on both roles with `AFD_MAX_MBT=65536` for 32K per microbatch.
 
 This eight-card template targets the [pinned A5 stack](../../../../docs/installation.md#ascend-npu-installation)
-and the native MXFP4 expert checkpoint. It has no device run on this pair.
+and the native MXFP4 expert checkpoint. The [online results](../../../../docs/support.md#deepseek-v41-flash-asyncmega-on-eight-950dt-devices)
+cover a smaller runtime token budget and a different memory utilization.
 Install the A5 operators and configure HCCL for the node before starting
 the services. See the [Mega connector guide](../../../../docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
 Keep the image's `DG_JIT_CACHE_DIR` search path on both roles. If you need

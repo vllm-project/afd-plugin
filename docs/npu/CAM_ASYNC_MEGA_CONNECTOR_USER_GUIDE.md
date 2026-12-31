@@ -28,6 +28,7 @@ on Attention. FFN keeps static EP4.
 
 ### MTE split geometry
 
+This subsection describes the legacy `b5454a3a` build only.
 The Python layout builder (`afd_plugin/connectors/npu/async_mega/mega_layout.py`)
 and the native Ascend 950 tiling checks (`atten_send`, `atten_recv`, and
 `mega_ffn`) enforce the following registered-window geometry and launch limits:
