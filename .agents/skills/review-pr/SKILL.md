@@ -224,7 +224,7 @@ user asks to identify or request owner reviewers, follow
 
 - `run-e2e` — run GPU/NPU E2E gates when active hardware evidence is needed.
 - `adapt-model` — author workflow for adding a new model family.
-- `upgrade-gpu-version` / `upgrade-npu` / `maintain-vllm-main` — pinned-ref and
+- `upgrade-vllm` / `maintain-vllm-main` — pinned-ref and
   rolling upstream upgrade workflows.
 - `upgrade-layered-gmm-ops` — replaying A3 layered GMM changes onto ops-transformer.
 - `deploy-afd-k8s` / `run-vllm-bench-k8s` / `deploy-dsv4-flash-async` — recipe

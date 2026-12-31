@@ -701,7 +701,7 @@ All transports:
 
 ### Recovering from a startup failure
 
-With afdEP-comm v1.2.1, creating each lane is collective. If one rank fails in
+With the `afdep` transport (afdEP-comm), creating each lane is collective. If one rank fails in
 the native buffer constructor, peers can remain inside that constructor with
 either one or two lanes. On the second lane, the failing rank can also wait
 while closing the first. The role check runs only after all lanes have been

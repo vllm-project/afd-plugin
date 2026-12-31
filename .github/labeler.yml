@@ -16,7 +16,7 @@
 Ascend:
   - changed-files:
       - any-glob-to-any-file:
-          # npu directories, plus names such as upgrade-npu and npu-compat.md.
+          # npu directories, plus names such as npu-backend.md and npu_*.py.
           - "**/npu/**"
           - "**/*npu*/**"
           - "**/*npu*"
@@ -31,6 +31,12 @@ Ascend:
           - "**/*dspark*/**"
           - ".agents/skills/upgrade-layered-gmm-ops/**"
           - ".agents/skills/deploy-dsv4-flash-async/**"
+          # Shared upgrade-vllm workflow files (backend deltas match *npu* / *gpu* above).
+          - ".agents/skills/upgrade-vllm/SKILL.md"
+          - ".agents/skills/upgrade-vllm/agents/**"
+          - ".agents/skills/upgrade-vllm/references/documentation-refresh.md"
+          - ".agents/skills/upgrade-vllm/references/lessons-distilled.md"
+          - ".agents/skills/upgrade-vllm/references/upgrade-workbook.md"
           - "tests/e2e/test_deploy_dsv4_flash_async_skill.py"
           - "tests/unit/v1/worker/test_async_ffn_*.py"
           - "tests/unit/package/test_mega_activation_patch.py"
@@ -44,7 +50,7 @@ Ascend:
 NVIDIA:
   - changed-files:
       - any-glob-to-any-file:
-          # gpu directories, plus names such as upgrade-gpu-version and gpu_*.py.
+          # gpu directories, plus names such as gpu-backend.md and gpu_*.py.
           - "**/gpu/**"
           - "**/*gpu*/**"
           - "**/*gpu*"
@@ -60,6 +66,12 @@ NVIDIA:
           - "tests/e2e/models/qwen3_6/**"
           - ".agents/skills/deploy-afd-k8s/**"
           - ".agents/skills/run-vllm-bench-k8s/**"
+          # Shared upgrade-vllm workflow files (backend deltas match *npu* / *gpu* above).
+          - ".agents/skills/upgrade-vllm/SKILL.md"
+          - ".agents/skills/upgrade-vllm/agents/**"
+          - ".agents/skills/upgrade-vllm/references/documentation-refresh.md"
+          - ".agents/skills/upgrade-vllm/references/lessons-distilled.md"
+          - ".agents/skills/upgrade-vllm/references/upgrade-workbook.md"
 
 documentation:
   - changed-files:

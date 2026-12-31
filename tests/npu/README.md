@@ -28,6 +28,11 @@ device, a multi-rank launch, or only a host Python environment.
 | `test_afd_async_layered_w4a8.py` | pytest, 1 device | The `AsyncCAMLayeredExecutor` chain end to end |
 | `test_afd_async_layered_w8a8.py` | pytest, 1 device | W8A8 chain versus native operators and exact eager/FULL replay |
 | `test_attention_gate_numerics.py` | pytest, 1 device | Gate, router, and activation components |
+| `test_mega_weights.py` | pytest, 1 A5 device | Bit-exact check of the native A5 FP4 descriptor and physical storage round trip |
+| `async_cam_runtime.py` | torchrun, 3 910C devices | Synthetic-weight integration of the real Async FFN runner and CAM connector |
+| `standalone_cam_attention.py` | 1 device paired with FFN service | Real CAM Attention peer for validating a separately launched routed-only FFN service |
+| `_gmm_native_reference.py` | child process, 1 device | Isolated CANN A8W8 reference helper without AFD/Ascend custom op-API overrides |
+| `check_a2e_window.cpp`, `check_pull_layout.cpp` | host C++ compiler | Standalone C++ header self-checks for A2E window offsets and Pull MegaMoE layout math |
 | `__init__.py` | - | Package marker |
 
 The first group exercises the four routed async CAM operators added by
