@@ -11,6 +11,7 @@
 #define CAM_E2A_H
 
 #include "kernel_operator.h"
+#include "e2a_tiling.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "moe_distribute_base.h"
 #include "data_copy.h"
@@ -58,7 +59,9 @@ public:
 
         pipe.InitBuffer(tBuf, UB_SINGLE_TOTAL_SIZE_MAX);
 
-#ifdef AFD_ARCH_A5
+#ifdef AFD_ARCH_A2
+        windows_ = reinterpret_cast<__gm__ Moe::E2ATilingData *>(tiling)->windows;
+#elif defined(AFD_ARCH_A5)
         epWinContextA5_ = (__gm__ Moe::HcclCombinOpParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 #else
         epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
@@ -119,7 +122,9 @@ private:
     // remoteRes tree are separate.
     __aicore__ inline GM_ADDR winBaseOf(int rankId)
     {
-#ifdef AFD_ARCH_A5
+#ifdef AFD_ARCH_A2
+        return (GM_ADDR)windows_[rankId];
+#elif defined(AFD_ARCH_A5)
         return (GM_ADDR)(epWinContextA5_->windowsIn[rankId]);
 #else
         if (rankId == this->rank) {
@@ -188,6 +193,9 @@ private:
     GlobalTensor<T> expandXGt;
     GlobalTensor<T> xGt;
     GlobalTensor<int32_t> attenBatchSizeGt;
+#ifdef AFD_ARCH_A2
+    __gm__ uint64_t *windows_{nullptr};
+#endif
     GlobalTensor<int32_t> magicTensor_;
 
     __gm__ T *x;

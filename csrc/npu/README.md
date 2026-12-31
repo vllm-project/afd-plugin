@@ -279,3 +279,11 @@ the caller can supply a capacity-sized activation without a group-count read.
 `per_token_scale` is optional at the binding level; A8W4 MSD requires a
 capacity-sized device `float32` tensor. An absent `group_list` and other split
 modes are not supported by this binding.
+
+## Experimental Ascend 910B synchronous CAMP2P
+
+The `ascend910b` synchronous build adds A2E and E2A only. Use one HCCS
+domain, at most eight ranks in total, and an integral Attention/FFN ratio.
+Configure the same padded per-source row bound and HCCL buffer on both roles.
+A fresh process is required after shutdown because graphs retain window pointers.
+The prototype ran on 910B3. Build support alone does not qualify other devices.

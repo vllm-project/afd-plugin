@@ -9,6 +9,9 @@
 # per-operator CMakeLists (a2e/e2a): --cce-auto-sync=off,
 # -Wno-deprecated-declarations, -Werror.
 set(KERNEL_COMPILE_OPTS)
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b")
+    list(APPEND KERNEL_COMPILE_OPTS -DAFD_ARCH_A2)
+endif()
 
 # Common options: add current source dir as global header search path
 # (resolves the shared utils/op_kernel headers copied next to the kernels).

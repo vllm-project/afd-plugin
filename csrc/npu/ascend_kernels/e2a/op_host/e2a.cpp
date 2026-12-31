@@ -17,6 +17,10 @@
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/hccl/hccl_tiling.h"
 
+#ifdef AFD_A2_CHANNEL_RUNTIME
+#include "afd_a2_channels.h"
+#endif
+
 using namespace Moe;
 namespace {
 constexpr int TILING_KEY_FP16 = 20;
@@ -35,7 +39,9 @@ constexpr int ATTR_AIV_NUM = 7;
 
 constexpr int TWO_DIMS = 2;
 
+#ifndef AFD_ARCH_A2
 constexpr uint32_t OP_TYPE_ALL_TO_ALL = 8;
+#endif
 }
 
 namespace optiling {
@@ -79,6 +85,32 @@ namespace optiling {
         context->SetBlockDim(aivAlgNum);
 
         auto groupEpPtr = attrPointers->GetAttrPointer<char>(static_cast<int>(ATTR_ENUM_GROUP_EP));
+#ifdef AFD_ARCH_A2
+#ifdef AFD_A2_CHANNEL_RUNTIME
+        if (batchSize < 0 || hiddenSize <= 0 || topk < 0) {
+            return ge::GRAPH_FAILED;
+        }
+        if (expertRankSize <= 0 || attentionRankSize <= 0 || attentionRankSize > 8 ||
+            expertRankSize > 8 - attentionRankSize || attentionRankSize % expertRankSize != 0) {
+            return ge::GRAPH_FAILED;
+        }
+        // Only FFN tensors concatenate the equally padded Attention shards.
+        const int shards = rank < expertRankSize ? attentionRankSize / expertRankSize : 1;
+        if (batchSize % shards != 0) {
+            return ge::GRAPH_FAILED;
+        }
+        const uint64_t elementBytes = xDtype == ge::DT_FLOAT ? 4 : 2;
+        const uint64_t required = 2ULL * 1024 * 1024 + 8 * 512 + 32 +
+            static_cast<uint64_t>(batchSize / shards) * elementBytes * hiddenSize;
+        if (!AfdA2::FillWindows(groupEpPtr, rank, expertRankSize + attentionRankSize, required, tiling->windows)) {
+            return ge::GRAPH_FAILED;
+        }
+#else
+        // Operator schema generator only. Runtime tiling links against HCCL.
+        (void)groupEpPtr;
+        return ge::GRAPH_FAILED;
+#endif
+#else
         std::string groupEp = std::string(groupEpPtr);
         uint32_t opType1 = OP_TYPE_ALL_TO_ALL;
         std::string algConfigAllToAllStr = "AlltoAll=level0:fullmesh;level1:pairwise";
@@ -97,6 +129,7 @@ namespace optiling {
 #endif
         mc2CcTilingConfig.GetTiling(tiling->mc2InitTiling);
         mc2CcTilingConfig.GetTiling(tiling->mc2CcTiling1);
+#endif
 
         return ge::GRAPH_SUCCESS;
     }
@@ -194,9 +227,12 @@ public:
         this->Attr("group_ep").String();
         this->Attr("aiv_num").Int();
 
+        this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
         this->AICore().AddConfig("ascend950");
+#ifndef AFD_ARCH_A2
         this->MC2().HcclGroup({"group_ep"});
+#endif
     }
 };
 

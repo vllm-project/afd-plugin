@@ -161,3 +161,11 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |
+
+## Experimental Ascend 910B synchronous CAMP2P
+
+The `ascend910b` synchronous build adds A2E and E2A only. Use one HCCS
+domain, at most eight ranks in total, and an integral Attention/FFN ratio.
+Configure the same padded per-source row bound and HCCL buffer on both roles.
+A fresh process is required after shutdown because graphs retain window pointers.
+The prototype ran on 910B3. Build support alone does not qualify other devices.

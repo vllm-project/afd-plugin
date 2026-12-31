@@ -145,6 +145,31 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         )
 
 
+def is_v2_lite_bf16(vllm_config: VllmConfig) -> bool:
+    """Match the BF16 DeepSeek-V2-Lite CAM contract without widening V4 admission."""
+    model = vllm_config.model_config
+    config = getattr(model, "hf_text_config", None)
+    required = {
+        "model_type": "deepseek_v2",
+        "hidden_size": 2048,
+        "moe_intermediate_size": 1408,
+        "num_hidden_layers": 27,
+        "n_routed_experts": 64,
+        "n_shared_experts": 2,
+        "num_experts_per_tok": 6,
+        "first_k_dense_replace": 1,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "hidden_act": "silu",
+        "routed_scaling_factor": 1.0,
+    }
+    return (
+        all(getattr(config, key, None) == value for key, value in required.items())
+        and str(getattr(model, "dtype", None)) == "torch.bfloat16"
+        and getattr(model, "quantization", None) is None
+    )
+
+
 def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
     """Validate AFD dependencies for native Async CAM Attention graphs."""
     model = vllm_config.model_config

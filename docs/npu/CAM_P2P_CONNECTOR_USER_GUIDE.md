@@ -381,3 +381,26 @@ For model-specific launch and validation cases, see the
 
 For CAM operator, HCCL, and device-memory failures, see the
 [NPU troubleshooting guide](TROUBLESHOOTING.md).
+
+## Local Ascend 910B3 target
+
+For the local port build with `SOC_VERSION=ascend910b`. On this target
+A2E/E2A resolve HCCS windows once per HCCL group via the CANN AIV channel
+API. This avoids the single-domain limit seen in the legacy AICPU KFC
+initialization path. Keep the AIV count constant for the lifetime of each
+group (8 in the TP1 BF16 DeepSeek-V2-Lite test). Only a single HCCS domain
+with at most eight ranks is supported by this adapter. It uses FFN-side
+routing, `quant_mode=0`, and the existing CAMP2p metadata and runner path.
+For DBO use `--enable-dbo --ubatch-size 2` on both roles. Keep the two
+upstream HCCL groups separate throughout capture and replay.
+
+Use the same plugin version on both 910B roles. The A2 control plane queues
+size headers and a local stop notification in the rendezvous TCPStore. Gloo
+carries the metadata body. A posted body has a three-second receive deadline.
+Stop admitting requests before shutting down FFN. Allow nonzero shutdown
+time on both servers. After the last HTTP reply, Attention can still submit
+DP dummy batches. The FFN allows up to two seconds for a 0.5-second gap in
+control traffic, then wakes and joins its receiver and synchronizes the device
+before releasing groups. Continued traffic or a join timeout keeps the groups
+alive. The gap alone does not establish device completion.
+Start a fresh process for a new A2 session.

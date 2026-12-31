@@ -16,8 +16,12 @@
 
 namespace Moe {
 struct E2ATilingData {
+#ifdef AFD_ARCH_A2
+    uint64_t windows[8];
+#else
     Mc2InitTiling mc2InitTiling;
     Mc2CcTiling mc2CcTiling1;
+#endif
     uint32_t batchSize;
     uint32_t hiddenSize;
     uint32_t topk;
