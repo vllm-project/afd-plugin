@@ -39,6 +39,8 @@ COMBINED, SEND_HANDLE = torch.zeros(3, HIDDEN, dtype=torch.bfloat16), object()
 # `dispatch_copy_epilogue.cuh:137`), so rows [3, 1, 0, 0] per local expert.
 LIVE_IDS = torch.tensor([[0, 1], [0, -1], [0, -1]], dtype=TOPK_IDX_T)
 LIVE_EXPERT_ROWS = [3, 1, 0, 0]
+# The global expert ids Attention sends for those tokens (FFN0 owns 0-3).
+SOURCE_IDS = torch.tensor([[0, 1], [0, 4], [0, 4]], dtype=TOPK_IDX_T)
 
 
 def _host_assert(*conditions: bool) -> None:
@@ -217,6 +219,10 @@ class FakeElasticBuffer:
             ),
             topk_idx.shape[1] == self.num_topk,
         )
+        # NIXL's receive kernel asserts that a token names each expert once
+        # (`dispatch_copy_epilogue.cuh:138`).
+        valid = (row[row >= 0].tolist() for row in topk_idx)
+        _host_assert(*(len(set(ids)) == len(ids) for ids in valid))
         self.seen["dispatch_send"] = dict(
             x=x,
             ids=topk_idx,
@@ -486,7 +492,7 @@ def test_a_lane_runs_one_exchange_on_its_buffer(
     dtype, _, scale_cols = buffer.dispatch_format
     x = torch.ones(3, HIDDEN, dtype=dtype)
     scale = torch.ones(3, scale_cols) if fp8 else None
-    ids, weights = torch.zeros(3, 2, dtype=TOPK_IDX_T), torch.ones(3, 2)
+    ids, weights = SOURCE_IDS, torch.ones(3, 2)
     bucket = 32  # not the capacity, which NIXL uses when no bucket is passed
 
     lane.source_dispatch(x, ids, weights, scale, bucket=bucket)
@@ -567,7 +573,7 @@ def test_a_lane_runs_one_exchange_at_a_time(transport):
         _context(layout, layout.transport_rank(FFN_ROLE, 0))
     )[0]
     x = torch.ones(3, HIDDEN, dtype=torch.bfloat16)
-    ids, weights = torch.zeros(3, 2, dtype=TOPK_IDX_T), torch.ones(3, 2)
+    ids, weights = SOURCE_IDS, torch.ones(3, 2)
 
     with pytest.raises(RuntimeError, match="no exchange in flight"):
         first.source_collect()

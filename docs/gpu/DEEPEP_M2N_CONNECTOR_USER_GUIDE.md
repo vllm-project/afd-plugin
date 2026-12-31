@@ -309,8 +309,11 @@ them, and with them installed the built NIXL's bindings failed to load
 that none is left.
 
 ```bash
-python3 -m pip list 2>/dev/null | grep -ioE '^nixl(-cu[0-9]+)?\b' | xargs -r python3 -m pip uninstall -y &&
-  ! python3 -m pip list 2>/dev/null | grep -qiE '^nixl'
+pkgs=$(python3 -m pip list --format=freeze) &&
+  nixl_pkgs=$(printf '%s\n' "$pkgs" | sed -nE 's/^(nixl([-_]cu[0-9]+)?)==.*/\1/Ip') &&
+  { [ -z "$nixl_pkgs" ] || python3 -m pip uninstall -y $nixl_pkgs; } &&
+  left=$(python3 -m pip list --format=freeze) &&
+  ! printf '%s\n' "$left" | grep -qiE '^nixl([-_]cu[0-9]+)?=='
 ```
 
 **Step 3. Install Abseil as shared libraries** (from your work directory), as NIXL's
