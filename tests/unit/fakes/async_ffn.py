@@ -14,6 +14,8 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
+from afd_plugin.config import AFDConfig
+
 
 def load_host_module(monkeypatch, name):
     spec = importlib.util.spec_from_file_location(
@@ -80,14 +82,12 @@ def load_async_modules(monkeypatch):
     stub("vllm.forward_context")
     load_host_module(monkeypatch, "afd_plugin.connectors.metadata")
     load_host_module(monkeypatch, "afd_plugin.connectors.base")
-    load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.backend")
     load_host_module(
         monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.compact_payload"
     )
     load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.io_log")
-    load_host_module(
-        monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.async_cam_session"
-    )
+    # Don't reload the CPU-safe session and backend contracts: the worker
+    # checks the exact exception and session types raised by the connector.
     # These modules capture torch at import time. Scope their module entries
     # and parent attributes to the same fixture as the substituted runtime.
     load_host_module(
@@ -115,6 +115,53 @@ def load_async_modules(monkeypatch):
     return group, connector, runtime
 
 
+class HostAsyncOutput:
+    """Async output marker recognized by the host-only worker harness."""
+
+
+class _PullDestination:
+    """Report the window a native Pull transaction would use."""
+
+    quantization = "W4A8"
+
+    def bind_communication(self, window, group):
+        self.destination = (window, group)
+
+    def __call__(self):
+        return self.destination
+
+
+def recovery_ffn_backend(monkeypatch, connector):
+    """Use native transaction and rebind logic with host-only weight metadata."""
+    runtime = sys.modules["afd_plugin.v1.worker.npu.ffn_compute_backend"]
+    backend = runtime.CamV2ComputeBackend(AFDConfig(role="ffn"), "npu:0", "eager")
+    layer = SimpleNamespace(
+        layer_idx=1, quantization="W4A8", per_channel=True, swiglu_limit=0
+    )
+    model = SimpleNamespace(get_quantized_expert_weights=lambda: ([layer], ""))
+    monkeypatch.setattr(runtime, "expert_weight_signature", lambda *_: "host-weights")
+    monkeypatch.setattr(
+        runtime, "AsyncCAMMegaExecutor", lambda *args, **kwargs: _PullDestination()
+    )
+    backend.build(model, None, connector, (layer.layer_idx,))
+    return backend
+
+
+class _HostWorker:
+    """Model execution boundary of the upstream NPU worker."""
+
+    model_runner: SimpleNamespace
+
+    def execute_model(self, scheduler_output):
+        return self.model_runner.execute_model(scheduler_output)
+
+    def sample_tokens(self, grammar):
+        return self.model_runner.sample_tokens(grammar)
+
+    def take_draft_token_ids(self):
+        return self.model_runner.take_draft_token_ids()
+
+
 def load_ffn_owners(monkeypatch, modules):
     _, _, async_runtime = modules
     for name in (
@@ -134,8 +181,19 @@ def load_ffn_owners(monkeypatch, modules):
         module = ModuleType(name)
         module.__dict__["__getattr__"] = lambda attr: MagicMock(name=attr)
         if name == "vllm_ascend.worker.worker":
-            module.__dict__["NPUWorker"] = object
+            module.__dict__["NPUWorker"] = _HostWorker
         monkeypatch.setitem(sys.modules, name, module)
+    outputs = ModuleType("vllm.v1.outputs")
+    scheduler = ModuleType("vllm.v1.core.sched.output")
+    scheduler.__dict__["SchedulerOutput"] = SimpleNamespace(
+        make_empty=lambda: SimpleNamespace(finished_req_ids=set())
+    )
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+    outputs.__dict__.update(
+        AsyncModelRunnerOutput=HostAsyncOutput,
+        ModelRunnerOutput=SimpleNamespace,
+    )
+    monkeypatch.setitem(sys.modules, outputs.__name__, outputs)
     load_host_module(monkeypatch, "afd_plugin.model_executor.models.model_utils")
     load_host_module(monkeypatch, "afd_plugin.connectors.factory")
     sync_runtime = load_host_module(
