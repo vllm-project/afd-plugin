@@ -39,6 +39,10 @@ hardware and runtime baseline, topology, environment variables, launch order,
 support status, and known limitations. Unless a recipe says otherwise, run its
 commands from the repository root.
 
+For the experimental 910B3 BF16 Push deployment, follow the
+[coordinated shutdown procedure](../docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#stopping-a-910b3-bf16-push-deployment)
+when stopping the two vLLM servers.
+
 ## Adding a recipe
 
 Add new content under `recipe/<hardware>/<connector>/<model>/`. Each model

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 CAM_COMM_ID = 0
 PULL_COMM_ID = 0x41464401
+BF16_PUSH_SERVICE = 0x41464402
+PUSH_STOP_POLL_SECONDS = 0.1
 PULL_FAILURE_INDEX = 24
 PULL_SOURCE_INDEX = 32
 PULL_IDLE_BUDGET_INDEX = 64
@@ -86,6 +89,68 @@ class PushCAMSession(FFNExecutionSession):
     def release(self) -> None:
         self.comm_args = self.placeholder = None
         self.pending.clear()
+
+
+class BF16PushCAMSession(PushCAMSession):
+    """910B service receives return idle so a replay batch can reach its fence."""
+
+    requires_drain = True
+    signature_prefix = "bounded_push_v1:"
+
+    def __init__(self, dtype: torch.dtype, startup: AsyncCAMGraphStartup) -> None:
+        super().__init__(dtype)
+        self.startup = startup
+        self._next_poll = 0.0
+        self._quiet = False
+        self._finished = False
+
+    def enable_service(self) -> None:
+        # Enable only after the blocking warmup, before recording graph inputs.
+        self.comm_id = BF16_PUSH_SERVICE
+
+    def keep_serving(self, shutdown_requested: bool) -> bool:
+        # Local SIGTERM can reach FFN before the last Attention decode. Check
+        # peers even without SIGTERM so Attention can shut down first.
+        if self._quiet:
+            return False
+        now = time.monotonic()
+        if not shutdown_requested and now < self._next_poll:
+            return True
+        self._next_poll = now + PUSH_STOP_POLL_SECONDS
+        startup = self.startup
+        assert startup._store is not None
+        startup.check_failure()
+        self._quiet = startup._store.check(
+            startup._keys("push_quiet", range(startup.attn_size))
+        )
+        return not self._quiet
+
+    def finish_receiver(self) -> None:
+        if not self._quiet:
+            raise RuntimeError("BF16 Push producers are live; retain resources")
+        # The runner fences each batch before the next keep_serving check.
+        self.startup.phase("push_stopped")
+        self._finished = True
+
+    def validate_shutdown(self) -> None:
+        if not self._finished:
+            raise RuntimeError("BF16 Push receiver is live; retain resources")
+
+    def prepare_close(self, initialized: bool) -> None:
+        if not initialized:
+            return
+        if self.startup.world_rank >= self.startup.attn_size:
+            self.validate_shutdown()
+            return
+        if self.has_pending_attention:
+            raise RuntimeError("BF16 Push combine is pending; retain resources")
+        import torch
+
+        # The pending queue records submissions. Only the device fence proves
+        # every dispatched chunk has received its matching CombineSend.
+        torch.npu.synchronize()
+        self.startup._publish("push_quiet")
+        self.startup.phase("push_stopped")
 
 
 class PullCAMSession(FFNExecutionSession):

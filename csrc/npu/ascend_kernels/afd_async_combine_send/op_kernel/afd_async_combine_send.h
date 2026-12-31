@@ -183,6 +183,13 @@ __aicore__ inline void AfdAsyncCombineSend<TemplateMC2TypeFunc>::Process()
     SyncFunc<HardEvent::MTE2_S>();
     SyncFunc<HardEvent::S_MTE2>();
 
+#ifdef AFD_ARCH_A2
+    // Idle Push graph replay has no producer to acknowledge. An ordinary
+    // zero-token destination still owes its producer a completion.
+    if (tpBatchInfoTensor_(1) == -1) {
+        return;
+    }
+#endif
     CombineSend();
 }
 

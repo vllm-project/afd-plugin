@@ -85,6 +85,11 @@ private:
                                                uint32_t startExpert, uint32_t endExpert);
 
     __aicore__ inline uint32_t WaitFromAttn();
+#ifdef AFD_ARCH_A2
+    __aicore__ inline uint32_t PollPushSource();
+    __aicore__ inline void WriteIdleResult();
+    bool boundedPush_{false};
+#endif
 
     __aicore__ inline void ClearFlags(uint32_t attnRankId);
 
@@ -164,6 +169,10 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Init(
     TPipe *pipe, const AfdAsyncDispatchRecvTilingData *tilingData, GM_ADDR commArgs, int32_t isCamComm)
 {
     aivId_ = GetBlockIdx();
+#ifdef AFD_ARCH_A2
+    constexpr int64_t BF16_PUSH_SERVICE = 0x41464402;
+    boundedPush_ = !DynamicQuant && tilingData->moeDistributeDispatchInfo.magic == BF16_PUSH_SERVICE;
+#endif
     aivNum_ = tilingData->moeDistributeDispatchInfo.aivNum;
     moeRankId_ = tilingData->moeDistributeDispatchInfo.moeRankId;
     worldSize_ = tilingData->moeDistributeDispatchInfo.worldSize;
@@ -291,7 +300,15 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::Process()
 template <TemplateMC2TypeClass>
 __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecv()
 {
+#ifdef AFD_ARCH_A2
+    uint32_t tpAttnRankId = boundedPush_ ? PollPushSource() : WaitFromAttn();
+    if (boundedPush_ && tpAttnRankId == attnRankNum_) {
+        WriteIdleResult();
+        return;
+    }
+#else
     uint32_t tpAttnRankId = WaitFromAttn();
+#endif
 
     tpBatchInfoTensor_(ATTN_RANK_ID_INDEX) = tpAttnRankId;  // attnRankId
     tpBatchInfoTensor_(LAYER_INDEX_INDEX) = batchInfoTensor_(LAYER_INDEX_INDEX);  // layerIndex
@@ -576,6 +593,76 @@ __aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::DispatchRecvRo
         tpExpertRecvTokenNumTensor_(expertNumPerMoe_ + i) += expertRecvTokenNumTensor_(i);
     }
 }
+
+#ifdef AFD_ARCH_A2
+// One AIV chooses a TP1 source. Independent scan budgets can split the AIVs
+// between work and idle if a dispatch arrives at the end of the last scan.
+// Publish the decision in the local output, never in a producer's mailbox.
+template <TemplateMC2TypeClass>
+__aicore__ inline uint32_t AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::PollPushSource()
+{
+    constexpr uint32_t IDLE_SCANS = 256;
+    if (aivId_ == 0) {
+        GM_ADDR local = GetPeerAddrByRankId(moeRankId_);
+        GlobalTensor<int64_t> header;
+        header.SetGlobalBuffer((__gm__ int64_t *)(local + totalWorkspaceSize_ - UB_ALIGN));
+        DataCopy(batchInfoTensor_, header, UB_ALIGN / sizeof(int64_t));
+        SyncFunc<HardEvent::MTE2_S>();
+        uint32_t first = batchInfoTensor_(0);
+        uint32_t selected = attnRankNum_;
+        for (uint32_t scan = 0; scan < IDLE_SCANS && selected == attnRankNum_; ++scan) {
+            for (uint32_t i = 0; i < attnRankNum_; ++i) {
+                uint32_t rank = (first + i) % attnRankNum_;
+                header.SetGlobalBuffer((__gm__ int64_t *)(local + workspaceSizePerAttn_ * rank));
+                SyncFunc<HardEvent::S_MTE2>();
+                DataCopy(batchInfoTensor_, header, UB_ALIGN / sizeof(int64_t));
+                SyncFunc<HardEvent::MTE2_S>();
+                if (batchInfoTensor_(TOKEN_NUM_INDEX) != 0) {
+                    selected = rank;
+                    break;
+                }
+            }
+        }
+        batchInfoTensor_(ATTN_RANK_ID_INDEX) = selected;
+        SyncFunc<HardEvent::S_MTE3>();
+        DataCopy(batchInfoGMTensor_, batchInfoTensor_, UB_ALIGN / sizeof(int64_t));
+        SyncFunc<HardEvent::MTE3_S>();
+    }
+    SyncAll<true>();
+    DataCopy(batchInfoTensor_, batchInfoGMTensor_, UB_ALIGN / sizeof(int64_t));
+    SyncFunc<HardEvent::MTE2_S>();
+    uint32_t selected = batchInfoTensor_(ATTN_RANK_ID_INDEX);
+    SyncFunc<HardEvent::S_MTE2>();
+    SyncAll<true>();
+    return selected;
+}
+
+// A captured transaction always runs the expert and combine kernels. Zero
+// counts select no rows. Layer 1 is a valid V2-Lite weight address. A negative
+// rank suppresses CombineSend even when a real source has zero local tokens.
+template <TemplateMC2TypeClass>
+__aicore__ inline void AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::WriteIdleResult()
+{
+    if (aivId_ != 0) {
+        return;
+    }
+    uint32_t fields = INFO_NUM + 1 + expertNumPerMoe_;
+    for (uint32_t i = 0; i < fields; ++i) {
+        tpBatchInfoTensor_(i) = 0;
+    }
+    tpBatchInfoTensor_(ATTN_RANK_ID_INDEX) = -1;
+    tpBatchInfoTensor_(LAYER_INDEX_INDEX) = 1;
+    for (uint32_t i = 0; i < expertNumPerMoe_; ++i) {
+        epRecvCountOutTensor_(i) = 0;
+    }
+    SyncFunc<HardEvent::S_MTE3>();
+    DataCopyPad(batchInfoGMTensor_, tpBatchInfoTensor_,
+        {1U, (uint32_t)(sizeof(int64_t) * fields), 0U, 0U, 0U});
+    DataCopyPad(epRecvCountRoutedGMTensor_, epRecvCountOutTensor_,
+        {1U, (uint32_t)(sizeof(int64_t) * expertNumPerMoe_), 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE3_S>();
+}
+#endif
 
 template <TemplateMC2TypeClass>
 __aicore__ inline uint32_t AfdAsyncDispatchRecv<TemplateMC2TypeFunc>::WaitFromAttn()

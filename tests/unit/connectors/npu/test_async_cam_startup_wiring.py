@@ -166,6 +166,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     runner.connector = connector
     runner._failure = runner._layered_executor = runner._mega_executor = None
     runner.requested_mode = mode
+    runner.session = sys.modules["afd_plugin.connectors.base"].FFNExecutionSession()
     return runner, connector
 
 
@@ -546,7 +547,14 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
         assert startup.plan.layer_ids == (2, 5)
         startup.mode = "full"
 
+    session = connector_module.BF16PushCAMSession("bf16", startup)
+
+    def warmup(**kwargs):
+        assert session.comm_id == connector_module.CAM_COMM_ID
+        calls.append("transaction")
+
     def capture():
+        assert session.comm_id != connector_module.CAM_COMM_ID
         calls.append("capture")
         if capture_fails:
             raise RuntimeError("capture failed")
@@ -570,7 +578,8 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
             tp_size=1,
             graph_startup_chunks=lambda: 2,
         ),
-        _ffn_forward_connector_driven=lambda **kw: calls.append("transaction"),
+        session=session,
+        _ffn_forward_connector_driven=warmup,
         _wait_graph_device=lambda event: calls.append("device-done"),
         _initialize_graph=lambda stream: calls.append("graph-resources"),
         _capture_graph=capture,

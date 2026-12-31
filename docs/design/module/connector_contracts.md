@@ -352,10 +352,12 @@ for the timeouts and rebuild requirement.
 ### Ascend 910C Async CAM sessions
 
 `CAMAsyncAFDConnector` owns configuration, topology, the HCCL group, startup,
-payload validation and final cleanup decisions. It selects one session at
-construction: `PushCAMSession` or `PullCAMSession`, both in
-`async_cam_runtime/async_cam_session.py`. Push keeps a FIFO per Attention
-stage and separate FFN receive/send calls. Pull owns one in-flight window across
+payload validation and final cleanup decisions. It selects a session in
+`async_cam_runtime/async_cam_session.py` at construction. `PushCAMSession` keeps
+a FIFO per Attention stage and separate FFN receive/send calls. Its 910B3 BF16
+subclass `BF16PushCAMSession` coordinates
+[bounded receives and shutdown](../npu/async_ffn_runtime.md#910b3-bf16-push).
+`PullCAMSession` owns one in-flight window across
 stages, native publish/combine, status/idle/source state and quiet/drain/stopped.
 Mega's fused FFN operation owns its receive/compute/send transaction; the public
 FFN receive/send methods reject Pull use.

@@ -407,5 +407,23 @@ the host tiler's default of 408 MiB to the group. For 2A2F with 4,096 rows,
 hidden size 2,048 and top-k 6, even 96 MiB is too small for the Attention
 payload plus metadata. Use at least 97 MiB for that layout.
 
-The original quantized V4 kernels and their admission rules remain separate.
-The port retains the original CAM receive loop, combine window and DBO rules.
+### Stopping a 910B3 BF16 Push deployment
+
+Rebuild the CAM operators and deploy the same plugin and operators on both
+roles. The BF16 TP1 service polls for a bounded time so an idle FFN can
+finish a replay batch. An idle receive sets all expert counts to zero and
+skips the reply. A real dispatch with zero local expert rows still gets its
+reply. Graph warmup and the quantized V4 path retain blocking receives.
+
+Give both vLLM servers time to drain. On the tested 4A4F MP deployment, set
+`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=25` in both environments and pass
+`--shutdown-timeout 35` to both servers. Increase the timeouts for longer
+requests. A zero server timeout requests an immediate abort.
+
+Stop new requests and send SIGTERM to both server processes within the
+grace period. Attention finishes outstanding combines and synchronizes the
+device before announcing that it has stopped dispatching. FFN continues
+serving until all Attention ranks have announced this, then finishes its
+current batch. All ranks rendezvous before releasing the communication
+windows. Stopping only FFN while leaving Attention running can exhaust the
+grace period.

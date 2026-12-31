@@ -30,6 +30,9 @@ from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
     AsyncCAMMegaExecutor,
 )
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    BF16PushCAMSession,
+)
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
     POLL_SECONDS,
@@ -231,6 +234,9 @@ class AsyncNPUFFNModelRunner:
                 done.record()
                 self._wait_graph_device(done)
                 self.connector.graph_startup.phase("warmup")
+            if isinstance(self.session, BF16PushCAMSession):
+                self.session.enable_service()
+            if self.effective_mode == "full":
                 stream = torch.npu.Stream(device=self.device)
                 stream.wait_stream(torch.npu.current_stream(self.device))
                 self._initialize_graph(stream)
@@ -313,8 +319,8 @@ class AsyncNPUFFNModelRunner:
         if not self._graph_pending:
             raise RuntimeError("Async FFN has no pending replay")
         try:
-            # One fence per bounded batch. The original DR cannot be cancelled;
-            # a blocked batch retains its graph, model and communication buffers.
+            # One fence per batch. Even a bounded idle receive must finish
+            # before the shutdown handshake can release graph resources.
             torch.npu.synchronize()
             self.session.after_step()
         except Exception as exc:

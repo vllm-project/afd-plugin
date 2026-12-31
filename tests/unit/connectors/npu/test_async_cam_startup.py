@@ -211,6 +211,7 @@ def test_capacity_matches_native_float32_factor(monkeypatch):
         ["pull_v1:layout", "push"],
         ["bf16_v1:layout", "push"],
         ["bf16_v1:128:layout", "bf16_v1:256:layout"],
+        ["bf16_v1:256:layout", "bf16_v1:256:bounded_push_v1:layout"],
     ],
 )
 def test_matching_transport_even_in_eager_mode(transports):

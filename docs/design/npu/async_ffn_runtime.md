@@ -162,6 +162,22 @@ zero. Test reports distinguish successful inference from cleanup, and forced
 termination must not be described as normal shutdown. Single-stream eager and synchronous
 stopping policies retain their connector/process-level cleanup boundaries.
 
+### 910B3 BF16 Push
+
+Both roles negotiate bounded service receives before HCCL initialization.
+After blocking warmup and before FULL capture, FFN selects the service
+operator mode. Eager selects it before its first step. On an idle poll,
+all vector cores agree on a negative source rank. Zero expert counts and a
+valid layer index allow the graph to finish without sending a reply.
+
+The worker fences each eager or FULL batch. The session checks the Store
+between batches, at most once per 100 ms during normal service and after each
+batch during local shutdown. A local stop keeps FFN serving outstanding
+requests. Attention publishes `push_quiet` only after all combines and a
+device fence. Once every Attention rank is quiet, all workers rendezvous
+at `push_stopped` before releasing resources. See the
+[shutdown procedure](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#stopping-a-910b3-bf16-push-deployment).
+
 ### Opt-in Pull execution session
 
 `connector_extra_config.ffn_mega_moe=true` selects Pull; Push remains the default.

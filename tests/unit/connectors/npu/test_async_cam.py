@@ -30,6 +30,59 @@ def cam(monkeypatch):
     )
 
 
+def test_bf16_push_waits_for_all_producers_and_receivers(cam):
+    first, last, receiver, peer = startup_world()
+    session = cam.connector_module.BF16PushCAMSession("bf16", receiver)
+    assert session.requires_drain
+    assert session.keep_serving(False)
+    first._publish("push_quiet")
+    assert session.keep_serving(True)
+    with pytest.raises(RuntimeError, match="producers are live"):
+        session.finish_receiver()
+    last._publish("push_quiet")
+    assert not session.keep_serving(True)
+    assert not session.keep_serving(False)
+    with pytest.raises(RuntimeError, match="receiver is live"):
+        session.prepare_close(True)
+    for rank in (first, last, peer):
+        rank._publish("push_stopped")
+    session.finish_receiver()
+    session.prepare_close(True)
+    assert first._store.check(first._keys("push_stopped", range(4)))
+
+
+def test_bf16_push_quiet_requires_completed_combine_and_device_fence(cam):
+    producer, receiver = startup_world(1, 1)
+    session = cam.connector_module.BF16PushCAMSession("bf16", producer)
+    quiet = producer._keys("push_quiet", range(1))
+    session.prepare_close(False)
+    session.pending[0] = [object()]
+    with pytest.raises(RuntimeError, match="combine is pending"):
+        session.prepare_close(True)
+    assert not producer._store.check(quiet)
+    fence = sys.modules["torch"].npu.synchronize
+    fence.assert_not_called()
+    session.pending.clear()
+    fence.side_effect = RuntimeError("device failure")
+    with pytest.raises(RuntimeError, match="device failure"):
+        session.prepare_close(True)
+    assert not producer._store.check(quiet)
+    fence.side_effect = None
+    receiver._publish("push_stopped")
+    session.prepare_close(True)
+    assert producer._store.check(quiet)
+
+
+def test_bf16_push_propagates_peer_failure_during_shutdown(cam):
+    producer, receiver = startup_world(1, 1)
+    session = cam.connector_module.BF16PushCAMSession("bf16", receiver)
+    producer.fail(RuntimeError("producer failed"))
+    with pytest.raises(RuntimeError, match="producer failed"):
+        session.keep_serving(True)
+    with pytest.raises(RuntimeError, match="retain resources"):
+        session.validate_shutdown()
+
+
 def test_async_connector_calls_cam_shaped_ops(cam):
     h = cam.create(pcp_size=3)
     connector, fake_torch = h.connector, h.torch

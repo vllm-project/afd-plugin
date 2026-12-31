@@ -46,6 +46,7 @@ from afd_plugin.connectors.metadata import (
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
     CAM_COMM_ID,
+    BF16PushCAMSession,
     PullCAMSession,
     PushCAMSession,
 )
@@ -58,7 +59,11 @@ from afd_plugin.distributed import (
     create_hccl_process_group_options,
     init_afd_process_group,
 )
-from afd_plugin.validation import CAM_MAX_SOURCE_ROWS, cam_receive_capacity
+from afd_plugin.validation import (
+    CAM_MAX_SOURCE_ROWS,
+    cam_receive_capacity,
+    is_v2_lite_bf16,
+)
 
 if TYPE_CHECKING:
     from torch.distributed import Store
@@ -308,8 +313,16 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 receive_capacity=cam_receive_capacity(),
             )
             if extra_info.ffn_mega_moe
-            else PushCAMSession(self.activation_dtype)
+            else self._push_session()
         )
+
+    def _push_session(self) -> PushCAMSession:
+        if self.dynamic_quant == 0 and is_v2_lite_bf16(self.vllm_config):
+            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+            if get_ascend_device_type() == AscendDeviceType.A2:
+                return BF16PushCAMSession(self.activation_dtype, self.graph_startup)
+        return PushCAMSession(self.activation_dtype)
 
     @property
     def comm_args(self) -> Tensor | None:
@@ -424,9 +437,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.max_num_batched_tokens,
             )
         )
+        signature = self._session.signature_prefix + signature
         if self.dynamic_quant == 0:
             signature = f"bf16_v1:{self.hccl_buffer_size_mb}:" + signature
-        signature = self._session.signature_prefix + signature
         self.graph_startup.initialize(store, signature)
         if self.graph_startup.mode == "full":
             try:
