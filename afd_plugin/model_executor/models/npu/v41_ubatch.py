@@ -8,6 +8,7 @@ from copy import copy
 from dataclasses import is_dataclass, replace
 from functools import partial
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -35,10 +36,13 @@ from afd_plugin.model_executor.models.npu.v41_microbatch import (
     validate_engram_slices,
 )
 from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
-from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
 from afd_plugin.v1.worker.npu.attention_metadata import (
     materialize_attention_metadata_by_layer,
 )
+from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 class _StagePCP(AscendPCPManager):
