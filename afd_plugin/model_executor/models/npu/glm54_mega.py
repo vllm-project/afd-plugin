@@ -48,7 +48,7 @@ def is_glm54_mega_config(config: VllmConfig) -> bool:
     model_config = config.model_config
     hf = model_config.hf_config
     text = _glm54_text_config(config)
-    architectures = getattr(hf, "architectures", ())
+    architectures = getattr(hf, "architectures", None) or ()
     return (
         getattr(hf, "model_type", None) in _GLM54_MEGA_MODEL_TYPES
         or getattr(text, "model_type", None) in _GLM54_MEGA_MODEL_TYPES
@@ -182,7 +182,9 @@ def extract_glm54_mega_expert_weights(
     from vllm_ascend.quantization.quant_type import QuantType
 
     layers = tuple(layers)
-    result: dict[int, LayerWeights] = {}
+    pending: list[tuple[int, _ExpertWeights, object]] = []
+    quant_types: set[object] = set()
+    seen_banks: set[int] = set()
     for descriptor in plan.ffn_modules:
         layer = layers[descriptor.canonical_module_slot]
         moe = cast("DeepseekV2MoE", layer.mlp)
@@ -190,26 +192,39 @@ def extract_glm54_mega_expert_weights(
         owner = experts.routed_experts
         if owner.moe_config.moe_parallel_config.enable_eplb:
             raise ValueError("Mega GLM-5.4 routed experts require static weights")
-        if experts.quant_type == QuantType.W8A8MXFP:
-            take_weights = _take_owner_w8a8_weights
-        elif experts.quant_type == QuantType.W4A8MXFP:
-            take_weights = _take_owner_w4a8_weights
-        else:
+        if experts.quant_type not in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             raise ValueError(
                 "Mega GLM-5.4 routed experts require W4A8/W8A8 MXFP weights"
             )
         parallel = owner.moe_config.moe_parallel_config
         if parallel.ep_rank != rank:
             raise ValueError("FFN EP rank must own contiguous experts")
-        if descriptor.physical_bank in result:
+        if descriptor.physical_bank in seen_banks:
             raise ValueError("GLM-5.4 Mega physical bank has multiple owners")
-        result[descriptor.physical_bank] = take_weights(
+        seen_banks.add(descriptor.physical_bank)
+        pending.append((descriptor.physical_bank, owner, experts.quant_type))
+        quant_types.add(experts.quant_type)
+
+    if not pending:
+        raise ValueError("GLM-5.4 Mega FFN requires at least one routed expert bank")
+    if len(quant_types) != 1:
+        raise ValueError(
+            "Mega GLM-5.4 requires the same routed-expert quantization format "
+            "across all layers"
+        )
+
+    result: dict[int, LayerWeights] = {}
+    for bank, owner, quant_type in pending:
+        take_weights = (
+            _take_owner_w8a8_weights
+            if quant_type == QuantType.W8A8MXFP
+            else _take_owner_w4a8_weights
+        )
+        result[bank] = take_weights(
             owner,
             hidden=hidden,
             intermediate=intermediate,
         )
-    if not result:
-        raise ValueError("GLM-5.4 Mega FFN requires at least one routed expert bank")
     return result
 
 

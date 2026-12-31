@@ -16,6 +16,7 @@ torch = pytest.importorskip("torch")
 from torch import Tensor, nn  # noqa: E402
 
 from afd_plugin.config import CAMP2P_CONNECTOR, MEGA_CONNECTOR  # noqa: E402
+from afd_plugin.connectors.npu.async_mega import mega_weights  # noqa: E402
 from afd_plugin.model_executor.ffn.execution import FfnExecutionCall  # noqa: E402
 from afd_plugin.model_executor.models.npu import glm54, glm54_mega  # noqa: E402
 from afd_plugin.model_executor.models.npu.glm54 import (  # noqa: E402
@@ -78,6 +79,33 @@ def test_mega_model_spec_dispatches_glm54(mega_model_config):
 
     assert spec.hidden_size == 6144
     assert spec.num_experts == 256
+
+
+def test_mega_model_spec_preserves_deepseek_with_none_architectures():
+    from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+        get_mega_model_spec,
+    )
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v4",
+                architectures=None,
+                hidden_size=4096,
+                moe_intermediate_size=2048,
+                n_routed_experts=256,
+                num_experts_per_tok=6,
+                expert_dtype="fp4",
+                swiglu_limit=10.0,
+            )
+        ),
+        additional_config={},
+        kernel_config=SimpleNamespace(moe_backend="auto"),
+    )
+
+    spec = get_mega_model_spec(config)
+
+    assert (spec.hidden_size, spec.num_experts) == (4096, 256)
 
 
 def _plan() -> Glm54ExecutionPlan:
@@ -347,11 +375,15 @@ def _w4a8_owner():
             requires_grad=False,
         ),
         w13_weight_scale=nn.Parameter(
-            torch.arange(1, 1 + 2 * 128 * 2, dtype=torch.uint8).reshape(1, 2, 128, 2),
+            torch.arange(1, 1 + 2 * 128 * 2, dtype=torch.uint8)
+            .reshape(1, 128, 2, 2)
+            .transpose(1, 2),
             requires_grad=False,
         ),
         w2_weight_scale=nn.Parameter(
-            torch.arange(1, 1 + 1 * 128 * 2, dtype=torch.uint8).reshape(1, 1, 128, 2),
+            torch.arange(1, 1 + 1 * 128 * 2, dtype=torch.uint8)
+            .reshape(1, 128, 1, 2)
+            .transpose(1, 2),
             requires_grad=False,
         ),
     )
@@ -439,15 +471,12 @@ def test_mega_ffn_extracts_w4a8_packing_axes_without_duplicate_storage(monkeypat
     original_scale1 = owner.w13_weight_scale.detach().clone()
     original_scale2 = owner.w2_weight_scale.detach().clone()
 
-    def convert(w1, w2, s1, s2, *, hidden, intermediate):
-        assert (hidden, intermediate) == (128, 64)
-        assert tuple(w1.shape) == (1, 128, 64)
-        assert tuple(w2.shape) == (1, 128, 32)
-        assert tuple(s1.shape) == (1, 128, 2, 2)
-        assert tuple(s2.shape) == (1, 128, 1, 2)
-        return [w1.contiguous() + 1], [w2.contiguous() + 2], [s1], [s2]
+    def packed_weight(weight, shape):
+        assert weight.dtype == torch.uint8
+        assert tuple(weight.shape) == shape
+        return weight
 
-    monkeypatch.setattr(glm54_mega, "convert_expert_weights", convert)
+    monkeypatch.setattr(mega_weights, "_packed_weight", packed_weight)
     weights = glm54_mega.extract_glm54_mega_expert_weights(
         layers,
         plan,
@@ -457,12 +486,14 @@ def test_mega_ffn_extracts_w4a8_packing_axes_without_duplicate_storage(monkeypat
     )
 
     assert set(weights) == {26}
-    assert torch.equal(weights[26][0][0], original_weight1.transpose(1, 2) + 1)
-    assert torch.equal(weights[26][1][0], original_weight2.transpose(1, 2) + 2)
+    assert torch.equal(weights[26][0][0], original_weight1.transpose(1, 2))
+    assert torch.equal(weights[26][1][0], original_weight2.transpose(1, 2))
     assert torch.equal(weights[26][2][0], original_scale1.transpose(1, 2))
     assert torch.equal(weights[26][3][0], original_scale2.transpose(1, 2))
-    assert torch.equal(owner.w13_weight, original_weight1 + 1)
-    assert torch.equal(owner.w2_weight, original_weight2 + 2)
+    assert weights[26][2][0].is_contiguous()
+    assert weights[26][3][0].is_contiguous()
+    assert torch.equal(owner.w13_weight, original_weight1)
+    assert torch.equal(owner.w2_weight, original_weight2)
     assert weights[26][0][0].data_ptr() == owner.w13_weight.data_ptr()
     assert weights[26][1][0].data_ptr() == owner.w2_weight.data_ptr()
     assert weights[26][0][0].untyped_storage().data_ptr() == (
@@ -482,6 +513,71 @@ def test_mega_ffn_extracts_w4a8_packing_axes_without_duplicate_storage(monkeypat
     assert repeated[26] is weights[26]
     assert repeated[26][0][0].data_ptr() == weights[26][0][0].data_ptr()
     assert repeated[26][2][0].data_ptr() == weights[26][2][0].data_ptr()
+
+
+def test_mega_ffn_rejects_non_native_w4a8_scale_layout(monkeypatch):
+    quant_type = object()
+    _install_fake_quant_type(monkeypatch, object(), w4a8_quant_type=quant_type)
+    owner = _w4a8_owner()
+    owner.w13_weight_scale = nn.Parameter(
+        torch.zeros(1, 2, 128, 2, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layers: list[SimpleNamespace | None] = [None] * 83
+    layers[26] = SimpleNamespace(
+        mlp=SimpleNamespace(
+            experts=SimpleNamespace(quant_type=quant_type, routed_experts=owner),
+            n_local_physical_experts=1,
+        )
+    )
+    plan = Glm54ExecutionPlan(
+        calls=(Glm54FfnCall(0, 26, 26, 26, 0, 0),),
+        physical_banks=(26,),
+        canonical_modules=(26,),
+    )
+
+    with pytest.raises(ValueError, match="contiguous output-major expert scales"):
+        glm54_mega.extract_glm54_mega_expert_weights(
+            layers,
+            plan,
+            rank=0,
+            hidden=128,
+            intermediate=64,
+        )
+
+    assert not hasattr(owner, "_afd_mega_w4a8_owned_weights")
+
+
+def test_mega_ffn_rejects_mixed_routed_expert_quant_formats(monkeypatch):
+    w8a8 = object()
+    w4a8 = object()
+    _install_fake_quant_type(monkeypatch, w8a8, w4a8_quant_type=w4a8)
+    w4a8_owner = _w4a8_owner()
+    w8a8_owner = _w8a8_owner()
+    layers: list[SimpleNamespace | None] = [None] * 83
+    for slot, quant_type, owner in (
+        (26, w4a8, w4a8_owner),
+        (82, w8a8, w8a8_owner),
+    ):
+        layers[slot] = SimpleNamespace(
+            mlp=SimpleNamespace(
+                experts=SimpleNamespace(quant_type=quant_type, routed_experts=owner),
+                n_local_physical_experts=1,
+            )
+        )
+
+    with pytest.raises(ValueError, match="same routed-expert quantization format"):
+        glm54_mega.extract_glm54_mega_expert_weights(
+            layers,
+            _plan(),
+            rank=0,
+            hidden=128,
+            intermediate=64,
+        )
+
+    assert not hasattr(w4a8_owner, "_afd_mega_w4a8_owned_weights")
+    assert not hasattr(w8a8_owner, "_afd_mega_w8a8_owned_weights")
+    assert w8a8_owner._mxfp8_moe_buffers != {}
 
 
 def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
