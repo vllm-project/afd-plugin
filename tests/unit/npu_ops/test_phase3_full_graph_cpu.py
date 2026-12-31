@@ -127,10 +127,12 @@ class TestUnsupportedCombinations:
             ExecutionPlan(batch_partition=BatchPartition.WHOLE_BATCH,
                           scheduling_policy=SchedulingPolicy.DBO).validate()
 
-    def test_ubatch_size_3_rejected(self):
-        with pytest.raises(ValueError):
-            resolve_execution_plan(
-                _make_vllm_config(enable_dbo=False, ubatch_size=3))
+    def test_serial_plan_preserves_three_windows(self):
+        # V4.1 checks the two-stage limit at admission, after generic planning.
+        plan = resolve_execution_plan(
+            _make_vllm_config(enable_dbo=False, ubatch_size=3))
+        assert plan.uses_serial_microbatch
+        assert plan.num_ubatches == 3
 
 
 # ===========================================================================
@@ -163,8 +165,7 @@ class TestCaptureBufferContract:
         bufs = _MockBufferSet(num_windows)
         ids_before = (id(bufs.issue_domain),
                       [id(c) for c in bufs.txn_cells],
-                      id(bufs.valid_tokens), bus_valid_ptr(bufs)
-                      if False else bufs.valid_tokens.ctypes.data)
+                      id(bufs.valid_tokens), bufs.valid_tokens.ctypes.data)
         for phase in ("eager", "capture", "replay", "eager"):
             bufs.step(phase, valid=7, window=num_windows - 1)
         assert id(bufs.issue_domain) == ids_before[0]
