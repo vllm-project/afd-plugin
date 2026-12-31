@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Convert output-major MXFP4 expert tensors to Mega kernel storage."""
+"""Convert output-major MXFP4/MXFP8 expert tensors to Mega kernel storage."""
 
 from __future__ import annotations
 
@@ -87,6 +87,50 @@ def convert_expert_weights(
     w1 = _packed_weight(weight1, (local, 2 * intermediate, hidden // 2))
     w2 = _packed_weight(weight2, (local, hidden, intermediate // 2))
     return [w1], [w2], [scale1], [scale2]
+
+
+def convert_expert_weights_w8a8(
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    scale1: torch.Tensor,
+    scale2: torch.Tensor,
+    *,
+    hidden: int,
+    intermediate: int,
+) -> LayerWeights:
+    """Validate output-major MXFP8 expert weights for the Mega A8W8 path.
+
+    The target endpoint consumes unpacked FP8 E4M3 weights and packed
+    group-32 E8M0 scales.  Unlike the W4A8 helper, this function does not
+    repack storage; model adapters pass native post-load views with the
+    output-major axes expected by the target tiling check.
+    """
+    local = weight1.shape[0]
+    for weight, n, k in (
+        (weight1, 2 * intermediate, hidden),
+        (weight2, hidden, intermediate),
+    ):
+        if weight.dtype != torch.float8_e4m3fn or tuple(weight.shape) != (
+            local,
+            n,
+            k,
+        ):
+            raise ValueError(
+                "Expected output-major FP8 E4M3 expert weights for Mega A8W8"
+            )
+        if not weight.is_contiguous():
+            raise ValueError(
+                "Mega A8W8 requires contiguous output-major expert weights"
+            )
+    for scale, n, k in (
+        (scale1, 2 * intermediate, hidden),
+        (scale2, hidden, intermediate),
+    ):
+        if scale.dtype != torch.uint8 or tuple(scale.shape) != (local, n, k // 64, 2):
+            raise ValueError("Expected output-major packed group-32 E8M0 scales")
+        if not scale.is_contiguous():
+            raise ValueError("Mega requires contiguous output-major expert scales")
+    return [weight1], [weight2], [scale1], [scale2]
 
 
 def pack_layer_weights(weights: Mapping[int, LayerWeights]) -> LayerWeights:

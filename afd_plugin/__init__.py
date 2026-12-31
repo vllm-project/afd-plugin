@@ -197,6 +197,9 @@ _GLM54_MODEL_REGISTRATIONS = MappingProxyType(
         "AFDGlm54SyncFFN": (
             "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
         ),
+        "AFDGlm54MegaFFN": (
+            "afd_plugin.model_executor.models.npu.glm54_mega:AFDGlm54MegaFFN"
+        ),
         "AFDGlm54TextOnlyConditionalGeneration": (
             "afd_plugin.model_executor.models.npu.glm54_a:"
             "AFDGlm54TextOnlyConditionalGeneration"

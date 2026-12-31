@@ -154,6 +154,9 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
                 "AFDGlm54SyncFFN": (
                     "afd_plugin.model_executor.models.npu.glm54:AFDGlm54SyncFFN"
                 ),
+                "AFDGlm54MegaFFN": (
+                    "afd_plugin.model_executor.models.npu.glm54_mega:AFDGlm54MegaFFN"
+                ),
                 "AFDGlm54TextOnlyConditionalGeneration": (
                     "afd_plugin.model_executor.models.npu.glm54_a:"
                     "AFDGlm54TextOnlyConditionalGeneration"

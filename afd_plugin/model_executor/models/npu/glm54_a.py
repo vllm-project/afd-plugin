@@ -3,8 +3,10 @@
 """GLM-5.4 Attention-role AFD adapter for the 0.36 stack.
 
 This module targets vLLM 0.36 plus the Ascend GLM-5.4 support.  It keeps the
-native loop, attention, KV and SFA implementation and replaces only the MoE
-allocation with one parameter-free remote proxy per logical slot.
+native loop, attention, KV and SFA implementation.  Synchronous CAMP2P uses
+one parameter-free remote proxy per logical slot; async Mega keeps the gate
+and shared experts locally, shares them across a physical bank, and sends only
+routed experts to the FFN role.
 """
 
 from __future__ import annotations
@@ -16,14 +18,15 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models import deepseek_v2 as native_v2
 from vllm_ascend.models.glm54 import model as native_glm
 
 from afd_plugin.compat.patches.npu.glm54_config import (
     validate_glm54_afd_common_config,
 )
-from afd_plugin.config import CAMP2P_CONNECTOR, parse_afd_config
-from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy
+from afd_plugin.config import CAMP2P_CONNECTOR, MEGA_CONNECTOR, parse_afd_config
+from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
     AFDModelHooks,
@@ -41,6 +44,81 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (
 class _PendingKv:
     weight: torch.Tensor | None = None
     scales: set[str] = field(default_factory=set)
+
+
+class AFDGlm54MegaMoE(nn.Module):
+    """GLM-5.4 gate and shared experts local to Attention for Async Mega.
+
+    Routed experts are remote and parameter-free.  The gate routes once on
+    Attention; the Async Mega runner sends already-scaled top-k weights to the
+    FFN role, which must not apply the routed scale again.
+    """
+
+    def __init__(
+        self,
+        *,
+        config,
+        layer_idx: int,
+        prefix: str,
+        vllm_config: VllmConfig,
+    ) -> None:
+        super().__init__()
+        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+        self.shared_experts = (
+            native_v2.DeepseekV2MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size
+                * config.n_shared_experts,
+                hidden_act=config.hidden_act,
+                quant_config=vllm_config.quant_config,
+                reduce_results=False,
+                is_sequence_parallel=False,
+                prefix=f"{prefix}.shared_experts",
+            )
+            if config.n_shared_experts
+            else None
+        )
+        self.gate = ReplicatedLinear(
+            config.hidden_size,
+            config.n_routed_experts,
+            bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.gate",
+        )
+        # Ascend's unquantized linear method materializes this FP32 view after
+        # loading; the Mega attention-gate route consumes it directly.
+        self.gate.precast_fp32_weight = True
+        self.gate.tid2eid = None
+        self.gate.e_score_correction_bias = (
+            nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
+            if getattr(config, "topk_method", None) == "noaux_tc"
+            else None
+        )
+        self.experts = build_expert(
+            vllm_config,
+            gate=self.gate,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=config.norm_topk_prob,
+            routed_scaling_factor=self.routed_scaling_factor,
+            routed_scale_mode=native_v2.RoutedScaleMode.ROUTER,
+            scoring_func=getattr(config, "scoring_func", "softmax"),
+            num_expert_group=getattr(config, "n_group", 1),
+            topk_group=getattr(config, "topk_group", 1),
+            prefix=f"{prefix}.experts",
+        )
+        # The F role keys Mega weights by physical bank, not logical loop slot.
+        self.experts.layer_idx = layer_idx
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.experts(
+            hidden_states,
+            router_logits=hidden_states,
+            attention_gate=self.gate,
+            shared_experts=self.shared_experts,
+        )
 
 
 class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
@@ -100,6 +178,7 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             and layer_idx % moe_layer_freq == 0
         )
         self.is_moe_layer = is_moe_layer
+        afd_config = parse_afd_config(vllm_config, validate=False)
         self.use_sequence_parallel_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
@@ -126,8 +205,18 @@ class AFDGlm54DecoderLayer(native_v2.DeepseekV2DecoderLayer):
             reduce_results=not self.use_sequence_parallel_moe,
             **attn_kwargs,
         )
+        self.mlp: nn.Module
         if is_moe_layer:
-            self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
+            if afd_config.connector == MEGA_CONNECTOR:
+                layout = native_glm.expand_glm54_config(config)
+                self.mlp = AFDGlm54MegaMoE(
+                    config=config,
+                    layer_idx=int(layout.physical_layer(layer_idx)),
+                    prefix=f"{prefix}.mlp",
+                    vllm_config=vllm_config,
+                )
+            else:
+                self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
         else:
             self.mlp = native_v2.DeepseekV2MLP(
                 hidden_size=config.hidden_size,
@@ -154,8 +243,10 @@ class AFDGlm54LaterCycleLayer(native_glm.Glm54LaterCycleLayer):
     # Upstream: vllm_ascend.models.glm54.model.Glm54LaterCycleLayer.
     # Patch reason: native later cycles share source.mlp, fixing the call site
     # to the source layer index.
-    # Patch functionality: retain LoopAttention/norm sharing but allocate a
-    # fresh parameter-free proxy for this logical slot.
+    # Patch functionality: retain LoopAttention/norm sharing; synchronous
+    # CAMP2P allocates a fresh proxy for this logical slot, while Async Mega
+    # shares the source physical-bank MoE with its local gate and shared
+    # experts.
     def __init__(self, source, prefix, window, vllm_config) -> None:
         nn.Module.__init__(self)
         self.hidden_size = source.hidden_size
@@ -169,7 +260,11 @@ class AFDGlm54LaterCycleLayer(native_glm.Glm54LaterCycleLayer):
             window,
             vllm_config,
         )
-        self.mlp = RemoteFFNProxy(layer_idx=self.layer_idx)
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        if afd_config.connector == MEGA_CONNECTOR:
+            self.mlp = source.mlp
+        else:
+            self.mlp = RemoteFFNProxy(layer_idx=self.layer_idx)
         self.input_layernorm = source.input_layernorm
         self.post_attention_layernorm = source.post_attention_layernorm
 
@@ -185,6 +280,7 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
         # ### PATCH START: role-local GLM construction
         nn.Module.__init__(self)
         self.vllm_config = vllm_config
+        self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.compilation_config = vllm_config.compilation_config
         self._allow_aot_compile = False
         self.do_not_compile = True
@@ -283,12 +379,14 @@ class AFDGlm54Model(AFDModelHooks, native_glm.Glm54Model):
         # ### PATCH END: role-local GLM construction
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
-        """Return the logical MoE call slots for this A-role manifest."""
+        """Return the logical slots for CAMP2P or physical banks for Mega."""
+        if self.afd_config.connector == MEGA_CONNECTOR:
+            return self._afd_plan.physical_banks
         return tuple(call.logical_slot for call in self._afd_plan.calls)
 
 
 class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
-    """Attention-role GLM-5.4 causal LM for synchronous CAMP2P."""
+    """Attention-role GLM-5.4 causal LM for CAMP2P and Async Mega."""
 
     model_cls = AFDGlm54Model
     model: AFDGlm54Model
@@ -297,10 +395,26 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
         afd_config = parse_afd_config(vllm_config, validate=False)
         if afd_config.role != "attention":
             raise ValueError("AFDGlm54ForCausalLM requires the Attention role")
-        if afd_config.connector != CAMP2P_CONNECTOR:
+        if afd_config.connector not in (CAMP2P_CONNECTOR, MEGA_CONNECTOR):
             raise ValueError(
-                "AFDGlm54ForCausalLM requires CAMP2pAFDConnector; "
-                "the Mega A runner is a separate adapter"
+                "AFDGlm54ForCausalLM requires CAMP2pAFDConnector or "
+                "CAMAsyncMegaAFDConnector"
+            )
+        if (
+            afd_config.connector == MEGA_CONNECTOR
+            and not afd_config.compute_gate_on_attention
+        ):
+            raise ValueError(
+                "AFDGlm54ForCausalLM Mega requires compute_gate_on_attention; "
+                "the router and shared experts must stay on Attention"
+            )
+        if (
+            afd_config.connector == MEGA_CONNECTOR
+            and vllm_config.parallel_config.tensor_parallel_size != 1
+        ):
+            raise ValueError(
+                "AFDGlm54ForCausalLM Mega currently requires "
+                "tensor_parallel_size=1; shared-expert TP reduction is not implemented"
             )
         validate_glm54_afd_common_config(vllm_config)
         self.afd_config = afd_config
@@ -396,7 +510,7 @@ class AFDGlm54ForCausalLM(AFDCausalLMHooks, native_glm.Glm54ForCausalLM):
         filtered = filter_glm54_role_weights(
             physical_weights(),
             role="attention",
-            routes_on_attention=False,
+            routes_on_attention=self.afd_config.connector == MEGA_CONNECTOR,
         )
         loaded = native_glm.AscendGlmMoeDsaForCausalLM.load_weights(
             self,
@@ -435,6 +549,7 @@ __all__ = [
     "AFDGlm54DecoderLayer",
     "AFDGlm54ForCausalLM",
     "AFDGlm54LaterCycleLayer",
+    "AFDGlm54MegaMoE",
     "AFDGlm54Model",
     "AFDGlm54TextOnlyConditionalGeneration",
 ]

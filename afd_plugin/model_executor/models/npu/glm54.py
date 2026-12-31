@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from copy import copy
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -107,7 +107,7 @@ class Glm54FfnShell(nn.Module):
             raise ValueError(
                 f"GLM-5.4 logical slot {layer_idx} is not a remote FFN call"
             )
-        block = self.model.layers[canonical].mlp
+        block = cast(_Glm54FfnLayer, self.model.layers[canonical]).mlp
         return block(hidden_states)
 
 
@@ -124,15 +124,11 @@ def _load_glm54_native() -> SimpleNamespace:
     )
 
 
-class AFDGlm54SyncFFN(Glm54FfnShell):
-    """F-only sync CAMP2P GLM-5.4 shell backed by the pinned native MoE.
+class _Glm54NativeFFN(Glm54FfnShell):
+    """Build and load each native MoE once for both GLM FFN connectors."""
 
-    The shell builds only the canonical MoE owners.  It does not construct a
-    Glm54Model, attention, KV, or the A-side SFA implementation.  Native MoE
-    construction and weight loading are resolved lazily so the host shell can
-    still be tested without vLLM-Ascend.
-    """
-
+    connector: str
+    routes_on_attention = False
     fall_back_to_pt_during_load = False
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -146,12 +142,11 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
     ) -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         if afd_config.role != "ffn":
-            raise ValueError("AFDGlm54SyncFFN requires the FFN role")
-        if afd_config.connector != CAMP2P_CONNECTOR:
-            raise ValueError(
-                "AFDGlm54SyncFFN requires CAMP2pAFDConnector; "
-                "use the Mega F model for async Mega"
-            )
+            raise ValueError(f"{type(self).__name__} requires the FFN role")
+        if afd_config.connector != self.connector:
+            raise ValueError(f"{type(self).__name__} requires {self.connector}")
+        if self.routes_on_attention and not afd_config.compute_gate_on_attention:
+            raise ValueError("AFDGlm54MegaFFN requires compute_gate_on_attention")
         validate_glm54_afd_common_config(vllm_config)
         validate_glm54_afd_ffn_effective_config(vllm_config)
         del prefix  # The F-only shell is a top-level model with canonical names.
@@ -188,13 +183,21 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
             routed_scale_mode = native.deepseek_v2.RoutedScaleMode.OUTPUT_FP16_GUARD
 
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
-            return native.deepseek_v2.DeepseekV2MoE(
-                config=text_config,
+            moe_config = text_config
+            if self.routes_on_attention:
+                moe_config = copy(text_config)
+                object.__setattr__(moe_config, "n_shared_experts", None)
+            moe = native.deepseek_v2.DeepseekV2MoE(
+                config=moe_config,
                 parallel_config=role_vllm_config.parallel_config,
                 quant_config=role_vllm_config.quant_config,
                 prefix=descriptor.module_prefix,
                 routed_scale_mode=routed_scale_mode,
             )
+
+            if self.routes_on_attention:
+                _drop_mega_f_router(moe)
+            return moe
 
         super().__init__(plan=plan, build_moe=build_moe)
         self.vllm_config = role_vllm_config
@@ -229,9 +232,36 @@ class AFDGlm54SyncFFN(Glm54FfnShell):
         filtered = filter_glm54_role_weights(
             physical_weights(),
             role="ffn",
-            routes_on_attention=False,
+            routes_on_attention=self.routes_on_attention,
         )
         return native.deepseek_v2.DeepseekV2Model.load_weights(self, filtered)
+
+
+def _drop_mega_f_router(moe: nn.Module) -> None:
+    """Remove F-unused router state after native MoE construction."""
+    gate = getattr(moe, "gate", None)
+    if gate is not None:
+        moe.register_module("gate", None)
+    experts = getattr(moe, "experts", None)
+    if experts is not None:
+        if getattr(experts, "gate", None) is not None:
+            experts.gate = None
+        if getattr(experts, "_gate", None) is not None:
+            experts._gate = None
+        if getattr(experts, "router", None) is not None:
+            experts.router = None
+        routed_experts = getattr(experts, "routed_experts", None)
+        if routed_experts is not None:
+            if getattr(routed_experts, "router", None) is not None:
+                routed_experts.router = None
+            if getattr(routed_experts, "e_score_correction_bias", None) is not None:
+                routed_experts.e_score_correction_bias = None
+
+
+class AFDGlm54SyncFFN(_Glm54NativeFFN):
+    """Synchronous GLM FFN including router, shared and routed experts."""
+
+    connector = CAMP2P_CONNECTOR
 
 
 __all__ = [

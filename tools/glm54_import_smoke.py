@@ -146,9 +146,9 @@ def _probe_admission_helper():
         raise AssertionError("F alias is not admitted")
     if not accepted(GLM54_AFD_TEXT_ONLY_CONDITIONAL_ARCHITECTURE):
         raise AssertionError("text-only conditional alias is not admitted")
-    if accepted(GLM54_MEGA_FFN_ARCHITECTURE):
-        raise AssertionError("unimplemented Mega alias is admitted")
-    return "F/A and text-only conditional admitted; Mega rejected"
+    if not accepted(GLM54_MEGA_FFN_ARCHITECTURE):
+        raise AssertionError("Mega FFN alias is not admitted")
+    return "F/A, text-only conditional, and Mega FFN admitted"
 
 
 def main() -> int:

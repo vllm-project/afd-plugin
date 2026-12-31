@@ -745,18 +745,12 @@ def test_ffn_alias_reaches_worker_admission_and_is_preserved(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        GLM54_MEGA_FFN_ARCHITECTURE,
-    ],
-)
-def test_unregistered_glm_aliases_are_not_admitted(architecture):
+def test_registered_mega_ffn_alias_is_admitted():
     model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=[architecture])
+        hf_config=SimpleNamespace(architectures=[GLM54_MEGA_FFN_ARCHITECTURE])
     )
 
-    assert not has_afd_model_registration(model_config, device_type="npu")
+    assert has_afd_model_registration(model_config, device_type="npu")
 
 
 def test_registered_text_only_conditional_alias_is_admitted():
