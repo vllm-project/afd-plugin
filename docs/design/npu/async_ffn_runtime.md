@@ -166,6 +166,28 @@ stopping policies retain their connector/process-level cleanup boundaries.
 
 `connector_extra_config.ffn_mega_moe=true` selects Pull; Push remains the default.
 The connector owns its execution session and all Pull status/Store handshakes.
+For online-capable recovery groups only, Attention writes quantized rows to
+the destination FFN's local inbox. Each FFN reserves one slot per Attention
+rank in its existing input window. A slot holds the original header, reserved
+error lines, counts and payload, preserving global expert prefixes and row
+stride. Its size in bytes is
+`64 * (7 + F) + align64(8 * F * E) + N * K * (H + 512)`, where F is the
+FFN rank count, E experts per FFN, N source token capacity, K top-k and H
+hidden size. For TP2, N is half the maximum batch token budget, and
+each physical Attention rank owns a slot. Validate the entire set against
+the configured and actual window. The FFN advances one sequence per TP
+domain, selecting only after all shards have committed the expected sequence,
+epoch and layer. Incomplete domains are skipped, including during shutdown.
+The fused executor keeps each shard's prefix and BF16 return address separate.
+
+Each source has only one outstanding transaction. All lanes finish payload
+stores before the owner publishes counts and header, with COMMIT last even
+for empty destinations. An interrupted publication can commit on a subset
+of FFNs. Each FFN selects only its own committed slots; it never reads peer
+Attention memory for control, metadata or inputs. Return rows, errors and
+flags are still stores to Attention. Local slots do not protect writes to a lost
+peer; see [known limitations](../../support.md). Legacy sessions keep Attention-local publication.
+
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;
 only then may Attention and FFN release their communication resources. Failed
@@ -188,7 +210,11 @@ capture; layer selection remains controlled by the device `layer_index` tensor.
 Layered and Mega W8A8 retain unclipped computation regardless of the model
 `swiglu_limit`; the executors pass zero and the native W8A8 Plan skips clamp.
 Native Mega W4A8 applies the limit in its MC2 ACT epilogue and bounded-column
-fallback. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
+fallback. The [MC2 header adapter](../../../csrc/npu/README.md#pull-mega-mc2-dependency)
+matches the fallback's rounding: take the reciprocal of the rounded
+`absmax / 127` scale for nonzero rows, then cast FP32 to FP16 before INT8.
+The batched epilogue uses the same rule for each maximum and both tile
+conversions. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
 bounded-column activation; weight scales stay FP32 for W13 and BF16 for W2.
 Both plans share Pull transport and the BF16 return path. W8A8 applies weight
 and token scales in Vector before activation, preserving the Layered rounding

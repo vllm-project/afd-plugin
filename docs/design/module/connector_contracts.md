@@ -413,7 +413,7 @@ Push recovery sessions select the
 [native cancellation protocol](../npu/cam_async_routed_ops.md#push-receive-cancellation)
 explicitly, so an ordinary one-element placeholder is never polled.
 
-The worker stops admission before
+The [worker](execution_platforms.md#npu-worker-recovery) stops admission before
 issuing a pinned host-to-device copy of one into the first 32-bit word of
 `comm_args` on a dedicated stream. The session retains the source, stream
 and destination through device synchronization. Every admitted native call

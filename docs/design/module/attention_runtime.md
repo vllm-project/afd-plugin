@@ -332,6 +332,42 @@ metadata state are restored in `finally`.
 
 ## Failure and cleanup behavior
 
+With [NPU worker recovery](execution_platforms.md#npu-worker-recovery)
+bound, the Attention worker records the model and output-copy streams on
+the submitting thread, including dependent token-count and draft streams
+when used. It guards both execution and sampling because the executor
+may submit them separately. On ordered AsyncPush, a forward returning
+`None` still triggers native sampling. Refused CAM combines supply zeros
+while the normal model path submits the remaining matching TP collectives.
+An old sample is discarded and asynchronous storage stays alive through
+device synchronization. A delayed output keeps the original session
+identity. A cancelled step returns only the request IDs needed by the
+scheduler and any available KV completion data. A stale output cannot
+wait on a retired copy event. Recovery clears pending forward state and releases all
+remaining MRV2 request slots before the next session starts. A cleanup-only
+batch may have been fenced before reaching the model runner.
+DBO keeps receive hooks and stage-local FIFOs through the native thread join.
+SP keeps the model-owned shard, padding and final TP gather; the CAM
+boundary never adds a gather for those rows. Draft proposals run during sampling. TP1 MegaPull can interrupt a proposal
+without skipping a collective; its error path fences the caller's output
+copy. Both transports discard draft tokens read across cancellation and
+retire old input references, copy events and output storage before reuse.
+
+After device synchronization, the executor resets each old FULL graph and
+releases the graph table and captured outputs. It retains the MRV2 manager,
+capture plan, static input and KV storage. A pool handle is an identifier,
+not an owning reference. After the last native graph resets, the allocator
+can still track outstanding allocations under a retired ID. Before recapture
+the runner gives the target and any graphed draft one fresh, shared NPU pool
+handle. It does not replace the platform global pool or clear allocator caches.
+After [CAM installation](connector_contracts.md#rebuild-and-verification),
+native capture reuses weights and memory planning. Graph Attention checks
+the complete descriptor set and dispatches a uniform dummy decode through
+the normal metadata and replay hooks. DSpark uses whole speculative queries
+and verifies target and any graphed draft independently. Replay descriptors
+are recorded only during this check. Eager fallback or non-finite hidden
+states fail verification.
+
 Initialization fails early for a missing or role-mismatched AFD config, an
 unsupported connector/feature combination, an implicit or incorrect worker
 class, invalid V2 topology, invalid native ubatch count, or unsupported graph

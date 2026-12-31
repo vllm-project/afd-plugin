@@ -17,6 +17,7 @@ primary_code_paths:
   - "afd_plugin/v1/worker/cuda_graph.py"
   - "afd_plugin/v1/worker/dbo.py"
   - "afd_plugin/v1/worker/npu/mla_graph.py"
+  - "afd_plugin/v1/worker/npu/recovery.py"
   - "afd_plugin/v1/worker/npu/recovery_streams.py"
   - "afd_plugin/v1/worker/npu/ubatch_runner.py"
   - "csrc/**"
@@ -29,7 +30,6 @@ related_code_paths:
 depends_on:
   - "plugin_boundary.md"
 validation_paths:
-  - "tests/unit/v1/worker/npu/test_recovery_streams.py"
   - "tests/npu/test_cam_v2_mesh.py"
   - "tests/e2e/operators/cam_v2_provider.py"
   - "tests/npu/check_pull_layout.cpp"
@@ -45,6 +45,8 @@ validation_paths:
   - "tests/unit/v1/worker/test_dbo.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_mla_graph.py"
+  - "tests/unit/v1/worker/npu/test_recovery.py"
+  - "tests/unit/v1/worker/npu/test_recovery_streams.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
   - "tests/unit/v1/worker/test_npu_model_runner_v2.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py"
@@ -78,6 +80,74 @@ limits and validation evidence live in the [support reference](../../support.md)
 [Attention](attention_runtime.md) and [FFN](ffn_runtime.md) retain role
 lifecycle orchestration; [connector contracts](connector_contracts.md) retain
 transport and topology semantics.
+
+The [execution plan](../../../afd_plugin/execution_plan.py) derives partition,
+scheduling and backend from native vLLM flags. A serial microbatch is not DBO;
+neither implies a distinct CAM window. The
+[V4.1 execution design](../npu/v41_afd_execution.md#native-execution-configuration-precedence)
+describes the model-specific constraints.
+
+## NPU worker recovery
+
+The [worker control channel](plugin_boundary.md#engine-recovery-control)
+binds [recovery state](../../../afd_plugin/v1/worker/npu/recovery.py) to each
+opted-in Worker. It validates the local DP rank and the private cancellation,
+candidate, activation and verification protocols. The [Async CAM connector](connector_contracts.md#cam-session-recovery)
+owns window negotiation, graph retirement ordering and verification. The
+[stream adapter](../../../afd_plugin/v1/worker/npu/recovery_streams.py)
+requires `torch_npu.npu.get_task_queue_enable()` to return zero. An enabled
+host queue could post old operations after a stream abort. Recovery leaves
+this setting unchanged.
+
+A candidate Future is separate from the execution fence. Before cancellation,
+DBO hooks, SP shards and queued async outputs use the active session.
+On RECOVER the Worker stops submissions before acknowledging acceptance.
+Once fenced, it issues the cancel copy on its dedicated stream even if the
+acknowledgement fails or expires. Only an unexpired command can then drain.
+
+If an online candidate expires first, the Worker fences only the matching
+old session and issues its cancel copy once. This local wakeup preserves
+already broadcast TP work and holds outstanding output references. It does
+not abort streams, start another drain budget, acknowledge preparation or
+authorize retirement. A rejected plan clears the candidate; normal recovery
+and later generations cannot be cancelled by the expired attempt.
+
+- Plain synchronous eager TP1 fences model execution and aborts distinct
+  busy or unconfirmed execution streams, never the cancellation stream.
+- Attention with TP, graphs, DBO, async scheduling, SP or DSpark finishes
+  in executor order, including eager fallback. Already broadcast steps
+  follow the native collective sequence even on local cancellation failure.
+  Only `finish_afd_execution` fences the Worker. DBO threads join in forward;
+  an unmatched ordered Push receive fails preparation. The control thread
+  never issues a compensating collective.
+- Graph receivers drain the submitted replay prefix. A MegaPull TP2 receiver
+  finishes any selected source. Neither path aborts streams.
+
+When either role uses graphs, a new-session watcher on both roles can
+cancel blocked CAM waits on shared failure or timeout;
+it never releases resources. It exits before successful admission.
+Replacement Attention reports profile, KV allocation and compilation failures
+to the joined session even before the Sentinel binds. At final graph admission
+the Worker rechecks the session, command, generation, receiver and deadline
+under the same local lock used to record receiver failures. Only then can the
+connector admit normal close or another rebuild and the Worker return success.
+This is a local commit, not an atomic cluster-wide transition.
+
+All paths wait for producers and submissions to stop, recheck direct launch
+and wait for [Attention output copies](attention_runtime.md#failure-and-cleanup-behavior)
+or [FFN receiver exit](ffn_runtime.md#failure-propagation-and-shutdown).
+Only after device synchronization can the Worker discard cancelled eager
+records, including a Pull publication interrupted before Combine. It
+rechecks the deadline, command, generation and session before reporting
+preparation. Blocking work stays outside the Worker condition.
+
+Rebuild consumes the fence once. The Worker requires a distinct session
+and confirmed old-group retirement before rebinding the runner. A failed
+round retains its command and failure stage. The
+[worker tests](../../../tests/unit/v1/worker/npu/test_recovery.py) and
+[stream tests](../../../tests/unit/v1/worker/npu/test_recovery_streams.py)
+cover host ordering, races and error handling. Stream cancellation,
+transport safety and device reuse still need hardware validation.
 
 ## Ownership and dependency direction
 

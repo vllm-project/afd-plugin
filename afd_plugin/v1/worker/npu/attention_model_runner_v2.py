@@ -17,7 +17,12 @@ from types import MethodType
 from typing import TYPE_CHECKING, cast
 
 import torch
-from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.forward_context import ForwardContext
 from vllm.sequence import IntermediateTensors
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -49,6 +54,9 @@ from afd_plugin.connectors import (
     AFDConnectorBase,
     AFDConnectorFactory,
     AFDForwardContextMetadata,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    CAMReceiverStoppedError,
 )
 from afd_plugin.forward_context import use_afd_metadata_provider
 from afd_plugin.v1.worker.attention_metadata import (
@@ -188,6 +196,8 @@ def _use_afd_fullgraph_replay_hook(
                     None,
                 )
             result = original_run_fullgraph(desc)
+            if runner._afd_verify_replays is not None:
+                runner._afd_verify_replays.append(desc)
         finally:
             runner._afd_is_graph_replaying = previous_is_graph_replaying
         # ### PATCH END: publish one AFD pre-replay payload.
@@ -285,6 +295,8 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
     ubatch_runner: NPUUBatchRunner | None
     _afd_shutdown_started = False
     _afd_shutdown_complete = False
+    _afd_verify_replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] | None = None
+    _afd_draft_replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] | None = None
 
     def __init__(
         self,
@@ -356,6 +368,11 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 use_afd_metadata_provider(self.install_afd_metadata_on_forward_context),
             ):
                 yield
+        except CAMReceiverStoppedError:
+            # MRV2 constructs AsyncOutput before proposing. Its tensors still
+            # belong to the caller's frame until the exception unwinds it.
+            self.output_copy_stream.synchronize()
+            raise
         finally:
             self._afd_pending_metadata = previous_metadata
             self._afd_suppress_metadata_send = previous_suppress_send
@@ -609,6 +626,104 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             self._afd_is_graph_replaying = previous_is_graph_replaying
             self._afd_is_profile = previous_is_profile
         # ### PATCH END: scope AFD metadata provider/replay and profiler step.
+
+    def _draft_graph_manager(self):
+        if self.speculative_config is None or self.speculative_config.enforce_eager:
+            return None
+        if (
+            not isinstance(self.speculator, AFDDSparkSpeculator)
+            or self.speculator.query_cudagraph_manager is None
+        ):
+            raise RuntimeError("Missing DSpark query graph manager")
+        return self.speculator.query_cudagraph_manager
+
+    def release_afd_graph(self) -> None:
+        """Reset on the fenced executor while the old CAM window is still live."""
+        manager = self.cudagraph_manager
+        if (
+            manager is None
+            or not manager.graphs
+            or manager.breakable_cg_runner is not None
+        ):
+            raise RuntimeError("Expected live, native FULL Attention graphs")
+        draft = self._draft_graph_manager()
+        if draft is not None:
+            if not draft.graphs or draft.breakable_cg_runner is not None:
+                raise RuntimeError("Expected live, native FULL DSpark graphs")
+            for graph in draft.graphs.values():
+                graph.reset()
+            draft.release_graphs()
+        self.execute_model_state = None
+        self._afd_pending_metadata = None
+        for graph in manager.graphs.values():
+            graph.reset()
+        # Keep the descriptor plan, KV/input storage and the Ascend manager.
+        manager.release_graphs()
+        manager.hidden_states = None
+        manager.aux_hidden_states.clear()
+        manager.intermediate_tensors = None
+
+    def recover_afd_graph(self) -> None:
+        # Recovery runs as an executor utility, outside model initialization.
+        manager = self.cudagraph_manager
+        draft = self._draft_graph_manager()
+        if manager.graphs or (draft is not None and draft.graphs):
+            raise RuntimeError("Old Attention graph still installed")
+        # The last NPUGraph.reset() retires the allocator pool even if some
+        # allocations still exist. release_graphs() keeps the old ID, which
+        # torch-npu cannot reacquire while that pool is awaiting reclamation.
+        # Share a fresh handle within this capture only, not across sessions.
+        manager.pool = torch.npu.graph_pool_handle()
+        if draft is not None:
+            draft.pool = manager.pool
+        with (
+            set_current_vllm_config(self.vllm_config),
+            torch.npu.stream(self.main_stream),
+        ):
+            self.capture_model(profile_only=False)
+
+    def verify_afd_graph(self) -> None:
+        """A real native decode dispatch, never a bare replay or eager probe."""
+        manager = self.cudagraph_manager
+        expected = set(manager._capture_descs[CUDAGraphMode.FULL])
+        if not expected or manager.graphs.keys() != expected:
+            raise RuntimeError("Incomplete AFD Attention graph capture")
+        draft = self._draft_graph_manager()
+        if draft is not None:
+            draft_expected = set(draft._capture_descs[CUDAGraphMode.FULL])
+            if not draft_expected or draft.graphs.keys() != draft_expected:
+                raise RuntimeError("Incomplete DSpark draft graph capture")
+        # Native uniform decode includes all speculative positions. A size-one
+        # target descriptor is not a legal DSpark verification batch.
+        tokens = min(
+            desc.num_tokens
+            for desc in expected
+            if desc.num_tokens % self.decode_query_len == 0
+        )
+        with (
+            torch.inference_mode(),
+            set_current_vllm_config(self.vllm_config),
+            torch.npu.stream(self.main_stream),
+        ):
+            replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] = []
+            self._afd_verify_replays = replays
+            draft_replays: list[v2_cudagraph_utils.BatchExecutionDescriptor] = []
+            self._afd_draft_replays = draft_replays
+            try:
+                hidden, _ = self._dummy_run(tokens, uniform_decode=True)
+            finally:
+                self._afd_verify_replays = self._afd_draft_replays = None
+            if draft is not None and (
+                not draft_replays or draft_replays[-1] not in draft_expected
+            ):
+                raise RuntimeError(
+                    "AFD recovery decode did not replay a DSpark draft graph"
+                )
+            if not replays or replays[-1] not in expected:
+                raise RuntimeError("AFD recovery decode did not replay a FULL graph")
+            if hidden is None or not torch.isfinite(hidden[:tokens]).all().item():
+                raise RuntimeError("Non-finite AFD recovery decode")
+            torch.npu.synchronize()
 
     def _drain_hybrid_kv(self) -> None:
         # Ascend 7dcdb690 leaves the Hybrid consumer daemon parked on its
