@@ -18,6 +18,10 @@ from vllm.v1.worker.gpu.cudagraph_utils import (  # noqa: E402
 )
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils  # noqa: E402
 
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (  # noqa: E402
+    CAMReceiverStoppedError,
+    PushCAMSession,
+)
 from afd_plugin.v1.worker.npu import dspark_speculator  # noqa: E402
 from tests.unit.fakes.npu_attention import (  # noqa: E402
     DraftGraphManager,
@@ -64,6 +68,20 @@ def test_v41_draft_sharing_bounds_comparison_workspace(monkeypatch, match):
         worker.load_draft_model(target, set())
     assert eagle_utils._should_share is original
     assert max(sizes) <= 16 and sum(sizes) == target.weight.numel()
+
+
+def test_cancelled_draft_propagates_pending_output_copy_failure():
+    runner = metadata_runner()
+
+    def copy_failure():
+        raise OSError("output copy failed")
+
+    runner.output_copy_stream = SimpleNamespace(synchronize=copy_failure)
+    with (
+        pytest.raises(OSError, match="output copy failed"),
+        runner._afd_draft_context(False, False),
+    ):
+        raise CAMReceiverStoppedError(PushCAMSession(torch.bfloat16, recovery=True))
 
 
 @pytest.mark.parametrize("fail", [False, True])

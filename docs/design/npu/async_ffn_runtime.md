@@ -1,6 +1,37 @@
+---
+title: MRV2 Async CAM FFN eager/FULL runtime
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+primary_code_paths: []
+related_code_paths:
+  - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/ffn_compute_backend.py"
+  - "afd_plugin/v1/worker/npu/ffn_worker.py"
+  - "afd_plugin/connectors/npu/async_cam.py"
+  - "afd_plugin/connectors/npu/async_cam_runtime/**"
+depends_on:
+  - "../module/ffn_runtime.md"
+  - "../module/connector_contracts.md"
+  - "../module/execution_platforms.md"
+validation_paths:
+  - "tests/unit/v1/worker/test_async_ffn_graph.py"
+  - "tests/unit/v1/worker/test_async_ffn_runtime.py"
+  - "tests/unit/v1/worker/npu/test_ffn_compute_backend.py"
+  - "tests/npu/async_cam_runtime.py"
+  - "tests/e2e/models/deepseek_v4_flash/ffn_graph.py"
+upstream_refs:
+  - "vLLM 62d4bc3c and vLLM-Ascend 7dcdb690"
+verified_platform_refs:
+  - "Ascend A3/910C: deployment-specific evidence in docs/support.md"
+last_reviewed: 2026-12-29
+---
+
 # MRV2 Async CAM FFN eager/FULL runtime
 
-FULL captures one routed-expert transaction: dispatch receive (DR),
+On A3, FULL captures one routed-expert transaction: dispatch receive (DR),
 W4A8/W8A8 FFN, and combine send (CS). Attention uses MRV2 eager or native target decode graphs.
 
 `AsyncNPUFFNModelRunner` owns Async CAM model loading, eager/FULL transactions
@@ -16,7 +47,7 @@ experts. The return is written to the owner's `combine_x` at the original
 physical offsets. An empty slice still completes ComputeReady and CombineSend.
 [Eight-NPU case](../../../tests/e2e/README.md#dsv4-flash-async-cam-on-ascend-950-local-8-npus).
 
-The target is the [pinned Ascend A3 stack](../../installation.md#ascend-npu-installation)
+The compact Push and Pull paths target the [pinned Ascend A3 stack](../../installation.md#ascend-npu-installation)
 with vLLM 0.34, using
 homogeneous DeepSeek-V4 W4A8 or W8A8 layers, dynamicQuant=1, static expert placement,
 F TP=1 and Attention-side gating. Both roles select
@@ -135,6 +166,28 @@ stopping policies retain their connector/process-level cleanup boundaries.
 
 `connector_extra_config.ffn_mega_moe=true` selects Pull; Push remains the default.
 The connector owns its execution session and all Pull status/Store handshakes.
+For online-capable recovery groups only, Attention writes quantized rows to
+the destination FFN's local inbox. Each FFN reserves one slot per Attention
+rank in its existing input window. A slot holds the original header, reserved
+error lines, counts and payload, preserving global expert prefixes and row
+stride. Its size in bytes is
+`64 * (7 + F) + align64(8 * F * E) + N * K * (H + 512)`, where F is the
+FFN rank count, E experts per FFN, N source token capacity, K top-k and H
+hidden size. For TP2, N is half the maximum batch token budget, and
+each physical Attention rank owns a slot. Validate the entire set against
+the configured and actual window. The FFN advances one sequence per TP
+domain, selecting only after all shards have committed the expected sequence,
+epoch and layer. Incomplete domains are skipped, including during shutdown.
+The fused executor keeps each shard's prefix and BF16 return address separate.
+
+Each source has only one outstanding transaction. All lanes finish payload
+stores before the owner publishes counts and header, with COMMIT last even
+for empty destinations. An interrupted publication can commit on a subset
+of FFNs. Each FFN selects only its own committed slots; it never reads peer
+Attention memory for control, metadata or inputs. Return rows, errors and
+flags are still stores to Attention. Local slots do not protect writes to a lost
+peer; see [known limitations](../../support.md). Legacy sessions keep Attention-local publication.
+
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;
 only then may Attention and FFN release their communication resources. Failed
@@ -157,7 +210,11 @@ capture; layer selection remains controlled by the device `layer_index` tensor.
 Layered and Mega W8A8 retain unclipped computation regardless of the model
 `swiglu_limit`; the executors pass zero and the native W8A8 Plan skips clamp.
 Native Mega W4A8 applies the limit in its MC2 ACT epilogue and bounded-column
-fallback. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
+fallback. The [MC2 header adapter](../../../csrc/npu/README.md#pull-mega-mc2-dependency)
+matches the fallback's rounding: take the reciprocal of the rounded
+`absmax / 127` scale for nonzero rows, then cast FP32 to FP16 before INT8.
+The batched epilogue uses the same rule for each maximum and both tile
+conversions. Native W8A8 uses an INT8 GEMM with INT32 intermediate results and a
 bounded-column activation; weight scales stay FP32 for W13 and BF16 for W2.
 Both plans share Pull transport and the BF16 return path. W8A8 applies weight
 and token scales in Vector before activation, preserving the Layered rounding

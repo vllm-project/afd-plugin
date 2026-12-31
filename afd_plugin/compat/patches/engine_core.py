@@ -15,6 +15,7 @@ selection. The native busy loop publishes DP load-balancer request counts.
 from __future__ import annotations
 
 import gc
+import os
 import queue
 import time
 from collections.abc import Callable
@@ -28,7 +29,12 @@ from afd_plugin.compat.vllm import TARGET_VLLM_VERSION
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
-from afd_plugin.config import AFDConfig, parse_optional_afd_config
+from afd_plugin.config import (
+    AFDConfig,
+    parse_optional_afd_config,
+    validate_recovery_config,
+)
+from afd_plugin.validation import validate_recovery_runtime
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -40,11 +46,19 @@ if TYPE_CHECKING:
 # vllm/v1/engine/core.py::EngineCore.shutdown.
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
 # shutdown can touch attributes that were intentionally not initialized.
-# Patch functionality: stops the connector worker loop and shuts down the model
-# executor for AFD FFN engines while preserving upstream shutdown for non-AFD
-# engines.
+# Patch functionality: shut down the AFD sentinel before its executor, and
+# stop the FFN connector loop without touching uninitialized scheduler state.
 # Signature: matches upstream; no added parameters.
 def shutdown(self):
+    # ### PATCH START: Stop only the AFD sentinel before executor teardown
+    if sentinel := getattr(self, "ft_sentinel", None):
+        from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (
+            AFDEngineCoreSentinel,
+        )
+
+        if isinstance(sentinel, AFDEngineCoreSentinel):
+            sentinel.shutdown()
+    # ### PATCH END: Stop only the AFD sentinel before executor teardown
     # ### PATCH START: AFD FFN EngineCore shutdown
     # Stop the connector-driven worker loop before shutting down the executor;
     # scheduler/KV state may not exist for FFN daemon engines.
@@ -510,12 +524,82 @@ def _get_afd_config(vllm_config: VllmConfig | None) -> AFDConfig | None:
         return None
 
 
+def _install_afd_recovery(self) -> None:
+    """Bind the configured local executor before socket I/O starts."""
+    config = self.vllm_config
+    afd = _get_afd_config(config)
+    if afd is None or afd.role_rank_offset is None:
+        return
+
+    from vllm import envs
+
+    if "afd_recovery" not in (envs.VLLM_PLUGINS or ()):
+        return
+
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    from afd_plugin.v1.fault_tolerance.attention_output_queue import (
+        AFDAttentionOutputQueue,
+    )
+    from afd_plugin.v1.fault_tolerance.engine_core_sentinel import (
+        AFDAttentionInputQueue,
+        AFDEngineCoreSentinel,
+    )
+
+    validate_recovery_config(afd)
+    validate_recovery_runtime(config, afd)
+    parallel = config.parallel_config
+    if (
+        parallel.enable_fault_tolerance
+        or parallel.world_size != parallel.tensor_parallel_size
+    ):
+        raise ValueError(
+            "AFD recovery requires a local TP domain and native FT disabled"
+        )
+    executor = self.model_executor
+    if isinstance(executor, MultiprocExecutor):
+        pids: list[int] = []
+        for index, worker in enumerate(executor.workers):
+            pid = worker.proc.pid
+            if worker.rank != index or pid is None:
+                raise RuntimeError("invalid AFD worker identity")
+            pids.append(pid)
+        if len(pids) != parallel.world_size:
+            raise ValueError("AFD recovery requires all TP workers on this host")
+    elif isinstance(executor, UniProcExecutor) and parallel.world_size == 1:
+        pids = [os.getpid()]
+    else:
+        raise ValueError("AFD recovery requires a local uni or mp executor")
+    output_queue = AFDAttentionOutputQueue() if afd.is_attention_server else None
+    sentinel = AFDEngineCoreSentinel(
+        self,
+        worker_pids=tuple(pids),
+        attention_output_queue=output_queue,
+        replacement_id=afd.change_id,
+    )
+    # The pinned input thread always dispatches FT_UTILITY_METHOD to
+    # ft_sentinel. Native FT is disabled so vLLM will not override this slot.
+    self.ft_sentinel = sentinel
+    self.afd_recovery_rank = sentinel.rank
+    self.afd_prepare_candidate = sentinel.prepare_candidate
+    self.afd_pause = sentinel.pause
+    self.afd_barrier = sentinel.barrier
+    self.afd_rebuild = sentinel.rebuild
+    self.afd_resume = sentinel.resume
+    self.afd_verify_replacement = sentinel.verify_replacement
+    if output_queue is not None:
+        self.input_queue = AFDAttentionInputQueue(output_queue)
+        self.output_queue = output_queue
+
+
 def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., None]:
     # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
     # vllm/v1/engine/core.py::EngineCore.__init__.
     # Patch reason: FFN engines own only the connector worker, not request KV
     # cache and scheduler state.
-    # Patch functionality: use the FFN initialization branch for that role.
+    # Patch functionality: select FFN initialization and bind opt-in recovery
+    # on either role after executor creation, before EngineCoreProc starts I/O.
     # Expansion exception: the native constructor is large and owns prefix
     # hashing and the KV transfer handshake. The FFN decision precedes native
     # initialization, so delegate to vLLM for all other configs.
@@ -539,16 +623,20 @@ def _with_ffn_engine_init(native_init: Callable[..., None]) -> Callable[..., Non
                 log_stats,
                 executor_fail_callback,
             )
-            return
+        else:
+            native_init(
+                self,
+                vllm_config,
+                executor_class,
+                log_stats,
+                executor_fail_callback,
+                include_finished_set,
+            )
         # ### PATCH END: AFD FFN EngineCore daemon initialization
-        native_init(
-            self,
-            vllm_config,
-            executor_class,
-            log_stats,
-            executor_fail_callback,
-            include_finished_set,
-        )
+        # ### PATCH START: Bind AFD recovery before socket threads start
+        if isinstance(self, core_module.EngineCoreProc):
+            _install_afd_recovery(self)
+        # ### PATCH END: Bind AFD recovery before socket threads start
 
     return __init__
 

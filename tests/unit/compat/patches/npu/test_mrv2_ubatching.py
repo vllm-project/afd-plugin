@@ -18,6 +18,7 @@ from typing import cast
 import pytest
 
 from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from afd_plugin.execution_plan import resolve_execution_plan
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config
 
 torch = pytest.importorskip("torch")
@@ -77,6 +78,7 @@ def ubatch_factory(monkeypatch):
         "ubatch_utils": SimpleNamespace(create_sm_control_context=None),
         "is_afd_async_dp": is_afd_async_dp,
         "parse_afd_config": parse_afd_config,
+        "resolve_execution_plan": resolve_execution_plan,
     }
     _load_functions(PATCH_PATH, {"use_npu_ubatch_factory"}, scope)
     with scope["use_npu_ubatch_factory"](SimpleNamespace(kernel_block_sizes=[128])):

@@ -60,7 +60,7 @@ The 910C/A3 ModelRunnerV2 Async CAM contract is:
   and pass `--compilation-config '{"cudagraph_mode":"FULL"}'`, following the narrow
   W4A8/W8A8 runtime contract in the linked Async FFN guide;
 - PP=PCP=DCP=1, static expert placement, and each role's configured rank count
-  equal to its DP x TP size;
+  equal to its DP x TP size when offsets are omitted;
 - `attn_ranks_per_dp` equal to Attention TP, and Attention
   `--max-num-batched-tokens` divisible by that TP size;
 - `dynamicQuant=1` for DeepSeek-V4 Flash W4A8 or W8A8.
@@ -158,9 +158,9 @@ For `A = num_attention_ranks` and `F = num_ffn_ranks`:
 - world size is `A + F`;
 - each role rank must be unique and within its role's configured rank count.
 
-Attention ranks are `DP x TP`. `attn_ranks_per_dp` must equal the Attention TP
+In CAM V1, Attention ranks are `DP x TP`. `attn_ranks_per_dp` must equal the Attention TP
 width passed to CAM. Before connector initialization, the connector factory
-resolves the effective role rank as:
+resolves the effective role rank with omitted offsets as:
 
 ```text
 role_rank =
@@ -170,6 +170,14 @@ role_rank =
 The role rank is runtime state, not public configuration. vLLM's global DP
 rank already includes `data_parallel_start_rank`, and the connector factory
 uses one shared resolver before constructing any connector.
+
+With explicit A3 compact CAM service offsets, each frontend starts its own complete native DP
+group. FFN uses the global role rank for expert allocation, checkpoint filtering
+and slot selection in target and DSpark. Use a default vLLM model loader (for
+example `auto` or `safetensors`). Eager Attention waits for a dispatch/combine
+round trip on each local TP worker. FULL also waits for FFN graph capture and
+receiver readiness. See the [offset configuration](../configuration.md) and
+[four-service example](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 For example, a DP3TP2 Attention + DP2TP1/EP2 FFN topology uses:
 
@@ -228,12 +236,13 @@ Enable native DBO through Attention CLI flags, not connector extra config.
 | Field | Type | Default | Meaning and constraint |
 | --- | --- | --- | --- |
 | `dynamicQuant` | `int` | `0` | The A3 layered FFN uses `1` for quantized activations and scale tensors; the 950 eager W4A8MXFP case uses `0` for BF16 transport and expert-side block quantization. |
-| `ffn_mega_moe` | `bool` | `false` | Selects Mega FFN with Pull transport; requires `dynamicQuant=1` and the same setting on all A/F ranks. See the [Pull execution session](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session). |
-| `attn_ranks_per_dp` | `int` | `1` | Positive Attention TP rank count per DP replica. It is the CAM Attention grouping width and is independent of the FFN process's local TP size. |
+| `ffn_mega_moe` | `bool` | `false` | Selects [A3 MegaPull](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session) with the native FFN backend; requires `dynamicQuant=1` and the same setting on all A/F ranks. |
+| `attn_ranks_per_dp` | `int` | `1` | Attention ranks per DP: TP on V1, TP × PCP on V2. Independent of the FFN process's local TP size. |
 | `hccl_buffer_size` | `int` | unset | CAM HCCL domain window in MiB. On 950, the Store compares the configured value across ranks, using HCCL_BUFFSIZE when the override is unset. Other paths use HCCL's environment and built-in defaults when the override is unset. |
 | `registration_timeout_s` | `int` | 1800 | Seconds to wait for all Ascend 950 DeepEP buffer owners to publish registration after local initialization. |
 | `cam_version` | `str` | `v1` (`v2` with a PD role) | Explicit CAM version selection. See [CAM version and split PA/DA Persistent service](#cam-version-and-split-pada-persistent-service). |
 | `cam_v2_pd_role` | `str` | unset | V2 prefill/decode role: `pa` or `da` on Attention ranks, `shared_ffn` on FFN ranks. Setting it selects V2 even without `cam_version`. |
+| `window_count` | `int` | negotiated | V2 source windows: PA accepts 1, DA accepts 1–3 subject to [stage constraints](#vllm-native-dbo). Omit on shared FFN. |
 | `dispatch_dtype` | `str` | `mxfp8` | V2 dispatch precision, `mxfp8` or `bf16`. The Persistent recipe requires `bf16`. |
 | `pa_comm_round_tokens` | `int` | 32768 | Positive V2 PA token budget per communication round, at most 32768. |
 | `attention_topology` | `str` | `mixed` | V2 Attention split: `mixed`, `pa`, or `da`. |
@@ -383,10 +392,11 @@ startup with `CAM V2 PD {role} requires role=..., DP=..., TP=...`.
 | da | 4–7 | 4 | 2 with two-way DBO |
 | shared_ffn | 8–15 | 8 | One registered owner per source group |
 
-Keep the global Attention count at eight. The V4.1 DBO check uses only the
-DA placement for the local DP size. Enable native DBO on DA with eager TP1,
-two microbatches and CPU Engram offload without DP sharing or cross-DP
-embeddings, through Attention CLI flags, not connector extra config.
+Keep the global Attention count at eight. PA and DA validate their own
+role-local DP sizes. The DA global rank follows the full PA interval;
+do not add service offsets. The two Attention services can choose different
+[execution plans](../design/npu/v41_afd_execution.md#native-execution-configuration-precedence)
+through native vLLM flags. For serial microbatches use DP-shared Engram.
 Admission does not guarantee the scheduler will split a batch.
 
 Communication windows. PA sources dispatch in rounds bounded by
@@ -394,9 +404,8 @@ Communication windows. PA sources dispatch in rounds bounded by
 session divides the budget across the DP width). PA receive rows are sized
 from that budget through the `BATCH_SIZE_FACTOR` environment override
 (default 1.2, allowed from 1 up to the routing top-k). DA uses fixed
-512-token windows; the number of windows per DA source is the DA microbatch
-count negotiated at startup, at most three, and vLLM's explicit DBO mode
-fixes it at two. A DA rank caps its receive capacity at one window. The
+512-token windows. Each DA rank's unsplit profile batch must fit one window
+regardless of the [number of windows](#vllm-native-dbo). The
 shared-FFN ranks hold one registered owner per source group. The HCCL domain
 window follows `hccl_buffer_size` and `HCCL_BUFFSIZE` as on V1; when set it
 must be identical on all 16 ranks.
@@ -465,14 +474,14 @@ PP=DCP=1 with each role's configured rank count equal to its DP x TP size.
 Every Attention and FFN rank logs one banner when the connector initializes:
 
 ```text
-CAM version=v1 role=attention rank=0 backend=native mode=native dispatch=dynamicQuant=1 transport=push
-CAM version=v2 role=pa rank=0 backend=mega_ffn mode=persistent dispatch=bf16 transport=registered_buffer
+CAM version=v1 role=attention rank=0 backend=native mode=native dispatch=dynamicQuant=1 transport=PUSH
+CAM version=v2 role=pa rank=0 backend=mega_ffn mode=persistent dispatch=bf16 transport=REGISTERED_BUFFER
 ```
 
 Search each role's log for `CAM version=`. The first field is the CAM
 version; `role` prints the AFD role on V1 and the PD role on V2; `dispatch`
 prints `dynamicQuant=N` on V1 and the V2 `dispatch_dtype` on V2; `transport`
-is the negotiated session (`push`, `pull` or `registered_buffer`).
+is the selected session (`PUSH`, `PULL` or `REGISTERED_BUFFER`).
 
 V2 ranks then log per-owner registrations that only the V2 path emits, for
 example on a PA rank and a DA rank (`physical_device` is the resolved
@@ -494,7 +503,7 @@ for mesh checks.
 
 With `dispatch_dtype=mxfp8`, each owner also logs
 `CAM V2 MXFP8 owner rank=... path=... registered_bytes=...`, and shutdown
-logs `CAM V2 PD role owners released rank=...`. A V1 Mega deployment instead
+logs `CAM V2 PD role owners released rank=...`. A V1 A3 layered Push deployment
 prints the `Async CAM layered GMM quant=... layers=...` banner described in
 [W4A8 and W8A8 layered GMM](#w4a8-and-w8a8-layered-gmm).
 
@@ -510,7 +519,8 @@ For eager DeepSeek-V4 Attention at any DP size, enable native DBO explicitly:
 --dbo-prefill-token-threshold <N>
 ```
 
-`--ubatch-size 2` is also normalized to DBO on this Async Attention path.
+`--no-enable-dbo --ubatch-size 2` selects serial microbatching, which
+is outside the fixed-slot recovery profiles.
 Do not enable native DBO on FFN. FFN consumes independent CAM work items and
 never joins Attention's DBO thread schedule. Native thresholds select eligible
 prefill/decode batches and must be at least the microbatch count. Native slicing determines token and request ranges,
@@ -520,8 +530,9 @@ owns SP padding and each owner's layout restoration/TP collectives.
 For a CAM V2 DA source, explicitly enabled native ubatching keeps its existing
 width of one through three logical microbatches. The optional
 `connector_extra_config.window_count` chooses the number of physical transport
-buffers; when omitted it defaults to the DA stage count, and one means that the
-stages reuse a retired shared window. PA always owns one physical window even
+buffers. DA defaults to one for whole-batch or serial execution and two for
+DBO. Use either one shared window or at least one window per stage.
+PA always owns one physical window even
 when two logical microbatches are active. Startup negotiation derives
 `max_inflight` from those buffers and admits no more concurrent transactions
 than the advertised window count.
@@ -534,7 +545,7 @@ The session is selected once at construction. Attention uses the existing
 connector entry points; FFN uses separate receive/send for Push, or Mega's fused
 transaction for Pull. Graph execution remains in the FFN ModelRunner.
 
-CAM has one physical window per Attention rank. Before another ubatch sends,
+Compact CAM has one physical window per Attention rank. Before another ubatch sends,
 a native peer receive hook completes the preceding raw receive with its owner's
 explicit transfer context. The resumed owner restores layout and adds shared
 expert output. The final native context exit drains any remaining receive hook.
@@ -599,18 +610,25 @@ vendor library on Ascend 950. Missing source operators fail startup.
 
 ## Current limitations
 
+- On A3 compact CAM only, use [fixed-slot recovery](../configuration.md#fixed-slot-recovery) to
+  replace a service at its original rank interval. Reserve memory for two
+  HCCL windows per survivor and deploy matching rebuilt bindings and kernels.
+  Use the default immediate pause if any required expert is unavailable.
+  Set `pause=false` only while the old group can serve. Cutover can abort
+  requests and includes any graph recapture and replay checks. Isolate
+  ambiguous failures. Review [known limitations](../support.md), especially
+  MegaPull writes to a lost peer and FULL FFN shutdown.
 - Attention is eager except for the DeepSeek-V4 native decode graph profile above.
   FFN FULL targets homogeneous W4A8 or W8A8 layers on A3/910C;
   see [supported configuration](../design/npu/async_ffn_runtime.md#selection-and-startup)
   and [validation commands](../design/npu/async_ffn_runtime.md#validation).
   Broader models and topologies require separate validation.
-- Regular prefill and autoregressive decode steps are supported; context
-  parallel execution remains outside the supported Async CAM topology.
-- Native DBO requires eager Attention, two ubatches, and no speculative
+- PP and DCP are unsupported. PCP is limited to the
+  [V4.1 PA-only profile](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md).
+- On A3, native DBO requires eager Attention, two ubatches, and no speculative
   decoding. FFN keeps its independent connector-driven execution.
 - Attention DP1 reuses native DBO through scoped Ascend compatibility adapters.
-- ModelRunnerV2 rejects PP, PCP, and DCP.
-- Routed experts should divide evenly across FFN ranks.
+- Routed experts must divide evenly across FFN ranks.
 
 For startup, HCCL, CAM operator, and shutdown failures, see the
 [NPU troubleshooting guide](TROUBLESHOOTING.md).

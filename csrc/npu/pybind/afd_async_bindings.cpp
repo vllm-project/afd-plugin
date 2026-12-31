@@ -41,6 +41,19 @@ void check_tensor(const at::Tensor &tensor, const at::Tensor &anchor,
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+void check_push_args(const at::Tensor &comm_args) {
+  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
+              "comm_args must have dtype float16");
+  constexpr int64_t word_elements = sizeof(uint32_t) / sizeof(uint16_t);
+  if (comm_args.dim() == 1 && comm_args.numel() == word_elements) {
+    TORCH_CHECK(comm_args.storage_offset() % word_elements == 0 &&
+                    (comm_args.is_meta() ||
+                     reinterpret_cast<uintptr_t>(comm_args.data_ptr()) %
+                             alignof(uint32_t) == 0),
+                "Push cancellation requires aligned float16[2] comm_args");
+  }
+}
+
 void check_topology(int64_t hidden_size, int64_t top_k, int64_t moe_rank_num,
                     int64_t attn_rank_num, int64_t route_expert_num_per_moe,
                     int64_t world_size) {
@@ -124,8 +137,7 @@ at::Tensor dispatch_send(
   TORCH_CHECK(expert_ids.scalar_type() == at::kInt && expert_ids.dim() == 2 &&
                   expert_ids.size(0) == batch_size && expert_ids.size(1) == top_k,
               "expert_ids must be int32[batch_size, top_k]");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_push_args(comm_args);
   at::Tensor output = at::empty({1}, x.options().dtype(at::kChar));
   if constexpr (EXECUTE_NPU) {
     std::string group(group_name.data(), group_name.size());
@@ -149,7 +161,10 @@ std::vector<at::Tensor> dispatch_recv(
     const int64_t moe_rank_num, const int64_t attn_rank_num,
     const int64_t route_expert_num_per_moe, const int64_t moe_rank_id,
     const int64_t world_size, const int64_t tp_size,
-    const int64_t dynamic_quant, c10::string_view group_name) {
+    const int64_t dynamic_quant, c10::string_view group_name,
+    const int64_t empty_layer_id) {
+  TORCH_CHECK(empty_layer_id >= 0 && empty_layer_id <= INT32_MAX,
+              "empty_layer_id must be a nonnegative int32");
   (void)comm_id;
   check_float_input(x);
   check_tensor(comm_args, x, "comm_args");
@@ -159,8 +174,7 @@ std::vector<at::Tensor> dispatch_recv(
   TORCH_CHECK(moe_rank_id >= attn_rank_num && moe_rank_id < world_size,
               "moe_rank_id must be the global rank of a MoE participant");
   TORCH_CHECK(x.dim() == 1 && x.size(0) == 1, "x must be a one-element anchor");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_push_args(comm_args);
   TORCH_CHECK(dynamic_quant == 0 || dynamic_quant == 1,
               "dynamic_quant must be 0 or 1");
   const int64_t capacity = dispatch_recv_capacity();
@@ -177,8 +191,10 @@ std::vector<at::Tensor> dispatch_recv(
   if constexpr (EXECUTE_NPU) {
     std::string group(group_name.data(), group_name.size());
     char *group_ptr = group.data();
+    // Carry the fallback layer in DR's previously reserved scalar slot.
+    // This preserves the ACLNN ABI and the original zero default.
     EXEC_NPU_CMD(aclnnAfdAsyncDispatchRecv, x, comm_args,
-                 RESERVED_MAGIC, max_seq_len, hidden_size, top_k, moe_rank_num,
+                 empty_layer_id, max_seq_len, hidden_size, top_k, moe_rank_num,
                  attn_rank_num, route_expert_num_per_moe, moe_rank_id,
                  world_size, tp_size, dynamic_quant, group_ptr,
                  expanded, scales, batch_info, counts);
@@ -209,8 +225,7 @@ at::Tensor combine_send(
               "moe_rank_id must be the global rank of a MoE participant");
   TORCH_CHECK(expand_x.dim() == 2 && expand_x.size(1) == hidden_size,
               "expand_x must have shape [capacity, hidden_size]");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_push_args(comm_args);
   const int64_t batch_info_size =
       BATCH_INFO_FIELDS + tp_size + route_expert_num_per_moe * tp_size;
   TORCH_CHECK(batch_info.scalar_type() == at::kLong && batch_info.dim() == 1 &&
@@ -260,8 +275,7 @@ at::Tensor combine_recv(
                   expert_scales.dim() == 2 && expert_scales.size(0) == batch_size &&
                   expert_scales.size(1) == top_k,
               "expert_scales must be float32[batch_size, top_k]");
-  TORCH_CHECK(comm_args.scalar_type() == at::kHalf,
-              "comm_args must have dtype float16");
+  check_push_args(comm_args);
   at::Tensor output = at::empty({batch_size, hidden_size}, expand_x.options());
   if constexpr (EXECUTE_NPU) {
     std::string group(group_name.data(), group_name.size());
@@ -287,7 +301,7 @@ TORCH_LIBRARY_FRAGMENT(afd_ascend, ops) {
           "int comm_id, int max_seq_len, int hidden_size, int top_k, "
           "int moe_rank_num, int attn_rank_num, int route_expert_num_per_moe, "
           "int moe_rank_id, int world_size, int tp_size, int dynamic_quant, "
-          "str group_name) -> Tensor[]");
+          "str group_name, int empty_layer_id=0) -> Tensor[]");
   ops.def("afd_async_combine_send(Tensor expand_x, Tensor comm_args, Tensor batch_info, "
           "int comm_id, int max_seq_len, int hidden_size, int top_k, "
           "int moe_rank_num, int attn_rank_num, int route_expert_num_per_moe, "

@@ -21,6 +21,8 @@ using namespace Cam;
 constexpr static int ONE_DIM = 1;
 
 constexpr static int INPUT_X_INDEX = 0;
+constexpr static int INPUT_COMM_ARGS_INDEX = 1;
+constexpr static int PUSH_CANCEL_FP16_ELEMENTS = sizeof(uint32_t) / sizeof(uint16_t);
 
 constexpr static int ATTR_ENUM_MAGIC = 0;
 constexpr static int ATTR_ENUM_MAX_SEQ_LEN = 1;
@@ -177,6 +179,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     SetHcommCfg(tilingData, groupName);
 
     tilingData->moeDistributeDispatchInfo.magic = magic;
+    // Only the two-element FP16 tensor holds a cancellation word.
+    const auto *args = context->GetInputShape(INPUT_COMM_ARGS_INDEX);
+    tilingData->moeDistributeDispatchInfo.cancelEnabled = args != nullptr &&
+        args->GetOriginShape().GetDimNum() == ONE_DIM &&
+        args->GetOriginShape().GetDim(0) == PUSH_CANCEL_FP16_ELEMENTS;
     tilingData->moeDistributeDispatchInfo.maxSeqLen = maxSeqLen;
     tilingData->moeDistributeDispatchInfo.hiddenSize = hiddenSize;
     tilingData->moeDistributeDispatchInfo.topk = topk;
@@ -196,6 +203,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, 0, aivNum);
     context->SetBlockDim(blockDim);
+    if (tilingData->moeDistributeDispatchInfo.cancelEnabled) {
+        context->GetWorkspaceSizes(1)[0] = ascendcPlatform.GetLibApiWorkSpaceSize() + UB_ALIGN;
+    }
 
     tilingData->moeDistributeDispatchInfo.aivNum = aivNum;
     tilingData->moeDistributeDispatchInfo.totalUbSize = ubSize;

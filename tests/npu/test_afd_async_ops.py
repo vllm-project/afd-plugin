@@ -133,11 +133,12 @@ def test_native_mega_meta_rejects_invalid_w8a8(ascend_ops_runtime, invalid):
         torch.ops.afd_ascend.afd_mega_moe_pull_native(*inputs)
 
 
-def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime):
+@pytest.mark.parametrize("inbox", [[], [12928]])
+def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime, inbox):
     torch = ascend_ops_runtime
     state = torch.ops.afd_ascend.afd_mega_pull_init(
         torch.empty(1, dtype=torch.bfloat16, device="meta"),
-        [8, 256, 2, 2, 1, 4, 0, 1],
+        [8, 256, 2, 2, 1, 4, 0, 1, *inbox],
         [],
         1,
         "meta_only",
@@ -165,6 +166,31 @@ def test_mega_dispatch_meta_publishes_completion(ascend_ops_runtime):
     schema = torch.ops.afd_ascend.afd_mega_dispatch_send.default._schema
     comm_arg = next(arg for arg in schema.arguments if arg.name == "comm_args")
     assert comm_arg.alias_info.is_write
+
+
+@pytest.mark.parametrize("tp,valid", [(2, True), (4, False)])
+def test_pull_inboxes_validate_physical_shards(ascend_ops_runtime, tp, valid):
+    torch = ascend_ops_runtime
+    anchor = torch.empty(1, dtype=torch.bfloat16, device="meta")
+    config = [8, 256, 2, 2, 4, 4, 4, tp, 12928]
+    if valid:
+        state = torch.ops.afd_ascend.afd_mega_pull_init(anchor, config, [0], 1, "meta")
+        assert state.ndim == 1 and state.dtype == torch.float16
+    else:
+        with pytest.raises(RuntimeError, match="inbox stride or TP"):
+            torch.ops.afd_ascend.afd_mega_pull_init(anchor, config, [0], 1, "meta")
+
+
+def test_pull_init_rejects_overlapping_inbox_slots(ascend_ops_runtime):
+    torch = ascend_ops_runtime
+    with pytest.raises(RuntimeError, match="inbox stride"):
+        torch.ops.afd_ascend.afd_mega_pull_init(
+            torch.empty(1, dtype=torch.bfloat16, device="meta"),
+            [8, 256, 2, 2, 2, 4, 2, 1, 12864],
+            [0],
+            1,
+            "meta_only",
+        )
 
 
 def test_pull_empty_combine_preserves_logical_shape(ascend_ops_runtime):
@@ -209,8 +235,9 @@ def test_pull_init_rejects_invalid_layer_map(ascend_ops_runtime, layers):
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 @pytest.mark.parametrize("dynamic_quant", [0, 1])
+@pytest.mark.parametrize("comm_args_size", [1, 2])
 def test_afd_async_four_phase_meta_contracts(
-    ascend_ops_runtime, monkeypatch, dtype_name, dynamic_quant
+    ascend_ops_runtime, monkeypatch, dtype_name, dynamic_quant, comm_args_size
 ):
     torch = ascend_ops_runtime
     monkeypatch.delenv("BATCH_SIZE_FACTOR", raising=False)
@@ -219,7 +246,7 @@ def test_afd_async_four_phase_meta_contracts(
     anchor = torch.empty(1, device="meta", dtype=dtype)
     expert_ids = torch.empty((4, 2), device="meta", dtype=torch.int32)
     expert_scales = torch.empty((4, 2), device="meta", dtype=torch.float32)
-    comm_args = torch.empty(1, device="meta", dtype=torch.float16)
+    comm_args = torch.empty(comm_args_size, device="meta", dtype=torch.float16)
 
     sent = torch.ops.afd_ascend.afd_async_dispatch_send(
         x,
@@ -329,6 +356,43 @@ def test_afd_async_receive_rejects_invalid_or_empty_capacity(
     monkeypatch.setenv("BATCH_SIZE_FACTOR", factor)
     with pytest.raises(RuntimeError, match="BATCH_SIZE_FACTOR"):
         _dispatch_recv(ascend_ops_runtime)
+
+
+@pytest.mark.parametrize("op", ["dispatch_recv", "combine_recv"])
+def test_push_recovery_rejects_misaligned_cancel_word(ascend_ops_runtime, op):
+    torch = ascend_ops_runtime
+    args = torch.empty(3, dtype=torch.float16, device="meta")[1:]
+    anchor = torch.empty(1, dtype=torch.bfloat16, device="meta")
+    common = dict(
+        comm_args=args,
+        comm_id=0,
+        hidden_size=64,
+        top_k=1,
+        moe_rank_num=1,
+        attn_rank_num=1,
+        route_expert_num_per_moe=1,
+        world_size=2,
+        group_name="meta_only",
+    )
+    with pytest.raises(RuntimeError, match="aligned"):
+        if op == "dispatch_recv":
+            torch.ops.afd_ascend.afd_async_dispatch_recv(
+                anchor,
+                max_seq_len=1,
+                moe_rank_id=1,
+                tp_size=1,
+                dynamic_quant=0,
+                **common,
+            )
+        else:
+            torch.ops.afd_ascend.afd_async_combine_recv(
+                anchor,
+                torch.empty((1, 1), device="meta", dtype=torch.int32),
+                torch.empty((1, 1), device="meta", dtype=torch.float32),
+                batch_size=1,
+                attn_rank_id=0,
+                **common,
+            )
 
 
 def test_afd_async_receive_rejects_local_moe_rank_id(ascend_ops_runtime):

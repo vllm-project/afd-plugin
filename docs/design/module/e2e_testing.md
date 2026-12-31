@@ -4,6 +4,9 @@ kind: module
 status: normative
 owners:
   - "@yujuancao07"
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@ronenkat"
 primary_code_paths:
   - "tests/e2e/case.py"
   - "tests/e2e/presets.py"
@@ -16,6 +19,7 @@ primary_code_paths:
   - "tests/e2e/environment.py"
   - "tests/e2e/accuracy/**"
   - "tests/e2e/models/**"
+  - "tests/e2e/recovery/**"
 related_code_paths:
   - "tests/e2e/README.md"
   - ".agents/skills/run-e2e/SKILL.md"
@@ -29,6 +33,7 @@ depends_on:
   - "execution_platforms.md"
   - "compatibility_and_patches.md"
 validation_paths:
+  - "tests/e2e/recovery/test_async_cam_recovery_npu.py"
   - "tests/e2e/test_runner.py"
   - "tests/e2e/test_deploy_dsv4_flash_async_skill.py"
   - "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py"
@@ -207,6 +212,35 @@ tests/e2e/
 New model files do not copy service startup, lm-eval, signal handling, or
 cleanup. Production code does not depend on the E2E harness.
 
+### Fixed-slot service recovery
+
+The [local recovery suite](../../../tests/e2e/README.md#async-cam-service-recovery-local-a3)
+is separate from single-deployment Cases and CI selections. Its pytest
+entries reuse the child runner, environment and acceptance contract.
+`recovery/cases.py` sequences independent deployments; `recovery/config.py`
+owns the Async CAM model profile and maps each slot to local DP/TP ranks,
+role offsets, per-role execution modes, ports and devices. Cold comparisons
+omit the recovery plugin for both global and independent numbering and check
+that the control route is absent. `recovery/recovery.py` owns processes by
+slot and generation, including signal cleanup and HTTP verification.
+DBO and async scheduling exercise concurrent streams. SP uses a local DP2
+Attention service rather than two DP1 services. Each layout has two FFN
+shards. Response equality alone does not prove feature activation.
+
+For online A1 replacement, `push-eager` requires a new matching A0 completion
+after notification, a still-pending change and a live old stream. The stream
+then ends with abort and the SSE terminator. The next F1 replacement checks
+default immediate admission closure in the same deployment.
+
+A declared fault is distinct from teardown escalation. Immediately before
+fault injection the runner checks launcher, EngineCore and Worker identities
+and private process groups. Only selected old groups receive the fault.
+All victims exit before concurrent survivor notification and replacement.
+Each round uses a fresh Store and UUID; replacements start before the runner
+waits for readiness. The first cold outputs remain the reference across
+rounds. Teardown uses the shared process utilities and the scoped Async CAM
+FFN exception below. Failure to reap owned processes fails the run.
+
 ## Normative invariants
 
 - `E2E-INV-001` â€” A case **MUST** have a stable lower-kebab-case ID and cover
@@ -227,8 +261,9 @@ cleanup. Production code does not depend on the E2E harness.
   count, `NaN`, and accuracy.
 - `E2E-INV-006` â€” Child processes **MUST** use owned process groups.
   Cancellation **MUST** send `SIGTERM`, use a bounded grace period, then reap
-  every leader. A harness `SIGKILL` escalation **MUST** fail the case.
-- `E2E-INV-007` â€” CI **MUST NOT** lower the sample count, accuracy threshold,
+  every leader. A cleanup `SIGKILL` escalation **MUST** fail the case except for
+  the scoped Async CAM FFN exception. Declared fault injection is not cleanup.
+- `E2E-INV-007` — CI **MUST NOT** lower the sample count, accuracy threshold,
   or required case set. It **MUST** select cases by pytest node ID.
 - `E2E-INV-008` â€” A shared case **MUST** pass without skips on every platform
   where CI selects it. New harness behavior **MUST** have affected integration

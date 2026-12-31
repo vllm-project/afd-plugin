@@ -11,6 +11,8 @@ For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
 [E2E testing design](../../docs/design/module/e2e_testing.md). For multi-pod
 coordination and layouts, see [multi-pod E2E](multi_pod/README.md).
+For transport-only checks, see [Async CAM operator validation](operators/README.md)
+and [Ascend 950 CAM V2 Poll measurements](operators/cam_v2_poll_performance.md).
 
 ## Prerequisites and environment
 
@@ -263,6 +265,60 @@ The standalone model run shut down gracefully. The combined run required forced
 Attention cleanup and reported two FFN shutdown warnings. Repeat this case with
 the wheel built from this PR to qualify the renamed bindings.
 [0.34 board report](https://github.com/GuangyuZhu04/afd-plugin/tree/a86faab99a4ba46537501b45d2131d79ff8b6d3f/docs/testing/ascend950_umdk_flash_v034_sas_fix_20261130)
+
+## Async CAM service recovery (local A3)
+
+The [recovery suite](recovery/test_async_cam_recovery_npu.py) uses an installed
+DeepSeek-V4-Flash ModelSlim W4A8 checkpoint, matching 910C operators (including
+MegaPull), Linux process titles and pidfds. It starts its own services and
+kills selected process groups. Run serially on dedicated devices, outside
+the four-device PR gate. See [fixed-slot recovery](../../docs/configuration.md#fixed-slot-recovery)
+for deployment constraints.
+
+| ID | DIEs | Checks |
+| --- | ---: | --- |
+| `cold-start` | 6 | With recovery disabled, check that control routes are absent and compare both independent Attention endpoints with global DP numbering, EP weight filter on and off. |
+| `push-eager` | 8 | TP1 streaming A1 loss with `pause=false`, then streaming F1 loss with the default pause. A fresh TP2 deployment replaces A1 and F1 together. |
+| `pull-eager` | 6 | TP1 MegaPull A1 replacement. |
+| `push-dbo` | 6 | TP1 eager double microbatch, FULL FFN, concurrent streaming F1 loss. |
+| `push-sp` | 8 | One DP2/TP2 Attention service with FlashComm1 and decode graphs, FULL FFN, streaming F1 loss. |
+| `push-async` | 6 | TP1 eager async scheduling, concurrent streaming F1 loss. |
+| `push-dspark` | 6 | TP1 target and draft graphs, FULL FFN, streaming F1 loss. Requires a DSpark checkpoint with draft weights and configuration. |
+| `push-graph` | 8 | TP1 FULL F1 replacement, then TP2 FULL_DECODE_ONLY A0 and streaming F1 replacements in succession. |
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3,4,5,6,7
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-W4A8
+export HCCL_SOCKET_IFNAME=eth0 HCCL_IF_IP='<local-communication-ip>'
+# For the single-layer MTP checkpoint, exclude DSpark:
+python -m pytest -q -s tests/e2e/recovery -k 'not dspark'
+# With a matching DSpark checkpoint, select the draft case separately:
+AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash-DSpark-W4A8 python -m pytest -q -s tests/e2e/recovery -k dspark
+# Or select one case:
+python -m pytest -q -s 'tests/e2e/recovery/test_async_cam_recovery_npu.py::test_async_cam_recovery[push-graph]'
+```
+
+The listed scenarios use six devices for TP1 and eight for TP2.
+Assign devices in A0, A1 (when present),
+F0, F1 order, ascending within each service. Each Attention owns one DP
+replica except in `push-sp`; each FFN owns two EP ranks. Reserve four consecutive API ports,
+the same ports plus 10000 for DP RPC and three consecutive AFD Store ports.
+Use the common port overrides above. For a host preview use the
+[inspection command](#inspecting-cases-and-host-integration-tests) with
+`tests.e2e.recovery.cases`, the desired ID, `--device-backend npu` and the
+corresponding devices.
+
+Keep `run.json` and the per-stage launches, logs, identity records, topology
+targets, status and responses under the pytest temporary directory. Successful
+rounds require unchanged survivor identities and identical text, token IDs
+and finish reasons against cold start. For the online A1 replacement,
+`pending/` records a fresh A0 completion matching cold start after survivor
+notification, while the change is pending and the old stream is still live.
+Interrupted streams must end in
+`abort` and `[DONE]`. Batch sizes 1, 2 and 4 exercise graph configurations;
+responses do not prove request-time replay, byte-identical weights or native
+group identity. See [operator cancellation](../npu/README.md#push-receive-cancellation)
+for the separate two-device checks.
 
 ## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
 

@@ -162,6 +162,46 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${A_EXEC_ARGS[@]}" \
   }" >attention.log 2>&1 &
 ```
 
+## Independently numbered services
+
+For two Attention and two FFN services on eight devices, run the commands
+above once per service with TP1 and
+`--data-parallel-size 2 --data-parallel-size-local 2`. Set both global role
+counts to 4 in all four commands and use the same CAM Store address. Give
+each service its own devices and, on a shared host, distinct HTTP and DP RPC
+ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
+`afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
+`afd` object. This is a cold start. Omit the experimental
+[recovery fields](../../../../docs/configuration.md#fixed-slot-recovery)
+and leave `afd_recovery` out of the plugin list for these commands.
+
+Before enabling recovery, enforce and verify
+[control plane isolation](../../../../docs/configuration.md#control-plane-isolation)
+for every service. Then enable the endpoint on all services from cold start.
+For the experimental eight-DIE AsyncPush TP2 layout, change each Attention
+service to DP1/TP2 (local DP1, offsets 0 and 1), use
+`--distributed-executor-backend mp --no-async-scheduling` on Attention and
+set `attn_ranks_per_dp=2` on all services. Keep both role totals at four
+and both FFN services at DP2/TP1 with EP and offsets 0 and 2.
+Choose eager or the documented AsyncPush graph mode independently per role.
+Keep that choice across replacements. This baseline disables speculation,
+DBO and KV transfer. For the experimental Attention features see
+[fixed-slot configuration](../../../../docs/configuration.md#fixed-slot-recovery).
+For SP combine both Attention replicas into one local DP2/TP2 service
+with offset zero before cold start; do not change layout during recovery.
+For plain graph recovery with one Attention replica, use offset zero and
+set the global Attention rank count to its TP width. For TP4 W4A8 use two
+EP2 shards (offsets 0 and 2); for TP2 W8A8 use two EP4 shards (offsets 0
+and 4) to accommodate the larger expert weights. Keep these profiles separate.
+After all failed process trees exit, send each survivor its own assignment
+using the pause policy and request format in the linked configuration.
+For MegaPull check [FFN window sizing](../../../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session)
+and the [peer loss limitation](../../../../docs/support.md) first.
+Launch each replacement with its original model and rank
+interval and the same new round UUID and Store. For an experimental pair,
+start both before waiting for readiness. No role changes its worker count
+or reloads surviving weights.
+
 ## Prefill/Decode deployment
 
 P uses the upstream worker, complete DSpark model and upstream KV transfer

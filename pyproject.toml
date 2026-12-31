@@ -50,12 +50,17 @@ Documentation = "https://github.com/vllm-project/afd-plugin#readme"
 [project.entry-points."vllm.general_plugins"]
 afd = "afd_plugin:register_afd"
 
+[project.entry-points."vllm.endpoint_plugins"]
+afd_recovery = "afd_plugin.entrypoints.serve.fault_tolerance.api_router:AFDTopologyEndpoints"
+
 [dependency-groups]
 dev = [
     "datasets>=3.0",
+    "fastapi>=0.115",
     "httpx>=0.27",
     "huggingface_hub>=0.26",
     "pre-commit>=4",
+    "pydantic>=2",
     "pytest>=7.0",
     "ruff>=0.15.7,<0.16",
     "setuptools-scm>=8",
