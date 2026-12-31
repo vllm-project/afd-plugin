@@ -188,7 +188,7 @@ extern "C" __global__ __aicore__ void afd_async_combine_recv_v2(GM_ADDR topkIdx,
     (void)workspace;
 #define RUN_CAM_V2(key, world, model, bf, fp) \
     if (TILING_KEY_IS(key)) { \
-        AfdNativeCapacity::RunTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
+        AfdNativeCapacity::RunAttentionTransport<AfdNativeCapacity::model, world>(AscendC::GetBlockNum(), \
             [&](auto spec) __aicore__ { \
                 RunNativeCombineRecv<world, decltype(spec)>(topkIdx, buffer, deviceContext, returnControl, combinedX, combinedWeights, tilingData); \
             }); \

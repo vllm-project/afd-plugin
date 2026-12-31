@@ -76,8 +76,11 @@ for exact stack pins):
 ## CAM V2 on Ascend 950
 
 For compact layouts the [V2 operators](../csrc/npu/README.md#cam-v2-vector-core-selection)
-can launch with 32 AIVs. Host tests check core selection and reject wider
-layouts when fewer than 64 AIVs are available.
+can launch with 32 AIVs. On 32–63 available AIVs the Flash41 4+8
+Attention operators also accept up to 16,384 rows per call. Host tests
+cover the launch width, row limit and unchanged FFN restrictions. A
+56-AIV bring-up reached service readiness. End-to-end correctness and
+performance on this layout remain unverified.
 
 On 2026-12-30 an experimental Layer 0 build based on `8768c075` used these
 kernels on eight Ascend950DT_9574 devices with 56 AIVs each. It also used

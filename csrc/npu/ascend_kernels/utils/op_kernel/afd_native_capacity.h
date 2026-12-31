@@ -146,6 +146,19 @@ constexpr int TransportCores(int world, int available)
         (available >= kSmallVectorCores && HasSmallCoreVariant(world) ? kSmallVectorCores : 0);
 }
 
+// 950PR 957c has 56 AIVs. Keep the existing per-core dispatch bound
+// (32768 / 64) and the physical inbox size. Only DS and CR use this
+// specialization. There are four role-local sources and eight FFN peers.
+constexpr int kFlash41PdLayout = LayoutId(4, 8);
+constexpr int kPdSmallRows = kPaCommunicationRoundTokens / kVectorCores * kSmallVectorCores;
+
+constexpr int AttentionTransportCores(int world, unsigned model, int available, int64_t rows)
+{
+    return world == kFlash41PdLayout && model == Flash41::kIndex &&
+        available >= kSmallVectorCores && available < kVectorCores && rows >= 0 && rows <= kPdSmallRows
+        ? kSmallVectorCores : TransportCores(world, available);
+}
+
 template <class Model, int World, int Cores = kVectorCores>
 struct WireSpec : Model {
     static constexpr int kCores = Cores;
@@ -167,6 +180,25 @@ AFD_NATIVE_PA_ROUND_FN inline void RunTransport(int cores, Run run)
         }
     }
     run(WireSpec<Model, World>{});
+}
+
+template <class Model, int World, class Run>
+AFD_NATIVE_PA_ROUND_FN inline void RunAttentionTransport(int cores, Run run)
+{
+    if constexpr (World == kFlash41PdLayout && Model::kIndex == Flash41::kIndex) {
+        if (cores == kSmallVectorCores) {
+            run(WireSpec<Model, World, kSmallVectorCores>{});
+            return;
+        }
+    }
+    RunTransport<Model, World>(cores, run);
+}
+
+template <class Spec>
+AFD_NATIVE_PA_ROUND_FN constexpr int DispatchTileRows(int capacity)
+{
+    return Spec::kLayoutId == kFlash41PdLayout && Spec::kIndex == Flash41::kIndex &&
+        Spec::kCores == kSmallVectorCores && capacity > kPdSmallRows ? kPdSmallRows : capacity;
 }
 #endif
 
