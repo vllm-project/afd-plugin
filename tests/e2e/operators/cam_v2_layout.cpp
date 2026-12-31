@@ -39,6 +39,20 @@ static_assert(TransportCores(10, 56) == 0 && TransportCores(10, 64) == 64);
 static_assert(TransportCores(LayoutId(8, 4), 56) == 0);
 static_assert(TransportCores(LayoutId(16, 16), 64) == 64);
 
+// 4+8 is a bounded Attention-only exception. FFN launches still need 64 AIVs.
+constexpr int flash41Pd = LayoutId(4, 8);
+static_assert(TransportCores(flash41Pd, 56) == 0);
+static_assert(AttentionTransportCores(flash41Pd, Flash41::kIndex, 56, 512) == 32);
+static_assert(AttentionTransportCores(flash41Pd, Flash41::kIndex, 32, 16384) == 32);
+static_assert(AttentionTransportCores(flash41Pd, Flash41::kIndex, 63, 16385) == 0);
+static_assert(AttentionTransportCores(flash41Pd, Flash41::kIndex, 31, 512) == 0);
+static_assert(AttentionTransportCores(flash41Pd, Flash41::kIndex, 64, 32768) == 64);
+static_assert(AttentionTransportCores(flash41Pd, Flash::kIndex, 56, 4096) == 0);
+static_assert(AttentionTransportCores(LayoutId(8, 8), Flash41::kIndex, 56, 4096) == 0);
+static_assert(DispatchTileRows<WireSpec<Flash41, flash41Pd, 32>>(32768) / 32 == 512);
+static_assert(DispatchTileRows<WireSpec<Flash41, flash41Pd, 64>>(32768) / 64 == 512);
+static_assert(DispatchTileRows<WireSpec<Flash41, 8, 32>>(32768) == 32768);
+
 void check_rectangular_layout()
 {
     static_assert(!ValidWorld((int64_t{1} << 32) + 4));
@@ -101,6 +115,14 @@ int main()
         int selected = 0;
         RunTransport<Flash41, 8>(blocks, [&](auto spec) { selected = decltype(spec)::kCores; });
         assert(selected == (available < 64 ? 32 : 64));
+        const int width = AttentionTransportCores(flash41Pd, Flash41::kIndex, available, 4096);
+        int launches = 0;
+        RunAttentionTransport<Flash41, flash41Pd>(width, [&](auto spec) {
+            static_assert(decltype(spec)::kFfn == 8);
+            assert(decltype(spec)::kCores == width);
+            ++launches;
+        });
+        assert(launches == 1 && width == (available < 64 ? 32 : 64));
     }
     // Include non-contiguous sources. Check endpoints with different strides
     // and the last accessible byte, not just the nominal payload.

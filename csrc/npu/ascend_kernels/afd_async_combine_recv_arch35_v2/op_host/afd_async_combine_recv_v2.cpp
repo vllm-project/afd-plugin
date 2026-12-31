@@ -144,8 +144,8 @@ static ge::graphStatus TilingForAfdNativeCombineRecv(gert::TilingContext* contex
     tiling->usePaSlot = static_cast<uint32_t>(config.usePaSlot);
     tiling->paCommRoundTokens = config.paCommRoundTokens;
     workspace[0] = 0;
-    const int cores = AfdNativeCapacity::TransportCores(config.ranks,
-        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv());
+    const int cores = AfdNativeCapacity::AttentionTransportCores(config.ranks, config.model.index,
+        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv(), config.numTokens);
     if (!cores) return ge::GRAPH_FAILED;
     context->SetBlockDim(cores);
     const auto wire = AfdNativeCapacity::WireKey(config.ranks, config.model.index);

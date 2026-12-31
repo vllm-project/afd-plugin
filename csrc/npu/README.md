@@ -77,9 +77,15 @@ the V2 install.
 The four Ascend 950 Dispatch and Combine operators select the launch width
 during tiling. Devices with at least 64 AIVs keep the 64-core implementation.
 For 32–63 available AIVs, a supported layout with at most eight physical
-rank slots (including unused source slots) uses 32 cores. Other combinations
-fail tiling. All participating cores must be resident at the global barriers.
-Both widths divide the 512-row and 32768-row dispatch tiles.
+rank slots (including unused source slots) uses 32 cores.
+
+On the Attention side only, Flash41 with four local source slots and eight
+FFN peers can also use 32 cores for DispatchSend and CombineRecv. Each call
+must have at most 16,384 input rows. This keeps the large dispatch tile at
+512 rows per core, even with a 32,768-row physical inbox. For larger inputs
+this layout still needs 64 AIVs. The native FFN-side operators retain their
+original width requirements. Other unsupported combinations fail tiling.
+All participating cores must be resident at the global barriers.
 
 The launch width leaves the transport layout and queue allocation unchanged.
 Rebuild the V2 OPP to install both variants. See the
