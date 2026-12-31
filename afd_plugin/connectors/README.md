@@ -9,10 +9,14 @@ AFD connector implementations are grouped by backend:
           the startup handshake, the per-stage plan, and its control plane.
         - `transport.py`: the selectable `M2NTransport` interface and registry.
         - `afdep_comm.py`: the default `afdep` (afdEP-comm) transport backend.
+        - `nccl.py`: the `nccl` (NCCL point-to-point only, SM80+) transport
+          backend.
         - `nixl_afd.py`: the experimental `nixl_afd` (NIXL AFD) transport backend.
         - `layout.py`: rank ordering and expert ownership over the AFD world.
         - `network.py`: NVLink-domain discovery and the GIN/hybrid network
           plan.
+        - `capture_edges.py`: CUDA-graph launch-completion capture edges used
+          by `combine_sm_handoff`.
 
       The connector hands the received rows (`RoutedRows`) to the FFN's
       experts in `model_executor/ffn/gpu/routed_experts.py`, which run

@@ -227,5 +227,5 @@ user asks to identify or request owner reviewers, follow
 - `upgrade-vllm` / `maintain-vllm-main` — pinned-ref and
   rolling upstream upgrade workflows.
 - `upgrade-layered-gmm-ops` — replaying A3 layered GMM changes onto ops-transformer.
-- `deploy-afd-k8s` / `run-vllm-bench-k8s` / `deploy-dsv4-flash-async` — recipe
+- `deploy-afd-k8s` / `run-vllm-bench-k8s` / `deploy-dsv4-flash-mega` — recipe
   deployment and benchmark workflows.

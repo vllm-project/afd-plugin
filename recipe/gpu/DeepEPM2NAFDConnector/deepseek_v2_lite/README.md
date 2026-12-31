@@ -90,5 +90,8 @@ order. No E2E case covers this layout.
 
 ## Limitations
 
-- DeepSeek-V2 (`DeepseekV2ForCausalLM`) only; DeepSeek-V3 and GLM-DSA are
-  rejected with this connector.
+- These recipes target DeepSeek-V2 (`DeepseekV2ForCausalLM`) only; DeepSeek-V3/V3.2
+  are rejected on CUDA with `DeepEPM2NAFDConnector`. For GLM-5.x
+  (`GlmMoeDsaForCausalLM`), use the
+  [GLM-5.3 recipes](../glm_5_3/README.md) (`afdep` transport, Attention TP1,
+  standalone FFN service).
