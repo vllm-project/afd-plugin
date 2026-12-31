@@ -233,6 +233,78 @@ def test_async_dbo_preserves_native_agreement_and_dp1_eligibility(
     assert native.dispatch_cg_and_sync_dp is original
 
 
+@pytest.mark.parametrize("width", [5, 6])
+def test_single_da_verifier_requires_complete_draft_after_prefill(width):
+    namespace = {}
+    _load_functions(PATCH_PATH, {"single_verify_width"}, namespace)
+    select = namespace["single_verify_width"]
+    runner = SimpleNamespace(
+        ubatch_runner=SimpleNamespace(_single_decode=True, _verify_width=width),
+        req_states=SimpleNamespace(
+            req_id_to_index={"r": 0},
+            num_computed_prefill_tokens=[32],
+            prefill_len=SimpleNamespace(np=[32]),
+        ),
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens={"r": width},
+        scheduled_spec_decode_tokens={"r": [2] * (width - 1)},
+    )
+    assert select(runner, output) == width
+    runner.req_states.num_computed_prefill_tokens[0] = 31
+    assert select(runner, output) == 0
+    runner.req_states.num_computed_prefill_tokens[0] = 32
+    output.scheduled_spec_decode_tokens["r"].pop()
+    assert select(runner, output) == 0
+    output.scheduled_spec_decode_tokens["r"].append(2)
+    runner.ubatch_runner._single_decode = False
+    assert select(runner, output) == 0
+
+
+@pytest.mark.parametrize("width", [5, 6])
+def test_single_da_verifier_reuses_native_sync(dispatch_contract, width):
+    native = dispatch_contract.native
+    parallel = SimpleNamespace(
+        enable_dbo=True, num_ubatches=2, dbo_decode_token_threshold=2 * width
+    )
+    sync = SimpleNamespace(uniform_token_count=width)
+    original = native.dispatch_cg_and_sync_dp
+    native.dispatch_cg_and_sync_dp = lambda desc, *a, **kw: (desc, sync)
+    args = dict(
+        num_reqs=1,
+        num_tokens=width,
+        uniform_token_count=width,
+        dp_size=4,
+        dp_rank=0,
+        max_query_len=width,
+        parallel_config=parallel,
+        allow_ubatching=True,
+        uniform_decode=True,
+    )
+    desc = _DispatchResult(_GraphMode.NONE, width)
+    with dispatch_contract.async_dbo(single_width=width):
+        picked, kept = native.dispatch_cg_and_sync_dp(desc, **args)
+        assert kept is sync and picked.num_ubatches == 2 and desc.num_ubatches == 1
+        for changes in (
+            dict(num_reqs=2),
+            dict(num_tokens=width - 1),
+            dict(max_query_len=None),
+            dict(uniform_decode=False),
+            dict(allow_ubatching=False),
+            dict(dp_sync_state=sync),
+            dict(num_active_loras=1),
+        ):
+            assert native.dispatch_cg_and_sync_dp(desc, **(args | changes))[0] is desc
+        for bad in (
+            replace(desc, cg_mode=_GraphMode.FULL),
+            replace(desc, num_tokens=width + 1),
+        ):
+            assert native.dispatch_cg_and_sync_dp(bad, **args)[0] is bad
+        parallel.dbo_decode_token_threshold += 1
+        assert native.dispatch_cg_and_sync_dp(desc, **args)[0] is desc
+    native.dispatch_cg_and_sync_dp = original
+
+
 @pytest.mark.parametrize("scope_name", ["camp2p", "async_dbo"])
 def test_native_dispatch_failure_restores_binding(dispatch_contract, scope_name):
     native = dispatch_contract.native

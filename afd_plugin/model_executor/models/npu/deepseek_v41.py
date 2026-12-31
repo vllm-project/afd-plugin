@@ -460,7 +460,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         return super().hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     # Upstream: vllm_ascend/models/deepseek_v41/model.py, 7dcdb690.
-    # Only split admitted single-token children at the AFD routing boundary.
+    # Only split admitted decode and verification batches at the routing boundary.
     # Delegate the full native path for all other shapes and execution modes.
     # Signature matches DeepseekV41DecoderLayer.forward.
     def forward(
@@ -494,7 +494,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             positions, hidden_states, pre_mix, llama_4_scaling, input_ids
         )
 
-    # Upstream: DeepseekV41DecoderLayer.forward, single-token TP1 prefix.
+    # Upstream: DeepseekV41DecoderLayer.forward, TP1 decode prefix.
     # The custom-op entry deliberately breaks capture. Call the pinned DSA
     # implementation directly for inline producers. PD admission is DA-only.
     def decode_prefix(self, hidden, mix, ids, *, attention=None):

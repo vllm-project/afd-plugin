@@ -946,7 +946,9 @@ def test_async_native_children_keep_request_prefix_and_parent_padding(monkeypatc
 @pytest.mark.parametrize("async_dp", [False, True])
 def test_native_factory_allows_local_async_dbo_only(monkeypatch, dp_size, async_dp):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(use_ubatching=True, data_parallel_size=dp_size),
+        parallel_config=SimpleNamespace(
+            use_ubatching=True, enable_dbo=True, data_parallel_size=dp_size
+        ),
         additional_config={
             "afd": {
                 "connector": "CAMAsyncAFDConnector"

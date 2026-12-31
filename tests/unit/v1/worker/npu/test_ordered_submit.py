@@ -290,6 +290,11 @@ def test_missing_live_child_graph_selects_native_schedule(runtime):
 
 def test_shared_cam_window_cannot_enter_ordered_schedule(runtime):
     runtime.connector.allows_overlapping_attention_windows = False
+    assert not runtime.admits()
+
+
+def test_mismatched_stage_cannot_enter_ordered_schedule(runtime):
+    runtime.contexts[1].ubatch_idx = 0
     with pytest.raises(RuntimeError, match="stage-local windows"):
         runtime.admits()
 
@@ -308,6 +313,11 @@ def test_single_submit_preserves_rows_and_restores_parent(runtime):
     assert calls == [(list(range(5)), 0)]
     assert runtime.forward() is parent
     assert "afd_single_da" not in runtime.contexts[0].additional_kwargs
+
+
+def test_single_submit_preserves_dspark_auxiliary_rows(runtime):
+    result = (list(range(5)), [list(range(10, 15)), list(range(20, 25))])
+    assert runtime.single(lambda ids, offset: result) is result
 
 
 def test_single_submit_propagates_failure_without_retry(runtime):

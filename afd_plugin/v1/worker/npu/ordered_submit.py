@@ -242,13 +242,11 @@ class OrderedSubmit:
             if fc.additional_kwargs.get("afd_v41_decode_stage") is not stage:
                 return False
             metadata = fc.additional_kwargs["afd_metadata"]
-            if (
-                stage.index != i
-                or fc.ubatch_idx != i
-                or metadata.stage_idx != i
-                or not metadata.connector.allows_overlapping_attention_windows
-            ):
+            if stage.index != i or fc.ubatch_idx != i or metadata.stage_idx != i:
                 raise RuntimeError("Ordered DA requires matching stage-local windows")
+            if not metadata.connector.allows_overlapping_attention_windows:
+                # A negotiated shared window is valid for threaded DBO only.
+                return False
         return True
 
     def run(

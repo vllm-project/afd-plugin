@@ -83,8 +83,11 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         self._ordered_submit = None
         self._single_decode = False
         if enable_pd_graphs(self.vllm_config):
+            spec = self.vllm_config.speculative_config
+            self._verify_width = 1 if spec is None else 1 + spec.num_speculative_tokens
             self._decode_stages = tuple(
-                V41PDDecodeStage(i) for i in range(self.num_ubatches)
+                V41PDDecodeStage(i, self._verify_width)
+                for i in range(self.num_ubatches)
             )
             if os.getenv("AFD_V41_P27_ORDERED_SUBMIT") == "1":
                 self._single_decode = os.getenv("AFD_V41_PD_SINGLE_SUBMIT") == "1"
@@ -192,9 +195,6 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             if dp_sync_state is None or batch_desc.cg_mode == CUDAGraphMode.FULL
             else dp_sync_state.uniform_token_count
         )
-        slices = ubatch_utils.create_ubatch_slices(
-            global_batch, self.num_ubatches, uniform
-        )
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
             pcp.build_attention_context(input_batch, block_tables, slot_mappings)
@@ -212,15 +212,25 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             and batch_desc.cg_mode == CUDAGraphMode.NONE
             and parent.decoder_replay_state is None
             and not get_mrv2_in_profile_run()
-            and eligible_pd_decode(global_batch)
+            and eligible_pd_decode(
+                global_batch, self._verify_width, single=self._single_decode
+            )
         )
-        # One live DA window for unpadded one-token decode only. Publish this
-        # exact partition to AFD before any metadata or communication work.
+        # Block tables are request-indexed. Slot mappings and Engram rows
+        # are token-indexed, including all verifier inputs in their original order.
         stages = self.stages
         if graph_step and self._single_decode:
-            span = slice(0, parent_rows)
-            slices = [UBatchSlice(span, span)]
+            slices = [
+                UBatchSlice(slice(0, global_batch.num_reqs), slice(0, parent_rows))
+            ]
             stages = stages[:1]
+        else:
+            if graph_step and global_batch.num_tokens != global_batch.num_reqs:
+                # Local CAM windows do not require equal splits across ranks.
+                uniform = self._verify_width
+            slices = ubatch_utils.create_ubatch_slices(
+                global_batch, self.num_ubatches, uniform
+            )
         local_batches, packed, metadata, mappings, restore = [], [], [], [], []
         self.engram_indices = []
         offset = 0
@@ -511,7 +521,9 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             if (
                 pending is None
                 or span != slice(0, pending["padded_tokens"])
-                or slices[0].request_slice != span
+                or len(self.local_batches) != 1
+                or slices[0].request_slice != slice(0, self.local_batches[0].num_reqs)
+                or self.local_batches[0].num_tokens != pending["padded_tokens"]
             ):
                 raise RuntimeError("Single DA needs complete unpadded Engram rows")
         elif pending is not None:

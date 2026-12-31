@@ -388,6 +388,70 @@ def _prepare_shared_runner(
     return runner, prepared.forward_contexts, replays
 
 
+@pytest.mark.parametrize("requests", [1, 3, 8])
+def test_dspark_single_keeps_request_tables_and_full_token_slots(
+    monkeypatch, requests
+):  # long-test: drive the complete stage preparation seam
+    from afd_plugin.model_executor.models.npu import v41_ubatch as mod
+
+    rows = requests * 5
+    batch = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=requests,
+        num_reqs_after_padding=requests,
+        num_tokens=rows,
+        num_tokens_after_padding=rows,
+        num_scheduled_tokens=np.full(requests, 5),
+        query_start_loc_np=np.arange(requests + 1) * 5,
+        seq_lens_np=np.arange(requests) + 128,
+        prefill_len_np=np.full(requests, 64),
+        is_prefilling_np=np.zeros(requests, dtype=bool),
+        is_padding=None,
+    )
+    monkeypatch.setattr(mod, "get_mrv2_in_profile_run", lambda: False)
+    monkeypatch.setattr(
+        mod,
+        "ubatch_utils",
+        SimpleNamespace(
+            _slice_input_batch=lambda *args: batch,
+            UBatchState=mod.ubatch_utils.UBatchState,
+        ),
+    )
+    monkeypatch.setattr(mod, "build_attn_state", lambda *_: None)
+    monkeypatch.setattr(mod, "build_slot_mappings_by_layer", lambda *_: {})
+    runner = object.__new__(mod.DeepseekV41UBatchRunner)
+    runner.model_state = SimpleNamespace(pcp_manager=None, decoder_replay_state=None)
+    runner.vllm_config = SimpleNamespace(speculative_config=object())
+    runner.kv_cache_config = None
+    runner.stages = [SimpleNamespace(decoder_replay_state=None)] * 2
+    runner._single_decode = True
+    runner._verify_width = 5
+    runner._decode_stages = [mod.V41PDDecodeStage(i, 5) for i in range(2)]
+    runner.ubatch_query_start_loc = runner.ubatch_seq_lens = (None, None)
+    runner.stage_attn_groups = ((), ())
+    runner.layer_maps = ({}, {})
+    ctx = SimpleNamespace(additional_kwargs={}, no_compile_layers={})
+    runner._make_forward_contexts = lambda *_: [ctx]
+
+    def prepare(child, mode, tables, slots, *args, ubatch_idx):
+        assert ubatch_idx == 0 and child.max_query_len == 5
+        assert tables[0].tolist() == list(range(requests))
+        assert slots.tolist() == [list(range(rows))]
+        return {}
+
+    runner._prepare_decode_child = prepare
+    prepared = runner.prepare(
+        batch,
+        (torch.arange(16),),
+        torch.arange(64)[None, :],
+        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE, uniform_token_count=None),
+    )
+    (part,) = prepared.slices
+    assert part.request_slice == slice(0, requests)
+    assert part.token_slice == slice(0, rows)
+    assert ctx.additional_kwargs["afd_valid_rows"] == rows
+
+
 def test_engram_model_states_choose_their_real_runner_families(monkeypatch):
     from vllm.v1.worker.gpu import model_runner
 

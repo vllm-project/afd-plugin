@@ -29,7 +29,7 @@ from afd_plugin.model_executor.models.npu.v41_decode_graph import (
 )
 
 _MAX_LAYOUTS = 16
-_MAX_PARENT_ROWS = 8
+_MAX_PARENT_REQUESTS = 8
 
 
 if TYPE_CHECKING:
@@ -55,12 +55,19 @@ def enable_pd_graphs(config: VllmConfig) -> bool:
     """DA-only opt-in. Keep the original 1A1F policy separate."""
     if os.getenv("AFD_V41_PD_GRAPH") != "1" or config is None:
         return False
-    # Speculative batches keep the existing scheduler and never construct
-    # a one-token graph or an ordered submitter, even with both flags set.
-    if (
-        config.speculative_config is not None
-        or not resolve_execution_plan(config).uses_dbo
-    ):
+    spec = config.speculative_config
+    if spec is not None:
+        from afd_plugin.compat.npu.runtime_config import uses_v41_local_replay
+
+        # Reuse the runtime admission gate. Older runtimes keep every
+        # speculative batch on the eager path, even with graph flags set.
+        if (
+            spec.method != "dspark"
+            or not getattr(spec, "num_speculative_tokens", 0)
+            or not uses_v41_local_replay(config)
+        ):
+            return False
+    if not resolve_execution_plan(config).uses_dbo:
         return False
     from afd_plugin.config import is_v41_attention, parse_afd_config, uses_shared_engram
 
@@ -98,7 +105,9 @@ def enable_pd_graphs(config: VllmConfig) -> bool:
     return True
 
 
-def _decode_child_contract(batch: AscendInputBatch) -> tuple[tuple, dict] | None:
+def _decode_child_contract(
+    batch: AscendInputBatch, verify_width: int = 1
+) -> tuple[tuple, dict] | None:
     """Return (shape_key, scalar constants) for a graph-eligible child batch."""
     num_reqs = int(getattr(batch, "num_reqs", 0))
     if getattr(batch, "is_dummy", True) or num_reqs < 1:
@@ -112,7 +121,14 @@ def _decode_child_contract(batch: AscendInputBatch) -> tuple[tuple, dict] | None
     if scheduled_raw is None or len(scheduled_raw) < num_reqs:
         return None
     scheduled = tuple(int(x) for x in scheduled_raw[:num_reqs])
-    if any(x != 1 for x in scheduled) or sum(scheduled) != num_tokens:
+    width = scheduled[0]
+    if (
+        width not in (1, verify_width)
+        or width < 1
+        or num_tokens != width * num_reqs
+        or any(x != width for x in scheduled)
+        or (width > 1 and padded_tokens != num_tokens)
+    ):
         return None
     prefill_raw = getattr(batch, "is_prefilling_np", None)
     if prefill_raw is None or len(prefill_raw) < num_reqs:
@@ -123,7 +139,7 @@ def _decode_child_contract(batch: AscendInputBatch) -> tuple[tuple, dict] | None
     seq_lens = getattr(batch, "seq_lens_np", None)
     if seq_lens is None or len(seq_lens) < num_reqs:
         return None
-    if min(int(x) for x in seq_lens[:num_reqs]) < _C2_RATIO:
+    if min(int(x) for x in seq_lens[:num_reqs]) < width - 1 + _C2_RATIO:
         return None
     qsl = getattr(batch, "query_start_loc_np", None)
     if qsl is None or len(qsl) < num_reqs + 1:
@@ -615,13 +631,25 @@ def _build_prefix_guard(
     )
 
 
-def eligible_pd_decode(batch: AscendInputBatch) -> bool:
-    """Bound graph residency and keep the short-decode numeric policy constant."""
+def eligible_pd_decode(
+    batch: AscendInputBatch, verify_width: int = 1, *, single: bool = False
+) -> bool:
+    """Only merge whole requests. Validate verification offsets before slicing."""
+    if (
+        batch.is_dummy
+        or not 1 <= batch.num_reqs <= _MAX_PARENT_REQUESTS
+        or batch.num_reqs != batch.num_reqs_after_padding
+        or batch.num_tokens != batch.num_tokens_after_padding
+    ):
+        return False
+    if batch.num_tokens != batch.num_reqs:
+        return (
+            verify_width > 1
+            and (single or batch.num_reqs >= 2)
+            and _decode_child_contract(batch, verify_width) is not None
+        )
     return (
-        not batch.is_dummy
-        and 2 <= batch.num_reqs <= _MAX_PARENT_ROWS
-        and batch.num_reqs == batch.num_reqs_after_padding
-        and batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
+        batch.num_reqs >= 2
         and all(n == 1 for n in batch.num_scheduled_tokens[: batch.num_reqs])
         and not any(batch.is_prefilling_np[: batch.num_reqs])
         and min(batch.seq_lens_np[: batch.num_reqs]) >= _C2_RATIO
@@ -631,8 +659,9 @@ def eligible_pd_decode(batch: AscendInputBatch) -> bool:
 class V41PDDecodeStage:
     """One slot per child with per-shape graph caches and independent buffers."""
 
-    def __init__(self, index: int):
+    def __init__(self, index: int, verify_width: int = 1):
         self.index = index
+        self.verify_width = verify_width
         self.metadata: dict[str, AscendDSAV41Metadata] | None = None
         self._active: _MetadataEntry | None = None
         self._capture_stream: torch.npu.Stream | None = None
@@ -644,7 +673,9 @@ class V41PDDecodeStage:
         self._layer_meta_cache: dict[int, tuple] = {}
         self._step_ids: torch.Tensor | None = None
         self._reported_stage_ids = False
-        self._reported_replay = False
+        self._reported_replay: set[int] = set()
+        self._trace = os.getenv("AFD_V41_DBO_GRAPH_TRACE") == "1"
+        self._steps = self._metadata_hits = self._prefix_hits = 0
         self._mix_handoff = (
             _MixHandoff() if os.getenv("AFD_V41_PD_REUSE_MIX") == "1" else None
         )
@@ -702,11 +733,22 @@ class V41PDDecodeStage:
         self._step_ids = None
         if self._mix_handoff is not None:
             self._mix_handoff.reset()
-        contract = _decode_child_contract(batch)
+        contract = _decode_child_contract(batch, self.verify_width)
         if contract is None:
             self._clear_active()
             return build()
         shape_key, values = contract
+        if self._trace:
+            if self._steps and self._steps % 128 == 0:
+                logging.getLogger(__name__).warning(
+                    "V4.1 PD stats stage=%d eligible=%d "
+                    "metadata_hits=%d prefix_layer_hits=%d",
+                    self.index,
+                    self._steps,
+                    self._metadata_hits,
+                    self._prefix_hits,
+                )
+            self._steps += 1
         # The parent runner slices persistent input buffers by request/token
         # offset. Two parent batch sizes can yield children with the same shape
         # (for example a 3-request parent stage1 and a 4-request parent stage1
@@ -764,6 +806,8 @@ class V41PDDecodeStage:
             # generated by the graph. Python fields consumed outside it are
             # rebound above.
             entry.graph.replay()
+            if self._trace:
+                self._metadata_hits += 1
             self.metadata = entry.metadata
             self._active = entry
             self._replay_stream = entry.replay_stream
@@ -996,13 +1040,30 @@ class V41PDDecodeStage:
                 if dst is not src:
                     dst.copy_(src)
             prefix_entry.graph.replay()
+            if self._trace:
+                self._prefix_hits += 1
             if handoff is not None:
                 handoff.publish(layer_idx, prefix_entry.outputs[3])
-            if not self._reported_replay:
-                logging.getLogger(__name__).info(
-                    "V4.1 PD prefix replay stage=%d rows=%d", self.index, tokens
+            if (
+                entry.num_reqs == 1
+                and entry.max_query_len > 1
+                and not getattr(self, "_reported_single_verify", False)
+            ):
+                logging.getLogger(__name__).warning(
+                    "V4.1 single verifier replay stage=%d requests=1 query=%d",
+                    self.index,
+                    entry.max_query_len,
                 )
-                self._reported_replay = True
+                self._reported_single_verify = True
+            if entry.max_query_len not in self._reported_replay:
+                logging.getLogger(__name__).warning(
+                    "V4.1 PD prefix replay stage=%d rows=%d requests=%d query=%d",
+                    self.index,
+                    tokens,
+                    entry.num_reqs,
+                    entry.max_query_len,
+                )
+                self._reported_replay.add(entry.max_query_len)
             return prefix_entry.outputs
         layout = tuple((t.shape, t.stride(), t.dtype, t.device) for t in inputs)
         binding = _attention_binding(
