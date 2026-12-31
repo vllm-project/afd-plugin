@@ -171,11 +171,16 @@ class ReplayState:
             & ~self.keeps_rows[inputs.batch.idx_mapping_np]
         )
         kept = np.where(trim, np.minimum(lens, self.layers.window), lens)
+        skip_all_local = getattr(inputs, "skip_all_local", False)
+        if skip_all_local:
+            # Native DP coordination retains one row in case a peer vetoes.
+            kept = np.ones_like(lens)
         return SimpleNamespace(
             kept_lens=kept,
             num_tokens=int(kept.sum()),
             requires_compaction=bool((kept < lens).any()),
             uses_pcp_replay=False,
+            skip_all_local=skip_all_local,
             decoder_replay_floor=getattr(inputs, "decoder_replay_floor", None),
         )
 

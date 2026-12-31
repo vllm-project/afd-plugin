@@ -70,7 +70,10 @@ Operator-specific checks:
 Enable DBO on Attention only. Each microbatch owns one slot. The parent
 token budget must fit the two compiled slots. A single non-DBO dispatch
 must fit one slot. Bounded replay can leave a CP1 microbatch with no
-decoder rows. It still writes batch KV and hands off each layer.
+decoder rows. If native replay marks the entire local prefill chunk as
+eligible to skip the decoder, both stages skip it without retaining a
+cross-DP fallback row. Each stage still writes batch KV and hands off each
+layer.
 
 The pre-KV trial uses at most one slot and reserves both FlashMLA scratch
 areas. Automatic KV sizing also budgets the independently allocated stage

@@ -42,6 +42,24 @@ def test_full_prompt_logprobs_keep_all_rows(replay):
     assert layers.context_factory is None
 
 
+def test_far_chunk_skips_decoder_even_on_the_stage_owning_the_last_row(replay):
+    _, state, layers = replay
+    parent = replay_inputs([512])
+    parent.skip_all_local = True
+    state.prepare(parent, GraphMode.NONE)
+    assert layers.skip_decoder and state.num_tokens == 0
+
+    state.parent_starts = state.stage_replay_starts(parent)
+    for end in (256, 512):
+        state.prepare(replay_inputs([256], seq_lens=[end]), GraphMode.NONE)
+        assert layers.skip_decoder and state.num_tokens == 0
+
+    tail = replay_inputs([512], seq_lens=[1024])
+    state.parent_starts = state.stage_replay_starts(tail)
+    state.prepare(replay_inputs([256], seq_lens=[1024]), GraphMode.NONE)
+    assert not layers.skip_decoder and state.num_actual_tokens == layers.window
+
+
 @pytest.mark.parametrize(
     "mode,capture",
     [(GraphMode.FULL, False), (GraphMode.NONE, True), (GraphMode.NONE, False)],
