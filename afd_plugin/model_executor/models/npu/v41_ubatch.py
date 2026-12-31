@@ -3,14 +3,15 @@
 """Eager V4.1 DBO. Slice scheduler requests before applying the PCP layout."""
 
 # Adapted from #697 (93e74b5d) for the CAM V2 language_model wrapper.
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
@@ -35,6 +36,9 @@ from afd_plugin.model_executor.models.npu.v41_microbatch import (
 )
 from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
 from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
+from afd_plugin.v1.worker.npu.attention_metadata import (
+    materialize_attention_metadata_by_layer,
+)
 
 
 class _StagePCP(AscendPCPManager):
@@ -149,6 +153,111 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             self.layer_maps.append(mapping)
             self.stages.append(stage)
 
+    def _pad_stage_requests(
+        self,
+        stage_idx: int,
+        batch: "AscendInputBatch",
+        tables: tuple[torch.Tensor, ...],
+    ) -> tuple["AscendInputBatch", tuple[torch.Tensor, ...]]:
+        """Pad one stage's request metadata to the captured graph capacity.
+
+        FULL capture fixes each stage's request-slot count: a 256-token dummy
+        batch splits into two 32-request stages, and the captured attention
+        launches keep that extent. A live batch may hold only one or two
+        requests in a stage, so every row past the live slice keeps the dummy
+        values written at capture. MqsmlaKernel reads that stale
+        ``query_start_loc`` (128 -> 8) and traps with 507011.
+
+        Keep the persistent buffer addresses and fill the tail with
+        zero-length requests, the contract native FULL-graph padding uses.
+        Capture and replay share this path, so a graph and its replay metadata
+        agree on the request capacity.
+        """
+        capacity = int(self.ubatch_seq_lens[stage_idx].shape[0])
+        padded = int(batch.num_reqs_after_padding)
+        if padded > capacity:
+            raise ValueError(
+                "PA graph child exceeds its request metadata capacity: "
+                f"{padded} > {capacity}"
+            )
+        # TND requires cu_seqlens_q[-1] == q.shape[0] == padded token count:
+        # the captured graph fixes the query row count, and a shorter tail
+        # desynchronizes the recorded AIC/AIV tile count (507011). The extra
+        # rows belong to the first padding request, which carries
+        # seq_lens=0 and no real KV, so no memory is read for them.
+        tail = int(batch.num_tokens_after_padding)
+        query_start_loc = self.ubatch_query_start_loc[stage_idx]
+        query_start_loc[padded + 1 : capacity + 1].fill_(tail)
+        seq_lens = self.ubatch_seq_lens[stage_idx]
+        seq_lens[batch.num_reqs :].zero_()
+        query_start_loc_np = np.pad(
+            batch.query_start_loc_np, (0, capacity - padded), constant_values=tail
+        )
+        seq_lens_np = np.pad(batch.seq_lens_np, (0, capacity - padded))
+        seq_lens_upper = torch.zeros(
+            capacity, dtype=batch.seq_lens_cpu_upper_bound.dtype
+        )
+        seq_lens_upper[:padded].copy_(batch.seq_lens_cpu_upper_bound)
+        is_prefilling_np = np.zeros(capacity, dtype=np.bool_)
+        is_prefilling_np[:padded] = batch.is_prefilling_np
+        padded_tables = []
+        for buffer, table in zip(
+            self._stage_block_tables[stage_idx], tables, strict=True
+        ):
+            if buffer.shape[0] < capacity:
+                raise ValueError(
+                    "PA graph child block table is smaller than its request "
+                    f"capacity: {buffer.shape[0]} < {capacity}"
+                )
+            buffer[table.shape[0] :].zero_()
+            padded_tables.append(buffer[:capacity])
+        updates = {
+            "num_reqs_after_padding": capacity,
+            "query_start_loc": query_start_loc[: capacity + 1],
+            "query_start_loc_np": query_start_loc_np,
+            "seq_lens": seq_lens[:capacity],
+            "seq_lens_np": seq_lens_np,
+            "seq_lens_cpu_upper_bound": seq_lens_upper,
+            "is_prefilling_np": is_prefilling_np,
+        }
+        if is_dataclass(batch) and not isinstance(batch, type):
+            return replace(batch, **updates), tuple(padded_tables)
+        padded_batch = copy(batch)
+        for name, value in updates.items():
+            setattr(padded_batch, name, value)
+        return padded_batch, tuple(padded_tables)
+
+    @contextmanager
+    def _padded_smla_metadata(self, stage_idx: int):
+        """Size FULL-graph smla metadata by the padded token extent.
+
+        The V4.1 stages build attention metadata inline (``device_metadata``
+        is None), so the upstream DSA builder sizes ``smla_metadata`` by
+        ``num_actual_tokens``. A captured graph fixes ``q.shape[0]`` to the
+        padded width; building fewer rows against a ``cu_seqlens_q`` that ends
+        at the padded width mismatches the recorded tiles and traps with
+        507011. Publish the in-graph contract for this build only: device
+        metadata stays disabled on these stages, so tasks still run inline.
+        """
+        builders = [
+            builder
+            for cache_group in self.stage_attn_groups[stage_idx]
+            for group in cache_group
+            for builder in group.metadata_builders
+        ]
+        previous = [
+            getattr(builder, "_device_metadata_in_graph", None) for builder in builders
+        ]
+        for builder, before in zip(builders, previous):
+            if before is not None:
+                builder._device_metadata_in_graph = True
+        try:
+            yield
+        finally:
+            for builder, before in zip(builders, previous):
+                if before is not None:
+                    builder._device_metadata_in_graph = before
+
     def prepare(
         self,
         input_batch,
@@ -179,6 +288,14 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         local_batches, packed, metadata, mappings, restore = [], [], [], [], []
         self.engram_indices = []
         offset = 0
+        # PA FULL varlen graphs capture a fixed per-stage request extent and
+        # replay shorter live batches into the same persistent buffers. Pad
+        # every stage to that extent; decode twins keep their own capacity.
+        pad_prefill = (
+            self._varlen_prefill_graphs
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc.uniform_token_count is None
+        )
         for i, (part, stage) in enumerate(zip(slices, self.stages, strict=True)):
             with use_npu_input_batch_slicing():
                 batch = ubatch_utils._slice_input_batch(
@@ -235,31 +352,56 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                     slots = slot_mappings.reshape(len(tables), pcp.pcp_world_size, -1)[
                         :, :, part.token_slice
                     ].reshape(len(tables), -1)
+            if pad_prefill and not has_layout:
+                batch, tables = self._pad_stage_requests(i, batch, tables)
             if stage.decoder_replay_state is not None:
                 stage.decoder_replay_state.parent_starts = starts
-            meta = stage.prepare_attn(
-                batch,
-                batch_desc.cg_mode,
-                tables,
-                slots,
-                self.stage_attn_groups[i],
-                self.kv_cache_config,
-            )
-            # CP builders own separate RoPE buffers. Native PCP1 decode otherwise
-            # points both stages at the last stage's process-wide RoPE workspace.
+            with (
+                self._padded_smla_metadata(i)
+                if pad_prefill and not has_layout
+                else nullcontext()
+            ):
+                meta = stage.prepare_attn(
+                    batch,
+                    batch_desc.cg_mode,
+                    tables,
+                    slots,
+                    self.stage_attn_groups[i],
+                    self.kv_cache_config,
+                    for_capture=for_capture,
+                )
             if pcp is None:
-                rope = None
-                for entry in meta.values():
-                    if entry.cos is not None and entry.num_prefills == 0:
-                        if rope is None:
-                            cos_proxy, _sin_proxy = get_cos_and_sin_dsa(
-                                batch.positions, use_cache=False
-                            )
-                            rope = cos_proxy.copy_to_buffers(
-                                self._stage_rope_buffers[i],
-                                self.model_state.max_num_tokens,
-                            )
-                        entry.cos, entry.sin = rope
+                if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                    # The captured graph reads the stage-owned RoPE buffers,
+                    # so capture and replay must both refresh them. Limiting
+                    # this to decode batches leaves prefill replays reading
+                    # the capture-time dummy positions: the metadata keeps the
+                    # process-wide cache address while the graph reads the
+                    # stage buffer captured with the dummy batch.
+                    materialize_attention_metadata_by_layer(
+                        meta,
+                        batch.positions,
+                        batch.num_tokens_after_padding,
+                        rope_buffers=self._stage_rope_buffers[i],
+                        rope_capacity=self.model_state.max_num_tokens,
+                    )
+                else:
+                    # Preserve the original eager warmup/execution contract.
+                    # CP builders own their RoPE buffers; native PCP1 decode
+                    # still needs stage-local copies of the process-wide
+                    # workspace.
+                    rope = None
+                    for entry in meta.values():
+                        if entry.cos is not None and entry.num_prefills == 0:
+                            if rope is None:
+                                cos_proxy, _sin_proxy = get_cos_and_sin_dsa(
+                                    batch.positions, use_cache=False
+                                )
+                                rope = cos_proxy.copy_to_buffers(
+                                    self._stage_rope_buffers[i],
+                                    self.model_state.max_num_tokens,
+                                )
+                            entry.cos, entry.sin = rope
             width = batch.num_tokens_after_padding
             packed.append(
                 UBatchSlice(part.request_slice, slice(offset, offset + width))

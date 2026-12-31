@@ -245,12 +245,13 @@ def prepared_stages(monkeypatch):
     runner.stages = [
         SimpleNamespace(
             pcp_manager=pcp,
-            prepare_attn=lambda *_: {},
+            prepare_attn=lambda *_args, **_kwargs: {},
             decoder_replay_state=SimpleNamespace(empty_tail=empty, layers=layers),
         )
         for empty in (True, False)
     ]
     runner.ubatch_query_start_loc = runner.ubatch_seq_lens = (None, None)
+    runner._varlen_prefill_graphs = False
     runner.vllm_config = None
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     runner.stage_attn_groups = ((), ())
@@ -269,6 +270,11 @@ def _prepare_shared_runner(
     *,
     actual_rows: tuple[int, int],
     widths: tuple[int, int],
+    graph_mode=None,
+    for_capture: bool = False,
+    uniform_token_count: int | None = None,
+    attn_groups=None,
+    padded_reqs: int = 1,
 ):
     from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
     from afd_plugin.v1.worker.npu import ubatch_runner as npu_module
@@ -286,19 +292,27 @@ def _prepare_shared_runner(
         )
         start += width
 
-    def split(_batch, part, *_args):
+    def split(_batch, part, qsl_buf, seq_buf, *_args):
         index = next(i for i, candidate in enumerate(parts) if candidate is part)
         width = widths[index]
         actual = actual_rows[index]
+        # Native slicing rebases qsl/seq_lens into the persistent buffers.
+        qsl_buf[:2].copy_(torch.tensor([0, actual], dtype=torch.int32))
+        seq_buf[:1].copy_(torch.tensor([actual_total], dtype=torch.int32))
         return SimpleNamespace(
             is_dummy=False,
             num_reqs=1,
+            num_reqs_after_padding=padded_reqs,
             idx_mapping_np=np.array([0], dtype=np.int32),
             is_prefilling_np=np.array([True]),
             num_scheduled_tokens=np.array([actual], dtype=np.int32),
             seq_lens_np=np.array([actual_total], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([actual_total], dtype=torch.int32),
             prefill_len_np=np.array([actual_total], dtype=np.int32),
+            query_start_loc=qsl_buf[:2],
             query_start_loc_np=np.array([0, actual], dtype=np.int32),
+            seq_lens=seq_buf[:1],
+            positions=torch.arange(width, dtype=torch.int64),
             num_tokens=actual,
             num_tokens_after_padding=width,
             is_padding=torch.arange(width) >= actual,
@@ -325,14 +339,30 @@ def _prepare_shared_runner(
         end_layer=40,
         aux_hidden_state_layers=(),
     )
-    stages = [
-        SimpleNamespace(
-            pcp_manager=None,
-            prepare_attn=lambda *_: {},
-            decoder_replay_state=replay_state,
+    prepare_calls = [[], []]
+    builder_flags = [[], []]
+    stages = []
+    for index, replay_state in enumerate(replays):
+
+        def prepare_attn(*args, _index=index, **kwargs):
+            prepare_calls[_index].append((args, kwargs))
+            builder_flags[_index].append(
+                [
+                    getattr(builder, "_device_metadata_in_graph", "missing")
+                    for cache_group in runner.stage_attn_groups[_index]
+                    for group in cache_group
+                    for builder in group.metadata_builders
+                ]
+            )
+            return {}
+
+        stages.append(
+            SimpleNamespace(
+                pcp_manager=None,
+                prepare_attn=prepare_attn,
+                decoder_replay_state=replay_state,
+            )
         )
-        for replay_state in replays
-    ]
 
     def make_contexts(self, *args):
         return [
@@ -361,15 +391,28 @@ def _prepare_shared_runner(
     runner.model_state = SimpleNamespace(
         pcp_manager=None,
         decoder_replay_state=master,
+        max_num_reqs=4,
+        max_num_tokens=padded,
         model=SimpleNamespace(language_model=SimpleNamespace(model=model)),
     )
     runner.num_ubatches = 2
     runner.stages = stages
     runner._stage_block_tables = [None, None]
-    runner.ubatch_query_start_loc = runner.ubatch_seq_lens = (None, None)
+    runner._stage_rope_buffers = [{}, {}]
+    runner.prepare_calls = prepare_calls
+    runner.builder_flags = builder_flags
+    # Request capacity 4: native UBatchRunner allocates max_num_reqs + 1
+    # query offsets and max_num_reqs sequence lengths per stage.
+    runner.ubatch_query_start_loc = [
+        torch.zeros(5, dtype=torch.int32) for _ in range(2)
+    ]
+    runner.ubatch_seq_lens = [
+        torch.zeros(4, dtype=torch.int32) for _ in range(2)
+    ]
+    runner._varlen_prefill_graphs = True
     runner.vllm_config = SimpleNamespace(additional_config={})
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
-    runner.stage_attn_groups = ((), ())
+    runner.stage_attn_groups = attn_groups if attn_groups is not None else ((), ())
     runner.layer_maps = ({}, {})
     batch = SimpleNamespace(
         is_dummy=False,
@@ -380,13 +423,263 @@ def _prepare_shared_runner(
         seq_lens_np=np.array([actual_total], dtype=np.int32),
         num_tokens_after_padding=padded,
     )
-    prepared = runner.prepare(
+    prepare_args = (
         batch,
-        (),
+        (torch.arange(8, dtype=torch.int32).reshape(4, 2),),
         torch.zeros((1, padded), dtype=torch.int64),
-        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE),
+        SimpleNamespace(
+            cg_mode=graph_mode or state.CUDAGraphMode.NONE,
+            uniform_token_count=uniform_token_count,
+            num_tokens=padded,
+            num_reqs=1,
+            num_ubatches=2,
+        ),
     )
+    runner.prepare_args = prepare_args
+    prepared = runner.prepare(*prepare_args, for_capture=for_capture)
     return runner, prepared.forward_contexts, replays
+
+
+def _assert_padded_stage(runner, actual_rows, widths):
+    """Every stage publishes the full request capacity with zero-length tail.
+
+    TND requires ``cu_seqlens_q[-1] == q.shape[0]``: the graph captures the
+    padded query width, so the tail offsets end at that width. The rows
+    between the live token count and the width belong to the first padding
+    request, whose ``seq_lens`` is zero.
+    """
+    capacity = runner.ubatch_seq_lens[0].shape[0]
+    for stage, actual in enumerate(actual_rows):
+        batch = runner.local_batches[stage]
+        width = widths[stage]
+        assert batch.num_reqs == 1
+        assert batch.num_reqs_after_padding == capacity
+        assert batch.num_tokens == actual
+        assert batch.num_tokens_after_padding == width
+        assert batch.query_start_loc_np.tolist() == [0, actual] + [width] * (
+            capacity - 1
+        )
+        assert batch.query_start_loc_np[-1] == width
+        assert batch.seq_lens_np.tolist() == [sum(actual_rows)] + [0] * (
+            capacity - 1
+        )
+        assert batch.is_prefilling_np.tolist() == [True] + [False] * (capacity - 1)
+        # The published views keep the persistent buffer addresses.
+        assert (
+            batch.query_start_loc.data_ptr()
+            == runner.ubatch_query_start_loc[stage].data_ptr()
+        )
+        assert batch.seq_lens.data_ptr() == runner.ubatch_seq_lens[stage].data_ptr()
+        assert (
+            runner.ubatch_query_start_loc[stage].tolist()
+            == batch.query_start_loc_np.tolist()
+        )
+        assert runner.ubatch_seq_lens[stage].tolist() == batch.seq_lens_np.tolist()
+
+
+def _assert_prepare_contract(runner, table_rows: int):
+    for index, calls in enumerate(runner.prepare_calls):
+        assert len(calls) == 1
+        args, _kwargs = calls[0]
+        table = args[2][0]
+        persistent_table = runner._stage_block_tables[index][0]
+        assert table.data_ptr() == persistent_table.data_ptr()
+        assert table.shape == (table_rows, 2)
+        assert not table[1:].any()
+
+
+def test_v41_full_capture_pads_stage_requests_to_capacity(monkeypatch):
+    runner, contexts, _ = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(128, 61),
+        widths=(128, 128),
+        graph_mode=state.CUDAGraphMode.FULL,
+        for_capture=True,
+    )
+
+    assert [context.additional_kwargs["afd_valid_rows"] for context in contexts] == [
+        128,
+        61,
+    ]
+    _assert_padded_stage(runner, (128, 61), (128, 128))
+    _assert_prepare_contract(runner, table_rows=4)
+    assert runner.builder_flags == [[[]], [[]]]
+
+
+def test_v41_full_replay_pads_stage_requests_to_capacity(monkeypatch):
+    runner, contexts, _ = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(128, 61),
+        widths=(128, 128),
+        graph_mode=state.CUDAGraphMode.FULL,
+        for_capture=False,
+    )
+
+    assert [context.additional_kwargs["afd_valid_rows"] for context in contexts] == [
+        128,
+        61,
+    ]
+    _assert_padded_stage(runner, (128, 61), (128, 128))
+    _assert_prepare_contract(runner, table_rows=4)
+
+
+def test_v41_full_capture_and_replay_share_persistent_stage_buffers(monkeypatch):
+    """Replay must publish the exact storage the capture recorded."""
+    rope_calls = []
+    from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
+
+    def record_rope(meta, positions, num_input_tokens, *, rope_buffers, rope_capacity):
+        rope_calls.append((id(rope_buffers), num_input_tokens, rope_capacity))
+
+    monkeypatch.setattr(runner_module, "materialize_attention_metadata_by_layer", record_rope)
+    runner, _contexts, _replays = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(128, 61),
+        widths=(128, 128),
+        graph_mode=state.CUDAGraphMode.FULL,
+        for_capture=True,
+    )
+    capture_rope = list(rope_calls)
+    capture_ptrs = [
+        (
+            args[0].query_start_loc.data_ptr(),
+            args[0].seq_lens.data_ptr(),
+            args[2][0].data_ptr(),
+        )
+        for calls in runner.prepare_calls
+        for args, _kwargs in calls
+    ]
+
+    rope_calls.clear()
+    runner.prepare(*runner.prepare_args, for_capture=False)
+    replay_rope = list(rope_calls)
+    replay_ptrs = [
+        (
+            args[0].query_start_loc.data_ptr(),
+            args[0].seq_lens.data_ptr(),
+            args[2][0].data_ptr(),
+        )
+        for calls in runner.prepare_calls
+        for args, _kwargs in calls[1:]
+    ]
+
+    assert replay_ptrs == capture_ptrs
+    assert capture_rope == replay_rope == [
+        (id(runner._stage_rope_buffers[0]), 128, 256),
+        (id(runner._stage_rope_buffers[1]), 128, 256),
+    ]
+    _assert_padded_stage(runner, (128, 61), (128, 128))
+
+
+def test_v41_full_prepare_sizes_smla_metadata_by_padded_tokens(monkeypatch):
+    """The in-graph smla contract is published for the build and restored."""
+    from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
+
+    class Builder:
+        def __init__(self, flag):
+            self._device_metadata_in_graph = flag
+
+    class Group:
+        def __init__(self, *builders):
+            self.metadata_builders = list(builders)
+
+    decode_builder = Builder(False)
+    swa_builder = Builder(False)
+    unflagged = SimpleNamespace()
+    # stage_attn_groups[stage] is list[cache_group] of list[AttentionGroup].
+    groups = (
+        [[Group(decode_builder)]],
+        [[Group(swa_builder, unflagged)]],
+    )
+    runner, _contexts, _replays = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(128, 61),
+        widths=(128, 128),
+        graph_mode=state.CUDAGraphMode.FULL,
+        for_capture=False,
+        attn_groups=groups,
+    )
+    assert runner.builder_flags == [[[True]], [[True, "missing"]]]
+    assert decode_builder._device_metadata_in_graph is False
+    assert swa_builder._device_metadata_in_graph is False
+    assert not hasattr(unflagged, "_device_metadata_in_graph")
+
+    # Restores the previous value even when a build raises; other stages
+    # are not touched.
+    swa_builder._device_metadata_in_graph = True
+    with pytest.raises(RuntimeError, match="boom"):
+        with runner._padded_smla_metadata(1):
+            assert swa_builder._device_metadata_in_graph is True
+            assert decode_builder._device_metadata_in_graph is False
+            raise RuntimeError("boom")
+    assert decode_builder._device_metadata_in_graph is False
+    assert swa_builder._device_metadata_in_graph is True
+    assert not hasattr(unflagged, "_device_metadata_in_graph")
+
+
+def test_v41_full_rejects_stage_requests_above_capacity(monkeypatch):
+    with pytest.raises(ValueError, match="request metadata capacity"):
+        _prepare_shared_runner(
+            monkeypatch,
+            actual_rows=(128, 61),
+            widths=(128, 128),
+            graph_mode=state.CUDAGraphMode.FULL,
+            for_capture=False,
+            padded_reqs=5,
+        )
+
+
+def test_v41_full_decode_twin_keeps_stage_requests_unpadded(monkeypatch):
+    runner, _contexts, _replays = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(1, 1),
+        widths=(1, 1),
+        graph_mode=state.CUDAGraphMode.FULL,
+        for_capture=False,
+        uniform_token_count=1,
+    )
+
+    for index, calls in enumerate(runner.prepare_calls):
+        args, _kwargs = calls[0]
+        assert args[0].num_reqs_after_padding == 1
+        assert args[0].query_start_loc_np.tolist() == [0, 1]
+        assert args[2][0].shape == (1, 2)
+    # Decode twins keep the eager smla sizing contract.
+    assert runner.builder_flags == [[[]], [[]]]
+    for stage in range(2):
+        assert runner.ubatch_query_start_loc[stage].tolist() == [0, 1, 0, 0, 0]
+        assert runner.ubatch_seq_lens[stage].tolist() == [2, 0, 0, 0]
+
+
+def test_v41_none_warmup_does_not_use_full_graph_materializer(monkeypatch):
+    from afd_plugin.model_executor.models.npu import v41_ubatch as runner_module
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("NONE warmup must preserve the original eager path")
+
+    monkeypatch.setattr(
+        runner_module, "materialize_attention_metadata_by_layer", forbidden
+    )
+    runner, _contexts, _replays = _prepare_shared_runner(
+        monkeypatch,
+        actual_rows=(128, 61),
+        widths=(128, 128),
+        graph_mode=state.CUDAGraphMode.NONE,
+        for_capture=True,
+    )
+    for index, calls in enumerate(runner.prepare_calls):
+        args, _kwargs = calls[0]
+        assert args[0].num_reqs_after_padding == 1
+        assert args[0].query_start_loc_np.tolist() == [0, (128, 61)[index]]
+        assert args[2][0].shape == (1, 2)
+    for stage in range(2):
+        assert runner.ubatch_query_start_loc[stage].tolist() == [
+            0,
+            (128, 61)[stage],
+            0,
+            0,
+            0,
+        ]
 
 
 def test_engram_model_states_choose_their_real_runner_families(monkeypatch):

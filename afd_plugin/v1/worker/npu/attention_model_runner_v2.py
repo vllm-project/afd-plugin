@@ -46,6 +46,7 @@ from afd_plugin.compat.patches.npu.mrv2_ubatching import (
 from afd_plugin.compat.patches.npu.v41_full_graph import (
     use_v41_a5_padding_mask,
     use_v41_full_graph_support,
+    use_v41_prefill_ubatch_graphs,
 )
 from afd_plugin.compat.patches.npu.v41_prompt_tail import (
     use_v41_prompt_tail_metadata,
@@ -502,7 +503,17 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
             )
             else nullcontext()
         )
-        with full_graph_scope, use_npu_ubatch_factory(self):
+        prefill_graph_scope = (
+            use_v41_prefill_ubatch_graphs()
+            if (
+                is_v41_attention(self.vllm_config)
+                and self.afd_config.connector_extra_config.get("cam_v2_pd_role") == "pa"
+                and self.vllm_config.compilation_config.cudagraph_mode
+                == CUDAGraphMode.FULL
+            )
+            else nullcontext()
+        )
+        with full_graph_scope, prefill_graph_scope, use_npu_ubatch_factory(self):
             super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context)
         if self.ubatch_runner is not None:
             # Use the native request capacity, including FIA's padding row,

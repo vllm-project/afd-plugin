@@ -15,6 +15,7 @@ from vllm_ascend.attention.dsa_v1 import (  # noqa: E402
     AscendDSAMetadata,
     AscendDSAMetadataBuilder,
 )
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata  # noqa: E402
 from vllm_ascend.attention.mla_v1 import AscendMLAMetadata  # noqa: E402
 from vllm_ascend.attention.sfa_v1 import (  # noqa: E402
     AscendSFAMetadata,
@@ -264,3 +265,46 @@ def test_dsa_full_updates_persistent_leaf_storage_across_stages(dsa_rope_source)
             )
             if stage == 0:
                 torch.testing.assert_close(captured[1].sin["layer-b"], stage_one_before)
+
+
+def test_v41_full_reuses_stage_owned_rope_storage(dsa_rope_source):
+    source = dsa_rope_source
+    buffers = {}
+
+    def metadata_at(positions):
+        request = source.materialize(positions, len(positions))
+        metadata = object.__new__(AscendDSAV41Metadata)
+        metadata.cos, metadata.sin = request.cos, request.sin
+        return metadata
+
+    metadata = metadata_at(torch.tensor([1, 3]))
+    attention_metadata.materialize_attention_metadata(
+        metadata,
+        torch.tensor([1, 3]),
+        2,
+        rope_buffers=buffers,
+        rope_capacity=8,
+    )
+    captured_ptr = metadata.cos["layer-a"].data_ptr()
+    torch.testing.assert_close(
+        metadata.cos["layer-a"],
+        source.state.full_rope_cache["config-a"][0][[1, 3]],
+    )
+
+    second_metadata = metadata_at(torch.tensor([5, 7]))
+    attention_metadata.materialize_attention_metadata(
+        second_metadata,
+        torch.tensor([5, 7]),
+        2,
+        rope_buffers=buffers,
+        rope_capacity=8,
+    )
+    assert second_metadata.cos["layer-a"].data_ptr() == captured_ptr
+    torch.testing.assert_close(
+        second_metadata.cos["layer-a"],
+        source.state.full_rope_cache["config-a"][0][[5, 7]],
+    )
+    torch.testing.assert_close(
+        metadata.cos["layer-a"],
+        source.state.full_rope_cache["config-a"][0][[5, 7]],
+    )

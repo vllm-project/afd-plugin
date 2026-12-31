@@ -122,3 +122,61 @@ def test_use_v41_a5_padding_mask_restores_and_masks(monkeypatch):
         assert builder._prepare_query_inputs(common, req) == 42
         assert lengths.squeeze(-1).tolist() == [1, 0]
     assert swa_cls._prepare_query_inputs is orig_fn
+
+
+def test_mask_padded_a5_ori_topk_length_dedupes_per_microbatch():
+    from unittest.mock import patch
+
+    def _make_inputs():
+        lengths = torch.tensor([[1], [2], [1], [1]], dtype=torch.int32)
+        indices = torch.tensor(
+            [[[0, -1]], [[0, -1]], [[-1, -1]], [[0, -1]]], dtype=torch.int32
+        )
+        common = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32)
+        )
+        req = SimpleNamespace(
+            ori_topk_length=lengths,
+            ori_sparse_indices=indices,
+            seq_lens=torch.tensor([2, 0], dtype=torch.int32),
+            num_reqs=2,
+        )
+        return common, req, lengths
+
+    # 1. Multiple builders sharing common_v41_batch_metadata and the same buffer
+    # mask exactly once per microbatch.
+    batch_cache_0: dict = {}
+    common0, req0, lengths0 = _make_inputs()
+    builders0 = [
+        SimpleNamespace(
+            _a5_causal_swa_lengths=lengths0,
+            common_v41_batch_metadata=batch_cache_0,
+        )
+        for _ in range(4)
+    ]
+    with patch.object(torch, "where", wraps=torch.where) as mock_where:
+        for b in builders0:
+            _mask_padded_a5_ori_topk_length(b, common0, req0)
+        assert mock_where.call_count == 1
+        assert lengths0.squeeze(-1).tolist() == [1, 2, 0, 0]
+
+        # 2. A fresh microbatch dict executes masking once for the new microbatch.
+        batch_cache_1: dict = {}
+        common1, req1, lengths1 = _make_inputs()
+        b1 = SimpleNamespace(
+            _a5_causal_swa_lengths=lengths1,
+            common_v41_batch_metadata=batch_cache_1,
+        )
+        _mask_padded_a5_ori_topk_length(b1, common1, req1)
+        assert mock_where.call_count == 2
+        assert lengths1.squeeze(-1).tolist() == [1, 2, 0, 0]
+
+        # 3. A distinct ori_topk_length buffer in the same batch dict is masked once.
+        common2, req2, lengths2 = _make_inputs()
+        b2 = SimpleNamespace(
+            _a5_causal_swa_lengths=lengths2,
+            common_v41_batch_metadata=batch_cache_0,
+        )
+        _mask_padded_a5_ori_topk_length(b2, common2, req2)
+        assert mock_where.call_count == 3
+        assert lengths2.squeeze(-1).tolist() == [1, 2, 0, 0]

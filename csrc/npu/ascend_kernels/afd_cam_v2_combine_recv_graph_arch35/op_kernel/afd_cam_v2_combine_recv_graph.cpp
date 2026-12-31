@@ -62,6 +62,11 @@ __aicore__ inline void RunCamV2CombineRecvGraph(GM_ADDR topkIdx, GM_ADDR buffer,
 
     bool admitted = false;
     if (paDeviceRound) {
+        if (validTokens == 0) {
+            // Zero-token PA transaction did not claim a ledger generation;
+            // retire txnCell back to Empty directly without touching ledger.
+            admitted = true;
+        } else {
         // PA device-round ledger retirement: validate the ledger and wait for the
         // final round's per-F done/consumed signals, then retire the microbatch.
         auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(
@@ -115,6 +120,7 @@ __aicore__ inline void RunCamV2CombineRecvGraph(GM_ADDR topkIdx, GM_ADDR buffer,
         }
         AscendC::SyncAll<true>();
         admitted = AscendC::ReadGmByPassDCache(&ledger->admission) == expectedGeneration;
+        }
     } else if (usePaSlot) {
         // PA slot path: validate the full expected-F mask and reserve/retire the
         // slot exactly as the original V2 combine-recv does.
@@ -179,7 +185,7 @@ __aicore__ inline void RunCamV2CombineRecvGraph(GM_ADDR topkIdx, GM_ADDR buffer,
         const auto role = read_role_layout(reinterpret_cast<__gm__ void*>(owner));
         if (paDeviceRound) {
             deep_ep::afd_combine_recv_impl<false, Ranks, Spec::kExperts, Spec::kTopK, Spec::kHidden,
-                kPaMaxTokensPerRank, kNativeUbBytes, kVecCores, kNativeTimeoutCycles, false>(
+                kPaMaxTokensPerRank, kNativeUbBytes, kVecCores, kNativeTimeoutCycles, false, true>(
                 reinterpret_cast<__gm__ bfloat16_t*>(combinedX), reinterpret_cast<__gm__ float*>(combinedWeights),
                 reinterpret_cast<__gm__ int64_t*>(topkIdx), reinterpret_cast<__gm__ bfloat16_t*>(buffer),
                 nullptr, nullptr, nullptr, deviceContext, localReturns, tiling.rank,
@@ -205,7 +211,7 @@ __aicore__ inline void RunCamV2CombineRecvGraph(GM_ADDR topkIdx, GM_ADDR buffer,
     }
 
     // Real CR retirement: release the PA slot / ledger so DS may reuse it.
-    if (paDeviceRound) {
+    if (paDeviceRound && validTokens > 0) {
         auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(
             returnControl + kAfdPaDeviceRoundLedgerOffset);
         AscendC::SyncAll<true>();

@@ -127,7 +127,36 @@ __aicore__ inline void RunDaDispatchSend(
     AscendC::SyncAll<true>();
 }
 
-// PA path: validate credit/mask, reserve [b, b+R) with R = PaReservedRoundCount(rt).
+template <int Ranks>
+__aicore__ inline bool WaitForPaRoundRelease(__gm__ deep_ep::afd::AfdPaDeviceRoundLedger* ledger,
+    GM_ADDR deviceContext, uint64_t generation, int signalSlot)
+{
+    using namespace deep_ep;
+    auto* status = layout::DeviceContext::get_error_status(
+        *reinterpret_cast<__gm__ layout::DeviceContext*>(deviceContext));
+    if (AscendC::GetBlockIdx() == 0) {
+        bool exact = false;
+        bool advanced = false;
+        comm::scalar::timeout_while<kNativeTimeoutCycles>([&](const bool&) __aicore__ {
+            exact = true;
+            #pragma unroll
+            for (int peer = 0; peer < deep_ep::afd::FfnCount<Ranks>(); ++peer) {
+                const auto done = AscendC::ReadGmByPassDCache(&ledger->signals[signalSlot][peer % 4].sector[peer / 4].done);
+                const auto consumed = AscendC::ReadGmByPassDCache(&ledger->signals[signalSlot][peer % 4].sector[peer / 4].consumed);
+                exact = exact && done == generation && consumed == generation;
+                advanced = advanced || done > generation || consumed > generation;
+            }
+            return exact || advanced;
+        }, 0, status);
+        AscendC::WriteGmByPassDCache(&ledger->admission, exact && !advanced ? generation : uint64_t{0});
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    }
+    AscendC::SyncAll<true>();
+    return AscendC::ReadGmByPassDCache(&ledger->admission) == generation;
+}
+
+// PA path: validate ledger/mask, reserve [b, b+R) with R = PaReservedRoundCount(rt),
+// publish the ledger, then drain rounds with exact per-round Done/Consumed waits.
 template <int Ranks, class Spec, int BytesPerElement, int ScalePacks>
 __aicore__ inline void RunPaDispatchSend(
     GM_ADDR x, GM_ADDR sf, GM_ADDR topkIdx, GM_ADDR topkWeights, GM_ADDR recvBuffer,
@@ -136,9 +165,17 @@ __aicore__ inline void RunPaDispatchSend(
     GM_ADDR validTokens, const AfdCamV2DispatchSendGraphTilingData& args)
 {
     using namespace deep_ep::afd;
+    AscendC::InitSocState();
+    constexpr int kPhysicalRoundStride = AfdNativeCapacity::kPaCommunicationRoundTokens;
+    constexpr int kHiddenStrideBytes = Spec::kHidden * BytesPerElement;
+    constexpr int64_t kMetadataStrideBytes = AfdNativeCapacity::kRouteMetadataBytes + ScalePacks * sizeof(int16_t);
+
     auto* domain = reinterpret_cast<__gm__ CamV2IssueDomain*>(issueDomain);
     auto* cell = reinterpret_cast<__gm__ CamV2TxnCell*>(txnCell);
     auto* liveTokens = reinterpret_cast<__gm__ int32_t*>(validTokens);
+    auto* done = control + sizeof(AfdDispatchControl);
+    auto* ledger = reinterpret_cast<__gm__ AfdPaDeviceRoundLedger*>(done + kAfdPaDeviceRoundLedgerOffset);
+    auto* directory = pa_window_directory(nativeWorkspace);
 
     const int32_t roundTokens = static_cast<int32_t>(args.paCommRoundTokens);
     const uint64_t reserved = static_cast<uint64_t>(AfdNativeCapacity::PaReservedRoundCount(roundTokens));
@@ -169,34 +206,67 @@ __aicore__ inline void RunPaDispatchSend(
             snap.error = kCamV2TxnErrTokenOverflow;
             cam_v2_publish_txn_cell(cell, snap);
         } else {
-            const auto done = control + sizeof(AfdDispatchControl);
-            auto* credit = pa_slot_credit(done);
-            const uint64_t reservedGen = AscendC::ReadGmByPassDCache(&credit->reserved_generation);
-            const uint64_t creditGen = AscendC::ReadGmByPassDCache(&credit->credit_generation);
-            if (!can_reserve_pa_slot(reservedGen, creditGen, 1)) {
+            const auto ownerMode = AscendC::ReadGmByPassDCache(&directory->pa_device_rounds);
+            const auto members = AscendC::ReadGmByPassDCache(&directory->pa_member_mask);
+            const bool roleValid = AfdNativeCapacity::ValidPaRoundTokens(roundTokens) &&
+                ownerMode == kAfdPaDeviceRoundMode &&
+                pa_slot_views_match<Ranks>(recvBuffer, done, deviceContext, args.rank, nativeWorkspace) &&
+                AscendC::ReadGmByPassDCache(&ledger->mode) == kAfdPaDeviceRoundMode &&
+                args.rank >= 0 && args.rank < deep_ep::afd::FfnStart<Ranks>() &&
+                (members & (1u << args.rank)) != 0;
+            if (!roleValid) {
                 CamV2TxnCell snap = {};
                 snap.phase = kCamV2TxnPhaseError;
                 snap.mode = kCamV2TxnModePa;
-                snap.error = kCamV2TxnErrNotArmed;
+                snap.error = kCamV2TxnErrInvalidRange;
+                cam_v2_publish_txn_cell(cell, snap);
+            } else if (numTokens == 0) {
+                // Zero-token microbatch: publish a ready no-payload txn without
+                // claiming a generation range or modifying the PA ledger.
+                CamV2TxnCell snap = {};
+                snap.base_generation = 0;
+                snap.phase = kCamV2TxnPhaseReady;
+                snap.mode = kCamV2TxnModePa;
+                snap.reserved_rounds = 0;
+                snap.issued_round = 0;
+                snap.valid_tokens = 0;
+                snap.error = kCamV2TxnErrNone;
                 cam_v2_publish_txn_cell(cell, snap);
             } else {
                 generation = cam_v2_claim_range_dev(domain, reserved);
-                if (generation == 0 || !afd::cam_v2::graph::cam_v2_valid_pa_base_dev(generation, reserved)) {
+                const auto prior = AscendC::ReadGmByPassDCache(&ledger->last_microbatch);
+                const auto retired = AscendC::ReadGmByPassDCache(&ledger->retired_microbatch);
+                const auto priorQuantum = AscendC::ReadGmByPassDCache(&ledger->a_round_tokens);
+                const bool fresh = prior == retired && (prior == 0 ||
+                    (priorQuantum <= static_cast<uint64_t>(kPhysicalRoundStride) &&
+                     AfdNativeCapacity::ValidPaBaseGeneration(prior, static_cast<int32_t>(priorQuantum)) &&
+                     generation > prior &&
+                     generation - prior >= static_cast<uint64_t>(
+                         AfdNativeCapacity::PaReservedRoundCount(static_cast<int32_t>(priorQuantum)))));
+                if (!fresh) {
                     CamV2TxnCell snap = {};
                     snap.phase = kCamV2TxnPhaseError;
                     snap.mode = kCamV2TxnModePa;
-                    snap.error = kCamV2TxnErrGenExhausted;
+                    snap.error = kCamV2TxnErrNotArmed;
                     cam_v2_publish_txn_cell(cell, snap);
                 } else {
-                    CamV2TxnCell snap = {};
-                    snap.base_generation = generation;
-                    snap.phase = kCamV2TxnPhaseReady;
-                    snap.mode = kCamV2TxnModePa;
-                    snap.reserved_rounds = static_cast<uint32_t>(reserved);
-                    snap.issued_round = 0;
-                    snap.valid_tokens = static_cast<uint32_t>(numTokens);
-                    snap.error = kCamV2TxnErrNone;
-                    cam_v2_publish_txn_cell(cell, snap);
+                    if (generation == 0 || !afd::cam_v2::graph::cam_v2_valid_pa_base_dev(generation, reserved)) {
+                        CamV2TxnCell snap = {};
+                        snap.phase = kCamV2TxnPhaseError;
+                        snap.mode = kCamV2TxnModePa;
+                        snap.error = kCamV2TxnErrGenExhausted;
+                        cam_v2_publish_txn_cell(cell, snap);
+                    } else {
+                        CamV2TxnCell snap = {};
+                        snap.base_generation = generation;
+                        snap.phase = kCamV2TxnPhaseReady;
+                        snap.mode = kCamV2TxnModePa;
+                        snap.reserved_rounds = static_cast<uint32_t>(reserved);
+                        snap.issued_round = 0;
+                        snap.valid_tokens = static_cast<uint32_t>(numTokens);
+                        snap.error = kCamV2TxnErrNone;
+                        cam_v2_publish_txn_cell(cell, snap);
+                    }
                 }
             }
         }
@@ -212,18 +282,60 @@ __aicore__ inline void RunPaDispatchSend(
     if (numTokens == 0) {
         return;
     }
-    if (numTokens <= kSmallDispatchTokens) {
-        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
-            x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, generation, 0,
-            static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), numTokens);
-    } else {
-        RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, (kMaxTokensPerRank + kVecCores - 1) / kVecCores>(
-            x, sf, topkIdx, topkWeights, recvBuffer, nativeWorkspace, deviceContext, control,
-            metadataSendBuffer, dstBufferSlotIdx, dstGsgeIdx, args, generation, generation, 0,
-            static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), numTokens);
+
+    const auto rounds = AfdNativeCapacity::PaRoundCount(numTokens, roundTokens);
+    if (rounds == 0 || !AfdNativeCapacity::ValidPaBaseGeneration(generation, roundTokens)) {
+        report_invalid_ffn_active(deviceContext);
+        return;
+    }
+
+    if (AscendC::GetBlockIdx() == 0) {
+        AscendC::WriteGmByPassDCache(&ledger->last_microbatch, generation);
+        AscendC::WriteGmByPassDCache(&ledger->a_microbatch_tokens, static_cast<uint64_t>(numTokens));
+        AscendC::WriteGmByPassDCache(&ledger->a_topk_addr, reinterpret_cast<uint64_t>(topkIdx));
+        AscendC::WriteGmByPassDCache(&ledger->a_round_tokens, static_cast<uint64_t>(roundTokens));
+        AscendC::WriteGmByPassDCache(&ledger->admission, generation);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
     AscendC::SyncAll<true>();
+    if (AscendC::ReadGmByPassDCache(&ledger->admission) != generation) {
+        report_invalid_ffn_active(deviceContext);
+        return;
+    }
+
+    for (int round = 0; round < rounds; ++round) {
+        if (round != 0 && !WaitForPaRoundRelease<Ranks>(
+                ledger, deviceContext, generation + round - 1, (round - 1) % kAfdPaDeviceSignalSlots)) {
+            report_invalid_ffn_active(deviceContext);
+            return;
+        }
+        const int begin = round * roundTokens;
+        const int sliceTokens = deep_ep::math::min(numTokens - begin, roundTokens);
+        const auto sfSlice = ScalePacks == 0 ? sf : sf + static_cast<int64_t>(begin) * args.sfTokenStride * 2;
+        const auto topkSlice = topkIdx + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(int64_t);
+        const auto weightSlice = topkWeights + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(float);
+        const auto rows = x + static_cast<int64_t>(begin) * kHiddenStrideBytes;
+        const auto metadata = metadataSendBuffer + static_cast<int64_t>(begin) * kMetadataStrideBytes;
+        const auto slots = dstBufferSlotIdx + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(int32_t);
+        const auto sges = dstGsgeIdx + static_cast<int64_t>(begin) * Spec::kTopK * sizeof(int32_t);
+        if (sliceTokens <= kSmallDispatchTokens) {
+            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kSmallDispatchTokens / kVecCores>(
+                rows, sfSlice, topkSlice, weightSlice, recvBuffer, nativeWorkspace, deviceContext, control,
+                metadata, slots, sges, args, generation + round, generation, round,
+                static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), sliceTokens);
+        } else {
+            RunNativeDispatchSendTile<Ranks, Spec, BytesPerElement, ScalePacks, kPhysicalRoundStride / kVecCores>(
+                rows, sfSlice, topkSlice, weightSlice, recvBuffer, nativeWorkspace, deviceContext, control,
+                metadata, slots, sges, args, generation + round, generation, round,
+                static_cast<uint64_t>(numTokens), static_cast<uint64_t>(roundTokens), sliceTokens);
+        }
+        AscendC::SyncAll<true>();
+    }
+
+    if (AscendC::GetBlockIdx() == 0) {
+        AscendC::WriteGmByPassDCache(&ledger->sent_microbatch, generation);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    }
 }
 
 template <int Ranks, class Spec, int BytesPerElement, int ScalePacks>

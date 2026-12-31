@@ -43,8 +43,19 @@ MXFP8_BLOCK_SIZE = 32
 CAM_V2_SOURCE_ROWS = 32768
 EXPERT_ALIGNMENT = 32
 CAM_V2_TIMEOUT_SECONDS = 120
+_VALID_TOKENS_CPU_RING_SLOTS = 8
 # Module knob so tests bound the shutdown wait without patching time.
 SOURCE_QUIET_TIMEOUT_SECONDS = GRAPH_STARTUP_TIMEOUT_SECONDS
+
+
+def _npu_events_supported(device: torch.device) -> bool:
+    """CPU tests use a fake torch.npu without .Event; copies are synchronous.
+
+    Device type is deliberately not checked: CPU unit tests monkeypatch
+    ``torch.npu.Event`` while passing CPU tensors, and NPU runtime always
+    exposes the real event type.
+    """
+    return callable(getattr(getattr(torch, "npu", None), "Event", None))
 
 
 class CamV2SourceMode(IntEnum):
@@ -122,6 +133,13 @@ class CamV2A5Session(RegisteredBufferSession):
         self._graph_valid_tokens: list[torch.Tensor] = []
         self._graph_valid_tokens_packed: torch.Tensor | None = None
         self._graph_valid_tokens_cpu: torch.Tensor | None = None
+        # One event per CPU ring slot, recorded on the stream that issued the
+        # slot's last H2D copy. They only protect the CPU source staging
+        # buffer from being overwritten mid-copy; they say nothing about
+        # graph replay completion.
+        self._graph_valid_tokens_cpu_events: list[torch.npu.Event] = []
+        self._graph_valid_tokens_cpu_recorded: list[bool] = []
+        self._graph_valid_tokens_ring_idx = 0
         self.ops: Any = None
         self.routed_experts = topology.expert_per_rank * topology.ffn_size
         if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
@@ -186,15 +204,43 @@ class CamV2A5Session(RegisteredBufferSession):
             self._graph_valid_tokens_packed is None
             or self._graph_valid_tokens_packed.numel() < needed
         ):
+            old_packed = self._graph_valid_tokens_packed
             packed = torch.zeros(needed, dtype=torch.int32, device=device)
+            if old_packed is not None:
+                packed[: old_packed.numel()].copy_(old_packed)
             self._graph_valid_tokens_packed = packed
             self._graph_valid_tokens = [packed[i : i + 1] for i in range(needed)]
+        if (
+            self._graph_valid_tokens_cpu is None
+            or self._graph_valid_tokens_cpu.ndim != 2
+            or self._graph_valid_tokens_cpu.shape[1] < needed
+        ):
+            # Retire every outstanding H2D before dropping the old CPU ring.
+            for event, recorded in zip(
+                self._graph_valid_tokens_cpu_events,
+                self._graph_valid_tokens_cpu_recorded,
+                strict=True,
+            ):
+                if recorded:
+                    event.synchronize()
+            self._graph_valid_tokens_cpu_events = (
+                [torch.npu.Event() for _ in range(_VALID_TOKENS_CPU_RING_SLOTS)]
+                if _npu_events_supported(device)
+                else [None] * _VALID_TOKENS_CPU_RING_SLOTS
+            )
+            self._graph_valid_tokens_cpu_recorded = [False] * _VALID_TOKENS_CPU_RING_SLOTS
             try:
                 self._graph_valid_tokens_cpu = torch.zeros(
-                    needed, dtype=torch.int32, pin_memory=True
+                    (_VALID_TOKENS_CPU_RING_SLOTS, needed),
+                    dtype=torch.int32,
+                    pin_memory=True,
                 )
             except Exception:
-                self._graph_valid_tokens_cpu = torch.zeros(needed, dtype=torch.int32)
+                self._graph_valid_tokens_cpu = torch.zeros(
+                    (_VALID_TOKENS_CPU_RING_SLOTS, needed),
+                    dtype=torch.int32,
+                )
+            self._graph_valid_tokens_ring_idx = 0
 
     def set_graph_valid_tokens(self, valid_tokens: int, stage: int = 0) -> None:
         if not self._use_graph_cam_ops():
@@ -236,10 +282,21 @@ class CamV2A5Session(RegisteredBufferSession):
             and self._graph_valid_tokens_packed is not None
             and self._graph_valid_tokens_cpu is not None
         ):
-            cpu_view = self._graph_valid_tokens_cpu[:n]
+            slot = self._graph_valid_tokens_ring_idx
+            self._graph_valid_tokens_ring_idx = (slot + 1) % _VALID_TOKENS_CPU_RING_SLOTS
+            event = self._graph_valid_tokens_cpu_events[slot]
+            if event is not None and self._graph_valid_tokens_cpu_recorded[slot]:
+                # The slot is about to be rewritten; its previous H2D copy
+                # must have finished reading the staged CPU bytes first.
+                event.synchronize()
+            cpu_view = self._graph_valid_tokens_cpu[slot, :n]
             for stage, valid_tokens in enumerate(valid_tokens_by_stage):
                 cpu_view[stage] = int(valid_tokens)
             self._graph_valid_tokens_packed[:n].copy_(cpu_view, non_blocking=True)
+            if event is not None:
+                # Records on the current stream, the one that issued the copy.
+                event.record()
+                self._graph_valid_tokens_cpu_recorded[slot] = True
             return
         for stage, valid_tokens in enumerate(valid_tokens_by_stage):
             self._graph_valid_tokens[stage].fill_(int(valid_tokens))

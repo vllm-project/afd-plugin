@@ -205,6 +205,10 @@ class _DSAGroup:
                 cos=cos,
                 sin=sin,
                 is_prefilling=values["is_prefilling"],
+                query_start_loc=values["query_start_loc_gpu"],
+                seq_lens=values["seq_lens"],
+                seq_lens_np=values["seq_lens_np"],
+                num_actual_reqs=values["num_actual_reqs"],
             )
         )
 
@@ -352,6 +356,8 @@ def runner(runtime):
     value.kv_cache_config = object()
     value.stage_attn_groups = [[[_DSAGroup(4)]], [[_DSAGroup(4)]]]
     value.ubatch_seq_lens = [torch.zeros(4), torch.zeros(4)]
+    value.ubatch_query_start_loc = [torch.zeros(5), torch.zeros(5)]
+    value._varlen_prefill_graphs = False
     value._shares_mla_block_tables = False
     value._stage_block_tables = [None, None]
     value._stage_rope_buffers = [{}, {}]
@@ -439,9 +445,34 @@ def _batch(
     )
 
 
+def _uniform_decode_batch(num_reqs, *, offset=0):
+    """Build a legal uniform decode input with one token per request."""
+    return SimpleNamespace(
+        num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs,
+        num_tokens=num_reqs,
+        num_tokens_after_padding=num_reqs,
+        query_start_loc=torch.arange(num_reqs + 1),
+        query_start_loc_np=np.arange(num_reqs + 1),
+        num_scheduled_tokens=np.ones(num_reqs, dtype=np.int64),
+        seq_lens=torch.ones(num_reqs, dtype=torch.int64),
+        seq_lens_np=np.ones(num_reqs, dtype=np.int64),
+        seq_lens_cpu_upper_bound=torch.ones(num_reqs, dtype=torch.int64),
+        positions=torch.arange(num_reqs) + offset,
+        attn_state="decode",
+        is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
+        prefill_runs_as_decode_np=np.zeros(num_reqs, dtype=np.bool_),
+    )
+
+
 def _prepare(runner, batch, mode, *, stage=0, capture=False, table=None):
     if table is None:
         table = torch.tensor([[11, 12], [13, 14]], dtype=torch.int32)
+    if runner._varlen_prefill_graphs:
+        # Native slicing populates these persistent buffers before prepare_attn.
+        n = batch.num_reqs_after_padding
+        runner.ubatch_seq_lens[stage][:n].copy_(batch.seq_lens)
+        runner.ubatch_query_start_loc[stage][: n + 1].copy_(batch.query_start_loc)
     return runner._prepare_attn(
         batch,
         mode,
@@ -452,6 +483,41 @@ def _prepare(runner, batch, mode, *, stage=0, capture=False, table=None):
         for_capture=capture,
         ubatch_idx=stage,
     )["layer"].req_metadata
+
+
+@pytest.mark.parametrize("actual", [0, 1, 5])
+@pytest.mark.parametrize("capture", [False, True], ids=["replay", "capture"])
+def test_pa_full_metadata_pads_each_child_to_request_capacity(runner, actual, capture):
+    runner._varlen_prefill_graphs = True
+    runner._capture_uniform_token_count = None
+    batch = _batch(actual, 8)
+    result = _prepare(runner, batch, _GraphMode.FULL, capture=capture)
+
+    assert result.block_table.shape[0] == 4
+    assert result.query_start_loc.tolist() == [0, actual, actual, 8, 8]
+    assert result.seq_lens.tolist() == [actual, 0, 0, 0]
+    assert result.seq_lens_np.tolist() == [actual, 0, 0, 0]
+    assert result.num_actual_reqs == (1 if actual else 0)
+    assert not result.block_table[result.num_actual_reqs :].any()
+    assert result.is_prefilling.shape[0] == 4
+
+
+@pytest.mark.parametrize("num_reqs", [1, 2])
+@pytest.mark.parametrize("capture", [False, True], ids=["replay", "capture"])
+def test_pa_full_decode_twin_keeps_original_metadata_capacity(
+    runner, num_reqs, capture
+):
+    runner._varlen_prefill_graphs = True
+    runner._capture_uniform_token_count = 1
+    batch = _uniform_decode_batch(num_reqs)
+    result = _prepare(runner, batch, _GraphMode.FULL, capture=capture)
+
+    assert result.block_table.shape[0] == num_reqs
+    assert result.query_start_loc.tolist() == list(range(num_reqs + 1))
+    assert result.seq_lens.tolist() == [1] * num_reqs
+    assert result.seq_lens_np.tolist() == [1] * num_reqs
+    assert result.num_actual_reqs == num_reqs
+    assert result.is_prefilling.shape[0] == num_reqs
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["replay", "capture"])
@@ -579,7 +645,7 @@ def test_prepare_restores_native_metadata_factory(
     batch = _batch(3, 5)
     table = torch.tensor([[11, 12], [13, 14]], dtype=torch.int32)
     slots = torch.arange(5)[None, :]
-    batch_desc = SimpleNamespace(cg_mode=_GraphMode.FULL)
+    batch_desc = SimpleNamespace(cg_mode=_GraphMode.FULL, uniform_token_count=None)
     dp_sync_state = object()
 
     if fail:
@@ -588,6 +654,41 @@ def test_prepare_restores_native_metadata_factory(
     else:
         result = runner.prepare(batch, (table,), slots, batch_desc, dp_sync_state)
         assert result["layer"].req_metadata.num_compressed_tokens == 3
+        assert runner.last_dp_sync_state is dp_sync_state
+    if existing_override:
+        assert runner.model_state.prepare_attn is original
+    else:
+        assert "prepare_attn" not in vars(runner.model_state)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("existing_override", [False, True])
+def test_prepare_restores_native_metadata_factory_with_uniform_decode(
+    runner, monkeypatch, fail, existing_override
+):
+    def original(*_args, **_kwargs):
+        return None
+
+    if existing_override:
+        runner.model_state.prepare_attn = original
+    if fail:
+
+        def failed_prepare(*args, **kwargs):
+            raise RuntimeError("native preparation failed")
+
+        monkeypatch.setattr(_NativeUBatchRunner, "prepare", failed_prepare)
+    batch = _uniform_decode_batch(1)
+    table = torch.tensor([[11, 12], [13, 14]], dtype=torch.int32)
+    slots = torch.arange(1)[None, :]
+    batch_desc = SimpleNamespace(cg_mode=_GraphMode.FULL, uniform_token_count=1)
+    dp_sync_state = object()
+
+    if fail:
+        with pytest.raises(RuntimeError, match="native preparation failed"):
+            runner.prepare(batch, (table,), slots, batch_desc, dp_sync_state)
+    else:
+        result = runner.prepare(batch, (table,), slots, batch_desc, dp_sync_state)
+        assert result["layer"].req_metadata.num_compressed_tokens == 1
         assert runner.last_dp_sync_state is dp_sync_state
     if existing_override:
         assert runner.model_state.prepare_attn is original
