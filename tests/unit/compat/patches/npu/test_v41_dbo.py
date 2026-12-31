@@ -684,7 +684,10 @@ def test_disabled_graphs_do_not_require_a_runtime(monkeypatch):
     "role,dp,expected",
     [("da", 4, True), ("pa", 4, True), ("da", 8, False), ("da", 3, False)],
 )
-def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
+@pytest.mark.parametrize("mode", ["NONE", "FULL", "FULL_DECODE_ONLY", "PIECEWISE"])
+def test_v2_dbo_uses_group_local_placement(config, role, dp, expected, mode):
+    config.model_config.enforce_eager = mode == "NONE"
+    config.compilation_config.cudagraph_mode = mode
     config.parallel_config.data_parallel_size = dp
     afd = config.additional_config["afd"]
     afd.update(num_attention_ranks=8, num_ffn_ranks=8)
@@ -696,7 +699,7 @@ def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
         attn_ranks_per_dp=1,
         dispatch_dtype="bf16",
     )
-    assert (v41_dbo.v41_ubatch_error(config) is None) is expected
+    assert (v41_dbo.v41_ubatch_error(config) is None) is (expected and mode != "PIECEWISE")
     assert afd["num_attention_ranks"] == 8
 
 

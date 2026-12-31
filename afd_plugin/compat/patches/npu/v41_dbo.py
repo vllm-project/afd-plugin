@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Admission for eager V4.1 AFD on vLLM 0.34.0."""
+"""Admission for V4.1 AFD eager and CAM V2 graph execution on vLLM 0.34.0."""
 
 from __future__ import annotations
 
@@ -68,6 +68,9 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
     parallel = config.parallel_config
     spec = config.speculative_config
     version = cam_version(extra, role="attention")
+    # Only the V2 PA/DA session binds the device-side graph transaction ops.
+    if not config.model_config.enforce_eager and version != "v2":
+        return "V4.1 graph execution requires CAM V2 PA/DA"
     placement = cam_v2_pd_placement(config, afd)
     ranks = placement.local_ranks if placement else afd.num_attention_ranks
     if (
