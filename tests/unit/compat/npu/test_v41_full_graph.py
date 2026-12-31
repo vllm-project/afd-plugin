@@ -8,13 +8,18 @@ import sys
 import types
 from types import SimpleNamespace
 
-import torch
+import pytest
 
 from afd_plugin.compat.patches.npu.v41_full_graph import (
     _mask_padded_a5_ori_topk_length,
     use_v41_a5_padding_mask,
     use_v41_full_graph_support,
 )
+
+
+@pytest.fixture
+def torch():
+    return pytest.importorskip("torch")
 
 
 def _install_fake_vllm_ascend(monkeypatch):
@@ -47,7 +52,7 @@ def _install_fake_vllm_ascend(monkeypatch):
     return _BaseBuilder, _SWABuilder, _FakeSupport
 
 
-def test_mask_padded_a5_ori_topk_length_zeros_padding_and_negative_rows():
+def test_mask_padded_a5_ori_topk_length_zeros_padding_and_negative_rows(torch):
     # 1 real req (tokens 0..2, seq_len=3) + 1 dummy pad req (tokens 3..5, seq_len=0)
     # Token 1 has negative sparse index and must also be masked to 0.
     lengths = torch.tensor([[1], [2], [3], [1], [1], [1]], dtype=torch.int32)
@@ -73,7 +78,7 @@ def test_mask_padded_a5_ori_topk_length_zeros_padding_and_negative_rows():
     assert lengths.squeeze(-1).tolist() == [1, 0, 3, 0, 0, 0]
 
 
-def test_mask_padded_a5_ori_topk_length_handles_tokens_past_last_query_end():
+def test_mask_padded_a5_ori_topk_length_handles_tokens_past_last_query_end(torch):
     lengths = torch.tensor([[1], [2], [1], [1]], dtype=torch.int32)
     indices = torch.zeros((4, 1, 2), dtype=torch.int32)
     common = SimpleNamespace(
@@ -103,7 +108,7 @@ def test_use_v41_full_graph_support_restores_original(monkeypatch):
     assert base_cls.get_cudagraph_support(None, None) == support.UNIFORM_BATCH
 
 
-def test_use_v41_a5_padding_mask_restores_and_masks(monkeypatch):
+def test_use_v41_a5_padding_mask_restores_and_masks(monkeypatch, torch):
     _, swa_cls, _ = _install_fake_vllm_ascend(monkeypatch)
     orig_fn = swa_cls._prepare_query_inputs
     with use_v41_a5_padding_mask():

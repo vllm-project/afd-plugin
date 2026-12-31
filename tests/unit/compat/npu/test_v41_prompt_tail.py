@@ -9,14 +9,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from vllm.config import CUDAGraphMode
 
 from afd_plugin.compat.npu.v41_prompt_tail import (
     batch_with_effective_prefill,
     effective_prefill_mask,
-)
-from afd_plugin.compat.patches.npu.v41_prompt_tail import (
-    use_v41_prompt_tail_metadata,
 )
 
 
@@ -83,7 +79,13 @@ def test_batch_with_effective_prefill_preserves_original_and_zero_pads():
 
 
 def test_use_v41_prompt_tail_metadata_patches_and_restores():
+    pytest.importorskip("vllm")
     pytest.importorskip("vllm_ascend")
+    from vllm.config import CUDAGraphMode
+
+    from afd_plugin.compat.patches.npu.v41_prompt_tail import (
+        use_v41_prompt_tail_metadata,
+    )
     from vllm_ascend.models.deepseek_v41.engram import (
         model_state as engram_mod,
     )
