@@ -17,7 +17,8 @@ from typing import cast
 
 import pytest
 
-from afd_plugin.config import is_afd_async_dp, parse_afd_config
+from afd_plugin.config import is_afd_async_dp, is_v41_attention, parse_afd_config
+from afd_plugin.execution_plan import resolve_execution_plan
 from tests.unit.fakes.vllm_config import npu_v41_dbo_config
 
 torch = pytest.importorskip("torch")
@@ -77,6 +78,7 @@ def ubatch_factory(monkeypatch):
         "ubatch_utils": SimpleNamespace(create_sm_control_context=None),
         "is_afd_async_dp": is_afd_async_dp,
         "parse_afd_config": parse_afd_config,
+        "resolve_execution_plan": resolve_execution_plan,
     }
     _load_functions(PATCH_PATH, {"use_npu_ubatch_factory"}, scope)
     with scope["use_npu_ubatch_factory"](SimpleNamespace(kernel_block_sizes=[128])):
@@ -328,6 +330,7 @@ def execute_contract():
         "CAMAsyncAFDConnector": type("CAMAsyncAFDConnector", (), {}),
         "CUDAGraphMode": _GraphMode,
         "nullcontext": nullcontext,
+        "is_v41_attention": is_v41_attention,
         "step_afd_npu_profiler": lambda profiler: None,
         "skip_dp_coordination": dp_scope,
         "_use_afd_ubatch_preparation": lambda runner: nullcontext(),
