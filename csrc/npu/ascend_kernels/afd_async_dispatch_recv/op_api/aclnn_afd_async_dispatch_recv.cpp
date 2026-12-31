@@ -17,6 +17,12 @@ extern "C" void __attribute__((weak)) NnopbaseSetHcclServerType(void *executor, 
 extern "C" {
 #endif
 
+// Match the installed vendor package, not just the Python extension.
+__attribute__((visibility("default"))) int32_t aclnnAfdAsyncDispatchRecvGraphRecoveryV1()
+{
+    return 1;
+}
+
 aclnnStatus aclnnAfdAsyncDispatchRecvGetWorkspaceSize(
     const aclTensor *x,
     const aclTensor *commArgs,

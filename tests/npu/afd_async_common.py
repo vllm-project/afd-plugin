@@ -14,6 +14,7 @@ one torchrun process per Ascend 910C device and a matching built AFD extension.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import math
 import os
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     import torch
     from torch.distributed import ProcessGroup
 
+EMPTY_LAYER_ID = 3
+ACL_MEMCPY_DEVICE_TO_HOST = 2
 MAX_SEQUENCE_LENGTH = 262144
 UINT16_MAX = 65535
 MAX_LAYER_INDEX = (1 << 32) - 1
@@ -151,6 +154,7 @@ class HarnessConfig:
     soc_version: str = "910c"
     aiv_count: int | None = None
     ub_budget_bytes: int | None = None
+    cancel_receives: bool = False
 
     @property
     def world_size(self) -> int:
@@ -682,7 +686,23 @@ class NativeHarness:
             self.group_name = backend.get_hccl_comm_name(self.rank, init_comm=True)
             if not isinstance(self.group_name, str) or not self.group_name:
                 raise RuntimeError("HCCL returned an empty communicator name")
-            self.comm_args = torch.zeros(1, device=self.device, dtype=torch.float16)
+            if config.cancel_receives:
+                from afd_plugin.connectors.npu.async_cam_runtime import (
+                    async_cam_session,
+                )
+                from afd_plugin.v1.worker.npu.recovery_streams import (
+                    ensure_host_queue_drained,
+                )
+
+                ensure_host_queue_drained()
+                self.session = async_cam_session.PushCAMSession(
+                    self.dtype, recovery=True
+                )
+                self.session.initialize(str(self.device), self.group_name)
+                assert self.session.comm_args is not None
+                self.comm_args = self.session.comm_args
+            else:
+                self.comm_args = torch.zeros(1, device=self.device, dtype=torch.float16)
             self.anchor = torch.zeros(1, device=self.device, dtype=self.dtype)
             self.plans = (
                 chunk_plans(config, self.rank - config.attn_ranks)
@@ -979,6 +999,11 @@ class NativeHarness:
         event_ms: dict[str, list[float]],
         host_ms: dict[str, list[float]],
     ):
+        if self.config.cancel_receives and name.endswith("_send"):
+            self._last_send = name, arguments
+        if self.config.cancel_receives and name.endswith("_recv"):
+            # Retain the validated receive inputs for one final unmatched launch.
+            self._last_receive = name, arguments
         if before_op is not None:
             before_op(name)
         if timed:
@@ -1000,6 +1025,152 @@ class NativeHarness:
             host_ms[name].append((time.perf_counter() - host_start) * 1000)
             event_ms[name].append(start.elapsed_time(end))
         return result
+
+    def _window_snapshot(self) -> bytes:
+        """Read only the local compact CAM layout, never peer or retired memory."""
+        import acl
+
+        from afd_plugin.connectors.npu.async_cam_runtime.async_cam_window import (
+            query_hccl_window,
+        )
+
+        window = query_hccl_window(self.group_name, self.rank)
+        layout = window_requirements(self.config)
+        size = layout[
+            "attention_min_bytes"
+            if self.rank < self.config.attn_ranks
+            else "moe_min_bytes"
+        ]
+        if not 0 < size <= window.size:
+            raise RuntimeError("CAM layout exceeds local HCCL window")
+        buf = ctypes.create_string_buffer(size)
+        status = acl.rt.memcpy(
+            ctypes.addressof(buf), size, window.address, size, ACL_MEMCPY_DEVICE_TO_HOST
+        )
+        if status:
+            raise RuntimeError(f"CAM window snapshot failed: {status}")
+        return buf.raw
+
+    def _check_cancelled_receive(self, name, output) -> None:
+        torch = self.torch
+        if name == "combine_recv":
+            if torch.count_nonzero(output).item():
+                raise AssertionError("Cancelled combine returned nonzero rows")
+            return
+        payload, scales, info, counts = output
+        expected = torch.zeros_like(info)
+        expected[2] = EMPTY_LAYER_ID
+        if (
+            payload.any().item()
+            or (scales != 1).any().item()
+            or counts.any().item()
+            or not torch.equal(info, expected)
+        ):
+            raise AssertionError(
+                "Cancelled dispatch did not produce an empty transaction"
+            )
+
+    def _check_graph_cancel(self) -> None:
+        """Calibrate real sends, cancel unmatched receives, then replay both sends."""
+        torch = self.torch
+        send, inputs = self._last_send
+        recv, args = self._last_receive
+        kwargs = {"empty_layer_id": EMPTY_LAYER_ID} if recv == "dispatch_recv" else {}
+        tx = torch.npu.NPUGraph()
+        rx = torch.npu.NPUGraph()
+        stream = torch.npu.current_stream()
+        with torch.npu.graph(tx, stream=stream):
+            sent = self.operations[send](*inputs)
+        with torch.npu.graph(rx, stream=stream):
+            output = self.operations[recv](*args, **kwargs)
+        self.dist.barrier(group=self.control_group)
+        # The F send reuses the checked eager result and metadata, not the new
+        # DR output. Require exactly one nonempty transaction per direction.
+        if send == "dispatch_send":
+            tx.replay()
+            rx.replay()
+        else:
+            rx.replay()
+            tx.replay()
+        torch.npu.synchronize()
+        self.dist.barrier(group=self.control_group)
+        if recv == "combine_recv":
+            if (
+                not output.count_nonzero().item()
+                or not torch.isfinite(output).all().item()
+            ):
+                raise AssertionError("Invalid control replay")
+        elif output[3].sum().item() != self.config.top_k * self.config.lengths[0]:
+            raise AssertionError("Incomplete control dispatch")
+        # Poison reusable outputs to detect a skipped or partial empty transaction.
+        for tensor in [output] if recv == "combine_recv" else output:
+            tensor.fill_(2)
+        torch.npu.synchronize()
+        done = torch.npu.Event()
+        rx.replay()
+        done.record()
+        self.dist.barrier(group=self.control_group)
+        if done.query():
+            raise AssertionError(f"{recv} completed without its peer")
+        self.session.stop_submitting()
+        self.session.issue_cancel_copy()
+        torch.npu.synchronize()
+        self._check_cancelled_receive(recv, output)
+        # Change the payload, so replay of a stale send is observable even
+        # when status words alone would be insufficient.
+        inputs[0].neg_()
+        torch.npu.synchronize()
+        self.dist.barrier(group=self.control_group)
+        before = self._window_snapshot()
+        self.dist.barrier(group=self.control_group)
+        tx.replay()
+        torch.npu.synchronize()
+        self.dist.barrier(group=self.control_group)
+        if self._window_snapshot() != before:
+            raise AssertionError(f"{recv} window changed after cancellation")
+        self.dist.barrier(group=self.control_group)
+        rx.reset()
+        tx.reset()
+        del sent
+
+    def check_receive_cancellation(self, *, graph: bool = False) -> dict:
+        """After a checked round, omit both sends and wake only with an H2D copy."""
+        if not self.config.cancel_receives:
+            raise RuntimeError("Push recovery is disabled")
+        name, arguments = self._last_receive
+        torch = self.torch
+        watchdog = threading.Timer(self.config.timeout_seconds, self._watchdog_abort)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            with torch.inference_mode():
+                if graph:
+                    with torch.npu.stream(torch.npu.Stream()):
+                        self._check_graph_cancel()
+                    return {"rank": self.rank, "cancelled": name, "graph": True}
+                before = torch.npu.Event()
+                after = torch.npu.Event()
+                before.record()
+                kwargs = (
+                    {"empty_layer_id": EMPTY_LAYER_ID}
+                    if name == "dispatch_recv"
+                    else {}
+                )
+                output = self.operations[name](*arguments, **kwargs)
+                after.record()
+                before.synchronize()
+                self.dist.barrier(group=self.control_group)
+                if after.query():
+                    raise AssertionError(f"{name} completed without a matching send")
+                self.session.stop_submitting()
+                self.session.issue_cancel_copy()
+                torch.npu.synchronize()
+                if not after.query():
+                    raise AssertionError(f"{name} did not leave the receive stream")
+                self._check_cancelled_receive(name, output)
+                return {"rank": self.rank, "cancelled": name}
+        finally:
+            watchdog.cancel()
 
     def _watchdog_abort(self) -> None:
         print(

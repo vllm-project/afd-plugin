@@ -46,6 +46,59 @@ constexpr static int64_t COMPARE_ALIGN_SIZE = 256;
 
 constexpr static int64_t UB_SINGLE_TOTAL_SIZE_MAX = 192 * 1024;
 
+// Only poll after a failed receive scan. Reuse its UB buffer and fetch just
+// the host-written word by DMA so a cached scalar load cannot hide a stop.
+__aicore__ inline bool PushReceiveCancelled(GM_ADDR cancel, AscendC::LocalTensor<uint32_t> scratch)
+{
+    if (cancel == nullptr) {
+        return false;
+    }
+    AscendC::GlobalTensor<uint32_t> word;
+    word.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(cancel));
+    AscendC::DataCopyPad(scratch, word, {1U, sizeof(uint32_t), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    auto read = GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_S);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(read);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(read);
+    bool cancelled = scratch.GetValue(0) != 0;
+    auto reuse = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE2);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(reuse);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(reuse);
+    return cancelled;
+}
+
+// A per-launch, local workspace word. Only AIV0 samples cancellation; no
+// core may leave a transaction while another is still headed for SyncAll.
+// Each subsequent use follows a full-core rendezvous in the caller.
+__aicore__ inline uint32_t BroadcastPushDecision(
+    GM_ADDR workspace, AscendC::LocalTensor<uint32_t> scratch, uint32_t leaderValue)
+{
+    using namespace AscendC;
+    GlobalTensor<uint32_t> slot;
+    slot.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(workspace));
+    if (GetBlockIdx() == 0) {
+        scratch.SetValue(0, leaderValue);
+        auto store = GetTPipePtr()->FetchEventID(HardEvent::S_MTE3);
+        SetFlag<HardEvent::S_MTE3>(store);
+        WaitFlag<HardEvent::S_MTE3>(store);
+        DataCopyPad(slot, scratch, {1U, sizeof(uint32_t), 0U, 0U, 0U});
+        PipeBarrier<PIPE_ALL>();
+    }
+    SyncAll<true>();
+    DataCopyPad(scratch, slot, {1U, sizeof(uint32_t), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    PipeBarrier<PIPE_ALL>();
+    return scratch.GetValue(0);
+}
+
+__aicore__ inline bool PushSendCancelled(
+    GM_ADDR cancel, GM_ADDR workspace, AscendC::LocalTensor<uint32_t> scratch)
+{
+    if (cancel == nullptr) {
+        return false;
+    }
+    const bool stop = AscendC::GetBlockIdx() == 0 && PushReceiveCancelled(cancel, scratch);
+    return BroadcastPushDecision(workspace, scratch, stop) != 0;
+}
+
 enum Op : int {
     COPYONLY = -1,
     ADD = 0,

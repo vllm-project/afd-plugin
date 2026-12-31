@@ -36,6 +36,7 @@ from afd_plugin.config import (
     parse_afd_config,
 )
 from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.distributed.topology import resolve_role_rank
 from afd_plugin.model_executor.ffn.npu.remote import local_hash_input_ids
 from afd_plugin.model_executor.ffn.remote import build_expert
 from afd_plugin.model_executor.models._weight_utils import (
@@ -361,7 +362,17 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
                 # MoE uses only None to omit shared construction (0 builds a
                 # zero-width MLP). Keep the original model config unchanged.
                 object.__setattr__(moe_config, "n_shared_experts", None)
-            self.mlp = native.DeepseekV4MoE(
+            make_moe = native.DeepseekV4MoE
+            if afd_config.ep_rank_offset is not None:
+                # Load the Ascend parameter owner only inside the FFN worker.
+                from .deepseek_v4_cam_shard import build_cam_sharded_moe
+
+                make_moe = partial(
+                    build_cam_sharded_moe,
+                    ffn_rank=resolve_role_rank(vllm_config, afd_config),
+                    ffn_size=afd_config.num_ffn_ranks,
+                )
+            self.mlp = make_moe(
                 config=moe_config,
                 parallel_config=parallel_config,
                 quant_config=quant_config,

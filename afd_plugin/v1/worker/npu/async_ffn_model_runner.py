@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -20,8 +19,6 @@ from afd_plugin.config import parse_afd_config
 from afd_plugin.connectors.metadata import AFDA2FTransferPayload
 from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
-    GRAPH_STARTUP_TIMEOUT_SECONDS,
-    POLL_SECONDS,
     FFNGraphPlan,
 )
 from afd_plugin.v1.worker.npu.ffn_compute_backend import (
@@ -38,6 +35,7 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session import (
         CamV2A5PDSession,
     )
+    from afd_plugin.v1.worker.npu.recovery import AFDRecoveryState
 
 
 logger = init_logger(__name__)
@@ -62,6 +60,7 @@ class AsyncNPUFFNModelRunner:
     _compute_backend: FFNComputeBackend | None = None
     _startup_error: Exception | None = None
     effective_mode: Literal["eager", "full"] = "eager"
+    afd_recovery: AFDRecoveryState | None = None
 
     def __init__(
         self,
@@ -102,6 +101,33 @@ class AsyncNPUFFNModelRunner:
         self.model = model
         self.model_memory_usage = parameter_bytes
 
+    def rebind_afd_session(self) -> None:
+        """Re-arm only after retirement; never mask a failed launch."""
+        if self._is_shutdown or self._failure is not None:
+            raise RuntimeError("AFD recovery requires a live runner")
+        if self.effective_mode == "full":
+            if (
+                not self._graph_closed
+                or self._graph_failure is not None
+                or self._graph_pending
+            ):
+                raise RuntimeError("Previous FFN graph was not retired")
+            self._graph_closed = self._service_announced = False
+            self._graph_capture_count = self._graph_replay_count = 0
+        self.session = self.connector.ffn_session()
+        # Same slot: retain the model and executor. The native Pull backend
+        # binds the replacement window and group; Push uses the live session.
+        self._require_built_backend().start(self.connector)
+        self._first_step = True
+        self._graph_receiver_exited = False
+        if self.effective_mode == "full":
+            self._start_graph()
+
+    def release_afd_graph(self) -> None:
+        if self._graph_pending or self._graph_closed or self._graph is None:
+            raise RuntimeError("No drained FFN graph to retire")
+        self._close_graph()
+
     def mark_receiver_exited(self) -> None:
         """Allow release only after the owner joined a successful receive loop."""
         self._check_graph_live()
@@ -137,7 +163,21 @@ class AsyncNPUFFNModelRunner:
             decode_query_len,
         )
         set_mc2_mask(self.vllm_config, self.device)
-        loader = get_model_loader(self.vllm_config.load_config)
+        load_config = self.vllm_config.load_config
+        loader = get_model_loader(load_config)
+        if self.afd_config.ep_rank_offset is not None:
+            from vllm.model_executor.model_loader import DefaultModelLoader
+
+            from afd_plugin.model_executor.models.npu.deepseek_v4_cam_shard import (
+                CAMShardModelLoader,
+            )
+
+            if type(loader) is not DefaultModelLoader:
+                raise ValueError("FFN ep_rank_offset requires the default model loader")
+            topology = self.connector.topology
+            loader = CAMShardModelLoader(
+                load_config, topology.role_rank, topology.expert_per_rank
+            )
         with DeviceMemoryProfiler() as profiler:
             self.model = cast(
                 FFNModel,
@@ -215,6 +255,7 @@ class AsyncNPUFFNModelRunner:
             return
         assert self.model is not None
         executor_error = signature = ""
+        quantization = None
         try:
             self.layer_ids = self._merged_layer_ids()
             if self._compute_backend is None:
@@ -227,6 +268,10 @@ class AsyncNPUFFNModelRunner:
             signature = self._compute_backend.build(
                 self.model, self.draft_model, self.connector, self.layer_ids
             )
+            if self.afd_recovery is not None:
+                quantization = self._compute_backend.bind_recovery(
+                    self.afd_recovery.check_running
+                )
             if (
                 self._compute_backend.requires_service_start
                 and self.device.type == "npu"
@@ -261,6 +306,7 @@ class AsyncNPUFFNModelRunner:
             executor_error=executor_error,
             signature=signature,
             layer_ids=self.layer_ids,
+            quantization=quantization,
             requires_service_start=(
                 self._compute_backend is not None
                 and self._compute_backend.requires_service_start
@@ -280,20 +326,7 @@ class AsyncNPUFFNModelRunner:
                 Literal["eager", "full"], self.connector.graph_startup.mode
             )
             if self.effective_mode == "full":
-                chunks = self.connector.graph_startup_chunks() * (
-                    self.connector.attn_size // self.connector.tp_size
-                )
-                for _ in range(chunks):
-                    self._ffn_forward_connector_driven(single=True)
-                done = torch.npu.Event()
-                done.record()
-                self._wait_graph_device(done)
-                self.connector.graph_startup.phase("warmup")
-                stream = torch.npu.Stream(device=self.device)
-                stream.wait_stream(torch.npu.current_stream(self.device))
-                self._initialize_graph(stream)
-                self._capture_graph()
-                self.connector.graph_startup.phase("captured")
+                self._start_graph()
         except Exception as exc:
             self._failure = exc
             try:
@@ -310,13 +343,21 @@ class AsyncNPUFFNModelRunner:
             self.effective_mode,
         )
 
-    def _wait_graph_device(self, event: torch.npu.Event) -> None:
-        deadline = time.monotonic() + GRAPH_STARTUP_TIMEOUT_SECONDS
-        while not event.query():
-            self.connector.graph_startup.check_failure()
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Async graph warmup timed out; retain resources")
-            time.sleep(POLL_SECONDS)
+    def _start_graph(self) -> None:
+        chunks = self.connector.graph_startup_chunks() * (
+            self.connector.attn_size // self.connector.tp_size
+        )
+        for _ in range(chunks):
+            self._ffn_forward_connector_driven(single=True)
+        done = torch.npu.Event()
+        done.record()
+        self.connector.wait_graph_device(done, self.connector.graph_startup.deadline)
+        self.connector.graph_startup.phase("warmup")
+        stream = torch.npu.Stream(device=self.device)
+        stream.wait_stream(torch.npu.current_stream(self.device))
+        self._initialize_graph(stream)
+        self._capture_graph()
+        self.connector.graph_startup.phase("captured")
 
     def _initialize_graph(self, stream: torch.npu.Stream) -> None:
         self._graph_stream = stream
@@ -366,7 +407,15 @@ class AsyncNPUFFNModelRunner:
         try:
             with torch.npu.stream(self._graph_stream):
                 for _ in range(count):
-                    self._graph.replay()
+                    if self.afd_recovery is not None:
+                        # Linearize each admission with stop_submitting; do not
+                        # hold the session lock during replay or device waits.
+                        with self.afd_recovery.session.submission() as admitted:
+                            if not admitted:
+                                break
+                            self._graph.replay()
+                    else:
+                        self._graph.replay()
                     self._graph_replay_count += 1
         except Exception as exc:
             self._graph_failure = exc
@@ -377,8 +426,7 @@ class AsyncNPUFFNModelRunner:
         if not self._graph_pending:
             raise RuntimeError("Async FFN has no pending replay")
         try:
-            # One fence per bounded batch. The original DR cannot be cancelled;
-            # a blocked batch retains its graph, model and communication buffers.
+            # Drain the admitted prefix even when cancellation shortened it.
             torch.npu.synchronize()
             self.session.after_step()
         except Exception as exc:
@@ -432,12 +480,17 @@ class AsyncNPUFFNModelRunner:
                 return False
             self.session.after_step()
             return True
+        # Publish only after successful enqueue, never wait for the first
+        # completion: DR may depend on an A still waiting for service.
+        self._submit_graph(len(self.layer_ids))
         if not self._service_announced:
+            if self.afd_recovery is not None:
+                if self.afd_recovery.stopped:
+                    return self._complete_graph()
+                if not self._graph_replay_count:
+                    raise RuntimeError("FFN graph did not enqueue a receiver")
             self.connector.graph_startup.service_ready()
             self._service_announced = True
-        # Match the reference's bounded submission count. Each DR still selects
-        # ready work; this batch is not a request or model-forward boundary.
-        self._submit_graph(len(self.layer_ids))
         return self._complete_graph()
 
     def drain(self) -> None:

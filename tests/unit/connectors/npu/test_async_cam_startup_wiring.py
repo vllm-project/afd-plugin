@@ -17,10 +17,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, call
 
-# Real torch, imported at collection time before the fake runtime registers
-# its stub torch; tests that need the stub import torch inside the test body.
 import pytest
-import torch
 
 from afd_plugin.compat.npu.feature_validation import (
     fail_if_unsupported_npu_afd_features,
@@ -310,7 +307,9 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     def executor(layers):
         signature = repr(tuple(layer.layer_idx for layer in layers))
         return SimpleNamespace(
-            layer_id_to_slot=None, graph_signature=lambda capacity: signature
+            layer_id_to_slot=None,
+            quantization=layers[0].quantization,
+            graph_signature=lambda capacity: signature,
         )
 
     monkeypatch.setattr(backend, "AsyncCAMLayeredExecutor", executor)
@@ -332,7 +331,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     if invalid == "layers":
         draft = [SimpleNamespace(layer_idx=6)]
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
-    runner.afd_config = AFDConfig()
+    runner.afd_config = AFDConfig(role="ffn")
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: (target, "unsupported target"),
@@ -388,11 +387,36 @@ def test_ffn_startup_validates_target_and_draft_weights(
         assert connector.graph_startup.plan.signature == "(2, 5)"
 
 
+@pytest.mark.parametrize("mode,invalid", [("eager", None)])
+def test_recovery_fences_received_work_before_expert_execution(
+    layered_startup_runner, mode, invalid
+):
+    runner, connector = layered_startup_runner
+    cancelled = False
+
+    def receive():
+        nonlocal cancelled
+        cancelled = True
+        # A cancelled receive has no usable layer or routing metadata.
+        return None
+
+    def check_running():
+        if cancelled:
+            raise RuntimeError("retired CAM receive")
+
+    connector.recv_attn_output = receive
+    runner.afd_recovery = SimpleNamespace(check_running=check_running)
+    runner.initialize_afd_connector()
+    assert connector.graph_startup.plan.quantization == "W4A8"
+    with pytest.raises(RuntimeError, match="retired CAM receive"):
+        runner.compute_backend.execute_step()
+
+
 @pytest.mark.parametrize("mode", ["eager", "full"])
 def test_mega_executor_failure_is_published_during_startup(modules, monkeypatch, mode):
     _, _, runtime = modules
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
-    runner.afd_config = AFDConfig()
+    runner.afd_config = AFDConfig(role="ffn")
     runner.model = SimpleNamespace(
         get_experts_layer_indices=lambda: (2,),
         get_quantized_expert_weights=lambda: ([SimpleNamespace(layer_idx=2)], ""),
@@ -472,7 +496,7 @@ def independent_mega_runner(modules, monkeypatch):
         backend, "expert_weight_signature", lambda layers, capacity: "weights"
     )
     runner = runtime.AsyncNPUFFNModelRunner.__new__(runtime.AsyncNPUFFNModelRunner)
-    runner.afd_config = AFDConfig()
+    runner.afd_config = AFDConfig(role="ffn")
     runner.__dict__.update(
         model=model,
         draft_model=None,
@@ -532,10 +556,12 @@ def test_removed_two_stream_options_are_rejected(modules, field):
 
 
 @pytest.mark.parametrize("mode", ["eager", "full"])
-@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("role", "offset"), [("attention", None), ("attention", 0), ("ffn", None)]
+)
 @pytest.mark.parametrize("tokens,tp", [(65535, 1), (65536, 1), (65536, 2), (131072, 2)])
 def test_full_row_bound_precedes_hccl_creation(
-    modules, monkeypatch, mode, role, tokens, tp
+    modules, monkeypatch, mode, role, offset, tokens, tp
 ):  # long-test: negotiated mode gates the same pre-HCCL boundary on both roles
     group, connector_module, _ = modules
     order = []
@@ -561,7 +587,10 @@ def test_full_row_bound_precedes_hccl_creation(
         _initialized=False,
         extra_info=connector_module.AFDAsyncExtraInfo(),
         afd_config=SimpleNamespace(
-            host="localhost", port=1, ffn_compute_backend="native"
+            host="localhost",
+            port=1,
+            ffn_compute_backend="native",
+            dp_rank_offset=offset,
         ),
         topology=SimpleNamespace(world_size=tp + 1),
         world_rank=rank,
@@ -597,7 +626,7 @@ def test_full_row_bound_precedes_hccl_creation(
     )
     monkeypatch.setattr(
         connector,
-        "_run_attention_graph_startup",
+        "_run_attention_startup",
         lambda: order.append("attention-warmup"),
     )
     if mode == "full" and tokens // tp > 65535:
@@ -610,7 +639,7 @@ def test_full_row_bound_precedes_hccl_creation(
         if mode == "full":
             expected.append("validated")
         expected.append("hccl")
-        if mode == "full" and role == "attention":
+        if role == "attention" and (mode == "full" or offset is not None):
             expected.append("attention-warmup")
         assert order == expected
 
@@ -718,7 +747,7 @@ def test_ffn_announces_service_only_on_receiver_execution(modules):
     assert calls == []
     assert runner.execute_connector_driven_step()
     assert runner.execute_connector_driven_step()
-    assert calls == ["ready", ("submit", 2), ("submit", 2)]
+    assert calls == [("submit", 2), "ready", ("submit", 2)]
 
 
 @pytest.mark.parametrize("session_serves", [False, True])
@@ -787,9 +816,9 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
             attn_size=2,
             tp_size=1,
             graph_startup_chunks=lambda: 2,
+            wait_graph_device=lambda event, deadline: calls.append("device-done"),
         ),
         _ffn_forward_connector_driven=lambda **kw: calls.append("transaction"),
-        _wait_graph_device=lambda event: calls.append("device-done"),
         _initialize_graph=lambda stream: calls.append("graph-resources"),
         _capture_graph=capture,
     )
@@ -810,7 +839,8 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
     # Receiver readiness is intentionally not published by initialization.
 
 
-def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
+@pytest.mark.parametrize("mode", ["eager", "full"])
+def test_attention_finishes_communication_before_opening(modules, mode):
     _, connector_module, _ = modules
     calls: list[str | tuple[str, str | int]] = []
     connector = connector_module.CAMAsyncAFDConnector.__new__(
@@ -822,6 +852,7 @@ def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
         activation_dtype="bf16",
         topk=1,
         graph_startup=SimpleNamespace(
+            mode=mode,
             warmup_layer_id=2,
             phase=lambda stage: calls.append(stage),
             wait_service_ready=lambda: calls.append("service"),
@@ -829,10 +860,12 @@ def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
         ),
         send_attn_output=lambda *a, **k: calls.append("send"),
         recv_ffn_output=lambda *a, **k: calls.append("receive"),
-        wait_graph_device=lambda event: calls.append("device-done"),
+        wait_graph_device=lambda event, deadline: calls.append("device-done"),
     )
-    connector._run_attention_graph_startup()
-    assert calls == ["send", "receive", "device-done", "warmup", "captured", "service"]
+    connector._run_attention_startup()
+    assert calls == ["send", "receive", "device-done"] + (
+        ["warmup", "captured", "service"] if mode == "full" else []
+    )
 
 
 @pytest.fixture(params=["attention", "ffn"])
@@ -3184,7 +3217,15 @@ def test_pd_loader_offload_rejects_plain_object(pd_runner):
     assert "offload_loader_to_cpu" in connector.graph_startup.plan.executor_error
 
 
-def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(pd_runner):
+@pytest.fixture(scope="module")
+def cpu_torch():
+    # Resolve the real runtime before the function-scoped host stub takes over.
+    return pytest.importorskip("torch")
+
+
+def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(
+    pd_runner, cpu_torch
+):
     """The offload copies NZ-packed memory once and re-axes the CPU copy."""
     import sys
 
@@ -3192,16 +3233,16 @@ def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(pd_runner):
         "afd_plugin.v1.worker.npu.async_ffn_model_runner"
     ]._loader_tensor_to_cpu
     # Post-load MXFP4 exposes a logical view transposed over NZ-packed rows.
-    packed = torch.zeros(2, 8, 4)
+    packed = cpu_torch.zeros(2, 8, 4)
     logical = packed.transpose(1, 2)
     out = helper(logical)
     assert out.shape == (2, 4, 8)
     assert out.permute(0, 2, 1).is_contiguous()
     assert (out.permute(0, 2, 1) == packed).all()
     # Layouts without a contiguous packed twin pass through unchanged.
-    flat = torch.zeros(2, 8)
+    flat = cpu_torch.zeros(2, 8)
     assert helper(flat) is flat
-    plain = torch.zeros(2, 8, 4, 6)
+    plain = cpu_torch.zeros(2, 8, 4, 6)
     assert helper(plain) is plain
 
 

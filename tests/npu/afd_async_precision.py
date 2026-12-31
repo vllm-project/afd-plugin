@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING or __package__:
         MAX_LAYER_INDEX,
         NativeHarness,
         add_common_arguments,
+        chunk_plans,
         config_from_args,
         describe_config,
     )
@@ -37,6 +39,7 @@ else:
         MAX_LAYER_INDEX,
         NativeHarness,
         add_common_arguments,
+        chunk_plans,
         config_from_args,
         describe_config,
     )
@@ -52,14 +55,34 @@ def main(argv: list[str] | None = None) -> int:
         help="Repeated reuse of the same HCCL windows",
     )
     parser.add_argument("--output", type=Path, help="Optional rank-zero JSON report")
+    parser.add_argument(
+        "--cancel-receives",
+        action="store_true",
+        help="Cancel unmatched TP1 Push receives after precision checks",
+    )
+    parser.add_argument(
+        "--cancel-graph",
+        action="store_true",
+        help="Replay Push graphs before and after cancellation (one A, one F)",
+    )
     args = parser.parse_args(argv)
     try:
         config = config_from_args(args)
+        if args.cancel_graph and (
+            config.world_size != 2 or len(chunk_plans(config, 0)) != 1
+        ):
+            raise ValueError("--cancel-graph requires 1A1F with one dispatch chunk")
+        if args.cancel_receives or args.cancel_graph:
+            if config.tp_size != 1:
+                raise ValueError("--cancel-receives requires --tp-size 1")
+            config = replace(config, cancel_receives=True)
         if not 1 <= args.iterations <= MAX_LAYER_INDEX + 1:
             raise ValueError("iterations must be positive and fit uint32 layer IDs")
     except ValueError as error:
         parser.error(str(error))
     report = describe_config(config)
+    if args.cancel_graph:
+        report["cancel_graph"] = True
     if args.dry_run:
         report["iterations"] = args.iterations
         print(json.dumps(report, indent=2))
@@ -80,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
                         flush=True,
                     )
             passed = not any(rank["failures"] for ranks in rounds for rank in ranks)
+            if passed and config.cancel_receives:
+                report["cancellation"] = harness.gather_reports(
+                    harness.check_receive_cancellation(graph=args.cancel_graph)
+                )
             report.update(status="passed" if passed else "failed", rounds=rounds)
         report["cleanup_complete"] = True
         if harness.rank == 0:

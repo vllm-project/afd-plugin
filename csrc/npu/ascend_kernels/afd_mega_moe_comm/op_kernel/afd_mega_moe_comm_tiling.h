@@ -3,7 +3,7 @@
 #pragma once
 #include "kernel_tiling/kernel_tiling.h"
 namespace Cam {
-// mode,maxSeqLen,H,K,F,A,E,rank,TP,rows,layer.
+// mode,maxSeqLen,H,K,F,A,E,rank,TP,rows (inbox stride on init),layer.
 struct AfdMegaMoeCommTilingData {
     Mc2InitTiling mc2InitTiling;
     Mc2CcTiling mc2CcTiling1;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the afd-plugin project
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """MXFP4-E8M0 routed checkpoint metadata, dispatch and empty-view contracts."""
 
 from __future__ import annotations
@@ -11,12 +11,12 @@ from types import SimpleNamespace
 import pytest
 
 from afd_plugin.config import parse_afd_config
+from afd_plugin.ffn_faas.platforms.ffn_model.deepseek_v4.npu.v4_model import (
+    V4ModelAdapter,
+)
 from afd_plugin.ffn_faas.platforms.ffn_model.deepseek_v4.npu.v4_mxfp4 import (
     MXFP4CheckpointDescription,
     V4MXFP4ModelAdapter,
-)
-from afd_plugin.ffn_faas.platforms.ffn_model.deepseek_v4.npu.v4_model import (
-    V4ModelAdapter,
 )
 from afd_plugin.ffn_faas.platforms.npu import get_model
 
@@ -120,9 +120,7 @@ def test_modelslim_checkpoint_is_not_mxfp4(checkpoint_dir):
 def test_mxfp4_adapter_selects_only_local_checkpoint_sources(
     mxfp4_checkpoint_dir,
 ):
-    adapter = V4MXFP4ModelAdapter(
-        MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir)
-    )
+    adapter = V4MXFP4ModelAdapter(MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir))
     sources = adapter.local_sources(1, frozenset({2, 3}))
     assert len(sources) == 2 * 3 * 2
     assert ("layers.1.ffn.experts.2.w1.weight", "weights.safetensors") in sources
@@ -205,8 +203,7 @@ def test_loaded_modelslim_model_keeps_its_native_views(checkpoint_dir):
 
 def test_mxfp4_owner_exports_no_native_views(mxfp4_checkpoint_dir):
     weights = pytest.importorskip(
-        "afd_plugin.ffn_faas.platforms.ffn_model.deepseek_v4.npu."
-        "v4_mxfp4_weights",
+        "afd_plugin.ffn_faas.platforms.ffn_model.deepseek_v4.npu.v4_mxfp4_weights",
         reason="native Ascend V4 loader unavailable on this host",
     )
     checkpoint = MXFP4CheckpointDescription.read(mxfp4_checkpoint_dir)
@@ -218,18 +215,12 @@ def test_standalone_device_type_gates_only_the_native_backend():
     environment = pytest.importorskip(
         "afd_plugin.ffn_faas.platforms.npu.environment",
     )
-    from vllm_ascend.utils import AscendDeviceType
+    device_type = pytest.importorskip("vllm_ascend.utils").AscendDeviceType
 
-    environment.validate_standalone_device_type(
-        _afd_config("native"), AscendDeviceType.A3
-    )
-    environment.validate_standalone_device_type(
-        _afd_config("mega_ffn"), AscendDeviceType.A5
-    )
-    environment.validate_standalone_device_type(
-        _afd_config("mega_ffn"), AscendDeviceType.A3
-    )
+    environment.validate_standalone_device_type(_afd_config("native"), device_type.A3)
+    environment.validate_standalone_device_type(_afd_config("mega_ffn"), device_type.A5)
+    environment.validate_standalone_device_type(_afd_config("mega_ffn"), device_type.A3)
     with pytest.raises(ValueError, match="910C/A3"):
         environment.validate_standalone_device_type(
-            _afd_config("native"), AscendDeviceType.A5
+            _afd_config("native"), device_type.A5
         )

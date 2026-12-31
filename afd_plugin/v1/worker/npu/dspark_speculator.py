@@ -130,7 +130,10 @@ def _use_afd_draft_replay(
             runner._is_warmup = False
             runner._afd_is_graph_capturing = False
             runner._afd_is_graph_replaying = True
-            return original_replay(desc)
+            result = original_replay(desc)
+            if runner._afd_draft_replays is not None:
+                runner._afd_draft_replays.append(desc)
+            return result
         finally:
             (
                 runner._afd_pending_metadata,

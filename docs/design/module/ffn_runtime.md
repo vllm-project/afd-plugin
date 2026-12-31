@@ -14,10 +14,11 @@ primary_code_paths:
   - "afd_plugin/v1/worker/npu/ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_mega_ffn_model_runner.py"
+  - "afd_plugin/v1/worker/npu/ffn_compute_backend.py"
   - "afd_plugin/v1/worker/npu/ffn_worker.py"
 related_code_paths:
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_layered.py"
-  - "afd_plugin/connectors/npu/async_cam_runtime/afd_async_mxfp.py"
+  - "afd_plugin/model_executor/ffn/npu/afd_async_mxfp.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_mega.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_startup.py"
   - "afd_plugin/connectors/npu/async_cam_runtime/async_cam_session.py"
@@ -32,6 +33,7 @@ depends_on:
   - "compatibility_and_patches.md"
 validation_paths:
   - "tests/unit/ffn_faas/test_*.py"
+  - "tests/unit/ffn_faas/platforms/ffn_model/deepseek_v4/npu/test_*.py"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_afd_async_layout.py"
@@ -45,6 +47,7 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
   - "tests/unit/v1/worker/npu/test_async_mega_ffn_model_runner.py"
+  - "tests/unit/v1/worker/npu/test_ffn_compute_backend.py"
   - "tests/unit/v1/worker/npu/test_mega_ffn_worker.py"
   - "tests/unit/connectors/npu/async_mega/test_startup_wiring.py"
   - "tests/unit/connectors/npu/test_async_cam_startup_wiring.py"
@@ -587,6 +590,35 @@ by [execution platforms](execution_platforms.md).
 
 ## Failure propagation and shutdown
 
+During [NPU worker recovery](execution_platforms.md#npu-worker-recovery) on compact A3 CAM,
+the eager receiver records its own stream. A cancelled Push receive exits
+before using the returned metadata or sending expert output. The control
+thread joins the receiver under the original deadline while keeping the old
+session open. Unrelated device and receiver errors still fail the round.
+After [CAM installation](connector_contracts.md#rebuild-and-verification)
+the Worker refreshes the runner's session and starts one receiver. MegaPull
+retains expert weights and scratch workspace, rebinds the executor to the
+new communication tensor and group name, and checks STOP before each fused
+launch. A successful probe retires the recovery deadline; normal shutdown
+uses a separate budget.
+
+For recovery-enabled eager Push, normal shutdown cancels pending receives,
+drains submissions, joins the receiver and synchronizes the device before
+closing the session. A failed fence retains the communicator.
+
+For DSpark the layered or Mega executor keeps a combined, non-overlapping
+table of target and draft experts over the same fixed EP interval. Mega
+selects resident weights by global layer ID, with one publication outstanding
+across both models.
+
+Recoverable FULL Push admits each replay separately. A fence shortens a batch
+without dropping completion of its submitted prefix. After receiver exit and
+device synchronization, reset the graph and release its retained tensors, stream
+and pool. Keep the layered executor and expert weights. Each new session repeats
+paired eager warmup and captures one complete DR, layered compute and CS graph.
+Only capture omits the eager host receive fence. Publish service after enqueue,
+before waiting for a batch that can require more Attention traffic.
+
 `execute_model()` on either worker raises immediately if the native scheduler
 tries to drive FFN work. The runner also rejects a normal execution call that
 lacks its connector metadata/work item.
@@ -594,6 +626,12 @@ lacks its connector metadata/work item.
 The daemon catches failures, stores the original exception, logs it, and makes
 the error visible through `raise_ffn_loop_error_if_any()`. Re-entering startup
 or completing shutdown therefore surfaces an earlier background failure.
+During recovery an eager or graph receiver reports fatal errors to its own startup
+session, including before replacement verification starts. The EngineCore
+poll does not rethrow a failure already isolated by that startup: the
+verification RPC reports it and the paused service can answer status queries.
+Restart and shutdown still surface the original exception. A later Prepare
+on a verified session never reports to the retired Store.
 
 CUDA shutdown ordering is:
 
@@ -643,8 +681,6 @@ optional control-plane split. Connector metadata ownership, transfer state
 separation, and the public shape of the connector work-item interface remain
 open in [#88](https://github.com/vllm-project/afd-plugin/issues/88) and
 [#105](https://github.com/vllm-project/afd-plugin/issues/105).
-
-
 
 ## Optional MegaFFN Service Graph binding
 

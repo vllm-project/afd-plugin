@@ -31,12 +31,16 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
 | `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `ffn_compute_backend` | `native` | `native` includes compact AsyncPush and MegaPull. `mega_ffn` selects the separate [registered CAM service](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#cam-version-and-split-pada-persistent-service). |
+| `mega_ffn_execution_mode` | `persistent` | The only accepted MegaFFN execution mode. |
 | `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
 | `afd_process_group_timeout_s` | `120` | Positive rendezvous timeout in seconds; also bounds the NPU native DBO startup barrier, not device-kernel execution. |
 | `num_attention_ranks` | `1` | Positive total Attention worker count, including DP/TP ranks. |
 | `num_ffn_ranks` | `1` | Positive total FFN worker count, including DP/TP ranks. |
+| `dp_rank_offset` | omitted | Async CAM Attention only. Nonnegative integer, measured in DP replicas. |
+| `ep_rank_offset` | omitted | Async CAM FFN only. Nonnegative integer, measured in EP shards. |
 | `compute_gate_on_attention` | `false` | Gate placement; allowed values depend on the connector and model. |
 | `connector_extra_config` | `{}` | Connector-specific mapping; unknown keys fail in the selected connector parser. |
 
@@ -44,6 +48,20 @@ The example describes Attention in a 2A1F deployment. Set `role` to `ffn` on
 FFN; all ranks must agree on rendezvous and topology. Role rank is derived at
 runtime and is not a configuration field. Increase the rendezvous timeout when
 model loading or rank placement delays group initialization.
+
+Independent numbering is specific to DeepSeek-V4 on A3 with compact Async
+CAM and the native FFN compute backend. Registered buffers, CAM V2 PA/DA
+placement and Persistent MegaFFN retain their own global numbering.
+For independent Async CAM services, an explicit offset (including zero) selects
+native DP ranks starting at zero and requires resolved local DP size to equal
+DP size. The launcher partitions each global role across services exactly
+once. The routed expert count must divide by `num_ffn_ranks`; workers reject
+indivisible counts at admission. For PCP=1, Attention uses
+`(dp_rank_offset + dp_rank) * tp_size + tp_rank` and FFN uses
+`ep_rank_offset + native_ep_rank`. Each service checks that its whole interval
+fits. On compact CAM, omitting offsets uses native global DP numbering and requires the role
+count to equal DP × TP. See the
+[four-service example](../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 ## Compatibility aliases
 

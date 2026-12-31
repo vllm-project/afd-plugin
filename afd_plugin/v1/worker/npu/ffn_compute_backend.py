@@ -17,6 +17,7 @@ internals and the runner holds no per-backend branches.
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -114,6 +115,10 @@ class FFNComputeBackend(Protocol):
         attach) may pre-build; re-entry then only revalidates the layer
         directory and returns the stored signature.
         """
+        ...
+
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
+        """Fence each native transaction and report the loaded precision."""
         ...
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
@@ -216,7 +221,10 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
     Serialize host staging across local workers sharing the same temp directory.
     No distributed barrier is needed. A failed transfer aborts worker startup.
     """
-    # Worker-only dependency. Keep CPU-only imports portable.
+    # Host staging requires an inter-process lock. Never upload an unlocked
+    # bank on hosts without POSIX flock.
+    if sys.platform == "win32":
+        raise OSError("MegaFFN host staging requires POSIX file locking")
     import fcntl
 
     total = sum(b.num_local_experts for b in bundles.values())
@@ -545,6 +553,9 @@ class MegaFFNServiceBackend:
     def requires_service_start(self) -> bool:
         return self._persistent_pd
 
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
+        raise ValueError("Persistent MegaFFN does not support AFD recovery")
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._failure is not None:
             raise RuntimeError(
@@ -751,6 +762,7 @@ class CamV2ComputeBackend:
     """
 
     _fixed_capacity_ffn = False
+    _check_running: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -758,7 +770,8 @@ class CamV2ComputeBackend:
         device: torch.device,
         requested_mode: Literal["eager", "full"],
     ) -> None:
-        del afd_config, requested_mode  # Native compute admits by connector alone.
+        del requested_mode
+        self._independent_ep = afd_config.ep_rank_offset is not None
         self.device = device
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
         self._afd_async_executor: (
@@ -802,6 +815,10 @@ class CamV2ComputeBackend:
             raise ValueError(
                 "layered GMM weights do not cover the remote MoE layer IDs"
             )
+        if self._independent_ep and any(
+            layer.w13.shape[0] != connector.expert_per_rank for layer in layers
+        ):
+            raise ValueError("loaded FFN expert count differs from CAM placement")
         self._connector = connector
         self._layer_ids = tuple(layer_ids)
         capacity = cam_receive_capacity()
@@ -893,6 +910,15 @@ class CamV2ComputeBackend:
         self._signature = self._afd_async_executor.signature
         return self._signature
 
+    def bind_recovery(self, check_running: Callable[[], None]) -> str:
+        # The session stops new transfers. Fence compute separately: one
+        # receiver step may execute several transactions before returning.
+        executor = self._mega_executor or self._layered_executor
+        if executor is None:
+            raise ValueError("AFD recovery requires a compact Push or Pull executor")
+        self._check_running = check_running
+        return executor.quantization
+
     def start(self, connector: CAMAsyncAFDConnector) -> None:
         if self._mega_executor is not None:
             assert connector.comm_args is not None
@@ -918,6 +944,8 @@ class CamV2ComputeBackend:
         on_output: Callable[[torch.Tensor], None] | None = None,
     ) -> FFNTransaction:
         if self._mega_executor is not None:
+            if self._check_running is not None:
+                self._check_running()
             return FFNTransaction(self._mega_executor(), None)
         if self._afd_async_executor is not None:
             executor = self._afd_async_executor
@@ -962,10 +990,16 @@ class CamV2ComputeBackend:
             return FFNTransaction(output, None)
         if self._layered_executor is None or self._connector is None:
             raise RuntimeError("FFN compute backend was not built")
-        payload = self._connector.recv_attn_output()
+        payload = (
+            self._connector.recv_attn_output(capturing=True)
+            if retained_tensors is not None and self._check_running is not None
+            else self._connector.recv_attn_output()
+        )
         if on_payload is not None:
             # A partial capture may already reference the received buffers.
             on_payload(payload)
+        if self._check_running is not None:
+            self._check_running()
         states = cast("AFDAsyncTransferState", payload.context.states)
         assert states.token_nums_rankid_layeridx is not None
         assert states.group_list is not None
@@ -980,6 +1014,8 @@ class CamV2ComputeBackend:
         if on_output is not None:
             # The capture pool must own the result before Combine-Send runs.
             on_output(output)
+        if self._check_running is not None:
+            self._check_running()
         self._connector.send_ffn_output(output, payload.context)
         return FFNTransaction(output, payload)
 
