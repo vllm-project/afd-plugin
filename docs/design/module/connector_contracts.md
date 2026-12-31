@@ -400,7 +400,7 @@ for capture-address reuse and eager-cache regression coverage.
 
 ## CAM session recovery
 
-On A3, an explicit recovery configuration
+On A3, an explicit [recovery configuration](../../configuration.md#fixed-slot-recovery)
 selects eager or graph AsyncPush, or TP1/TP2 eager MegaPull. The opt-in applies to
 all ranks in the same compact CAM world. Registered-buffer and Persistent
 sessions do not implement this switch. Independently numbered Attention services also

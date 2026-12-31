@@ -43,6 +43,7 @@ import vllm.v1.engine.utils as engine_utils_module
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc
 
+from afd_plugin.compat.patches import load_recovery_plugins_in_child
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
@@ -61,7 +62,8 @@ if TYPE_CHECKING:
 # Patch reason: vLLM's MoE DP engine process uses DPEngineCoreProc, but AFD
 # async Attention ranks are connector-driven and must not run DP wave logic.
 # Patch functionality: keep upstream startup flow while selecting EngineCoreProc
-# for AFD async Attention configs.
+# for AFD async Attention configs. Load recovery before the constructor in
+# spawned children, including single-rank services.
 # Signature: matches upstream; no added parameters.
 def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     """Launch EngineCore busy loop in background process."""
@@ -154,6 +156,9 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             engine_core_module.signal.SIGINT, signal_handler
         )
 
+        # ### PATCH START: install recovery before EngineCore construction
+        load_recovery_plugins_in_child()
+        # ### PATCH END: install recovery before EngineCore construction
         parallel_config.data_parallel_index = dp_rank
         if data_parallel and vllm_config.model_config.is_moe:
             # Set data parallel rank for this engine process.

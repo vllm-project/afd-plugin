@@ -10,6 +10,7 @@ primary_code_paths:
   - "afd_plugin/config.py"
   - "afd_plugin/config_utils.py"
   - "afd_plugin/envs.py"
+  - "afd_plugin/entrypoints/**/*.py"
   - "afd_plugin/validation.py"
   - "afd_plugin/py.typed"
   - "afd_plugin/v1/__init__.py"
@@ -23,6 +24,7 @@ related_code_paths:
 depends_on: []
 validation_paths:
   - "tests/unit/config/**"
+  - "tests/unit/entrypoints/serve/fault_tolerance/**"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
   - "tests/unit/test_sync_attention_gate_validation.py"
@@ -33,6 +35,7 @@ upstream_refs:
   - "GPU: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "vLLM vllm.general_plugins entry-point group"
+  - "vLLM vllm.endpoint_plugins entry-point group"
   - "vLLM vllm.config.VllmConfig"
 verified_platform_refs:
   - "CPU-only import and configuration tests in tests/unit"
@@ -40,7 +43,7 @@ verified_platform_refs:
 related_issues:
   - "#89"
   - "#129"
-last_reviewed: 2026-11-09
+last_reviewed: 2026-12-15
 ---
 
 # Plugin boundary
@@ -70,7 +73,9 @@ runtime extension surfaces stable.
 | --- | --- | --- |
 | Package import and registration | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py), [`pyproject.toml`](../../../pyproject.toml) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
 | Configuration schema and parsing | [`afd_plugin/config.py`](../../../afd_plugin/config.py), [`afd_plugin/config_utils.py`](../../../afd_plugin/config_utils.py) | [`test_config.py`](../../../tests/unit/config/test_config.py) |
+| Recovery HTTP routes | [`api_router.py`](../../../afd_plugin/entrypoints/serve/fault_tolerance/api_router.py) | [`test_api_router.py`](../../../tests/unit/entrypoints/serve/fault_tolerance/test_api_router.py) |
 | Topology and local EngineCore commands | [`manager.py`](../../../afd_plugin/v1/fault_tolerance/manager.py), [`topology.py`](../../../afd_plugin/v1/fault_tolerance/topology.py) | [`test_manager.py`](../../../tests/unit/v1/fault_tolerance/test_manager.py) |
+| Engine recovery control | [EngineCore sentinel](../../../afd_plugin/v1/fault_tolerance/engine_core_sentinel.py) | [EngineCore tests](../../../tests/unit/v1/fault_tolerance/test_engine_core_sentinel.py) |
 | Worker cancellation and Attention output ordering | [Worker control channel](../../../afd_plugin/v1/fault_tolerance/worker_control_channel.py), [Attention output queue](../../../afd_plugin/v1/fault_tolerance/attention_output_queue.py) | [Channel tests](../../../tests/unit/v1/fault_tolerance/test_worker_control_channel.py), [output tests](../../../tests/unit/v1/fault_tolerance/test_attention_output_queue.py) |
 | Runtime wiring validation | [`afd_plugin/validation.py`](../../../afd_plugin/validation.py) | [`test_validation.py`](../../../tests/unit/config/test_validation.py), [`test_runtime_classpaths.py`](../../../tests/unit/v1/worker/test_runtime_classpaths.py) |
 | Environment switches | [`afd_plugin/envs.py`](../../../afd_plugin/envs.py) | [`test_envs.py`](../../../tests/unit/test_envs.py) |
@@ -78,7 +83,7 @@ runtime extension surfaces stable.
 
 ## Import and packaging boundary
 
-The installed vLLM entry point is `afd = "afd_plugin:register_afd"` in the
+The general vLLM entry point is `afd = "afd_plugin:register_afd"` in the
 `vllm.general_plugins` group. The package has no mandatory runtime dependency;
 the `vllm` extra pins the supported vLLM release, and the supported Python
 range is declared in `pyproject.toml`.
@@ -91,7 +96,12 @@ factory loaders, or `register_afd()`. This separation supports package and
 configuration inspection on development hosts without vLLM or a device
 backend.
 
-## Engine recovery control
+## Recovery endpoint lifecycle
+
+The opt-in `afd_recovery` plugin attaches `AFDTopologyEndpoints` to the
+existing vLLM HTTP server. [Recovery configuration](../../configuration.md#fixed-slot-recovery)
+defines deployment, requests, idempotency, conflicts and access controls.
+Motor owns group assignments, process exit checks, routing and retries.
 
 One `AFDTopologyManager` per API event loop serializes local changes and
 retains targets, results and Store addresses for the frontend lifetime.
@@ -100,7 +110,19 @@ old service open until candidate consensus. Only unanimous pre-group plan
 rejection preserves the prior admission state and permits a fresh attempt.
 An already fenced retry reuses the completed fence without advancing the
 generation. Ambiguous failures and expiry close admission, even if a pending
-RPC cannot be cancelled.
+RPC cannot be cancelled. During online preparation the EngineCore may never
+receive RECOVER. On terminal failure the Attention frontend therefore fences
+late registrations and uses its local OutputProcessor to abort outstanding
+requests, including parallel samples. This runs on the API event loop without
+waiting for another RPC. Late engine outputs find no live collector. This
+does not prove device drain or permit old CAM resources to be released.
+
+Once an online candidate reaches the EngineCore, the original deadline also
+limits old execution. If RECOVER never arrives, the next Attention step
+boundary rejects new requests and aborts outstanding scheduler work. Native
+steps still consume finished IDs and queued outputs so shutdown can reach
+idle. A successful local candidate is not group consensus; only a clean
+plan rejection leaves the old scheduler open past that deadline.
 
 All phases share one monotonic deadline.
 Each replacement Worker writes an exclusive [local record](../../../afd_plugin/v1/fault_tolerance/replacement.py)
@@ -108,6 +130,79 @@ before CAM rendezvous, keyed by change UUID, role, slot and rank. The existing
 plan exchange precedes reading the minimum across local DP and TP Workers.
 After engine startup the frontend consumes the same records before probing.
 Missing, duplicate or invalid records reject startup. No remote clock is read.
+
+### Engine recovery control
+
+With `afd_recovery` enabled, both spawned engine entry points load the
+general plugins before constructing EngineCore. A constructor patch loaded
+inside the native constructor would miss that first instance.
+
+The [EngineCore adapter](compatibility_and_patches.md#monkey-patch-inventory)
+binds the local uni or mp executor after model initialization and before
+the socket threads start. An opted-in NPU worker binds its
+[recovery state](execution_platforms.md#npu-worker-recovery) during the setup
+RPC and rejects connectors lacking cancellation support. A failed Worker
+binding stops startup.
+
+The frontend probes every local engine before sending any reserved fault
+tolerance instruction. Only cold startup gets a fresh probe budget.
+Replacements verify their startup session without rebuilding. Native vLLM
+fault tolerance stays off. The startup probe and each successful rebuild
+return the negotiated online capability with the EngineCore rank. Workers
+must agree within each engine, and the manager checks the ordered local
+ranks and capability before resume. After resume, survivors use the new
+value for the next change, just like replacements.
+
+The ordinary `afd_prepare_candidate` utility sends the plan over the existing
+control pipes for both uni and mp. Each worker starts a background task and
+immediately resumes listening for cancellation. Only its terminal result
+crosses the pipe. A single reader matches replies by type, command and PID;
+all local workers have to agree on one epoch (zero for pre-group rejection).
+The engine returns its local Future through native deferred utility handling.
+Candidate commands do not consume the cancellation generation. While awaiting
+RECOVER for an online candidate, the existing Worker control thread waits on
+the same pipe with the remaining budget. It can interrupt old CAM waits on
+expiry even if candidate rendezvous and the model step are both blocked.
+When cancellation is due, the frontend broadcasts a
+`recover_afd` instruction with the change ID,
+local generation and original deadline. On Attention, `AFDAttentionInputQueue`
+tracks new requests and client cancellations in `AFDAttentionOutputQueue`.
+The input thread closes the output queue to new inference results under
+the same lock that orders inference batches. It appends native ABORT outputs
+for unfinished requests after any queued results. The same socket thread can
+reject an ADD during preprocessing, before it reaches the input queue. Its
+request-scoped ERROR is the only terminal for that request and still passes
+through with the original error details. Until resume, the queue remembers
+which IDs already received a terminal and drops late engine-loop results,
+including errors. Control messages continue to flow. The FFN daemon retains
+its ordinary queues.
+
+Each `EngineCoreProc` stores its `AFDEngineCoreSentinel` in `ft_sentinel`.
+The sentinel owns one duplex pipe per local Worker. One setup RPC transfers
+the endpoint directly for uni, or broadcasts a tuple of serialized one-use
+descriptors for mp. Each Worker opens only its executor rank's descriptor.
+The sentinel checks the ordered PID list against the executor at startup
+and closes all pipes before executor shutdown.
+
+For ordered Attention (multi-TP, graphs, DBO, SP, async scheduling or DSpark)
+the sentinel stops new steps at the native step entry,
+never between forward and sampling. The channel sends the same command to
+all Workers before waiting on any of them. It matches the entire command
+and PID on each pipe, reports ACCEPTED after all old CAM submissions are
+fenced, and completes the utility after every Worker reports CANCEL_ISSUED.
+Other Attention Workers and all FFN Workers complete preparation on their
+control threads and report PREPARED.
+Neither path waits on the blocked inference RPC to deliver cancellation.
+
+The engine loop pauses the scheduler after the admitted step and drains
+queued outputs oldest first under the original deadline. MP polls the
+native FIFO; UniProc can discard lazy copies after cancellation. A missing
+sample exposes its execute error and leaves the batch fenced. For ordered
+execution, the barrier broadcasts `finish_afd_execution` behind all admitted
+execute/sample RPCs, including on non-output ranks. All Workers synchronize
+their devices before rebuild consumes the fence. Executor replies must
+identify the local DP rank for TP1 or the ordered TP ranks otherwise.
+Partial retirement is never retried.
 
 ## Registration lifecycle
 
@@ -156,9 +251,9 @@ Public fields, defaults and aliases are defined in the
 [configuration reference](../../configuration.md). Parsing normalizes
 boolean-like strings and integer-like values; invalid types fail.
 
-Role rank is runtime state derived from the global DP rank and local PCP/TP
-coordinates. It is resolved once by the connector factory and is not an
-`AFDConfig` field.
+Role rank is runtime state derived from native DP and local PCP/TP
+coordinates. The resolver applies either the CAM V2 placement or a compact
+CAM service offset, never both. The resolved rank is not an `AFDConfig` field.
 
 Connector construction parses `connector_extra_config` through the selected
 connector class. P2P accepts only an empty mapping; the other connectors
@@ -166,8 +261,9 @@ define closed, typed schemas and reject unknown fields. The detailed schemas
 belong to [connector contracts](connector_contracts.md) and the operational
 connector guides.
 
-`AFDConfig.compute_hash()` includes connector, async mode, role, both role
-counts, and connector-specific configuration. It is used by graph-affecting
+`AFDConfig.compute_hash()` includes connector and compute selection, async mode,
+role, both role counts, gate placement, an explicit role offset when present,
+and connector-specific configuration. It is used by graph-affecting
 configuration paths, not as a complete serialization or public identity.
 
 ## Validation and worker selection
@@ -185,9 +281,13 @@ CAM async Mega always use the NPU worker family.
 
 CUDA and Ascend require ModelRunnerV2. Role workers apply an additional
 CPU-safe deployment validator before
-communication resources are created. Both roles must use PP/PCP/DCP size 1,
-role ranks equal to DP x TP, static EP, and a registered AFD model; elastic EP
-and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
+communication resources are created. Both roles require static EP and a
+registered AFD model; elastic EP and EPLB are rejected. The default layout
+uses PP=PCP=DCP=1 and role counts equal to DP × TP. Compact A3 service
+offsets instead validate a complete local DP group within its global role
+interval. [CAM V2 placement](../../../afd_plugin/distributed/cam_v2_pd.py)
+validates each role separately, including the V4.1 PA-only PCP exception.
+CUDA V2 accepts `P2pNcclAFDConnector` and
 `DeepEPM2NAFDConnector`, with connector-specific gate and topology rules. When
 DBO or ubatching is enabled, it requires exactly two microbatches.
 See the [runtime matrix](../../support.md#tested-runtime-matrix) for
@@ -198,8 +298,9 @@ Async CAM and Async Mega require `async_dp=true` and Attention-side gating;
 the supported sync Attention-side gate has additional feature restrictions.
 Async Mega is eager-only on both roles and admits Attention-only native DBO;
 see the [CAM async Mega guide](../../npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
-Ascend native DBO
-requires exactly two microbatches and no speculative decoding. CAMP2P DBO
+Ascend native DBO uses two microbatches. V4.1 has
+[model-specific admission](../../../afd_plugin/compat/patches/npu/v41_dbo.py);
+other models exclude speculative decoding with DBO. CAMP2P DBO
 requires Attention DP > 1 and supports eager/graph execution; plain MLA graph
 DBO requires `FULL_DECODE_ONLY`. Async CAM supports eager Attention DBO at DP1
 or DP > 1, including when FFN uses FULL. Its DSV4 Attention graph path has

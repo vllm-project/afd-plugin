@@ -48,13 +48,17 @@ excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
 
-Independent Async CAM service numbering for DeepSeek-V4 is experimental.
-Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
-checkpoint, TP1, eager execution, no speculative decoding: token-identical
-output versus native global DP numbering from both Attention entries,
-byte-identical expert shard weights (every slot of every layer, full
-tensor digests) with the EP weight filter on and off, and negative launch
-checks. DSpark, Attention TP2 and FULL are not covered.
+Independent service numbering can be enabled without recovery. Both numbering
+and [fixed-slot recovery](configuration.md#fixed-slot-recovery) are experimental
+for DeepSeek-V4-Flash on Ascend A3 with compact Async CAM and the native
+FFN backend. Eligible groups can prepare a
+new session while the old one serves, but cutover can abort in-flight requests.
+See the [local service tests](../tests/e2e/README.md#async-cam-service-recovery-local-a3).
+
+MegaPull writes results to Attention memory even with FFN-local input slots.
+Loss of an Attention service after complete publication can cause an FFN
+device error. Neither pause policy guarantees safe completion of writes
+already in flight. FULL FFN shutdown can require forced cleanup.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):
