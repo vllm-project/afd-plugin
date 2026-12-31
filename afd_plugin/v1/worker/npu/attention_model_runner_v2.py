@@ -40,6 +40,7 @@ from afd_plugin.compat.npu.profiler import (
     stop_afd_npu_profiler,
 )
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
+    single_verify_width,
     use_async_cam_dbo_dispatch,
     use_npu_ubatch_factory,
 )
@@ -583,7 +584,13 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 and self.afd_config.num_attention_ranks > self.afd_config.num_ffn_ranks
                 else nullcontext(),
                 replay_scope,
-                use_async_cam_dbo_dispatch()
+                use_async_cam_dbo_dispatch(
+                    single_width=(
+                        0
+                        if dummy_run or is_profile or skip_attn_for_dummy_run
+                        else single_verify_width(self, scheduler_output)
+                    )
+                )
                 if self.afd_config.async_dp and self.ubatch_runner is not None
                 else nullcontext(),
                 _use_afd_ubatch_preparation(self),

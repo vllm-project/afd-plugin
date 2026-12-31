@@ -3,7 +3,9 @@
 """Eager V4.1 DBO. Slice scheduler requests before applying the PCP layout."""
 
 # Adapted from #697 (93e74b5d) for the CAM V2 language_model wrapper.
+import os
 from contextlib import ExitStack
+from contextvars import Context
 from copy import copy
 from dataclasses import replace
 from functools import partial
@@ -11,12 +13,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.ubatch_utils import UBatchSlice
-from vllm.v1.worker.ubatching import dbo_enabled, dbo_maybe_run_recv_hook, dbo_yield
+from vllm.v1.worker.ubatching import dbo_maybe_run_recv_hook, dbo_yield
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -27,11 +31,14 @@ from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
-from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.model_executor.models.npu.v41_microbatch import (
-    current_ubatch_index,
     engram_stage_views,
     validate_engram_slices,
+)
+from afd_plugin.model_executor.models.npu.v41_pd_graph import (
+    V41PDDecodeStage,
+    eligible_pd_decode,
+    enable_pd_graphs,
 )
 from afd_plugin.model_executor.models.npu.v41_threads import V41StageThreads
 from afd_plugin.v1.worker.npu.ubatch_runner import NPUUBatchRunner
@@ -72,9 +79,25 @@ def _empty_replay(
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def __init__(self, *args, timeout_s: float, **kwargs):
         super().__init__(*args, timeout_s=timeout_s, **kwargs)
-        self._stages_cpu = (
-            V41StageThreads(timeout_s) if self._uses_dbo else None
-        )
+        self._stages_cpu = V41StageThreads(timeout_s) if self._uses_dbo else None
+        self._ordered_submit = None
+        self._single_decode = False
+        if enable_pd_graphs(self.vllm_config):
+            spec = self.vllm_config.speculative_config
+            self._verify_width = 1 if spec is None else 1 + spec.num_speculative_tokens
+            self._decode_stages = tuple(
+                V41PDDecodeStage(i, self._verify_width)
+                for i in range(self.num_ubatches)
+            )
+            if os.getenv("AFD_V41_P27_ORDERED_SUBMIT") == "1":
+                self._single_decode = os.getenv("AFD_V41_PD_SINGLE_SUBMIT") == "1"
+                # Optional dependency confined to the opted-in DA worker.
+                from afd_plugin.v1.worker.npu.ordered_submit import OrderedSubmit
+
+                self._ordered_submit = OrderedSubmit(
+                    self.vllm_config,
+                    pair_dispatch=os.getenv("AFD_V41_P27_PAIR_DISPATCH") == "1",
+                )
 
     def _init_stages(self):
         parent = self.model_state
@@ -165,7 +188,13 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         has_layout = pcp is not None and not input_batch.is_dummy
         global_batch = pcp.global_batch if has_layout else input_batch
         parent_rows = global_batch.num_tokens_after_padding
-        slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
+        # Match vLLM's verification split. Odd request counts must not put
+        # half of a uniform draft query in the other target microbatch.
+        uniform = (
+            batch_desc.uniform_token_count
+            if dp_sync_state is None or batch_desc.cg_mode == CUDAGraphMode.FULL
+            else dp_sync_state.uniform_token_count
+        )
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
             pcp.build_attention_context(input_batch, block_tables, slot_mappings)
@@ -176,10 +205,36 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         if parent.decoder_replay_state is not None and not input_batch.is_dummy:
             starts = parent.decoder_replay_state.stage_replay_starts(global_batch)
 
+        graph_step = (
+            bool(self._decode_stages)
+            and pcp is None
+            and not for_capture
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and parent.decoder_replay_state is None
+            and not get_mrv2_in_profile_run()
+            and eligible_pd_decode(
+                global_batch, self._verify_width, single=self._single_decode
+            )
+        )
+        # Block tables are request-indexed. Slot mappings and Engram rows
+        # are token-indexed, including all verifier inputs in their original order.
+        stages = self.stages
+        if graph_step and self._single_decode:
+            slices = [
+                UBatchSlice(slice(0, global_batch.num_reqs), slice(0, parent_rows))
+            ]
+            stages = stages[:1]
+        else:
+            if graph_step and global_batch.num_tokens != global_batch.num_reqs:
+                # Local CAM windows do not require equal splits across ranks.
+                uniform = self._verify_width
+            slices = ubatch_utils.create_ubatch_slices(
+                global_batch, self.num_ubatches, uniform
+            )
         local_batches, packed, metadata, mappings, restore = [], [], [], [], []
         self.engram_indices = []
         offset = 0
-        for i, (part, stage) in enumerate(zip(slices, self.stages, strict=True)):
+        for i, (part, stage) in enumerate(zip(slices, stages, strict=True)):
             with use_npu_input_batch_slicing():
                 batch = ubatch_utils._slice_input_batch(
                     global_batch,
@@ -211,7 +266,11 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                 )
                 restore.append(stage.pcp_manager._hidden_restore_idx)
             else:
-                tables = tuple(t[part.request_slice].clone() for t in block_tables)
+                # Decode graphs copy persistent parent views into private stage
+                # buffers in _prepare_attn. The eager builder mutates its tables.
+                tables = tuple(t[part.request_slice] for t in block_tables)
+                if not graph_step:
+                    tables = tuple(table.clone() for table in tables)
                 if pcp is None:
                     slots = slot_mappings[:, part.token_slice]
                 else:
@@ -220,17 +279,32 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                     ].reshape(len(tables), -1)
             if stage.decoder_replay_state is not None:
                 stage.decoder_replay_state.parent_starts = starts
-            meta = stage.prepare_attn(
-                batch,
-                batch_desc.cg_mode,
-                tables,
-                slots,
-                self.stage_attn_groups[i],
-                self.kv_cache_config,
-            )
+            if graph_step:
+                self._decode_pair = True
+                try:
+                    meta = self._prepare_decode_child(
+                        batch,
+                        batch_desc.cg_mode,
+                        tables,
+                        slots,
+                        self.stage_attn_groups[i],
+                        self.kv_cache_config,
+                        ubatch_idx=i,
+                    )
+                finally:
+                    self._decode_pair = False
+            else:
+                meta = stage.prepare_attn(
+                    batch,
+                    batch_desc.cg_mode,
+                    tables,
+                    slots,
+                    self.stage_attn_groups[i],
+                    self.kv_cache_config,
+                )
             # CP builders own separate RoPE buffers. Native PCP1 decode otherwise
             # points both stages at the last stage's process-wide RoPE workspace.
-            if pcp is None:
+            if pcp is None and not graph_step and meta is not None:
                 rope = None
                 for entry in meta.values():
                     if entry.cos is not None and entry.num_prefills == 0:
@@ -250,9 +324,13 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             packed, metadata, mappings, [b.is_padding for b in local_batches]
         )
         for i, (ctx, batch, stage) in enumerate(
-            zip(contexts, local_batches, self.stages, strict=True)
+            zip(contexts, local_batches, stages, strict=True)
         ):
             ctx.additional_kwargs["afd_valid_rows"] = batch.num_tokens
+            if graph_step:
+                graphs = self._decode_stages[i]
+                if graphs.metadata is not None and ctx.attn_metadata is graphs.metadata:
+                    ctx.additional_kwargs["afd_v41_decode_stage"] = graphs
             ctx.no_compile_layers = {**ctx.no_compile_layers, **self.layer_maps[i]}
             replay = stage.decoder_replay_state
             if replay is not None and replay.empty_tail:
@@ -292,6 +370,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         # The parent installs its scoped finish callback at the end of begin.
         # Shutdown must see either that complete step or a fully drained runner.
         workers = self._stages_cpu
+        assert workers is not None
         with workers.lifecycle:
             if self._pending_finish is not None:
                 raise RuntimeError("The preceding DBO step is still pending")
@@ -341,7 +420,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             run_id = getattr(self, "_serial_run_id", 0) + 1
             self._serial_run_id = run_id
 
-            def finish():
+            def finish_serial():
                 nonlocal used
                 if (
                     used
@@ -363,8 +442,10 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
                         outputs.append(model(**values))
                 return ubatch_utils.merge_ubatch_outputs(outputs)
 
-            self._pending_finish = finish
-            return finish
+            self._pending_finish = finish_serial
+            return finish_serial
+        workers = self._stages_cpu
+        assert workers is not None
         slices = ubatch_state.slices
         contexts = ubatch_utils.make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,
@@ -383,7 +464,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         def run_stage(ctx, values):
             torch.accelerator.set_device_index(self.device.index)
             with ctx:
-                if not self._stages_cpu.cancelled:
+                if not workers.cancelled:
                     return model(**values)
             return None
 
@@ -391,7 +472,7 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         try:
             stack.enter_context(override_forward_context(None))
             stack.enter_context(self.sm_control)
-            release = self._stages_cpu.park(contexts, run_stage, inputs)
+            release = workers.park(contexts, run_stage, inputs)
         except BaseException:
             stack.close()
             raise
@@ -402,12 +483,12 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             finally:
                 self._pending_finish = None
                 stack.close()
-            if self._stages_cpu.cancelled:
+            if workers.cancelled:
                 return None
             try:
                 return ubatch_utils.merge_ubatch_outputs(outputs)
             except BaseException:
-                self._stages_cpu.close()
+                workers.close()
                 raise
 
         return finish
@@ -434,7 +515,18 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         # the published buffers as views, retaining the producer's per-layer events.
         slices = ubatch_state.slices
         pending = parent._engram_inputs
-        if pending is not None:
+        single = len(slices) == 1 and self._single_decode and not for_capture
+        if single:
+            span = slices[0].token_slice
+            if (
+                pending is None
+                or span != slice(0, pending["padded_tokens"])
+                or len(self.local_batches) != 1
+                or slices[0].request_slice != slice(0, self.local_batches[0].num_reqs)
+                or self.local_batches[0].num_tokens != pending["padded_tokens"]
+            ):
+                raise RuntimeError("Single DA needs complete unpadded Engram rows")
+        elif pending is not None:
             validate_engram_slices(slices, pending["padded_tokens"])
         inputs.update(parent.prepare_engram())
         # Dummy runs can publish primed buffers without a pending parent lookup.
@@ -444,6 +536,43 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
             views = engram_stage_views(producer, slices)
         elif pending is not None:
             raise RuntimeError("V4.1 parent did not publish Engram lookups")
+
+        if self._decode_stages and views is not None and not for_capture:
+            for ctx, part, view in zip(
+                ubatch_state.forward_contexts, slices, views, strict=True
+            ):
+                graphs = ctx.additional_kwargs.get("afd_v41_decode_stage")
+                if graphs is not None:
+                    view["input_ids"] = graphs.bind_token_ids(
+                        inputs["input_ids"][part.token_slice]
+                    )
+            submit = self._ordered_submit
+            if submit is not None and (
+                single or submit.admits(ubatch_state, self._decode_stages)
+            ):
+                # Run synchronously under the V4.1 lifecycle lock. Never leave
+                # suspended continuations or a receive hook across begin/finish.
+                workers = self._stages_cpu
+                assert workers is not None
+
+                def finish_ordered():
+                    self._pending_finish = None
+                    if workers.cancelled:
+                        return None
+                    try:
+                        run = submit.run_single if single else submit.run
+                        return Context().run(
+                            run, self, model, inputs, ubatch_state, views
+                        )
+                    except BaseException:
+                        workers.close()
+                        raise
+
+                self._pending_finish = finish_ordered
+                return finish_ordered
+
+        if single:
+            raise RuntimeError("Single DA requires a live parent lookup and submitter")
 
         def forward(**kwargs):
             if views is not None:

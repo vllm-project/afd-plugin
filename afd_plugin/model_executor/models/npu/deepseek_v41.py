@@ -6,6 +6,7 @@ The current vLLM quantization detector needs explicit
 ``--quantization deepseek_v4_fp8`` for this FP4/E8M0 checkpoint.
 """
 
+import os
 from collections.abc import Iterable
 from copy import copy
 
@@ -14,7 +15,6 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -53,12 +53,12 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-from afd_plugin.model_executor.models.npu.v41_decode_graph import enable_decode_graphs
 from afd_plugin.model_executor.models.npu.v41_microbatch import current_ubatch_index
 from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
     SHORT_PREFILL_TILE,
     V41NumericPolicy,
 )
+from afd_plugin.model_executor.models.npu.v41_pd_graph import enable_pd_graphs
 from afd_plugin.model_executor.models.npu.v41_shared_experts import (
     AFDDeepseekV41SharedExperts,
     resolve_v41_routed_quant_type,
@@ -83,6 +83,8 @@ def _is_verified_stable_v41_routing_scope(vllm_config: VllmConfig) -> bool:
         and extra.get("attention_topology", "mixed") == "mixed"
         and vllm_config.model_config.enforce_eager
     )
+
+
 # On arch35, row-dependent K reductions in a short V4.1 Flash prefill
 # can change a close top-k or EOS choice. Keep the native decode and
 # large GEMM paths. The device tests cover the intermediate row sizes.
@@ -288,7 +290,9 @@ class AFDDeepseekV41MoE(nn.Module):
         )
         return logits, weights.to(torch.float32), expert_ids
 
-    def run_experts(self, hidden_states, logits, weights, expert_ids):
+    def run_experts(
+        self, hidden_states, logits, weights, expert_ids, shared_graph=None
+    ):
         torch.ops.vllm.afd_balance_routing_ids_(
             expert_ids, self.config.n_routed_experts, False
         )
@@ -296,7 +300,9 @@ class AFDDeepseekV41MoE(nn.Module):
             hidden_states,
             router_logits=logits,
             attention_routing=(weights, expert_ids),
-            shared_experts=self.shared_experts,
+            shared_experts=self.shared_experts
+            if shared_graph is None
+            else shared_graph,
         )
 
 
@@ -454,7 +460,7 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
         return super().hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     # Upstream: vllm_ascend/models/deepseek_v41/model.py, 7dcdb690.
-    # Only split admitted single-token children at the AFD routing boundary.
+    # Only split admitted decode and verification batches at the routing boundary.
     # Delegate the full native path for all other shapes and execution modes.
     # Signature matches DeepseekV41DecoderLayer.forward.
     def forward(
@@ -478,26 +484,28 @@ class AFDDeepseekV41DecoderLayer(native.DeepseekV41DecoderLayer):
             if stage is not None and current_ubatch_index() == stage.index:
                 output = stage.prefix(self, context, hidden_states, pre_mix, input_ids)
                 if output is not None:
-                    residual, post, comb, mix, hidden, logits, weights, ids = output
-                    x = self.mlp.run_experts(hidden, logits, weights, ids)
+                    residual, post, comb, mix, hidden, logits, weights, ids, *shared = (
+                        output
+                    )
+                    x = self.mlp.run_experts(hidden, logits, weights, ids, *shared)
                     return self.hc_post(x, residual, post, comb), mix
         # ### PATCH END
         return super().forward(
             positions, hidden_states, pre_mix, llama_4_scaling, input_ids
         )
 
-    # Upstream: DeepseekV41DecoderLayer.forward, single-token TP1 prefix.
+    # Upstream: DeepseekV41DecoderLayer.forward, TP1 decode prefix.
     # The custom-op entry deliberately breaks capture. Call the pinned DSA
-    # implementation directly, only with inline producers and no KV connector.
-    def decode_prefix(self, hidden, mix, ids):
+    # implementation directly for inline producers. PD admission is DA-only.
+    def decode_prefix(self, hidden, mix, ids, *, attention=None):
         # ### PATCH START: return the live routing outputs and residuals.
         x, post, comb, attn_pre = self.hc_pre(
             hidden, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, mix
         )
         q = self.input_layernorm(x)
-        y = self.self_attn.v41_impl.forward(
-            self.self_attn, None, q, torch.empty_like(q)
-        )
+        # Stage 1 owns a shallow copy with independent sparse scratch.
+        attn = self.self_attn if attention is None else attention
+        y = attn.v41_impl.forward(attn, None, q, torch.empty_like(q))
         residual = self.hc_post(y, hidden, post, comb)
         x, post, comb, ffn_pre = self.hc_pre(
             residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre
@@ -546,10 +554,14 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
                     self.decoder_replay_layers
                 )
         self.uses_engram_dbo = uses_private_engram_dbo(vllm_config)
-        use_graphs = enable_decode_graphs(vllm_config)
+        use_graphs = enable_pd_graphs(vllm_config)
+        capture_shared = (
+            use_graphs and os.getenv("AFD_V41_GRAPH_CAPTURE_SHARED_EXPERTS") == "1"
+        )
         for layer in self.layers:
             if isinstance(layer, AFDDeepseekV41DecoderLayer):
                 layer._use_decode_graphs = use_graphs
+                layer._capture_shared_experts = capture_shared
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,

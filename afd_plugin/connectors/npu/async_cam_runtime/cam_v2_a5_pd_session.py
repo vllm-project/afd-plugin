@@ -244,6 +244,18 @@ class CamV2A5PDSession(CamV2A5Session):
             * EXPERT_ALIGNMENT
         )
 
+    def _persistent_da_rows(self) -> int:
+        """Size the persistent DA computation independently of wire storage."""
+        if os.getenv("AFD_V41_COMPACT_DA_FFN") != "1":
+            return self.da_rows
+        # CAM V2 BatchPoll::take_da checks the sum of per-expert padded
+        # counts before adding each whole publication. Allow at least one
+        # maximum-sized member, even if all routes land on this shard.
+        # No source, PA, transport slot or control buffer is resized.
+        member = DA_WINDOW_TOKENS * self.topk
+        reserve = self.topology.expert_per_rank * EXPERT_ALIGNMENT
+        return min(self.da_rows, member + reserve)
+
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
         # DA ranks negotiate their window count separately via da_offer.
         return (
@@ -391,7 +403,12 @@ class CamV2A5PDSession(CamV2A5Session):
 
         self._check_owner()
         roles = []
-        for path, rows in ((_PA, self.pa_rows), (_DA, self.da_rows)):
+        da_rows = self._persistent_da_rows()
+        if da_rows != self.da_rows:
+            cam_logger.warning(
+                "Persistent CAM V2 DA rows=%d full=%d", da_rows, self.da_rows
+            )
+        for path, rows in ((_PA, self.pa_rows), (_DA, da_rows)):
             owner = self._owners[path]
             mask = self._source_masks[path]
             audit = owner.audit()

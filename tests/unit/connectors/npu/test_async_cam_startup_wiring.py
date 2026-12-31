@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
@@ -2550,6 +2551,69 @@ def test_cam_v2_caps_pa_and_da_independently(cam_v2_session, windows, rows):
     assert limits.supports_concurrent_dispatch is (windows > 1)
     assert session.da_rows == rows
     assert session.pa_rows == 59008
+
+
+@pytest.mark.parametrize("windows", [1, 2, 3])
+@pytest.mark.parametrize("compact", [False, True])
+def test_compact_persistent_da_rows_preserve_transport(
+    cam_v2_session, monkeypatch, windows, compact
+):
+    # Bind real session metadata without allocating a device workspace.
+    api = ModuleType("blockrt.models.mega_ffn.cam_service")
+    RegisteredPD = namedtuple("RegisteredPD", "pa da rank source_slots ffn_count")
+    RegisteredRole = namedtuple(
+        "RegisteredRole",
+        "allocation arena rows source_mask windows stride control "
+        "return_offset payload",
+    )
+    api.__dict__.update(RegisteredPD=RegisteredPD, RegisteredRole=RegisteredRole)
+    monkeypatch.setitem(sys.modules, api.__name__, api)
+    session = cam_v2_session(
+        n=8,
+        ffn=8,
+        tp=1,
+        num_pa_dps=4,
+        windows=windows,
+        shape=(5120, 384, 6),
+        persistent=True,
+        dispatch_dtype="bf16",
+        attention_topology="mixed",
+    )
+    session.device = torch.device("cpu")
+    session.topology.role_rank = 0
+    session.group = "test"
+    session.layers = (0,)
+    session._da_arenas = tuple({} for _ in range(windows))
+    for path, count in (("pa", 1), ("da", windows)):
+        session._arenas[path] = {}
+        session._owners[path] = SimpleNamespace(
+            last_error=lambda: 0,
+            audit=Mock(
+                return_value=dict(
+                    role_source_mask=15,
+                    dispatch_fp8=False,
+                    window_count=count,
+                    window_stride_bytes=4096,
+                    control_offset=64,
+                    return_control_offset=128,
+                    buffer_offset=256,
+                )
+            ),
+        )
+    original = session.da_rows
+    signature = session.allocation_signature("")
+    if compact:
+        monkeypatch.setenv("AFD_V41_COMPACT_DA_FFN", "1")
+    else:
+        monkeypatch.delenv("AFD_V41_COMPACT_DA_FFN", raising=False)
+    binding = session.prepare_megaffn_service((0,), 48, session.device)
+    assert binding.owner.pa.rows == session.pa_rows
+    assert binding.owner.da.rows == (4608 if compact else original)
+    assert binding.owner.da.rows >= 512 * 6 + 48 * 31
+    assert binding.owner.da.windows == windows
+    assert binding.owner.da.source_mask == (1 << (4 * windows)) - 1
+    assert session.da_rows == original
+    assert session.allocation_signature("") == signature
 
 
 def test_round_source_separates_message_capacity_from_round_size(cam_v2_session):

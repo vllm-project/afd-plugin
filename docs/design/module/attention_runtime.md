@@ -10,6 +10,7 @@ primary_code_paths:
   - "afd_plugin/v1/worker/attention_model_runner_v2.py"
   - "afd_plugin/v1/worker/attention_worker.py"
   - "afd_plugin/v1/worker/npu/attention_model_runner_v2.py"
+  - "afd_plugin/v1/worker/npu/ordered_submit.py"
   - "afd_plugin/v1/worker/npu/attention_worker.py"
   - "afd_plugin/v1/worker/npu/dspark_speculator.py"
   - "afd_plugin/v1/worker/npu/attention_metadata.py"
@@ -29,6 +30,7 @@ validation_paths:
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_npu_runtime.py"
   - "tests/unit/v1/worker/test_npu_model_runner_v2.py"
+  - "tests/unit/v1/worker/npu/test_ordered_submit.py"
   - "tests/unit/v1/worker/npu/test_ubatch_runner.py"
   - "tests/unit/v1/worker/npu/test_attention_model_runner_v2.py"
   - "tests/unit/v1/worker/npu/test_attention_metadata.py"
@@ -238,6 +240,67 @@ When vLLM does not produce `DPMetadata` for DP size 1, the shared provider
 creates `AFDDPMetadata` from the pending stage token count. DP greater than 1
 requires native DP metadata for synchronous control-plane connectors. Async
 CAM children skip model-side DP coordination; FFN consumes connector work items.
+
+### V4.1 disaggregated decode on Ascend A5
+
+Set `AFD_V41_PD_GRAPH=1` on DA to enable stage-local prefix graphs with
+CAM v2, shared Engram and persistent MegaFFN. This path requires MRV2 DBO,
+PCP size one and inline attention. Keep LoRA, sequence parallel MoE
+and bounded SWA replay disabled. PA keeps its normal execution path.
+DSpark target replay requires the CAM V2 shared CPU Engram support in
+[#792](https://github.com/vllm-project/afd-plugin/pull/792). Without that
+runtime admission, speculative batches keep their existing path.
+With eager DSpark, only the shared CPU Engram DA target uses these graphs.
+The draft runs eagerly after the target returns all verification rows,
+including auxiliary hidden states. Serial microbatching and other speculative
+layouts keep their existing execution paths. Base connector and model
+admission checks still apply.
+Set `AFD_V41_GRAPH_CAPTURE_SHARED_EXPERTS=1` to include shared expert work
+in a separate graph. The CAM send and receive remain outside capture.
+
+For ordered submission, install the `ordered-submit` extra and set
+`AFD_V41_P27_ORDERED_SUBMIT=1` on DA. Both child stages must have live
+decode metadata and independent CAM windows. Otherwise the runner uses
+its existing stage threads. The optional `AFD_V41_P27_PAIR_DISPATCH=1`
+submits both sends before either shared expert computation. An exception
+after submission aborts the pair without retrying any CAM operation.
+
+For an experimental alternative on the same DA configuration, set
+`AFD_V41_PD_SINGLE_SUBMIT=1` alongside ordered submission. An eligible
+unpadded decode step with 2–8 one-token requests creates one complete
+stage before metadata construction. It uses window zero and a single
+forward context. Paired dispatch is inactive on those steps. Ineligible
+steps retain the existing partition. Keep this feature disabled by
+default pending output reproducibility checks on the target model.
+
+Full-width DSpark verification can also use one stage for 1–8 requests.
+With four draft tokens, a three-request step reads three block tables and
+15 slots, positions and Engram rows. With single submission disabled,
+two or more complete queries can use paired graphs split at a request
+boundary. Cache keys include the request count, query offsets, row count,
+view offsets and source bindings. Mixed widths, shortened queries, padding
+and prefill stay on the original runner. Set `AFD_V41_DBO_GRAPH_TRACE=1`
+to log cumulative metadata cache hits and prefix layer replays every
+128 eligible stage calls. Initial captures are excluded from hit counts.
+
+For a separate experiment, set `AFD_V41_SINGLE_EARLY_CR=1` together with
+single submission. Only an unpadded stage-zero DA target with one live
+window and a separate CAM stream can enqueue CombineRecv immediately after
+DispatchSend. The caller still consumes the result after shared expert
+work, at the original stream fence. A failed receive poisons the step.
+Leave this option disabled until output parity and overlap are verified.
+
+With `AFD_V41_PD_REUSE_MIX=1`, a stage can use the preceding layer's
+captured HC mix output as its next read-only input. The handoff is valid
+for one adjacent layer in the same step. If the source tensor or storage
+changes, the consumer falls back before issuing any work for that layer.
+
+Reserve headroom for the private graph allocations across decode shapes.
+KV cache profiling occurs before those graphs are captured. If Ascend
+reports `rtReserveMemAddress` from `ExpandableSegment` during capture,
+check the DA allocator setting separately from physical memory usage.
+Set `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` in the DA launcher
+before starting the workers to avoid expandable segment reservations.
 
 ## Control-plane coordination
 

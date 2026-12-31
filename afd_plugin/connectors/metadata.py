@@ -336,8 +336,14 @@ class AFDForwardContextMetadata:
     transaction_id: str | None = None
     tokens_unpadded_lens: list[int] = field(default_factory=list)
 
+    # Per-step continuation. Never inherit it in a different stage or generation.
+    after_cam_dispatch: Callable[[int, int], None] | None = field(
+        default=None, repr=False, compare=False, init=False
+    )
+
     def clone(self) -> AFDForwardContextMetadata:
         cloned = copy.copy(self)
+        cloned.after_cam_dispatch = None
         cloned.tokens_start_loc = list(self.tokens_start_loc)
         cloned.requests_start_loc = list(self.requests_start_loc)
         cloned.tokens_lens = list(self.tokens_lens)

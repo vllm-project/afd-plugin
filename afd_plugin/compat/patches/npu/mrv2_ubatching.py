@@ -41,6 +41,8 @@ from afd_plugin.config import is_afd_async_dp, parse_afd_config
 from afd_plugin.execution_plan import resolve_execution_plan
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
         AFDNPUAttentionModelRunnerV2,
     )
@@ -69,7 +71,8 @@ class NPUUBatchContext(ubatching.UBatchContext):
     def update_stream(self, stream):
         # ### PATCH START: NPU stream and native TLS agree.
         self.current_stream = stream
-        torch.npu.set_stream(stream)
+        if torch.npu.current_stream() != stream:
+            torch.npu.set_stream(stream)
         torch_utils._current_stream_tls.value = stream
         # ### PATCH END: NPU stream and native TLS agree.
 
@@ -173,14 +176,38 @@ def use_npu_ubatch_factory(runner: "AFDNPUAttentionModelRunnerV2") -> Iterator[N
         ubatch_utils.create_sm_control_context = original_sm_control
 
 
+def single_verify_width(
+    runner: "AFDNPUAttentionModelRunnerV2", output: "SchedulerOutput"
+) -> int:
+    """Opt in only for an existing DA request verifying a full draft."""
+    ubatch = runner.ubatch_runner
+    if not getattr(ubatch, "_single_decode", False):
+        return 0
+    width = getattr(ubatch, "_verify_width", 1)
+    if width <= 1 or len(output.num_scheduled_tokens) != 1:
+        return 0
+    req, tokens = next(iter(output.num_scheduled_tokens.items()))
+    drafts = output.scheduled_spec_decode_tokens or {}
+    if tokens != width or len(drafts.get(req, ())) != width - 1:
+        return 0
+    states = runner.req_states
+    index = states.req_id_to_index.get(req)
+    if index is None or (
+        states.num_computed_prefill_tokens[index] < states.prefill_len.np[index]
+    ):
+        return 0
+    return width
+
+
 @contextmanager
-def use_async_cam_dbo_dispatch() -> Iterator[None]:
-    """Extend native threshold selection to Async CAM Attention DP=1."""
+def use_async_cam_dbo_dispatch(*, single_width: int = 0) -> Iterator[None]:
+    """Select local DBO and the DA one-window verifier on Async CAM."""
     original_dispatch = model_runner.dispatch_cg_and_sync_dp
 
     # Patch reason: native dispatch returns early at DP=1 before DBO selection.
     # Patch functionality: apply native eligibility and thresholds at DP=1;
-    # native dispatch continues to own every DP>1 descriptor.
+    # native dispatch owns DP agreement. A complete one-request DA verifier
+    # needs the runner's single-window path, never two partial requests.
     # Upstream: vllm/v1/worker/gpu/dp_utils.py at
     # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Signature matches dispatch_cg_and_sync_dp; no added parameters.
@@ -218,7 +245,30 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
             allow_skip_drafts=allow_skip_drafts,
             dp_sync_state=dp_sync_state,
         )
-        # ### PATCH START: native DBO eligibility without a DP handshake.
+        # ### PATCH START: admit a complete DA verifier or local DP1 DBO.
+        # vLLM raises the split threshold to two * query length. Route this
+        # real batch through prepare() without lowering the threshold for
+        # dummy, partial, padded or prefill work. prepare() uses one slice.
+        if (
+            single_width > 1
+            and dp_size > 1
+            and allow_ubatching
+            and uniform_decode
+            and num_reqs == desc.num_reqs == 1
+            and num_tokens == uniform_token_count == max_query_len == single_width
+            and desc.num_tokens == single_width
+            and desc.cg_mode == CUDAGraphMode.NONE
+            and desc.num_ubatches == 1
+            and not num_active_loras
+            and parallel_config is not None
+            and parallel_config.enable_dbo
+            and get_num_ubatches(parallel_config) == 2
+            and parallel_config.dbo_decode_token_threshold == 2 * single_width
+            and dp_sync_state is None
+            and sync is not None
+            and sync.uniform_token_count == single_width
+        ):
+            return replace(desc, num_ubatches=2), sync
         if (
             dp_size == 1
             and allow_ubatching
@@ -233,7 +283,7 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
                 # width for this graph mode. Do not silently rewrite the actual
                 # scheduling; keep the native descriptor and log once.
                 _warn_graph_mode_ubatch(desc.cg_mode)
-        # ### PATCH END: native DBO eligibility without a DP handshake.
+        # ### PATCH END: admit a complete DA verifier or local DP1 DBO.
         return desc, sync
 
     model_runner.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp
@@ -322,12 +372,14 @@ def use_npu_input_batch_slicing() -> Iterator[None]:
 
 
 @contextmanager
-def use_npu_ubatch_contexts() -> Iterator[None]:
+def use_npu_ubatch_contexts(
+    context_type: type[NPUUBatchContext] = NPUUBatchContext,
+) -> Iterator[None]:
     original_context = ubatching.UBatchContext
     original_stream = ubatching.current_stream
     original_runner_stream = ubatch_utils.current_stream
     try:
-        ubatching.UBatchContext = NPUUBatchContext
+        ubatching.UBatchContext = context_type
         ubatching.current_stream = torch.npu.current_stream
         ubatch_utils.current_stream = torch.npu.current_stream
         yield

@@ -483,3 +483,21 @@ Native non-MegaFFN sequences remain 32-bit. CPU tests in
 `tests/unit/connectors/npu/async_cam_runtime/test_afd_async_session.py` cover
 padding boundaries, source geometry, pairing and wrap. Device completion
 visibility and multi-host reuse require real E2E tests.
+
+### Persistent CAM V2 decode capacity
+
+With `AFD_V41_COMPACT_DA_FFN=1` the shared FFN registers a smaller DA
+compute buffer. The PA path, wire allocations and source window limits
+remain unchanged. This requires a MegaFFN runtime whose
+`BatchPoll::take_da` checks the padded per-expert total before admitting
+each complete member. The scheduler defers members that do not fit.
+Leave the option off for runtimes without this check.
+
+Reserve one full 512-token publication at TopK routes per token plus one
+32-row block per local expert, capped at the original capacity. At TopK 6
+with 48 local experts this gives 4608 rows. A single publication fits even
+if all routes land on the same shard. The setting can increase departures
+for large batches. Validate throughput and generated outputs on the target
+workload. Host binding tests in
+`tests/unit/connectors/npu/test_async_cam_startup_wiring.py` cover one,
+two and three windows.
