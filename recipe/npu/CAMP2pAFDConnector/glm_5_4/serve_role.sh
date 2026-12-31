@@ -49,7 +49,7 @@ fi
 
 export ASCEND_RT_VISIBLE_DEVICES="$DEVICES"
 export VLLM_USE_V1=1
-export VLLM_PLUGINS=ascend,afd
+export VLLM_PLUGINS=ascend,ascend_model,afd
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export AFD_FORCE_SPAWN_MULTIPROCESSING=1
 export HCCL_IF_IP="$THIS_IP"

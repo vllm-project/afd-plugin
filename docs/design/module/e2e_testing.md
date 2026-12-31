@@ -359,10 +359,14 @@ startup, readiness and cleanup. The Graph profile uses the recipe capture sizes
 `[8,16,32,64,128]`. The retained runner disables cross-node MRV2 execution
 evidence, so the Graph E2E does not by itself prove Graph replay; device
 qualification retains both A-role and F-role capture/replay logs separately.
-The host-only [configuration check](../../../tests/e2e/test_glm54_sync_config.py)
-covers scenario and runner argv only and is not device evidence. Full GSM8K
-remains additional accuracy evidence. The current-head device qualification is
-tracked in the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
+The [configuration check](../../../tests/e2e/test_glm54_sync_config.py) covers
+scenario, runner argv/environment and, when the target stack and
+`AFD_NPU_E2E_MODEL` are available, a fresh-process `EngineArgs` config resolution
+for both checkpoint architecture forms and A/F roles; it is not device evidence.
+The scenario environment sets `VLLM_PLUGINS=ascend,ascend_model,afd` so the
+native GLM registrations resolve before the AFD role rewrite. Full GSM8K remains
+additional accuracy evidence. The current-head device qualification is tracked in
+the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
 the historical results in `docs/support.md` retain their earlier head.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)

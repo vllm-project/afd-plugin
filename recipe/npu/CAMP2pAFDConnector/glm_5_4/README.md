@@ -73,7 +73,11 @@ the interface on each node; scripts derive `HCCL_IF_IP` from `F_HOST` on FFN and
 ## Launch
 
 Run the FFN command on the FFN node first. `DEVICES` is the list of eight local
-NPU IDs; `MODE` is `eager` or `graph`.
+NPU IDs; `MODE` is `eager` or `graph`. The launch scripts and the retained
+multi-pod runner set `VLLM_PLUGINS=ascend,ascend_model,afd`: `ascend_model`
+registers the native `GlmLoopForCausalLM` / `GlmLoopForConditionalGeneration`
+architectures before vLLM resolves the checkpoint, while `afd` applies the
+role-local config hooks after platform initialization.
 
 ```bash
 cd /path/to/afd-plugin

@@ -1051,6 +1051,9 @@ def build_env(
             env["AFD_E2E_MRV2_EVIDENCE_START"] = str(mrv2_evidence_start)
     if args.baseline:
         env["VLLM_PLUGINS"] = "ascend" if args.device_backend == "npu" else ""
+    elif args.scenario in GLM54_SYNC_SCENARIOS:
+        # Resolve native GlmLoop architectures before AFD's role rewrite.
+        env["VLLM_PLUGINS"] = "ascend,ascend_model,afd"
     else:
         env["VLLM_PLUGINS"] = "ascend,afd" if args.device_backend == "npu" else "afd"
     if args.enable_dbo:
