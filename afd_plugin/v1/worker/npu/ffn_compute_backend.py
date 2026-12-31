@@ -17,6 +17,7 @@ internals and the runner holds no per-backend branches.
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -216,7 +217,10 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
     Serialize host staging across local workers sharing the same temp directory.
     No distributed barrier is needed. A failed transfer aborts worker startup.
     """
-    # Worker-only dependency. Keep CPU-only imports portable.
+    # Host staging requires an inter-process lock. Never upload an unlocked
+    # bank on hosts without POSIX flock.
+    if sys.platform == "win32":
+        raise OSError("MegaFFN host staging requires POSIX file locking")
     import fcntl
 
     total = sum(b.num_local_experts for b in bundles.values())
@@ -758,7 +762,8 @@ class CamV2ComputeBackend:
         device: torch.device,
         requested_mode: Literal["eager", "full"],
     ) -> None:
-        del afd_config, requested_mode  # Native compute admits by connector alone.
+        del requested_mode
+        self._independent_ep = afd_config.ep_rank_offset is not None
         self.device = device
         self._layered_executor: AsyncCAMLayeredExecutor | None = None
         self._afd_async_executor: (
@@ -802,6 +807,10 @@ class CamV2ComputeBackend:
             raise ValueError(
                 "layered GMM weights do not cover the remote MoE layer IDs"
             )
+        if self._independent_ep and any(
+            layer.w13.shape[0] != connector.expert_per_rank for layer in layers
+        ):
+            raise ValueError("loaded FFN expert count differs from CAM placement")
         self._connector = connector
         self._layer_ids = tuple(layer_ids)
         capacity = cam_receive_capacity()

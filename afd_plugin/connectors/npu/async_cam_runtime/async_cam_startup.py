@@ -212,8 +212,7 @@ class AsyncCAMGraphStartup:
                         "CAM V2 DA sources must agree on their window count"
                     )
                 (self.da_window_count,) = widths
-            if self.mode == "full":
-                self.warmup_layer_id = ffn_plan.layer_ids[0]
+            self.warmup_layer_id = ffn_plan.layer_ids[0]
         except Exception as exc:
             self.fail(exc)
             raise

@@ -5,6 +5,7 @@ status: draft
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
+  - "@ronenkat"
 primary_code_paths:
   - "afd_plugin/connectors/**/*.py"
   - "afd_plugin/connectors/npu/bin/**"
@@ -84,7 +85,8 @@ native vLLM DBO retains scheduling and microbatch ownership.
 import CUDA or Ascend implementations. Built-in names are registered at module
 load time. `create_connector(rank, local_rank, vllm_config, afd_config=None)`
 parses configuration when needed, resolves the runtime role rank from the
-worker's global DP rank and local PCP/TP coordinates, and constructs the
+worker's DP rank and local PCP/TP coordinates, applies either the CAM V2
+placement or an explicit compact CAM service offset when configured, and constructs the
 selected class. Every connector receives that resolved role rank and is only
 responsible for mapping it into its backend-specific world rank. A loader must
 resolve to an `AFDConnectorBase` subclass; duplicate registration is rejected
