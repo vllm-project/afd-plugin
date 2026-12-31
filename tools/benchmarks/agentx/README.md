@@ -221,10 +221,10 @@ window; P95s and the prefill-queue thirds are over the `SLICE_DURATION`
 exports is listed as missing in `summary.md`, not estimated. `--table`
 reports the cells side by side and computes no comparison between them. A
 cell whose `agentx profile` exited non-zero, was cancelled, or never reached
-the end of `run_agentx.sh` keeps its row and whatever it measured, and is
-marked `incomplete` with the reason: in `summary.md` and in the table's
-`Status` column. The reason to look at it is the missing side of the run,
-not the number next to the marker.
+the end of `run_agentx.sh`, or that has lost its `run.env`, keeps its row and
+whatever it measured, and is marked `incomplete` with the reason: in
+`summary.md` and in the table's `Status` column. The reason to look at it is
+the missing side of the run, not the number next to the marker.
 
 ## Limitations
 

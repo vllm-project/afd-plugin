@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +217,18 @@ def test_table_shows_the_current_verdict(scorer, tmp_path: Path):
     stopped = write_cell(tmp_path / "stopped", AGENTX_EXIT="1")
     assert not inferencex.score(stopped, tmp_path)
     assert status(stopped) == "incomplete (agentx exit 1)"
+
+
+@pytest.mark.parametrize("lose", [Path.unlink, lambda run_env: run_env.write_text("")])
+def test_table_does_not_accept_a_cell_without_its_settings(
+    scorer, tmp_path: Path, lose: Callable[[Path], object]
+):
+    cell = write_cell(tmp_path / "cell")
+    assert summarize.main([str(cell)]) == 0  # cached before scoring, as in a run
+    assert inferencex.score(cell, tmp_path)
+    assert " | ok | " in summarize.table([cell])
+    lose(cell / "run.env")
+    assert " | incomplete (no run.env) | " in summarize.table([cell])
 
 
 def test_table_follows_corrected_settings(scorer, tmp_path: Path):

@@ -236,10 +236,10 @@ def summarize(cell: Path) -> dict[str, Any]:
 
 def current_summary(cell: Path) -> dict[str, Any]:
     """The cell's ``summary.json``, or a new summary when there is none or
-    ``run.env`` changed since: the per-GPU numbers depend on its GPU counts."""
+    ``run.env`` changed since, or is gone: the per-GPU numbers depend on its GPU
+    counts."""
     cached = read_json(cell / "summary.json")
-    env = read_env(cell / "run.env")
-    if cached is None or (env and cached["settings"] != env):
+    if cached is None or cached["settings"] != read_env(cell / "run.env"):
         return summarize(cell)
     return cached
 
