@@ -21,6 +21,7 @@ from tests.e2e.models.deepseek_v41_flash import config
 from tests.e2e.models.deepseek_v41_flash.mega_prefill import (
     BATCH_TOKENS,
     CHUNK_TOKENS,
+    MERGE_LIMIT,
     PrefillTask,
 )
 
@@ -38,6 +39,7 @@ MEGA_CASES = MappingProxyType(
             )
         ),
         "mega-4a4f-dbo-variable": PrefillTask("variable"),
+        "mega-4a4f-dbo-variable-merge": PrefillTask("variable-merge"),
         "mega-4a4f-dbo-empty-decoder": PrefillTask("empty-decoder"),
         "mega-4a4f-dbo-chunked": PrefillTask("chunked"),
     }
@@ -77,7 +79,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                 vllm_args=("--no-async-scheduling",),
                 additional_config=additional,
             ),
-            max_num_seqs=192 if phase == "variable" else 32,
+            max_num_seqs=192 if phase in ("variable", "variable-merge") else 32,
             max_num_batched_tokens=BATCH_TOKENS,
             shutdown_timeout_s=SERVICE_SHUTDOWN_TIMEOUT_S,
             worker_shutdown_timeout_s=WORKER_SHUTDOWN_TIMEOUT_S,
@@ -111,7 +113,10 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             *config.DSV41_ATTENTION_ARGS,
         ),
         worker_environment=(
-            ("AFD_DG_MERGE_LIMIT", "1"),
+            (
+                "AFD_DG_MERGE_LIMIT",
+                str(MERGE_LIMIT) if phase == "variable-merge" else "1",
+            ),
             ("AFD_DG_COMBINE_TRANSPORT", "urma"),
             ("AFD_DG_SOURCE_ORDER", "interleaved"),
             (

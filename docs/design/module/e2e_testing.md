@@ -101,15 +101,18 @@ generation, with Engram only on Attention. It is a liveness/plumbing and
 lifecycle gate, not an accuracy or graph-replay qualification, and CI does not
 select it.
 
-The four opt-in [DSV4.1 AsyncMega cases](../../../tests/e2e/README.md#deepseek-v41-asyncmega-local-a5-8-npus)
+The five opt-in [DSV4.1 AsyncMega cases](../../../tests/e2e/README.md#deepseek-v41-asyncmega-local-a5-8-npus)
 use the shared eight-device service lifecycle and require graceful shutdown.
 The synchronous watch cannot observe AsyncMega dispatches. GSM8K uses the
-shared evaluator. Three model-local prefill tasks use a test-only Attention
+shared evaluator. Four model-local prefill cases use a test-only Attention
 worker extension to record the live parent schedule and each stage's
 layer and row count. An HTTP completion alone cannot establish a batch of
 more than 64 requests, an empty decoder stage or a skipped far chunk.
 The tests exclude startup and dummy steps and reject missing evidence.
-They measure functional behavior only.
+The merge case also collects FFN receipts through the worker extension.
+After shutdown, pytest matches live tickets by lane and generation on each
+owner and checks for a same-layer merge. Online scheduling determines
+the widths. The tests measure functional behavior only.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
@@ -147,7 +150,7 @@ and role logging. A DBO check requires it on every named role, so Attention-only
 native DBO does not imply FFN DBO.
 NPU Async CAM and the legacy A5 V4-Flash Mega cases declare 60-second worker,
 90-second service and 120-second runner
-shutdown budgets. The four V4.1 AsyncMega cases allow 120/150/180 seconds
+shutdown budgets. The five V4.1 AsyncMega cases allow 120/150/180 seconds
 respectively for shared Engram cleanup. Forced termination still fails.
 The worker budget is an environment default, independent of
 the service CLI timeout. Existing worker environment overrides are retained and

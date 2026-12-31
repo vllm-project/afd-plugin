@@ -8,13 +8,17 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from tests.e2e.case import JsonValue
-from tests.e2e.models.deepseek_v41_flash.config import DSV41_ATTENTION_RANKS
+from tests.e2e.models.deepseek_v41_flash.config import (
+    DSV41_ATTENTION_RANKS,
+    DSV41_FFN_RANKS,
+)
 
 BATCH_TOKENS = 16384
 CHUNK_TOKENS = 131072
@@ -23,6 +27,8 @@ WINDOW = 128
 DECODER_START = 20
 LAYERS = 40
 LARGE_BATCH = 64
+MERGE_LIMIT = 4
+DBO_SLOTS = 2
 REQUESTS_PER_DP = 384
 SEED = 41017
 
@@ -43,7 +49,7 @@ def _check_replay(steps: list[dict], length: int) -> None:
 
 @dataclass(frozen=True)
 class PrefillTask:
-    scenario: Literal["variable", "empty-decoder", "chunked"]
+    scenario: Literal["variable", "variable-merge", "empty-decoder", "chunked"]
 
     def resolve(
         self, environment: Mapping[str, str]
@@ -58,7 +64,7 @@ class PrefillTask:
         # Only live traffic after service readiness may contribute evidence.
         directory = output_path / "steps"
         directory.mkdir(parents=True)
-        variable = self.scenario == "variable"
+        variable = self.scenario in ("variable", "variable-merge")
         length = CHUNK_TOKENS if self.scenario == "chunked" else SINGLE_TOKENS
         rng = random.Random(SEED)
         batches = (
@@ -137,3 +143,48 @@ class PrefillTask:
                 raise RuntimeError(
                     f"DP{rank} completion {i} does not match its request"
                 )
+
+
+def check_merge(directory: Path) -> None:
+    """Match every live ticket once per FFN owner, independent of claim order."""
+    expected = {}
+    for dp in range(DSV41_ATTENTION_RANKS):
+        for line in (directory / f"dp{dp}.jsonl").read_text().splitlines():
+            for slot, tickets in enumerate(json.loads(line)["tickets"]):
+                for generation, layer, rows in tickets:
+                    key = (dp * DBO_SLOTS + slot, generation)
+                    if key in expected:
+                        raise RuntimeError(f"duplicate Attention ticket {key}")
+                    expected[key] = (layer, rows)
+
+    summary = {}
+    merged = False
+    for owner in range(DSV41_FFN_RANKS):
+        remaining = expected.copy()
+        widths: Counter[int] = Counter()
+        dp_widths: Counter[int] = Counter()
+        dual_slot = 0
+        for claim in json.loads((directory / f"ffn{owner}.json").read_text()):
+            sources = []
+            for generation, lane, layer, rows, _routes in claim:
+                key = (lane, generation)
+                if key not in expected:  # startup, dummy, idle or unused record
+                    continue
+                if remaining.pop(key, None) != (layer, rows):
+                    raise RuntimeError(f"F{owner} duplicate or mismatched ticket {key}")
+                sources.append(lane // DBO_SLOTS)
+            if not sources:
+                continue
+            members = [r for r in claim if r[0]]
+            if len(members) > MERGE_LIMIT or len({r[2] for r in members}) != 1:
+                raise RuntimeError(f"F{owner} invalid same-layer claim {members}")
+            merged |= len(sources) > 1
+            widths[len(sources)] += 1
+            dp_widths[len(set(sources))] += 1
+            dual_slot += len(sources) > len(set(sources))
+        if remaining:
+            raise RuntimeError(f"F{owner} missed {len(remaining)} live tickets")
+        summary[owner] = dict(width=widths, dp_width=dp_widths, dual_slot=dual_slot)
+    (directory / "merge.json").write_text(json.dumps(summary, indent=2))
+    if not merged:
+        raise RuntimeError("no live same-layer merge observed")

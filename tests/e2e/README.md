@@ -6,7 +6,7 @@ MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
 builders. CI selects 15 node IDs across ready/merge (7) and weekly (8) gates,
 while the DSV4.1 watch is a manual/periodic gate.
 
-The four [DSV4.1 AsyncMega cases](#deepseek-v41-asyncmega-local-a5-8-npus)
+The five [DSV4.1 AsyncMega cases](#deepseek-v41-asyncmega-local-a5-8-npus)
 use the current connector. The eight DSV4-Flash Mega cases require the
 legacy CANN runtime at `b5454a3a`. The legacy suite has an entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
@@ -443,15 +443,25 @@ stages. FFN uses static EP4 with natural routing. The token budget is
 | --- | --- |
 | `gsm8k` | Shared lm-eval GSM8K, 300 samples, 16 concurrent, exact match at least 0.85. |
 | `variable` | 384 prompts per DP with lengths drawn from 32–160 tokens. Require a live mixed-length batch of more than 64 requests with both stages active. |
+| `variable-merge` | Replay the same prompts with merge limit 4. Require at least one same-layer merge and one matching receipt from each FFN owner for every live ticket. |
 | `empty-decoder` | One 4,096-token request. Both stages run Encoder, only the second sends the final 128 rows to Decoder. |
 | `chunked` | One 131,072-token prompt. Both stages skip Decoder in the first seven chunks. The final chunk restores the 128-row tail. |
 
-The three prefill cases check the returned prompt IDs, completion count,
+The four prefill cases check the returned prompt IDs, completion count,
 finish reason, token accounting and observed dispatches. Each uses a fresh
 output directory. Inspect `run.json`, `<phase>/lengths.json` and
 `<phase>/steps/dp*.jsonl` for the scheduled lengths and per-stage
 `[layer, rows]` dispatches. GSM8K uses the shared evaluator without the
 prefill observer.
+
+Only `variable-merge` collects FFN receipts. The workers read them after
+drain. The pytest gate matches lane and generation to the live Attention
+steps and verifies layer, row count and membership. Inspect
+`variable-merge/steps/merge.json` for each owner's slot and distinct-DP
+width histograms and the number of claims using both slots of a DP.
+The other four cases set the merge limit to one. Use the
+[standalone checks](../../docs/npu/MEGA_QUALIFICATION.md#precision-and-merge-membership)
+for deterministic claim widths and CPU reference comparisons.
 
 ## DeepSeek-V4.1 sync CAMP2P watch (local A5, 8 NPUs)
 
