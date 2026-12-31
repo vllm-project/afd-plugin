@@ -113,6 +113,7 @@ def test_afd_async_mxfp_stack_checks_exact_build_and_recorded_source(
     [
         (None, None),
         ("integer_experts", None),
+        ("independent", "rank offsets require A3 compact"),
         ("wrong_build", "registered-buffer plugin build"),
         ("wrong_stack", "AFD_ASYNC MXFP4 requires vllm"),
         ("placement", "linear expert placement"),
@@ -134,6 +135,8 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
         "DeepseekV4ForCausalLM" if change != "target" else "UnsupportedForCausalLM"
     ]
     config.model_config.dtype = "fp16" if change == "dtype" else a5_bf16
+    if change == "independent":
+        config.additional_config["afd"]["ep_rank_offset"] = 0
     config.model_config.enforce_eager = change != "graph"
     config.parallel_config.use_ubatching = change == "ubo"
     config.parallel_config.tensor_parallel_size = 2 if change == "ffn_tp" else 1

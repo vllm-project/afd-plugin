@@ -75,6 +75,32 @@ def test_parse_vllm_like_config_object():
     assert config.is_attention_server
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"dp_rank_offset": 0, "connector_extra_config": {"cam_v2_pd_role": "pa"}},
+        {
+            "dp_rank_offset": 0,
+            "ffn_compute_backend": "mega_ffn",
+            "compute_gate_on_attention": True,
+            "async_dp": True,
+        },
+        {"dp_rank_offset": True},
+        {"dp_rank_offset": -1},
+        {"dp_rank_offset": 1.5},
+        {"dp_rank_offset": None},
+        {"dp_rank_offset": "0"},
+        {"ep_rank_offset": 0},
+        {"role": "ffn", "dp_rank_offset": 0},
+        {"dp_rank_offset": 0, "ep_rank_offset": 0},
+        {"connector": "CAMP2pAFDConnector", "dp_rank_offset": 0},
+    ],
+)
+def test_reject_invalid_service_offset(fields):
+    with pytest.raises(ValueError, match="offset"):
+        afd_config_from_mapping({"connector": "CAMAsyncAFDConnector", **fields})
+
+
 def test_compute_gate_on_attention_is_common_config():
     config = parse_afd_config(
         {
@@ -289,12 +315,16 @@ def test_compute_backend_is_explicit_and_hashed():
     assert mega.mega_ffn_execution_mode == "persistent"
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"ffn_compute_backend": "unknown"},
-    {"mega_ffn_execution_mode": "normal"},
-    {"ffn_compute_backend": "mega_ffn"},
-])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"ffn_compute_backend": "unknown"},
+        {"mega_ffn_execution_mode": "normal"},
+        {"ffn_compute_backend": "mega_ffn"},
+    ],
+)
 def test_invalid_compute_backend_rejected(kwargs):
     from afd_plugin.config import AFDConfig
+
     with pytest.raises(ValueError):
         AFDConfig(**kwargs).validate()
