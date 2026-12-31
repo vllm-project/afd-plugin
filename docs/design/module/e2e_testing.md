@@ -340,10 +340,9 @@ execution, and the 8192/1024 budget. Plugin a2e/e2a operators transfer
 activations and Hash-layer token IDs without a CAM vendor package. These
 profiles check ten concurrent, nonempty, finished responses and service
 liveness. Earlier A5 failures with DBO disabled are recorded in the
-[profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-or-16-npus).
-These profiles do not gate answer correctness. The async concurrent completion
-tests check exact answers. The synchronous MXFP8 profile is excluded from
-pytest and both CLI lists pending [issue #802](https://github.com/vllm-project/afd-plugin/issues/802).
+[profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
+These profiles do not gate answer correctness. The eight-device MXFP8
+4A4F profile and the async concurrent completion tests check exact answers.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
 adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite

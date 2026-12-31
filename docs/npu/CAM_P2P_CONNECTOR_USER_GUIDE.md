@@ -177,7 +177,9 @@ Construction rejects the mode unless all of the following hold on every rank:
   device family itself while the schema probe covers the arguments;
 - the common `afd.compute_gate_on_attention` is `true`, because the FFN side
   consumes the routing and never runs the gate itself;
-- Attention and FFN have the same rank count, each side between 1 and 32;
+- the Attention rank count is an integer multiple of the FFN rank count
+  (ratio 1..6, at most 64 ranks in total) so the strided FFN mapping and the
+  per-rank flag slots stay within their budgets;
 - `core_num` (or the role override) is at least 3;
 - the FFN role resolves to ALLGATHER or MC2 for the largest batch Attention
   can send. The external-routing consumer supports only those two paths, while

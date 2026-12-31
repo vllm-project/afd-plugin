@@ -368,26 +368,28 @@ operators before running. For operator-level round-trip numerical checks, see
 `pip freeze`, `npu-smi info`, CANN `version.cfg`, native `sha256sum`, and the
 pytest artifact directory (`run.json`, role logs, `evaluation/`).
 
-## DSV4 Flash sync CAMP2P concurrent requests (local, 4 or 16 NPUs)
+## DSV4 Flash sync CAMP2P concurrent requests (local, 4, 8, or 16 NPUs)
 
-Two local-only scenarios run DeepSeek-V4-Flash over synchronous
+Three local-only scenarios run DeepSeek-V4-Flash over synchronous
 `CAMP2pAFDConnector` (plugin `a2e`/`e2a` operators, no CAM vendor package):
 
 | Scenario | Host | Deployment | Devices |
 | --- | --- | --- | ---: |
 | `afd-dsv4-flash-sync-camp2p-2a2f` | A5 (950) | Attention DP2/TP1 + FFN DP2/TP1, gate on FFN, `FULL_DECODE_ONLY` (capture 16), 4096 context, DBO off | 4 |
+| `afd-dsv4-flash-sync-camp2p-mxfp8-4a4f` | A5 (950) | Attention DP4/TP1 + FFN DP4/TP1, gate on Attention, `quant_mode=4` (MXFP8), `FULL_DECODE_ONLY` (capture 16), 3072 batch tokens, DBO off, answer checking enabled | 8 |
 | `afd-dsv4-flash-sync-camp2p-8a8f` | A3 (910C) | Attention DP2/TP4 + FFN DP8/TP1, gate on FFN, eager, 8192 context | 16 |
 
 Build operators for the target SOC first (`SOC_VERSION=ascend950` on A5, `910c`
 on A3). Device order is role-defining (Attention dies first, then FFN).
 
-Both smoke cases check 10 concurrent nonempty finished responses without
-exact-answer matching. Earlier A5 `2a2f` runs produced incorrect answers with
-DBO off. All ten answers matched in the recorded 950DT run, but the smoke
-criteria remain unchanged. A3 `8a8f` answer correctness is unverified.
-
-The bundled A5 A2E operator lacks the MXFP8 interface. [Issue #802](https://github.com/vllm-project/afd-plugin/issues/802)
-tracks the missing support and restoration of the eight-device case.
+- **Smoke limits (`2a2f` and `8a8f`)**: check 10 concurrent nonempty finished
+  responses without exact-answer matching. Earlier A5 `2a2f` runs produced
+  incorrect answers with DBO off. All ten answers matched in the recorded
+  950DT run, but the smoke criteria remain unchanged. A3 `8a8f` answer
+  correctness is unverified.
+- **MXFP8 acceptance (`mxfp8-4a4f`)**: enables answer checking; requires an A5
+  host, FP8-activation checkpoint, and an `a2e` operator built with `x_scale`
+  and `quant_mode`.
 
 ```bash
 export AFD_E2E_BACKEND=npu
@@ -396,6 +398,10 @@ export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4-Flash
 # A5 2a2f (Attention 0,1 and FFN 2,3)
 AFD_E2E_DEVICES=0,1,2,3 python -m pytest -q -s \
   'tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[afd-dsv4-flash-sync-camp2p-2a2f]'
+
+# A5 MXFP8 4a4f (Attention 0-3; FFN 4-7)
+AFD_E2E_DEVICES=0,1,2,3,4,5,6,7 python -m pytest -q -s \
+  'tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py::test_deepseek_v4_flash_sync_camp2p[afd-dsv4-flash-sync-camp2p-mxfp8-4a4f]'
 
 # A3 8a8f (Attention 0-7; FFN 8-15; requires HCCL_IF_IP and HCCL_SOCKET_IFNAME)
 AFD_E2E_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
