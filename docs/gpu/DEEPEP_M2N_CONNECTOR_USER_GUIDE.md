@@ -278,34 +278,42 @@ step 1.
 `transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
 mode, from NIXL's `dev/nixl_afd` branch (under review in
 [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
-The tested commit is `2df93f25`.
+The tested commit is `e6ba3d6`.
 
 Before you start:
 
-- Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0); the tested
-  setups are in [Supported configurations](../support.md).
+- Image: `vllm/vllm-openai` at the vLLM version the plugin pins (see
+  [GPU installation](../installation.md#gpu-installation)).
 - Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
-  stay at their defaults; `combine_sm_handoff` stays off.
+  are ignored and `combine_sm_handoff` stays off, each with a warning.
 - Run the steps in the image as root (they install into `/usr/local`).
   `<ucx>` is the UCX install prefix, `<cuda>` the CUDA toolkit
-  (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL directory of
+  (`/usr/local/cuda`, the image's `CUDA_HOME`), `<nixl>` the NIXL directory of
   Step 5. Keep it: the Python bindings load from it.
 
 **Step 1. Install the build tools.** UCX's `--with-cuda` also needs the
-CUDA NVML and runtime/driver development packages.
+CUDA NVML and runtime/driver development packages. The block takes their
+version from `<cuda>`'s `nvcc` and stops if it finds none.
 
 ```bash
-apt-get update && apt-get install -y --no-install-recommends git pybind11-dev pkg-config cmake \
-  autoconf automake libtool make libibverbs-dev librdmacm-dev libnuma-dev \
-  cuda-nvml-dev-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0
+cuda_ver=$(<cuda>/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\),.*/\1-\2/p') &&
+  [ -n "$cuda_ver" ] && apt-get update &&
+  apt-get install -y --no-install-recommends git pkg-config cmake \
+    autoconf automake libtool make libibverbs-dev librdmacm-dev libnuma-dev \
+    cuda-nvml-dev-$cuda_ver cuda-cudart-dev-$cuda_ver cuda-driver-dev-$cuda_ver
 ```
 
-**Step 2. Remove the image's NIXL 1.5.2 wheels.** vLLM's MoE code imports
+**Step 2. Remove the image's NIXL wheels.** vLLM's MoE code imports
 them, and with them installed the built NIXL's bindings failed to load
-(undefined symbol).
+(undefined symbol). The block removes each installed `nixl` wheel and checks
+that none is left.
 
 ```bash
-python3 -m pip uninstall -y nixl nixl-cu12 nixl-cu13
+pkgs=$(python3 -m pip list --format=freeze) &&
+  nixl_pkgs=$(printf '%s\n' "$pkgs" | sed -nE 's/^(nixl([-_]cu[0-9]+)?)==.*/\1/Ip') &&
+  { [ -z "$nixl_pkgs" ] || python3 -m pip uninstall -y $nixl_pkgs; } &&
+  left=$(python3 -m pip list --format=freeze) &&
+  ! printf '%s\n' "$left" | grep -qiE '^nixl([-_]cu[0-9]+)?=='
 ```
 
 **Step 3. Install Abseil as shared libraries** (from your work directory), as NIXL's
@@ -321,10 +329,11 @@ cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldco
 ```
 
 **Step 4. Build UCX** (from your work directory) with CUDA and the GPU device
-API, at the UCX version NIXL builds by default (`v1.24.x`, see NIXL's
-[UCX prerequisites](https://github.com/ai-dynamo/nixl/tree/dev/nixl_afd#ucx)
+API, at the UCX version the tested NIXL commit builds by default (`v1.24.x`;
+see its
+[UCX prerequisites](https://github.com/ai-dynamo/nixl/blob/e6ba3d6db5a99d8ac050feede27e735accf8c070/README.md#ucx)
 and EP
-[requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)).
+[requirements](https://github.com/ai-dynamo/nixl/blob/e6ba3d6db5a99d8ac050feede27e735accf8c070/runtime/ep/README.md#requirements)).
 
 - Several NVLink domains (for example two GB200 racks): keep `--with-gda`,
   and check that `config.h` then has `#define HAVE_GDA 1` (configure drops
@@ -344,26 +353,31 @@ cd ..
 
 **Step 5. Build and install NIXL with the EP runtime** (from your work
 directory;
-[NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
+[NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/e6ba3d6db5a99d8ac050feede27e735accf8c070/runtime/ep/README.md#installation)).
 
 - Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
 - The block builds the tested commit, fetched by its full hash. It is one
   `&&` chain: it stops at the first failing command and builds only after
   checking that `HEAD` is the tested commit.
-- Meson 1.12.1 is the version NIXL main's wheel build pins
-  ([`contrib/build-wheel.sh`](https://github.com/ai-dynamo/nixl/blob/9823009b5f01b0ed27b4053bbb928ddb15b96308/contrib/build-wheel.sh#L124)):
+- Meson 1.12.1 and pybind11 3.1.0 are the versions NIXL main's wheel build
+  pins
+  ([`contrib/build-wheel.sh`](https://github.com/ai-dynamo/nixl/blob/9823009b5f01b0ed27b4053bbb928ddb15b96308/contrib/build-wheel.sh#L124-L126)):
   with Meson 1.13, `meson setup` stops at the EP runtime's check "UCX device
-  API with CUDA IPC is unavailable".
-- The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
+  API with CUDA IPC is unavailable". pybind11 comes from PyPI because
+  Ubuntu's `pybind11-dev` can be too old for the image's Python.
+- The `CPATH` lines find the CUDA headers of the image's `nvidia` wheels for
+  `<cuda>`'s major version.
 
 ```bash
 mkdir nixl && cd nixl && git init &&
-  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b &&
+  git fetch https://github.com/ai-dynamo/nixl.git e6ba3d6db5a99d8ac050feede27e735accf8c070 &&
   git checkout FETCH_HEAD &&
-  [ "$(git rev-parse HEAD)" = 2df93f250d08cbcf213f8156af5349152ea2ee0b ] &&
-  python3 -m pip install meson==1.12.1 ninja &&
+  [ "$(git rev-parse HEAD)" = e6ba3d6db5a99d8ac050feede27e735accf8c070 ] &&
+  python3 -m pip install meson==1.12.1 ninja pybind11==3.1.0 &&
   export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig &&
-  CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include &&
+  cu=cu$(<cuda>/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\)\..*/\1/p') &&
+  [ "$cu" != cu ] &&
+  CPATH=$(python3 -c "import nvidia, os, sys; print(next(os.path.join(p, sys.argv[1], 'include') for p in nvidia.__path__ if os.path.isdir(os.path.join(p, sys.argv[1], 'include'))))" "$cu") &&
   export CPATH &&
   meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
     -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
@@ -376,7 +390,7 @@ FFN process needs these variables, so set them in each role's launch
 environment too. If your jobs set `UCX_TLS` or `UCX_NET_DEVICES`, unset
 them in each role's environment. Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a
 directory only this NIXL and UCX build uses, as NIXL's
-[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/2df93f250d08cbcf213f8156af5349152ea2ee0b/runtime/ep/README.md#jit-cache)
+[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/e6ba3d6db5a99d8ac050feede27e735accf8c070/runtime/ep/README.md#jit-cache)
 ask.
 
 ```bash
