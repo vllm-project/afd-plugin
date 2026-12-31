@@ -11,12 +11,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import ubatch_utils
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.ubatch_utils import UBatchSlice
-from vllm.v1.worker.ubatching import dbo_enabled, dbo_maybe_run_recv_hook, dbo_yield
+from vllm.v1.worker.ubatching import dbo_maybe_run_recv_hook, dbo_yield
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -27,9 +28,7 @@ from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
 from afd_plugin.compat.patches.npu.mrv2_ubatching import use_npu_input_batch_slicing
-from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.model_executor.models.npu.v41_microbatch import (
-    current_ubatch_index,
     engram_stage_views,
     validate_engram_slices,
 )
@@ -72,9 +71,7 @@ def _empty_replay(
 class DeepseekV41UBatchRunner(NPUUBatchRunner):
     def __init__(self, *args, timeout_s: float, **kwargs):
         super().__init__(*args, timeout_s=timeout_s, **kwargs)
-        self._stages_cpu = (
-            V41StageThreads(timeout_s) if self._uses_dbo else None
-        )
+        self._stages_cpu = V41StageThreads(timeout_s) if self._uses_dbo else None
 
     def _init_stages(self):
         parent = self.model_state
@@ -165,7 +162,16 @@ class DeepseekV41UBatchRunner(NPUUBatchRunner):
         has_layout = pcp is not None and not input_batch.is_dummy
         global_batch = pcp.global_batch if has_layout else input_batch
         parent_rows = global_batch.num_tokens_after_padding
-        slices = ubatch_utils.create_ubatch_slices(global_batch, self.num_ubatches)
+        # Match vLLM's verification split. Odd request counts must not put
+        # half of a uniform draft query in the other target microbatch.
+        uniform = (
+            batch_desc.uniform_token_count
+            if dp_sync_state is None or batch_desc.cg_mode == CUDAGraphMode.FULL
+            else dp_sync_state.uniform_token_count
+        )
+        slices = ubatch_utils.create_ubatch_slices(
+            global_batch, self.num_ubatches, uniform
+        )
         parent._cg_mode = batch_desc.cg_mode
         parent.pcp_context = (
             pcp.build_attention_context(input_batch, block_tables, slot_mappings)
