@@ -160,6 +160,22 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize("draft_eager", [True, False])
+def test_v2_v4_dspark_requires_eager_draft(a5_bf16, role, draft_eager):
+    config = npu_dspark_config(role=role, draft_eager=draft_eager)
+    config.model_config.dtype = a5_bf16
+    config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+    config.additional_config["afd"]["connector_extra_config"].update(
+        cam_v2_pd_role="da" if role == "attention" else "shared_ffn",
+        attention_topology="da",
+        dynamicQuant=0,
+    )
+    with nullcontext() if draft_eager else pytest.raises(RuntimeError, match="eager"):
+        _admit(config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize("v2_native", [False, True])
 @pytest.mark.parametrize(
     "attention,ffn,draft_experts,extra",
     [
@@ -174,13 +190,20 @@ def test_a5_bf16_eager_admission(a5_bf16, monkeypatch, change, message):
     ],
 )
 def test_a5_v41_dspark_requires_even_draft_shards(
-    a5_bf16, role, attention, ffn, draft_experts, extra
+    a5_bf16, role, attention, ffn, draft_experts, extra, v2_native
 ):
     config = npu_dspark_config(role=role)
     afd = config.additional_config["afd"]
     afd.update(
         num_attention_ranks=attention, num_ffn_ranks=ffn, ffn_compute_backend="mega_ffn"
     )
+    if v2_native:
+        afd["ffn_compute_backend"] = "native"
+        extra = dict(
+            extra,
+            cam_v2_pd_role="da" if role == "attention" else "shared_ffn",
+            attention_topology="da",
+        )
     afd["connector_extra_config"] = extra
     config.parallel_config.data_parallel_size = (
         attention if role == "attention" else ffn

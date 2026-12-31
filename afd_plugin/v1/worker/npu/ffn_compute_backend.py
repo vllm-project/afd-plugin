@@ -209,7 +209,53 @@ def _upload_persistent_bank(bank_type, keys, geometry, host, device):
     return bank_type(tuple(keys), *geometry, *(t.to(device) for t in host))
 
 
-def _stage_persistent_bank(model, bundles, pack, args, rank, device):
+def _pack_persistent_layers(bundles, pack, args, rank, *, stride=None, host=False):
+    """Pack before padding so the loader preserves the MXFP4 NZ scale layout."""
+    total = (
+        stride * len(bundles)
+        if stride
+        else sum(b.num_local_experts for b in bundles.values())
+    )
+    keys = []
+    offset = 0
+    bank: list[torch.Tensor] = []
+    for layer, b in bundles.items():
+        matrices = {layer: (b.w13, b.w2)}
+        if b.w13_scale is None:
+            part = pack(args, matrices, rank_idx=rank)
+        else:
+            part = pack(
+                args,
+                matrices,
+                rank_idx=rank,
+                scales={layer: (b.w13_scale, b.w2_scale)},
+            )
+        if not bank:
+            bank_type = type(part)
+            geometry = part.hidden, part.intermediate
+            bank = [
+                t.new_empty((total, *t.shape[1:]), device="cpu" if host else t.device)
+                for t in part[3:]
+            ]
+        if stride:
+            # V2 DR addresses layer * target_stride + local_id without V1 offsets.
+            keys.extend((layer, rank * stride + i) for i in range(stride))
+        else:
+            keys.extend(part.group_keys)
+        end = offset + b.num_local_experts
+        next_offset = offset + (stride or b.num_local_experts)
+        for dst, src in zip(bank, part[3:], strict=True):
+            dst[offset:end].copy_(src)
+            if end < next_offset:
+                dst[end:next_offset].zero_()
+        offset = next_offset
+        del part, src
+    return bank_type(tuple(keys), *geometry, *bank)
+
+
+def _stage_persistent_bank(
+    model, bundles, pack, args, rank, device, *, draft_model=None, stride=None
+):
     """Transfer exclusive ownership from the loaded FFN to the packed bank.
 
     Raw and packed MXFP4 banks can exceed available device memory together.
@@ -219,41 +265,19 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
     # Worker-only dependency. Keep CPU-only imports portable.
     import fcntl
 
-    total = sum(b.num_local_experts for b in bundles.values())
     with (Path(tempfile.gettempdir()) / "afd-megaffn-pack.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        keys = []
-        offset = 0
-        host: list[torch.Tensor] = []
-        for layer, b in bundles.items():
-            matrices = {layer: (b.w13, b.w2)}
-            if b.w13_scale is None:
-                part = pack(args, matrices, rank_idx=rank)
-            else:
-                part = pack(
-                    args,
-                    matrices,
-                    rank_idx=rank,
-                    scales={layer: (b.w13_scale, b.w2_scale)},
-                )
-            if not host:
-                bank_type = type(part)
-                geometry = part.hidden, part.intermediate
-                host = [
-                    torch.empty((total, *t.shape[1:]), dtype=t.dtype, device="cpu")
-                    for t in part[3:]
-                ]
-            keys.extend(part.group_keys)
-            end = offset + b.num_local_experts
-            for dst, src in zip(host, part[3:], strict=True):
-                dst[offset:end].copy_(src)
-            offset = end
-            del part, src
-        # All blocking D2H copies completed. Only the persistent service can
-        # consume these weights now. Never fall back to the native model.
-        model.release_expert_weight_layers(tuple(bundles))
+        bank = _pack_persistent_layers(
+            bundles, pack, args, rank, stride=stride, host=True
+        )
+        keys, hidden, intermediate, *host = bank
+        # All blocking D2H copies completed. Each loader owns only its layers.
+        if draft_model is None:
+            model.release_expert_weight_layers(tuple(bundles))
+        else:
+            for owner in (model, draft_model):
+                owner.release_expert_weight_layers(owner.get_experts_layer_indices())
         bundles.clear()
-        del b
         if device.type == "npu":
             torch.npu.empty_cache()
         host_bytes = sum(t.nbytes for t in host)
@@ -262,11 +286,13 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
         )
         logger.info(
             "MegaFFN staged %d groups on host host_bytes=%d device_free_before=%s",
-            total,
+            len(keys),
             host_bytes,
             free_before,
         )
-        weights = _upload_persistent_bank(bank_type, keys, geometry, host, device)
+        weights = _upload_persistent_bank(
+            type(bank), keys, (hidden, intermediate), host, device
+        )
         if device.type == "npu" and free_before is not None:
             free_after = int(torch.npu.mem_get_info(device)[0])
             logger.info(
@@ -277,6 +303,20 @@ def _stage_persistent_bank(model, bundles, pack, args, rank, device):
                 free_before - free_after,
             )
         return weights
+
+
+def _validate_linear_shard(
+    connector: CAMAsyncAFDConnector,
+    layer: int,
+    expert_map: torch.Tensor | None,
+    count: int,
+) -> None:
+    """The compact weight order must match Attention's rank-strided CAM IDs."""
+    rank = connector.topology.role_rank
+    expected = [-1] * (connector.ffn_size * count)
+    expected[rank * count : (rank + 1) * count] = range(count)
+    if expert_map is None or expert_map.tolist() != expected:
+        raise ValueError(f"F{rank} layer {layer} expert map mismatch")
 
 
 class MegaFFNServiceBackend:
@@ -343,11 +383,9 @@ class MegaFFNServiceBackend:
                 "MegaFFN service needs a CAM Pull retirement binding before use"
             )
         if self._persistent_pd:
-            if draft_model is not None or tuple(layer_ids) != tuple(
-                range(len(layer_ids))
-            ):
+            if tuple(layer_ids) != tuple(range(len(layer_ids))):
                 raise ValueError(
-                    "CAM V2 Persistent requires dense target layers without a draft"
+                    "CAM V2 Persistent requires dense target and draft layer IDs"
                 )
             from blockrt.models.mega_ffn.cam_v2 import load_network_provider
 
@@ -365,7 +403,8 @@ class MegaFFNServiceBackend:
         )
         draft_layout = (
             connector.linear_draft_layout()
-            if draft_model is not None and connector.ffn_size > 1
+            if draft_model is not None
+            and (connector.ffn_size > 1 or self._persistent_pd)
             else None
         )
         bundles = validate_expert_weight_bundles(
@@ -393,14 +432,10 @@ class MegaFFNServiceBackend:
                     )
                 # Verify the loader's actual global-to-local map before giving
                 # the compact bank a linear directory derived from CAM rank.
-                layers = draft_layers if layer >= first_draft else target_layers
-                expert_map = layers[layer].experts.routed_experts.expert_map
-                expected = [-1] * (connector.ffn_size * count)
-                expected[rank * count : (rank + 1) * count] = range(count)
-                if expert_map is None or expert_map.tolist() != expected:
-                    raise ValueError(
-                        f"MegaFFN F{rank} layer {layer} expert map mismatch"
-                    )
+                if connector.ffn_size > 1:
+                    layers = draft_layers if layer >= first_draft else target_layers
+                    expert_map = layers[layer].experts.routed_experts.expert_map
+                    _validate_linear_shard(connector, layer, expert_map, count)
                 logger.info(
                     "MegaFFN F%d layer=%d linear shard=[%d,%d) count=%d",
                     rank,
@@ -467,12 +502,16 @@ class MegaFFNServiceBackend:
         # Staging clears the bundle dictionary before upload. Drop the last
         # loop and metadata references so no raw routed Tensor survives there.
         del first, bundle
+        stride = None
+        if self._persistent_pd and total_experts != local_experts * len(bundles):
+            stride = local_experts
+            total_experts = local_experts * len(bundles)
         if (
             self._persistent_pd
             and quant_format == "MXFP4_E8M0"
             and self.device.type == "npu"
             and sum(
-                cast(torch.Tensor, t).nbytes
+                cast(torch.Tensor, t).nbytes // b.num_local_experts * local_experts
                 for b in bundles.values()
                 for t in (b.w13, b.w2, b.w13_scale, b.w2_scale)
             )
@@ -485,6 +524,16 @@ class MegaFFNServiceBackend:
                 pack_args,
                 connector.topology.role_rank,
                 self.device,
+                draft_model=draft_model,
+                stride=stride,
+            )
+        elif stride is not None:
+            weights = _pack_persistent_layers(
+                bundles,
+                build_service_weights,
+                pack_args,
+                connector.topology.role_rank,
+                stride=stride,
             )
         else:
             matrices = {
@@ -764,6 +813,7 @@ class CamV2ComputeBackend:
         self._afd_async_executor: (
             AfdAsyncExpertExecutor | AfdAsyncMXFPExecutor | None
         ) = None
+        self._draft_executor: AfdAsyncMXFPExecutor | None = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         # The registered-buffer session hands out one work object; holding it
         # is what lets execute_transaction() poll batches later. Without it a
@@ -789,7 +839,7 @@ class CamV2ComputeBackend:
             return self._signature
         assert model is not None
         if connector.dynamic_quant == 0:
-            return self._build_mxfp_executor(model, connector, layer_ids)
+            return self._build_mxfp_executor(model, draft_model, connector, layer_ids)
         layers, reason = model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")
@@ -839,6 +889,7 @@ class CamV2ComputeBackend:
     def _build_mxfp_executor(
         self,
         model: FFNModel,
+        draft_model: FFNModel | None,
         connector: CAMAsyncAFDConnector,
         layer_ids: tuple[int, ...],
     ) -> str:
@@ -874,7 +925,42 @@ class CamV2ComputeBackend:
                 raise ValueError("MXFP4 requires a DeepSeek V4 or CAM V2 V4.1 adapter")
         load_afd_async_ffn_extension()
         layers_by_id = model.get_mxfp_expert_layers()
-        if tuple(sorted(layers_by_id)) != tuple(layer_ids):
+        draft_layers = {}
+        if draft_model is not None:
+            layout = connector.linear_draft_layout()
+            if not self._fixed_capacity_ffn or layout is None:
+                raise ValueError("Native MXFP4 draft layers require CAM V2 DSpark")
+            first, local_count, _ = layout
+            draft_layers = draft_model.get_mxfp_expert_layers()
+            if (
+                not draft_layers
+                or tuple(sorted(layers_by_id)) != tuple(range(first))
+                or tuple(sorted(draft_layers))
+                != tuple(range(first, draft_model.get_ffn_layer_id_limit()))
+            ):
+                raise ValueError(
+                    "CAM V2 DSpark requires contiguous target and draft layers"
+                )
+            if connector.ffn_size > 1:
+                for layer, moe in layers_by_id.items():
+                    _validate_linear_shard(
+                        connector,
+                        layer,
+                        moe.experts.routed_experts.expert_map,
+                        connector.expert_per_rank,
+                    )
+                for layer, moe in draft_layers.items():
+                    _validate_linear_shard(
+                        connector,
+                        layer,
+                        moe.experts.routed_experts.expert_map,
+                        local_count,
+                    )
+            # Layered GMM requires a uniform expert dimension per weight bank.
+            self._draft_executor = AfdAsyncMXFPExecutor(
+                draft_layers, local_count, device_layered=True
+            )
+        if tuple(sorted(layers_by_id)) + tuple(sorted(draft_layers)) != layer_ids:
             raise ValueError("MXFP4 weights do not cover the negotiated MoE layer IDs")
         self._connector = connector
         self._registered_work = session.registered_work
@@ -891,6 +977,8 @@ class CamV2ComputeBackend:
             connector.expert_per_rank,
         )
         self._signature = self._afd_async_executor.signature
+        if self._draft_executor is not None:
+            self._signature += ":" + self._draft_executor.signature
         return self._signature
 
     def start(self, connector: CAMAsyncAFDConnector) -> None:
@@ -923,6 +1011,8 @@ class CamV2ComputeBackend:
             executor = self._afd_async_executor
             if isinstance(executor, AfdAsyncMXFPExecutor) and executor.device_layered:
                 executor.prepare_first_receive()
+                if self._draft_executor is not None:
+                    self._draft_executor.prepare_first_receive()
             batch = (
                 self._registered_work.poll_experts()
                 if self._registered_work is not None
@@ -948,10 +1038,21 @@ class CamV2ComputeBackend:
                     raise RuntimeError(
                         "The device-selected MXFP slice lost its layer or group list"
                     )
+                groups = state.device_group_list
+                index = state.device_layer_index
+                if (
+                    self._draft_executor is not None
+                    and batch.context.metadata.layer_idx >= len(executor.layers)
+                ):
+                    # DR writes target-width counts. Draft routes only occupy
+                    # the first local_count groups on each F rank.
+                    index = index - len(executor.layers)
+                    executor = self._draft_executor
+                    groups = groups[: executor.local_experts]
                 output = executor.run_device_selected(
                     batch.hidden_states,
-                    state.device_group_list,
-                    state.device_layer_index,
+                    groups,
+                    index,
                     batch.output,
                     dispatch_scale=state.dispatch_scale,
                 )
@@ -999,6 +1100,7 @@ class CamV2ComputeBackend:
         # they borrow stay owned (and released) by the connector itself.
         self._layered_executor = None
         self._afd_async_executor = None
+        self._draft_executor = None
         self._mega_executor = None
         self._registered_work = None
 

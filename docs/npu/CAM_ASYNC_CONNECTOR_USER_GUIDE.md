@@ -435,6 +435,38 @@ drains both source groups before stopping Persistent and releasing the two
 owners. A failed fence retains resources. KV transfer and request routing
 between PA and DA are separate deployment responsibilities.
 
+### Eager DSpark with CAM V2
+
+Use `--enforce-eager` and `dynamicQuant=0`. Add the same draft configuration
+to every DA and shared FFN process. For example, when the checkpoint includes
+the draft weights, pass the following option to each launch command.
+
+```bash
+--speculative-config "{\"method\":\"dspark\",\"model\":\"$MODEL\",\"num_speculative_tokens\":4,\"enforce_eager\":true}"
+```
+
+With MooncakeHybridConnector, configure the same DSpark draft on PA and DA
+so that both sides allocate matching KV groups. CAM alone can also serve
+a target-only PA if the KV transport supports that layout. Keep DBO off on F.
+V4.1 PA and DA can use two-way target DBO with PCP=1 and shared CPU tables under the
+[Engram requirements](../design/module/compatibility_and_patches.md#experimental-v41-engram-microbatching-on-ascend).
+The draft runs on the merged batch. Keep the DA scheduler budget within
+512 rows per Attention rank and leave room for all draft queries.
+
+V4 requires matching target and draft routing geometry. V4.1 permits a
+smaller draft with the same hidden size. Both expert counts must divide
+evenly across F ranks. For a 384-expert Top-6 target and a 128-expert Top-3
+draft on two F ranks, draft ID 64 maps to CAM ID 192. Three distinct
+zero-weight routes fill the remaining columns. Dispatch and Combine share
+these IDs. The registered layer table covers target and draft together
+and holds at most 64 layers.
+
+Native MXFP4 keeps separate target and draft weight banks. V2 Persistent
+uses the same expert stride for every layer, so budget HBM for a full
+target-width bank per draft layer. In the example, each F stores 64 draft
+experts and 128 zero-filled slots per draft layer. V1 retains compact
+draft weights.
+
 ### Illegal combinations and configuration constraints
 
 Configuration is rejected at parse or validation time with these errors:

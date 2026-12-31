@@ -132,6 +132,7 @@ class CamV2A5PDSession(CamV2A5Session):
         tp: int,
         *,
         pd_role: CamV2PDRole,
+        draft_layout: tuple[int, int, int] | None = None,
         dp_width: int | None = None,
         persistent: bool = False,
         da_window_count: int = 1,
@@ -182,6 +183,7 @@ class CamV2A5PDSession(CamV2A5Session):
             tp,
             self.pa_rows,
             role_sources=max(pa_mask.bit_count(), da_mask.bit_count()),
+            draft_layout=draft_layout,
         )
         # Keep global rank IDs for startup and teardown. Independent role
         # owners may compact the DA sources into their own communication
@@ -209,7 +211,7 @@ class CamV2A5PDSession(CamV2A5Session):
         self._bind_source_limits()
         self._owners: dict[str, CamV2Owner] = {}
         self._arenas: dict[str, dict[str, torch.Tensor]] = {}
-        self._pa_selection: tuple[int, torch.Tensor] | None = None
+        self._pa_selection: tuple[int, int, torch.Tensor] | None = None
         self._slice_path: str | None = None
         self._poll_timestamps: torch.Tensor | None = None
 
@@ -454,7 +456,11 @@ class CamV2A5PDSession(CamV2A5Session):
             or not 0 <= valid_rows <= rows <= self.capacity
         ):
             raise ValueError("Invalid CAM V2 PA activation matrix or source extent")
-        if indices.shape != (rows, self.topk) or weights.shape != indices.shape:
+        layer_idx = context.metadata.layer_idx
+        if (
+            indices.shape != (rows, self.route_width(layer_idx))
+            or weights.shape != indices.shape
+        ):
             raise ValueError("CAM V2 PA routes must match the source rows")
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
@@ -467,8 +473,9 @@ class CamV2A5PDSession(CamV2A5Session):
             # round, but its padding must not create any expert routes.
             if rows:
                 x_input = x.contiguous()
-                topk = self.dispatch_ids(indices, valid_rows)
-                weights = weights.contiguous()
+                topk, weights = self.dispatch_routes(
+                    layer_idx, indices, weights, valid_rows
+                )
             else:
                 x_input = x.new_zeros((1, self.hidden))
                 topk = indices.new_full((1, self.topk), -1)
@@ -538,7 +545,7 @@ class CamV2A5PDSession(CamV2A5Session):
         self._cam_v2_pending = None
         return output
 
-    def _select(self) -> tuple[str, int, torch.Tensor] | None:
+    def _select(self) -> tuple[str, int, int, torch.Tensor] | None:
         if self._pa_selection is not None:
             return (_PA, *self._pa_selection)
         fallback = next(iter(self._arenas.values()))
@@ -562,17 +569,25 @@ class CamV2A5PDSession(CamV2A5Session):
             *policy,
             self.da_rows,
         )
-        generation, selected, status, _, da_selected = pick.tolist()
+        generation, selected, status, slot, da_selected = pick.tolist()
         if status == 0:
             return None
-        if status != 1 or generation <= 0 or not selected or da_selected not in (0, 1):
+        if (
+            status != 1
+            or generation <= 0
+            or not selected
+            or not 0 <= slot < len(self.layers)
+            or da_selected not in (0, 1)
+        ):
             raise RuntimeError(
                 f"CAM V2 reference Scheduler returned invalid pick {pick.tolist()}"
             )
-        model_layer = pick[3:4]
+        # Reuse the scheduler's host result to choose the compact weight bank.
+        # Keep the device slot for GMM without another stream synchronization.
+        selection = (generation, self.layers[slot], pick[3:4])
         if da_selected:
-            return (_DA, generation, model_layer)
-        self._pa_selection = (generation, model_layer)
+            return (_DA, *selection)
+        self._pa_selection = selection
         return (_PA, *self._pa_selection)
 
     def receive(self, *, wait: bool) -> AFDA2FTransferPayload | None:
@@ -594,7 +609,7 @@ class CamV2A5PDSession(CamV2A5Session):
                     raise TimeoutError(
                         "CAM V2 PD timed out waiting for either Attention role"
                     )
-            path, generation, index = selection
+            path, generation, layer_id, index = selection
             a = self._arenas[path]
             rank_prefix = torch.empty(
                 2 * self.source_slots, device=self.device, dtype=torch.int32
@@ -641,7 +656,7 @@ class CamV2A5PDSession(CamV2A5Session):
             )
             self._slice_path = path
             self.current_slice = AFDTransferContext(
-                AFDTransferMetadata(-1, 0, [rows]), state
+                AFDTransferMetadata(layer_id, 0, [rows]), state
             )
         current = torch.npu.current_stream(self.device)
         if current != self.stream:

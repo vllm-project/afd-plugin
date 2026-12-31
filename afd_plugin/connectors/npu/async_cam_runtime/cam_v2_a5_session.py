@@ -113,8 +113,18 @@ class CamV2A5Session(RegisteredBufferSession):
         backend_rows: int,
         *,
         role_sources: int | None = None,
+        draft_layout: tuple[int, int, int] | None = None,
     ) -> None:
-        super().__init__(startup, topology, hidden, topk, capacity, tp, backend_rows)
+        super().__init__(
+            startup,
+            topology,
+            hidden,
+            topk,
+            capacity,
+            tp,
+            backend_rows,
+            draft_layout=draft_layout,
+        )
         self.routed_experts = topology.expert_per_rank * topology.ffn_size
         if not 0 < self.routed_experts < CAM_V2_SIMT_THREADS:
             raise ValueError("CAM V2 requires fewer than 512 routed experts")
@@ -132,7 +142,7 @@ class CamV2A5Session(RegisteredBufferSession):
         )
         self.transport_ranks = cam_v2_layout_id(self.source_slots, topology.ffn_size)
         self.transport_rank = topology.world_rank
-        self._force_eplb_ids: torch.Tensor | None = None
+        self._force_eplb_ids: dict[tuple[int, int], torch.Tensor] = {}
         if topology.world_rank >= topology.attn_size:
             self.transport_rank += self.source_slots - topology.attn_size
         self._cam_v2_pending: CamV2Source | None = None
@@ -231,31 +241,51 @@ class CamV2A5Session(RegisteredBufferSession):
 
         # Include one full period for any source offset. V2 DS and CR use
         # int64 logical expert IDs, independent of the transport rank layout.
-        extra = (self.routed_experts + self.topk - 1) // self.topk
-        self._force_eplb_ids = _build_round_robin_topk(
-            num_tokens=self.capacity + extra,
-            top_k=self.topk,
-            num_logical_experts=self.routed_experts,
-            ep_size=self.topology.ffn_size,
-            ep_rank=0,
-            dtype=torch.int64,
-            device=self.device,
-        ).flatten()
+        layouts = [(self.routed_experts, self.topk)]
+        if self.draft_layout is not None:
+            _, count, k = self.draft_layout
+            layouts.append((count * self.topology.ffn_size, k))
+        for experts, k in dict.fromkeys(layouts):
+            extra = (experts + k - 1) // k
+            self._force_eplb_ids[experts, k] = _build_round_robin_topk(
+                num_tokens=self.capacity + extra,
+                top_k=k,
+                num_logical_experts=experts,
+                ep_size=self.topology.ffn_size,
+                ep_rank=0,
+                dtype=torch.int64,
+                device=self.device,
+            ).flatten()
 
-    def dispatch_ids(self, indices: torch.Tensor, valid_rows: int) -> torch.Tensor:
+    def dispatch_routes(
+        self,
+        layer_idx: int,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        valid_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """DS and the matching CR must use identical routes, including padding."""
         rows = indices.size(0)
-        if self._force_eplb_ids is not None and valid_rows:
-            start = (valid_rows * self.topk + 1) * self.topology.world_rank
-            offset = start % self.routed_experts
-            indices = self._force_eplb_ids.narrow(0, offset, indices.numel()).view_as(
-                indices
-            )
+        experts = self.routed_experts
+        if self.draft_layout is not None and layer_idx >= self.draft_layout[0]:
+            experts = self.draft_layout[1] * self.topology.ffn_size
+        k = indices.size(1)
+        if self._force_eplb_ids and valid_rows:
+            start = (valid_rows * k + 1) * self.topology.world_rank
+            table = self._force_eplb_ids[experts, k]
+            indices = table.narrow(0, start % experts, indices.numel()).view_as(indices)
+        if experts != self.routed_experts or k != self.topk:
+            return self._pack_routes(layer_idx, indices, weights, valid_rows, rows)
         if valid_rows == rows:
-            return indices.contiguous()
+            return indices.contiguous(), weights.contiguous()
         routes = indices.clone(memory_format=torch.contiguous_format)
         routes[valid_rows:] = -1
-        return routes
+        return routes, weights.contiguous()
+
+    def route_width(self, layer_idx: int) -> int:
+        if self.draft_layout is not None and layer_idx >= self.draft_layout[0]:
+            return self.draft_layout[2]
+        return self.topk
 
     def dispatch_operands(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.dispatch_fp8:
@@ -295,7 +325,11 @@ class CamV2A5Session(RegisteredBufferSession):
             raise ValueError("CAM V2 Flash expects a BF16 activation matrix")
         if not 0 <= valid_rows <= rows <= self.capacity:
             raise ValueError("CAM V2 Flash batch exceeds its admitted source window")
-        if indices.shape != (rows, self.topk) or weights.shape != indices.shape:
+        layer_idx = context.metadata.layer_idx
+        if (
+            indices.shape != (rows, self.route_width(layer_idx))
+            or weights.shape != indices.shape
+        ):
             raise ValueError("CAM V2 Flash routes must match the source rows")
         current = torch.npu.current_stream(self.device)
         if current != self.stream:
@@ -309,8 +343,9 @@ class CamV2A5Session(RegisteredBufferSession):
                     indices = indices[:valid_rows]
                     weights = weights[:valid_rows]
                 x_input = x.contiguous()
-                topk = self.dispatch_ids(indices, valid_rows)
-                topk_weights = weights.contiguous()
+                topk, topk_weights = self.dispatch_routes(
+                    layer_idx, indices, weights, valid_rows
+                )
             else:
                 x_input = x.new_zeros((1, self.hidden))
                 topk = indices.new_full((1, self.topk), -1)

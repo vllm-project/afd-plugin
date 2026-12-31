@@ -476,6 +476,38 @@ class RegisteredBufferSession(CAMSession):
         # Called only before any launch or after verified Persistent stop.
         self.service_leased = False
 
+    def _pack_routes(
+        self,
+        layer_idx: int,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        valid_rows: int,
+        capacity: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pad in model ID space, then map each linear shard to the CAM stride."""
+        idx = torch.full(
+            (capacity, self.topk), -1, dtype=torch.int64, device=self.device
+        )
+        weight = torch.zeros_like(idx, dtype=torch.float32)
+        route_width = indices.size(1)
+        live = idx[:valid_rows]
+        live[:, :route_width].copy_(indices[:valid_rows])
+        weight[:valid_rows, :route_width].copy_(weights[:valid_rows])
+        if valid_rows and route_width < self.topk:
+            live[:, route_width:].copy_(
+                _unused_route_ids(indices[:valid_rows], self.topk)
+            )
+        if valid_rows and self.draft_layout is not None:
+            first_draft, local_count, _ = self.draft_layout
+            if layer_idx >= first_draft:
+                stride = self.topology.expert_per_rank
+                rank = torch.div(live, local_count, rounding_mode="floor")
+                wire = live + rank * (stride - local_count)
+                # Reject out-of-directory IDs via the existing CAM range check.
+                ranks = self.topology.ffn_size
+                live.copy_(torch.where(rank < ranks, wire, ranks * stride))
+        return idx, weight
+
     def dispatch(
         self,
         context: AFDTransferContext,
@@ -521,10 +553,6 @@ class RegisteredBufferSession(CAMSession):
         ).to(self.device, non_blocking=True)
         current = torch.npu.current_stream(self.device)
         self._wait_for_return(current)
-        idx = torch.full(
-            (self.capacity, self.topk), -1, dtype=torch.int64, device=self.device
-        )
-        weight = torch.zeros_like(idx, dtype=torch.float32)
         if (
             indices.ndim != 2
             or indices.shape != weights.shape
@@ -532,26 +560,9 @@ class RegisteredBufferSession(CAMSession):
             or not 0 < indices.size(1) <= self.topk
         ):
             raise ValueError("AFD_ASYNC routing does not fit registered geometry")
-        route_width = indices.size(1)
-        idx[:valid_rows, :route_width].copy_(indices[:valid_rows])
-        weight[:valid_rows, :route_width].copy_(weights[:valid_rows])
-        if valid_rows and route_width < self.topk:
-            idx[:valid_rows, route_width:].copy_(
-                _unused_route_ids(indices[:valid_rows], self.topk)
-            )
-        if valid_rows and self.draft_layout is not None:
-            first_draft, local_count, _ = self.draft_layout
-            if context.metadata.layer_idx >= first_draft:
-                # Pad in model ID space first. Keep a single wire ID tensor for
-                # DispatchSend and CombineRecv, including the zero-weight slots.
-                live = idx[:valid_rows]
-                stride = self.topology.expert_per_rank
-                # Each preceding FFN rank leaves stride - local_count unused IDs.
-                rank = torch.div(live, local_count, rounding_mode="floor")
-                wire = live + rank * (stride - local_count)
-                # Reject out-of-directory IDs via the existing CAM range check.
-                ranks = self.topology.ffn_size
-                live.copy_(torch.where(rank < ranks, wire, ranks * stride))
+        idx, weight = self._pack_routes(
+            context.metadata.layer_idx, indices, weights, valid_rows, self.capacity
+        )
         mask = torch.arange(self.capacity, device=self.device) < valid_rows
         output = torch.zeros(
             (self.capacity, self.hidden), dtype=torch.bfloat16, device=self.device

@@ -259,7 +259,7 @@ def prepared_stages(monkeypatch):
         SimpleNamespace(is_dummy=False, num_tokens_after_padding=8),
         (),
         None,
-        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE),
+        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE, uniform_token_count=None),
     )
     return batch.forward_contexts, runner.sampling_restore, actions
 
@@ -383,7 +383,7 @@ def _prepare_shared_runner(
         batch,
         (),
         torch.zeros((1, padded), dtype=torch.int64),
-        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE),
+        SimpleNamespace(cg_mode=state.CUDAGraphMode.NONE, uniform_token_count=None),
     )
     return runner, prepared.forward_contexts, replays
 

@@ -277,6 +277,14 @@ class AFDDSparkDeepseekV4ForCausalLM(native.DSparkDeepseekV4ForCausalLM):
         """Configured global domain, unchanged when local layers are partitioned."""
         return self.model.mtp_start_layer_idx + self.model.num_dspark_layers
 
+    def get_mxfp_expert_layers(self) -> dict[int, native.DeepseekV4MoE]:
+        return {
+            layer.layer_idx: layer.mlp
+            for layer in self.model.layers.values()
+            if isinstance(layer, AFDDeepseekV4DecoderLayer)
+            and isinstance(layer.mlp, native.DeepseekV4MoE)
+        }
+
     def get_expert_weight_bundles(self) -> dict[int, ExpertWeightBundle]:
         """Export DSpark MTP routed experts as backend-agnostic bundles.
 

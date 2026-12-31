@@ -35,18 +35,22 @@ def cam_v2_attention(monkeypatch, request):
     runtime = load_host_module(
         monkeypatch, "afd_plugin.connectors.npu.async_cam_runtime.cam_v2_a5_pd_session"
     )
-    role, windows, quantum, capacity = getattr(request, "param", ("pa", 1, 32768, 512))
+    role, windows, quantum, capacity, *draft_ranks = getattr(
+        request, "param", ("pa", 1, 32768, 512)
+    )
+    ranks = draft_ranks[0] if draft_ranks else 2
+    hidden, experts = (5120, 384) if draft_ranks else (4096, 256)
     topology = SimpleNamespace(
         world_rank=int(role == "da"),
-        world_size=4,
+        world_size=2 + ranks,
         attn_size=2,
-        ffn_size=2,
-        expert_per_rank=128,
+        ffn_size=ranks,
+        expert_per_rank=experts // ranks,
     )
     session = runtime.CamV2A5PDSession(
         None,
         topology,
-        4096,
+        hidden,
         6,
         capacity,
         1,
@@ -54,6 +58,7 @@ def cam_v2_attention(monkeypatch, request):
         da_window_count=windows,
         pa_comm_round_tokens=quantum,
         dispatch_dtype="bf16",
+        draft_layout=(3, 128 // ranks, 3) if draft_ranks else None,
     )
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(
@@ -65,12 +70,12 @@ def cam_v2_attention(monkeypatch, request):
         raising=False,
     )
     context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=1))
-    x = torch.ones((1, 4096), dtype=torch.bfloat16)
+    x = torch.ones((1, hidden), dtype=torch.bfloat16)
     routes = torch.zeros((1, 6), dtype=torch.int64)
     weights = torch.ones((1, 6))
     session.stream = stream
     session.device = x.device
-    session.layer_slot = {1: 0}
+    session.layer_slot = {1: 0, 3: 1}
     session.sf = torch.empty((1, 1), dtype=torch.int16)
     session.arena = {
         key: torch.empty(1)
@@ -98,6 +103,45 @@ def cam_v2_attention(monkeypatch, request):
             for _ in range(windows)
         )
     return session, context, x, routes, weights
+
+
+@pytest.mark.parametrize(
+    "cam_v2_attention",
+    [(role, 1, 32768, 512, ranks) for role, ranks in (("pa", 2), ("da", 2), ("da", 1))],
+    indirect=True,
+)
+def test_v41_draft_round_trip_uses_target_stride_and_zero_weight_padding(
+    cam_v2_attention,
+):
+    torch = pytest.importorskip("torch")
+    session, context, x, _, _ = cam_v2_attention
+    context.metadata.layer_idx = 3
+    ids = torch.tensor([[0, 64, 127], [1, 2, 3]])
+    weights = torch.tensor([[0.2, 0.3, 0.5], [0.1, 0.1, 0.8]])
+    sent, returned = [], []
+    session.comm_ops = SimpleNamespace(
+        afd_async_dispatch_send_arch35_v2=lambda x, sf, ids, w, *args: sent.append(
+            (ids.clone(), w.clone())
+        ),
+        afd_async_combine_recv_arch35_v2=lambda ids, *args: (
+            x.expand(2, -1),
+            returned.append(ids.clone()),
+        ),
+    )
+    with session.attention_step():
+        session.dispatch(context, x.expand(2, -1), ids, weights, 1)
+        session.combine(0, context)
+    wire, scales = sent[0]
+    offset = 128 if session.topology.ffn_size == 2 else 0
+    assert wire[0].tolist() == [0, 64 + offset, 127 + offset, 1, 2, 3]
+    assert scales[0, :3].equal(weights[0])
+    assert not scales[:, 3:].count_nonzero()
+    if session.pd_role == "pa":
+        assert wire[1].tolist() == [-1] * 6
+    else:
+        assert len(wire) == 1
+    assert returned[0].equal(wire)
+    assert ids.tolist() == [[0, 64, 127], [1, 2, 3]]
 
 
 @pytest.mark.parametrize("force", [True, False])

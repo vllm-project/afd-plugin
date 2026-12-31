@@ -356,7 +356,10 @@ def uses_v41_dspark_layout(
         in ("deepseek_v41", "deepseek_v41_text")
         and spec.method == "dspark"
         and afd_config.connector == AFD_ASYNC_CONNECTOR
-        and afd_config.ffn_compute_backend == "mega_ffn"
+        and (
+            afd_config.ffn_compute_backend == "mega_ffn"
+            or cam_version(afd_config.connector_extra_config) == "v2"
+        )
         and dynamic_quant == 0
         and vllm_config.model_config.enforce_eager
         and spec.enforce_eager

@@ -25,6 +25,28 @@ if TYPE_CHECKING:
 FLASHINFER_ALL2ALLV_BACKEND = "flashinfer_all2allv"
 
 
+def uses_shared_dspark_dbo(config: VllmConfig) -> bool:
+    """Select stage-local target metadata and a single shared Engram lookup."""
+    spec = config.speculative_config
+    if spec is None or spec.method != "dspark" or not uses_shared_engram(config):
+        return False
+    afd = parse_afd_config(config, validate=False)
+    extra = afd.connector_extra_config
+    parallel = config.parallel_config
+    return (
+        afd.is_attention_server
+        and afd.ffn_compute_backend == "mega_ffn"
+        and afd.mega_ffn_execution_mode == "persistent"
+        and cam_version(extra, role="attention") == "v2"
+        and extra.get("cam_v2_pd_role") in ("pa", "da")
+        and parallel.enable_dbo
+        and parallel.data_parallel_size > 1
+        and parallel.prefill_context_parallel_size == 1
+        and spec.enforce_eager
+        and not config.cache_config.swa_bounded_replay
+    )
+
+
 def uses_v41_local_replay(config: VllmConfig) -> bool:
     """V2 shared tables need no per-step DP gather, even with DBO disabled."""
     if not is_v41_attention(config):
@@ -33,7 +55,7 @@ def uses_v41_local_replay(config: VllmConfig) -> bool:
     return (
         afd.async_dp
         and afd.compute_gate_on_attention
-        and config.speculative_config is None
+        and (config.speculative_config is None or uses_shared_dspark_dbo(config))
         and config.parallel_config.tensor_parallel_size == 1
         and cam_version(afd.connector_extra_config, role="attention") == "v2"
         and cam_dynamic_quant(afd.connector_extra_config) == 0
@@ -96,10 +118,7 @@ def configure_async_cam_dbo(vllm_config: VllmConfig) -> None:
             )
         return
 
-    if (
-        not parallel.enable_dbo
-        and getattr(parallel, "ubatch_size", 0) > 1
-    ):
+    if not parallel.enable_dbo and getattr(parallel, "ubatch_size", 0) > 1:
         # Explicit --ubatch-size 2 --no-enable-dbo selects serial microbatch.
         return
 
@@ -156,6 +175,7 @@ __all__ = [
     "npu_afd_num_ubatches",
     "uses_async_cam_dbo",
     "uses_serial_microbatch",
+    "uses_shared_dspark_dbo",
     "uses_v41_local_replay",
     "v41_single_batch_config",
 ]

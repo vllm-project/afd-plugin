@@ -701,6 +701,61 @@ def test_v2_dbo_uses_group_local_placement(config, role, dp, expected):
 
 
 @pytest.mark.parametrize(
+    "role,shared,bounded,accepted",
+    [
+        ("da", True, False, True),
+        ("pa", True, False, True),
+        ("pa", False, False, False),
+        ("pa", True, True, False),
+        ("da", False, False, False),
+        ("da", True, True, False),
+    ],
+)
+def test_v2_dspark_dbo_with_offloaded_engram(dspark, role, shared, bounded, accepted):
+    dspark.parallel_config.data_parallel_size = 4
+    dspark.parallel_config.ubatch_size = 2
+    dspark.engram_config.cpu_offload = True
+    dspark.engram_config.dp_shared_memory = shared
+    dspark.cache_config.swa_bounded_replay = bounded
+    afd = dspark.additional_config["afd"]
+    afd.update(num_attention_ranks=8, num_ffn_ranks=8)
+    afd["connector_extra_config"].update(
+        cam_version="v2",
+        cam_v2_pd_role=role,
+        attention_topology="mixed",
+        num_pa_dps=4,
+        attn_ranks_per_dp=1,
+        dispatch_dtype="bf16",
+    )
+    assert (v41_dbo.v41_ubatch_error(dspark) is None) is accepted
+    assert uses_v41_local_replay(dspark) is accepted
+    if accepted:
+        validate_npu_model_runner_v2_config(
+            dspark, expected_role="attention", device_type="npu"
+        )
+        dspark.speculative_config.enforce_eager = False
+        assert not uses_v41_local_replay(dspark)
+        assert v41_dbo.v41_ubatch_error(dspark) is not None
+
+
+@pytest.mark.parametrize("role", ["da", "pa"])
+def test_v2_dspark_dbo_uses_da_local_placement(dspark, role):
+    dspark.parallel_config.data_parallel_size = 2
+    afd = dspark.additional_config["afd"]
+    afd.update(num_attention_ranks=4, num_ffn_ranks=2)
+    afd["connector_extra_config"].update(
+        cam_v2_pd_role=role, attention_topology="mixed", dispatch_dtype="bf16"
+    )
+    if role == "pa":
+        assert "unsupported speculative layout" in v41_dbo.v41_ubatch_error(dspark)
+        return
+    assert v41_dbo.v41_ubatch_error(dspark) is None
+    validate_npu_model_runner_v2_config(
+        dspark, expected_role="attention", device_type="npu"
+    )
+
+
+@pytest.mark.parametrize(
     "role,shared,expected",
     [("da", False, False), ("da", True, True), ("pa", False, False)],
 )
