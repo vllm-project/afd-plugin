@@ -19,6 +19,9 @@ import torch.distributed as dist
 from vllm_ascend.models.deepseek_v41 import model as _v41_model  # noqa: F401
 from vllm_ascend.models.deepseek_v41.engram import embedding, npu
 
+from afd_plugin.compat.patches.npu.engram_shared import (
+    AFDCrossServiceSharedUvaBuffer,
+)
 from afd_plugin.compat.patches.npu.v41_dbo import is_v41_attention
 
 _REGISTRATION_LOCK = threading.RLock()
@@ -27,17 +30,30 @@ _HOST_ALIGNMENT = 64 * 1024
 
 @contextmanager
 def use_chunked_registration(config):
-    """Patch only the two aliases used by embedding._allocate_weights.
+    """Install AFD's scoped Engram host-buffer replacements for model init.
 
     Registration is independent of DBO. Leave HBM, VMM, remote tables and
-    unconfigured models on their native paths. Use the existing opt-in cap.
+    unconfigured models on their native paths. The legacy opt-in registration
+    cap takes precedence; otherwise AFD V4.1 attention tables are shared across
+    independent PA/DA service processes through /dev/shm + flock.
     """
-    if (
-        not is_v41_attention(config)
-        or config.engram_config is None
-        or not config.engram_config.cpu_offload
-        or not int(os.getenv("P2_ENGRAM_REGISTER_MIB", "0"))
-    ):
+    enabled = (
+        is_v41_attention(config)
+        and config.engram_config is not None
+        and config.engram_config.cpu_offload
+    )
+    chunk_mib = int(os.getenv("P2_ENGRAM_REGISTER_MIB", "0") or "0")
+    chunked = enabled and chunk_mib > 0
+    # Sharing is deliberately opt-in until checkpoint identity and lifecycle
+    # invariants have been configured by the deployment.
+    cross_service = (
+        enabled
+        and not chunked
+        and os.getenv("AFD_ENGRAM_SHARED_ACROSS_SERVICES", "0") == "1"
+        and bool(os.getenv("VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE"))
+        and bool(os.getenv("VLLM_ASCEND_SHARED_ENGRAM_CHECKPOINT_ID"))
+    )
+    if not chunked and not cross_service:
         yield
         return
     # A worker builds models synchronously. Protect nested construction and
@@ -52,12 +68,37 @@ def use_chunked_registration(config):
 
             return create
 
-        with patch.multiple(
-            embedding,
-            HostUvaBuffer=local_factory(AFDHostUvaBuffer, npu.HostUvaBuffer),
-            SharedUvaBuffer=local_factory(AFDSharedUvaBuffer, npu.SharedUvaBuffer),
-        ):
-            yield
+        replacements = {}
+        if cross_service:
+            replacements["SharedUvaBuffer"] = local_factory(
+                AFDCrossServiceSharedUvaBuffer, npu.SharedUvaBuffer
+            )
+        else:
+            replacements["HostUvaBuffer"] = local_factory(
+                AFDHostUvaBuffer, npu.HostUvaBuffer
+            )
+            replacements["SharedUvaBuffer"] = local_factory(
+                AFDSharedUvaBuffer, npu.SharedUvaBuffer
+            )
+        with patch.multiple(embedding, **replacements):
+            if cross_service:
+                # Registering the shared pages is the cross-service path; the
+                # process-private VMM mapping cannot be shared with a peer.
+                # Keep the override tied to the construction thread. Any
+                # nested or unrelated construction keeps the native result.
+                native_local_vmm_available = embedding.local_vmm_available
+
+                def scoped_local_vmm_available(group):
+                    if threading.get_ident() == owner:
+                        return False
+                    return native_local_vmm_available(group)
+
+                with patch.object(
+                    embedding, "local_vmm_available", scoped_local_vmm_available
+                ):
+                    yield
+            else:
+                yield
 
 
 def _register(owner, base, rows: int, *, shared: bool) -> list[int]:
