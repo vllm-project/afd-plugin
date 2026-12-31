@@ -417,3 +417,82 @@ def test_da_contiguous_batch_and_padding(cam_v2_attention, rows, valid):
     assert result.shape == x.shape
     assert torch.equal(result[:valid], x[:valid])
     assert not torch.count_nonzero(result[valid:])
+
+
+@pytest.fixture
+def single_da_context(monkeypatch, request):
+    enabled, single = request.param
+    monkeypatch.setenv("AFD_V41_SINGLE_EARLY_CR", str(int(enabled)))
+    return {"afd_single_da": single, "afd_v41_decode_stage": object()}
+
+
+def _install_single_da_context(monkeypatch, extra):
+    fc = sys.modules["vllm.forward_context"]
+    monkeypatch.setattr(fc, "is_forward_context_available", lambda: True, raising=False)
+    monkeypatch.setattr(
+        fc,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs=extra),
+        raising=False,
+    )
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
+@pytest.mark.parametrize(
+    "single_da_context,stage,valid,early",
+    [
+        ((True, True), 0, 1, True),
+        ((False, True), 0, 1, False),
+        ((True, False), 0, 1, False),
+        ((True, True), 1, 1, False),
+        ((True, True), 0, 0, False),
+    ],
+    indirect=["single_da_context"],
+)
+def test_single_da_return_order(
+    single_da_context, cam_v2_attention, stream_trace, monkeypatch, stage, valid, early
+):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    context.metadata.stage_idx = stage
+    events, _ = stream_trace
+    _install_single_da_context(monkeypatch, single_da_context)
+
+    def receive(*args):
+        events.append(("CR", torch.npu.current_stream(x.device).name))
+        return x.clone(), None
+
+    session.comm_ops.afd_async_combine_recv_arch35_v2 = receive
+    with session.attention_step():
+        session.dispatch(context, x, routes, weights, valid)
+        assert session.has_pending_attention
+        assert (("CR", "cam") in events) is early
+        assert ("wait", "consumer", "cam") not in events
+        events.append(("shared",))
+        output = session.combine(stage, context)
+    assert not session.has_pending_attention
+    assert events.count(("CR", "cam")) == 1
+    assert events[-2:] == [
+        ("wait", "consumer", "cam"),
+        ("record", output.data_ptr(), "consumer"),
+    ]
+    assert torch.equal(output, x if valid else torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
+@pytest.mark.parametrize("single_da_context", [(True, True)], indirect=True)
+def test_early_receive_failure_is_terminal(
+    single_da_context, cam_v2_attention, stream_trace, monkeypatch
+):
+    session, context, x, routes, weights = cam_v2_attention
+    _install_single_da_context(monkeypatch, single_da_context)
+
+    def fail(*args):
+        raise RuntimeError("receive failed")
+
+    session.comm_ops.afd_async_combine_recv_arch35_v2 = fail
+    with pytest.raises(RuntimeError, match="receive failed"), session.attention_step():
+        session.dispatch(context, x, routes, weights, 1)
+    assert session.has_pending_attention
+    with pytest.raises(RuntimeError, match="forward failed"), session.attention_step():
+        pass

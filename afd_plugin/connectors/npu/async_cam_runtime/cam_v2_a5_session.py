@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -66,6 +67,8 @@ class CamV2Source:
     # Keep both operands alive across asynchronous sends and window retirement.
     wire: tuple[torch.Tensor, torch.Tensor] | None = None
     consumer_stream: torch.npu.Stream | None = None
+    # CR can be enqueued early, but this window remains owned until combine.
+    posted_output: torch.Tensor | None = None
 
     def restore_output(self, values: torch.Tensor) -> torch.Tensor:
         """Keep the native CR tensor on full batches and clear padding otherwise."""
@@ -142,6 +145,8 @@ class CamV2A5Session(RegisteredBufferSession):
         self._attention_failed = False
         self.dispatch_fp8 = True
         self._da_pending: dict[int, CamV2Source] = {}
+        self._early_cr = os.getenv("AFD_V41_SINGLE_EARLY_CR") == "1"
+        self._reported_early_cr = False
         self.da_window_count = 1
         self._da_arenas: tuple[dict[str, torch.Tensor], ...] = ()
         self.arena: dict[str, torch.Tensor] = {}
@@ -350,25 +355,62 @@ class CamV2A5Session(RegisteredBufferSession):
             )
             self._da_pending[stage] = pending
             self.sequence = generation
+            if (
+                self._early_cr
+                and stage == 0
+                and current != self.stream
+                and valid_rows == rows > 0
+                and getattr(self, "pd_role", None) == "da"
+                and len(self._da_pending) == 1
+                and self._is_single_target()
+            ):
+                # The sole live stage has no peer DS to enqueue before this CR.
+                # Keep the consumer fence after shared-MLP submission.
+                pending.posted_output = self._post_receive(pending)
+                if not self._reported_early_cr:
+                    cam_logger.info("V4.1 single DA early CR active rows=%d", rows)
+                    self._reported_early_cr = True
+
+    @staticmethod
+    def _is_single_target() -> bool:
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if not is_forward_context_available():
+            return False
+        extra = get_forward_context().additional_kwargs
+        return bool(
+            extra
+            and extra.get("afd_single_da")
+            and extra.get("afd_v41_decode_stage") is not None
+        )
+
+    def _post_receive(self, pending: CamV2Source) -> torch.Tensor:
+        """Enqueue exactly one return on the active CAM stream."""
+        t = self.topology
+        arena = self._da_arenas[pending.window]
+        values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
+            pending.indices,
+            arena["buffer"],
+            arena["device_context"],
+            arena["return_control"],
+            None,
+            self.transport_ranks,
+            self.transport_rank,
+            pending.logical_rows,
+            (1 << t.ffn_size) - 1,
+            pending.generation,
+        )
+        return pending.restore_output(values)
 
     def combine(self, stage: int, context: AFDTransferContext | None) -> torch.Tensor:
         pending = self._source_for_combine(stage, context)
-        t = self.topology
-        arena = self._da_arenas[pending.window]
-        with torch.npu.stream(self.stream):
-            values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
-                pending.indices,
-                arena["buffer"],
-                arena["device_context"],
-                arena["return_control"],
-                None,
-                self.transport_ranks,
-                self.transport_rank,
-                pending.logical_rows,
-                (1 << t.ffn_size) - 1,
-                pending.generation,
-            )
-            output = pending.restore_output(values)
+        output = pending.posted_output
+        if output is None:
+            with torch.npu.stream(self.stream):
+                output = self._post_receive(pending)
         # Same-window successors use the same stream, after CR has retired
         # the device generation. DS scratch and CR inputs were allocated or
         # recorded on that stream and can drop their Python references here.

@@ -283,6 +283,13 @@ and prefill stay on the original runner. Set `AFD_V41_DBO_GRAPH_TRACE=1`
 to log cumulative metadata cache hits and prefix layer replays every
 128 eligible stage calls. Initial captures are excluded from hit counts.
 
+For a separate experiment, set `AFD_V41_SINGLE_EARLY_CR=1` together with
+single submission. Only an unpadded stage-zero DA target with one live
+window and a separate CAM stream can enqueue CombineRecv immediately after
+DispatchSend. The caller still consumes the result after shared expert
+work, at the original stream fence. A failed receive poisons the step.
+Leave this option disabled until output parity and overlap are verified.
+
 With `AFD_V41_PD_REUSE_MIX=1`, a stage can use the preceding layer's
 captured HC mix output as its next read-only input. The handoff is valid
 for one adjacent layer in the same step. If the source tensor or storage
