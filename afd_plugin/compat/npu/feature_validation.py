@@ -13,7 +13,11 @@ from afd_plugin.config import (
     AFDConfig,
     parse_afd_config,
 )
-from afd_plugin.validation import cam_receive_capacity
+from afd_plugin.validation import (
+    CAM_MAX_SOURCE_ROWS,
+    cam_receive_capacity,
+    is_v2_lite_bf16,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -35,7 +39,11 @@ def fail_if_unsupported_npu_afd_features(
             "DeepSeek-V4.1 supports synchronous CAMP2pAFDConnector with FFN-side "
             "routing or CAMAsyncMegaAFDConnector with Attention-side routing",
         )
-    if afd_config.connector == AFD_ASYNC_CONNECTOR and not is_dsv4:
+    if (
+        afd_config.connector == AFD_ASYNC_CONNECTOR
+        and not is_dsv4
+        and not is_v2_lite_bf16(vllm_config)
+    ):
         raise RuntimeError(
             "Async CAM requires DeepSeek V4 with layered W4A8/W8A8 FFN experts"
         )
@@ -250,6 +258,14 @@ def _fail_if_unsupported_npu_afd_async_features(
                     "only DSV4 DSpark is supported",
                 )
 
+    if is_v2_lite_bf16(vllm_config):
+        if extra_info.attn_ranks_per_dp != 1:
+            raise RuntimeError("V2-Lite BF16 requires attn_ranks_per_dp=1")
+        if vllm_config.scheduler_config.max_num_batched_tokens > CAM_MAX_SOURCE_ROWS:
+            raise RuntimeError("BF16 per-source row count exceeds uint16")
+        ranks = afd_config.num_ffn_ranks
+        if ranks < 1 or 64 % ranks or 26 * (64 // ranks) > 1024:
+            raise RuntimeError("BF16 needs even expert partition and <=1024 groups")
     receive_capacity = cam_receive_capacity()
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     if speculative_config is not None and speculative_config.method == "dspark":
@@ -289,7 +305,17 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "AFD NPU ModelRunnerV2 Async CAM does not support finegrained TP",
             )
-    if extra_info.dynamic_quant != 1:
+    if is_v2_lite_bf16(vllm_config):
+        if (
+            extra_info.dynamic_quant != 0
+            or extra_info.ffn_mega_moe
+            or parallel_config.tensor_parallel_size != 1
+            or speculative_config is not None
+        ):
+            raise RuntimeError(
+                "V2-Lite BF16 requires layered CAM, TP1, dynamicQuant=0 and no draft"
+            )
+    elif extra_info.dynamic_quant != 1:
         raise RuntimeError(
             "DSV4 Flash-INT8 CAMAsyncAFDConnector requires dynamicQuant=1",
         )

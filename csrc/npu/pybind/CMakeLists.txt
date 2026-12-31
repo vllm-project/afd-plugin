@@ -75,7 +75,8 @@ if(AFD_SOC_VERSION STREQUAL "")
   set(AFD_SOC_VERSION "910c")
 endif()
 if(AFD_SOC_VERSION STREQUAL "910b" OR AFD_SOC_VERSION MATCHES "^ascend910b" OR AFD_SOC_VERSION MATCHES "^Ascend910B")
-  # A2 builds only the synchronous CAM bindings.
+  target_sources(afd_plugin_ascend_C PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/afd_async_bindings.cpp")
 elseif(AFD_SOC_VERSION STREQUAL "910c" OR AFD_SOC_VERSION MATCHES "^ascend910_93")
   target_sources(afd_plugin_ascend_C PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/afd_async_bindings.cpp"

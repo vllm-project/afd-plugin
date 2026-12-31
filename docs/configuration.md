@@ -84,7 +84,10 @@ Each guide owns its extra fields, topology rules and launch examples:
   `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
   (omit the legacy connector-local `compute_gate_on_attention` key).
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
-  requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
+  requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1` for V4.
+  Experimental 910B3 V2-Lite BF16 uses `dynamicQuant=0` and TP1 on both roles.
+  Set the same `HCCL_BUFFSIZE` on both roles and match any `hccl_buffer_size`
+  override to it. BF16 Push checks both window layouts before HCCL startup.
 - [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.

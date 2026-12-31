@@ -12,6 +12,7 @@
 #define OPT_RANK_OFFSET 512
 
 #include "kernel_operator.h"
+#include "afd_a2_hccl.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "afd_async_combine_send_tiling.h"
 #include "afd_async_comm_args.h"
@@ -52,12 +53,16 @@ private:
 
     __aicore__ inline GM_ADDR GetPeerAddrByRankId(const int32_t rankId)
     {
+#ifdef AFD_ARCH_A2
+        return AfdA2::WindowIn(rankId);
+#else
         // Match the HCCL windowsIn path in the AFD-bundled CAM package.
         if (rankId == moeRankId_) {
             return (GM_ADDR)epWinContext_->localWindowsIn;
         }
         return (GM_ADDR)((HcclRankRelationResV2 *)
             epWinContext_->remoteRes[rankId].nextDevicePtr)->windowsIn;
+#endif
     }
 
     __aicore__ inline void CombineSend();

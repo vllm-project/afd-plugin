@@ -280,6 +280,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.tp_size = extra_info.attn_ranks_per_dp
+        if self.dynamic_quant == 0 and (
+            self.tp_size != 1 or self.max_num_batched_tokens > CAM_MAX_SOURCE_ROWS
+        ):
+            raise ValueError("BF16 Push requires TP1 and uint16 source rows")
         self.cam_pg: ProcessGroup | None = None
         self.topology = build_async_topology(
             afd_config,
@@ -325,6 +329,51 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """Return whether the CAM HCCL group and operator buffers are ready."""
         return self._initialized
 
+    def _bf16_push_window_mb(self) -> int:
+        """Match the Push host tilers and reserve their final 32-byte slot."""
+        # GetMaxWindowSize in utils/op_host/ops_log.h reads the environment,
+        # whereas HCCL uses the process group override when one is supplied.
+        raw = os.getenv("HCCL_BUFFSIZE", "408")
+        if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 32768:
+            raise ValueError("BF16 Push requires HCCL_BUFFSIZE in [1, 32768] MiB")
+        size_mb = int(raw)
+        if self.hccl_buffer_size_mb not in (None, size_mb):
+            raise ValueError(
+                "BF16 Push hccl_buffer_size must match HCCL_BUFFSIZE "
+                f"({self.hccl_buffer_size_mb} vs {size_mb} MiB)"
+            )
+
+        def align(size: int) -> int:
+            return (size + 31) // 32 * 32
+
+        # TP1. Attention stores one return per route, while each FFN stores
+        # one dispatch payload and its routing metadata per Attention rank.
+        rows = self.max_num_batched_tokens
+        payload = 2 * self.hidden_size * rows
+        max_aiv_count = 48
+        attention = (
+            align(4 * (self.ffn_size + self.num_routed_experts) * max_aiv_count)
+            + align(4 * self.ffn_size)
+            + align(payload * self.topk)
+            + 32
+        )
+        ffn = (
+            self.attn_size
+            * (
+                align(8 * 5)
+                + 2 * align(4 * self.expert_per_rank)
+                + align(payload)
+                + align(2 * rows * self.topk)
+            )
+            + 32
+        )
+        if max(attention, ffn) > size_mb << 20:
+            raise ValueError(
+                f"BF16 Push HCCL_BUFFSIZE={size_mb} MiB is too small. "
+                f"Attention requires {attention} bytes and FFN requires {ffn} bytes"
+            )
+        return size_mb
+
     def init_afd_connector(self) -> None:
         """Collectively initialize the CAM HCCL world and operator buffers.
 
@@ -334,6 +383,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         """
         if self._initialized:
             return
+
+        if self.dynamic_quant == 0:
+            self.hccl_buffer_size_mb = self._bf16_push_window_mb()
 
         self.cam_pg = init_afd_process_group(
             backend="hccl",
@@ -372,6 +424,8 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 self.max_num_batched_tokens,
             )
         )
+        if self.dynamic_quant == 0:
+            signature = f"bf16_v1:{self.hccl_buffer_size_mb}:" + signature
         signature = self._session.signature_prefix + signature
         self.graph_startup.initialize(store, signature)
         if self.graph_startup.mode == "full":

@@ -217,7 +217,7 @@ Enable native DBO through Attention CLI flags, not connector extra config.
 
 | Field | Type | Default | Meaning and constraint |
 | --- | --- | --- | --- |
-| `dynamicQuant` | `int` | `0` | Set to `1`: FFN receives dynamically quantized routed activations and scale tensors. The default `0` is not supported by the layered FFN path. |
+| `dynamicQuant` | `int` | `0` | Use `1` for quantized V4 and `0` for experimental 910B3 V2-Lite BF16 Push. BF16 requires `attn_ranks_per_dp=1` on both roles, at most 65,535 rows per source, and an even partition of 64 experts across at least two FFN ranks (at most 1,024 physical groups). |
 | `ffn_mega_moe` | `bool` | `false` | Selects Mega FFN with Pull transport; requires `dynamicQuant=1` and the same setting on all A/F ranks. See the [Pull execution session](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session). |
 | `attn_ranks_per_dp` | `int` | `1` | Positive Attention TP rank count per DP replica. It is the CAM Attention grouping width and is independent of the FFN process's local TP size. |
 | `hccl_buffer_size` | `int` | unset | Positive CAM HCCL buffer size in MB. The override applies only to the `afd_async_cam` communication domain. When unset, HCCL uses `HCCL_BUFFSIZE`, then its built-in default. Configure the same value on every Attention and FFN rank in the domain. |
@@ -389,3 +389,23 @@ FFN.
 For performance runs, disable `AFD_CAM_OP_IO_LOG` and
 `AFD_FORCE_BALANCED_TOPK_IDS`, retain the actual-path startup log, and measure
 the existing group synchronization separately.
+
+## Local Ascend 910B3 BF16 model port
+
+The local 910B3 target uses the four Push operators with the A2 HCCL combined
+window layout and the AICPU control-task lifecycle. Build with
+`SOC_VERSION=ascend910b`. The DeepSeek-V2-Lite adapter requires BF16, TP1,
+static EP, `dynamicQuant=0`, no draft, and `ffn_mega_moe=false`. It keeps
+layer 0, routing, and shared experts on Attention. Only the 26 routed expert
+blocks run on FFN. The BF16 executor uses the received device layer ID to
+supply counts to CANN grouped matmul and applies SwiGLU between projections.
+Before HCCL startup, BF16 Push checks both the Attention return window and
+the FFN dispatch window, including their final 32-byte slots. All peers must
+agree on the window size. Set `HCCL_BUFFSIZE` in MiB on every rank and match
+any `hccl_buffer_size` override to it. With neither setting, BF16 Push assigns
+the host tiler's default of 408 MiB to the group. For 2A2F with 4,096 rows,
+hidden size 2,048 and top-k 6, even 96 MiB is too small for the Attention
+payload plus metadata. Use at least 97 MiB for that layout.
+
+The original quantized V4 kernels and their admission rules remain separate.
+The port retains the original CAM receive loop, combine window and DBO rules.

@@ -46,6 +46,7 @@ from afd_plugin.v1.worker.npu.ffn_model_runner import AFDNPUFFNModelRunner
 from afd_plugin.validation import (
     NPU_FFN_WORKER_FQCN,
     assert_compatible_afd_stack,
+    is_v2_lite_bf16,
     validate_npu_model_runner_v2_config,
 )
 
@@ -115,7 +116,10 @@ class AFDNPUFFNWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            if get_ascend_device_type() != AscendDeviceType.A3:
+            if get_ascend_device_type() != AscendDeviceType.A3 and not (
+                get_ascend_device_type() == AscendDeviceType.A2
+                and is_v2_lite_bf16(self.vllm_config)
+            ):
                 raise ValueError("layered GMM requires Ascend 910C/A3")
             ensure_afd_async_ops_available()
         super().init_device()

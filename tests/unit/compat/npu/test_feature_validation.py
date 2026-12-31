@@ -585,3 +585,72 @@ def test_dsv41_async_cam_is_rejected_at_admission():
 
     with pytest.raises(RuntimeError, match="synchronous CAMP2pAFDConnector"):
         _admit(config)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize("dynamic_quant", [0, 1])
+@pytest.mark.parametrize(
+    "width,rows,ranks,error",
+    [
+        (1, 256, 4, None),
+        (2, 256, 4, "attn_ranks_per_dp"),
+        (1, 65536, 4, "uint16"),
+        (1, 65535, 4, None),
+        (1, 256, 1, "1024"),
+    ],
+)
+def test_async_cam_v2_lite_bf16_admission(
+    role, dynamic_quant, width, rows, ranks, error, monkeypatch
+):
+    config = _vllm_config(
+        role=role,
+        **ASYNC_CAM,
+        use_mla=True,
+        compute_gate_on_attention=True,
+        num_attention_ranks=4,
+        num_ffn_ranks=ranks,
+        data_parallel_size=4 if role == "attention" else ranks,
+        enable_expert_parallel=True,
+        extra_config={"dynamicQuant": dynamic_quant, "attn_ranks_per_dp": width},
+    )
+    model = config.model_config
+    model.dtype = "torch.bfloat16"
+    model.quantization = None
+    vars(model.hf_text_config).update(
+        hidden_size=2048,
+        moe_intermediate_size=1408,
+        num_hidden_layers=27,
+        n_routed_experts=64,
+        n_shared_experts=2,
+        num_experts_per_tok=6,
+        first_k_dense_replace=1,
+        moe_layer_freq=1,
+        scoring_func="softmax",
+        hidden_act="silu",
+        routed_scaling_factor=1.0,
+    )
+    config.scheduler_config.max_num_batched_tokens = rows
+    monkeypatch.setattr(
+        "afd_plugin.compat.npu.feature_validation.cam_receive_capacity", lambda: 65536
+    )
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            _admit(config)
+        return
+    if dynamic_quant:
+        with pytest.raises(RuntimeError, match="dynamicQuant=0"):
+            _admit(config)
+        return
+    _admit(config)
+    for key, value in [
+        ("dtype", "torch.float16"),
+        ("quantization", "ascend"),
+    ]:
+        old = getattr(model, key)
+        setattr(model, key, value)
+        with pytest.raises(RuntimeError, match="requires DeepSeek V4"):
+            _admit(config)
+        setattr(model, key, old)
+    model.hf_text_config.num_experts_per_tok = 8
+    with pytest.raises(RuntimeError, match="requires DeepSeek V4"):
+        _admit(config)

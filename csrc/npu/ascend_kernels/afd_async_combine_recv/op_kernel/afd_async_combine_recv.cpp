@@ -24,6 +24,9 @@ extern "C" __global__ __aicore__ void afd_async_combine_recv(
     TPipe pipe;
     int32_t isCamComm = 1;
     GET_TILING_DATA_WITH_STRUCT(AfdAsyncCombineRecvTilingData, tilingData, tilingGM);
+#ifdef AFD_ARCH_A2
+    AfdA2::FinishControl<AfdAsyncCombineRecvTilingData>(tilingGM);
+#endif
     if (TILING_KEY_IS(100)) {
         AfdAsyncCombineRecv<bfloat16_t, false> op;
         op.Init(expandX, expertIds, expertScales, xOut, workspaceGM, &pipe, &tilingData, commArgs, isCamComm);

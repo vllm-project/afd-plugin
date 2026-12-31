@@ -24,6 +24,7 @@ from afd_plugin.connectors.npu.async_cam import (
     CAMAsyncAFDConnector,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
+    AsyncCAMBF16Executor,
     AsyncCAMLayeredExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
@@ -76,7 +77,9 @@ class AsyncNPUFFNModelRunner:
         self.draft_model: FFNModel | None = None
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
-        self._layered_executor: AsyncCAMLayeredExecutor | None = None
+        self._layered_executor: (
+            AsyncCAMLayeredExecutor | AsyncCAMBF16Executor | None
+        ) = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
@@ -338,6 +341,15 @@ class AsyncNPUFFNModelRunner:
 
     def _initialize_ffn_executor(self) -> str:
         assert self.model is not None
+        get_bf16_owners = getattr(self.model, "get_bf16_expert_owners", None)
+        if get_bf16_owners is not None:
+            owners = get_bf16_owners()
+            executor = AsyncCAMBF16Executor(
+                self.layer_ids, owners, cam_receive_capacity()
+            )
+            self._layered_executor = executor
+            logger.info("Async CAM BF16 layered GMM: %s", executor.signature)
+            return executor.signature
         layers, reason = self.model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")

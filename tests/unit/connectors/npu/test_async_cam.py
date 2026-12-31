@@ -11,6 +11,7 @@ import pytest
 from tests.unit.fakes.async_cam import (
     _FakeTensor,
     _topk_payload,
+    cam_vllm_config,
     recording_cam_connector,
 )
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
@@ -315,3 +316,83 @@ def test_window_allocation_failure_reaches_peer_before_ready(cam, monkeypatch, m
         peer.check_failure()
     assert not connector.is_initialized and connector.cam_pg is group
     assert connector.comm_args is None
+
+
+def _bf16_connector(cam, role, override, attn_size=2):
+    extra = {"attn_ranks_per_dp": 1, "dynamicQuant": 0}
+    if override is not None:
+        extra["hccl_buffer_size"] = override
+    config = cam_vllm_config(extra_config=extra)
+    config.scheduler_config.max_num_batched_tokens = 4096
+    config.model_config.hf_config = SimpleNamespace(
+        hidden_size=2048, num_experts_per_tok=6, n_routed_experts=64
+    )
+    module = cam.connector_module
+    afd = module.AFDConfig(
+        connector="CAMAsyncAFDConnector",
+        role=role,
+        num_attention_ranks=attn_size,
+        num_ffn_ranks=2,
+    )
+    return module.CAMAsyncAFDConnector(0, 0, config, afd, 0)
+
+
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+@pytest.mark.parametrize(
+    ("env", "override", "attn_size", "message"),
+    [
+        ("64", 64, 2, "Attention requires 100676032 bytes and FFN requires 33653408"),
+        ("96", None, 2, "Attention requires 100676032"),
+        ("100", 100, 7, "FFN requires 117786848"),
+        ("128", 256, 2, "must match HCCL_BUFFSIZE"),
+        ("128MiB", None, 2, "requires HCCL_BUFFSIZE"),
+        ("0", None, 2, "requires HCCL_BUFFSIZE"),
+        ("32769", None, 2, "requires HCCL_BUFFSIZE"),
+    ],
+)
+def test_bf16_rejects_window_before_hccl(
+    cam, monkeypatch, role, env, override, attn_size, message
+):
+    monkeypatch.setenv("HCCL_BUFFSIZE", env)
+    monkeypatch.setenv("BATCH_SIZE_FACTOR", "0.015625")
+    monkeypatch.setattr(
+        cam.connector_module,
+        "init_afd_process_group",
+        lambda **kw: pytest.fail("entered HCCL"),
+    )
+    connector = _bf16_connector(cam, role, override, attn_size)
+    with pytest.raises(ValueError, match=message):
+        connector.init_afd_connector()
+
+
+@pytest.mark.parametrize(
+    ("env", "override", "expected"),
+    [(None, None, 408), ("97", None, 97), ("128", 128, 128)],
+)
+def test_bf16_window_is_agreed_before_group_creation(
+    cam, monkeypatch, env, override, expected
+):
+    if env is None:
+        monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
+    else:
+        monkeypatch.setenv("HCCL_BUFFSIZE", env)
+    connector = _bf16_connector(cam, "ffn", override)
+    signatures = []
+    monkeypatch.setattr(
+        connector.graph_startup,
+        "initialize",
+        lambda store, layout: signatures.append(layout),
+    )
+    monkeypatch.setattr(
+        cam.connector_module, "create_hccl_process_group_options", lambda size: size
+    )
+
+    def rendezvous(*, pg_options, store_callback, **kwargs):
+        assert pg_options == expected
+        store_callback(MemoryStore())
+        raise RuntimeError("stop before HCCL")
+
+    monkeypatch.setattr(cam.connector_module, "init_afd_process_group", rendezvous)
+    with pytest.raises(RuntimeError, match="stop before HCCL"):
+        connector.init_afd_connector()
+    assert signatures[0].startswith(f"bf16_v1:{expected}:")

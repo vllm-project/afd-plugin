@@ -3,7 +3,11 @@
   "soc_versions": {
     "ascend910b": [
       "a2e",
-      "e2a"
+      "e2a",
+      "afd_async_dispatch_send",
+      "afd_async_dispatch_recv",
+      "afd_async_combine_send",
+      "afd_async_combine_recv"
     ],
     "ascend910_93": [
       "a2e",

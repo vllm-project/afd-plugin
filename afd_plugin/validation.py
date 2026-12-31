@@ -174,7 +174,9 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
     """Validate AFD dependencies for native Async CAM Attention graphs."""
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
-    if model.hf_text_config.model_type != "deepseek_v4":
+    if model.hf_text_config.model_type != "deepseek_v4" and not is_v2_lite_bf16(
+        vllm_config
+    ):
         raise RuntimeError("Async CAM Attention graph requires MRV2 DeepSeek-V4")
     if parallel.enable_dbo or parallel.use_ubatching:
         raise RuntimeError("Async CAM Attention graph does not support DBO/ubatching")

@@ -27,16 +27,18 @@ def test_startup_import_needs_no_torch_or_vllm_in_clean_process():
         [
             sys.executable,
             "-c",
-            "import sys; "
-            "sys.modules.update(torch=None, vllm=None, "
-            "torch_npu=None, vllm_ascend=None); "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
-            "import AsyncCAMGraphStartup; "
-            "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
-            "import PullCAMSession, PushCAMSession; "
-            "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
-            "assert PullCAMSession.requires_drain; "
-            "assert not PushCAMSession.requires_drain",
+            (
+                "import sys; "
+                "sys.modules.update(torch=None, vllm=None, "
+                "torch_npu=None, vllm_ascend=None); "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup "
+                "import AsyncCAMGraphStartup; "
+                "from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session "
+                "import PullCAMSession, PushCAMSession; "
+                "assert AsyncCAMGraphStartup(0, 1, 2).mode == 'eager'; "
+                "assert PullCAMSession.requires_drain; "
+                "assert not PushCAMSession.requires_drain"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -203,11 +205,17 @@ def test_capacity_matches_native_float32_factor(monkeypatch):
     assert cam_receive_capacity() == 16
 
 
-def test_pull_requires_matching_transport_even_in_eager_mode():
+@pytest.mark.parametrize(
+    "transports",
+    [
+        ["pull_v1:layout", "push"],
+        ["bf16_v1:layout", "push"],
+        ["bf16_v1:128:layout", "bf16_v1:256:layout"],
+    ],
+)
+def test_matching_transport_even_in_eager_mode(transports):
     owners = startup_world(1, 1)
-    errors = negotiate(
-        owners, [None, full_plan(requested="eager")], ["pull_v1:layout", "push"]
-    )
+    errors = negotiate(owners, [None, full_plan(requested="eager")], transports)
     assert all("transport signatures" in str(error) for error in errors)
 
 
