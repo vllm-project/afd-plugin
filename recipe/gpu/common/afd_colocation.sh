@@ -4,9 +4,9 @@
 # Shared launcher of the GPU prefill_decode_colocation recipes: placement
 # (LAYOUT/POD -> devices and DP flags), the AFD config, the Attention
 # `vllm serve` and the FFN. The FFN runs as the standalone FFN service under
-# torchrun (FFN_LAUNCH=faas, the DeepEPM2NAFDConnector default) or as
-# `vllm serve` (FFN_LAUNCH=worker). A recipe sets the variables below, sources
-# this file and calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
+# torchrun (FFN_LAUNCH=faas, the default) or as `vllm serve`
+# (FFN_LAUNCH=worker). A recipe sets the variables below, sources this file and
+# calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
 # afd_disaggregation.sh builds its decode roles with afd_colocation_commands.
 #
 # Set by the recipe:
@@ -57,7 +57,7 @@ afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
 {"afd": {"role": "$1", "connector": "${AFD_CONNECTOR}",
  "host": "${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-p2p-service}}", "port": ${AFD_PORT},
  "num_attention_ranks": ${NUM_ATTN}, "num_ffn_ranks": ${NUM_FFN},
- "compute_gate_on_attention": ${GATE_ON_ATTENTION}, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
+ "compute_gate_on_attention": true, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
 JSON
 }
 
@@ -131,22 +131,14 @@ afd_colocation_commands() {
         *) echo "MODE must be graph or eager, got '${MODE:-}'" >&2; exit 1 ;;
     esac
 
-    GATE_ON_ATTENTION=true
     CONNECTOR_CONFIG=${CONNECTOR_CONFIG:-}${M2N_EXTRA_CONFIG:+${CONNECTOR_CONFIG:+, }$M2N_EXTRA_CONFIG}
-    # P2P routes on the FFN and takes no connector_extra_config.
-    [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
     [[ -n $CONNECTOR_CONFIG ]] && CONNECTOR_CONFIG=", \"connector_extra_config\": {${CONNECTOR_CONFIG}}"
 
-    # The FFN service runs DeepEPM2NAFDConnector at FFN TP 1, so that is its
-    # default; any other connector keeps `vllm serve`.
-    local default_launch=worker
-    [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector ]] && default_launch=faas
-    FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
+    FFN_LAUNCH=${FFN_LAUNCH:-faas}
     case $FFN_LAUNCH in
         worker) ;;
-        faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector ]] || ((${FFN_TP:-1} != 1)); then
-                  echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector and" \
-                       "FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
+        faas) if ((${FFN_TP:-1} != 1)); then
+                  echo "FFN_LAUNCH=faas (the FFN service) needs FFN_TP=1, got $FFN_TP" >&2
                   exit 1
               fi ;;
         *) echo "FFN_LAUNCH must be faas or worker, got '$FFN_LAUNCH'" >&2; exit 1 ;;

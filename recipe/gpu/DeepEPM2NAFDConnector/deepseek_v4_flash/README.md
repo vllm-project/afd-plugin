@@ -25,7 +25,7 @@ prefill_decode_colocation/
 | Payload | BF16 (no `connector_extra_config`) |
 
 The DeepEP M2N E2E cases
-(`afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f` in
+(`afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f` in
 [`tests/e2e`](../../../../tests/e2e/README.md#dsv4-flash-cuda-qualification))
 run the same deployment with a smaller budget (8 sequences, 1024 batched
 tokens and one 8-token graph) and on the experts kernel vLLM's `auto` picks.
@@ -45,5 +45,5 @@ tokens and one 8-token graph) and on the experts kernel vLLM's `auto` picks.
 ## Limitations
 
 - Attention TP must be 1; `ATTN_TP=2` fails at startup.
-- No DBO recipe: DeepSeek-V4 has not run with DBO over DeepEP M2N.
+- No DBO recipe; only the E2E suite runs graph + DBO.
 - See the connector guide for the full list of requirements.

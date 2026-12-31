@@ -256,7 +256,7 @@ explicitly instead of dropping them from the upgrade scope.
 For hot or distributed methods, record call order and resource ownership. Check
 ForwardContext installation, scheduler/request state, KV-cache ownership,
 graph capture/replay, DBO stage metadata, process groups, physical device
-mapping, P2P ordering, sampling/output ownership, error propagation, and
+mapping, connector ordering, sampling/output ownership, error propagation, and
 shutdown where applicable.
 
 ## Architecture stop report

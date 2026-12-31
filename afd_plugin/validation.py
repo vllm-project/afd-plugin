@@ -30,8 +30,7 @@ FFN_WORKER_FQCN: Final[str] = "afd_plugin.v1.worker.AFDFFNWorker"
 ATTENTION_MODEL_RUNNER_FQCN: Final[str] = (
     "afd_plugin.v1.worker.AFDAttentionModelRunnerV2"
 )
-FFN_MODEL_RUNNER_FQCN: Final[str] = "afd_plugin.v1.worker.GPUFFNModelRunner"
-ROUTED_FFN_MODEL_RUNNER_FQCN: Final[str] = (
+FFN_MODEL_RUNNER_FQCN: Final[str] = (
     "afd_plugin.v1.worker.GPUFFNRoutedExpertsModelRunner"
 )
 NPU_ATTENTION_WORKER_FQCN: Final[str] = "afd_plugin.v1.worker.npu.AFDNPUAttentionWorker"
@@ -45,10 +44,6 @@ VLLM_ASCEND_NPU_WORKER_FQCN: Final[str] = "vllm_ascend.worker.worker.NPUWorker"
 VLLM_ASCEND_310P_WORKER_FQCN: Final[str] = "vllm_ascend._310p.worker_310p.NPUWorker310"
 VLLM_ASCEND_XLITE_WORKER_FQCN: Final[str] = "vllm_ascend.xlite.xlite_worker.XliteWorker"
 MRV2_NUM_UBATCHES: Final[int] = 2
-GPU_MRV2_CONNECTORS: Final[tuple[str, ...]] = (
-    "P2pNcclAFDConnector",
-    *DEEPEP_M2N_CONNECTORS,
-)
 # Models whose Attention side computes the MoE gate and top-k and sends them
 # with the hidden states, as a routed-experts connector (DeepEP M2N) needs.
 ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
@@ -77,9 +72,8 @@ ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     # The native DSA layer all-reduces the MoE output in the next layer's norm.
     "GlmMoeDsaForCausalLM": "GLM-5.x",
 }
-# CUDA routing models with no P2P path and whose FFN runs only on the
-# standalone FFN service, not on the vllm serve FFN Worker. Values name the
-# model in errors.
+# CUDA routing models whose FFN runs only on the standalone FFN service, not on
+# the vllm serve FFN Worker. Values name the model in errors.
 M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV41ForCausalLM": "DeepSeek-V4.1",
     "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
@@ -183,7 +177,7 @@ def validate_gpu_model_runner_v2_config(
 
     For the Attention role these checks guard native ModelRunnerV2 execution.
     For the FFN role they validate only the paired deployment and the
-    ``Worker.init_device`` construction seam; ``GPUFFNModelRunner`` remains
+    ``Worker.init_device`` construction seam; the FFN runner remains
     connector-driven and does not implement native ModelRunnerV2 execution.
 
     Model Runner V1 no longer needs a check here: vLLM 0.34 removed it, and its
@@ -192,10 +186,10 @@ def validate_gpu_model_runner_v2_config(
     """
 
     afd_config = parse_afd_config(vllm_config, expected_role=expected_role)
-    if device_type != "cuda" or afd_config.connector not in GPU_MRV2_CONNECTORS:
+    if device_type != "cuda" or afd_config.connector not in DEEPEP_M2N_CONNECTORS:
         raise RuntimeError(
             "AFD ModelRunnerV2 requires CUDA and one of the synchronous "
-            f"connectors {GPU_MRV2_CONNECTORS}",
+            f"connectors {DEEPEP_M2N_CONNECTORS}",
         )
 
     parallel = vllm_config.parallel_config
@@ -206,14 +200,7 @@ def validate_gpu_model_runner_v2_config(
         model = M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES.get(
             architecture.removeprefix("AFD")
         )
-        if model is None:
-            continue
-        if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
-            raise RuntimeError(
-                f"AFD {model} on CUDA supports only {DEEPEP_M2N_CONNECTORS}, "
-                f"got {afd_config.connector!r}"
-            )
-        if expected_role == "ffn" and not ffn_service:
+        if model is not None and expected_role == "ffn" and not ffn_service:
             raise RuntimeError(
                 f"AFD {model} runs the FFN on the standalone FFN service "
                 "(python -m afd_plugin.ffn_faas serve); the vllm serve FFN "
@@ -227,33 +214,30 @@ def validate_gpu_model_runner_v2_config(
     # side sends the top-k. Workers validate before the connector joins the AFD
     # world, so both roles fail before any collective instead of one role
     # timing out.
-    if afd_config.connector in DEEPEP_M2N_CONNECTORS:
-        if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
+    if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
+        raise RuntimeError(
+            f"{afd_config.connector} requires FFN tensor_parallel_size=1"
+        )
+    if not afd_config.compute_gate_on_attention:
+        raise RuntimeError(
+            f"{afd_config.connector} requires compute_gate_on_attention=true"
+        )
+    if not any(
+        architecture.removeprefix("AFD") in ATTENTION_ROUTING_MODEL_ARCHITECTURES
+        for architecture in architectures
+    ):
+        raise RuntimeError(
+            f"{afd_config.connector} supports only "
+            f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
+        )
+    # All but V4.1 check this too, but only after distributed init.
+    for architecture in architectures:
+        model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(architecture.removeprefix("AFD"))
+        if model is not None and parallel.tensor_parallel_size != 1:
             raise RuntimeError(
-                f"{afd_config.connector} requires FFN tensor_parallel_size=1"
+                f"AFD {model} with {afd_config.connector} requires "
+                "tensor_parallel_size=1"
             )
-        if not afd_config.compute_gate_on_attention:
-            raise RuntimeError(
-                f"{afd_config.connector} requires compute_gate_on_attention=true"
-            )
-        if not any(
-            architecture.removeprefix("AFD") in ATTENTION_ROUTING_MODEL_ARCHITECTURES
-            for architecture in architectures
-        ):
-            raise RuntimeError(
-                f"{afd_config.connector} supports only "
-                f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
-            )
-        # All but V4.1 check this too, but only after distributed init.
-        for architecture in architectures:
-            model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
-                architecture.removeprefix("AFD")
-            )
-            if model is not None and parallel.tensor_parallel_size != 1:
-                raise RuntimeError(
-                    f"AFD {model} with {afd_config.connector} requires "
-                    "tensor_parallel_size=1"
-                )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (
@@ -269,16 +253,6 @@ def validate_gpu_model_runner_v2_config(
         raise RuntimeError(
             "AFD ModelRunnerV2 DBO/ubatching requires exactly two microbatches",
         )
-
-    # Keep importing this CPU-safe validation module independent of the vLLM
-    # model-wrapper package; the validator itself runs only after vLLM config
-    # construction.
-    from afd_plugin.model_executor.models.model_utils import (
-        has_afd_model_registration,
-    )
-
-    if not has_afd_model_registration(vllm_config.model_config):
-        raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
 
     return validate_cuda_graph_mode(vllm_config, role=expected_role)
 
@@ -382,6 +356,9 @@ def validate_npu_model_runner_v2_config(
                 f"FULL_DECODE_ONLY; got {graph_mode!r}.",
             )
 
+    # Keep importing this CPU-safe validation module independent of the vLLM
+    # model-wrapper package; the validator itself runs only after vLLM config
+    # construction.
     from afd_plugin.model_executor.models.model_utils import (
         has_afd_model_registration,
     )
@@ -508,12 +485,10 @@ __all__ = [
     "ATTENTION_WORKER_FQCN",
     "FFN_MODEL_RUNNER_FQCN",
     "FFN_WORKER_FQCN",
-    "GPU_MRV2_CONNECTORS",
     "NPU_ATTENTION_MODEL_RUNNER_FQCN",
     "NPU_ATTENTION_WORKER_FQCN",
     "NPU_FFN_MODEL_RUNNER_FQCN",
     "NPU_FFN_WORKER_FQCN",
-    "ROUTED_FFN_MODEL_RUNNER_FQCN",
     "assert_compatible_afd_stack",
     "expected_npu_worker_qualname",
     "expected_worker_qualname",

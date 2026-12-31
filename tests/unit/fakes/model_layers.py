@@ -23,6 +23,7 @@ class GateLinear(nn.Module):
 
     def __init__(self, input_size, output_size, *, out_dtype=None, prefix=""):
         super().__init__()
+        self.out_dtype = out_dtype
         self.weight = nn.Parameter(
             torch.randn(output_size, input_size, dtype=out_dtype or torch.bfloat16)
         )

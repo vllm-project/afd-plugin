@@ -35,7 +35,6 @@ upstream_refs:
   - "vLLM vllm.distributed.parallel_state"
   - "PyTorch torch.distributed process-group APIs used by the pinned runtime"
 verified_platform_refs:
-  - "P2pNcclAFDConnector GPU unit and E2E paths"
   - "DeepEPM2NAFDConnector GPU unit, device, Qwen3 MoE, Qwen3.6 MoE, DeepSeek-V2-Lite and Gemma 4 E2E paths"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
@@ -70,9 +69,8 @@ native vLLM DBO retains scheduling and microbatch ownership.
 
 | Area | Source | Focused validation |
 | --- | --- | --- |
-| Base surface and lazy factory | [`base.py`](../../../afd_plugin/connectors/base.py), [`factory.py`](../../../afd_plugin/connectors/factory.py) | [P2P factory and construction tests](../../../tests/unit/connectors/test_p2p_connector.py), [metadata contracts](../../../tests/unit/connectors/test_metadata.py) |
+| Base surface and lazy factory | [`base.py`](../../../afd_plugin/connectors/base.py), [`factory.py`](../../../afd_plugin/connectors/factory.py), role rank in [`topology.py`](../../../afd_plugin/distributed/topology.py) | [factory tests](../../../tests/unit/connectors/test_factory.py), [`test_topology.py`](../../../tests/unit/distributed/test_topology.py), [metadata contracts](../../../tests/unit/connectors/test_metadata.py) |
 | Payloads and control-plane codec | [`metadata.py`](../../../afd_plugin/connectors/metadata.py) | Connector unit tests and [`test_forward_context.py`](../../../tests/unit/test_forward_context.py) |
-| CUDA P2P | [`gpu/p2p.py`](../../../afd_plugin/connectors/gpu/p2p.py), [`topology.py`](../../../afd_plugin/distributed/topology.py) | [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
 | CUDA DeepEP M2N | [`gpu/deepep_m2n/`](../../../afd_plugin/connectors/gpu/deepep_m2n/), `AFDRoutedExpertsConnector` in [`base.py`](../../../afd_plugin/connectors/base.py) | [`test_deepep_m2n_connector.py`](../../../tests/unit/connectors/test_deepep_m2n_connector.py), [`test_deepep_m2n_nccl.py`](../../../tests/unit/connectors/test_deepep_m2n_nccl.py), [`test_deepep_m2n_nixl_afd.py`](../../../tests/unit/connectors/test_deepep_m2n_nixl_afd.py), [GPU device tests](../../../tests/gpu/README.md), [Qwen3 MoE E2E](../../../tests/e2e/models/qwen3_moe/test_qwen3_moe.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) (`test_deepseek_v2_lite_deepep_m2n`) |
 | CUDA async NVSHMEM (staged) | [`gpu/async_nvshmem/`](../../../afd_plugin/connectors/gpu/async_nvshmem/) (`GpuAsyncAFDConnector`, not yet factory-registered) | [Unit tests](../../../tests/unit/connectors/gpu/async_nvshmem/test_connector.py), [GPU device tests](../../../tests/gpu/test_async_gpu.py) |
 | Ascend CAMP2P | [`npu/camp2p/connector.py`](../../../afd_plugin/connectors/npu/camp2p/connector.py) | [`test_camp2p_connector.py`](../../../tests/unit/connectors/test_camp2p_connector.py), [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py), [`test_external_routing.py`](../../../tests/unit/connectors/test_external_routing.py), [DeepSeek-V2-Lite E2E](../../../tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py) |
@@ -109,7 +107,6 @@ Unknown fields fail in the selected connector parser.
 
 | Connector | Accepted connector-specific fields |
 | --- | --- |
-| `P2pNcclAFDConnector` | None; the mapping must be empty. |
 | `DeepEPM2NAFDConnector` | `transport` (default `afdep`, `nccl` or `nixl_afd`, see [`transport.py`](../../../afd_plugin/connectors/gpu/deepep_m2n/transport.py)), `capacity_tokens_per_rank`, `num_lanes`, `bucket_granularity`, `cpu_sync_min_tokens`, `num_sms`, `num_qps`, `expert_num_sms`, `combine_sm_handoff`, `cpu_timeout_s`, `gpu_timeout_s`, and a nested `network` mapping (`gin`, `hybrid`, `rdma_traffic_class`). All are optional; see the [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#connector_extra_config) for defaults. |
 | `CAMP2pAFDConnector` | `core_num`, optional `attn_core_num` / `ffn_core_num`, `compute_gate_on_attention`, `quant_mode`, and optional positive `hccl_buffer_size`. Core counts must be positive. Gate placement follows the common `afd.compute_gate_on_attention` field; the connector-local copy is kept for compatibility and does not select the mode. `true` requires DeepSeek-V4 at TP=1; DBO/ubatching also needs Attention DP > 1 with exactly two microbatches. `quant_mode` accepts `0` (BF16 activation) and `4` (E4M3 activation with its E8M0 MX scale); `4` additionally requires the common gate field to be `true`, an Attention rank count that is an integer multiple of the FFN rank count (ratio 1..6, at most 64 ranks in total), at least three AIV cores, and an `a2e` operator whose schema takes `x_scale` and `quant_mode`. |
 | `CAMAsyncAFDConnector` | `dynamicQuant`, `ffn_mega_moe`, `attn_ranks_per_dp`, and optional positive `hccl_buffer_size`. Attention microbatching uses native DBO configuration. |
@@ -121,33 +118,29 @@ for Async CAM window alignment with `HCCL_BUFFSIZE`, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
 The common `compute_gate_on_attention` field remains on `AFDConfig` and is the
-model-routing selector. CUDA P2P supports both values; DeepEP M2N requires
-`true`. CAMP2P also parses a connector-local field with that name, retained for
-backwards compatibility with older configurations and ignored for routing: the
-synchronous NPU runtime selects Attention-side routing from the common field, so
-deployments leave the connector-local copy unset. The supported synchronous
-shape is `true` on both roles for DeepSeek-V4 at TP=1; native DBO/ubatching is supported when Attention DP > 1 with exactly two microbatches.
-CAM async requires the common field to be `true`.
+model-routing selector. DeepEP M2N requires `true`. CAMP2P also parses a
+connector-local field with that name, retained for backwards compatibility with
+older configurations and ignored for routing: the synchronous NPU runtime
+selects Attention-side routing from the common field, so deployments leave the
+connector-local copy unset. The supported synchronous shape is `true` on both
+roles for DeepSeek-V4 at TP=1; native DBO/ubatching is supported when Attention
+DP > 1 with exactly two microbatches. CAM async requires the common field to be
+`true`.
 
 ## Current connector modes
 
 | Connector | Platform | World ordering | Control plane | FFN step selection |
 | --- | --- | --- | --- | --- |
-| `P2pNcclAFDConnector` | CUDA | FFN ranks, then Attention ranks | `P2pNcclAFDControlPlane`; stage DP metadata over a separate NCCL group | `connector.control_plane is not None` |
-| `DeepEPM2NAFDConnector` | CUDA | FFN ranks, then Attention ranks | `DeepEPM2NAFDControlPlane`; Attention rank 0 sends each step's payload to every FFN rank over the connector's own NCCL group | `connector.control_plane is not None`; the FFN worker selects `GPUFFNRoutedExpertsModelRunner` |
+| `DeepEPM2NAFDConnector` | CUDA | FFN ranks, then Attention ranks | `DeepEPM2NAFDControlPlane`; Attention rank 0 sends each step's payload to every FFN rank over the connector's own NCCL group | `connector.control_plane is not None`; the FFN runs `GPUFFNRoutedExpertsModelRunner` |
 | `CAMP2pAFDConnector` | Ascend | FFN ranks, then Attention ranks | `CAMP2pAFDControlPlane`; stage DP metadata over Gloo plus HCCL data groups | `connector.control_plane is not None` |
 | `CAMAsyncAFDConnector` | Ascend | Attention ranks, then FFN ranks | `None`; routing/token metadata travels with CAM dispatch payloads | `connector.control_plane is None` |
 | `CAMAsyncMegaAFDConnector` | Ascend (A5) | Attention ranks, then FFN ranks | `None`; layer index and generation travel in the shared Mega window | `connector.control_plane is None`; FFN worker selects `MegaNPUFFNModelRunner` |
 
-The CUDA P2P mapping requires
-`num_attention_ranks >= num_ffn_ranks`. Each FFN rank owns a subgroup containing
-itself and consecutive Attention peers; the peers are distributed in blocks that
-differ in size by at most one, so an integral A/F ratio is not required. DeepEP M2N
-accepts any A/F ratio but requires `num_experts` to be divisible by `F`; FFN
-rank `g` owns experts `[g * E/F, (g + 1) * E/F)`. CAMP2P also
-requires at least as many Attention ranks as FFN ranks; its control and HCCL
-groups remain connector-owned. CAM async maps role ranks directly into an
-Attention-first world and distributes routed experts across FFN ranks.
+DeepEP M2N accepts any A/F ratio but requires `num_experts` to be divisible by
+`F`; FFN rank `g` owns experts `[g * E/F, (g + 1) * E/F)`. CAMP2P requires at
+least as many Attention ranks as FFN ranks; its control and HCCL groups remain
+connector-owned. CAM async maps role ranks directly into an Attention-first
+world and distributes routed experts across FFN ranks.
 
 These are current implementation facts, not approved long-term extension
 contracts. Individual connectors remain sections of this document until they
@@ -166,7 +159,7 @@ construction, while CAM async leaves it as `None`.
 | `init_afd_connector()` | Owning worker/runner creates backend groups, communicators, operator registrations, and topology-derived state after the device runtime is ready. |
 | `is_initialized` | Reports whether backend communication resources are usable. |
 | `close()` | Owning runtime releases connector-owned resources during shutdown; cleanup is expected to be safe after partial initialization. |
-| `send_attn_output(hidden_states, context, **kwargs)` | Attention sends one layer/stage tensor and `AFDTransferContext`, plus model-owned optional routing logits or token-aligned input IDs. |
+| `send_attn_output(hidden_states, context, **kwargs)` | Attention sends one layer/stage tensor and `AFDTransferContext`, plus the optional routing tensors or token-aligned input IDs that the model owns. |
 | `recv_ffn_output(ref_tensor, ubatch_idx=0, **kwargs)` | Attention receives the matching FFN result using the reference tensor and stage identity. |
 | `recv_attn_output(ubatch_idx=0, **kwargs)` | FFN receives an `AFDA2FTransferPayload`. |
 | `send_ffn_output(ffn_output, context, **kwargs)` | FFN returns a result using the `AFDTransferContext` from the matching receive. |
@@ -210,15 +203,14 @@ checks across ranks.
 | `run_experts(payload, experts)` | FFN: runs the layer's `LayerExperts` on the received rows on the caller's stream and returns what `send_ffn_output()` sends. |
 | `synchronize_lanes()` | FFN runners join the connector's forked streams at the end of each step, before a CUDA-graph capture ends. |
 
-The FFN worker selects `GPUFFNRoutedExpertsModelRunner` when the configured
-connector class is an `AFDRoutedExpertsConnector`. That runner keeps vLLM's
-model construction and weight loading, never runs vLLM's MoE layer forward
-(router, all-to-all), and runs each layer's vLLM experts kernel
-(`FFNRoutedExperts` in `model_executor/ffn/gpu/routed_experts.py`). It builds
-the model inside `decomposed_routed_experts()`, so vLLM picks a modular
-kernel for every layer from `--moe-backend`. The connector takes the receive
-layout from the `ExpertsSpec` alignment: expert-major above 1, token-major
-at 1.
+The CUDA FFN runs `GPUFFNRoutedExpertsModelRunner`, which requires an
+`AFDRoutedExpertsConnector`. That runner keeps vLLM's model construction and
+weight loading, never runs vLLM's MoE layer forward (router, all-to-all), and
+runs each layer's vLLM experts kernel (`FFNRoutedExperts` in
+`model_executor/ffn/gpu/routed_experts.py`). It builds the model inside
+`decomposed_routed_experts()`, so vLLM picks a modular kernel for every layer
+from `--moe-backend`. The connector takes the receive layout from the
+`ExpertsSpec` alignment: expert-major above 1, token-major at 1.
 
 ## Payload and metadata ownership
 
@@ -231,7 +223,7 @@ The current plugin-owned objects are:
 | `AFDTransferMetadata` | Layer, stage, non-negative split lengths, and total-token validation; backend state is paired separately in `AFDTransferContext`. A split length may be `0`: with an expert-routed transport (DeepEP M2N) an FFN rank can receive no rows for a layer while still taking part in the collective. The list itself must not be empty. | **Draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88). |
 | `AFDTransferContext` | Pairs common `metadata` with the backend `states` retained from receive through the matching send. | **Draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88) and [#105](https://github.com/vllm-project/afd-plugin/issues/105). |
 | `AFDTransferState` | Empty base for backend-specific state such as CAMP2P handles or async CAM state. | **Draft** under [#88](https://github.com/vllm-project/afd-plugin/issues/88). |
-| `AFDA2FTransferPayload` | Attention-to-FFN hidden states, common metadata, and optional router logits, token-aligned input IDs, or the routed top-k (`topk_ids` with `topk_weights`). A quantized transport also carries `activation_scale`, the E8M0 MX scale, `(tokens, ceil(hidden / 32))`, that describes `hidden_states` row for row. | **Draft** and scheduled for state splitting in [#105](https://github.com/vllm-project/afd-plugin/issues/105). |
+| `AFDA2FTransferPayload` | Attention-to-FFN hidden states, common metadata, and optional token-aligned input IDs or the routed top-k (`topk_ids` with `topk_weights`). A quantized transport also carries `activation_scale`, the E8M0 MX scale, `(tokens, ceil(hidden / 32))`, that describes `hidden_states` row for row. | **Draft** and scheduled for state splitting in [#105](https://github.com/vllm-project/afd-plugin/issues/105). |
 | `AFDF2ATransferPayload` | Structured routed/shared FFN outputs where the backend needs both. | **Draft** with the transfer-state work. |
 | `RoutedRows` | One receive, with vLLM's DeepEP V2 receive names: `[R, K]` local slot ids `topk_ids` (`-1` inactive; `K = top_k` for token rows, `1` for grouped rows), required `[R, K]` fp32 routing weights `topk_weights`, FP8 scales on the FP8 wire, and for token rows `psum_recv_per_rank` (device prefix sum whose last element bounds the live rows; `None` when every row is live). Grouped rows may give `expert_ends` and `expert_input_alignment` instead of slot ids; `route_ids()` derives the slot ids and `slot_counts()` the per-slot device counts (vLLM's `expert_num_tokens`). A view over the connector's receive state; the experts turn it into vLLM's prepare result (global ids, `ExpertTokensMetadata`). | **Draft**; used only by routed-experts connectors. |
 | `LayerExperts` | One MoE layer's experts, `experts(rows, out)`: writes each row's routing-weighted sum over its local experts in BF16 on the caller's stream; graph capturable. | **Draft**; used only by routed-experts connectors. |
@@ -253,24 +245,19 @@ asynchronous handles are intentionally not declared stable until #88 and #105
 are resolved.
 
 Model-specific tensors remain explicit payload fields rather than transfer
-state. P2P can send optional router logits and one-dimensional, token-aligned
-`torch.int32` input IDs after hidden states. CAMP2P sends the same ids through
-the A2E operator's ids channel, which the receiving FFN rank selects with
-`recv_input_ids`; both roles derive that mode from the model's
-`afd_requires_input_ids` declaration, because the operator only writes the ids
-slot in the mode the sender chose. The same slot carries the one payload the
-layer speaks: either token-aligned input IDs or the routed top-k, never both, and
-the connector rejects a request for both. External routing keeps the expert IDs in
-that ids slot and puts the gate weights in the paired scales slot; the receiving
-rank selects it with `recv_routing`, derived from the model's
-`afd_requires_attention_routing` declaration. FFN requests only the fields its
-model declares, concatenates them with the same per-peer token order as hidden
-states, and returns them in `AFDA2FTransferPayload`. A CUDA P2P FFN rank posts
-the receives for all of its Attention peers, each peer's tensors in wire order,
-as one NCCL group, and sends the output slices back as one NCCL group; each
-Attention rank still sends and receives its own tensors one at a time. The input-ID path supports
-DeepSeek V4's native hash router and has graph-stable receive buffers; it does
-not make input IDs mandatory for other models or connectors.
+state. CAMP2P can send token-aligned input IDs through the A2E operator's ids
+channel, which the receiving FFN rank selects with `recv_input_ids`; both roles
+derive that mode from the model's `afd_requires_input_ids` declaration, because
+the operator only writes the ids slot in the mode the sender chose. The same
+slot carries the one payload the layer speaks: either token-aligned input IDs
+or the routed top-k, never both, and the connector rejects a request for both.
+External routing keeps the expert IDs in that ids slot and puts the gate
+weights in the paired scales slot; the receiving rank selects it with
+`recv_routing`, derived from the model's `afd_requires_attention_routing`
+declaration. FFN requests only the fields its model declares and returns them,
+in the token order of the hidden states, in `AFDA2FTransferPayload`. The
+input-ID path supports DeepSeek V4's native hash router; it does not make input
+IDs mandatory for other models or connectors.
 
 ## Lifecycle and sequencing
 
@@ -341,7 +328,6 @@ metadata is present.
 
 | Connector | Connector-owned resources | Topology constraints and mapping |
 | --- | --- | --- |
-| CUDA P2P | AFD process group, PyNccl data communicators, separate NCCL metadata group, compiled custom-op communicator registry, and graph-oriented receive buffers/state. | Requires `A >= F`. One FFN rank is grouped with a consecutive block of Attention ranks in FFN-first ordering; the blocks differ in size by at most one, and hold `A/F` ranks each when `F` divides `A`. |
 | CUDA DeepEP M2N | AFD process group, a CPU bootstrap group for the handshake, a CPU transport group when the physical rank order differs from the role order, the connector's NCCL control group, and per lane an afdEP-comm transport buffer with compiled dispatch/combine kernels per bucket (`afdep`), a vLLM `PyNcclCommunicator` over the role world (`nccl`), or a NIXL AFD `ElasticBuffer` (`nixl_afd`). | FFN-first role ordering, any `A/F`, `num_experts % F == 0`, FFN TP 1. With `afdep` and `nixl_afd`, every NVLink domain must hold the same number of ranks, and either the FFN ranks fill the first domains (afdEP-comm FFN prefix) or every domain holds the same number of FFN ranks (afdEP-comm per-domain mode); the transport sees the ranks domain by domain, FFN first in each. With `nccl`, any placement; the lanes see the role world and the FFN receives token-major rows. The startup handshake checks payload format, model shapes, lanes, network settings, the transport's GPU generation (SM90+ for `afdep` and `nixl_afd`, SM80+ for `nccl`), and the FFN expert deployment on every rank before buffers are allocated. Before any communicator exists, `nccl` also gathers every rank's PyNCCL availability and whether its allocator runs with `expandable_segments:True`; a rank that cannot run the transport then fails its peers instead of leaving them blocked. |
 | Ascend CAMP2P | AFD process group, one HCCL communication group per ubatch, FFN HCCL state, Gloo metadata group, custom-op state and transfer handles. | FFN-first ordering and `A >= F`; group construction derives each FFN/Attention mapping. |
 | Ascend CAM async | Attention-first HCCL group, plugin-owned routed-only CAM operator state, per-stage pending Attention payload queues, and connector work-item state. | Role ranks map into a combined Attention-first world; Compact metadata determines the actual layer and expert interval; counts.sum() gives this chunk’s routed token count. |
@@ -414,15 +400,6 @@ the control plane does not have an independent lifetime. Model code may invoke
 connector data-path methods through forward metadata but does not own those
 resources.
 
-CUDA FFN hidden-state receive buffers are retained only for graph-capture
-shapes, keyed by stage, peer, and tensor shape. Eager prefill/mixed batches
-allocate receive buffers per call rather than adding every token count to a
-persistent cache. Graph-owned addresses remain valid until connector cleanup.
-The input-ID cache still records shapes when graphs are enabled, including
-eager fallback shapes; it does not yet share the hidden-state retention policy.
-See [`test_p2p_connector.py`](../../../tests/unit/connectors/test_p2p_connector.py)
-for capture-address reuse and eager-cache regression coverage.
-
 ## Failure behavior
 
 - Invalid connector names, subclasses, role ranks, or topology fail before
@@ -481,7 +458,7 @@ Connector-owned typed configuration implements the decision from
 [#89](https://github.com/vllm-project/afd-plugin/issues/89), but it does not by
 itself make factory registration a public extension contract.
 
-Operational material: [NCCL P2P guide](../../gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md),
+Operational material:
 [DeepEP M2N guide](../../gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md),
 [CAM P2P guide](../../npu/CAM_P2P_CONNECTOR_USER_GUIDE.md),
 [CAM async guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md),

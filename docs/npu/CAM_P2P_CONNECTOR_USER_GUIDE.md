@@ -8,7 +8,7 @@ through CAMP2p custom operators backed by HCCL, while a Gloo control group
 carries the token-count metadata needed to size each transfer.
 
 Use this connector when Attention and FFN workers run as separate synchronous
-Ascend services. Use `P2pNcclAFDConnector` for CUDA deployments and
+Ascend services. Use `DeepEPM2NAFDConnector` for CUDA deployments and
 `CAMAsyncAFDConnector` for asynchronous 910C deployments. On 950DT see
 [Async Mega](CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md) for asynchronous serving.
 

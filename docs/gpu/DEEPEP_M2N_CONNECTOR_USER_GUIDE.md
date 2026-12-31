@@ -3,8 +3,8 @@
 ## Background
 
 `DeepEPM2NAFDConnector` is a CUDA connector that routes tokens on the Attention
-side and sends each token only to the FFN ranks that own its selected experts
-(an M:N, expert-routed exchange). Dispatch and combine run on
+side and sends them with their routes to the FFN ranks (an M:N exchange).
+Dispatch and combine run on
 [afdEP-comm](https://github.com/afdEP/afdEP-comm)'s DeepEP-derived
 transport, one `Buffer` per lane, or on the `nccl` transport (see
 [Transports](#transports)); the FFN runs its local experts on vLLM's
@@ -17,12 +17,17 @@ vLLM settings, supported layouts, and operational limits.
 
 Use this connector for CUDA decode deployments of a supported MoE model on
 Hopper (SM90) or newer GPUs (Ampere (SM80) or newer with the `nccl`
-transport), when Attention and FFN run as separate vLLM processes. Unlike
-`P2pNcclAFDConnector`, which moves every token's hidden
-state to one FFN rank, this connector computes the gate and top-k on Attention
-and dispatches only the routed copies of each token to the FFN ranks that hold
-those experts. FFN ranks run only routed experts and send the weighted rows
-back; Attention sums each token's top-k contributions in combine.
+transport), when Attention and FFN run as separate processes. The connector
+computes the gate and top-k on Attention. FFN ranks run only routed experts and
+send the weighted rows back; Attention sums each token's top-k contributions in
+combine.
+
+How much is sent depends on the transport. `afdep` and `nixl_afd` send a token
+only to the FFN ranks that hold its selected experts. With `nccl`, each
+Attention rank sends its whole block of tokens, including the padding of a
+CUDA-graph bucket, to every FFN rank, and each FFN rank returns a row for every
+one of them. That traffic grows with the number of FFN ranks, so plan for it
+when the GPUs talk over PCIe.
 
 Supported models:
 
@@ -70,8 +75,9 @@ Supported models:
   and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through
   `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
-  at Attention TP1 and without DBO. Attention runs the dense MLP and the
-  router of every layer.
+  at Attention TP1. Attention runs the dense MLP and the router of every
+  layer. It can also draft with the Gemma 4 MTP assistant, which has no
+  experts: pass `--speculative-config` to the Attention role only.
 
 DeepSeek-V3 is rejected with this connector.
 
@@ -81,8 +87,7 @@ Let `A = num_attention_ranks` and `F = num_ffn_ranks`.
 
 ### AFD world
 
-The connector joins one AFD world of size `F + A` ordered FFN-first, as the
-P2P connector does:
+The connector joins one AFD world of size `F + A` ordered FFN-first:
 
 ```text
 world rank:   0    1   ...  F-1   F    F+1  ...  F+A-1
@@ -342,19 +347,28 @@ directory;
 [NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
 
 - Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
-- The block builds the tested commit, fetched by its full hash.
+- The block builds the tested commit, fetched by its full hash. It is one
+  `&&` chain: it stops at the first failing command and builds only after
+  checking that `HEAD` is the tested commit.
+- Meson 1.12.1 is the version NIXL main's wheel build pins
+  ([`contrib/build-wheel.sh`](https://github.com/ai-dynamo/nixl/blob/9823009b5f01b0ed27b4053bbb928ddb15b96308/contrib/build-wheel.sh#L124)):
+  with Meson 1.13, `meson setup` stops at the EP runtime's check "UCX device
+  API with CUDA IPC is unavailable".
 - The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
 
 ```bash
 mkdir nixl && cd nixl && git init &&
-  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
-python3 -m pip install meson ninja
-export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
-export CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
-meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
-  -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
-  -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
-meson compile -C build && meson install -C build
+  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b &&
+  git checkout FETCH_HEAD &&
+  [ "$(git rev-parse HEAD)" = 2df93f250d08cbcf213f8156af5349152ea2ee0b ] &&
+  python3 -m pip install meson==1.12.1 ninja &&
+  export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig &&
+  CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include &&
+  export CPATH &&
+  meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+    -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+    -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false &&
+  meson compile -C build && meson install -C build
 ```
 
 **Step 6. Set the runtime paths and check the install.** Every Attention and
@@ -623,19 +637,21 @@ the DeepSeek-V2-Lite
   a twin, `afd-deepep-m2n-faas-*`, that runs the FFN role on the standalone FFN
   service. The `afd-deepep-m2n-nccl-*` cases of Qwen3 MoE and
   DeepSeek-V2-Lite run the FFN service on the `nccl` transport; only the
-  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager and graph cases
-  on the standalone FFN service only.
-- CI: ready and merge run the four DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
-  cases on 4x L4. Weekly runs the Qwen3 MoE graph + DBO case both ways on
-  H100, and the `nccl` device tests on L4.
+  DeepSeek-V2-Lite ones fit 4x L4. Gemma 4 26B-A4B has eager, graph, graph +
+  DBO and graph + MTP cases on the standalone FFN service only.
+- CI: ready and merge run the six DeepSeek-V2-Lite `afd-deepep-m2n-nccl-*`
+  cases on 4x L4. Weekly runs, on H100, the Qwen3 MoE and Qwen3.6 MoE eager and
+  graph cases on the FFN service and the Qwen3 MoE graph + DBO case both ways,
+  and the `nccl` device tests on L4.
 
 ## Requirements and limitations
 
 All transports:
 
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
-  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only DeepSeek-V4.1 or
-  Gemma 4 MoE at Attention TP1 without DBO, or DeepSeek-V4 at Attention TP1.
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only DeepSeek-V4.1 at
+  Attention TP1 without DBO, text-only Gemma 4 MoE at Attention TP1, or
+  DeepSeek-V4 at Attention TP1.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.
