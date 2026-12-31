@@ -90,7 +90,8 @@ private:
 
     __aicore__ inline void LoadPreProcess(uint32_t bufOffset);
 
-    __aicore__ inline void PreProcess();
+    __aicore__ inline bool PreProcess();
+    __aicore__ inline void ZeroCancelledRows();
 
     __aicore__ inline void CombineRecv();
 
@@ -137,6 +138,7 @@ private:
     uint32_t batchSizePerAivStart_{0};
     uint32_t batchSizePerAivEnd_{0};
 
+    GM_ADDR cancel_{nullptr};
     bool isError_{false};
 };
 
@@ -165,7 +167,7 @@ __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::Init(GM_ADDR ex
     xOutGMTensor_.SetGlobalBuffer((__gm__ XOutType *)xOut);
     idsGMTensor_.SetGlobalBuffer((__gm__ int32_t *)expertIds);
     scalesGMTensor_.SetGlobalBuffer((__gm__ float *)expertScales);
-    // commArgs is an ABI placeholder; MC2 initializes the HCCL resource context.
+    cancel_ = tilingData->moeDistributeCombineInfo.cancelEnabled ? commArgs : nullptr;
     epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 
     // split work across cores
@@ -275,14 +277,33 @@ __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::Process()
         return;
     }
 
-    CombineRecv();
+    bool ready = PreProcess();
+    if (ready) {
+        CombineRecv();
+    } else {
+        ZeroCancelledRows();
+    }
+
+    // AIVs may observe different outcomes when readiness races cancellation.
+    SyncAll<true>();
+
+    if (ready && aivId_ == 0) {
+        GM_ADDR dstRankWorkspaceGm = GetPeerAddrByRankId(attnRankId_) + dispatchOffset_;
+        GlobalTensor<uint32_t> tokenStatusGM;
+        tokenStatusGM.SetGlobalBuffer((__gm__ uint32_t *)dstRankWorkspaceGm);
+        for (uint32_t i = 0; i < moeRankNum_; ++i) {
+            moePrefixTokenNumTensor_(i) = 0;
+        }
+        SyncFunc<HardEvent::S_MTE3>();
+        DataCopyPad(tokenStatusGM, moePrefixTokenNumTensor_,
+            {1U, (uint32_t)(sizeof(uint32_t) * moeRankNum_), 0U, 0U, 0U});
+        SyncFunc<HardEvent::MTE3_S>();
+    }
 }
 
 template <TemplateMC2TypeClass>
 __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::CombineRecv()
 {
-    PreProcess();
-
     // iterate the routing table
     DATA_FLUSH(scalesGMTensor_, float);
     GlobalTensor<XOutType> dstTokenStoreGM;
@@ -343,24 +364,10 @@ __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::CombineRecv()
         }
         expertRecvStartIdxTensor_(expertId) = expertTokenSendIdx + 1;
     }
-
-    SyncAll<true>();
-
-    if (aivId_ == 0) {
-        GlobalTensor<uint32_t> tokenStatusGM;
-        tokenStatusGM.SetGlobalBuffer((__gm__ uint32_t *)dstRankWorkspaceGm);
-        for (uint32_t i = 0; i < moeRankNum_; ++i) {
-            moePrefixTokenNumTensor_(i) = 0;
-        }
-        SyncFunc<HardEvent::S_MTE3>();
-        DataCopyPad(tokenStatusGM, moePrefixTokenNumTensor_,
-            {1U, (uint32_t)(sizeof(uint32_t) * moeRankNum_), 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE3_S>();
-    }
 }
 
 template <TemplateMC2TypeClass>
-__aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::PreProcess()
+__aicore__ inline bool AfdAsyncCombineRecv<TemplateMC2TypeFunc>::PreProcess()
 {
     // Reset each routed expert's occurrence index.
     Duplicate(expertRecvStartIdxTensor_, (uint16_t)0, expertNum_);
@@ -404,8 +411,6 @@ __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::PreProcess()
         DataCopyPad(moePrefixTokenNumTensor_, dataInfoGMTensor,
             {1U, (uint32_t)(sizeof(uint32_t) * moeRankNum_), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         SyncFunc<HardEvent::MTE2_S>();
-        SyncFunc<HardEvent::S_MTE2>();
-
         bool isAllRecv = true;
         for (uint32_t i = 0; i < moeRankNum_; ++i) {
             if (moePrefixTokenNumTensor_(i) == 0) {
@@ -413,10 +418,28 @@ __aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::PreProcess()
                 break;
             }
         }
-        if (isAllRecv == true) {
-            break;
+        SyncFunc<HardEvent::S_MTE2>();
+        if (isAllRecv) {
+            return true;
+        }
+        if (PushReceiveCancelled(cancel_, moePrefixTokenNumTensor_)) {
+            return false;
         }
     }
+}
+
+template <TemplateMC2TypeClass>
+__aicore__ inline void AfdAsyncCombineRecv<TemplateMC2TypeFunc>::ZeroCancelledRows()
+{
+    // Downstream eager work may already be queued. Do not expose stale HBM.
+    auto bits = xOutTensor_.template ReinterpretCast<uint16_t>();
+    Duplicate(bits, uint16_t(0), hiddenSize_);
+    SyncFunc<HardEvent::V_MTE3>();
+    for (uint32_t row = batchSizePerAivStart_; row < batchSizePerAivEnd_; ++row) {
+        DataCopyPad(xOutGMTensor_[row * hiddenSize_], xOutTensor_,
+            {1U, static_cast<uint32_t>(hiddenSize_ * sizeof(XOutType)), 0U, 0U, 0U});
+    }
+    SyncFunc<HardEvent::MTE3_S>();
 }
 }  // namespace MoeDistributeCombineRecvImpl
 #endif // AFD_ASYNC_COMBINE_RECV_H

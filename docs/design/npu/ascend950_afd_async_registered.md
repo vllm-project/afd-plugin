@@ -1,4 +1,36 @@
+---
+title: Ascend 950 registered-buffer AFD transport
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@francisleely"
+primary_code_paths: []
+related_code_paths:
+  - "afd_plugin/connectors/npu/async_cam_runtime/registered_buffer_session.py"
+  - "afd_plugin/compat/npu/afd_async_mxfp_stack.py"
+  - "csrc/npu/ascend_kernels/utils/op_kernel/afd_async/**"
+depends_on:
+  - "../module/connector_contracts.md"
+  - "../module/execution_platforms.md"
+validation_paths:
+  - "tests/unit/connectors/npu/async_cam_runtime/test_afd_async_session.py"
+  - "tests/unit/compat/npu/test_afd_async_mxfp_stack.py"
+  - "tests/npu/afd_async_roundtrip.py"
+upstream_refs:
+  - "AFD_ASYNC cam_feature@fee97356"
+verified_platform_refs:
+  - "Ascend 950: PR #687 registration attempt; see Verification for limits"
+last_reviewed: 2026-12-29
+---
+
 # Ascend 950 registered-buffer AFD transport
+
+This page covers the V1 registered-buffer transport. See the
+[shared device headers](../../../csrc/npu/ascend_kernels/utils/op_kernel/afd_async/README.md)
+for their provenance and the [CAM V2 guide](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#cam-version-and-split-pada-persistent-service)
+for the separate PA/DA owners. Neither path supports A3 fixed-slot recovery.
 
 The Ascend 950 plugin selects the four operators in
 `torch.ops.afd_async_op_lib.afd_async_*_arch35`. The plugin builds and ships the four

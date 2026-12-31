@@ -10,6 +10,7 @@ source revision. See [installation](installation.md) for the pinned runtime stac
 | --- | --- |
 | DeepSeek V2 / V3 / V3.2 | CUDA P2P and synchronous Ascend paths; DeepEP M2N admits V2 only. Each role loads its required components. CUDA rejects speculative decoding and LoRA. |
 | DeepSeek V4 Flash | CUDA P2P or Ascend CAMP2P / Async CAM / Async Mega (A5); backend-specific limits are in the matrix below. CUDA rejects LoRA. |
+| DeepSeek V4.1 Flash | Experimental Ascend 950 Async CAM. See the [native PA recipe](../recipe/npu/CAMAsyncAFDConnector/deepseek_v41_flash/README.md) and [mixed PA/DA evidence](design/npu/v41_afd_execution.md#support-and-evidence). Completion does not establish token parity. |
 | Qwen3 MoE | CUDA; P2P gates on FFN, DeepEP M2N gates on Attention. Rejects sequence-parallel MoE, EPLB, PP, speculative decoding, LoRA and NPU. |
 | Qwen3.5 / Qwen3.6 MoE | CUDA text-only with `--language-model-only`; evidence covers Qwen3.6-35B-A3B native DP4/TP1/EP4, synchronous AFD 2A1F eager/graph, and DeepEP M2N 2A2F eager/graph/Attention TP2 on the FFN Worker and the standalone FFN service. DeepEP M2N gates on Attention, which also runs the gated shared expert. GDN DBO, PP, async and multi-node execution are unsupported; NPU/multimodal are unsupported or unverified, quantization is unverified, and no performance claim is made. |
 
@@ -34,7 +35,10 @@ qualify every model/topology combination on the current target.
 The Ascend 950 registered-buffer profile uses eager MRV2 on both roles, BF16
 dispatch with `dynamicQuant=0`, Attention DP2/TP2 and FFN EP4/TP1 with MXFP4
 experts. The [eight-device test](../tests/e2e/README.md#dsv4-flash-async-cam-on-ascend-950-local-8-npus)
-checks service readiness, concurrent answers and cleanup.
+checks service readiness, concurrent answers and cleanup. The separate
+[Persistent MegaFFN service](../recipe/npu/CAMAsyncAFDConnector/megaffn_service/README.md)
+uses registered windows. Neither registered path supports independent offsets
+or fixed-slot recovery, including CAM V2 PA/DA with shared FFN.
 
 On A3, Async CAM supports DeepSeek-V4 with static EP, PP=PCP=DCP=1, Attention-local
 SP, and Attention `enable_shared_expert_dp=true` with EP and TP > 1.
@@ -43,6 +47,14 @@ finegrained TP and native MTP/draft paths other than DeepSeek-V4 DSpark are
 excluded. DSpark supports eager or native decode graphs on Attention and
 layered FFN FULL, without DBO; see
 [MRV2 deployment](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#modelrunnerv2-deployment).
+
+Independent Async CAM service numbering for DeepSeek-V4 is experimental.
+Four-service A3 qualification on a CANN 9.3.0.P257 host with the W4A8 MTP
+checkpoint, TP1, eager execution, no speculative decoding: token-identical
+output versus native global DP numbering from both Attention entries,
+byte-identical expert shard weights (every slot of every layer, full
+tensor digests) with the EP weight filter on and off, and negative launch
+checks. DSpark, Attention TP2 and FULL are not covered.
 
 Current `vLLM 0.34.0` validation records (see [installation](installation.md)
 for exact stack pins):

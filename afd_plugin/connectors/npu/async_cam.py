@@ -589,8 +589,11 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             self.graph_startup.fail(exc)
             raise
         self._initialized = True
-        if self.graph_startup.mode == "full" and self.world_rank < self.attn_size:
-            self._run_attention_graph_startup()
+        if self.world_rank < self.attn_size and (
+            self.graph_startup.mode == "full"
+            or self.afd_config.dp_rank_offset is not None
+        ):
+            self._run_attention_startup()
 
     def _initialize_graph_startup(self, store: Store) -> None:
         geometry: tuple[int | str, ...] = (
@@ -624,10 +627,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                         count = self.extra_info.window_count
                     else:
                         plan = resolve_execution_plan(self.vllm_config)
-                        if plan.uses_serial_microbatch:
-                            count = 1
-                        else:
-                            count = stages
+                        count = 1 if plan.uses_serial_microbatch else stages
                 self.graph_startup.initialize(
                     store, signature + ":da-mb", da_offer=(da_sources, count)
                 )
@@ -715,7 +715,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         experts_per_chunk = cam_receive_capacity() // self.tp_size
         return max(1, (local_experts + experts_per_chunk - 1) // experts_per_chunk)
 
-    def _run_attention_graph_startup(self) -> None:
+    def _run_attention_startup(self) -> None:
         assert self.graph_startup.warmup_layer_id is not None
         device = torch.device(f"npu:{self.local_rank}")
         hidden = torch.ones(
@@ -734,9 +734,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             done.record()
             self.wait_graph_device(done)
             del output
-            self.graph_startup.phase("warmup")
-            self.graph_startup.phase("captured")
-            self.graph_startup.wait_service_ready()
+            if self.graph_startup.mode == "full":
+                self.graph_startup.phase("warmup")
+                self.graph_startup.phase("captured")
+                self.graph_startup.wait_service_ready()
         except Exception as exc:
             self.graph_startup.fail(exc)
             raise
@@ -890,6 +891,8 @@ def build_async_topology(
         world_rank = attn_size + role_rank
 
     expert_count = num_routed_experts if num_routed_experts is not None else ffn_size
+    # Divisibility is enforced at worker admission by
+    # fail_if_unsupported_npu_afd_features on both roles.
     expert_per_rank = expert_count // ffn_size
     return AFDAsyncTopology(
         role=afd_config.role,

@@ -162,6 +162,17 @@ vllm serve "$MODEL" "${COMMON_ARGS[@]}" "${A_EXEC_ARGS[@]}" \
   }" >attention.log 2>&1 &
 ```
 
+## Independently numbered services
+
+For two Attention and two FFN services on eight devices, run the commands
+above once per service with TP1 and
+`--data-parallel-size 2 --data-parallel-size-local 2`. Set both global role
+counts to 4 in all four commands and use the same CAM Store address. Give
+each service its own devices and, on a shared host, distinct HTTP and DP RPC
+ports. Add `dp_rank_offset` of 0 or 2 to the respective Attention service's
+`afd` object and `ep_rank_offset` of 0 or 2 to the respective FFN service's
+`afd` object.
+
 ## Prefill/Decode deployment
 
 P uses the upstream worker, complete DSpark model and upstream KV transfer

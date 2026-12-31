@@ -76,6 +76,8 @@ private:
     uint32_t topk_{0};
     uint64_t totalUbSize_{0};
     uint64_t totalWorkspaceSize_{0};
+    GM_ADDR cancel_{nullptr};
+    GM_ADDR decision_{nullptr};
     uint64_t dispatchOffset_{0};
     uint16_t tpSize_{0};
 
@@ -122,7 +124,8 @@ __aicore__ inline void AfdAsyncCombineSend<TemplateMC2TypeFunc>::Init(GM_ADDR ex
 
     xGMTensor_.SetGlobalBuffer((__gm__ ExpandXType*)expandX);
     batchInfoGMTensor_.SetGlobalBuffer((__gm__ int64_t *)batchInfo);
-    // commArgs is an ABI placeholder; MC2 initializes the HCCL resource context.
+    cancel_ = tilingData->moeDistributeCombineInfo.cancelEnabled ? commArgs : nullptr;
+    decision_ = cancel_ == nullptr ? nullptr : GetUserWorkspace(workspaceGM);
     epWinContext_ = (__gm__ HcclOpResParam *)AscendC::GetHcclContext<HCCL_GROUP_ID_0>();
 
     tpipe_ = pipe;
@@ -169,6 +172,9 @@ __aicore__ inline void AfdAsyncCombineSend<TemplateMC2TypeFunc>::Process()
         return;
     }
 
+    if (PushSendCancelled(cancel_, decision_, moePrefixTokenNumTensor_)) {
+        return;
+    }
     // load batch info: total token num, attn rank, layer index, start/end expert,
     // how many tokens attn i sent to prior moes, and how many tokens each expert in this
     // moe received from each attn
@@ -281,6 +287,9 @@ __aicore__ inline void AfdAsyncCombineSend<TemplateMC2TypeFunc>::CombineSend()
         }
     }
     SyncAll<true>();
+    if (PushSendCancelled(cancel_, decision_, moePrefixTokenNumTensor_)) {
+        return;
+    }
 
     if (endExpert == expertNumPerMoe_ - 1) {
         for (uint32_t i = 0; i < tpSize_; ++i) {

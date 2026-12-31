@@ -48,7 +48,8 @@ __aicore__ inline void FetchRow(LocalTensor<int8_t> input, GlobalTensor<int8_t> 
 
 template <class Plan>
 __aicore__ inline void PullAndPrepare(GM_ADDR scratch, const Cam::NativeMegaWorkspace &w,
-    const Cam::AfdMegaMoePullNativeTilingData &t, const ReceiveRound &round, Resource &resource) {
+    const Cam::AfdMegaMoePullNativeTilingData &t, const ReceiveRound &round, Resource &resource,
+    uint64_t inboxStride) {
     using Element = typename Plan::Element;
     const uint32_t h = t.config[1], experts = t.config[6], tp = t.config[9];
     const auto shape = PullShape(t);
@@ -100,7 +101,11 @@ __aicore__ inline void PullAndPrepare(GM_ADDR scratch, const Cam::NativeMegaWork
             if (slice.count) {
                 GlobalTensor<int8_t> remote;
                 const auto window = Cam::Pull::Window(round.source + s, t.config[7]);
-                remote.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(window + layout.payload));
+                // Only return stores target A in recovery. Input DMA reads F-local storage.
+                const auto inputWindow = inboxStride ? Cam::Pull::Window(t.config[7], t.config[7]) : window;
+                const auto publication = Cam::Pull::PublicationOffset(layout, inboxStride, round.source + s);
+                remote.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(
+                    inputWindow + publication + (layout.payload - layout.header)));
                 FetchRow(input[0], remote[(prefix + slice.skip) * layout.rowStride], h, 0);
                 for (uint32_t r = 0; r < slice.count; ++r) {
                     const uint32_t stage = r % 2;

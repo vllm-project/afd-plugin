@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from afd_plugin.config import afd_config_from_mapping
 from afd_plugin.validation import (
     ATTENTION_WORKER_FQCN,
     FFN_WORKER_FQCN,
@@ -16,6 +17,7 @@ from afd_plugin.validation import (
     NPU_FFN_WORKER_FQCN,
     assert_compatible_afd_stack,
     cam_receive_capacity,
+    validate_afd_world_size,
     validate_gpu_model_runner_v2_config,
     validate_npu_model_runner_v2_config,
 )
@@ -26,6 +28,44 @@ from tests.unit.fakes.vllm_config import (
 )
 
 MODEL_UTILS_MODULE = "afd_plugin.model_executor.models.model_utils"
+
+
+@pytest.mark.parametrize(
+    "field,offset,local,expected_error",
+    [
+        ("dp_rank_offset", 0, 2, None),
+        ("dp_rank_offset", 2, 2, "worker range"),
+        ("ep_rank_offset", 2, 2, None),
+        ("ep_rank_offset", 3, 2, "worker range"),
+        ("dp_rank_offset", 0, 1, "complete native DP group"),
+        ("dp_rank_offset", None, 2, "must match"),
+    ],
+)
+def test_service_range_uses_offset_units_and_resolved_local_dp(
+    field, offset, local, expected_error
+):
+    config = afd_config_from_mapping(
+        {
+            "role": "attention" if field == "dp_rank_offset" else "ffn",
+            "connector": "CAMAsyncAFDConnector",
+            "num_attention_ranks": 6,
+            "num_ffn_ranks": 6,
+            **({field: offset} if offset is not None else {}),
+        }
+    )
+    native = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            data_parallel_size_local=local,
+            tensor_parallel_size=2,
+        )
+    )
+    with (
+        pytest.raises(RuntimeError, match=expected_error)
+        if expected_error
+        else nullcontext()
+    ):
+        validate_afd_world_size(native, config)
 
 
 def _vllm_like_config(*, afd, worker_cls):

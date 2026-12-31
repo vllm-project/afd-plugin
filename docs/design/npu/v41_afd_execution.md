@@ -1,3 +1,32 @@
+---
+title: V4.1 Attention execution with shared Engram
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+primary_code_paths: []
+related_code_paths:
+  - "afd_plugin/execution_plan.py"
+  - "afd_plugin/distributed/cam_v2_pd.py"
+  - "afd_plugin/model_executor/models/npu/v41_*.py"
+  - "afd_plugin/connectors/npu/async_cam_runtime/cam_v2_a5_pd_session.py"
+depends_on:
+  - "../module/attention_runtime.md"
+  - "../module/model_integration.md"
+  - "../module/connector_contracts.md"
+validation_paths:
+  - "tests/unit/test_execution_plan.py"
+  - "tests/unit/test_phase2_integration.py"
+  - "tests/unit/model_executor/models/npu/test_v41_*.py"
+  - "tests/e2e/models/deepseek_v41_flash/cam_v2_pa.py"
+upstream_refs:
+  - "vLLM 62d4bc3c and vLLM-Ascend 7dcdb690"
+verified_platform_refs:
+  - "Ascend 950: mixed eager PA/DA runs r03-r07; no crash recovery qualification"
+last_reviewed: 2026-12-29
+---
+
 # RFC for V4.1 Attention execution with shared Engram
 
 **Status: draft for architecture review.** The target is eager V4.1 Flash on
@@ -100,8 +129,8 @@ neither KV handoff nor the correctness of the generated tokens.
    attachment. Local registrations survive until their last consumer drains.
 
 The optional CAM V2 `connector_extra_config.window_count` belongs to a
-source. PA accepts one. DA defaults to its stage count when ubatching is
-enabled and one otherwise. A shared FFN cannot supply the option. The
+source. PA accepts one. DA defaults to one for whole-batch and serial
+execution, or two for DBO. A shared FFN cannot supply the option. The
 session reports the negotiated limits. The wire ABI is unchanged.
 Logical microbatch count, physical window count and in-flight transaction
 limit are separate admission quantities: generic non-V4.1 PA does not inherit
@@ -316,7 +345,7 @@ variables. The internal `ExecutionPlan` is resolved solely from native vLLM
 flags:
 
 | Native flags | `BatchPartition` | `SchedulingPolicy` | `num_ubatches` |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Default (`--no-enable-dbo`, `ubatch_size=0/1`) | `WHOLE_BATCH` | `SERIAL` | `1` |
 | `--no-enable-dbo --ubatch-size 2` | `MICROBATCH` | `SERIAL` | `2` |
 | `--enable-dbo` | `MICROBATCH` | `DBO` | `2` |

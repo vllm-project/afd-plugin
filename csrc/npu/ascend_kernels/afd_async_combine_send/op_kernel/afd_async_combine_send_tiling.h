@@ -28,6 +28,7 @@ struct AfdAsyncCombineSendInfo {
     uint32_t aivNum;
     uint64_t totalUbSize;
     uint64_t totalWorkspaceSize;
+    uint32_t cancelEnabled;
 };
 struct AfdAsyncCombineSendTilingData {
     Mc2InitTiling mc2InitTiling;

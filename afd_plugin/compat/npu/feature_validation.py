@@ -206,7 +206,14 @@ def _fail_if_unsupported_npu_afd_async_features(
     )
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     backend = select_cam_backend(pull=extra_info.ffn_mega_moe)
-    if get_ascend_device_type() == AscendDeviceType.A5:
+    device_type = get_ascend_device_type()
+    if afd_config.role_rank_offset is not None and (
+        device_type != AscendDeviceType.A3
+        or backend is CAMBackend.REGISTERED_BUFFER
+        or vllm_config.model_config.hf_text_config.model_type != "deepseek_v4"
+    ):
+        raise RuntimeError("AFD rank offsets require A3 compact DeepSeek-V4 Async CAM")
+    if device_type == AscendDeviceType.A5:
         import torch
 
         if backend is not CAMBackend.REGISTERED_BUFFER:

@@ -11,6 +11,8 @@ For harness architecture, MRV2/Hash probes, Case extension rules, accuracy
 invariants, and shutdown policies, see the
 [E2E testing design](../../docs/design/module/e2e_testing.md). For multi-pod
 coordination and layouts, see [multi-pod E2E](multi_pod/README.md).
+For transport-only checks, see [Async CAM operator validation](operators/README.md)
+and [Ascend 950 CAM V2 Poll measurements](operators/cam_v2_poll_performance.md).
 
 ## Prerequisites and environment
 

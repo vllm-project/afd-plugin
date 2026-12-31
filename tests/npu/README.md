@@ -7,7 +7,7 @@ device, a multi-rank launch, or only a host Python environment.
 
 | File | Needs | Purpose |
 | --- | --- | --- |
-| `afd_async_precision.py` | torchrun, 4 ranks | Independent dispatch and weighted-combine reference |
+| `afd_async_precision.py` | torchrun, 2 or 4 ranks | Independent dispatch and weighted-combine reference |
 | `afd_async_performance.py` | torchrun, 4 ranks | Per-operator and complete-round measurements |
 | `afd_async_common.py` | - | Protocol planning, HCCL setup, and four-stage execution |
 | `gmm_layered_performance.py` | 1 process, 1 device | Layered W13/W2 latency under eager and ACL graph |
@@ -201,6 +201,26 @@ timeout --kill-after=30s 600s torchrun --standalone --nproc_per_node=6 \
 Run both dtypes with quantization 0 and 1, and both balanced/sparse routing.
 The default input has distinct token/rank/layer values, distinct top-k IDs,
 nonuniform FP32 weights, and a deterministic expert-dependent affine transform.
+
+### Push receive cancellation
+
+Use a matching 910C extension and ACLNN package on two live A3 devices.
+Each launch first checks normal communication against the CPU reference.
+
+```bash
+export TASK_QUEUE_ENABLE=0
+for mode in --cancel-receives --cancel-graph; do
+  timeout --kill-after=30s 300s torchrun --standalone --nproc-per-node=2 \
+    tests/npu/afd_async_precision.py --attn-ranks 1 --moe-ranks 1 --tp-size 1 \
+    --dtype bf16 --dynamic-quant 1 --lengths 4 --capacity 16 "$mode" || exit 1
+done
+```
+
+Require both unmatched receives to be pending before Cancel, then complete
+without stream abort. CR returns zeros. DR returns zero payload and counts,
+unit scales and only the requested layer ID in its metadata. The graph case
+also replays DS and CS with changed inputs after cancellation and checks
+that both live windows remain unchanged. This does not test peer loss.
 
 ### CPU golden
 

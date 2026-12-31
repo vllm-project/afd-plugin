@@ -110,6 +110,21 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         else afd_config.num_ffn_ranks
     )
     distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    offset = afd_config.role_rank_offset
+    if offset is not None:
+        if parallel.data_parallel_size_local != parallel.data_parallel_size:
+            raise RuntimeError("AFD rank offsets require a complete native DP group")
+        start = (
+            offset * parallel.tensor_parallel_size
+            if afd_config.is_attention_server
+            else offset
+        )
+        if start + distributed > configured:
+            raise RuntimeError(
+                f"AFD {afd_config.role} worker range [{start}, {start + distributed}) "
+                f"exceeds the configured role size {configured}"
+            )
+        return
     if configured != distributed:
         raise RuntimeError(
             f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "

@@ -5,15 +5,19 @@ status: draft
 owners:
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
+  - "@francisleely"
+  - "@ronenkat"
 primary_code_paths:
   - "afd_plugin/_cam_v2_topology.py"
   - "afd_plugin/compat/profiler.py"
   - "afd_plugin/compat/npu/forward_context.py"
   - "afd_plugin/compat/npu/ops.py"
   - "afd_plugin/compat/npu/profiler.py"
+  - "afd_plugin/execution_plan.py"
   - "afd_plugin/v1/worker/cuda_graph.py"
   - "afd_plugin/v1/worker/dbo.py"
   - "afd_plugin/v1/worker/npu/mla_graph.py"
+  - "afd_plugin/v1/worker/npu/recovery_streams.py"
   - "afd_plugin/v1/worker/npu/ubatch_runner.py"
   - "csrc/**"
   - "setup.py"
@@ -25,6 +29,7 @@ related_code_paths:
 depends_on:
   - "plugin_boundary.md"
 validation_paths:
+  - "tests/unit/v1/worker/npu/test_recovery_streams.py"
   - "tests/npu/test_cam_v2_mesh.py"
   - "tests/e2e/operators/cam_v2_provider.py"
   - "tests/npu/check_pull_layout.cpp"
@@ -32,6 +37,10 @@ validation_paths:
   - "tests/unit/compat/test_ascend_ops.py"
   - "tests/unit/compat/npu/test_profiler.py"
   - "tests/unit/package/test_ascend_build_files.py"
+  - "tests/unit/package/test_afd_async_build.py"
+  - "tests/unit/package/test_ascend_op_host_build.py"
+  - "tests/unit/package/test_mega_activation_patch.py"
+  - "tests/unit/package/test_mega_build_files.py"
   - "tests/unit/v1/worker/test_cuda_graph.py"
   - "tests/unit/v1/worker/test_dbo.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
