@@ -34,13 +34,24 @@ def _token(value: str) -> str:
 
 
 def _table_key(module) -> str:
-    namespace = (
-        os.environ.get("VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE")
-        or os.environ.get("MODEL")
-        or "default"
+    # Geometry alone is not a sufficient identity for a shared weight table.
+    # The caller must provide a stable, host-local model/checkpoint identity.
+    namespace = os.environ.get("VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE")
+    checkpoint = os.environ.get("VLLM_ASCEND_SHARED_ENGRAM_CHECKPOINT_ID")
+    if not namespace or not checkpoint:
+        raise RuntimeError(
+            "Cross-service Engram sharing requires "
+            "VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE and "
+            "VLLM_ASCEND_SHARED_ENGRAM_CHECKPOINT_ID"
+        )
+    layer_key = getattr(module, "prefix", None) or getattr(
+        module, "layer_hash_index", None
     )
+    if layer_key is None:
+        raise RuntimeError("Engram shared table requires an immutable layer key")
     return (
-        f"{namespace}|slot={module.layer_hash_index}|rows={module.part_num_embeddings}|"
+        f"namespace={namespace}|checkpoint={checkpoint}|"
+        f"layer={layer_key}|slot={module.layer_hash_index}|rows={module.part_num_embeddings}|"
         f"dim={module.dim}|heads={module.n_hash_cols}|head_start={module.head_start}|"
         f"tp={module.tp_size}|dtype={module.storage_dtype}|block={module.block_size}"
     )
@@ -61,6 +72,7 @@ class AFDCrossServiceSharedUvaBuffer:
         self._lock_fd = None
         self._backing_fd = None
         self.shared_owner = False
+        self._status_written = False
         self._is_primary = buffer_name == "_codes_uva"
         self._module_ref = weakref.ref(module)
         self._ptrs_name = f"{buffer_name}_ptrs"
@@ -74,6 +86,7 @@ class AFDCrossServiceSharedUvaBuffer:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         shared_key = _table_key(module)
         table_token = _token(shared_key)
+        self._table_token = table_token
         buffer_token = _token(
             f"{shared_key}|{buffer_name}|{tuple(shape)}|{dtype}|{self.row_bytes}"
         )
@@ -83,6 +96,8 @@ class AFDCrossServiceSharedUvaBuffer:
         self.shared_ready_path = self._ready_path
 
         self._acquire_or_create(size)
+        if self._is_primary and self.shared_owner:
+            self._write_status("creating")
         try:
             self.mm = mmap.mmap(
                 self._backing_fd,
@@ -125,8 +140,19 @@ class AFDCrossServiceSharedUvaBuffer:
                 device=device,
             )
             module.register_buffer(self._ptrs_name, self.ptrs, persistent=False)
-        except BaseException:
-            self.close()
+        except BaseException as initialization_error:
+            if self._is_primary and self.shared_owner:
+                try:
+                    self._write_status(
+                        "error",
+                        f"{type(initialization_error).__name__}: {initialization_error}",
+                    )
+                except Exception as status_error:
+                    logger.error("Failed to publish Engram initialization error: %s", status_error)
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                logger.error("Engram shared-buffer cleanup failed: %s", cleanup_error)
             raise
 
         if self._is_primary:
@@ -205,8 +231,17 @@ class AFDCrossServiceSharedUvaBuffer:
     def _write_status(self, state: str, message: str = "") -> None:
         tmp = f"{self._ready_path}.{os.getpid()}.{time.time_ns()}.tmp"
         with open(tmp, "w", encoding="utf-8") as stream:
-            json.dump({"state": state, "pid": os.getpid(), "message": message}, stream)
+            json.dump(
+                {
+                    "state": state,
+                    "generation": self._table_token,
+                    "pid": os.getpid(),
+                    "message": message,
+                },
+                stream,
+            )
         os.replace(tmp, self._ready_path)
+        self._status_written = True
 
     def mark_shared_ready(self) -> None:
         if self._is_primary:
@@ -230,6 +265,8 @@ class AFDCrossServiceSharedUvaBuffer:
             except (FileNotFoundError, json.JSONDecodeError, OSError):
                 status = None
             if status is not None:
+                if status.get("generation") != self._table_token:
+                    raise RuntimeError("Engram shared-table generation does not match this attachment")
                 if status.get("state") == "ready":
                     return
                 if status.get("state") == "error":
@@ -237,6 +274,19 @@ class AFDCrossServiceSharedUvaBuffer:
                         "Engram shared table owner failed to load weights: "
                         + str(status.get("message", "unknown error"))
                     )
+                if status.get("state") == "aborted":
+                    raise RuntimeError(
+                        "Engram shared table owner aborted initialization: "
+                        + str(status.get("message", "unknown error"))
+                    )
+                owner_pid = status.get("pid")
+                if owner_pid and int(owner_pid) != os.getpid():
+                    try:
+                        os.kill(int(owner_pid), 0)
+                    except ProcessLookupError as exc:
+                        raise RuntimeError(
+                            "Engram shared table owner exited before publishing readiness"
+                        ) from exc
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Timed out after {timeout:.0f}s waiting for Engram shared table owner to load weights"
@@ -258,34 +308,57 @@ class AFDCrossServiceSharedUvaBuffer:
                 os.unlink(self._backing_path)
             except FileNotFoundError:
                 pass
-            if self._is_primary:
-                try:
-                    os.unlink(self._ready_path)
-                except FileNotFoundError:
-                    pass
+            # Keep an error/aborted marker visible to peers. A future owner
+            # removes stale status before creating the next generation.
         finally:
             os.close(fd)
 
     def close(self) -> None:
+        errors = []
+        unregister_ok = True
         module = self._module_ref()
         if module is not None and self.ptrs is not None and getattr(module, self._ptrs_name, None) is self.ptrs:
             delattr(module, self._ptrs_name)
         if self.pointer is not None and self.pointer.value:
             if self.ptrs is not None and self.ptrs.device.type == "npu":
                 torch.npu.synchronize()
-            rc = self.lib.aclrtHostUnregister(self.pointer)
-            if rc:
-                raise RuntimeError("aclrtHostUnregister failed for shared Engram: rc=%d" % rc)
-        self.pointer = ctypes.c_void_p()
+            try:
+                rc = self.lib.aclrtHostUnregister(self.pointer)
+                if rc:
+                    raise RuntimeError("aclrtHostUnregister failed for shared Engram: rc=%d" % rc)
+            except Exception as exc:
+                errors.append(exc)
+                unregister_ok = False
+            else:
+                self.pointer = ctypes.c_void_p()
+        if not unregister_ok:
+            # Keep the mapping and file descriptors live so a later close can
+            # retry the unregister operation without losing its only handle.
+            raise RuntimeError(
+                "Engram shared-buffer cleanup failed: " + "; ".join(map(str, errors))
+            ) from errors[0]
         self.tensor = None
         self.ptrs = None
         if self.mm is not None:
-            self.mm.close()
-            self.mm = None
+            try:
+                self.mm.close()
+            except Exception as exc:
+                errors.append(exc)
+            else:
+                self.mm = None
         if self._backing_fd is not None:
-            os.close(self._backing_fd)
-            self._backing_fd = None
-        self._release_lock()
+            try:
+                os.close(self._backing_fd)
+            except Exception as exc:
+                errors.append(exc)
+            else:
+                self._backing_fd = None
+        try:
+            self._release_lock()
+        except Exception as exc:
+            errors.append(exc)
+        if errors:
+            raise RuntimeError("Engram shared-buffer cleanup failed: " + "; ".join(map(str, errors))) from errors[0]
 
 
 _NATIVE_LOAD_CHECKPOINT = embedding.AscendParallelEngramEmbedding.load_checkpoint
@@ -296,15 +369,26 @@ def _afd_load_checkpoint(self, model_path, key, chunk_rows=65536):
         return _NATIVE_LOAD_CHECKPOINT(self, model_path, key, chunk_rows)
     if not isinstance(getattr(self, "_codes_uva", None), AFDCrossServiceSharedUvaBuffer):
         return _NATIVE_LOAD_CHECKPOINT(self, model_path, key, chunk_rows)
+    previous_load = getattr(self, "_afd_shared_load_identity", None)
+    current_load = (os.fspath(model_path), str(key), int(chunk_rows))
+    if previous_load is not None:
+        if previous_load != current_load:
+            raise RuntimeError(
+                "Engram shared table cannot be reloaded with a different "
+                "checkpoint, key, or chunk size"
+            )
+        return
     if not getattr(self, "_shared_table_owner", False):
         logger.info("Engram table %s is waiting for the shared table owner to finish loading", key)
         self._codes_uva.wait_shared_ready()
+        self._afd_shared_load_identity = current_load
         return
     try:
         self._load_into_storage(model_path, key, chunk_rows)
     except Exception as exc:
         self._codes_uva.mark_shared_error(f"{type(exc).__name__}: {exc}")
         raise
+    self._afd_shared_load_identity = current_load
     self._codes_uva.mark_shared_ready()
 
 

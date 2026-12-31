@@ -44,10 +44,14 @@ def use_chunked_registration(config):
     )
     chunk_mib = int(os.getenv("P2_ENGRAM_REGISTER_MIB", "0") or "0")
     chunked = enabled and chunk_mib > 0
+    # Sharing is deliberately opt-in until checkpoint identity and lifecycle
+    # invariants have been configured by the deployment.
     cross_service = (
         enabled
         and not chunked
-        and os.getenv("AFD_ENGRAM_SHARED_ACROSS_SERVICES", "1") != "0"
+        and os.getenv("AFD_ENGRAM_SHARED_ACROSS_SERVICES", "0") == "1"
+        and bool(os.getenv("VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE"))
+        and bool(os.getenv("VLLM_ASCEND_SHARED_ENGRAM_CHECKPOINT_ID"))
     )
     if not chunked and not cross_service:
         yield
@@ -80,7 +84,18 @@ def use_chunked_registration(config):
             if cross_service:
                 # Registering the shared pages is the cross-service path; the
                 # process-private VMM mapping cannot be shared with a peer.
-                with patch.object(embedding, "local_vmm_available", lambda _group: False):
+                # Keep the override tied to the construction thread. Any
+                # nested or unrelated construction keeps the native result.
+                native_local_vmm_available = embedding.local_vmm_available
+
+                def scoped_local_vmm_available(group):
+                    if threading.get_ident() == owner:
+                        return False
+                    return native_local_vmm_available(group)
+
+                with patch.object(
+                    embedding, "local_vmm_available", scoped_local_vmm_available
+                ):
                     yield
             else:
                 yield

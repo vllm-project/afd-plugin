@@ -56,6 +56,14 @@ export AFD_FORCE_SPAWN_MULTIPROCESSING=1 HCCL_OP_EXPANSION_MODE=AIV
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export TASK_QUEUE_ENABLE=1
 unset ASCEND_LAUNCH_BLOCKING AFD_FORCE_BALANCED_TOPK_IDS BATCH_SIZE_FACTOR
+
+# Cross-service Engram sharing is opt-in. Both services must use the same
+# host-local namespace and immutable checkpoint revision. Leave the feature
+# disabled unless these values are controlled by the deployment.
+export AFD_ENGRAM_SHARED_ACROSS_SERVICES=1
+export VLLM_ASCEND_SHARED_ENGRAM_NAMESPACE=dsv41-flash-host0
+export VLLM_ASCEND_SHARED_ENGRAM_CHECKPOINT_ID="dsv41-flash-immutable-revision"
+
 python -c 'from afd_plugin.compat.npu.afd_async_mxfp_stack import check_afd_async_mxfp_stack; print(check_afd_async_mxfp_stack())' || exit 1
 bind=false
 log_dir=$(mktemp -d)

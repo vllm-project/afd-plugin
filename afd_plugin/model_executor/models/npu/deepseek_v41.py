@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers import fused_moe
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm_ascend.device.hardware_profile import (
@@ -514,12 +515,35 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
     def __init__(self, *, vllm_config, prefix=""):
         from afd_plugin.compat.patches.npu.engram_uva import use_chunked_registration
         from afd_plugin.compat.patches.npu.engram_shared import (
+            AFDCrossServiceSharedUvaBuffer,
             install_cross_service_engram_loaders,
         )
 
-        with use_chunked_registration(vllm_config):
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
-            install_cross_service_engram_loaders(self)
+        try:
+            with use_chunked_registration(vllm_config):
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+                install_cross_service_engram_loaders(self)
+        except BaseException as initialization_error:
+            # A peer waiting on the primary codes table must observe setup
+            # failures from any Engram buffer, including failures before the
+            # checkpoint loader is installed.
+            try:
+                for module in self.modules():
+                    buffer = getattr(module, "_codes_uva", None)
+                    if (
+                        isinstance(buffer, AFDCrossServiceSharedUvaBuffer)
+                        and buffer.shared_owner
+                    ):
+                        buffer.mark_shared_error(
+                            f"{type(initialization_error).__name__}: "
+                            f"{initialization_error}"
+                        )
+            except Exception as status_error:
+                logger.warning(
+                    "Failed to publish Engram model initialization error: %s",
+                    status_error,
+                )
+            raise
         self.uses_local_replay = uses_v41_local_replay(vllm_config)
         if (
             self.uses_local_replay
