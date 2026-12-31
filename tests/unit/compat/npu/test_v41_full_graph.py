@@ -129,7 +129,7 @@ def test_use_v41_a5_padding_mask_restores_and_masks(monkeypatch, torch):
     assert swa_cls._prepare_query_inputs is orig_fn
 
 
-def test_mask_padded_a5_ori_topk_length_dedupes_per_microbatch():
+def test_mask_padded_a5_ori_topk_length_dedupes_per_microbatch(torch):
     from unittest.mock import patch
 
     def _make_inputs():

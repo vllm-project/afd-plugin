@@ -7,7 +7,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from afd_plugin.model_executor.ffn.npu.expert_weights import (
     expert_weight_bundle,

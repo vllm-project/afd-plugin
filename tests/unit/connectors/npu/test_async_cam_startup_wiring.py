@@ -17,10 +17,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, call
 
-# Real torch, imported at collection time before the fake runtime registers
-# its stub torch; tests that need the stub import torch inside the test body.
 import pytest
-import torch
 
 from afd_plugin.compat.npu.feature_validation import (
     fail_if_unsupported_npu_afd_features,
@@ -3204,7 +3201,13 @@ def test_pd_loader_offload_rejects_plain_object(pd_runner):
     assert "offload_loader_to_cpu" in connector.graph_startup.plan.executor_error
 
 
-def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(pd_runner):
+@pytest.fixture(scope="module")
+def real_torch():
+    # Resolve before the function-scoped PD fixture installs the torch stub.
+    return pytest.importorskip("torch")
+
+
+def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(real_torch, pd_runner):
     """The offload copies NZ-packed memory once and re-axes the CPU copy."""
     import sys
 
@@ -3212,16 +3215,16 @@ def test_loader_tensor_to_cpu_copies_packed_rows_and_restores_axes(pd_runner):
         "afd_plugin.v1.worker.npu.async_ffn_model_runner"
     ]._loader_tensor_to_cpu
     # Post-load MXFP4 exposes a logical view transposed over NZ-packed rows.
-    packed = torch.zeros(2, 8, 4)
+    packed = real_torch.zeros(2, 8, 4)
     logical = packed.transpose(1, 2)
     out = helper(logical)
     assert out.shape == (2, 4, 8)
     assert out.permute(0, 2, 1).is_contiguous()
     assert (out.permute(0, 2, 1) == packed).all()
     # Layouts without a contiguous packed twin pass through unchanged.
-    flat = torch.zeros(2, 8)
+    flat = real_torch.zeros(2, 8)
     assert helper(flat) is flat
-    plain = torch.zeros(2, 8, 4, 6)
+    plain = real_torch.zeros(2, 8, 4, 6)
     assert helper(plain) is plain
 
 
