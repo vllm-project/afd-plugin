@@ -612,6 +612,7 @@ def test_full_graph_prepares_metadata_for_padded_tail_stage(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
     runner._shares_mla_block_tables = True
+    runner._varlen_prefill_graphs = False
     runner._stage_rope_buffers = [{}, {}]
     calls = []
 
@@ -670,6 +671,7 @@ def test_stage_prepare_uses_independent_builders_and_detaches_cache(
     runner.parallel_config = object()
     runner.vllm_config = SimpleNamespace(additional_config={})
     runner._shares_mla_block_tables = False
+    runner._varlen_prefill_graphs = False
     runner._stage_block_tables = [None, None]
     runner.ubatch_seq_lens = [torch.empty(2), torch.empty(2)]
     calls = []
@@ -946,7 +948,9 @@ def test_async_native_children_keep_request_prefix_and_parent_padding(monkeypatc
 @pytest.mark.parametrize("async_dp", [False, True])
 def test_native_factory_allows_local_async_dbo_only(monkeypatch, dp_size, async_dp):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(use_ubatching=True, data_parallel_size=dp_size),
+        parallel_config=SimpleNamespace(
+            use_ubatching=True, enable_dbo=True, data_parallel_size=dp_size
+        ),
         additional_config={
             "afd": {
                 "connector": "CAMAsyncAFDConnector"

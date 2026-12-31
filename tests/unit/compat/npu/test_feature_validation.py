@@ -214,6 +214,31 @@ def test_a5_v41_eager_admission(a5_bf16, role, architecture):
     fail_if_unsupported_npu_afd_features(config)
 
 
+@pytest.mark.parametrize("pd_role", [None, "pa", "da"])
+def test_a5_v41_graph_admission_requires_pd_attention(a5_bf16, pd_role):
+    extra = {"dynamicQuant": 0}
+    if pd_role is not None:
+        extra.update(
+            cam_v2_pd_role=pd_role, attention_topology=pd_role, attn_ranks_per_dp=1
+        )
+    architecture = "DeepseekV41ForCausalLM"
+    config = _config_with(
+        role="attention",
+        model={"dtype": a5_bf16, "architecture": architecture, "enforce_eager": False},
+        extra_config=extra,
+        tensor_parallel_size=1,
+        cudagraph_mode="FULL",
+        **ASYNC_CAM,
+    )
+    config.model_config.hf_config.architectures = [architecture]
+    with (
+        nullcontext()
+        if pd_role
+        else pytest.raises(RuntimeError, match="requires eager execution")
+    ):
+        fail_if_unsupported_npu_afd_features(config)
+
+
 @pytest.mark.parametrize("pd_role", ["pa", "da"])
 @pytest.mark.parametrize("num_ubatches", [1, 2, 3])
 def test_a5_generic_cam_pa_does_not_inherit_da_ubatching(

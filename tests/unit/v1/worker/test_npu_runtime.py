@@ -870,6 +870,7 @@ def test_npu_attention_runner_load_model_initializes_connector_after_weights(
     connector = _LifecycleConnector(events)
     runner = object.__new__(attention_model_runner.AFDNPUAttentionModelRunnerV2)
     runner.connector = connector
+    runner.speculative_config = None
     runner.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(use_ubatching=use_ubatching),
     )
