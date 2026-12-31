@@ -13,6 +13,7 @@ primary_code_paths:
   - "afd_plugin/validation.py"
   - "afd_plugin/py.typed"
   - "afd_plugin/v1/__init__.py"
+  - "afd_plugin/v1/fault_tolerance/**/*.py"
   - "afd_plugin/v1/worker/__init__.py"
   - "afd_plugin/v1/worker/npu/__init__.py"
   - "pyproject.toml"
@@ -24,6 +25,7 @@ validation_paths:
   - "tests/unit/config/**"
   - "tests/unit/package/test_package.py"
   - "tests/unit/test_envs.py"
+  - "tests/unit/test_sync_attention_gate_validation.py"
   - "tests/unit/v1/worker/test_model_runner_v2.py"
   - "tests/unit/v1/worker/test_runtime_classpaths.py"
 upstream_refs:

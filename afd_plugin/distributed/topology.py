@@ -98,6 +98,11 @@ def resolve_role_rank(vllm_config: VllmConfig, config: AFDConfig) -> int:
                 f"Invalid local AFDPD rank {role_rank} for {placement.role}"
             )
         role_rank = placement.source_rank_mapping[role_rank]
+    # Offsets belong to the CAM role, never to the native process group.
+    elif config.dp_rank_offset is not None:
+        role_rank += config.dp_rank_offset * tp_size
+    elif config.ep_rank_offset is not None:
+        role_rank += config.ep_rank_offset
     if config.role == "attention":
         role_size = config.num_attention_ranks
     elif config.role == "ffn":

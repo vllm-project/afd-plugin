@@ -36,6 +36,7 @@ def camp2p_config(
 def npu_parallel_config(**overrides):
     values = {
         "data_parallel_size": 1,
+        "data_parallel_size_local": 1,
         "data_parallel_rank": 0,
         "enable_dbo": False,
         "use_ubatching": False,
@@ -122,7 +123,10 @@ def npu_vllm_config(
         ),
         speculative_config=speculative_config,
         kv_transfer_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=16, async_scheduling=False
+        ),
     )
 
 

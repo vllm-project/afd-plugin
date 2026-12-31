@@ -297,7 +297,9 @@ def ensure_afd_async_ops_available(*, cam_v2: bool = False) -> None:
         )
 
         if not hasattr(_C_ascend, "CamV2Owner"):
-            raise RuntimeError("Rebuild the Ascend 950 extension with AFD_CAM_V2_ENABLE=1")
+            raise RuntimeError(
+                "Rebuild the Ascend 950 extension with AFD_CAM_V2_ENABLE=1"
+            )
         _configure_provider()
         # The native resolver checks ABI markers and the defining DSO of each export.
         _C_ascend.resolve_v2_operator_providers()
@@ -346,6 +348,21 @@ def ensure_afd_async_ops_available(*, cam_v2: bool = False) -> None:
             f"Async CAM ACLNN library {path} is missing {', '.join(missing)}. "
             "Rebuild the matching AFD vendor package with AFD_SKIP_ACLNN_BUILD=0."
         )
+
+
+def ensure_push_graph_recovery_available() -> None:
+    """Fail closed on a partial Python, binding or A3 vendor upgrade."""
+    import torch
+
+    schema = torch.ops.afd_ascend.afd_async_dispatch_recv.default._schema
+    if not any(arg.name == "empty_layer_id" for arg in schema.arguments):
+        raise RuntimeError("Rebuild the AFD AsyncPush extension for graph recovery")
+    path = os.environ.get(AFD_CUST_OPAPI_ENV) or "libopapi.so"
+    vendor = ctypes.CDLL(path)
+    for op in ("DispatchSend", "DispatchRecv", "CombineSend"):
+        symbol = f"aclnnAfdAsync{op}GraphRecoveryV1"
+        if not hasattr(vendor, symbol) or getattr(vendor, symbol)() != 1:
+            raise RuntimeError(f"Rebuild AFD vendor package: {path} lacks {symbol}")
 
 
 # Public spellings used by older connector integrations.

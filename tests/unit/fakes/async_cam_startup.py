@@ -30,6 +30,12 @@ class MemoryStore:
             assert self.condition.wait_for(lambda: key in self.values, timeout=3)
             return self.values[key]
 
+    def compare_set(self, key, expected, desired):
+        with self.condition:
+            if self.values.get(key, b"") == expected.encode():
+                self.set(key, desired)
+            return self.values[key]
+
     def check(self, keys):
         assert not self.closed, "Store used after release"
         with self.condition:

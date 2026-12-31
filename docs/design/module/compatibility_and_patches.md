@@ -9,6 +9,7 @@ primary_code_paths:
   - "afd_plugin/compat/__init__.py"
   - "afd_plugin/compat/vllm.py"
   - "afd_plugin/compat/npu/__init__.py"
+  - "afd_plugin/compat/npu/afd_async_mxfp_stack.py"
   - "afd_plugin/compat/npu/feature_validation.py"
   - "afd_plugin/compat/npu/routing_ids.py"
   - "afd_plugin/compat/npu/runtime.py"

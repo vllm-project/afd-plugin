@@ -17,6 +17,7 @@ from afd_plugin.config import (
     AFDConfig,
     parse_afd_config,
 )
+from afd_plugin.config_utils import coerce_extra_bool, coerce_extra_positive_int
 from afd_plugin.distributed.cam_v2_pd import (
     DA_MAX_WINDOWS,
     cam_v2_pd_placement,
@@ -92,6 +93,160 @@ def cam_receive_capacity() -> int:
     return capacity
 
 
+def recovery_attention_features(config: VllmConfig) -> tuple[str, ...]:
+    """Resolved Attention execution paths that must drain on the executor."""
+    parallel = config.parallel_config
+    features = []
+    if resolve_execution_plan(config).uses_dbo:
+        features.append("dbo")
+    if parallel.use_sequence_parallel_moe:
+        features.append("sp")
+    if config.scheduler_config.async_scheduling:
+        features.append("async")
+    if config.speculative_config is not None:
+        features.append(
+            "draft" if config.speculative_config.enforce_eager else "draft_graph"
+        )
+    return tuple(features)
+
+
+def ordered_attention_finish(config: VllmConfig) -> bool:
+    # DBO joins its receive-hook owners at the native step boundary. Sampling
+    # can also still own a draft proposal or an outstanding output copy.
+    return (
+        config.parallel_config.tensor_parallel_size > 1
+        or not config.model_config.enforce_eager
+        or bool(recovery_attention_features(config))
+    )
+
+
+def supports_online_executor(config: VllmConfig, afd: AFDConfig) -> bool:
+    """Check the local executor, independently of the remote Attention width."""
+    parallel = config.parallel_config
+    backend = parallel.distributed_executor_backend
+    if afd.is_ffn_server:
+        # Both executors bind one control pipe per TP1 FFN EngineCore.
+        return parallel.tensor_parallel_size == 1 and backend in ("uni", "mp")
+    return backend == ("mp" if parallel.tensor_parallel_size > 1 else "uni")
+
+
+def validate_recovery_runtime(
+    config: VllmConfig, afd: AFDConfig, *, graph_peer: bool = False
+) -> None:
+    """Shared startup restrictions for the frontend and EngineCore."""
+    parallel = config.parallel_config
+    extra = afd.connector_extra_config
+    width = coerce_extra_positive_int(
+        extra.get("attn_ranks_per_dp", 1), field_name="attn_ranks_per_dp"
+    )
+    attention = afd.is_attention_server
+    graph = not config.model_config.enforce_eager
+    plan = resolve_execution_plan(config)
+    # Serial microbatches do not own the paired DBO receive hooks. Never
+    # admit them through the plain TP1 eager fast path below.
+    if (
+        plan.uses_serial_microbatch
+        or config.model_config.hf_text_config.model_type != "deepseek_v4"
+        or config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "AFD recovery requires DeepSeek-V4 without serial microbatching "
+            "or KV transfer"
+        )
+    # Aborting an unfinished prefill does not invalidate cached block hashes.
+    if attention and config.cache_config.enable_prefix_caching:
+        raise ValueError("AFD recovery requires disabling prefix caching on Attention")
+    spec = config.speculative_config
+    if (
+        parallel._api_process_count != 1
+        or parallel.tensor_parallel_size != (width if attention else 1)
+        or parallel.data_parallel_size_local != parallel.data_parallel_size
+        or (
+            plan.uses_dbo
+            and (
+                not attention or graph or parallel.num_ubatches != 2 or spec is not None
+            )
+        )
+    ):
+        raise ValueError(
+            "AFD recovery requires a single frontend, local matching Attention TP "
+            "and FFN TP1; DBO needs two Eager A microbatches without speculation"
+        )
+    graph_world = graph or graph_peer
+    features = recovery_attention_features(config)
+    advanced = spec is not None or (attention and bool(features))
+    if width == 1 and not graph_world and not advanced:
+        return
+    pull = coerce_extra_bool(
+        extra.get("ffn_mega_moe", False), field_name="ffn_mega_moe"
+    )
+    if afd.num_attention_ranks % width:
+        raise ValueError("AFD recovery requires complete Attention TP domains")
+    if pull and (
+        graph_world
+        or not supports_online_executor(config, afd)
+        or not (
+            (width == 1 and features == ("draft",)) or (width == 2 and not features)
+        )
+    ):
+        raise ValueError(
+            "MegaPull recovery requires synchronous eager execution: "
+            "Attention TP1 uni or plain TP2 mp, FFN TP1 uni or mp"
+        )
+    restricted = graph_world or advanced or pull
+    if restricted:
+        modes = {"FULL", "FULL_DECODE_ONLY"} if attention else {"FULL"}
+        if (
+            width not in (1, 2, 4)
+            or (
+                graph
+                and (
+                    config.compilation_config.cudagraph_mode.name not in modes
+                    or config.compilation_config.mode != 0
+                )
+            )
+            or config.lora_config is not None
+            or (
+                spec is not None
+                and (
+                    spec.method != "dspark"
+                    or (attention and not graph and not spec.enforce_eager)
+                )
+            )
+            or parallel.enable_eplb
+            or coerce_extra_positive_int(
+                extra.get("dynamicQuant", 0), field_name="dynamicQuant"
+            )
+            != 1
+        ):
+            raise ValueError(
+                "advanced, graph or multi-TP recovery requires DeepSeek-V4 "
+                "TP1/TP2/TP4, dynamicQuant=1, mode 0 FULL "
+                "(A also FULL_DECODE_ONLY), "
+                "no LoRA, non-DSpark speculation, or EPLB"
+            )
+    if attention and (
+        (width > 1 and parallel.distributed_executor_backend != "mp")
+        or parallel.nnodes_within_dp != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or (
+            parallel.use_sequence_parallel_moe
+            and (
+                width <= 1
+                or parallel.data_parallel_size <= 1
+                or not parallel.enable_expert_parallel
+                or parallel.all2all_backend != "allgather_reducescatter"
+            )
+        )
+    ):
+        raise ValueError(
+            "multi-TP recovery requires local mp and no PP or CP; "
+            "Attention SP requires TP>1, local DP>1 and EP allgather_reducescatter"
+        )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (
@@ -110,6 +265,21 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         else afd_config.num_ffn_ranks
     )
     distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    offset = afd_config.role_rank_offset
+    if offset is not None:
+        if parallel.data_parallel_size_local != parallel.data_parallel_size:
+            raise RuntimeError("AFD rank offsets require a complete native DP group")
+        start = (
+            offset * parallel.tensor_parallel_size
+            if afd_config.is_attention_server
+            else offset
+        )
+        if start + distributed > configured:
+            raise RuntimeError(
+                f"AFD {afd_config.role} worker range [{start}, {start + distributed}) "
+                f"exceeds the configured role size {configured}"
+            )
+        return
     if configured != distributed:
         raise RuntimeError(
             f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "
@@ -466,6 +636,9 @@ __all__ = [
     "expected_npu_worker_qualname",
     "expected_worker_qualname",
     "normalize_qualname",
+    "ordered_attention_finish",
+    "recovery_attention_features",
+    "validate_recovery_runtime",
     "validate_gpu_model_runner_v2_config",
     "validate_npu_model_runner_v2_config",
     "validate_afd_world_size",

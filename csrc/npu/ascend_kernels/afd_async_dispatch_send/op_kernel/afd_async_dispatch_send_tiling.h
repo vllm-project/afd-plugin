@@ -29,6 +29,7 @@ struct AfdAsyncDispatchSendInfo {
     uint32_t tpSize;
     uint64_t totalUbSize;
     uint64_t totalWorkspaceSize;
+    uint32_t cancelEnabled;
     uint32_t layerIndex;
     int dynamicQuant;
 };

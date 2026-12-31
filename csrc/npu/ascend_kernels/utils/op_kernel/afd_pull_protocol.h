@@ -39,7 +39,10 @@ public:
         MakeLayout(shape_, layout_);
         const auto ctx = reinterpret_cast<__gm__ HcclOpResParam *>(
             AscendC::GetHcclContext<AscendC::HCCL_GROUP_ID_0>());
-        if (ctx->winSize < layout_.bytes || ctx->rankSize != shape_.attnRanks + shape_.ffnRanks ||
+        inboxStride_ = ReadState(INBOX_STRIDE);
+        if (ctx->winSize < layout_.bytes ||
+            (inboxStride_ && !FitsInbox(shape_, layout_, inboxStride_, ctx->winSize)) ||
+            ctx->rankSize != shape_.attnRanks + shape_.ffnRanks ||
             ctx->localUsrRankId != rank_) {
             if (id_ == 0) WriteState(FAILURE, -7);
         }
@@ -79,7 +82,22 @@ public:
     __aicore__ int64_t ReadState(uint32_t field) { return Read(state_ + field * 8ULL); }
     __aicore__ void WriteState(uint32_t field, int64_t value) { Write(state_ + field * 8ULL, value); }
 
-    __aicore__ void Initialize() {
+    __aicore__ void Initialize(uint64_t stride) {
+        if (stride) {
+            const auto ctx = reinterpret_cast<__gm__ HcclOpResParam *>(
+                AscendC::GetHcclContext<AscendC::HCCL_GROUP_ID_0>());
+            if (!FitsInbox(shape_, layout_, stride, ctx->winSize)) {
+                if (id_ == 0) WriteState(FAILURE, -7);
+                return;
+            }
+            if (id_ == 0) WriteState(INBOX_STRIDE, stride);
+            // pull-initialized fences all local resets before any A publishes.
+            if (rank_ >= shape_.attnRanks) {
+                for (uint32_t a = id_; a < shape_.attnRanks; a += cores_)
+                    Write(Peer(rank_) + a * stride + COMMIT * ALIGNMENT, 0);
+                return;
+            }
+        }
         if (rank_ >= shape_.attnRanks) return;
         AscendC::SyncAll<true>();
         if (ReadState(FAILURE)) return;
@@ -128,7 +146,7 @@ public:
                 bool ready = true;
                 int64_t layer = -1;
                 for (uint32_t s = 0; s < shape_.tp; ++s) {
-                    const auto header = Peer(source + s) + layout_.header;
+                    const auto header = Publication(source + s);
                     const auto commit = Read(header + COMMIT * ALIGNMENT);
                     if (commit < expected) { ready = false; break; }
                     AscendC::GlobalTensor<int64_t> gm;
@@ -149,6 +167,8 @@ public:
                     layer = currentLayer;
                     if (Read(header + COMMIT * ALIGNMENT) != commit) { ready = false; break; }
                 }
+                // Never claim or advance a partial TP domain. Another domain
+                // can still run even if this source will never publish again.
                 if (!ready) continue;
                 const auto mapSize = ReadState(MAP_SIZE);
                 if (layer < 0 || layer >= mapSize ||
@@ -174,7 +194,8 @@ public:
         uint64_t total = 0;
         for (uint32_t s = 0; s < shape_.tp; ++s) {
             AscendC::GlobalTensor<int64_t> gm;
-            gm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(Peer(source + s) + layout_.counts));
+            const auto header = Publication(source + s);
+            gm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(header + (layout_.counts - layout_.header)));
             auto counts = counts_.Get<int64_t>();
             AscendC::DataCopyPad(counts, gm,
                 {1U, uint32_t(8 * shape_.ffnRanks * shape_.experts), 0U, 0U, 0U},
@@ -196,7 +217,7 @@ public:
                 }
             }
             if (sourceTotal > shape_.sourceCapacity * shape_.topK ||
-                uint64_t(Read(Peer(source + s) + layout_.header + ROWS * ALIGNMENT)) != sourceTotal) {
+                uint64_t(Read(header + ROWS * ALIGNMENT)) != sourceTotal) {
                 if (id_ == 0) Fail(source, -5);
                 return 0;
             }
@@ -230,7 +251,7 @@ public:
         const auto sequence = ReadState(ACTIVE_SEQUENCE);
         if (!ReadState(FAILURE)) {
             for (uint32_t s = 0; s < shape_.tp; ++s) {
-                if (Read(Peer(source + s) + layout_.header + COMMIT * ALIGNMENT) != sequence) {
+                if (Read(Publication(source + s) + COMMIT * ALIGNMENT) != sequence) {
                     Fail(source, -9); break;
                 }
             }
@@ -316,7 +337,25 @@ public:
         }
     }
 
+    // WaitCombine has crossed its all-lane fence. Keep the original BF16
+    // shard shape for the model's TP gather, without reading any return rows.
+    __aicore__ void CancelledShard(GM_ADDR output, uint32_t rows) {
+        if (!inboxStride_ || shape_.tp != 2) return;
+        const uint32_t words = shape_.hidden * sizeof(uint16_t) / sizeof(uint32_t);
+        auto zero = row_.Get<uint32_t>();
+        AscendC::GlobalTensor<uint32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(output));
+        AscendC::Duplicate(zero, uint32_t(0), words);
+        Fence<AscendC::HardEvent::V_MTE3>();
+        for (uint32_t row = id_; row < rows; row += cores_)
+            AscendC::DataCopy(dst[uint64_t(row) * words], zero, words);
+        Fence<AscendC::HardEvent::MTE3_S>();
+    }
+
 private:
+    __aicore__ GM_ADDR Publication(uint32_t source) {
+        return Peer(inboxStride_ ? rank_ : source) + PublicationOffset(layout_, inboxStride_, source);
+    }
     __aicore__ GM_ADDR Peer(uint32_t rank) { return Window(rank, rank_); }
     __aicore__ void LoadSnapshot(GM_ADDR batch) {
         AscendC::GlobalTensor<int64_t> gm;
@@ -351,6 +390,7 @@ private:
     GM_ADDR state_;
     Shape shape_;
     Layout layout_{};
+    uint64_t inboxStride_;
     uint32_t rank_, cores_, id_;
     AscendC::TPipe &pipe_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> control_, metadata_, counts_, groups_, row_;

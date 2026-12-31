@@ -60,7 +60,7 @@ The 910C/A3 ModelRunnerV2 Async CAM contract is:
   and pass `--compilation-config '{"cudagraph_mode":"FULL"}'`, following the narrow
   W4A8/W8A8 runtime contract in the linked Async FFN guide;
 - PP=PCP=DCP=1, static expert placement, and each role's configured rank count
-  equal to its DP x TP size;
+  equal to its DP x TP size when offsets are omitted;
 - `attn_ranks_per_dp` equal to Attention TP, and Attention
   `--max-num-batched-tokens` divisible by that TP size;
 - `dynamicQuant=1` for DeepSeek-V4 Flash W4A8 or W8A8.
@@ -158,9 +158,9 @@ For `A = num_attention_ranks` and `F = num_ffn_ranks`:
 - world size is `A + F`;
 - each role rank must be unique and within its role's configured rank count.
 
-Attention ranks are `DP x TP`. `attn_ranks_per_dp` must equal the Attention TP
+In CAM V1, Attention ranks are `DP x TP`. `attn_ranks_per_dp` must equal the Attention TP
 width passed to CAM. Before connector initialization, the connector factory
-resolves the effective role rank as:
+resolves the effective role rank with omitted offsets as:
 
 ```text
 role_rank =
@@ -170,6 +170,14 @@ role_rank =
 The role rank is runtime state, not public configuration. vLLM's global DP
 rank already includes `data_parallel_start_rank`, and the connector factory
 uses one shared resolver before constructing any connector.
+
+With explicit A3 compact CAM service offsets, each frontend starts its own complete native DP
+group. FFN uses the global role rank for expert allocation, checkpoint filtering
+and slot selection in target and DSpark. Use a default vLLM model loader (for
+example `auto` or `safetensors`). Eager Attention waits for a dispatch/combine
+round trip on each local TP worker. FULL also waits for FFN graph capture and
+receiver readiness. See the [offset configuration](../configuration.md) and
+[four-service example](../../recipe/npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md#independently-numbered-services).
 
 For example, a DP3TP2 Attention + DP2TP1/EP2 FFN topology uses:
 
@@ -228,12 +236,13 @@ Enable native DBO through Attention CLI flags, not connector extra config.
 | Field | Type | Default | Meaning and constraint |
 | --- | --- | --- | --- |
 | `dynamicQuant` | `int` | `0` | The A3 layered FFN uses `1` for quantized activations and scale tensors; the 950 eager W4A8MXFP case uses `0` for BF16 transport and expert-side block quantization. |
-| `ffn_mega_moe` | `bool` | `false` | Selects Mega FFN with Pull transport; requires `dynamicQuant=1` and the same setting on all A/F ranks. See the [Pull execution session](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session). |
-| `attn_ranks_per_dp` | `int` | `1` | Positive Attention TP rank count per DP replica. It is the CAM Attention grouping width and is independent of the FFN process's local TP size. |
+| `ffn_mega_moe` | `bool` | `false` | Selects [A3 MegaPull](../design/npu/async_ffn_runtime.md#opt-in-pull-execution-session) with the native FFN backend; requires `dynamicQuant=1` and the same setting on all A/F ranks. |
+| `attn_ranks_per_dp` | `int` | `1` | Attention ranks per DP: TP on V1, TP × PCP on V2. Independent of the FFN process's local TP size. |
 | `hccl_buffer_size` | `int` | unset | CAM HCCL domain window in MiB. On 950, the Store compares the configured value across ranks, using HCCL_BUFFSIZE when the override is unset. Other paths use HCCL's environment and built-in defaults when the override is unset. |
 | `registration_timeout_s` | `int` | 1800 | Seconds to wait for all Ascend 950 DeepEP buffer owners to publish registration after local initialization. |
 | `cam_version` | `str` | `v1` (`v2` with a PD role) | Explicit CAM version selection. See [CAM version and split PA/DA Persistent service](#cam-version-and-split-pada-persistent-service). |
 | `cam_v2_pd_role` | `str` | unset | V2 prefill/decode role: `pa` or `da` on Attention ranks, `shared_ffn` on FFN ranks. Setting it selects V2 even without `cam_version`. |
+| `window_count` | `int` | negotiated | V2 source windows: PA accepts 1, DA accepts 1–3 subject to [stage constraints](#vllm-native-dbo). Omit on shared FFN. |
 | `dispatch_dtype` | `str` | `mxfp8` | V2 dispatch precision, `mxfp8` or `bf16`. The Persistent recipe requires `bf16`. |
 | `pa_comm_round_tokens` | `int` | 32768 | Positive V2 PA token budget per communication round, at most 32768. |
 | `attention_topology` | `str` | `mixed` | V2 Attention split: `mixed`, `pa`, or `da`. |

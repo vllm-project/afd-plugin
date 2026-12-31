@@ -8,6 +8,9 @@ for A3 validation. For Ascend 950 CAM V2, check the
 [layout limits](../csrc/npu/README.md#cam-v2-vector-core-selection)
 and [hardware evidence](../docs/support.md#cam-v2-on-ascend-950).
 
+The [CUDA P2P recipe overview](gpu/P2pNcclAFDConnector/README.md)
+lists the available single-host and multi-pod layouts.
+
 ## Directory layout
 
 Recipes are organized by hardware backend, connector, and model:

@@ -144,6 +144,31 @@ def test_async_loader_rejects_registered_buffer_abi(compact_dispatcher):
         ensure_afd_async_ops_available()
 
 
+@pytest.mark.parametrize(
+    "old", ["binding", "DispatchSend", "DispatchRecv", "CombineSend", None]
+)
+def test_graph_recovery_rejects_partial_native_upgrade(
+    compact_dispatcher, monkeypatch, old
+):
+    if old != "binding":
+        compact_dispatcher.afd_async_dispatch_recv.default._schema.arguments.append(
+            SimpleNamespace(name="empty_layer_id")
+        )
+    vendor = SimpleNamespace(
+        **{
+            f"aclnnAfdAsync{op}GraphRecoveryV1": lambda: 1
+            for op in ("DispatchSend", "DispatchRecv", "CombineSend")
+            if op != old
+        }
+    )
+    monkeypatch.setattr(ops.ctypes, "CDLL", lambda _: vendor)
+    if old:
+        with pytest.raises(RuntimeError, match="Rebuild"):
+            ops.ensure_push_graph_recovery_available()
+    else:
+        ops.ensure_push_graph_recovery_available()
+
+
 _CAM_EXPORTS = tuple(
     f"aclnnAfdAsync{op}{suffix}"
     for op in ("DispatchSend", "DispatchRecv", "CombineSend", "CombineRecv")
