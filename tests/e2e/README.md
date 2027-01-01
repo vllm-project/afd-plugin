@@ -111,8 +111,8 @@ python -m pytest -q -s \
 
 Requires four SM90+ GPUs and `afdEP-comm`, or NIXL for `nixl_afd` (see
 [DeepEP M2N installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)).
-For the Qwen3-30B-A3B cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g. `nixl_afd`) sets
-the connector's transport; unset, it is the default `afdep`. The
+For the Qwen3-30B-A3B and Mistral 5 cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g.
+`nixl_afd`) sets the connector's transport; unset, it is the default `afdep`. The
 `afd-deepep-m2n-nccl-*` cases always run `nccl`. With `nixl_afd`,
 the Qwen3-30B-A3B-FP8 cases skip (not run with it yet). All cases
 run 2A2F with `compute_gate_on_attention=true`:

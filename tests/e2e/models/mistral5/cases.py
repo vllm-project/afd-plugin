@@ -7,6 +7,7 @@ Importing IDs never resolves model assets or device runtimes.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 
 from tests.e2e.case import (
@@ -95,6 +96,14 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
             deployment,
             ffn=replace(deployment.ffn, vllm_args=MISTRAL5_VLLM_ARGS),
             ffn_service=FfnService(FFN_SERVICE_BACKEND),
+        )
+    if not baseline and (transport := os.environ.get("AFD_DEEPEP_M2N_TRANSPORT")):
+        deployment = replace(
+            deployment,
+            connector_extra_config=(
+                *deployment.connector_extra_config,
+                ("transport", transport),
+            ),
         )
     return Case(
         id=case_id,

@@ -1040,6 +1040,39 @@ def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
     assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
 
 
+@pytest.mark.parametrize(
+    "case_id",
+    (
+        *mistral5_cases.DEEPEP_M2N_SCENARIOS,
+        *mistral5_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
+    ),
+)
+def test_mistral5_m2n_cases_take_the_transport_switch_on_both_roles(
+    tmp_path, monkeypatch, case_id
+):
+    """Purpose: ``AFD_DEEPEP_M2N_TRANSPORT`` should set the transport of every
+    Mistral 5 DeepEP M2N case on both roles, and change nothing else."""
+    environment = CaseEnvironment(
+        model="/models/mistral5",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    monkeypatch.delenv("AFD_DEEPEP_M2N_TRANSPORT", raising=False)
+    default = mistral5_cases.build_case(case_id, environment)
+    monkeypatch.setenv("AFD_DEEPEP_M2N_TRANSPORT", "nixl_afd")
+    case = mistral5_cases.build_case(case_id, environment)
+    _, record = runner.prepare_case(case, environment)
+
+    assert default.deployment.connector_extra_config == ()
+    assert replace(case.deployment, connector_extra_config=()) == default.deployment
+    assert len(record["commands"]) == 2
+    for command in record["commands"].values():
+        config = json.loads(command[command.index("--additional-config") + 1])
+        assert config["afd"]["connector_extra_config"] == {"transport": "nixl_afd"}
+
+
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():
     ids = qwen3_cases.MULTI_POD_IDS
     service = [case_id for case_id in ids if "-faas-" in case_id]
