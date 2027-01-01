@@ -115,28 +115,53 @@ def test_dbo_slot_admission_covers_unsplit_dispatch(
             startup_connector.init_afd_connector()
 
 
-@pytest.mark.parametrize("failed_rank,cp", [(0, 1), (6, 2)])
-def test_precompile_failure_reaches_both_roles_before_hccl(
-    monkeypatch, failed_rank, cp
-):
+@pytest.mark.parametrize(
+    "failed_rank,cp,phase,message",
+    [
+        (0, 1, "compile", "RuntimeError: compiler failed on 3510 CP1"),
+        (6, 2, "compile", "RuntimeError: compiler failed on 3510 CP2"),
+        (1, 1, "extension", "ImportError: extension unavailable"),
+        (6, 1, "capacity", "ImportError: capacity unavailable"),
+        (4, 1, "weights", "ValueError: weight conversion failed"),
+    ],
+    ids=["compile-a", "compile-f", "extension", "capacity", "weights"],
+)
+def test_preparation_failure_reaches_both_roles_before_hccl(
+    monkeypatch, failed_rank, cp, phase, message
+):  # long-test: eight ranks share a real store with rank-local import failures
     store = torch.distributed.HashStore()
     store.set_timeout(timedelta(seconds=5))
     local = threading.local()
 
     def precompile(*, arch, attn_ranks_per_dp):
-        if local.rank == failed_rank:
+        if local.rank == failed_rank and phase == "compile":
             raise RuntimeError(f"compiler failed on {arch} CP{attn_ranks_per_dp}")
+
+    def load_ops(name):
+        if name != "ops":
+            raise AttributeError(name)
+        if local.rank == failed_rank and phase in ("extension", "weights"):
+            raise ImportError("extension unavailable")
+        return SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=precompile)
+
+    class Layout:
+        def __getattr__(self, name):
+            if name != "CAPACITY":
+                raise AttributeError(name)
+            if local.rank == failed_rank and phase == "capacity":
+                raise ImportError("capacity unavailable")
+            return 4096
 
     def rendezvous(*, store_callback, **kwargs):
         store_callback(store)
-        pytest.fail("A rank entered HCCL after a peer failed to compile")
+        pytest.fail("A rank entered HCCL after a peer failed preparation")
 
-    ops = SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=precompile)
-    monkeypatch.setattr(async_mega, "ops", ops, raising=False)
+    monkeypatch.delattr(async_mega, "ops", raising=False)
+    monkeypatch.setattr(async_mega, "__getattr__", load_ops)
     monkeypatch.setitem(
         sys.modules,
         f"{async_mega.__name__}.ops.mega.async_mega",
-        SimpleNamespace(CAPACITY=4096),
+        Layout(),
     )
     monkeypatch.setattr(connector_module, "init_afd_process_group", rendezvous)
     monkeypatch.setattr(connector_module, "STARTUP_TIMEOUT", timedelta(seconds=5))
@@ -152,11 +177,11 @@ def test_precompile_failure_reaches_both_roles_before_hccl(
         connector.vllm_config = npu_vllm_config(
             prefill_context_parallel_size=cp if rank < 4 else 1
         )
-        with pytest.raises(
-            RuntimeError,
-            match=f"rank {failed_rank}: RuntimeError: compiler failed on 3510 CP{cp}",
-        ):
-            connector.init_afd_connector()
+        error = None
+        if rank == failed_rank and phase == "weights":
+            error = ValueError("weight conversion failed")
+        with pytest.raises(RuntimeError, match=f"rank {failed_rank}: {message}"):
+            connector.init_afd_connector(preparation_error=error)
         assert not connector.is_initialized
 
     with ThreadPoolExecutor(max_workers=8) as pool:

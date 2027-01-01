@@ -191,11 +191,6 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         if self.is_initialized:
             return
         self._closed = False
-        from . import ops
-        from .ops.mega.async_mega import CAPACITY
-
-        self.ops = ops
-
         stores: list[dist.Store] = []
         attention = self.afd_config.role == "attention"
 
@@ -254,11 +249,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             self.capacity = max(
                 int(store.get(f"capacity/{i}")) for i in range(self.attn_size)
             )
-            # Like native MegaMoE, finish cold JIT on every rank before any
-            # distributed launch. Reuse the weight handshake for compiler errors.
+            # Weight conversion may already have failed loading the extension.
+            # Report the first error from each rank before entering HCCL.
             error = preparation_error
             if error is None:
                 try:
+                    from . import ops
+                    from .ops.mega.async_mega import CAPACITY
+
                     if self.capacity > CAPACITY:
                         raise ValueError(
                             f"AsyncMega slot needs {self.capacity} rows, "
@@ -268,6 +266,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
                         arch=ops.get_npu_arch(),
                         attn_ranks_per_dp=self.attn_ranks_per_dp,
                     )
+                    self.ops = ops
                 except Exception as exc:
                     error = exc
             self.layer_slots = agree_layer_selection(
@@ -294,7 +293,7 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         try:
             store = stores[0]
             with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
-                buffer = ops.AsyncMegaBuffer(
+                buffer = self.ops.AsyncMegaBuffer(
                     group,
                     attn_ranks_per_dp=self.attn_ranks_per_dp,
                     clamp=self.model_spec.activation_parameters[0],
