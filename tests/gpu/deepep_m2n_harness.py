@@ -1020,7 +1020,8 @@ def run_attention_step(
             x, attention_context(layer, stage, x.shape[0]), topk_ids=ids, topk_weights=w
         )
     for stage, out in enumerate(outs):
-        connector.recv_ffn_output(out, stage)
+        # The combined tensor is returned, not written into ``out``.
+        outs[stage] = connector.recv_ffn_output(out, stage)
 
 
 def run_ffn_step(
@@ -1266,7 +1267,7 @@ def run_attention_dbo_layers(
     for layer in range(num_layers):
         for stage in (0, 1):
             if stage == 1 and layer > 0:
-                connector.recv_ffn_output(outs[layer - 1][1], 1)
+                outs[layer - 1][1] = connector.recv_ffn_output(outs[layer - 1][1], 1)
             x, ids, w = inputs[layer][stage]
             connector.send_attn_output(
                 x,
@@ -1274,8 +1275,8 @@ def run_attention_dbo_layers(
                 topk_ids=ids,
                 topk_weights=w,
             )
-        connector.recv_ffn_output(outs[layer][0], 0)
-    connector.recv_ffn_output(outs[-1][1], 1)
+        outs[layer][0] = connector.recv_ffn_output(outs[layer][0], 0)
+    outs[-1][1] = connector.recv_ffn_output(outs[-1][1], 1)
 
 
 @dataclass

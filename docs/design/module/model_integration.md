@@ -35,6 +35,7 @@ upstream_refs:
   - "vLLM vllm.model_executor.models.qwen3_moe"
   - "vLLM vllm.models.deepseek_v41.nvidia (DeepseekV41ForCausalLM)"
   - "vLLM vllm.model_executor.models.gemma4"
+  - "vLLM vllm.models.mistral.mistral5.nvidia"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
   - "vLLM vllm.forward_context.ForwardContext"
   - "vLLM vllm.model_executor.model_loader"
@@ -44,6 +45,8 @@ verified_platform_refs:
   - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
   - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
+  - "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) DeepEP M2N E2E paths on single-node H20-3e at vLLM fc695559 (1A2F eager/graph and 2A2F DP2/TP2 graph on the FFN service)"
+  - "Mistral 5 Nano and Flash DeepEP M2N E2E paths on one GB200 node at vLLM 0.36.0 with the mistral5 backport (Nano 1A2F and 2A2F DP2 eager/graph and 2A2F TP2 graph, Flash 2A2F TP2 graph, FFN service)"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
@@ -175,6 +178,7 @@ plain attribute instead of probing with `getattr`.
 | Qwen3 MoE | Base, routed experts | Gate on Attention only with DeepEP M2N, a routed-experts connector. |
 | Qwen3.5/3.6 | Base | With DeepEP M2N, the FFN role is the experts-only shell, which serves the routed experts itself. |
 | Gemma 4 | Base, on the CausalLM | DeepEP M2N only; Attention keeps vLLM's inner model, and the FFN role is the experts-only shell, which serves the routed experts itself. |
+| Mistral 5 | Base | DeepEP M2N only; Attention runs the Shortcut Latent MoE trunk (overlapping Mixer and Shared Expert with remote routed experts) without DBO, and the FFN role is the experts-only shell (`AFDMistral5RoutedExperts`), which serves the latent routed experts itself. |
 | CUDA DeepSeek V4 | Base, routed experts | Gate on Attention only with DeepEP M2N. Its MoE sits under `layer.ffn`, so its inner model overrides `get_routed_experts`. |
 | Ascend DeepSeek V4 | Base | Attention-side routing travels as `topk_ids`/`topk_weights` through `compute_ffn_output`. Its inner model keeps a native `get_experts_routing_spec`. |
 
@@ -197,6 +201,7 @@ hook implementations and router payload.
 | DeepSeek V4.1 CUDA DeepEP M2N adapter | [`deepseek_v41.py`](../../../afd_plugin/model_executor/models/deepseek_v41.py) | [`test_deepseek_v41.py`](../../../tests/unit/model_executor/models/test_deepseek_v41.py) |
 | Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_qwen3_moe_weight_policy.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_weight_policy.py) |
 | Gemma 4 CUDA role boundary | [`gemma4.py`](../../../afd_plugin/model_executor/models/gemma4.py) | [`test_gemma4.py`](../../../tests/unit/model_executor/models/test_gemma4.py) |
+| Mistral 5 CUDA Shortcut Latent MoE boundary | [`mistral5.py`](../../../afd_plugin/model_executor/models/mistral5.py) | [`test_mistral5.py`](../../../tests/unit/model_executor/models/test_mistral5.py), [`test_mistral5.py` E2E](../../../tests/e2e/models/mistral5/test_mistral5.py) |
 | CUDA routed-experts kernels | [`ffn/gpu/routed_experts.py`](../../../afd_plugin/model_executor/ffn/gpu/routed_experts.py) | [`test_routed_experts.py`](../../../tests/unit/model_executor/ffn/gpu/test_routed_experts.py), FFN expert output vs fp32 math in [`test_deepep_m2n_gpu.py`](../../../tests/gpu/test_deepep_m2n_gpu.py) |
 | CUDA remote-experts boundary | [`ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py) | [`test_remote.py`](../../../tests/unit/model_executor/ffn/test_remote.py), [`test_deepseek_v2_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_proxy.py), bit-exact native-kernel parity in [`test_attention_routing.py`](../../../tests/gpu/test_attention_routing.py) |
 | Shared FFN-only routed-experts shell | [`ffn/experts_shell.py`](../../../afd_plugin/model_executor/ffn/experts_shell.py), [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py), [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py), [`qwen3_5.py`](../../../afd_plugin/model_executor/models/qwen3_5.py) | [`test_experts_shell.py`](../../../tests/unit/model_executor/ffn/test_experts_shell.py), [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), [`test_qwen3_5_routed_experts.py`](../../../tests/unit/model_executor/models/test_qwen3_5_routed_experts.py), bit-exact GPU checkpoint expert-view parity in [`test_experts_shell_gpu.py`](../../../tests/gpu/test_experts_shell_gpu.py) |
@@ -228,6 +233,9 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `Gemma4RoutedExperts` | `AFDGemma4RoutedExperts` | `AFDGemma4RoutedExperts` (internal FFN-only alias) |
 | `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` (CUDA: NVIDIA DSA wrapper, Attention role; NPU: DeepSeek V2-derived) |
 | `GlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` (internal CUDA FFN-only alias) |
+| `Mistral5ForCausalLM` | `AFDMistral5ForCausalLM` | `AFDMistral5ForCausalLM` |
+| `Mistral5ForConditionalGeneration` | `AFDMistral5ForConditionalGeneration` | `AFDMistral5ForConditionalGeneration` |
+| `Mistral5RoutedExperts` | `AFDMistral5RoutedExperts` | `AFDMistral5RoutedExperts` (internal FFN-only alias) |
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
 | `Qwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` |
@@ -237,20 +245,22 @@ Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
 checkpoint architecture and resolve to vLLM's native model class.
 For CUDA FFN workers and standalone GPU FFN services using a routed-experts
-connector, Qwen3 MoE, DeepSeek V2, DeepSeek V4.1, Gemma 4 and Qwen3.5/3.6 select
-their internal FFN-only shell alias (`AFDQwen3MoeRoutedExperts` /
+connector, Qwen3 MoE, DeepSeek V2, DeepSeek V4.1, Gemma 4, Qwen3.5/3.6 and
+Mistral 5 select their internal FFN-only shell alias (`AFDQwen3MoeRoutedExperts` /
 `AFDDeepseekV2RoutedExperts` / `AFDDeepseekV41RoutedExperts` /
-`AFDGemma4RoutedExperts` / `AFDQwen3_5MoeRoutedExperts`, backed by
+`AFDGemma4RoutedExperts` / `AFDQwen3_5MoeRoutedExperts` /
+`AFDMistral5RoutedExperts`, backed by
 `AFDFFNExpertsModel`) instead of the full model wrapper, also when the
 configuration names the wrapper's alias (such as `AFDDeepseekV41ForCausalLM`).
 
 The DeepSeek and DeepSeek V2/V3/V3.2 aliases, and the GLM alias on NPU, share
 the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, DeepSeek
-V4.1, Qwen3 MoE, Qwen3.5/3.6 and Gemma 4 each have a separate wrapper around
+V4.1, Qwen3 MoE, Qwen3.5/3.6, Gemma 4 and Mistral 5 each have a separate wrapper around
 their matching native architecture. These aliases express known compatible
 architecture families; they do not make any wrapper a generic MoE model API.
 As for DeepSeek V4, the DeepSeek V4.1 alias resolves to the Ascend adapter on
 hosts with `torch_npu` and to the CUDA DeepEP M2N adapter elsewhere.
+Mistral 5 and Qwen3.5/3.6 resolve only on CUDA.
 
 ## Role-aware module construction
 
@@ -296,8 +306,11 @@ which rejects them before construction with the same message for every model:
 speculative decoding and LoRA for the DeepSeek V2/V3 family, Qwen3 MoE and
 Qwen3.5/3.6, and LoRA for DeepSeek V4, whose Attention keeps the MTP hidden
 states. `validate_gpu_model_runner_v2_config` already rejects pipeline
-parallelism, EPLB and the `use_sequence_parallel_moe` config flag for every GPU
-model at Worker startup, so the shared check leaves them out.
+parallelism, EPLB and the `use_sequence_parallel_moe` config flag for GPU
+models at Worker startup (except DeepEP M2N Attention wrappers listed in
+`ATTENTION_DP_TP_MODEL_ARCHITECTURES` that split routed tokens across TP
+independently of `use_sequence_parallel_moe`, such as Mistral 5), so the shared
+check leaves them out.
 
 ### GLM-5.x CUDA boundary
 
@@ -617,6 +630,67 @@ the assistant, vLLM's default H100 attention backend allows only piecewise
 CUDA graphs and AFD's Attention needs full decode graphs, so MTP runs with
 `--attention-backend TRITON_ATTN`. DBO runs only with `--enable-dbo` and
 without MTP.
+
+### Mistral 5 CUDA boundary
+
+[`mistral5.py`](../../../afd_plugin/model_executor/models/mistral5.py) wraps
+vLLM's NVIDIA Mistral 5 Shortcut Latent MoE architecture for CUDA over DeepEP
+M2N without DBO. vLLM 0.36.0 gets that architecture from the
+[`mistral5` backport](compatibility_and_patches.md#vllm-source-backports). On Attention, `AFDMistral5ForConditionalGeneration` enforces
+text-only `--language-model-only` execution and builds `AFDMistral5ForCausalLM`
+(or `AFDMistral5ForCausalLM` can be used directly for text-only configs).
+
+The Attention classes are thin subclasses of vLLM's and copy none of its
+methods except the top-k function, which writes the transport's id dtype:
+
+- `AFDMistralLatentMoE` builds weightless remote experts via
+  `use_remote_experts_factory()`. It adds `dispatch`, and its `forward` collects
+  the result.
+- `AFDMistral5DecoderLayer` calls `dispatch`, then vLLM's own `forward`. It
+  passes the dispatched tensor to the MoE block in `block_input[1]`, which vLLM
+  gives only to that block; a unit test checks this.
+- `AFDMistral5Model` and `AFDMistral5ForCausalLM` run vLLM's constructors while
+  the class names in vLLM's module point to AFD's classes. This also keeps the
+  SM100 sequence-parallel wide residual disabled.
+
+Because Mistral 5 routes and down-projects directly from the pre-mixer
+wide-residual shortcut (`block_input[1]`), each MoE decoder layer executes a
+two-phase overlap through opaque custom ops:
+
+1. Before the mixer (`MistralGDPAttention` or `MistralSparseMQAAttention`),
+   Attention runs `gate`, `routed_expert_down_proj` (`hidden_size` to
+   `moe_latent_size`), top-k selection, and DeepEP M2N dispatch on Attention's
+   dedicated lane stream. At Attention TP > 1, tokens are chunked via
+   `sequence_parallel_chunk`, padding rows are unrouted, and each TP rank sends
+   only its latent slice.
+2. While FFN ranks run the routed experts in latent space, Attention executes
+   the mixer, wide-residual update, and `shared_experts` on the compute stream.
+3. After `shared_experts`, Attention collects the combined latent output (with
+   a compiler data dependency on `shared_output` so compilation preserves the
+   overlap window), all-gathers across TP when TP > 1, runs
+   `routed_expert_norm` and `routed_expert_up_proj`, and writes both updates
+   into `ffn_wide_residual`.
+
+`DeepEPM2NAFDConnector` sizes its wire width from `moe_latent_size` when
+present and always allocates a dedicated lane stream on Attention so single-
+lane Shortcut dispatch and combine stay off the compute stream and rejoin
+within each layer for `FULL_DECODE_ONLY` CUDA graph capture. On FFN,
+`AFDMistral5RoutedExperts` constructs only the MoE blocks' latent routed
+experts (`CLAMPED_RELU2_NO_MUL`, packed MXFP4 or unquantized) and maps
+consolidated sublayer checkpoint keys via `blocks_of_sublayers` and
+`map_mistral5_weight_name`, while Attention skips `.mlp.experts.*`, vision,
+and MTP tensors.
+
+This path is CUDA-only, text-only (`--language-model-only` for multimodal
+checkpoints), and DeepEP M2N only with `compute_gate_on_attention=true`.
+Attention accepts `DP > 1` combined with `TP > 1` even though vLLM sets
+`use_sequence_parallel_moe` automatically for that layout, because
+`AFDMistralLatentMoE` splits routed tokens across TP directly via
+`sequence_parallel_chunk` and `sp_residual` stays disabled. The FFN runs on the
+standalone FFN service only; the GPU worker preflight rejects the `vllm serve`
+FFN Worker before distributed init. It also rejects DBO/ubatching, dense-only
+checkpoints, missing `moe_latent_size`, speculative decoding, LoRA, and NPU
+execution.
 
 ## Forward-context contract
 

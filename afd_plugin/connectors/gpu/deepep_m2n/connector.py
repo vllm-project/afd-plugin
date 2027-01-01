@@ -169,7 +169,9 @@ logger = init_logger(__name__)
 # 8: the FFN runs each layer as vLLM's FusedMoEKernel on global expert ids and
 # reports the one ``payload_format`` it takes (``fp8_use_ue8m0`` replaces
 # ``fp8_scale_pow2``); the ``payload_format`` option is gone.
-PROTOCOL_VERSION = "deepep_m2n/8"
+# 9: FFN experts may ask for grouped rows without alignment padding
+# (``grouped_rows`` with ``expert_alignment`` 1).
+PROTOCOL_VERSION = "deepep_m2n/9"
 # Removed option: the wire format follows the FFN's experts kernels.
 DEPRECATED_PAYLOAD_FORMAT_OPTION = "payload_format"
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
@@ -309,6 +311,19 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
 # it in the handshake (the FFN does not know the Attention TP size). The lane
 # count is derived on both roles and must match, so Attention and FFN must
 # share the DBO setting.
+def resolve_expert_hidden_size(text_config: Any) -> int:
+    """Return the activation width exchanged with routed experts.
+
+    Latent-MoE models (such as Mistral 5) project tokens into a narrower latent
+    space before routed experts, so the transport sizes its buffers to
+    ``moe_latent_size`` when set and falls back to ``hidden_size``.
+    """
+    latent_size = getattr(text_config, "moe_latent_size", None)
+    if latent_size is not None:
+        return int(latent_size)
+    return int(text_config.hidden_size)
+
+
 def resolve_capacity_tokens_per_rank(
     config: DeepEPM2NConfig, vllm_config: VllmConfig
 ) -> int:
@@ -780,13 +795,15 @@ class AgreedExperts:
         fp8_use_ue8m0: Attention quantizes the FP8 payload with scales
             rounded up to powers of two, as vLLM's quantization rounds them
             on the FFN.
-        expert_alignment: Row alignment of each local expert's group:
-            above 1 the expert-major receive, 1 the token-major one.
+        expert_alignment: Row alignment of each local expert's group.
+        grouped_rows: Whether the FFN receives rows grouped per local expert
+            (``do_expand=True``) rather than one row per token.
     """
 
     payload_format: str = BF16_PAYLOAD_FORMAT
     fp8_use_ue8m0: bool = False
     expert_alignment: int = DEFAULT_EXPERT_ALIGNMENT
+    grouped_rows: bool = False
 
 
 def validate_model_infos(
@@ -845,6 +862,12 @@ def validate_model_infos(
                 spec["payload_format"],
                 spec["fp8_use_ue8m0"],
                 spec["expert_alignment"],
+                bool(
+                    spec.get(
+                        "grouped_rows",
+                        int(spec["expert_alignment"]) > DEFAULT_EXPERT_ALIGNMENT,
+                    )
+                ),
             )
         )
         for spec in specs
@@ -854,10 +877,18 @@ def validate_model_infos(
     alignment = int(specs[0]["expert_alignment"])
     if alignment < 1:
         raise RuntimeError(f"FFN experts ask for expert_alignment={alignment}")
+    grouped_rows = bool(
+        specs[0].get("grouped_rows", alignment > DEFAULT_EXPERT_ALIGNMENT)
+    )
+    if not grouped_rows and alignment > DEFAULT_EXPERT_ALIGNMENT:
+        raise RuntimeError(
+            f"FFN experts ask for non-grouped expert_alignment={alignment}"
+        )
     return AgreedExperts(
         payload_format=str(specs[0]["payload_format"]),
         fp8_use_ue8m0=bool(specs[0]["fp8_use_ue8m0"]),
         expert_alignment=alignment,
+        grouped_rows=grouped_rows,
     )
 
 
@@ -924,20 +955,29 @@ def _dispatch_op_fake(
     return None
 
 
-def _combine_op_impl(out: torch.Tensor, connector_id: int, stage_idx: int) -> None:
-    _CONNECTORS[connector_id].combine_attention(out, _live_stage_idx(stage_idx))
+def _combine_op_impl(
+    ref_tensor: torch.Tensor, connector_id: int, stage_idx: int
+) -> torch.Tensor:
+    return _CONNECTORS[connector_id].combine_attention(
+        ref_tensor, _live_stage_idx(stage_idx)
+    )
 
 
-def _combine_op_fake(out: torch.Tensor, connector_id: int, stage_idx: int) -> None:
-    return None
+def _combine_op_fake(
+    ref_tensor: torch.Tensor, connector_id: int, stage_idx: int
+) -> torch.Tensor:
+    del connector_id, stage_idx
+    return torch.empty_like(ref_tensor)
 
 
 def _register_custom_ops() -> None:
     """Register the Attention-side ops once per process.
 
     Wrapping dispatch and combine in opaque custom ops keeps them intact under
-    ``torch.compile``. ``hidden_states`` / ``out`` are declared mutated so the
-    side-effecting ops are never dropped or reordered.
+    ``torch.compile``. ``hidden_states`` / ``ref_tensor`` are declared mutated
+    so TorchInductor keeps dispatch and combine ordered even when a caller
+    passes a distinct reference tensor, while combine returns the collected
+    tensor directly without copying into ``ref_tensor``.
     """
     if not hasattr(torch.ops.vllm, _DISPATCH_OP):
         direct_register_custom_op(
@@ -950,7 +990,7 @@ def _register_custom_ops() -> None:
         direct_register_custom_op(
             op_name=_COMBINE_OP,
             op_func=_combine_op_impl,
-            mutates_args=["out"],
+            mutates_args=["ref_tensor"],
             fake_impl=_combine_op_fake,
         )
 
@@ -986,9 +1026,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     the connector issues that
     lane's dispatch and combine. Lane work joins the caller's stream only
     where results are consumed (``recv_ffn_output``, ``run_experts``,
-    ``synchronize_lanes``), so two lanes can overlap communication with
-    compute (DBO order ``D0 D1 C0 C1``). With one lane everything runs on the
-    caller's stream, which avoids the fork/join cost in eager mode.
+    ``synchronize_lanes``), so communication can overlap with local compute
+    (DBO order ``D0 D1 C0 C1``, shared experts, or Mistral 5's Shortcut
+    Attention/MoE overlap without DBO). Attention always creates a dedicated
+    lane stream; single-lane FFN runs on the caller's stream to avoid fork/join
+    cost.
 
     CUDA graphs: capture with ``is_graph_capturing``/``is_graph_replaying``
     payloads (no host sync, fixed worst-case shapes) after one warm-up step at
@@ -1025,7 +1067,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             raise TypeError("DeepEPM2NAFDConnector expects DeepEPM2NConfig extra info")
         self.config = self.extra_info
         text_config = vllm_config.model_config.hf_text_config
-        self.hidden_size: int = text_config.hidden_size
+        self.hidden_size: int = resolve_expert_hidden_size(text_config)
         # vLLM resolves the HF field's spellings (Gemma 4: top_k_experts).
         self.top_k: int = vllm_config.model_config.get_num_experts_per_tok()
         self.dtype: torch.dtype = vllm_config.model_config.dtype
@@ -1045,6 +1087,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.is_fp8_payload = False
         self.payload_dtype = self.dtype
         self.expert_alignment = DEFAULT_EXPERT_ALIGNMENT
+        self._grouped_rows = False
         self.world_rank = self.layout.world_rank(afd_config.role, role_rank)
         # The FFN runs without TP and learns the Attention TP size and the
         # resulting capacity in the handshake (``_handshake``).
@@ -1241,11 +1284,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self.fp8_use_ue8m0 = self.is_fp8_payload and agreed.fp8_use_ue8m0
         # A transport that delivers only token rows overrides the experts'
         # preference for grouped rows; they then permute the rows themselves.
+        grouped_receive = backend.traits.expert_major_receive
         self.expert_alignment = (
-            agreed.expert_alignment
-            if backend.traits.expert_major_receive
-            else DEFAULT_EXPERT_ALIGNMENT
+            agreed.expert_alignment if grouped_receive else DEFAULT_EXPERT_ALIGNMENT
         )
+        self._grouped_rows = agreed.grouped_rows and grouped_receive
         if self.world_rank == 0:
             logger.info(
                 "DeepEP M2N wire: %s%s; receive: %s",
@@ -1269,8 +1312,12 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         try:
             self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
-            # One lane runs on the caller's stream: no fork/join cost.
-            if self.num_lanes > 1:
+            # Attention always uses a dedicated lane stream so single-lane
+            # models that overlap remote routed experts with local Attention or
+            # shared compute (e.g. Mistral 5 Shortcut MoE) do not serialize
+            # dispatch/combine on the compute stream. Single-lane FFN keeps
+            # running on the caller's stream to avoid fork/join cost.
+            if self.num_lanes > 1 or not self.is_ffn:
                 self.lane_streams = [
                     torch.cuda.Stream(self.device) for _ in range(self.num_lanes)
                 ]
@@ -1370,10 +1417,19 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         return self._initialized
 
     @property
+    def topk_idx_dtype(self) -> torch.dtype | None:
+        """Expert-id dtype the transport lanes consume without casting."""
+        if not self.lanes:
+            return None
+        return self.lanes[0].topk_idx_dtype
+
+    @property
     def token_major(self) -> bool:
-        """FFN receives one row per token with its local expert ids (agreed
-        ``expert_alignment`` of 1), not rows grouped per expert."""
-        return self.expert_alignment == DEFAULT_EXPERT_ALIGNMENT
+        """FFN receives one row per token with its local expert ids, not rows
+        grouped per local expert."""
+        return not (
+            self._grouped_rows or self.expert_alignment > DEFAULT_EXPERT_ALIGNMENT
+        )
 
     @property
     def domain(self) -> tuple[int, int]:
@@ -1429,10 +1485,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         ubatch_idx: int = 0,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """Combine into ``ref_tensor``: ``sum_k weight_k * expert_k(token)``."""
+        """Combine and return ``sum_k weight_k * expert_k(token)``."""
         self._check_initialized()
-        torch.ops.vllm.afd_deepep_m2n_combine(ref_tensor, self._op_id, ubatch_idx)
-        return ref_tensor
+        return torch.ops.vllm.afd_deepep_m2n_combine(
+            ref_tensor, self._op_id, ubatch_idx
+        )
 
     def dispatch_attention(
         self,
@@ -1455,33 +1512,52 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 x, x_scale = per_token_group_quant_fp8(
                     hidden_states, FP8_BLOCK_SIZE, use_ue8m0=self.fp8_use_ue8m0
                 )
+            lane_topk_ids = (
+                topk_ids
+                if topk_ids.dtype == lane.topk_idx_dtype
+                else topk_ids.to(lane.topk_idx_dtype)
+            )
+            lane_topk_weights = (
+                topk_weights
+                if topk_weights.dtype == torch.float32
+                else topk_weights.float()
+            )
             # The transport takes exact dtypes and contiguous tensors; the lane
             # raises if the stage's previous exchange was not collected.
             lane.source_dispatch(
                 x.contiguous(),
-                topk_ids.to(lane.topk_idx_dtype).contiguous(),
-                topk_weights.float().contiguous(),
+                lane_topk_ids.contiguous(),
+                lane_topk_weights.contiguous(),
                 x_scale,
                 bucket=plan.bucket,
                 read_host_counts=plan.do_cpu_sync,
             )
         _keep_alive_on(lane_stream, hidden_states, topk_ids, topk_weights)
 
-    def combine_attention(self, out: torch.Tensor, stage_idx: int) -> None:
-        """Eager body of the combine custom op: lane combine, then copy to out."""
+    def combine_attention(
+        self, ref_tensor: torch.Tensor, stage_idx: int
+    ) -> torch.Tensor:
+        """Eager body of the combine custom op: defer launch, collect, return."""
         self._check_initialized()
         lane_stream = self._lane_stream(stage_idx)
+        # Order combine after caller-stream compute so CUDA graph capture does
+        # not start source_collect() right after dispatch and spin SMs while
+        # Mixer/Shared Expert (or DBO's other micro-batch) are running.
+        self._fork_to(lane_stream)
         with torch.cuda.stream(lane_stream):
             combined = self._lanes(stage_idx).source_collect()
-        if combined.shape != out.shape:
+        if combined.shape != ref_tensor.shape:
             raise RuntimeError(
-                f"combined shape {tuple(combined.shape)} != out {tuple(out.shape)}"
+                f"combined shape {tuple(combined.shape)} != "
+                f"ref {tuple(ref_tensor.shape)}"
             )
         current = torch.cuda.current_stream(self.device)
         if lane_stream != current:
             current.wait_stream(lane_stream)
             _keep_alive_on(current, combined)
-        out.copy_(combined)
+        # The nccl transport sums in fp32; the caller expects its own dtype, as
+        # the op's fake impl declares.
+        return combined.to(ref_tensor.dtype)
 
     # ==============================
     # FFN side

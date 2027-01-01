@@ -38,6 +38,7 @@ from tests.e2e.models.deepseek_v4_flash import mega_cases
 from tests.e2e.models.deepseek_v4_flash import test_async_cam_npu as entrypoint
 from tests.e2e.models.deepseek_v4_flash.completions import CompletionTask
 from tests.e2e.models.glm_5_3 import cases as glm_cases
+from tests.e2e.models.mistral5 import cases as mistral5_cases
 from tests.e2e.models.qwen3_6 import cases as qwen36_cases
 from tests.e2e.models.qwen3_moe import cases as qwen3_cases
 from tests.e2e.multi_pod import runner as multi_pod_runner
@@ -900,12 +901,16 @@ def test_async_cam_mega_selection_reaches_both_role_commands(tmp_path, case_id):
     assert case.phases[0].task == CompletionTask(check_answer=True)
 
 
-# The DeepEP M2N families with standalone FFN service twins, each with a model
-# path for the launch commands.
-FFN_SERVICE_FAMILIES = (
+# The DeepEP M2N families that run the FFN both on vllm serve and on the
+# standalone FFN service, each with a model path for the launch commands.
+FFN_SERVICE_TWIN_FAMILIES = (
     (qwen3_cases, "/models/qwen3"),
     (v2_cases, "/models/deepseek-v2-lite"),
     (qwen36_cases, "/models/qwen3_6"),
+)
+FFN_SERVICE_FAMILIES = (
+    *FFN_SERVICE_TWIN_FAMILIES,
+    (mistral5_cases, "/models/mistral5"),
 )
 
 
@@ -975,7 +980,7 @@ def _twin(service_id: str) -> str:
 
 @pytest.mark.parametrize(
     "cases",
-    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_FAMILIES],
+    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_TWIN_FAMILIES],
 )
 def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
     twins = [_twin(case_id) for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS]
@@ -1036,6 +1041,33 @@ def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
 
     assert case.deployment.connector_extra_config == (("transport", "nccl"),)
     assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
+
+
+@pytest.mark.parametrize("case_id", mistral5_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS)
+def test_mistral5_m2n_cases_take_the_transport_switch_on_both_roles(
+    tmp_path, monkeypatch, case_id
+):
+    """Purpose: ``AFD_DEEPEP_M2N_TRANSPORT`` should set the transport of every
+    Mistral 5 DeepEP M2N case on both roles, and change nothing else."""
+    environment = CaseEnvironment(
+        model="/models/mistral5",
+        vllm_bin="vllm",
+        device_backend="gpu",
+        devices=tuple(map(str, range(4))),
+        output_path=tmp_path,
+    )
+    monkeypatch.delenv("AFD_DEEPEP_M2N_TRANSPORT", raising=False)
+    default = mistral5_cases.build_case(case_id, environment)
+    monkeypatch.setenv("AFD_DEEPEP_M2N_TRANSPORT", "nixl_afd")
+    case = mistral5_cases.build_case(case_id, environment)
+    _, record = runner.prepare_case(case, environment)
+
+    assert default.deployment.connector_extra_config == ()
+    assert replace(case.deployment, connector_extra_config=()) == default.deployment
+    assert len(record["commands"]) == 2
+    for command in record["commands"].values():
+        config = json.loads(command[command.index("--additional-config") + 1])
+        assert config["afd"]["connector_extra_config"] == {"transport": "nixl_afd"}
 
 
 @pytest.mark.parametrize(

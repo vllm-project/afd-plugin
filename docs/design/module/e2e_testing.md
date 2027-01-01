@@ -53,6 +53,7 @@ validation_paths:
   - "tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py"
   - "tests/e2e/models/qwen3_6/test_qwen3_6.py"
   - "tests/e2e/models/gemma4/test_gemma4.py"
+  - "tests/e2e/models/mistral5/test_mistral5.py"
 upstream_refs:
   - "vLLM 0.36.0 CUDA serving, MRV2 execution and shutdown interfaces"
   - "NPU target: vLLM 0.36.0 770a0d5eab903ce8c34f7fd24334cb190dabae94"
@@ -64,6 +65,7 @@ verified_platform_refs:
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "CUDA Qwen3 MoE"
   - "CUDA Qwen3.6 MoE"
+  - "CUDA Mistral 5 Nano"
 related_issues: []
 last_reviewed: 2026-12-28
 ---
@@ -273,7 +275,9 @@ each of these has a standalone FFN service twin (`afd-deepep-m2n-faas-*`). The
 NCCL-transport entries add six cases for DeepSeek and three for Qwen3 MoE, and
 the FP8-experts entry three for Qwen3 MoE. Gemma 4 MoE has native eager and graph
 controls and four standalone FFN service cases (one with the MTP assistant on
-Attention), with no `vllm serve` M2N case.
+Attention), with no `vllm serve` M2N case. Mistral 5 has native eager and graph
+controls and five standalone FFN service cases, also with no `vllm serve` M2N
+case.
 Unfiltered DeepSeek module collection includes its sixteen GPU-only IDs even
 on NPU; NPU runs select `test_deepseek_v2_lite` or explicit node IDs. The `vllm
 serve` M2N cases remain for comparison until the GPU FFN Worker path is removed
@@ -440,8 +444,8 @@ suite; quantization is unverified.
 Qwen3.6 MoE baselines and their eager and graph cases on the standalone FFN
 service, and the Qwen3 MoE graph+DBO case on the service and on `vllm serve`.
 `AFD_DEEPEP_M2N_TRANSPORT` (local only; CI leaves it unset) sets the connector
-transport of the Qwen3 MoE DeepEP M2N entries other than the `nccl` ones,
-which always run `nccl`; with `nixl_afd`, the FP8-experts
+transport of the Mistral 5 DeepEP M2N entries and of the Qwen3 MoE ones other
+than the `nccl` entries, which always run `nccl`; with `nixl_afd`, the FP8-experts
 entries (Humming, Marlin) skip until they have run on it.
 
 ## Accuracy gate

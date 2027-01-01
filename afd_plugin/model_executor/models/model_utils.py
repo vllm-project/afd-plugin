@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Final, Literal
 
 from afd_plugin import (
+    _MISTRAL5_MODEL_REGISTRATIONS,
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
@@ -31,6 +32,8 @@ _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
     "DeepseekV41ForCausalLM": "AFDDeepseekV41RoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
+    "Mistral5ForCausalLM": "AFDMistral5RoutedExperts",
+    "Mistral5ForConditionalGeneration": "AFDMistral5RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
     "Qwen3_5MoeForConditionalGeneration": "AFDQwen3_5MoeRoutedExperts",
     "GlmMoeDsaForCausalLM": "AFDGlmMoeDsaRoutedExperts",
@@ -106,6 +109,11 @@ def get_afd_model_config(
     for model_arch in model_config.hf_config.architectures:
         # Preflight accepts the AFD alias too, so resolve both spellings alike.
         native_arch = model_arch.removeprefix("AFD")
+        if native_arch in _MISTRAL5_MODEL_REGISTRATIONS and device_type != "cuda":
+            raise ValueError(
+                "AFD Mistral 5 supports CUDA execution only; "
+                f"got device_type={device_type!r}",
+            )
         if native_arch in _QWEN3_5_MODEL_REGISTRATIONS and device_type != "cuda":
             raise ValueError(
                 "AFD Qwen3.5/3.6 supports CUDA execution only; "

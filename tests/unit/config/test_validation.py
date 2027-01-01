@@ -340,6 +340,12 @@ def test_routed_transport_requires_attention_tp1(mrv2_config, architecture, mode
         pytest.param("AFDGemma4RoutedExperts", True, id="afd-gemma4-routed"),
         # The checkpoint's multimodal class; AFD serves the text-only one.
         pytest.param("Gemma4ForConditionalGeneration", False, id="gemma4-multimodal"),
+        pytest.param("Mistral5ForCausalLM", True, id="mistral5"),
+        pytest.param("AFDMistral5ForCausalLM", True, id="afd-mistral5"),
+        pytest.param("Mistral5ForConditionalGeneration", True, id="mistral5-mm"),
+        pytest.param("AFDMistral5ForConditionalGeneration", True, id="afd-mistral5-mm"),
+        pytest.param("Mistral5RoutedExperts", True, id="mistral5-routed"),
+        pytest.param("AFDMistral5RoutedExperts", True, id="afd-mistral5-routed"),
         pytest.param("Qwen3_5MoeForConditionalGeneration", True, id="qwen3-5-moe"),
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"
@@ -386,6 +392,11 @@ def test_routed_transport_requires_model_that_routes_on_attention(
         "DeepseekV41ForCausalLM",
         "AFDDeepseekV41ForCausalLM",
         "AFDDeepseekV41RoutedExperts",
+        "Mistral5ForCausalLM",
+        "AFDMistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "AFDMistral5ForConditionalGeneration",
+        "AFDMistral5RoutedExperts",
     ],
 )
 # torchrun runs both FFN hosts under external_launcher, so the executor must
@@ -400,10 +411,103 @@ def test_preflight_admits_only_the_ffn_service(mrv2_config, architecture, execut
     )
     with pytest.raises(
         RuntimeError,
-        match="AFD (GLM-5.x|DeepSeek-V4.1) runs the FFN on the standalone FFN service",
+        match="AFD (GLM-5.x|DeepSeek-V4.1|Mistral 5) runs the FFN on the standalone "
+        "FFN service",
     ):
         validate_gpu_model_runner_v2_config(
             mrv2_config, expected_role="ffn", device_type="cuda"
+        )
+
+
+@pytest.mark.parametrize(
+    "role,connector,architecture,accepted",
+    [
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Mistral5ForCausalLM",
+            True,
+            id="mistral5-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "AFDMistral5ForCausalLM",
+            True,
+            id="afd-mistral5-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Mistral5ForConditionalGeneration",
+            True,
+            id="mistral5-mm-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "AFDMistral5ForConditionalGeneration",
+            True,
+            id="afd-mistral5-mm-attention-dp-tp",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Qwen3MoeForCausalLM",
+            False,
+            id="qwen3-moe-rejects-sp-moe",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "DeepseekV2ForCausalLM",
+            False,
+            id="deepseek-v2-rejects-sp-moe",
+        ),
+        pytest.param(
+            "attention",
+            "DeepEPM2NAFDConnector",
+            "Qwen3_5MoeForConditionalGeneration",
+            False,
+            id="qwen3-5-rejects-sp-moe",
+        ),
+        pytest.param(
+            "ffn",
+            "DeepEPM2NAFDConnector",
+            "Mistral5RoutedExperts",
+            False,
+            id="ffn-rejects-sp-moe",
+        ),
+    ],
+)
+def test_routed_transport_allows_dp_tp_sp_moe_only_for_supported_attention_models(
+    mrv2_config, role, connector, architecture, accepted
+):
+    mrv2_config.additional_config["afd"].update(
+        role=role,
+        connector=connector,
+        compute_gate_on_attention=True,
+        num_attention_ranks=4,
+        num_ffn_ranks=2,
+    )
+    mrv2_config.model_config.hf_config.architectures = [architecture]
+    mrv2_config.parallel_config.data_parallel_size = 2
+    mrv2_config.parallel_config.tensor_parallel_size = 2 if role == "attention" else 1
+    mrv2_config.parallel_config.use_sequence_parallel_moe = True
+    mrv2_config.parallel_config.enable_dbo = False
+    mrv2_config.parallel_config.use_ubatching = False
+
+    if accepted:
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda"
+        )
+        return
+    with pytest.raises(RuntimeError, match="static expert parallelism"):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config,
+            expected_role=role,
+            device_type="cuda",
+            ffn_service=role == "ffn",
         )
 
 

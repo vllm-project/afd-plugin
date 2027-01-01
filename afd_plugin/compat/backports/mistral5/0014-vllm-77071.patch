@@ -1,0 +1,867 @@
+diff --git a/vllm/cute_utils/_tcgen05.py b/vllm/cute_utils/_tcgen05.py
+index 61b936f211ae792c92452f32da03c01544f2047c..b3f5f2c0e19b49a834ba4dc576dad7c2362e4517 100644
+--- a/vllm/cute_utils/_tcgen05.py
++++ b/vllm/cute_utils/_tcgen05.py
+@@ -29,6 +29,7 @@ def _make_tmem_llvm_ptr(addr, *, loc=None, ip=None):
+ @dsl_user_op
+ def alloc(
+     taddr: cute.Pointer,
++    num_cols: int = 512,
+     cta_group: int = 1,
+     *,
+     loc=None,
+@@ -36,7 +37,7 @@ def alloc(
+ ) -> None:
+     nvvm.tcgen05_alloc(
+         taddr.to_llvm_ptr(loc=loc, ip=ip),
+-        Uint32(512).ir_value(loc=loc, ip=ip),
++        Uint32(num_cols).ir_value(loc=loc, ip=ip),
+         group=NVVM_CTA_GROUP_MAP[cta_group],
+         loc=loc,
+         ip=ip,
+@@ -44,10 +45,17 @@ def alloc(
+ 
+ 
+ @dsl_user_op
+-def dealloc(cta_group: int = 1, *, loc=None, ip=None) -> None:
++def dealloc(
++    tmem_base,
++    num_cols: int = 512,
++    cta_group: int = 1,
++    *,
++    loc=None,
++    ip=None,
++) -> None:
+     nvvm.tcgen05_dealloc(
+-        _make_tmem_llvm_ptr(0, loc=loc, ip=ip),
+-        Int32(512).ir_value(loc=loc, ip=ip),
++        _make_tmem_llvm_ptr(tmem_base, loc=loc, ip=ip),
++        Int32(num_cols).ir_value(loc=loc, ip=ip),
+         group=NVVM_CTA_GROUP_MAP[cta_group],
+         loc=loc,
+         ip=ip,
+@@ -228,7 +236,9 @@ def commit(mbar, cta_mask=None, cta_group: int = 1, *, loc=None, ip=None):
+ def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
+     nvvm_shape, regs_per_num = LDST_MAP[shape]
+     num_regs = regs_per_num * num
+-    tmem = (Int32(row) << Int32(16)) | Int32(col)
++    # Use + (not |) so ptxas can reassociate (row << 16) + (tmem_base + imm)
++    # and fold the constant offset into tmem[UR+imm].
++    tmem = (Int32(row) << Int32(16)) + Int32(col)
+     tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
+ 
+     if num_regs == 1:
+@@ -248,7 +258,7 @@ def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
+ def ld_red_max(row, col, num: int, *, loc=None, ip=None):
+     """32x32b load of `num` f32 columns plus their max in one op (tcgen05.ld.red,
+     SM103 only; no NVVM op for it). Returns (list of Float32, Float32)."""
+-    tmem = (Int32(row) << Int32(16)) | Int32(col)
++    tmem = (Int32(row) << Int32(16)) + Int32(col)
+     f32 = Float32.mlir_type
+     regs = ", ".join(f"${i}" for i in range(num))
+     out = llvm.inline_asm(
+@@ -281,7 +291,7 @@ def st(row, col, shape: str, num: int, vals, *, loc=None, ip=None) -> None:
+ 
+     nvvm_shape, regs_per_num = LDST_MAP[shape]
+     num_regs = regs_per_num * num
+-    tmem = (Int32(row) << Int32(16)) | Int32(col)
++    tmem = (Int32(row) << Int32(16)) + Int32(col)
+     tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
+ 
+     if num_regs == 1:
+diff --git a/vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py b/vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
+index e330bf40c0beb8c016163115bcb7b1d97c6fdc7f..eb8c05077078b41ea70e0cb5cd51945d34e27c29 100644
+--- a/vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
++++ b/vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
+@@ -399,9 +399,18 @@ class Sm100GemmRsAr:
+                     if tma_stage == 0:
+                         parity ^= 1
+ 
++            if cutlass.const_expr(is_2cta):
++                # Drain multicast tcgen05.commit arrivals on tma_empty_mbar.
++                for _ in cutlass.range_constexpr(num_stages):
++                    cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, parity)
++                    tma_stage = (tma_stage + 1) % num_stages
++                    if tma_stage == 0:
++                        parity ^= 1
++
+         elif warp_id == 8:
+             # MMA warp
+             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             if cta_rank == 0:
+                 tma_stage = 0
+@@ -415,7 +424,7 @@ class Sm100GemmRsAr:
+                 if cutlass.const_expr(self.dtype == "mxfp8"):
+                     # SF smem descriptor: no swizzle, SBO = 8 * 16 bytes.
+                     sdesc_sf = Uint64((8 << 32) | (1 << 46))
+-                    sfa_tmem = 496
++                    sfa_tmem = tmem_base + 496
+                     sfb_tmem = sfa_tmem + 4
+                     idesc = _tcgen05.make_mxfp8_idesc(MMA_M, MMA_N)
+                 else:
+@@ -429,7 +438,7 @@ class Sm100GemmRsAr:
+                     _tcgen05.fence_after_thread_sync()
+ 
+                     for iter_k in cutlass.range(cute.ceil_div(K, BK), unroll=1):
+-                        d_tmem = BN * tmem_stage
++                        d_tmem = tmem_base + BN * tmem_stage
+                         a_addr = sA[None, None, tma_stage].iterator.toint()
+                         b_addr = sB[None, None, tma_stage].iterator.toint()
+                         a_desc = sdesc | (a_addr >> 4)
+@@ -500,6 +509,16 @@ class Sm100GemmRsAr:
+                     if tmem_stage == 0:
+                         tmem_empty_parity ^= 1
+ 
++                if cutlass.const_expr(is_2cta):
++                    # Drain peer epilogue cluster-scope arrives on CTA0's mbarriers.
++                    for _ in cutlass.range_constexpr(num_tmem_stages):
++                        cute.arch.mbarrier_wait(
++                            tmem_empty_mbar + tmem_stage, tmem_empty_parity
++                        )
++                        tmem_stage = (tmem_stage + 1) % num_tmem_stages
++                        if tmem_stage == 0:
++                            tmem_empty_parity ^= 1
++
+         elif warp_id >= 4:
+             # Communication warps
+             # Keep epilogue in warps 0-3 and communication in warps 4-7.
+@@ -702,8 +721,10 @@ class Sm100GemmRsAr:
+                     )
+ 
+             if warp_id_ == 0:
+-                _tcgen05.alloc(taddr, cta_group)
++                _tcgen05.alloc(taddr, 512, cta_group)
++                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=is_2cta)
+             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             WIDTH = cutlass.const_expr(16)
+             partial_vecs = cute.zipped_divide(partial_uc, (1, WIDTH))
+@@ -733,7 +754,7 @@ class Sm100GemmRsAr:
+                 _tcgen05.fence_after_thread_sync()
+ 
+                 for i in cutlass.range_constexpr(BN // WIDTH):
+-                    tcol = tmem_stage * BN + i * WIDTH
++                    tcol = tmem_base + tmem_stage * BN + i * WIDTH
+                     regs = _tcgen05.ld(warp_id_ * 32, tcol, "32x32b", WIDTH)
+                     _tcgen05.wait_ld()
+ 
+@@ -783,7 +804,7 @@ class Sm100GemmRsAr:
+             else:
+                 cute.arch.barrier(barrier_id=BAR_EPILOGUE, number_of_threads=128)
+             if warp_id_ == 0:
+-                _tcgen05.dealloc(cta_group)
++                _tcgen05.dealloc(tmem_base, 512, cta_group)
+ 
+     @cache
+     @staticmethod
+diff --git a/vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py b/vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py
+index fc057bae22bf866e9f5850432c60b980c779c31f..59a1628ce6ee9166cde6022425c80bbb68233175 100644
+--- a/vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py
++++ b/vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py
+@@ -169,9 +169,10 @@ class Sm100BF16x3RouterGemm:
+         # tmem "allocation"
+         # acc_main is for the 1st BF16 term. acc_res is for the 2nd and 3rd
+         # BF16 terms, which are much smaller than the first term.
+-        acc_main = 0
+-        acc_res = BN
+-        w_tmem_base = BN * 2
++        TMEM_COLS = 512
++        acc_main_off = 0
++        acc_res_off = BN
++        w_tmem_off = BN * 2
+ 
+         if warp_id == 0:
+             with cute.arch.elect_one():
+@@ -222,6 +223,11 @@ class Sm100BF16x3RouterGemm:
+ 
+         elif warp_id == 8:
+             # MMA warp
++            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            acc_main = tmem_base + acc_main_off
++            acc_res = tmem_base + acc_res_off
++            w_tmem_base = tmem_base + w_tmem_off
+             tma_stage_id = 0
+             tma_parity = 0
+ 
+@@ -271,6 +277,9 @@ class Sm100BF16x3RouterGemm:
+ 
+         elif warp_id >= 4:
+             # prep warps: decompose FP32 W into 3xBF16
++            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            w_tmem_base = tmem_base + w_tmem_off
+             warp_id_ = warp_id % 4
+ 
+             stage_id = 0
+@@ -321,8 +330,10 @@ class Sm100BF16x3RouterGemm:
+         else:
+             # epilogue warps
+             if warp_id == 0:
+-                _tcgen05.alloc(taddr)
+-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=128)
++                _tcgen05.alloc(taddr, TMEM_COLS)
++                cute.arch.relinquish_tmem_alloc_permit()
++            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
+ 
+             tiles_local = cute.ceil_div(k_tiles - bid_k, split_k)
+             num_chunks = cute.ceil_div(tiles_local, num_tmem_acc)
+@@ -338,9 +349,13 @@ class Sm100BF16x3RouterGemm:
+                 w_row_idx = bid_m * BM + tid
+                 for i in cutlass.range_constexpr(BN // WIDTH):
+                     tcol = i * WIDTH
+-                    main_regs.store(_tcgen05.ld(warp_id * 32, tcol, "32x32b", WIDTH))
++                    main_regs.store(
++                        _tcgen05.ld(warp_id * 32, tmem_base + tcol, "32x32b", WIDTH)
++                    )
+                     res_regs.store(
+-                        _tcgen05.ld(warp_id * 32, BN + tcol, "32x32b", WIDTH)
++                        _tcgen05.ld(
++                            warp_id * 32, tmem_base + BN + tcol, "32x32b", WIDTH
++                        )
+                     )
+                     _tcgen05.wait_ld()
+ 
+@@ -360,7 +375,7 @@ class Sm100BF16x3RouterGemm:
+                 # chunk 0: pure TMEM load, no accumulation.
+                 cute.arch.mbarrier_wait(acc_full_mbar, 0)
+                 _tcgen05.fence_after_thread_sync()
+-                master_acc.store(_tcgen05.ld(warp_id * 32, 0, "32x32b", BN))
++                master_acc.store(_tcgen05.ld(warp_id * 32, tmem_base, "32x32b", BN))
+                 _tcgen05.wait_ld()
+                 _tcgen05.fence_before_thread_sync()
+                 cute.arch.mbarrier_arrive(acc_empty_mbar)
+@@ -373,7 +388,7 @@ class Sm100BF16x3RouterGemm:
+                     for i in cutlass.range_constexpr(BN // WIDTH):
+                         tcol = i * WIDTH
+                         main_regs.store(
+-                            _tcgen05.ld(warp_id * 32, tcol, "32x32b", WIDTH)
++                            _tcgen05.ld(warp_id * 32, tmem_base + tcol, "32x32b", WIDTH)
+                         )
+                         _tcgen05.wait_ld()
+                         # CuteDSL refuses to compile
+@@ -390,7 +405,9 @@ class Sm100BF16x3RouterGemm:
+                 for i in cutlass.range_constexpr(BN // WIDTH):
+                     tcol = i * WIDTH
+                     res_regs.store(
+-                        _tcgen05.ld(warp_id * 32, BN + tcol, "32x32b", WIDTH)
++                        _tcgen05.ld(
++                            warp_id * 32, tmem_base + BN + tcol, "32x32b", WIDTH
++                        )
+                     )
+                     _tcgen05.wait_ld()
+                     master_view = cute.local_tile(master_acc, (WIDTH,), (i,))
+@@ -406,7 +423,7 @@ class Sm100BF16x3RouterGemm:
+             cute.arch.griddepcontrol_launch_dependents()
+             cute.arch.barrier(barrier_id=BAR_EPI, number_of_threads=128)
+             if warp_id == 0:
+-                _tcgen05.dealloc()
++                _tcgen05.dealloc(tmem_base, TMEM_COLS)
+ 
+     @cache
+     @staticmethod
+diff --git a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py
+index 47458323e1ae612dfd59b4c24a0bfa003c57eddc..4b688c94aed6efd8420574f0e12ce0b94a669133 100644
+--- a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py
++++ b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py
+@@ -182,10 +182,13 @@ class Sm100ChunkHKernel:
+         h0_mbar = smem.allocate_array(Int64, 1)
+         taddr = smem.allocate(Int32, 4)
+ 
+-        wh_tmem = 0
+-        vk_tmem = wh_tmem + BT
+-        h_tmem_base = vk_tmem + K_dim
+-        v_tmem_base = h_tmem_base + K_dim // 2
++        TMEM_ALLOC_BAR = 3
++        TMEM_COLS = 512
++
++        wh_tmem_off = 0
++        vk_tmem_off = wh_tmem_off + BT
++        h_tmem_off = vk_tmem_off + K_dim
++        v_tmem_off = h_tmem_off + K_dim // 2
+ 
+         if warp_id == 0:
+             with cute.arch.elect_one():
+@@ -270,7 +273,14 @@ class Sm100ChunkHKernel:
+ 
+         elif warp_id == 8:
+             # MMA warp
+-            _tcgen05.alloc(taddr)
++            _tcgen05.alloc(taddr, TMEM_COLS)
++            cute.arch.relinquish_tmem_alloc_permit()
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            wh_tmem = tmem_base + wh_tmem_off
++            vk_tmem = tmem_base + vk_tmem_off
++            h_tmem_base = tmem_base + h_tmem_off
++            v_tmem_base = tmem_base + v_tmem_off
+             stage_id = 0
+             parity = 0
+ 
+@@ -352,8 +362,16 @@ class Sm100ChunkHKernel:
+                 if stage_id == 0:
+                     parity ^= 1
+ 
++            # Wait for H and V warps to finish all TMEM accesses before freeing.
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            _tcgen05.dealloc(tmem_base, TMEM_COLS)
++
+         elif warp_id >= 4:
+             # H warps
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            vk_tmem = tmem_base + vk_tmem_off
++            h_tmem_base = tmem_base + h_tmem_off
+             tid_ = tid % 128
+             warp_id_ = warp_id % 4
+             chunk_offset = chunk_offsets[seq_id]
+@@ -490,6 +508,7 @@ class Sm100ChunkHKernel:
+                     for j in cutlass.range(32, vectorize=True):
+                         h_f32[j] *= h_scale
+                     _tcgen05.st(warp_id_ * 32, vk_tmem + i * 32, "32x32b", 32, h_f32)
++                _tcgen05.wait_ld()
+                 _tcgen05.wait_st()
+                 _tcgen05.fence_before_thread_sync()
+                 cute.arch.mbarrier_arrive(vk_in_mbar + stage_id)
+@@ -526,18 +545,22 @@ class Sm100ChunkHKernel:
+                     sH0_dst = cute.local_tile(sH0[tid_, None], (32,), (i,))
+                     cute.copy(cp_16B, h_bf16, sH0_dst)
+ 
+-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
++            _tcgen05.wait_ld()
++            fence_before_tma_store()
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+ 
+             if warp_id_ == 0:
+                 ht_dst = HT_tma.tma_tensor[seq_id, head_id, None, None]
+                 simple_tma_copy(HT_tma.atom, sH0, ht_dst)
+                 with cute.arch.elect_one():
+                     cute.arch.cp_async_bulk_commit_group()
+-            if warp_id_ == 1:
+-                _tcgen05.dealloc()
+ 
+         else:
+             # V warps
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            wh_tmem = tmem_base + wh_tmem_off
++            v_tmem_base = tmem_base + v_tmem_off
+             stage_id = 0
+             parity = 0
+ 
+@@ -643,6 +666,7 @@ class Sm100ChunkHKernel:
+                     _tcgen05.st(
+                         warp_id * 32 + 16, tcol, "16x128b", 1, v_scaled_bf16[None, 1]
+                     )
++                _tcgen05.wait_ld()
+                 _tcgen05.wait_st()
+                 _tcgen05.fence_before_thread_sync()
+                 cute.arch.mbarrier_arrive(vk_in_mbar + stage_id)
+@@ -660,6 +684,8 @@ class Sm100ChunkHKernel:
+                 if stage_id == 0:
+                     parity ^= 1
+ 
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++
+     @cache
+     @staticmethod
+     def compile(
+diff --git a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_kkt_inv_uw.py b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_kkt_inv_uw.py
+index 81d06af7315d744599828916e083a17f2f98fb72..c9a07aaeb3b757c83c97fd3dfe2f48cc24bb88e8 100644
+--- a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_kkt_inv_uw.py
++++ b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_kkt_inv_uw.py
+@@ -176,10 +176,11 @@ class Sm100ChunkUWKernel:
+         epi_mbar = smem.allocate_array(Int64, num_stages)
+         taddr = smem.allocate(Int32, 4)
+ 
+-        kkt_tmem = 0
+-        U_tmem_base = kkt_tmem + BT
+-        Ab_tmem_base = U_tmem_base + V_dim * num_stages
+-        assert Ab_tmem_base + (BT // 2) <= 512
++        TMEM_COLS = 512
++        kkt_tmem_off = 0
++        U_tmem_off = kkt_tmem_off + BT
++        Ab_tmem_off = U_tmem_off + V_dim * num_stages
++        assert Ab_tmem_off + (BT // 2) <= TMEM_COLS
+ 
+         # prepare ldmatrix/stmatrix ops
+         ldsm_op = warp.LdMatrix8x8x16bOp(num_matrices=4)
+@@ -251,8 +252,13 @@ class Sm100ChunkUWKernel:
+ 
+         elif warp_id == 10:
+             # MMA warp
+-            _tcgen05.alloc(taddr)
+-            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=160)
++            _tcgen05.alloc(taddr, TMEM_COLS)
++            cute.arch.relinquish_tmem_alloc_permit()
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            kkt_tmem = tmem_base + kkt_tmem_off
++            U_tmem_base = tmem_base + U_tmem_off
++            Ab_tmem_base = tmem_base + Ab_tmem_off
+ 
+             stage_id = 0
+             parity = 0
+@@ -266,9 +272,9 @@ class Sm100ChunkUWKernel:
+ 
+             for _ in range(bid, num_global_chunks, grid_x):
+                 U_tmem = U_tmem_base + V_dim * stage_id
+-                W_tmem = U_tmem | (16 << 16)
++                W_tmem = U_tmem + (16 << 16)
+                 Ab_tmem = Ab_tmem_base
+-                Abg_tmem = Ab_tmem_base | (16 << 16)
++                Abg_tmem = Ab_tmem_base + (16 << 16)
+ 
+                 ##### KKT MMA: KKT = K @ K.T #####
+                 kaddr = sK[None, None, stage_id].iterator.toint()
+@@ -311,8 +317,9 @@ class Sm100ChunkUWKernel:
+                 if stage_id == 0:
+                     parity ^= 1
+ 
+-            cute.arch.mbarrier_wait(epi_mbar + stage_id, parity ^ 1)
+-            _tcgen05.dealloc()
++            # Converge all TMEM warps before freeing so final epilogue loads finish.
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            _tcgen05.dealloc(tmem_base, TMEM_COLS)
+ 
+         elif warp_id >= 8:
+             # dedicated prep warps for beta and gate, consumed by INV warps
+@@ -405,10 +412,14 @@ class Sm100ChunkUWKernel:
+ 
+             # clear the Ab/Abg tmem buffer once before mainloop
+             # this is to keep the upper triangular tiles zeros
+-            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=160)
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            kkt_tmem = tmem_base + kkt_tmem_off
++            Ab_tmem_base = tmem_base + Ab_tmem_off
+             zeros_ = cute.make_rmem_tensor(BT // 2, Float32)
+             zeros_.fill(0.0)
+             _tcgen05.st(warp_id_ * 32, Ab_tmem_base, "32x32b", BT // 2, zeros_)
++            _tcgen05.wait_st()
+ 
+             stage_id = 0
+             parity = 0
+@@ -483,7 +494,7 @@ class Sm100ChunkUWKernel:
+                 # mode1 is top and bottom 8 rows
+                 # mode2 is next 8 columns
+                 # mode3 is repeating that 16x16 tile pattern
+-                kkt = _tcgen05.ld(kkt_tmem, 0, "16x256b", BT // 8)
++                kkt = _tcgen05.ld(warp_id_ * 32, kkt_tmem, "16x256b", BT // 8)
+                 kkt = kkt.reshape((2, 2, 2, BT // 16))
+ 
+                 for i in cutlass.range_constexpr(BT // 16):
+@@ -768,6 +779,7 @@ class Sm100ChunkUWKernel:
+                         0,
+                         Ab_tmem_base,
+                     )
++                _tcgen05.wait_ld()
+                 _tcgen05.wait_st()
+                 _tcgen05.fence_before_thread_sync()
+                 cute.arch.mbarrier_arrive(inv_mbar + stage_id)
+@@ -776,8 +788,13 @@ class Sm100ChunkUWKernel:
+                 if stage_id == 0:
+                     parity ^= 1
+ 
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++
+         else:
+             # epi warps
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            U_tmem_base = tmem_base + U_tmem_off
+             stage_id = 0
+             parity = 0
+ 
+@@ -856,6 +873,8 @@ class Sm100ChunkUWKernel:
+                 if stage_id == 0:
+                     parity ^= 1
+ 
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++
+     @cache
+     @staticmethod
+     def compile(H: int, Hv: int, K_dim: int, V_dim: int, num_stages: int = 2):
+diff --git a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_o.py b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_o.py
+index 5afa5eb1fc683f2083602bf9e9b27d0fb4750ed9..6cd8460a71ccda0208a2ddadf8af4140693f344f 100644
+--- a/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_o.py
++++ b/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_o.py
+@@ -189,10 +189,13 @@ class Sm100ChunkOKernel:
+         epi_mbar = smem.allocate_array(Int64, 1)
+         taddr = smem.allocate(Int32, 4)
+ 
+-        qk_tmem = 0
+-        p_tmem = 64
+-        out_tmem = 128
+-        qh_tmem = 256
++        TMEM_ALLOC_BAR = 3
++        TMEM_COLS = 512
++
++        qk_tmem_off = 0
++        p_tmem_off = 64
++        out_tmem_off = 128
++        qh_tmem_off = 256
+ 
+         if warp_id == 0:
+             with cute.arch.elect_one():
+@@ -277,7 +280,14 @@ class Sm100ChunkOKernel:
+ 
+         elif warp_id == 8:
+             # MMA warp
+-            _tcgen05.alloc(taddr)
++            _tcgen05.alloc(taddr, TMEM_COLS)
++            cute.arch.relinquish_tmem_alloc_permit()
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            qk_tmem = tmem_base + qk_tmem_off
++            p_tmem = tmem_base + p_tmem_off
++            out_tmem = tmem_base + out_tmem_off
++            qh_tmem = tmem_base + qh_tmem_off
+ 
+             # LBO=BT*128 is ignored for K-major
+             sdesc_template = _tcgen05.make_sdesc_128B_swizzle(BT * 128)
+@@ -342,12 +352,16 @@ class Sm100ChunkOKernel:
+                     tma_parity ^= 1
+                 mask_parity ^= 1
+ 
+-            # wait for epilogue to finish for deallocation
+-            cute.arch.mbarrier_wait(epi_mbar, mask_parity ^ 1)
+-            _tcgen05.dealloc()
++            # Wait for mask and epilogue warps to finish all TMEM accesses.
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            _tcgen05.dealloc(tmem_base, TMEM_COLS)
+ 
+         elif warp_id >= 4:
+             # masking warps
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            qk_tmem = tmem_base + qk_tmem_off
++            p_tmem = tmem_base + p_tmem_off
+             warp_id_ = warp_id % 4
+             tid_ = tid % 128
+             row0 = warp_id_ * 16 + lane_id // 4
+@@ -416,8 +430,14 @@ class Sm100ChunkOKernel:
+ 
+                 parity ^= 1
+ 
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++
+         else:
+             # epilogue warps
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++            tmem_base = taddr[0]
++            out_tmem = tmem_base + out_tmem_off
++            qh_tmem = tmem_base + qh_tmem_off
+             # for ldmatrix layout later
+             row0 = warp_id * 16 + lane_id // 4
+             row1 = row0 + 8
+@@ -550,6 +570,8 @@ class Sm100ChunkOKernel:
+                 if stage_id == 0:
+                     mma_parity ^= 1
+ 
++            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
++
+     @cache
+     @staticmethod
+     def compile(
+diff --git a/vllm/models/common/ops/gemm_rs_ar.py b/vllm/models/common/ops/gemm_rs_ar.py
+index f50312f899a74981c97a4c188f86dbecd724fb83..9f596789e9e79fc816d0e45c7bd40b69bd926262 100644
+--- a/vllm/models/common/ops/gemm_rs_ar.py
++++ b/vllm/models/common/ops/gemm_rs_ar.py
+@@ -284,9 +284,18 @@ class Sm100GemmRsArBF16:
+                     if tma_stage == 0:
+                         parity ^= 1
+ 
++            if cutlass.const_expr(is_2cta):
++                # Drain multicast tcgen05.commit arrivals on tma_empty_mbar.
++                for _ in cutlass.range_constexpr(num_stages):
++                    cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, parity)
++                    tma_stage = (tma_stage + 1) % num_stages
++                    if tma_stage == 0:
++                        parity ^= 1
++
+         elif warp_id == 8:
+             # MMA warp
+             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             if cta_rank == 0:
+                 tma_stage = 0
+@@ -307,7 +316,7 @@ class Sm100GemmRsArBF16:
+                     _tcgen05.fence_after_thread_sync()
+ 
+                     for iter_k in cutlass.range(cute.ceil_div(K, BK), unroll=1):
+-                        d_tmem = BN * tmem_stage
++                        d_tmem = tmem_base + BN * tmem_stage
+                         a_addr = sA[None, None, tma_stage].iterator.toint()
+                         b_addr = sB[None, None, tma_stage].iterator.toint()
+                         a_desc = sdesc | (a_addr >> 4)
+@@ -341,6 +350,16 @@ class Sm100GemmRsArBF16:
+                     if tmem_stage == 0:
+                         tmem_empty_parity ^= 1
+ 
++                if cutlass.const_expr(is_2cta):
++                    # Drain peer epilogue cluster-scope arrives on CTA0's mbarriers.
++                    for _ in cutlass.range_constexpr(num_tmem_stages):
++                        cute.arch.mbarrier_wait(
++                            tmem_empty_mbar + tmem_stage, tmem_empty_parity
++                        )
++                        tmem_stage = (tmem_stage + 1) % num_tmem_stages
++                        if tmem_stage == 0:
++                            tmem_empty_parity ^= 1
++
+         elif warp_id >= 4:
+             # Communication warps
+             # Keep epilogue in warps 0-3 and communication in warps 4-7.
+@@ -532,8 +551,10 @@ class Sm100GemmRsArBF16:
+                     )
+ 
+             if warp_id_ == 0:
+-                _tcgen05.alloc(taddr, cta_group)
++                _tcgen05.alloc(taddr, 512, cta_group)
++                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=is_2cta)
+             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             WIDTH = cutlass.const_expr(16)
+             partial_vecs = cute.zipped_divide(partial_uc, (1, WIDTH))
+@@ -563,7 +584,7 @@ class Sm100GemmRsArBF16:
+                 _tcgen05.fence_after_thread_sync()
+ 
+                 for i in cutlass.range_constexpr(BN // WIDTH):
+-                    tcol = tmem_stage * BN + i * WIDTH
++                    tcol = tmem_base + tmem_stage * BN + i * WIDTH
+                     regs = _tcgen05.ld(warp_id_ * 32, tcol, "32x32b", WIDTH)
+                     _tcgen05.wait_ld()
+ 
+@@ -612,7 +633,7 @@ class Sm100GemmRsArBF16:
+             else:
+                 cute.arch.barrier(barrier_id=BAR_EPILOGUE, number_of_threads=128)
+             if warp_id_ == 0:
+-                _tcgen05.dealloc(cta_group)
++                _tcgen05.dealloc(tmem_base, 512, cta_group)
+ 
+     @cache
+     @staticmethod
+diff --git a/vllm/models/ergo/nvidia/specialized_decode/global_attention.py b/vllm/models/ergo/nvidia/specialized_decode/global_attention.py
+index ce5bfb668220cc8e4bdf9c6bae2516bdd1aec871..97900f46a141ccbaf425373ffacd9480cc6726bb 100644
+--- a/vllm/models/ergo/nvidia/specialized_decode/global_attention.py
++++ b/vllm/models/ergo/nvidia/specialized_decode/global_attention.py
+@@ -298,7 +298,7 @@ class ErgoGlobalAttnKernel:
+         elif warp == Int32(MMA_WARP):
+             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+             cute.arch.griddepcontrol_wait()
+-            tcgen05.alloc(s_tmem_base.iterator)
++            tcgen05.alloc(s_tmem_base.iterator, 512)
+             cute.arch.relinquish_tmem_alloc_permit()
+             tcgen05.fence_before_thread_sync()
+             cute.arch.barrier_arrive(
+@@ -319,7 +319,7 @@ class ErgoGlobalAttnKernel:
+             # The warp that allocated TMEM frees it, once softmax has loaded O.
+             cute.arch.mbarrier_wait(o_read_mbar, 0)
+             tcgen05.fence_after_thread_sync()
+-            tcgen05.dealloc()
++            tcgen05.dealloc(tbase, 512)
+         elif warp == Int32(IDLE_WARP):
+             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
+diff --git a/vllm/models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py b/vllm/models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py
+index 891704b4af2d6fa3c36f212304cf0a17e2b237a8..afdf116cc6efca9f582e67e94651d8af347a5c9c 100644
+--- a/vllm/models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py
++++ b/vllm/models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py
+@@ -288,9 +288,18 @@ class Sm100DenseGemm1Mxfp8:
+             if cutlass.const_expr(self.use_pdl):
+                 cute.arch.griddepcontrol_launch_dependents()
+ 
++            # Drain async multicast tcgen05.commit arrivals targeting
++            # tma_empty_mbar before any CTA exits the cluster.
++            for _ in cutlass.range_constexpr(num_stages):
++                cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, parity)
++                tma_stage = (tma_stage + 1) % num_stages
++                if tma_stage == 0:
++                    parity ^= 1
++
+         elif warp_id == 4:
+             # MMA warp (2-CTA collective alloc; only cta_rank 0 issues)
+-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
++            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             tma_stage = 0
+             tma_full_parity = 0
+@@ -302,7 +311,7 @@ class Sm100DenseGemm1Mxfp8:
+             multicast_mask = Uint16(3)
+ 
+             # each [128,128] MXFP8 tile needs 4 tmem columns for SF
+-            sfa_tmem = 500
++            sfa_tmem = tmem_base + 500
+             sfbg_tmem = sfa_tmem + 4
+             sfbu_tmem = sfbg_tmem + 4
+ 
+@@ -310,7 +319,7 @@ class Sm100DenseGemm1Mxfp8:
+                 tmem_stage = 0
+                 tmem_parity = 1
+                 for _ in range(raw_bid, total_tiles, num_bids):
+-                    acc_base = 224 * tmem_stage
++                    acc_base = tmem_base + 224 * tmem_stage
+                     cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
+                     # wait for the previous tile's overlap-region read; the
+                     # single partial barrier phases once per tile
+@@ -371,11 +380,22 @@ class Sm100DenseGemm1Mxfp8:
+                     if tmem_stage == 0:
+                         tmem_parity ^= 1
+ 
++                # Drain peer epilogue cluster-scope arrives on CTA0's empty and
++                # partial mbarriers before CTA0 exits.
++                for _ in cutlass.range_constexpr(2):
++                    cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
++                    tmem_stage ^= 1
++                    if tmem_stage == 0:
++                        tmem_parity ^= 1
++                cute.arch.mbarrier_wait(tmem_partial_mbar, tmem_stage ^ 1)
++
+         else:
+             # epilogue warps (one warpgroup; tid < 128 indexes the tmem lane)
+             if warp_id == 0:
+-                _tcgen05.alloc(taddr, cta_group=2)
+-                cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
++                _tcgen05.alloc(taddr, 512, cta_group=2)
++                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=True)
++            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
++            tmem_base = taddr[0]
+ 
+             exp_scale = -1.4426950216293334961 * alpha
+ 
+@@ -398,7 +418,7 @@ class Sm100DenseGemm1Mxfp8:
+             for work_id in range(raw_bid, total_tiles, num_bids):
+                 bid_m, bid_n = compute_bid(work_id, GROUP_M, grid_m, grid_n)
+                 m = bid_m * BM + tid
+-                acc_base = 224 * tmem_stage
++                acc_base = tmem_base + 224 * tmem_stage
+ 
+                 if warp_id == 0:
+                     cute.arch.mbarrier_wait(tmem_full_mbar + tmem_stage, tmem_parity)
+@@ -415,8 +435,8 @@ class Sm100DenseGemm1Mxfp8:
+                 for cc in cutlass.range_constexpr(4):
+                     if cutlass.const_expr(cc == 0):
+                         c = 3 - 3 * tmem_stage  # even tiles: 3; odd: 0
+-                        gate_col = 96 + 128 * tmem_stage
+-                        up_col = 224 + 128 * tmem_stage
++                        gate_col = tmem_base + 96 + 128 * tmem_stage
++                        up_col = tmem_base + 224 + 128 * tmem_stage
+                     else:
+                         c = cc - 1 + tmem_stage  # even: 0,1,2; odd: 1,2,3
+                         gate_col = acc_base + c * 32
+@@ -487,7 +507,7 @@ class Sm100DenseGemm1Mxfp8:
+             cute.arch.cluster_arrive_relaxed()
+             cute.arch.cluster_wait()
+             if warp_id == 0:
+-                _tcgen05.dealloc(cta_group=2)
++                _tcgen05.dealloc(tmem_base, 512, cta_group=2)
+ 
+     @cache
+     @staticmethod
+diff --git a/vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py b/vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py
+index 74483bc20280593f60640f73782eeb957dc4a06b..78b76f832eb373a8d8ad3a11f91aa9a4a14e565b 100644
+--- a/vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py
++++ b/vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py
+@@ -352,9 +352,7 @@ class QkvIndexFusedEpilogueKernel:
+         # At cta_group=2, 2 x 256 + SF cols don't fit, so they overlap by 32
+         # cols (even tiles at [0, 256), odd at [224, 480)).
+         acc_odd = BN - 32 if cg == 2 else BN
+-        sfa_tmem = 496
+-        sfb0_tmem = sfa_tmem + 4
+-        sfb1_tmem = sfb0_tmem + 4
++        sfa_tmem_off = 496
+         # q / k / index_q / index_k norm weight index in sW
+         W_Q, W_K, W_IQ, W_IK = range(4)
+         bs = self.block_size
+@@ -533,12 +531,26 @@ class QkvIndexFusedEpilogueKernel:
+             if cutlass.const_expr(self.use_pdl):
+                 cute.arch.griddepcontrol_launch_dependents()
+ 
++            # Drain async tcgen05.commit arrivals targeting tma_empty_mbar
++            # before any CTA exits the cluster.
++            for _ in cutlass.range_constexpr(num_stages):
++                cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, tma_empty_parity)
++                tma_stage = (tma_stage + 1) % num_stages
++                if tma_stage == 0:
++                    tma_empty_parity ^= 1
++
+         elif warp_id == MMA_WARP:
+             # MMA warp (2-SM collective; only cta_rank 0 issues). tmem is
+             # allocated by epilogue warp 0.
+             if cutlass.const_expr(cg == 2):
+                 cute.arch.setmaxregister_decrease(REG_DEC)
+-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
++            cute.arch.barrier(
++                barrier_id=BAR_TMEM_ALLOC, number_of_threads=(4 * cg + 1) * 32
++            )
++            tmem_base = taddr[0]
++            sfa_tmem = tmem_base + sfa_tmem_off
++            sfb0_tmem = sfa_tmem + 4
++            sfb1_tmem = sfb0_tmem + 4
+ 
+             grid_mp, grid_n, total_tiles = num_tiles(M, N, cg)
+             tma_stage = 0
+@@ -553,7 +565,7 @@ class QkvIndexFusedEpilogueKernel:
+                 tmem_stage = 0
+                 tmem_parity = 1
+                 for _ in range(raw_bid, total_tiles, num_bids):
+-                    acc_base = acc_odd * tmem_stage
++                    acc_base = tmem_base + acc_odd * tmem_stage
+                     cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
+                     # the previous tile's overlap-region read (cols [224, 256));
+                     # the single partial barrier phases once per tile
+@@ -616,13 +628,27 @@ class QkvIndexFusedEpilogueKernel:
+                     if tmem_stage == 0:
+                         tmem_parity ^= 1
+ 
++                # Drain peer epilogue cluster-scope arrives on CTA0's empty and
++                # partial mbarriers before CTA0 exits.
++                for _ in cutlass.range_constexpr(2):
++                    cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
++                    tmem_stage ^= 1
++                    if tmem_stage == 0:
++                        tmem_parity ^= 1
++                if cutlass.const_expr(cg == 2):
++                    cute.arch.mbarrier_wait(tmem_partial_mbar, tmem_stage ^ 1)
++
+         else:
+             # epilogue warps
+             if cutlass.const_expr(cg == 2):
+                 cute.arch.setmaxregister_increase(REG_INC)
+             if warp_id == 0:
+-                _tcgen05.alloc(taddr, cta_group=cg)
+-                cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
++                _tcgen05.alloc(taddr, 512, cta_group=cg)
++                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=cg == 2)
++            cute.arch.barrier(
++                barrier_id=BAR_TMEM_ALLOC, number_of_threads=(4 * cg + 1) * 32
++            )
++            tmem_base = taddr[0]
+ 
+             # warp w reads tmem rows (w % 4) * 32 of head cg * bid_n + w // 4;
+             # thread t owns row t % 128. Padding rows (m >= M) compute garbage
+@@ -648,7 +674,7 @@ class QkvIndexFusedEpilogueKernel:
+             tmem_parity = 0
+             for bid in range(raw_bid, total_tiles, num_bids):
+                 bid_m, bid_n = tile_coords(bid, grid_mp, grid_n, cg, self.group_m)
+-                acc_base = acc_odd * tmem_stage
++                acc_base = tmem_base + acc_odd * tmem_stage
+ 
+                 if warp_id == 0:
+                     cute.arch.mbarrier_wait(tmem_full_mbar + tmem_stage, tmem_parity)
+@@ -809,7 +835,7 @@ class QkvIndexFusedEpilogueKernel:
+             cute.arch.cluster_arrive_relaxed()
+             cute.arch.cluster_wait()
+             if warp_id == 0:
+-                _tcgen05.dealloc(cta_group=cg)
++                _tcgen05.dealloc(tmem_base, 512, cta_group=cg)
+ 
+ 
+ class _QkvIndexFusedEpilogueJit(

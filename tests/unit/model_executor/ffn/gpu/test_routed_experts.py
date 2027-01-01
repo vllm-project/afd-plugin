@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (  # noqa
 )
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (  # noqa: E402
     HummingExpertsBase,
+    HummingGroupedExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (  # noqa: E402
     TritonOrDeepGemmExperts,
@@ -1263,3 +1264,178 @@ def test_spec_reports_the_fp8_wire_with_vllms_scale_rounding(
 
     assert experts.spec.payload_format == ("fp8_block128_fp32" if fp8_wire else "bf16")
     assert experts.spec.fp8_use_ue8m0 is ue8m0
+
+
+# -- The packed grouped Humming path -----------------------------------------
+
+
+class CPUHummingGroupedExperts(HummingGroupedExperts):
+    """vLLM's ``HummingGroupedExperts`` class with CPU ``process_input`` and
+    ``humming_forward`` executing packed contiguous expert slices."""
+
+    expects_unquantized_inputs = False
+    moe_problem_size = FusedMoEExpertsModular.moe_problem_size
+
+    def finalize_weight_and_reduce_impl(self):
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_shapes(self, m, n, k, topk, global_e, local_e, meta, activation):
+        rows = m * topk
+        return (
+            (rows * 2 * INTERMEDIATE,),
+            (rows * max(HIDDEN, INTERMEDIATE),),
+            (m, k),
+        )
+
+    def prepare_buffers(self, workspace1, workspace2, m, topk, activation):
+        del activation
+        rows = m * topk
+        return {
+            "quanted_gate_up_input": workspace2[: rows * HIDDEN].view(rows, HIDDEN),
+            "gate_up_output": workspace1[: rows * 2 * INTERMEDIATE].view(
+                rows, 2 * INTERMEDIATE
+            ),
+            "quanted_down_input": workspace2[: rows * INTERMEDIATE].view(
+                rows, INTERMEDIATE
+            ),
+        }
+
+    def process_input(
+        self,
+        sublayer_name,
+        inputs,
+        quanted_input,
+        input_scale=None,
+        expert_tokens=None,
+        activation=None,
+        scatter_idx=None,
+        num_valid_tokens=None,
+    ):
+        del expert_tokens, scatter_idx
+        self.calls.append(
+            (
+                "process_input",
+                sublayer_name,
+                input_scale is not None,
+                None if input_scale is None else input_scale.is_contiguous(),
+                None if num_valid_tokens is None else int(num_valid_tokens.item()),
+            )
+        )
+        if input_scale is not None:
+            return inputs, input_scale, None
+        if sublayer_name == "w2":
+            gate, up = inputs.chunk(2, dim=-1)
+            live = (
+                inputs.shape[0]
+                if num_valid_tokens is None
+                else int(num_valid_tokens.item())
+            )
+            quanted_input[:live] = torch.nn.functional.silu(gate[:live]) * up[:live]
+            return quanted_input, None, None
+        return inputs, None, None
+
+    def humming_forward(
+        self,
+        sublayer_name,
+        inputs,
+        weight,
+        input_scale,
+        outputs,
+        input_scale_2=None,
+        *,
+        valid_shape_m,
+        expert_layout,
+        compute_config,
+        tuning_config,
+    ):
+        del input_scale, input_scale_2, valid_shape_m, compute_config, tuning_config
+        self.calls.append(("forward", sublayer_name, expert_layout.tolist()))
+        for expert in range(weight.shape[0]):
+            start = int(expert_layout[expert])
+            end = int(expert_layout[expert + 1])
+            if end > start:
+                outputs[start:end] = inputs[start:end] @ weight[expert].T
+        return outputs
+
+
+def _humming_grouped_layer(*, fp8_wire: bool = False):
+    quant_config = _fp8_input_config(
+        quant_dtype=FP8 if fp8_wire else None,
+        block_shape=[FP8_BLOCK, FP8_BLOCK] if fp8_wire else None,
+        w1_hadamard_block_size=None,
+    )
+    kernel = _new_kernel(CPUHummingGroupedExperts, quant_config)
+    kernel.humming_configs = {
+        "w13": SimpleNamespace(input_quant_mode=SimpleNamespace(should_quantize=False)),
+        "w2": SimpleNamespace(input_quant_mode=SimpleNamespace(should_quantize=False)),
+    }
+    kernel.compute_config_str = "{}"
+    kernel.w13_tuning_config_str = "{}"
+    kernel.w2_tuning_config_str = "{}"
+    layer = _routed_experts(kernel, hidden=HIDDEN, in_dtype=torch.bfloat16)
+    layer.w13_weight = layer.w13_weight.to(torch.bfloat16)
+    layer.w2_weight = layer.w2_weight.to(torch.bfloat16)
+    return layer
+
+
+@pytest.mark.parametrize(
+    ("ends", "num_rows"),
+    [([0, 3, 3], 6), ([2, 2, 5], 8), ([0, 0, 0], 4)],
+    ids=["empty-first-and-last", "empty-middle", "all-empty"],
+)
+@pytest.mark.parametrize("fp8_wire", [False, True], ids=["bf16-wire", "fp8-wire"])
+def test_humming_grouped_rows_run_packed_in_place_without_permute(
+    ends, num_rows, fp8_wire
+):
+    """``HummingGroupedExperts`` requests packed grouped rows
+    (``expert_alignment=1, grouped_rows=True``), executes directly on
+    ``expert_offsets = [0, *expert_ends]`` with row-major FP8 scales, scales
+    only live rows ``[0, expert_ends[-1])`` in fp32, and skips tail rows.
+    """
+    layer = _humming_grouped_layer(fp8_wire=fp8_wire)
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=num_rows, top_k=1)
+
+    assert experts.spec.expert_alignment == 1
+    assert experts.spec.is_grouped is True
+    assert experts.spec.descriptor[str(MOE_LAYER)]["reads_grouped_rows"] is True
+
+    generator = torch.Generator().manual_seed(7)
+    x = torch.randn(num_rows, HIDDEN, generator=generator, dtype=torch.bfloat16)
+    live = ends[-1]
+    x[live:] = float("nan")
+    weights = torch.rand(num_rows, 1, generator=generator, dtype=torch.float32)
+    x_scale = torch.ones(2, num_rows).t() if fp8_wire else None
+    rows = RoutedRows(
+        x=x,
+        x_scale=x_scale,
+        topk_ids=None,
+        topk_weights=weights,
+        expert_ends=torch.tensor(ends, dtype=torch.int32),
+        expert_input_alignment=1,
+    )
+    out = torch.full((num_rows, HIDDEN), float("nan"), dtype=torch.bfloat16)
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    kernel = layer.quant_method.moe_kernel.fused_experts
+    assert kernel.calls == [
+        ("process_input", "w13", fp8_wire, True if fp8_wire else None, None),
+        ("forward", "w13", [0, *ends]),
+        ("process_input", "w2", False, None, live),
+        ("forward", "w2", [0, *ends]),
+    ]
+    starts = [0, *ends[:-1]]
+    for expert, (start, end) in enumerate(zip(starts, ends, strict=True)):
+        for row in range(start, end):
+            expected = (
+                weights[row, 0]
+                * _expert(
+                    x[row].float(),
+                    layer.w13_weight[expert].float(),
+                    layer.w2_weight[expert].float(),
+                )
+            ).to(torch.bfloat16)
+            torch.testing.assert_close(out[row], expected, rtol=2e-2, atol=2e-2)
+    # Tail rows past expert_ends[-1] are untouched.
+    assert torch.isnan(out[live:]).all()

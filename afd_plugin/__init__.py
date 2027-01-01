@@ -168,6 +168,21 @@ _GEMMA4_MODEL_REGISTRATIONS = {
     ),
 }
 
+_MISTRAL5_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "Mistral5ForCausalLM": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5ForCausalLM"
+        ),
+        "Mistral5ForConditionalGeneration": (
+            "afd_plugin.model_executor.models.mistral5:"
+            "AFDMistral5ForConditionalGeneration"
+        ),
+        "Mistral5RoutedExperts": (
+            "afd_plugin.model_executor.models.mistral5:AFDMistral5RoutedExperts"
+        ),
+    }
+)
+
 _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     {
         "Qwen3_5MoeForConditionalGeneration": (
@@ -183,6 +198,7 @@ _MODEL_REGISTRATIONS = MappingProxyType(
     {
         **_DEEPSEEK_MODEL_REGISTRATIONS,
         **_GEMMA4_MODEL_REGISTRATIONS,
+        **_MISTRAL5_MODEL_REGISTRATIONS,
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
     }
@@ -296,6 +312,7 @@ __all__ = [
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
     "_GEMMA4_MODEL_REGISTRATIONS",
+    "_MISTRAL5_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",

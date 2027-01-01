@@ -285,11 +285,14 @@ is `baseline-eager` and `baseline-graph`. Multi-pod IDs are the pytest IDs,
 | DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Gemma-4-26B-A4B, MTP assistant on Attention | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-graph-mtp-2a2f` |
+| Mistral 5 Nano | 1A2F, 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-{1a2f,2a2f}` |
+| Mistral 5 Nano | 2A2F, Attention TP2 | – | V | – | – | `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no
 Attention TP2 row because its adapter rejects Attention TP2. Its graph
 recipe, listed in the first Gemma 4 row, runs the MTP row when
-`MTP_MODEL_PATH` is set.
+`MTP_MODEL_PATH` is set. Mistral 5 has no DBO rows because its adapter rejects
+DBO.
 The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
 experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
 SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
@@ -298,8 +301,8 @@ both) pass on two GB200 trays. The cases pass Attention
 linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
 ones.
 The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
-Attention, which this matrix has no column for. GLM-5.x and DeepSeek-V4.1 run
-their FFN on the service only; the `vllm serve` FFN Worker is rejected.
+Attention, which this matrix has no column for. GLM-5.x, DeepSeek-V4.1 and
+Mistral 5 run their FFN on the service only; the `vllm serve` FFN Worker is rejected.
 
 ### Native baselines
 

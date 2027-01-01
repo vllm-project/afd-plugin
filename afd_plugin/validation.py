@@ -55,6 +55,9 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV2RoutedExperts",
     "Gemma4ForCausalLM",
     "Gemma4RoutedExperts",
+    "Mistral5ForCausalLM",
+    "Mistral5ForConditionalGeneration",
+    "Mistral5RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5MoeRoutedExperts",
     "DeepseekV4ForCausalLM",
@@ -79,7 +82,17 @@ M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
     "GlmMoeDsaForCausalLM": "GLM-5.x",
     "GlmMoeDsaRoutedExperts": "GLM-5.x",
+    "Mistral5ForCausalLM": "Mistral 5",
+    "Mistral5ForConditionalGeneration": "Mistral 5",
+    "Mistral5RoutedExperts": "Mistral 5",
 }
+# DeepEP M2N Attention-side wrappers that split routed tokens across TP
+# independently of vLLM's ``use_sequence_parallel_moe`` flag (which vLLM sets
+# automatically whenever DP > 1, TP > 1, and EP are combined).
+ATTENTION_DP_TP_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
+    "Mistral5ForCausalLM",
+    "Mistral5ForConditionalGeneration",
+)
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -240,11 +253,15 @@ def validate_gpu_model_runner_v2_config(
             )
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
+    allow_sp_moe = expected_role == "attention" and any(
+        architecture.removeprefix("AFD") in ATTENTION_DP_TP_MODEL_ARCHITECTURES
+        for architecture in architectures
+    )
     if (
         not parallel.enable_expert_parallel
         or parallel.enable_elastic_ep
         or parallel.enable_eplb
-        or parallel.use_sequence_parallel_moe
+        or (parallel.use_sequence_parallel_moe and not allow_sp_moe)
     ):
         raise RuntimeError("AFD ModelRunnerV2 requires static expert parallelism")
     if (

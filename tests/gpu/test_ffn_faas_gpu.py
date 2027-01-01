@@ -210,9 +210,9 @@ def attention_scenario(connector: Any, args: dict[str, Any]) -> dict[str, Any]:
         _send_control(connector, tokens, **flags)
         for layer in range(NUM_LAYERS):
             x, ids, w = inputs(step, layer)
-            out = torch.empty_like(x)
-            run_attention_step(connector, [(x, ids, w)], [out], layer)
-            checker.check_combined(out, x, ids, w)
+            outs = [torch.empty_like(x)]
+            run_attention_step(connector, [(x, ids, w)], outs, layer)
+            checker.check_combined(outs[0], x, ids, w)
 
     step = 0
     for _ in range(args["eager_steps"]):
@@ -224,14 +224,14 @@ def attention_scenario(connector: Any, args: dict[str, Any]) -> dict[str, Any]:
         step += 1
         payloads += 1
         statics = [inputs(step, layer) for layer in range(NUM_LAYERS)]
-        outs = [torch.empty_like(x) for x, _, _ in statics]
+        layer_outs = [[torch.empty_like(x)] for x, _, _ in statics]
         _send_control(connector, tokens, is_graph_capturing=True)
         payloads += 1
         graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(graph):
-            for layer, (static, out) in enumerate(zip(statics, outs, strict=True)):
-                run_attention_step(connector, [static], [out], layer)
+            for layer, static in enumerate(statics):
+                run_attention_step(connector, [static], layer_outs[layer], layer)
         torch.cuda.synchronize()
         for _ in range(GRAPH_REPLAYS):
             step += 1
@@ -244,8 +244,8 @@ def attention_scenario(connector: Any, args: dict[str, Any]) -> dict[str, Any]:
             graph.replay()
             torch.cuda.synchronize()
             payloads += 1
-            for (x, ids, w), out in zip(statics, outs, strict=True):
-                checker.check_combined(out, x, ids, w)
+            for (x, ids, w), outs in zip(statics, layer_outs, strict=True):
+                checker.check_combined(outs[0], x, ids, w)
     return {
         **checker.finish(),
         "control_payloads": payloads,

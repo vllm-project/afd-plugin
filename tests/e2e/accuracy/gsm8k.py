@@ -92,6 +92,7 @@ def evaluate_settings(
         num_concurrent=settings.num_concurrent,
         max_gen_toks=settings.max_gen_toks,
         tokenizer=checkpoint,
+        tokenizer_backend=settings.tokenizer_backend,
         limit=settings.sample_limit,
         timeout_s=(
             GSM8K_FULL_TIMEOUT_S if settings.sample_limit is None else LM_EVAL_TIMEOUT_S
@@ -154,11 +155,22 @@ def _run_lm_eval(
     num_concurrent: int | None = None,
     max_gen_toks: int = 512,
     tokenizer: str | None = None,
+    tokenizer_backend: str | None = None,
     limit: int | None = None,
     timeout_s: float = LM_EVAL_TIMEOUT_S,
 ) -> dict:
     """Run lm-eval against the AFD attention server and return results dict."""
-    tokenizer_arg = f",tokenizer={tokenizer}" if tokenizer else ""
+    skip_local_tokenizer = (
+        tokenizer_backend is not None and tokenizer_backend.lower() == "none"
+    )
+    tokenizer_arg = (
+        f",tokenizer={tokenizer}" if tokenizer and not skip_local_tokenizer else ""
+    )
+    tokenizer_backend_arg = (
+        f",tokenizer_backend={tokenizer_backend}"
+        if tokenizer_backend is not None
+        else ""
+    )
     num_concurrent_arg = (
         f",num_concurrent={num_concurrent}" if num_concurrent is not None else ""
     )
@@ -176,6 +188,7 @@ def _run_lm_eval(
             f"tokenized_requests=False"
             f"{num_concurrent_arg}"
             f"{tokenizer_arg}"
+            f"{tokenizer_backend_arg}"
         ),
     ]
     cmd.extend(

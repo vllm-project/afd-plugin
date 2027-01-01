@@ -1,7 +1,7 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
+MoE, Gemma 4 MoE and Mistral 5 (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
 (CUDA/NPU), and DeepSeek-V4.1-Flash (CUDA/NPU). All use model-local Case
 builders. CI selects 15 node IDs across ready/merge (7) and weekly (8) gates,
 while the DSV4.1 watch is a manual/periodic gate.
@@ -104,8 +104,8 @@ python -m pytest -q -s \
 
 Requires four SM90+ GPUs and `afdEP-comm`, or NIXL for `nixl_afd` (see
 [DeepEP M2N installation](../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#installation)).
-For the Qwen3-30B-A3B cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g. `nixl_afd`) sets
-the connector's transport; unset, it is the default `afdep`. The
+For the Qwen3-30B-A3B and Mistral 5 cases, `AFD_DEEPEP_M2N_TRANSPORT` (e.g.
+`nixl_afd`) sets the connector's transport; unset, it is the default `afdep`. The
 `afd-deepep-m2n-nccl-*` cases always run `nccl`. With `nixl_afd`,
 the Qwen3-30B-A3B-FP8 cases skip (not run with it yet). All cases
 run 2A2F with `compute_gate_on_attention=true`:
@@ -146,6 +146,15 @@ run 2A2F with `compute_gate_on_attention=true`:
   requires accepted draft tokens on every Attention engine. The baselines
   drop the preset's 8-token batch budget, with which vLLM 0.34 cannot
   compile Gemma 4's router.
+- **Mistral 5 Nano** (`test_mistral5` and
+  `test_mistral5_deepep_m2n_ffn_service`) runs native 1-GPU controls
+  (`baseline-{eager,graph}`), DeepEP M2N `1A2F` and `2A2F` (DP2 and Attention
+  TP2) eager and `FULL_DECODE_ONLY` graph on the FFN service only, on a vLLM with the
+  [Mistral 5 backport](../../docs/installation.md#mistral-5-backport), text-only (`--tokenizer-mode mistral
+  --config-format mistral --language-model-only`), without DBO (Shortcut Latent
+  MoE overlaps Attention and routed experts natively). GSM8K sets
+  `tokenizer_backend="none"` so `lm-eval` sends raw text to vLLM's Tekken
+  tokenizer without calling `AutoTokenizer`.
 - Two-pod layouts (`2A0F,0A2F` and `1A1F,1A1F`), with the FFN role on
   `vllm serve` or on the standalone FFN service (`afd-deepep-m2n-faas-*`), live in
   `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`; see
@@ -177,6 +186,7 @@ python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_de
 python -m pytest -q -s tests/e2e/models/qwen3_6/test_qwen3_6.py::test_qwen3_6_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_ffn_service
 python -m pytest -q -s tests/e2e/models/gemma4/test_gemma4.py::test_gemma4_deepep_m2n_mtp
+python -m pytest -q -s tests/e2e/models/mistral5/test_mistral5.py::test_mistral5_deepep_m2n_ffn_service
 ```
 
 See the [runtime matrix](../../docs/support.md#tested-runtime-matrix) for tested
