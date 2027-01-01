@@ -46,6 +46,7 @@ verified_platform_refs:
   - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) DeepEP M2N E2E paths on single-node H20-3e at vLLM fc695559 (1A2F eager/graph and 2A2F DP2/TP2 graph on the FFN service)"
+  - "Mistral 5 Nano and Flash DeepEP M2N 2A2F E2E paths on one GB200 node at vLLM 0.36.0 with the mistral5 backport (Nano DP2 eager/graph and TP2 graph, Flash TP2 graph, FFN service)"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
