@@ -751,7 +751,10 @@ class AFDMistral5Model(AFDModelHooks, native.Mistral5Model):
             fuse_wide_ar = warmup_fused_allreduce_wide_residual(
                 hidden_size=config.hidden_size,
                 num_streams=self.num_residual_streams,
-                has_mxfp8=vllm_config.quant_config is not None,
+                stream_dtype=torch.float32
+                if self.residual_in_fp32
+                else vllm_config.model_config.dtype,
+                has_mxfp8=getattr(vllm_config.quant_config, "mxfp8_linears", False),
             )
 
         # ### PATCH START: construct AFD Shortcut decoder layers.

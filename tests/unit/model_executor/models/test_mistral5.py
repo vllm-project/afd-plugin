@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -433,6 +434,47 @@ def test_attention_builds_weightless_remote_experts_and_loads_text_weights(
     assert torch.equal(moe.gate.weight, gate_w)
     assert torch.equal(moe.router_biases, bias)
     assert torch.equal(moe.routed_expert_down_proj.weight, down_w)
+
+
+class _WarmupReachedError(Exception):
+    """Stops a trunk constructor at the fused all-reduce warm-up."""
+
+
+@pytest.mark.parametrize("residual_in_fp32", [False, True])
+@pytest.mark.parametrize("mxfp8_linears", [None, False, True])
+def test_fused_all_reduce_warmup_takes_the_native_arguments(
+    cpu_m2n, monkeypatch, residual_in_fp32, mxfp8_linears
+) -> None:
+    """AFD's copy of the trunk constructor warms up the fused all-reduce + wide
+    residual kernels with the arguments vLLM's own constructor passes.
+
+    Why: the path is on only for SM100 GPUs at TP 2 to 8, so a stale copy of the
+    call breaks Attention TP there and goes unnoticed on every other GPU.
+    """
+    config = _m2n_config("attention", tp_size=2)
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.hf_text_config.residual_in_fp32 = residual_in_fp32
+    config.quant_config = (
+        None if mxfp8_linears is None else SimpleNamespace(mxfp8_linears=mxfp8_linears)
+    )
+    monkeypatch.setattr(adapter.native, "current_platform", adapter.current_platform)
+    native_warmup = adapter.native.warmup_fused_allreduce_wide_residual
+
+    calls = []
+    for module, model_cls in (
+        (adapter.native, adapter.native.Mistral5Model),
+        (adapter, adapter.AFDMistral5Model),
+    ):
+        warmup = create_autospec(native_warmup, side_effect=_WarmupReachedError)
+        monkeypatch.setattr(
+            module, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
+        )
+        monkeypatch.setattr(module, "warmup_fused_allreduce_wide_residual", warmup)
+        with pytest.raises(_WarmupReachedError):
+            _build(model_cls, config)
+        calls.append(warmup.call_args)
+
+    assert calls[1] == calls[0]
 
 
 def test_fused_shortcut_projections_match_unfused_gate_and_down_proj(cpu_m2n) -> None:
