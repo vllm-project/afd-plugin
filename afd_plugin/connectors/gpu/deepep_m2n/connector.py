@@ -9,8 +9,8 @@ experts; FFN ranks run their local experts on what they receive and send the
 weighted results back, where combine sums each token's top-k contributions.
 
 Topology:
-    One AFD role world ordered ``[F0, F1, ..., A0, A1, ...]`` (as the P2P
-    connector) for the handshake, the model checks and the control plane.
+    One AFD role world ordered ``[F0, F1, ..., A0, A1, ...]`` for the
+    handshake, the model checks and the control plane.
     DeepEP sees the ranks as a symmetric EP group in which FFN rank ``g``
     owns real experts ``[g * E/F, (g + 1) * E/F)`` and Attention ranks own
     dummy expert slots (see ``layout.py``). Any Attention:FFN ratio works;
@@ -914,8 +914,7 @@ class DeepEPM2NTransferState(AFDTransferState):
     experts_done: torch.cuda.Event | None = None
 
 
-# Custom ops cannot take Python objects, so they find their connector by id
-# (same pattern as the P2P connector's communicator registry).
+# Custom ops cannot take Python objects, so they find their connector by id.
 _CONNECTORS: dict[int, DeepEPM2NAFDConnector] = {}
 _CONNECTOR_IDS = itertools.count()
 _DISPATCH_OP = "afd_deepep_m2n_dispatch"

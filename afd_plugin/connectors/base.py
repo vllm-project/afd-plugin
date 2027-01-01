@@ -92,7 +92,7 @@ class AFDConnectorBase(ABC):
        can use backend-specific shapes, buffers, or connector data.
 
     Implementations may use very different transport mechanisms. For example,
-    the GPU P2P connector uses explicit point-to-point tensor transfers, while
+    the GPU DeepEP M2N connector dispatches expert-routed token rows, while
     the NPU CAMP2P connector carries additional backend state through its
     ``AFDTransferState`` subclass on ``AFDTransferContext.states``. This base
     class documents the common runtime contract shared by those implementations.
@@ -241,9 +241,7 @@ class AFDConnectorBase(ABC):
         Args:
             ref_tensor: Preallocated tensor for the receive operation. Every
                 backend needs it: CAMP2P and CAM async cannot allocate their
-                own output tensor, and P2P uses it both as a stable buffer for
-                CUDA graph capture and as the result when a single-rank
-                subgroup performs no wire transfer.
+                own output tensor, and DeepEP M2N combines into it.
             ubatch_idx: Stage/microbatch index. Defaults to ``0``.
             **kwargs: Optional backend-specific receive arguments.
 
@@ -327,8 +325,7 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
 
     Lifecycle: the runner calls ``init_afd_connector`` after weights load
     with what it loaded, then reserves the experts' workspaces for
-    ``max_received_rows``. The FFN worker selects the routed-experts runner
-    for these connectors.
+    ``max_received_rows``.
     """
 
     # Extends AFDConnectorBase.init_afd_connector with optional keywords only,

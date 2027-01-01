@@ -1,0 +1,307 @@
+diff --git a/vllm/model_executor/models/lightonocr.py b/vllm/model_executor/models/lightonocr.py
+index d5e979bbf4722f5560d7825381cc56197171897f..bcd67cd919e99fa364e4aad657beaa329de038a1 100644
+--- a/vllm/model_executor/models/lightonocr.py
++++ b/vllm/model_executor/models/lightonocr.py
+@@ -136,6 +136,7 @@ class LightOnOCRMultiModalProcessor(BaseMultiModalProcessor[LightOnOCRProcessing
+     dummy_inputs=Mistral3DummyInputsBuilder,
+ )
+ class LightOnOCRForConditionalGeneration(Mistral3ForConditionalGeneration):
++    supports_encoder_tp_data = True
+     supports_mm_device_do_normalize = False
+     supports_tower_connector_lora = False
+ 
+diff --git a/vllm/model_executor/models/mistral3.py b/vllm/model_executor/models/mistral3.py
+index 93e4755fdd0057bf1d3b40bef4e8ddc18e569c11..c79a7b4d30a9408ecf0502a00798f8a33be522f3 100644
+--- a/vllm/model_executor/models/mistral3.py
++++ b/vllm/model_executor/models/mistral3.py
+@@ -66,6 +66,7 @@ from .utils import (
+     init_vllm_registered_model,
+     maybe_prefix,
+ )
++from .vision import is_vit_use_data_parallel
+ 
+ 
+ class Mistral3ImagePixelInputs(TensorSchema):
+@@ -171,6 +172,7 @@ class Mistral3MultiModalProjector(nn.Module):
+     ):
+         super().__init__()
+ 
++        use_data_parallel = is_vit_use_data_parallel()
+         self.norm = RMSNorm(vision_hidden_size, eps=1e-5)
+         self.patch_merger = Mistral3PatchMerger(
+             vision_hidden_size=vision_hidden_size,
+@@ -184,6 +186,7 @@ class Mistral3MultiModalProjector(nn.Module):
+             bias=multimodal_projector_bias,
+             quant_config=quant_config,
+             prefix=f"{prefix}.linear_1",
++            disable_tp=use_data_parallel,
+         )
+         self.act = get_act_fn(projector_hidden_act)
+         self.linear_2 = RowParallelLinear(
+@@ -192,6 +195,7 @@ class Mistral3MultiModalProjector(nn.Module):
+             bias=multimodal_projector_bias,
+             quant_config=quant_config,
+             prefix=f"{prefix}.linear_2",
++            disable_tp=use_data_parallel,
+         )
+ 
+     def forward(
+@@ -447,6 +451,7 @@ class Mistral3ForConditionalGeneration(
+     SupportsEagle3,
+     PixtralEncoderCudaGraphMixin,
+ ):
++    supports_encoder_tp_data = True
+     supports_mm_device_do_normalize = True
+     supports_tower_connector_lora = True
+ 
+@@ -544,21 +549,9 @@ class Mistral3ForConditionalGeneration(
+             pixel_values=pixel_values,
+         )
+ 
+-    def _process_image_input(
+-        self,
+-        image_input: Mistral3ImageInputs,
+-    ) -> MultiModalEmbeddings:
+-        if image_input["type"] == "image_embeds":
+-            return image_input["data"]
+-
+-        image_sizes = [
+-            (img.shape[-2], img.shape[-1]) for img in image_input["pixel_values"]
+-        ]
+-
+-        image_features = self.vision_tower(image_input["pixel_values"])
+-
+-        if isinstance(image_features, torch.Tensor):
+-            return self.multi_modal_projector(image_features, image_sizes)
++    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
++        image_sizes = [(img.shape[-2], img.shape[-1]) for img in images]
++        image_features = self.vision_tower(images)
+ 
+         feature_sizes = [
+             image_feature.shape[0] // self.config.spatial_merge_size**2
+@@ -579,9 +572,10 @@ class Mistral3ForConditionalGeneration(
+         if image_input is None:
+             return []
+ 
+-        vision_embeddings = self._process_image_input(image_input)
++        if image_input["type"] == "image_embeds":
++            return image_input["data"]
+ 
+-        return vision_embeddings
++        return self.embed_images(image_input["pixel_values"])
+ 
+     # -- SupportsEncoderCudaGraph --
+ 
+diff --git a/vllm/model_executor/models/pixtral.py b/vllm/model_executor/models/pixtral.py
+index f7f95053b961a12ebc32fa5975ce604e55cc438d..c1ee8394a473bdaad44c4f229108ed9ee3c08478 100644
+--- a/vllm/model_executor/models/pixtral.py
++++ b/vllm/model_executor/models/pixtral.py
+@@ -103,6 +103,7 @@ from .vision import (
+     get_fp8_padded_hidden_size,
+     is_vit_use_data_parallel,
+     resolve_visual_encoder_outputs,
++    run_dp_sharded_vision_items,
+ )
+ 
+ PATCH_MERGE = "patch_merge"
+@@ -415,6 +416,24 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
+         """Map (N_patches, D) tower features to language model embeddings."""
+         raise NotImplementedError
+ 
++    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
++        raise NotImplementedError
++
++    def embed_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
++        tower = self.encoder_cudagraph_vision_tower
++        if not tower.use_data_parallel:
++            return self.encode_images(images)
++        specs = self.get_encoder_cudagraph_item_specs(
++            {self.encoder_cudagraph_pixel_key: images}
++        )
++        return run_dp_sharded_vision_items(
++            self.encode_images,
++            images,
++            [spec.output_tokens for spec in specs],
++            self.config.text_config.hidden_size,
++            tower.patch_conv.weight.dtype,
++        )
++
+     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+         tower = self.encoder_cudagraph_vision_tower
+         attn = tower.encoder_attention
+@@ -575,8 +594,9 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
+         mm_kwargs: dict[str, Any],
+         path: str = "default",
+     ) -> torch.Tensor:
+-        embeddings = cast(SupportsMultiModal, self).embed_multimodal(**mm_kwargs)
+-        return torch.cat(tuple(embeddings))
++        return torch.cat(
++            self.encode_images(mm_kwargs[self.encoder_cudagraph_pixel_key])
++        )
+ 
+ 
+ @MULTIMODAL_REGISTRY.register_processor(
+@@ -592,6 +612,8 @@ class PixtralForConditionalGeneration(
+     SupportsPP,
+     PixtralEncoderCudaGraphMixin,
+ ):
++    supports_encoder_tp_data = True
++
+     hf_to_vllm_mapper = WeightsMapper(
+         orig_to_new_regex={
+             re.compile(
+@@ -708,11 +730,7 @@ class PixtralForConditionalGeneration(
+             images=images,
+         )
+ 
+-    def _process_image_input(
+-        self,
+-        image_input: PixtralImagePixelInputs,
+-    ) -> tuple[torch.Tensor, ...]:
+-        images = image_input["images"]
++    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+         image_features = self.vision_encoder(images)
+         feature_sizes = [image_feature.shape[0] for image_feature in image_features]
+         image_features = torch.cat(image_features)
+@@ -741,7 +759,7 @@ class PixtralForConditionalGeneration(
+         if image_input is None:
+             return []
+ 
+-        return self._process_image_input(image_input)
++        return self.embed_images(image_input["images"])
+ 
+     # -- SupportsEncoderCudaGraph --
+ 
+@@ -1258,7 +1276,7 @@ class VisionTransformer(nn.Module):
+     ):
+         super().__init__()
+         self.args = args
+-        disable_tp = is_vit_use_data_parallel()
++        self.use_data_parallel = disable_tp = is_vit_use_data_parallel()
+         self.patch_conv = Conv2dLayer(
+             in_channels=args.num_channels,
+             out_channels=args.hidden_size,
+@@ -1310,7 +1328,11 @@ class VisionTransformer(nn.Module):
+             )
+ 
+         if self._freqs_cis.device != self.device:
+-            self._freqs_cis = self._freqs_cis.to(device=self.device)
++            self._freqs_cis = (
++                async_tensor_h2d(self._freqs_cis, device=self.device)
++                if self._freqs_cis.is_cpu
++                else self._freqs_cis.to(device=self.device)
++            )
+ 
+         return self._freqs_cis
+ 
+@@ -1335,9 +1357,7 @@ class VisionTransformer(nn.Module):
+                 sequence_lengths,
+                 self.attn_backend,
+                 self.args.hidden_size,
+-                1
+-                if is_vit_use_data_parallel()
+-                else get_tensor_model_parallel_world_size(),
++                1 if self.use_data_parallel else get_tensor_model_parallel_world_size(),
+                 device,
+                 num_sequences=num_sequences,
+                 fp8_padded_hidden_size=self.fp8_padded_hidden_size,
+@@ -1892,6 +1912,7 @@ class PixtralHFVisionModel(nn.Module):
+         super().__init__()
+ 
+         self.config = config
++        self.use_data_parallel = is_vit_use_data_parallel()
+         self.input_norm = input_norm
+ 
+         self.patch_conv = Conv2dLayer(
+diff --git a/vllm/model_executor/models/vision.py b/vllm/model_executor/models/vision.py
+index 2d8f6fe0e997b72cacddeec1400e1355e81034f1..1a2aaaf9cfc96c5e37f5cedb54bdaa3f259a5055 100644
+--- a/vllm/model_executor/models/vision.py
++++ b/vllm/model_executor/models/vision.py
+@@ -4,7 +4,7 @@
+ import itertools
+ import math
+ from abc import ABC, abstractmethod
+-from collections.abc import Callable
++from collections.abc import Callable, Sequence
+ from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
+ 
+ import torch
+@@ -15,6 +15,7 @@ from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
+ from vllm.distributed import (
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
++    get_tp_group,
+     tensor_model_parallel_all_gather,
+ )
+ from vllm.logger import init_logger
+@@ -323,6 +324,58 @@ def run_dp_sharded_vision_model(
+     return vision_embeddings
+ 
+ 
++def run_dp_sharded_vision_items(
++    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
++    items: list[torch.Tensor],
++    item_num_tokens: list[int],
++    hidden_size: int,
++    dtype: torch.dtype,
++) -> tuple[torch.Tensor, ...]:
++    """Run `encode` on variable-size items, split across TP ranks.
++
++    Items are assigned to ranks by `item_num_tokens` with
++    `get_load_balance_assignment`. Each rank encodes its share and pads it to
++    the largest share, the outputs are gathered once, and they are returned in
++    input order.
++
++    Args:
++        encode: Encodes a list of items into one output tensor per item.
++        items: The items to encode, identical on every rank.
++        item_num_tokens: Number of output rows of each item.
++        hidden_size: Width of the output rows.
++        dtype: Dtype of the outputs.
++
++    Returns:
++        One output tensor per item, in input order.
++
++    """
++    tp_size = get_tensor_model_parallel_world_size()
++    if tp_size == 1:
++        return tuple(encode(items))
++    item_order, items_per_rank, tokens_per_rank = get_load_balance_assignment(
++        item_num_tokens, tp_size
++    )
++    rank_starts = [0, *itertools.accumulate(items_per_rank)]
++    rank = get_tensor_model_parallel_rank()
++    local_idxs = item_order[rank_starts[rank] : rank_starts[rank + 1]]
++
++    max_tokens = max(tokens_per_rank)
++    encoded = encode([items[i] for i in local_idxs]) if local_idxs else ()
++    padding = torch.empty(
++        (max_tokens - tokens_per_rank[rank], hidden_size),
++        dtype=dtype,
++        device=get_tp_group().device,
++    )
++    gathered = tensor_model_parallel_all_gather(torch.cat([*encoded, padding]), dim=0)
++    compact = torch.cat(
++        [gathered[r * max_tokens :][: tokens_per_rank[r]] for r in range(tp_size)]
++    )
++    outputs = dict(
++        zip(item_order, compact.split([item_num_tokens[i] for i in item_order]))
++    )
++    return tuple(outputs[i] for i in range(len(items)))
++
++
+ def get_load_balance_assignment(
+     sizes: list[int],
+     num_gpus: int = 2,
+diff --git a/vllm/models/mistral/mistral5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+index 1919c79ce27504a03563b3869278f2323f7747ec..0cbbdf192de9f04ad835b9d1ad28662c6f4b2126 100644
+--- a/vllm/models/mistral/mistral5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -943,6 +943,7 @@ class Mistral5ForConditionalGeneration(
+ ):
+     """Pixtral multimodal wrapper around vLLM-native `Mistral5ForCausalLM`."""
+ 
++    supports_encoder_tp_data = True
+     language_model: Mistral5ForCausalLM
+ 
+     _trainer_vision_mapper = WeightsMapper(

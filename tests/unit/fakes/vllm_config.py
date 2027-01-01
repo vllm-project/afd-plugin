@@ -292,8 +292,8 @@ def m2n_vllm_config(
 
 def attention_moe_vllm_config(
     *,
-    connector: str = "P2pNcclAFDConnector",
-    compute_gate_on_attention: bool = False,
+    connector: str = "DeepEPM2NAFDConnector",
+    compute_gate_on_attention: bool = True,
     **model_fields: Any,
 ):
     """A real CPU ``VllmConfig`` for building Attention-role MoE runners.
@@ -368,6 +368,7 @@ def v41_speculative_config(
     """
     return SimpleNamespace(
         use_dspark=lambda: method == "dspark",
+        speculator_config=None,
         target_model_config=SimpleNamespace(
             model=V41_CHECKPOINT, revision=target_revision
         ),
@@ -453,10 +454,10 @@ def mrv2_vllm_config(
         additional_config={
             "afd": {
                 "role": role,
-                "connector": "P2pNcclAFDConnector",
+                "connector": "DeepEPM2NAFDConnector",
                 "num_attention_ranks": num_attention_ranks,
                 "num_ffn_ranks": num_ffn_ranks,
-                "compute_gate_on_attention": False,
+                "compute_gate_on_attention": True,
             },
         },
         model_config=model_config,

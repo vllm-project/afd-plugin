@@ -43,7 +43,7 @@ verified_platform_refs:
 related_issues:
   - "#86"
   - "#129"
-last_reviewed: 2026-12-29
+last_reviewed: 2027-01-01
 ---
 
 # Compatibility and patches
@@ -151,7 +151,11 @@ and after. Each file is replaced in one step, never edited in place, because
 package managers share files between environments through hardlinks. The
 originals are kept in `.afd_vllm_backport/` next to the `vllm` package: an error
 rolls back, and a killed run can be completed or reverted by running the tool
-again. NPU environments and other vLLM versions are rejected.
+again. `apply` accepts only a CUDA build of the pinned vLLM release.
+
+`revert` is a best-effort action: it restores the files in the manifest and
+deletes only the originals it saved, never through a link. Always do a fresh
+vLLM install after a revert.
 
 Patches hold upstream code only: tests, docs and recipes are left out, and AFD
 changes stay in the plugin. The CI image keeps the released vLLM; a job that
@@ -159,11 +163,20 @@ needs a backport applies it as its first step.
 
 | Backport | Upstream changes | Remove when |
 | --- | --- | --- |
-| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76631](https://github.com/vllm-project/vllm/pull/76631), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76066](https://github.com/vllm-project/vllm/pull/76066), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948), [vllm#76861](https://github.com/vllm-project/vllm/pull/76861) | The pinned vLLM release includes Mistral 5 |
+| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76631](https://github.com/vllm-project/vllm/pull/76631), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76066](https://github.com/vllm-project/vllm/pull/76066), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948), [vllm#76861](https://github.com/vllm-project/vllm/pull/76861), [vllm#71968](https://github.com/vllm-project/vllm/pull/71968), [vllm#75378](https://github.com/vllm-project/vllm/pull/75378), [vllm#74430](https://github.com/vllm-project/vllm/pull/74430), [vllm#76901](https://github.com/vllm-project/vllm/pull/76901), [vllm#77071](https://github.com/vllm-project/vllm/pull/77071), [vllm#77285](https://github.com/vllm-project/vllm/pull/77285), [vllm#79004](https://github.com/vllm-project/vllm/pull/79004), [vllm#78788](https://github.com/vllm-project/vllm/pull/78788) | The pinned vLLM release includes Mistral 5 |
 
-The `mistral5` backport also changes code that other models use: a
-synchronization fix in the BF16 split-K kernel, which some MoE routers run, and
-the default maximum length of draft models in speculative decoding.
+The `mistral5` backport also changes code that other models use:
+
+- a synchronization fix in the BF16 split-K kernel, which some MoE routers run;
+- the default maximum length of draft models in speculative decoding;
+- tensor-parallel all-reduce through FlashInfer, which now keeps one workspace
+  per row size: this prevents corrupted results on NVLink multicast, and each
+  extra row size takes 512 MiB per GPU from the KV cache;
+- race fixes in Blackwell CuTe kernels: GEMM with reduce-scatter, the fp32
+  router, GDN prefill, and MiniMax M3 and Ergo kernels;
+- quantized LM heads of draft models, now also allowed with an fp32 head;
+- Pixtral, Mistral 3 and LightOnOCR vision encoders, which gain
+  `--mm-encoder-tp-mode data`.
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 
@@ -195,6 +208,18 @@ and [vllm#72728](https://github.com/vllm-project/vllm/pull/72728)) would still
 load only the rank's share of the drafter's experts. Regressions live in
 [`test_gpu_deepseek_v41_dspark.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v41_dspark.py)
 and [`test_model_runner_v2.py`](../../../tests/unit/v1/worker/test_model_runner_v2.py).
+
+## Temporary CUDA Gemma 4 MTP fix
+
+[`gpu_gemma4_mtp.py`](../../../afd_plugin/compat/patches/gpu_gemma4_mtp.py)
+records the pinned source and the removal condition. vLLM rejects expert
+parallelism for the MTP assistant, which has no experts, and an AFD role always
+runs with it. While the CUDA Attention runner loads its model, its speculator
+builds the assistant's config with expert parallelism off; the instance binding
+is removed on exit. The regression lives in the same runner tests. vLLM
+[#56936](https://github.com/vllm-project/vllm/pull/56936) deletes the
+patched method, but vLLM 0.36.0 does not contain it; remove the module when
+the pinned vLLM does.
 
 ## Non-patch compatibility adapters
 

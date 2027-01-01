@@ -371,7 +371,7 @@ def test_role_dbo_reaches_service_cli_before_requiring_device_evidence(
 ):  # long-test: exercise configuration through launched service CLIs and the probe RPC
     environment = host_case_runtime
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
-    source = v2_cases.build_case("afd-v2-eager-dp2", environment)
+    source = v2_cases.build_case("afd-deepep-m2n-eager-2a2f", environment)
     case = replace(
         source,
         deployment=replace(
@@ -455,7 +455,11 @@ def test_case_runs_public_clis_and_records_qualification(
         monkeypatch.setenv("AFD_GSM8K_LIMIT", limit)
     if threshold is not None:
         monkeypatch.setenv("AFD_GSM8K_THRESHOLD", threshold)
-    source_id = "afd-v2-eager-dp2" if outcome == "startup-failure" else "baseline-graph"
+    source_id = (
+        "afd-deepep-m2n-eager-2a2f"
+        if outcome == "startup-failure"
+        else "baseline-graph"
+    )
     source = v2_cases.build_case(source_id, environment)
     case = replace(
         source,
@@ -497,9 +501,12 @@ def test_case_comparison_debug_preserves_floor_without_qualifying(
     """Exercise the published evaluator CLI with the existing debug policy."""
     monkeypatch.setenv("AFD_GSM8K_LIMIT", "7")
     environment = host_case_runtime
+    source = v2_cases.build_case("afd-deepep-m2n-nccl-eager-2a2f", environment)
+    # The stub stands in for `vllm serve`, not for the FFN service.
     case = replace(
-        v2_cases.build_case("afd-v2-eager-dp2", environment),
+        source,
         id="host-comparison-debug",
+        deployment=replace(source.deployment, ffn_service=None),
     )
     record = runner.run_case(case, environment)
     canonical = record["canonical"]["phases"][0]["task"]["settings"]
@@ -707,7 +714,7 @@ def test_dsv4_native_parity_fails_when_the_other_candidates_differ(
 def multi_pod_runtime(host_case_runtime, tmp_path):
     """Real TCPStore peers and owned service/evaluator CLIs; no device simulation."""
 
-    def run(model, scenario, layout, outcome):
+    def run(layout, outcome):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             store_port = listener.getsockname()[1]
@@ -717,7 +724,7 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
         lines: list[list[str]] = [[], []]
         waiting = threading.Event()
         other_run = None
-        if model == "deepseek_v2_lite" and layout == "2A0F,0A2F" and outcome == "pass":
+        if layout == "2A0F,0A2F" and outcome == "pass":
             # A different marker is not proof of a stale process or ownership
             # of this deployment's devices/ports on a shared host.
             other_run = subprocess.Popen(
@@ -747,10 +754,10 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
                 command = [
                     sys.executable,
                     "-m",
-                    f"tests.e2e.models.{model}.cases",
+                    "tests.e2e.models.qwen3_moe.cases",
                     "multi-pod",
                     "--scenario",
-                    scenario,
+                    "afd-deepep-m2n-graph-2a2f",
                     "--model",
                     environment.model,
                     "--vllm-bin",
@@ -836,28 +843,20 @@ def multi_pod_runtime(host_case_runtime, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "model,scenario,layout,outcome,samples",
+    "layout,outcome,samples",
     [
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "pass", 7),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "1A1F,1A1F", "pass", 7),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "2A0F,0A2F", "pass", 100),
-        ("qwen3_moe", "afd-deepep-m2n-graph-2a2f", "1A1F,1A1F", "pass", 100),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "debug", 3),
-        (
-            "deepseek_v2_lite",
-            "afd-graph-2a2f",
-            "1A1F,1A1F",
-            "peer-startup-failure",
-            None,
-        ),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "evaluator-error", None),
-        ("deepseek_v2_lite", "afd-graph-2a2f", "2A0F,0A2F", "cancel", None),
+        ("2A0F,0A2F", "pass", 100),
+        ("1A1F,1A1F", "pass", 100),
+        ("2A0F,0A2F", "debug", 3),
+        ("1A1F,1A1F", "peer-startup-failure", None),
+        ("2A0F,0A2F", "evaluator-error", None),
+        ("2A0F,0A2F", "cancel", None),
     ],
 )
 def test_multi_pod_case_coordinates_workload_and_owned_cleanup(
-    multi_pod_runtime, model, scenario, layout, outcome, samples
+    multi_pod_runtime, layout, outcome, samples
 ):
-    children, records, lines = multi_pod_runtime(model, scenario, layout, outcome)
+    children, records, lines = multi_pod_runtime(layout, outcome)
     succeeded = samples is not None
     for child, record, log in zip(children, records, lines, strict=True):
         assert (child.returncode == 0) is succeeded, "".join(log)
@@ -902,12 +901,15 @@ def test_async_cam_mega_selection_reaches_both_role_commands(tmp_path, case_id):
     assert case.phases[0].task == CompletionTask(check_answer=True)
 
 
-# The DeepEP M2N families with standalone FFN service twins, each with a model
-# path for the launch commands.
-FFN_SERVICE_FAMILIES = (
+# The DeepEP M2N families that run the FFN both on vllm serve and on the
+# standalone FFN service, each with a model path for the launch commands.
+FFN_SERVICE_TWIN_FAMILIES = (
     (qwen3_cases, "/models/qwen3"),
     (v2_cases, "/models/deepseek-v2-lite"),
     (qwen36_cases, "/models/qwen3_6"),
+)
+FFN_SERVICE_FAMILIES = (
+    *FFN_SERVICE_TWIN_FAMILIES,
     (mistral5_cases, "/models/mistral5"),
 )
 
@@ -978,7 +980,7 @@ def _twin(service_id: str) -> str:
 
 @pytest.mark.parametrize(
     "cases",
-    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_FAMILIES],
+    [pytest.param(cases, id=_family(cases)) for cases, _ in FFN_SERVICE_TWIN_FAMILIES],
 )
 def test_every_deepep_m2n_case_has_an_ffn_service_twin(cases):
     twins = [_twin(case_id) for case_id in cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS]
@@ -1007,12 +1009,13 @@ def test_nccl_cases_launch_their_ffn_service_twin_on_the_nccl_transport(
         devices=tuple(map(str, range(4))),
         output_path=tmp_path,
     )
-    twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
     case = cases.build_case(case_id, environment)
     _, record = runner.prepare_case(case, environment)
 
     assert case.deployment.ffn_service is not None
-    assert replace(case.deployment, connector_extra_config=()) == twin.deployment
+    if "-eager-dbo-" not in case_id:  # the one NCCL case without a twin
+        twin = cases.build_case(case_id.replace("-nccl-", "-faas-", 1), environment)
+        assert replace(case.deployment, connector_extra_config=()) == twin.deployment
     for command in record["commands"].values():
         config = json.loads(command[command.index("--additional-config") + 1])
         assert config["afd"]["connector_extra_config"] == {"transport": "nccl"}
@@ -1065,6 +1068,28 @@ def test_mistral5_m2n_cases_take_the_transport_switch_on_both_roles(
     for command in record["commands"].values():
         config = json.loads(command[command.index("--additional-config") + 1])
         assert config["afd"]["connector_extra_config"] == {"transport": "nixl_afd"}
+
+
+@pytest.mark.parametrize(
+    ("entry", "options"),
+    [
+        (runner, ()),
+        (
+            multi_pod_runner,
+            ("--pod-layout=2A0F,0A2F", "--run-id=r", "--store-host=127.0.0.1"),
+        ),
+    ],
+    ids=["single-host", "multi-pod"],
+)
+def test_scenario_runners_reject_gpu_afd_scenarios(monkeypatch, entry, options):
+    """Why: they launch Ascend connectors, so a GPU run must stop before it
+    starts a process or waits for the other pods."""
+    argv = ["runner", "--model=m", "--scenario=afd-eager-2a2f", *options]
+    argv += ["--device-backend=gpu", "--gsm8k-output-path=out"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(ValueError, match="is an Ascend scenario"):
+        entry.main()
 
 
 def test_every_multi_pod_deepep_m2n_case_has_an_ffn_service_twin():

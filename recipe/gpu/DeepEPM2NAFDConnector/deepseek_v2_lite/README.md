@@ -58,9 +58,7 @@ FFN rank receives every token.
 
 ## Prefill/decode disaggregation
 
-`prefill_decode_disaggregation/` holds the
-[P2pNcclAFDConnector 2P1A1F recipes](../../P2pNcclAFDConnector/deepseek_v2_lite/README.md)
-on this connector, with the same settings (`--max-num-seqs 64`,
+`prefill_decode_disaggregation/` holds the 2P1A1F recipes (`--max-num-seqs 64`,
 `--max-num-batched-tokens 64`, graph capture size 64, DBO thresholds 2 and 12).
 They run on the shared
 [disaggregation launcher](../../common/README.md#prefilldecode-disaggregation),
@@ -92,5 +90,8 @@ order. No E2E case covers this layout.
 
 ## Limitations
 
-- DeepSeek-V2 (`DeepseekV2ForCausalLM`) only; DeepSeek-V3 and GLM-DSA are
-  rejected with this connector.
+- These recipes target DeepSeek-V2 (`DeepseekV2ForCausalLM`) only; DeepSeek-V3/V3.2
+  are rejected on CUDA with `DeepEPM2NAFDConnector`. For GLM-5.x
+  (`GlmMoeDsaForCausalLM`), use the
+  [GLM-5.3 recipes](../glm_5_3/README.md) (`afdep` transport, Attention TP1,
+  standalone FFN service).

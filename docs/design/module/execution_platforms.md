@@ -27,6 +27,7 @@ depends_on:
   - "plugin_boundary.md"
 validation_paths:
   - "tests/npu/check_pull_layout.cpp"
+  - "tests/npu/check_a2e_window.cpp"
   - "tests/unit/compat/test_profiler.py"
   - "tests/unit/compat/test_ascend_ops.py"
   - "tests/unit/compat/npu/test_profiler.py"
@@ -90,7 +91,7 @@ runtime. FFN runners independently own connector-driven execution:
 | Attention worker | `AFDAttentionWorker(Worker)` | `AFDNPUAttentionWorker(NPUWorker)` |
 | Attention runner V2 | `AFDAttentionModelRunnerV2(GPUModelRunnerV2)` | `AFDNPUAttentionModelRunnerV2(NPUModelRunnerV2)` |
 | FFN worker | `AFDFFNWorker(Worker)` | `AFDNPUFFNWorker(NPUWorker)` |
-| FFN runner | Independent `GPUFFNModelRunner` or `GPUFFNRoutedExpertsModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P), `AsyncNPUFFNModelRunner` (Async CAM), or `MegaNPUFFNModelRunner` (A5 Async Mega) |
+| FFN runner | Independent `GPUFFNRoutedExpertsModelRunner` | Independent `AFDNPUFFNModelRunner` (CAMP2P), `AsyncNPUFFNModelRunner` (Async CAM), or `MegaNPUFFNModelRunner` (A5 Async Mega) |
 
 The NPU classes do not inherit CUDA AFD classes. Shared behavior is carried
 by configuration, connector payloads, forward-context metadata, graph-policy
@@ -132,7 +133,7 @@ loading torch, vLLM or NPU modules through the connector package namespaces.
 | Graph policy/keying | `v1/worker/cuda_graph.py` | shared policy/keying plus ACL/NPUGraph integration |
 | Native ubatching | native `UBatchRunner` with scoped AFD metadata preparation | `NPUUBatchRunner` adapting native child inputs, contexts and streams |
 | Profiling | `compat/profiler.py` | `compat/npu/profiler.py` |
-| Native operators | PyTorch/vLLM CUDA runtime (NCCL P2P, and DeepEP M2N `nccl`), `afdEP-comm` or NIXL AFD (`nixl_afd`) + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
+| Native operators | PyTorch/vLLM CUDA runtime (DeepEP M2N `nccl`), `afdEP-comm` or NIXL AFD (`nixl_afd`) + bundled DeepGEMM (DeepEP M2N), and opt-in `_C_gpu_async` NVSHMEM transport | plugin CANN A2E/E2A, 910C routed-only async CAM and layered GMM, and A5 async Mega ops |
 | Build/packaging | opt-in `_C_gpu_async` CUDA extension (`csrc/gpu/**`, off by default; see `csrc/gpu/README.md`) | `setup.py`, `csrc/npu/**`, packaged `_cann_ops_custom` vendor tree |
 
 ```mermaid
@@ -142,13 +143,13 @@ flowchart TB
     COMMON --> NPU["Ascend role workers"]
     CUDA --> GPU_RUNNERS["GPUModelRunner extension / minimal FFN runner"]
     CUDA --> CUDA_GRAPH["CUDA Graph and native UBatchRunner"]
-    CUDA --> NCCL["NCCL P2P transport"]
+    CUDA --> M2N["DeepEP M2N transports"]
     NPU --> NPU_RUNNERS["Native Attention V2 / independent FFN runners"]
     NPU --> ACL["ACL/NPUGraph and native UBatchRunner"]
     NPU --> CANN["Plugin CANN A2E/E2A and async CAM operators"]
     CUDA_GRAPH --> DEVICE["Device execution"]
     GPU_RUNNERS --> DEVICE
-    NCCL --> DEVICE
+    M2N --> DEVICE
     ACL --> DEVICE
     NPU_RUNNERS --> DEVICE
     CANN --> DEVICE
@@ -161,8 +162,7 @@ flowchart TB
 Both CUDA workers validate the AFD configuration and select the role's model
 before delegating device and distributed setup to native `Worker.init_device()`.
 Their `_make_model_runner()` overrides construct `AFDAttentionModelRunnerV2`
-or the connector-driven FFN runner (`GPUFFNModelRunner` for P2P,
-`GPUFFNRoutedExpertsModelRunner` for DeepEP M2N). Both roles require
+or the connector-driven `GPUFFNRoutedExpertsModelRunner`. Both roles require
 ModelRunnerV2. Attention retains upstream request, KV-cache, sampling, and
 output ownership.
 
@@ -211,7 +211,7 @@ as well as DP > 1. AFD accepts exactly two native ubatches.
 
 Qwen3.5/3.6 GDN DBO is unsupported; native hybrid/multimodal DBO validation
 applies. Qwen3 MoE DBO remains supported. See the [runtime matrix](../../support.md#tested-runtime-matrix)
-for tested configurations and known DeepSeek-V2-Lite DBO shutdown failures.
+for tested configurations.
 
 ### CUDA profiling
 
@@ -408,7 +408,7 @@ The following RFC candidate is non-normative while this document is draft:
 
 - `PLAT-INV-001`: CUDA and Ascend AFD classes do not inherit from each other;
   platform extensions use matching upstream classes, while
-  `GPUFFNModelRunner` remains a plugin-owned minimal runner.
+  `GPUFFNRoutedExpertsModelRunner` remains a plugin-owned minimal runner.
 
 No cross-connector graph invariant is recorded until evidence is verified on
 both platforms.

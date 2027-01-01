@@ -44,7 +44,8 @@ class SplitLayout:
             or self.combine_quant_mode not in (0, 3, 4)
         ):
             raise ValueError(
-                "Invalid MTE split geometry; see docs/mega_split/README.md"
+                "Invalid MTE split geometry; see "
+                "docs/npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#mte-split-geometry"
             )
 
     @property

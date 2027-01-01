@@ -16,7 +16,7 @@ from tests.conftest import (
     preserve_environment_variable,
     run_case_entry,
 )
-from tests.e2e.environment import model_case_command
+from tests.e2e.environment import model_case_command, required_env
 from tests.e2e.models.qwen3_6.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
     DEEPEP_M2N_SCENARIOS,
@@ -28,16 +28,9 @@ GSM8K_DATASET_CONFIG = "main"
 QWEN3_6_REPO_ID = "Qwen/Qwen3.6-35B-A3B"
 
 
-def _required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise RuntimeError(f"{name} must be set")
-    return value
-
-
 def prepare_e2e_assets() -> None:
     """Ensure GSM8K and Qwen3.6-35B-A3B are available for the runner."""
-    if _required_env("AFD_E2E_BACKEND") != "gpu":
+    if required_env("AFD_E2E_BACKEND") != "gpu":
         raise RuntimeError("Qwen3.6 MoE E2E supports only the 'gpu' backend")
 
     download_dataset(GSM8K_DATASET_ID, GSM8K_DATASET_CONFIG)
@@ -54,7 +47,7 @@ def prepare_e2e_assets() -> None:
 
 
 def build_runner_command(scenario: str, gsm8k_output_path: Path) -> list[str]:
-    backend = _required_env("AFD_E2E_BACKEND")
+    backend = required_env("AFD_E2E_BACKEND")
     if backend != "gpu":
         raise RuntimeError("Qwen3.6 MoE E2E supports only the 'gpu' backend")
 

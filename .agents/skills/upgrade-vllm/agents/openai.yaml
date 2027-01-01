@@ -1,0 +1,4 @@
+interface:
+  display_name: "vLLM Runtime Upgrade (GPU & NPU)"
+  short_description: "Upgrade AFD GPU or NPU backend across pinned vLLM / vLLM-Ascend revisions"
+  default_prompt: "Use $upgrade-vllm to plan, implement, or validate an AFD GPU or NPU runtime upgrade."

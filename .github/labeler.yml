@@ -16,7 +16,7 @@
 Ascend:
   - changed-files:
       - any-glob-to-any-file:
-          # npu directories, plus names such as upgrade-npu and npu-compat.md.
+          # npu directories, plus names such as npu-backend.md and npu_*.py.
           - "**/npu/**"
           - "**/*npu*/**"
           - "**/*npu*"
@@ -26,12 +26,17 @@ Ascend:
           # names live under npu/ and match the directory globs above.
           - "**/*cam*"
           - "**/*cam*/**"
-          # DSpark draft execution is implemented only on NPU.
-          - "**/*dspark*"
-          - "**/*dspark*/**"
+          # DSV4 Flash DSpark E2E helpers/checkers live in the mixed model dir.
+          # GPU DSpark files match *gpu* / gpu/** under NVIDIA; NPU runtime and
+          # unit files already match **/npu/** above.
+          - "tests/e2e/models/deepseek_v4_flash/*dspark*"
           - ".agents/skills/upgrade-layered-gmm-ops/**"
-          - ".agents/skills/deploy-dsv4-flash-async/**"
-          - "tests/e2e/test_deploy_dsv4_flash_async_skill.py"
+          # Shared upgrade-vllm workflow files (backend deltas match *npu* / *gpu* above).
+          - ".agents/skills/upgrade-vllm/SKILL.md"
+          - ".agents/skills/upgrade-vllm/agents/**"
+          - ".agents/skills/upgrade-vllm/references/documentation-refresh.md"
+          - ".agents/skills/upgrade-vllm/references/lessons-distilled.md"
+          - ".agents/skills/upgrade-vllm/references/upgrade-workbook.md"
           - "tests/unit/v1/worker/test_async_ffn_*.py"
           - "tests/unit/package/test_mega_activation_patch.py"
           # DSV4 Flash E2E is mixed. These files are the NPU-only ones whose
@@ -44,7 +49,7 @@ Ascend:
 NVIDIA:
   - changed-files:
       - any-glob-to-any-file:
-          # gpu directories, plus names such as upgrade-gpu-version and gpu_*.py.
+          # gpu directories, plus names such as gpu-backend.md and gpu_*.py.
           - "**/gpu/**"
           - "**/*gpu*/**"
           - "**/*gpu*"
@@ -55,14 +60,17 @@ NVIDIA:
           - ".buildkite/cuda/**"
           # CUDA CI image (vllm-openai base). docker/ is not labeled as a whole.
           - "docker/Dockerfile.ci"
-          # NCCL P2P unit tests. A broad *p2p* glob would also match CAMP2P
-          # and docs/npu/CAM_P2P, which are Ascend.
-          - "tests/unit/connectors/test_p2p_*.py"
           # These E2E suites reject a non-GPU backend.
           - "tests/e2e/models/qwen3_moe/**"
           - "tests/e2e/models/qwen3_6/**"
           - ".agents/skills/deploy-afd-k8s/**"
           - ".agents/skills/run-vllm-bench-k8s/**"
+          # Shared upgrade-vllm workflow files (backend deltas match *npu* / *gpu* above).
+          - ".agents/skills/upgrade-vllm/SKILL.md"
+          - ".agents/skills/upgrade-vllm/agents/**"
+          - ".agents/skills/upgrade-vllm/references/documentation-refresh.md"
+          - ".agents/skills/upgrade-vllm/references/lessons-distilled.md"
+          - ".agents/skills/upgrade-vllm/references/upgrade-workbook.md"
 
 documentation:
   - changed-files:

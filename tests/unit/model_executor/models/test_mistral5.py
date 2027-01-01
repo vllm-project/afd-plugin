@@ -855,7 +855,7 @@ def test_ffn_shell_builds_and_loads_only_latent_routed_experts(
     ("setting", "value", "message"),
     [
         ("platform.is_cuda", lambda: False, "CUDA only"),
-        ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
+        ("afd.connector", "CAMP2pAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("afd.compute_gate_on_attention", False, "compute_gate_on_attention=true"),
         ("vllm.parallel_config.enable_dbo", True, "DBO/ubatching"),
         ("vllm.parallel_config.use_ubatching", True, "DBO/ubatching"),
@@ -870,7 +870,7 @@ def test_ffn_shell_builds_and_loads_only_latent_routed_experts(
     ],
     ids=[
         "not-cuda",
-        "p2p",
+        "other-connector",
         "gate-on-ffn",
         "dbo",
         "ubatching",

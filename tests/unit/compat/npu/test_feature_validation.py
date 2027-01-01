@@ -192,7 +192,9 @@ def test_camp2p_admission_after_connector_preloaded(monkeypatch):
             id="quant",
         ),
         pytest.param(
-            _config_with(connector="P2pNcclAFDConnector", extra_config={"core_num": 8}),
+            _config_with(
+                connector="DeepEPM2NAFDConnector", extra_config={"core_num": 8}
+            ),
             "requires either synchronous CAMP2p",
             id="unsupported-npu-connector",
         ),
@@ -522,7 +524,7 @@ def test_npu_async_mrv2_features_allow_model_layouts(
 @pytest.mark.parametrize(
     "connector,gate,dynamic_quant,error",
     [
-        ("P2pNcclAFDConnector", False, 0, "requires either synchronous CAMP2p"),
+        ("DeepEPM2NAFDConnector", False, 0, "requires either synchronous CAMP2p"),
         ("CAMP2pAFDConnector", False, 0, None),
         ("CAMAsyncAFDConnector", False, 1, "compute_gate_on_attention"),
         ("CAMAsyncAFDConnector", True, 0, "dynamicQuant=1"),

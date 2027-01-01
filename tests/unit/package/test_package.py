@@ -21,7 +21,8 @@ import pytest
 
 import afd_plugin
 from afd_plugin.compat import vllm as compat
-from afd_plugin.compat.npu import ops
+from afd_plugin.compat.npu.ops import prepare_afd_a3_vendor
+from tests.unit.fakes.platform import install_a3_vendors
 
 
 def test_models_metadata_compat_export(monkeypatch):
@@ -36,7 +37,7 @@ def test_models_metadata_compat_export(monkeypatch):
 
 
 @pytest.fixture(params=["cuda", "npu"])
-def registration(monkeypatch, request):
+def registration(monkeypatch, request, afd_vendor):
     native = {
         name: object()
         for name in (
@@ -192,12 +193,14 @@ def test_register_afd_accepts_active_backend_pin(registration, recwarn):
 
 @pytest.mark.parametrize("registration", ["npu"], indirect=True)
 def test_register_publishes_a5_vendor_before_runtime_setup(
-    registration, monkeypatch, tmp_path
+    registration, monkeypatch, afd_vendor
 ):
-    library = tmp_path / "op_api/lib/libafd_cust_opapi.so"
+    library = afd_vendor / "op_api/lib/libafd_cust_opapi.so"
     library.parent.mkdir(parents=True)
     library.touch()
-    monkeypatch.setattr(ops, "get_afd_cann_vendor_path", lambda: tmp_path)
+    # A stale generic library must not activate the A3 path on an A5 install.
+    library.with_name("libcust_opapi.so").touch()
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/native/lib")
     monkeypatch.delenv("AFD_CUST_OPAPI_LIB_PATH", raising=False)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/native/vendor")
     observed = []
@@ -217,7 +220,61 @@ def test_register_publishes_a5_vendor_before_runtime_setup(
     )
     registration.plugin.register_afd()
     assert observed == [
-        (str(library), os.pathsep.join(("/native/vendor", str(tmp_path))))
+        (str(library), os.pathsep.join(("/native/vendor", str(afd_vendor))))
+    ]
+
+    monkeypatch.setenv("VLLM_PLUGINS", "ascend,afd_ascend_ops")
+    registration.plugin.register_afd_ascend_ops()
+    assert os.environ["AFD_CUST_OPAPI_LIB_PATH"] == str(library)
+    assert os.environ["LD_LIBRARY_PATH"] == "/native/lib"
+
+
+@pytest.mark.parametrize("registration", ["npu"], indirect=True)
+def test_a3_discovery_preserves_native_override(registration, monkeypatch, afd_vendor):
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    registration.plugin.register_afd()
+    registration.plugin.register_afd_ascend_ops()
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep) == [
+        "/override",
+        native,
+    ]
+
+
+@pytest.mark.parametrize("registration", ["npu"], indirect=True)
+@pytest.mark.parametrize("active", [False, True])
+def test_a3_child_restores_only_configured_vendor_order(
+    registration, monkeypatch, afd_vendor, active
+):
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    if active:
+        prepare_afd_a3_vendor()
+    # FlashInfer can register again while Python starts the spawned worker.
+    inherited = ["/flashinfer", native, str(afd_vendor)]
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", os.pathsep.join(inherited))
+    monkeypatch.setattr(registration.plugin.multiprocessing, "parent_process", object)
+    registration.plugin.register_afd()
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep) == (
+        [native, str(afd_vendor), "/flashinfer", "/override", "/old" + native]
+        if active
+        else inherited
+    )
+
+
+@pytest.mark.parametrize("registration", ["npu"], indirect=True)
+def test_a3_prefill_orders_vendors_without_afd_models(
+    registration, monkeypatch, afd_vendor
+):
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    monkeypatch.setenv("VLLM_PLUGINS", "ascend,ascend_kv_connector,afd_ascend_ops")
+    registration.plugin.register_afd_ascend_ops()
+    assert registration.models == registration.native
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep) == [
+        native,
+        str(afd_vendor),
+        "/flashinfer",
+        "/override",
+        "/old" + native,
     ]
 
 
@@ -231,10 +288,10 @@ def test_entry_point_is_registered():
         distribution = importlib.metadata.distribution("vllm-afd-plugin")
     except importlib.metadata.PackageNotFoundError:
         pytest.skip("the plugin is not installed in this environment")
-    matches = [
-        entry_point
+    registered = {
+        entry_point.name: entry_point.value
         for entry_point in distribution.entry_points
-        if entry_point.group == "vllm.general_plugins" and entry_point.name == "afd"
-    ]
-    assert matches
-    assert matches[0].value == "afd_plugin:register_afd"
+        if entry_point.group == "vllm.general_plugins"
+    }
+    assert registered["afd"] == "afd_plugin:register_afd"
+    assert registered["afd_ascend_ops"] == "afd_plugin:register_afd_ascend_ops"

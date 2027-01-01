@@ -75,6 +75,15 @@ def has_v41_dspark_drafter(speculative_config: SpeculativeConfig | None) -> bool
     )
 
 
+def has_gemma4_mtp_drafter(speculative_config: SpeculativeConfig | None) -> bool:
+    """Whether speculative decoding runs with the Gemma 4 MTP assistant."""
+    from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
+
+    return speculative_config is not None and isinstance(
+        speculative_config.speculator_config, Gemma4MTPSpeculatorConfig
+    )
+
+
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
     """Whether the connector (DeepEP M2N) needs Attention to send the top-k routes."""
     return afd_config.connector in DEEPEP_M2N_CONNECTORS
