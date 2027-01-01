@@ -51,14 +51,6 @@ operator list from that registry for a given SOC.
 
 ## Pull Mega MC2 dependency
 
-Set `connector_extra_config.ffn_mega_moe=true` on every Attention and FFN
-rank to enable MegaMoE and its dedicated pull protocol. With the switch off,
-CAM retains its original push Dispatch/Combine and FFN execution path.
-Pull is not a standalone transport option: there is no `dispatch_mode`
-setting or separate pull DispatchRecv/CombineSend operator. MegaMoE requires
-`dynamicQuant=1` and per-channel W4A8 or W8A8 weights.
-Per-group weights are not supported by MegaMoE.
-
 The A3 `AfdMegaMoePullNative` kernel directly includes the installed CANN MC2
 W4A8 `BlockMmad`. The build supports the CANN 9.1 MegaMoE header layout and
 the CANN 9.2 layout with Catlass under `ascendc/common/catlass/include`. Set
@@ -67,23 +59,9 @@ When this operator is selected, configuration fails if its MC2 headers are
 missing; builds that exclude it do not need this dependency. The dependency
 tree is not copied into this repository.
 
-One native launch selects a layer and drains one source transaction. Receive
-capacity follows ordinary CAM: `int(262144 * BATCH_SIZE_FACTOR)`, default 262144
-rows. Only transactions exceeding this capacity use multiple device rounds;
-capacity is independent of the MC2 matrix tile size. Callers must not launch
-once per receive round. The workspace allocation ABI and Attention Combine
-interface are unchanged. Both quantization plans use SwiGLU. W4A8 applies the
-model `swiglu_limit` in both ACT paths as
-`SiLU(min(gate, L)) * clamp(up, -L, L)`; zero, the default, disables clipping.
-W8A8 does not apply `swiglu_limit`, matching the Layered W8A8 path.
-
-For W4A8 intermediate widths up to 3072, ACT directly uses the installed MC2
-W4A8 two-stage UB epilogue and expert-group synchronization. Wider supported
-W4A8 rows and W8A8 use bounded-column activation. Return-address caching is
-bounded independently of receive capacity. Large capacity reserves HBM scratch
-without computing padded rows; for H4096/I2048 the default capacity needs about
-12.5 GiB per FFN executor, excluding weights and communication windows. This
-includes a 2 GiB buffer for BF16 output staging.
+For Pull Mega runtime activation (`ffn_mega_moe=true`), capacity, SwiGLU
+clipping, and HBM scratch budgets, see
+[Async FFN runtime](../../docs/design/npu/async_ffn_runtime.md#opt-in-pull-execution-session).
 
 ## Default Behavior
 
@@ -226,56 +204,13 @@ for the built and exercised configurations. Other SDKs need their own
 build and device checks.
 
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
-compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).
+compact routed-only CAM operators; see the
+[operator contract](../../docs/design/npu/cam_async_routed_ops.md).
 The standalone FFN entry point reuses this protocol and connector; see
 [the standalone service guide](../../docs/npu/STANDALONE_FFN_SERVICE.md).
 
-`grouped_matmul_swiglu_quant_v2_layered` is a fused
-grouped-matmul + SiLU + dynamic-quantization CAM operator (A8W8 / A4W4 /
-A8W4-MSD variants) built for `ascend910_93`. It is registered as
-`torch.ops.afd_ascend.gmm_swiglu_quant_v2_layered` (inference + Meta; no
-autograd grad) and is excluded from `ascend950` builds. The default Async CAM
-layered executor uses it for W4A8 and W8A8.
-
-The trailing `swiglu_limit` argument defaults to `0.0` (no clipping). A finite
-positive `L` computes `SiLU(min(gate, L)) * clamp(up, -L, L)` before output
-quantization on A8W4 and A4W4. The gate has no lower clamp. Positive limits on
-A8W8 are rejected. The layered W4A8 executor forwards the model's limit, including
-DeepSeek-V4's `10.0`, in eager and graph execution. Rebuild both the native
-extension and CANN package together when upgrading this interface.
-
-A8W8 accepts an NZ weight as either an explicit five-dimensional view or the
-three-dimensional logical view `npu_format_cast` produces over NZ storage; the
-dimension and shape checks accept both, as the A8W4/A4W4 path already did.
-`layer_index` is validated by element count at the ACLNN entry
-(`GetViewShape().GetShapeSize() == 1`), not by the storage shape the tiling
-context exposes - a rank-1 one-element `int64` tensor can arrive there as rank 2
-`[1, 1]`.
-
-Note both attributes reach the tiling only as data, while the tiling cache is
-keyed on shape and tiling key: calls that share a shape share the first call's
-tiling and its `group_list_type` / `dequant_mode` values. Vary the shape when a
-process needs both values of either attribute.
-
-For CANN 9.0.1, the layered ACLNN entry explicitly registers
-`grouped_matmul_swiglu_quant_v2_layered.json` as a kernel configuration
-candidate. The default runtime name conversion of `V2Layered` does not match
-opbuild's filename (issue #372). No extra JSON aliases are installed.
-
-No new NPU correctness, performance, or ACL graph support is claimed without
-device validation. The new operators are inference-only and do not transfer
-shared-expert payloads.
-
-## Layered GMM device group list
-
-`torch.ops.afd_ascend.grouped_matmul_layered` requires a device `group_list`
-tensor. It must be a nonempty 1D `int64` tensor on the same
-NPU as `x[0]`, with one entry per expert in each layer's weight tensor.
-`group_list_type=1` means counts and passes the tensor directly to ACLNN.
-`group_list_type=0` means cumulative offsets, which are converted to counts on
-the NPU. It accepts one merged 2D activation in `x`, `split_item=3`, and a
-one-element device `int64` `layer_index`. Output rows come from `x[0].shape[0]`;
-the caller can supply a capacity-sized activation without a group-count read.
-`per_token_scale` is optional at the binding level; A8W4 MSD requires a
-capacity-sized device `float32` tensor. An absent `group_list` and other split
-modes are not supported by this binding.
+For the 910C layered routed-expert operator contracts
+(`grouped_matmul_swiglu_quant_v2_layered` W13, `swiglu_limit`, tiling-cache
+keying, CANN 9.0.1 JSON registration, and `grouped_matmul_layered` W2 device
+`group_list` ABI), see
+[layered grouped matmul operators](../../docs/design/npu/layered_gmm_ops.md).

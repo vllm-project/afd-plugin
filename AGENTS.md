@@ -207,7 +207,7 @@ Update the affected documentation in the same PR whenever a change:
 ### Structure, status, and evidence
 
 - Every non-hidden user Markdown file (except `CLAUDE.md`) MUST start with a
-  top-level `# ` heading (or `README.md` banner) and MUST be reachable via
+  top-level H1 (`#`) heading (or `README.md` banner) and MUST be reachable via
   relative links from `README.md` (no orphan documents).
 - Every `docs/design/**/*.md` file MUST include the standard YAML frontmatter;
   backend deep dives under `docs/design/<backend>/` use `kind: design`, keep

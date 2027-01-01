@@ -32,7 +32,7 @@ verified_platform_refs:
   - "Historical Ascend A3/910C DeepSeek-V4 Flash W4A8/W8A8 eager and FULL evidence in PR #651 and docs/support.md"
 related_issues:
   - "#129"
-last_reviewed: 2026-12-28
+last_reviewed: 2027-01-01
 ---
 
 # MRV2 Async CAM FFN eager/FULL runtime
@@ -164,7 +164,13 @@ stopping policies retain their connector/process-level cleanup boundaries.
 
 ### Opt-in Pull execution session
 
-`connector_extra_config.ffn_mega_moe=true` selects Pull; Push remains the default.
+`connector_extra_config.ffn_mega_moe=true` on every Attention and FFN rank
+selects MegaMoE and its dedicated Pull transport; Push remains the default.
+Pull is not a standalone transport option: there is no `dispatch_mode` setting
+or separate pull DispatchRecv/CombineSend operator. MegaMoE requires
+`dynamicQuant=1` and per-channel W4A8 or W8A8 weights; per-group weights are
+unsupported.
+
 The connector owns its execution session and all Pull status/Store handshakes.
 Attention fences pending dispatch at `attention_step()` exit. FFN keeps serving
 until every Attention source is quiet, drains active work, then publishes stopped;
@@ -193,6 +199,20 @@ bounded-column activation; weight scales stay FP32 for W13 and BF16 for W2.
 Both plans share Pull transport and the BF16 return path. W8A8 applies weight
 and token scales in Vector before activation, preserving the Layered rounding
 sequence. The mode is selected once through `config[11]` (1=W4A8, 2=W8A8).
+
+One native Pull Mega launch selects a layer and drains one source transaction.
+Receive capacity follows ordinary CAM (`int(262144 * BATCH_SIZE_FACTOR)`,
+default 262144 rows), and only transactions exceeding this capacity use
+multiple device rounds; capacity is independent of the MC2 matrix tile size,
+so callers must not launch once per receive round. The workspace allocation ABI
+and Attention Combine interface are unchanged. For W4A8 intermediate widths up
+to 3072, ACT directly uses the installed MC2 W4A8 two-stage UB epilogue and
+expert-group synchronization; wider supported W4A8 rows and W8A8 use
+bounded-column activation. Return-address caching is bounded independently of
+receive capacity. Large capacity reserves HBM scratch without computing padded
+rows; for H4096/I2048 the default capacity needs about 12.5 GiB per FFN
+executor, excluding weights and communication windows (including a 2 GiB buffer
+for BF16 output staging).
 
 The synthetic transport fixture accepts `--quantization W8A8 --swiglu-limit 0`
 or `--swiglu-limit 10`; W8A8 ignores either model limit. Save matching Layered

@@ -380,7 +380,8 @@ counts, parameter rejection, startup selection, and the absence of explicit
 metadata D2H in the Python path. They do not establish NPU numerical
 accuracy, empty-work completion, hidden synchronization, or a performance gain.
 Run the compiled Meta and NPU numerical tests described in the
-[testing guide](../../tests/npu/README.md#layered-operator-precision) and the
+[precision validation guide](../../tests/npu/PRECISION_VALIDATION.md#layered-operator-precision)
+and the
 [FULL runtime checks](../design/npu/async_ffn_runtime.md#validation). Deployments require
 target-device validation of completion, checkpoint accuracy and performance.
 

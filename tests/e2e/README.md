@@ -279,10 +279,11 @@ for id in mega-2a2f-tp1 mega-2a2f-tp1-dbo; do
 done
 ```
 
-The V4-Flash 2A2F profiles use a 512 MiB global HCCL buffer and FP8
-indexer cache. A larger global buffer competed with expert weights on two
-FFN ranks. Inspect each test report, both CLI outputs, Mega `reservation.json`
-and `command.log`. Require no skips, no remaining workers, idle devices and
+On NPU, split V2-Lite graph cases reserve MLA prefill headroom by setting
+Attention memory utilization to `0.85`. The V4-Flash 2A2F profiles use a
+512 MiB global HCCL buffer and FP8 indexer cache. A larger global buffer
+competed with expert weights on two FFN ranks. Inspect each test report, both
+CLI outputs, Mega `reservation.json` and `command.log`. Require no skips, no remaining workers, idle devices and
 released ports between runs. Report internal forced exits separately.
 The commands above use the standard case sizes. For a separate
 1,319-question accuracy run, use `export AFD_GSM8K_LIMIT=all` after
@@ -333,11 +334,13 @@ Defaults: API/AFD ports `19480`/`6457`, startup timeout `1800s` (override via
 
 `tests/e2e/models/deepseek_v4_flash/test_async_cam_npu.py` runs two local 16-NPU
 Ascend 910C cases (Attention DP2/TP4 on first 8 dies, FFN DP8/TP1/EP8 on last
-8; eager, `dynamicQuant=1`, FlashComm1 on Attention only, 10 concurrent
-arithmetic requests with exact-answer and `stop` checks; does **not** run
-GSM8K):
+8; eager, `dynamicQuant=1`, MBT=8192, FlashComm1 on Attention only, 10
+concurrent arithmetic requests with exact-answer and `stop` checks; does
+**not** run GSM8K):
 
-- `afd-dsv4-flash-async-cam-dp2tp4-ep8`: default Push/Layered path.
+- `afd-dsv4-flash-async-cam-dp2tp4-ep8`: default Push/Layered path. Its
+  Attention-side `--enable-dbo` flag enables native DBO when its threshold is
+  met, but the recorded short prompts do not establish two-stage execution.
 - `afd-dsv4-flash-async-cam-pull-mega-dp2tp4-ep8`: opt-in Pull MegaMoE path
   (`ffn_mega_moe=true`, issue [#576](https://github.com/vllm-project/afd-plugin/issues/576)),
   verifying Pull combine on every Attention rank and native Mega execution on

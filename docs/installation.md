@@ -36,7 +36,7 @@ vLLM's NCCL and needs no afdEP-comm.
 
 The experimental `transport: nixl_afd` (SM90+) uses NIXL's `dev/nixl_afd`
 branch in place of afdEP-comm. Follow the
-[NIXL AFD installation steps](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#nixl-afd-transport-experimental)
+[NIXL AFD installation steps](gpu/NIXL_AFD_TRANSPORT_INSTALL.md)
 to build the tested commit.
 
 Block-FP8 FFNs use the DeepGEMM shipped in vLLM CUDA builds with every

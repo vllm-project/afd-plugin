@@ -45,7 +45,7 @@ repos:
       - id: markdownlint-cli2
         language_version: lts
         args: [--fix]
-        files: (^docs/|^recipe/|^tests/.*\.md$|(^|/)README\.md$)
+        files: (^docs/|^recipe/|^tests/.*\.md$|^csrc/.*\.md$|^AGENTS\.md$|(^|/)README\.md$)
         # Agent skill docs and CLAUDE.md are not user-facing docs/READMEs.
         exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/|^\.agents/
 
@@ -122,7 +122,8 @@ repos:
         entry: python tools/pre_commit/check_docs.py
         language: python
         pass_filenames: false
-        files: (\.md$|^afd_plugin/|^csrc/|^tests/|^\.github/CODEOWNERS$|^setup\.py$|^MANIFEST\.in$|^pyproject\.toml$|^tools/pre_commit/check_docs\.py$)
+        always_run: true
+        additional_dependencies: [pyyaml]
 
       - id: suggestion
         name: Suggestion
