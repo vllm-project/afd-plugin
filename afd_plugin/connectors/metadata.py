@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
@@ -605,9 +605,13 @@ class CancellableGlooControl:
 
     Each FFN has one Attention sender. The rendezvous store queues headers
     in order. Gloo carries the JSON body and supplies backpressure. The
-    shutdown thread uses an independent TCPStore connection because a
-    blocking queue_pop holds the reader's client lock.
+    shutdown thread uses an independent TCPStore connection to wake
+    the receiver without waiting for the reader's client lock.
     """
+
+    # Keep active exchanges responsive and back off on long idle periods.
+    _INITIAL_POLL_SECONDS = 0.00005
+    _MAX_POLL_SECONDS = 0.005
 
     # Keep a stalled body transfer below the FFN worker's five-second join.
     _BODY_TIMEOUT = timedelta(seconds=3)
@@ -661,7 +665,16 @@ class CancellableGlooControl:
             work.wait()
 
     def receive(self, src: int, group: ProcessGroup) -> AFDControlPayload:
-        header = self.store.queue_pop(self.key)
+        # A blocking pop inherits the rendezvous deadline. Only an empty
+        # queue is normal inactivity. Let connection and store failures escape.
+        delay = self._INITIAL_POLL_SECONDS
+        while True:
+            try:
+                header = self.store.queue_pop(self.key, block=False)
+                break
+            except torch.distributed.QueueEmptyError:
+                sleep(delay)
+                delay = min(delay * 2, self._MAX_POLL_SECONDS)
         if header == self._STOP:
             from afd_plugin.connectors.base import AFDControlPlaneClosedError
 

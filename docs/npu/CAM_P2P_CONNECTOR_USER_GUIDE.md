@@ -395,8 +395,10 @@ For DBO use `--enable-dbo --ubatch-size 2` on both roles. Keep the two
 upstream HCCL groups separate throughout capture and replay.
 
 Use the same plugin version on both 910B roles. The A2 control plane queues
-size headers and a local stop notification in the rendezvous TCPStore. Gloo
-carries the metadata body. A posted body has a three-second receive deadline.
+size headers and a local stop notification in the rendezvous TCPStore.
+FFN polls for a header without imposing a deadline on normal idle time.
+Only an empty queue is retried. Store errors propagate to the worker.
+Gloo carries the metadata body with a three-second receive deadline.
 Stop admitting requests before shutting down FFN. Allow nonzero shutdown
 time on both servers. After the last HTTP reply, Attention can still submit
 DP dummy batches. The FFN allows up to two seconds for a 0.5-second gap in
