@@ -18,22 +18,20 @@ def install_observers(merge: bool) -> None:
 
     directory = Path(os.environ["AFD_E2E_DSV41_STEPS"])
     execute = AFDNPUAttentionModelRunnerV2.execute_model
-    send = CAMAsyncMegaAFDConnector.send_attn_output
+    recv = CAMAsyncMegaAFDConnector.recv_ffn_output
     # The two DBO threads publish into the same parent step, one list per slot.
     rows: list[list[tuple[int, int]]] = [[], []]
 
     tickets: list[list[tuple[int, int, int]]] = [[], []]
 
-    @wraps(send)
-    def observe_send(self, hidden_states, context, **kwargs):
-        result = send(self, hidden_states, context, **kwargs)
-        meta = context.metadata
-        rows[meta.stage_idx].append((meta.layer_idx, hidden_states.shape[0]))
+    # Both direct_send and send_attn_output leave their ticket here until Recv.
+    @wraps(recv)
+    def observe_recv(self, ref_tensor=None, ubatch_idx=0, **kwargs):
+        ticket = self.ubatch_tickets[ubatch_idx]
+        result = recv(self, ref_tensor, ubatch_idx, **kwargs)
+        rows[ubatch_idx].append((ticket.layer, ticket.rows))
         if merge:
-            ticket = self.ubatch_tickets[meta.stage_idx]
-            tickets[meta.stage_idx].append(
-                (ticket.generation, ticket.layer, ticket.rows)
-            )
+            tickets[ubatch_idx].append((ticket.generation, ticket.layer, ticket.rows))
         return result
 
     @wraps(execute)
@@ -53,7 +51,7 @@ def install_observers(merge: bool) -> None:
                 print(json.dumps(record), file=log)
         return result
 
-    CAMAsyncMegaAFDConnector.send_attn_output = observe_send
+    CAMAsyncMegaAFDConnector.recv_ffn_output = observe_recv
     AFDNPUAttentionModelRunnerV2.execute_model = observe_step
 
 

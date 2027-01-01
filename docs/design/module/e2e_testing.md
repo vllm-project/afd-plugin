@@ -110,9 +110,10 @@ layer and row count. An HTTP completion alone cannot establish a batch of
 more than 64 requests, an empty decoder stage or a skipped far chunk.
 The tests exclude startup and dummy steps and reject missing evidence.
 The merge case also collects FFN receipts through the worker extension.
-After shutdown, pytest matches live tickets by lane and generation on each
-owner and checks for a same-layer merge. Online scheduling determines
-the widths. The tests measure functional behavior only.
+After shutdown, the runner invokes the task's optional `validate_after_shutdown`
+hook before accepting the case. The merge task matches live tickets by lane and
+generation on each owner and records whether a same-layer merge occurred.
+Online scheduling determines the widths. The tests measure functional behavior only.
 
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`

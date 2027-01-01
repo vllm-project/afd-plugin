@@ -107,6 +107,14 @@ class PrefillTask:
             raise RuntimeError(f"largest mixed-length DBO batch was only {peak}")
         return {"requests": sum(map(len, batches)), "largest_mixed_batch": peak}
 
+    def validate_after_shutdown(
+        self, output_path: Path, result: dict[str, JsonValue]
+    ) -> None:
+        if self.scenario == "variable-merge":
+            result["merge_observed"] = check_merge(output_path / "steps")
+            if not result["merge_observed"]:
+                raise RuntimeError("no live same-layer merge observed")
+
     @staticmethod
     async def _complete(
         client, base_url: str, model_name: str, rank: int, sizes: list[int]
@@ -145,7 +153,7 @@ class PrefillTask:
                 )
 
 
-def check_merge(directory: Path) -> None:
+def check_merge(directory: Path) -> bool:
     """Match every live ticket once per FFN owner, independent of claim order."""
     expected = {}
     for dp in range(DSV41_ATTENTION_RANKS):
@@ -186,5 +194,4 @@ def check_merge(directory: Path) -> None:
             raise RuntimeError(f"F{owner} missed {len(remaining)} live tickets")
         summary[owner] = dict(width=widths, dp_width=dp_widths, dual_slot=dual_slot)
     (directory / "merge.json").write_text(json.dumps(summary, indent=2))
-    if not merged:
-        raise RuntimeError("no live same-layer merge observed")
+    return merged

@@ -455,8 +455,9 @@ output directory. Inspect `run.json`, `<phase>/lengths.json` and
 prefill observer.
 
 Only `variable-merge` collects FFN receipts. The workers read them after
-drain. The pytest gate matches lane and generation to the live Attention
-steps and verifies layer, row count and membership. Inspect
+drain. Before accepting the case, the runner matches lane and generation to
+the live Attention steps and verifies layer, row count and membership. Both
+CLI and pytest report `merge_observed` in the phase result in `run.json`. Inspect
 `variable-merge/steps/merge.json` for each owner's slot and distinct-DP
 width histograms and the number of claims using both slots of a DP.
 The other four cases set the merge limit to one. Use the

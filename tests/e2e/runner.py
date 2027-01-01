@@ -1345,6 +1345,13 @@ def run_case(case: Case, environment: CaseEnvironment) -> dict:
                 phase_record["status"] = "passed"
             services.ensure_alive()
             services.finish()
+        # Some workers flush evidence only when the service shuts down.
+        for phase, phase_record in zip(effective.phases, record["phases"], strict=True):
+            validate = getattr(phase.task, "validate_after_shutdown", None)
+            if validate is not None:
+                phase_record["status"] = "running"
+                validate(environment.output_path / phase.name, phase_record["result"])
+                phase_record["status"] = "passed"
         record["execution"] = {"status": "passed"}
         graceful_ok = (
             not effective.require_graceful_shutdown

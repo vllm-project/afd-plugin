@@ -13,7 +13,6 @@ import pytest
 from tests.conftest import run_case_entry
 from tests.e2e.environment import devices_from_env, model_case_command, required_env
 from tests.e2e.models.deepseek_v41_flash.mega_cases import MEGA_CASES
-from tests.e2e.models.deepseek_v41_flash.mega_prefill import check_merge
 
 
 @pytest.mark.npu
@@ -50,5 +49,3 @@ def test_deepseek_v41_flash_mega(scenario: str, tmp_path: Path) -> None:
         "AFD_FORCE_BALANCED_TOPK_IDS": "0",
     }
     run_case_entry(command, output, env=env)
-    if scenario == "mega-4a4f-dbo-variable-merge":
-        check_merge(output / "variable-merge" / "steps")
