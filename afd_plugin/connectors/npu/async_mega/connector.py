@@ -234,16 +234,26 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             use_ubatching = widths[0][2]
             if any(dbo != use_ubatching for _, _, dbo in widths[: self.attn_size]):
                 raise ValueError("All Attention ranks must agree on Mega ubatching")
-            # Profile without DBO before KV binding. Real DBO splits a parent
-            # into two equal-capacity slots. Never size the FFN from its own MBT.
-            if attention:
-                store.set(
-                    f"capacity/{self.role_rank}",
-                    str(self.vllm_config.scheduler_config.max_num_batched_tokens),
-                )
-            parent = max(int(store.get(f"capacity/{i}")) for i in range(self.attn_size))
             self.num_ubatches = 1 + int(use_ubatching)
-            self.capacity = (parent + self.num_ubatches - 1) // self.num_ubatches
+            # Each Attention rank reports its largest possible single-slot dispatch.
+            if attention:
+                scheduler = self.vllm_config.scheduler_config
+                parent = scheduler.max_num_batched_tokens
+                rows = parent
+                if dbo:
+                    # MRV2 keeps batches below the threshold unsplit. Without
+                    # speculative decoding each decode request adds one row.
+                    prefill = min(parent, parallel.dbo_prefill_token_threshold - 1)
+                    decode = min(
+                        parent,
+                        scheduler.max_num_seqs,
+                        parallel.dbo_decode_token_threshold - 1,
+                    )
+                    rows = max((parent + 1) // 2, prefill, decode)
+                store.set(f"capacity/{self.role_rank}", str(rows))
+            self.capacity = max(
+                int(store.get(f"capacity/{i}")) for i in range(self.attn_size)
+            )
             # Like native MegaMoE, finish cold JIT on every rank before any
             # distributed launch. Reuse the weight handshake for compiler errors.
             error = preparation_error

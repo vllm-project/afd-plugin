@@ -16,6 +16,8 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 
+from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds  # noqa: E402
+
 from afd_plugin.config import AFDConfig  # noqa: E402
 from afd_plugin.connectors.npu import async_mega  # noqa: E402
 from afd_plugin.connectors.npu.async_mega import (  # noqa: E402
@@ -41,6 +43,76 @@ def _host_connector():
     connector.attn_size, connector.ffn_size = 1, 0
     connector._shutdown_store = torch.distributed.HashStore()
     return connector
+
+
+SLOT_CAPACITY = 32768
+
+
+class _HcclBoundaryError(Exception):
+    """Stop the host-only startup after admission, before HCCL creation."""
+
+
+@pytest.fixture
+def startup_connector(monkeypatch):
+    def rendezvous(*, store_callback, **kwargs):
+        store_callback(torch.distributed.HashStore())
+        raise _HcclBoundaryError
+
+    ops = SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=lambda **kw: None)
+    monkeypatch.setattr(async_mega, "ops", ops, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        f"{async_mega.__name__}.ops.mega.async_mega",
+        SimpleNamespace(CAPACITY=SLOT_CAPACITY),
+    )
+    monkeypatch.setattr(connector_module, "init_afd_process_group", rendezvous)
+    connector = _host_connector()
+    connector.lane = None
+    connector.role_rank = 0
+    connector.afd_config = AFDConfig(role="attention")
+    connector.extra_info = connector_module.MegaExtraInfo()
+    return connector
+
+
+@pytest.mark.parametrize(
+    "prefill,decode,max_seqs,required",
+    [
+        (8, 2, 4, 32768),
+        (32769, 2, 4, 32768),
+        (32770, 2, 4, 32769),
+        (49152, 2, 4, 49151),
+        (8, 65536, 4, 32768),
+        (8, 65536, 32769, 32769),
+    ],
+)
+def test_dbo_slot_admission_covers_unsplit_dispatch(
+    startup_connector, prefill, decode, max_seqs, required
+):
+    config = npu_vllm_config(
+        enable_dbo=True,
+        use_ubatching=True,
+        num_ubatches=2,
+        dbo_prefill_token_threshold=prefill,
+        dbo_decode_token_threshold=decode,
+    )
+    config.scheduler_config.max_num_batched_tokens = 65536
+    config.scheduler_config.max_num_seqs = max_seqs
+    # The first row count that would overflow must split for every reachable mode.
+    assert all(
+        check_ubatch_thresholds(
+            config.parallel_config, SLOT_CAPACITY + 1, uniform_decode
+        )
+        for uniform_decode in (False, True)
+        if not uniform_decode or max_seqs > SLOT_CAPACITY
+    ) == (required <= SLOT_CAPACITY)
+
+    startup_connector.vllm_config = config
+    if required > SLOT_CAPACITY:
+        with pytest.raises(RuntimeError, match=f"slot needs {required} rows"):
+            startup_connector.init_afd_connector()
+    else:
+        with pytest.raises(_HcclBoundaryError):
+            startup_connector.init_afd_connector()
 
 
 @pytest.mark.parametrize("failed_rank,cp", [(0, 1), (6, 2)])
