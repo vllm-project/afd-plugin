@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include "graph/types.h"
+#include "aclnn/opdev/platform.h"
 #include "aclnn_afd_async_combine_recv.h"
 #include "aclnnInner_afd_async_combine_recv.h"
 
@@ -48,7 +49,10 @@ aclnnStatus aclnnAfdAsyncCombineRecv(
     aclrtStream stream)
 {
     if (NnopbaseSetHcclServerType) {
-        NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
+        // Match CAM A2E/E2A's HCCL context selection on Ascend 910B.
+        const bool isA2 = op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND910B;
+        NnopbaseSetHcclServerType(executor, isA2 ? NNOPBASE_HCCL_SERVER_TYPE_AICPU
+                                                 : NNOPBASE_HCCL_SERVER_TYPE_MTE);
     }
     return aclnnInnerAfdAsyncCombineRecv(workspace, workspaceSize, executor, stream);
 }

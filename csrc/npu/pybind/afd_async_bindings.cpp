@@ -30,6 +30,9 @@ namespace {
 constexpr int64_t MAX_SEQUENCE_LENGTH = 1024 * 256;
 constexpr int64_t BATCH_INFO_FIELDS = 5;
 constexpr int64_t RESERVED_MAGIC = 0;
+// Explicit opt-in for bounded 910B BF16 Push service receives. Cold warmup,
+// the standalone operator harness and quantized peers still block for data.
+constexpr int64_t BF16_PUSH_SERVICE = 0x41464402;
 constexpr float DEFAULT_BATCH_SIZE_FACTOR = 1.0f;
 
 void check_tensor(const at::Tensor &tensor, const at::Tensor &anchor,
@@ -150,7 +153,10 @@ std::vector<at::Tensor> dispatch_recv(
     const int64_t route_expert_num_per_moe, const int64_t moe_rank_id,
     const int64_t world_size, const int64_t tp_size,
     const int64_t dynamic_quant, c10::string_view group_name) {
-  (void)comm_id;
+  const int64_t magic = comm_id == BF16_PUSH_SERVICE ? BF16_PUSH_SERVICE : RESERVED_MAGIC;
+  TORCH_CHECK(magic == RESERVED_MAGIC || (dynamic_quant == 0 && tp_size == 1 &&
+                                          x.scalar_type() == at::kBFloat16),
+              "Bounded Push service requires BF16 TP1");
   check_float_input(x);
   check_tensor(comm_args, x, "comm_args");
   check_topology(hidden_size, top_k, moe_rank_num, attn_rank_num,
@@ -178,7 +184,7 @@ std::vector<at::Tensor> dispatch_recv(
     std::string group(group_name.data(), group_name.size());
     char *group_ptr = group.data();
     EXEC_NPU_CMD(aclnnAfdAsyncDispatchRecv, x, comm_args,
-                 RESERVED_MAGIC, max_seq_len, hidden_size, top_k, moe_rank_num,
+                 magic, max_seq_len, hidden_size, top_k, moe_rank_num,
                  attn_rank_num, route_expert_num_per_moe, moe_rank_id,
                  world_size, tp_size, dynamic_quant, group_ptr,
                  expanded, scales, batch_info, counts);

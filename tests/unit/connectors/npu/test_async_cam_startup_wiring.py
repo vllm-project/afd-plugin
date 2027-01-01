@@ -33,7 +33,11 @@ from tests.unit.fakes.async_ffn import (
     load_host_module,
 )
 from tests.unit.fakes.graph import Graph
-from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
+from tests.unit.fakes.vllm_config import (
+    configure_v2_lite_bf16,
+    npu_dspark_config,
+    npu_vllm_config,
+)
 
 
 @pytest.fixture
@@ -166,6 +170,7 @@ def layered_startup_runner(modules, monkeypatch, mode, invalid):
     runner.connector = connector
     runner._failure = runner._layered_executor = runner._mega_executor = None
     runner.requested_mode = mode
+    runner.session = sys.modules["afd_plugin.connectors.base"].FFNExecutionSession()
     return runner, connector
 
 
@@ -546,7 +551,14 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
         assert startup.plan.layer_ids == (2, 5)
         startup.mode = "full"
 
+    session = connector_module.BF16PushCAMSession("bf16", startup)
+
+    def warmup(**kwargs):
+        assert session.comm_id == connector_module.CAM_COMM_ID
+        calls.append("transaction")
+
     def capture():
+        assert session.comm_id != connector_module.CAM_COMM_ID
         calls.append("capture")
         if capture_fails:
             raise RuntimeError("capture failed")
@@ -570,7 +582,8 @@ def test_ffn_warmup_capture_order_and_failure_propagation(
             tp_size=1,
             graph_startup_chunks=lambda: 2,
         ),
-        _ffn_forward_connector_driven=lambda **kw: calls.append("transaction"),
+        session=session,
+        _ffn_forward_connector_driven=warmup,
         _wait_graph_device=lambda event: calls.append("device-done"),
         _initialize_graph=lambda stream: calls.append("graph-resources"),
         _capture_graph=capture,
@@ -737,6 +750,38 @@ def test_worker_rejects_deployment_before_device_initialization(
     assert npu_worker.events == []
 
 
+@pytest.mark.parametrize(
+    "family,chip,allowed",
+    [
+        ("A2", "Ascend910B3", True),
+        ("A2", "Ascend910B1", False),
+        ("A3", "Ascend910_9391", False),
+        ("A5", "Ascend950", False),
+        ("A3", "Ascend910B3", False),
+    ],
+)
+def test_bf16_push_checks_device_before_native_startup(
+    npu_worker, monkeypatch, family, chip, allowed
+):
+    worker = npu_worker.worker
+    worker.local_rank = 0
+    config = worker.vllm_config
+    configure_v2_lite_bf16(config)
+    config.additional_config["afd"]["connector_extra_config"] = {"dynamicQuant": 0}
+    utils = sys.modules["vllm_ascend.utils"]
+    monkeypatch.setattr(utils, "AscendDeviceType", SimpleNamespace(A2="A2", A3="A3"))
+    monkeypatch.setattr(utils, "get_ascend_device_type", lambda: family)
+    monkeypatch.setattr(sys.modules["torch"].npu, "get_device_name", lambda rank: chip)
+
+    if allowed:
+        worker.init_device()
+        assert npu_worker.events == ["ops", "device", "workspace", "runner"]
+    else:
+        with pytest.raises(ValueError, match="requires Ascend910B3"):
+            worker.init_device()
+        assert npu_worker.events == []
+
+
 def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     worker = npu_worker.worker
     worker.init_device()
@@ -838,6 +883,32 @@ def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_work
     with pytest.raises(RuntimeError, match="transport operators unavailable"):
         npu_worker.worker.init_device()
     assert npu_worker.events == ["ops"]
+
+
+@pytest.mark.parametrize("failure", ["none", "before", "during"])
+def test_mp_ffn_health_wait(ffn_owners, failure):
+    _, _, module = ffn_owners
+    cls = module.AFDNPUFFNWorker
+    worker = cls.__new__(cls)
+    error = ValueError("failed")
+    worker._ffn_loop_error = error if failure == "before" else None
+    worker._requires_async_drain = lambda: False
+    waits = []
+
+    def join(*, timeout):
+        waits.append(timeout)
+        if failure == "during":
+            worker._ffn_loop_error = error
+
+    worker._ffn_thread = SimpleNamespace(join=join)
+    if failure == "none":
+        worker.wait_for_ffn_loop_error(0.5)
+    else:
+        with pytest.raises(RuntimeError, match="FFN worker loop failed") as exc:
+            worker.wait_for_ffn_loop_error(0.5)
+        assert exc.value.__cause__ is error
+    assert waits == ([] if failure == "before" else [0.5])
+    worker.raise_ffn_loop_error_if_any()
 
 
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)

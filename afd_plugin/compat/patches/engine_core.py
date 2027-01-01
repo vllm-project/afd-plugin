@@ -234,6 +234,33 @@ def _drain_frontend_requests(engine_core: Any) -> None:
         engine_core._handle_client_request(*req)
 
 
+def _use_mp_ffn_health_wait(vllm_config: Any) -> bool:
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if (
+        getattr(parallel, "distributed_executor_backend", None) != "mp"
+        or getattr(parallel, "tensor_parallel_size", None) != 1
+    ):
+        return False
+
+    from afd_plugin.validation import (
+        NPU_FFN_WORKER_FQCN,
+        is_v2_lite_bf16,
+        normalize_qualname,
+    )
+
+    worker_cls = getattr(parallel, "worker_cls", None)
+    if (
+        not isinstance(worker_cls, str)
+        or normalize_qualname(worker_cls.strip()) != NPU_FFN_WORKER_FQCN
+        or not is_v2_lite_bf16(vllm_config)
+    ):
+        return False
+
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+    return get_ascend_device_type() == AscendDeviceType.A2
+
+
 def _run_ffn_busy_loop(self, core_module: Any) -> None:
     started = False
     try:
@@ -244,11 +271,27 @@ def _run_ffn_busy_loop(self, core_module: Any) -> None:
         core_module.logger.info(
             "AFD FFN EngineCore started; workers run connector loop."
         )
+        wait_on_worker = _use_mp_ffn_health_wait(getattr(self, "vllm_config", None))
+        if wait_on_worker:
+            core_module.logger.info("AFD FFN MP health wait enabled")
+        interval_s = 0.5
         while _is_running(self, core_module):
             core_module.get_watch_dog().feed()
             _drain_frontend_requests(self)
-            self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
-            time.sleep(0.5)
+            if wait_on_worker:
+                # Wait on both ends concurrently. A blocking RPC would leave
+                # EngineCore spinning on its response queue for the interval.
+                check = self.model_executor.collective_rpc(
+                    "wait_for_ffn_loop_error",
+                    args=(interval_s,),
+                    non_block=True,
+                    timeout=5.0,
+                )
+                time.sleep(interval_s)
+                check.result()
+            else:
+                self.model_executor.collective_rpc("raise_ffn_loop_error_if_any")
+                time.sleep(interval_s)
     except KeyboardInterrupt:
         core_module.logger.info(
             "AFD FFN EngineCore shutting down after KeyboardInterrupt"
@@ -268,7 +311,11 @@ def _stop_ffn_worker_loop(self) -> None:
     if model_executor is None:
         return
     try:
-        model_executor.collective_rpc("stop_ffn_server_loop")
+        if _use_mp_ffn_health_wait(getattr(self, "vllm_config", None)):
+            # Allow the async worker its full 60-second drain interval.
+            model_executor.collective_rpc("stop_ffn_server_loop", timeout=70.0)
+        else:
+            model_executor.collective_rpc("stop_ffn_server_loop")
     except Exception:
         core_module.logger.debug(
             "AFD FFN worker loop stop failed or was already stopped",

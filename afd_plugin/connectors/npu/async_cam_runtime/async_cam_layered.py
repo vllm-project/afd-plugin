@@ -111,3 +111,80 @@ class AsyncCAMLayeredExecutor:
         if self.routed_scaling_factor != 1.0:
             output.mul_(self.routed_scaling_factor)
         return output
+
+
+class AsyncCAMBF16Executor:
+    """V2-Lite BF16 variant of the device-selected CAM layered FFN.
+
+    Keep all BF16 layers resident. GMM uses per-group counts, with
+    zero rows for layers outside this transaction.
+    No host read of the layer index or expert counts is needed.
+    """
+
+    def __init__(
+        self, layer_ids: tuple[int, ...], owners: list[torch.nn.Module], capacity: int
+    ) -> None:
+        if layer_ids != tuple(range(1, 27)) or len(owners) != len(layer_ids):
+            raise ValueError("V2-Lite CAM requires all 26 MoE layers")
+        first = owners[0].w13_weight
+        self.experts = first.shape[0]
+        if self.experts * len(owners) > 1024:
+            raise ValueError("BF16 GMM exceeds 1024 groups")
+        self.layer_ids = layer_ids
+
+        def pack(name: str, k: int, n: int) -> torch.Tensor:
+            # AscendUnquantizedFusedMoEMethod already transposed the matrices.
+            # Repoint each loaded parameter, retaining a single weight copy.
+            weights = torch.empty(
+                (len(owners) * self.experts, k, n),
+                dtype=torch.bfloat16,
+                device=first.device,
+            )
+            for owner, view in zip(owners, weights.split(self.experts), strict=True):
+                param = getattr(owner, name)
+                if param.dtype != weights.dtype or param.shape != view.shape:
+                    raise ValueError(
+                        f"Unexpected BF16 {name}: {param.dtype} {param.shape}"
+                    )
+                view.copy_(param.detach())
+                param.data = view
+            return weights
+
+        self.w13 = pack("w13_weight", 2048, 2816)
+        self.w2 = pack("w2_weight", 1408, 2048)
+        self.signature = (
+            f"bf16-counts:{capacity}:{self.w13.shape}:{self.w2.shape}:{layer_ids}"
+        )
+
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        dynamic_scales: torch.Tensor,
+        group_list: torch.Tensor,
+        batch_info: torch.Tensor,
+        *,
+        retained_tensors: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        import torch_npu
+
+        from .async_cam_bf16 import dense_groups
+
+        layer = batch_info[CAM_LAYER_INDEX : CAM_LAYER_INDEX + 1]
+        counts = dense_groups(group_list, layer, self.w13.shape[0])
+
+        def gmm(x: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+            return torch_npu.npu_grouped_matmul(
+                [x],
+                [weights],
+                group_list=counts,
+                split_item=2,
+                group_list_type=1,
+                group_type=0,
+            )[0]
+
+        gate_up = gmm(hidden_states, self.w13)
+        activation = torch_npu.npu_swiglu(gate_up)
+        output = gmm(activation, self.w2)
+        if retained_tensors is not None:
+            retained_tensors.extend((counts, gate_up, activation, output))
+        return output

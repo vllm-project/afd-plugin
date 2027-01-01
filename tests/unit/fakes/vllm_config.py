@@ -57,6 +57,29 @@ def npu_parallel_config(**overrides):
     return SimpleNamespace(**values)
 
 
+def configure_v2_lite_bf16(config):
+    """Select the BF16 Push model shape on a worker deployment."""
+    model = config.model_config
+    model.dtype = "torch.bfloat16"
+    model.quantization = None
+    vars(model.hf_text_config).update(
+        hidden_size=2048,
+        moe_intermediate_size=1408,
+        num_hidden_layers=27,
+        n_routed_experts=64,
+        n_shared_experts=2,
+        num_experts_per_tok=6,
+        first_k_dense_replace=1,
+        moe_layer_freq=1,
+        scoring_func="softmax",
+        hidden_act="silu",
+        routed_scaling_factor=1.0,
+    )
+    model.use_mla = True
+    model.hf_text_config.model_type = "deepseek_v2"
+    model.hf_text_config.architectures = ["DeepseekV2ForCausalLM"]
+
+
 def npu_vllm_config(
     *,
     role="attention",

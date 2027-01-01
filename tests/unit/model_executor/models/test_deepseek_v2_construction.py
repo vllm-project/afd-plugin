@@ -230,6 +230,46 @@ def test_v2_camp2p_sends_the_decoder_activation(
     torch.testing.assert_close(output, hidden * 0.25)
 
 
+def test_v2_async_cam_routes_and_adds_shared_experts(monkeypatch, construction_env):
+    """The Attention shell passes its gate and shared MLP to the routed runner."""
+    hf = _vllm_config().model_config.hf_config
+    hf.model_type = "deepseek_v2"
+    config = attention_moe_vllm_config(hf_config=hf, use_mla=False)
+    monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
+    monkeypatch.setattr(
+        adapter,
+        "ReplicatedLinear",
+        lambda *args, **kwargs: GateLinear(*args, out_dtype=torch.float32),
+    )
+    monkeypatch.setattr(adapter.native, "DeepseekV2MLP", lambda **kwargs: nn.Identity())
+
+    class RoutedRunner(nn.Module):
+        def forward(
+            self, hidden_states, *, router_logits, attention_gate, shared_experts
+        ):
+            scores, _ = attention_gate(router_logits)
+            routed = hidden_states * scores.max(dim=-1, keepdim=True).values
+            return routed + shared_experts(hidden_states)
+
+    monkeypatch.setattr(adapter, "build_expert", lambda *args, **kwargs: RoutedRunner())
+    with set_current_vllm_config(config):
+        moe = _make_layer(
+            monkeypatch,
+            role="attention",
+            layer_idx=1,
+            attention_gate=True,
+            vllm_config=config,
+            connector="CAMAsyncAFDConnector",
+        ).mlp
+
+    with torch.no_grad():
+        moe.gate.weight.zero_()
+        moe.gate.weight[0, 0] = 1
+        moe.gate.weight[1, 1] = 2
+        hidden = torch.eye(2, hf.hidden_size)
+        torch.testing.assert_close(moe(hidden), hidden * torch.tensor([[2.0], [3.0]]))
+
+
 def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
     monkeypatch, construction_env
 ):

@@ -239,6 +239,7 @@ public:
         this->Attr("tpSize").Int();
         this->Attr("hccl_group_name").String();
 
+        this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
         this->MC2().HcclGroup({"hccl_group_name"});
 

@@ -1,6 +1,14 @@
 {
   "_comment": "soc_versions lists source directories under ascend_kernels/. Ascend 950 async Mega sources use the _arch35 suffix.",
   "soc_versions": {
+    "ascend910b": [
+      "a2e",
+      "e2a",
+      "afd_async_dispatch_send",
+      "afd_async_dispatch_recv",
+      "afd_async_combine_send",
+      "afd_async_combine_recv"
+    ],
     "ascend910_93": [
       "a2e",
       "e2a",

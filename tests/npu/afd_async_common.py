@@ -186,7 +186,7 @@ class ChunkPlan:
 
 
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--soc-version", choices=("910c",), default="910c")
+    parser.add_argument("--soc-version", choices=("910b", "910c"), default="910c")
     parser.add_argument(
         "--aiv-count",
         type=int,
@@ -376,9 +376,9 @@ def window_requirements(config: HarnessConfig) -> dict[str, int]:
 
 
 def hardware_limits(config: HarnessConfig) -> tuple[int, int]:
-    """Resolve the 910C resource limits used by the host planner."""
-    if config.soc_version != "910c":
-        raise ValueError("The compact CAM harness requires Ascend 910C")
+    """Resolve the 910B or 910C resource limits used by the host planner."""
+    if config.soc_version not in ("910b", "910c"):
+        raise ValueError("The compact CAM harness requires Ascend 910B or 910C")
     aiv_count = MAX_AIV_COUNT if config.aiv_count is None else config.aiv_count
     ub_budget = (
         CONSERVATIVE_UB_BYTES
