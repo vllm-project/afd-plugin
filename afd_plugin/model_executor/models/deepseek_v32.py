@@ -39,7 +39,7 @@ from vllm.models.deepseek_v32.nvidia import model as native
 from afd_plugin.compat.patches.gpu_deepseek_v32_dbo import (
     install_per_ubatch_topk_indices,
 )
-from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
+from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.ffn_faas.platforms.launch import EXTERNAL_LAUNCHER
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
@@ -60,20 +60,6 @@ _FFN_ROLE = "ffn"
 MTP_METHOD = "mtp"
 
 
-def _checkpoint_roles(config, name: str) -> frozenset[str]:
-    """AFD owner of one checkpoint tensor on the Attention role.
-
-    Attention routes and runs the shared experts, so the router is loaded on
-    both roles and the routed experts on the FFN only.
-    """
-    return _checkpoint_weight_roles(
-        name,
-        config,
-        compute_gate_on_attention=True,
-        attention_shared_experts=True,
-    )
-
-
 def _moe_layer_indices(config) -> tuple[int, ...]:
     """Decoder MoE layers in order; both roles pair connector layers by it."""
     return tuple(
@@ -84,12 +70,7 @@ def _moe_layer_indices(config) -> tuple[int, ...]:
 
 
 def _require_m2n_contract(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
-    """Checks both roles share: DeepEP M2N, routing on Attention, TP 1."""
-    if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
-        raise RuntimeError(
-            f"AFD GLM-5.x on CUDA supports only {DEEPEP_M2N_CONNECTORS}, "
-            f"got {afd_config.connector!r}"
-        )
+    """Checks both roles share: routing on Attention, TP 1."""
     if not afd_config.compute_gate_on_attention:
         raise RuntimeError("AFD GLM-5.x requires compute_gate_on_attention=true")
     parallel_config = vllm_config.parallel_config
@@ -217,7 +198,11 @@ class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
             filter_role_weights(
                 weights,
                 role=self.afd_config.role,
-                classify=partial(_checkpoint_roles, self.config),
+                classify=partial(
+                    _checkpoint_weight_roles,
+                    config=self.config,
+                    compute_gate_on_attention=True,
+                ),
             )
         )
 

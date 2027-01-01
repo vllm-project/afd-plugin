@@ -2,14 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """AFD distributed helper namespace."""
 
-from afd_plugin.distributed.topology import (
-    AFDRankMapping,
-    build_rank_mapping,
-    resolve_role_rank,
-    subgroup_attention_block,
-    topology_from_config,
-    validate_p2p_topology,
-)
+from afd_plugin.distributed.topology import resolve_role_rank, topology_from_config
 
 
 def __getattr__(name: str):
@@ -27,13 +20,9 @@ def __getattr__(name: str):
 
 
 __all__ = [
-    "AFDRankMapping",
     "DefaultProcessGroupSwitcher",
-    "build_rank_mapping",
     "create_hccl_process_group_options",
     "init_afd_process_group",
     "resolve_role_rank",
-    "subgroup_attention_block",
     "topology_from_config",
-    "validate_p2p_topology",
 ]

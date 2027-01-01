@@ -6,10 +6,9 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.forward_context import DPMetadata
@@ -24,11 +23,10 @@ FP8_DTYPE = torch.float8_e4m3fn
 
 @dataclass(slots=True)
 class AFDDPMetadata:
-    """Serializable DPMetadata-compatible payload for AFD control traffic."""
+    """Serializable DP token counts for AFD control traffic."""
 
     num_tokens_across_dp_cpu: torch.Tensor
     max_tokens_across_dp_cpu: torch.Tensor | None = None
-    local_sizes: list[int] | None = None
 
     def __post_init__(self) -> None:
         self.num_tokens_across_dp_cpu = torch.as_tensor(
@@ -44,72 +42,6 @@ class AFDDPMetadata:
                 dtype=torch.int32,
                 device="cpu",
             )
-
-    @contextmanager
-    def sp_local_sizes(
-        self,
-        sequence_parallel_size: int,
-        pcp_size: int = 1,
-        use_ep: bool = False,
-    ) -> Generator[list[int]]:
-        num_tokens = self.num_tokens_across_dp_cpu
-        if pcp_size > 1:
-            num_tokens = (
-                num_tokens.repeat_interleave(pcp_size)
-                if use_ep
-                else num_tokens * pcp_size
-            )
-        local_sizes: list[int] = (
-            ((num_tokens + sequence_parallel_size - 1) // sequence_parallel_size)
-            .repeat_interleave(sequence_parallel_size)
-            .tolist()
-        )
-        self.local_sizes = local_sizes
-        try:
-            yield local_sizes
-        finally:
-            self.local_sizes = None
-
-    def get_chunk_sizes_across_dp_rank(self) -> list[int] | None:
-        return self.local_sizes
-
-    def cu_tokens_across_sp(self, sp_size: int) -> torch.Tensor:
-        num_tokens = self.num_tokens_across_dp_cpu
-        num_tokens_across_sp_cpu = (num_tokens - 1 + sp_size) // sp_size
-        num_tokens_across_sp_cpu = num_tokens_across_sp_cpu.repeat_interleave(
-            sp_size,
-        )
-        return torch.cumsum(num_tokens_across_sp_cpu, dim=0)
-
-    @contextmanager
-    def chunked_sizes(
-        self,
-        sequence_parallel_size: int,
-        max_chunk_size_per_rank: int,
-        chunk_idx: int,
-    ) -> Generator[list[int]]:
-        sp_tokens = (
-            (
-                (self.num_tokens_across_dp_cpu + sequence_parallel_size - 1)
-                // sequence_parallel_size
-            )
-            .repeat_interleave(sequence_parallel_size)
-            .tolist()
-        )
-        self.local_sizes = [
-            max(
-                1,
-                min(
-                    max_chunk_size_per_rank,
-                    size - max_chunk_size_per_rank * chunk_idx,
-                ),
-            )
-            for size in sp_tokens
-        ]
-        try:
-            yield self.local_sizes
-        finally:
-            self.local_sizes = None
 
 
 AFDSingleDPMetadata = AFDDPMetadata
@@ -176,13 +108,6 @@ class AFDTransferState:
     held by ``AFDTransferContext.states``. Transfers without additional state
     leave the slot as ``None``.
     """
-
-
-class AFDExpertRoutingSpec(NamedTuple):
-    """Model-owned contract for receiving optional experts routing tensors."""
-
-    router_logits_width: int
-    router_logits_dtype: torch.dtype
 
 
 @dataclass(slots=True)
@@ -291,7 +216,6 @@ class AFDA2FTransferPayload:
         hidden_states: Hidden-state tensor received from the Attention side.
         context: Transfer context describing the received transfer, including
             transfer metadata and backend-produced transfer state.
-        router_logits: Optional Attention-side routing tensor.
         input_ids: Optional token-aligned identifiers required by the remote
             FFN implementation.
         topk_ids: Optional expert indices selected by an Attention-side gate,
@@ -308,7 +232,6 @@ class AFDA2FTransferPayload:
 
     hidden_states: torch.Tensor
     context: AFDTransferContext
-    router_logits: torch.Tensor | None = None
     input_ids: torch.Tensor | None = None
     topk_ids: torch.Tensor | None = None
     topk_weights: torch.Tensor | None = None
@@ -674,7 +597,6 @@ def recv_control_payload(
 
 
 __all__ = [
-    "AFDExpertRoutingSpec",
     "AFDTransferState",
     "AFDTransferContext",
     "AFDTransferMetadata",

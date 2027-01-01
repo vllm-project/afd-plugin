@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -38,76 +36,41 @@ NONE: frozenset[str] = frozenset()
             ATTENTION,
         ),
         ("model.language_model.model.layers.0.input_layernorm.weight", ATTENTION),
-        ("model.language_model.model.layers.0.mlp.gate.weight", FFN),
+        ("model.language_model.model.layers.0.mlp.gate.weight", ATTENTION),
         (
             "model.language_model.model.layers.0.mlp.experts.0.down_proj.weight",
             FFN,
         ),
         (
             "model.language_model.model.layers.0.mlp.shared_expert.gate_proj.weight",
-            FFN,
+            ATTENTION,
         ),
         (
             "model.language_model.model.layers.0.mlp.shared_expert_gate.weight",
-            FFN,
+            ATTENTION,
         ),
         ("model.visual.patch_embed.proj.weight", NONE),
         ("mtp.layers.0.mlp.experts.down_proj", NONE),
     ],
 )
 def test_qwen_checkpoint_weight_roles(name, roles):
-    assert _checkpoint_weight_roles(name) == roles
-
-
-@pytest.mark.parametrize(
-    ("name", "roles"),
-    [
-        ("model.language_model.model.layers.0.mlp.gate.weight", ATTENTION),
-        (
-            "model.language_model.model.layers.0.mlp.shared_expert.gate_proj.weight",
-            ATTENTION,
-        ),
-        (
-            "model.language_model.model.layers.0.mlp.shared_expert_gate.weight",
-            ATTENTION,
-        ),
-        (
-            "model.language_model.model.layers.0.mlp.experts.0.down_proj.weight",
-            FFN,
-        ),
-    ],
-)
-def test_qwen_checkpoint_weight_roles_when_attention_routes(name, roles):
-    """With DeepEP M2N, Attention loads the gate and the gated shared expert, and
-    the FFN only the routed experts.
+    """Attention loads the gate and the gated shared expert, and the FFN only
+    the routed experts.
 
     Why: Attention routes and runs the shared expert, and the FFN runs the
     routes it receives.
     """
-    assert _checkpoint_weight_roles(name, routes_on_attention=True) == roles
+    assert _checkpoint_weight_roles(name) == roles
 
 
-NAMES = (
-    "model.language_model.model.embed_tokens.weight",
-    "model.language_model.model.layers.0.mlp.gate.weight",
-    "model.language_model.model.layers.0.mlp.experts.0.down_proj.weight",
-    "model.language_model.model.layers.0.mlp.shared_expert_gate.weight",
-    "model.visual.patch_embed.proj.weight",
-)
-
-
-@pytest.mark.parametrize(
-    ("role", "connector", "loaded"),
-    [
-        ("ffn", "P2pNcclAFDConnector", NAMES[1:4]),
-        ("attention", "DeepEPM2NAFDConnector", (NAMES[0], NAMES[1], NAMES[3])),
-    ],
-    ids=["p2p-ffn", "deepep-m2n-attention"],
-)
-def test_qwen_load_weights_filters_one_shot_iterator(
-    monkeypatch, role, connector, loaded
-):
-    names = list(NAMES)
+def test_qwen_load_weights_filters_one_shot_iterator(monkeypatch):
+    names = [
+        "model.language_model.model.embed_tokens.weight",
+        "model.language_model.model.layers.0.mlp.gate.weight",
+        "model.language_model.model.layers.0.mlp.experts.0.down_proj.weight",
+        "model.language_model.model.layers.0.mlp.shared_expert_gate.weight",
+        "model.visual.patch_embed.proj.weight",
+    ]
     weights = OneShotWeights(names)
 
     seen: list[str] = []
@@ -123,19 +86,9 @@ def test_qwen_load_weights_filters_one_shot_iterator(
         native_load_weights,
     )
     model = object.__new__(AFDQwen3_5MoeForConditionalGeneration)
-    object.__setattr__(model, "afd_role", role)
-    object.__setattr__(
-        model,
-        "afd_config",
-        SimpleNamespace(
-            role=role,
-            connector=connector,
-            compute_gate_on_attention=connector == "DeepEPM2NAFDConnector",
-        ),
-    )
 
     result = model.load_weights(weights)
 
     assert result is expected
-    assert seen == list(loaded)
+    assert seen == [names[0], names[1], names[3]]
     assert weights.iterations == 1

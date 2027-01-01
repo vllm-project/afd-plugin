@@ -11,20 +11,12 @@ from afd_plugin import (
     _MODEL_REGISTRATIONS,
     _QWEN3_5_MODEL_REGISTRATIONS,
 )
-from afd_plugin.config import (
-    AFD_ASYNC_CONNECTOR,
-    DEEPEP_M2N_CONNECTORS,
-    parse_afd_config,
-)
+from afd_plugin.config import AFD_ASYNC_CONNECTOR, parse_afd_config
 
 if TYPE_CHECKING:
     import torch
     from torch import nn
     from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-    from afd_plugin.config import AFDConfig
-    from afd_plugin.connectors.metadata import AFDExpertRoutingSpec
 
 
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
@@ -79,11 +71,6 @@ def has_gemma4_mtp_drafter(speculative_config: SpeculativeConfig | None) -> bool
     return speculative_config is not None and isinstance(
         speculative_config.speculator_config, Gemma4MTPSpeculatorConfig
     )
-
-
-def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
-    """Whether the connector (DeepEP M2N) needs Attention to send the top-k routes."""
-    return afd_config.connector in DEEPEP_M2N_CONNECTORS
 
 
 def has_afd_model_registration(model_config: ModelConfig) -> bool:
@@ -166,14 +153,11 @@ class AFDModelHooks:
     reached through ``AFDCausalLMHooks.afd_inner_model()``. It holds the hooks
     every AFD adapter serves on ``ModelRunner.get_model()``:
 
-    * ``compute_ffn_output`` runs one layer's FFN stage on the FFN role.
+    * ``compute_ffn_output`` runs one layer's FFN stage on the Ascend FFN role.
     * ``get_experts_layer_indices`` lists the MoE layers.
 
-    Hooks that only some connector paths use live in opt-in subclasses:
-    ``AFDRoutedExpertsModelHooks`` for routed-experts connectors and
-    ``AFDRouterLogitsModelHooks`` for Attention-side router logits. Models keep
-    only the hooks whose logic is model specific, plus the optional class flags
-    the runners read (``afd_requires_input_ids`` and
+    Models keep only the hooks whose logic is model specific, plus the optional
+    class flags the Ascend FFN runner reads (``afd_requires_input_ids`` and
     ``afd_requires_attention_routing`` on the outer mixin).
     """
 
@@ -187,64 +171,15 @@ class AFDModelHooks:
     ) -> torch.Tensor:
         """Run one layer's FFN stage, forwarding transport tensors unchanged.
 
-        Runners add ``input_ids`` (GPU V4) or ``topk_ids``/``topk_weights``
-        (NPU Attention-side routing, plus ``activation_scale`` for MXFP8
-        payloads) only when the model asks for them; the layer validates its
-        own payload.
+        The runner adds ``topk_ids``/``topk_weights`` (Attention-side routing,
+        plus ``activation_scale`` for MXFP8 payloads) only when the model asks
+        for them; the layer validates its own payload.
         """
         return self.layers[layer_idx].compute_ffn_output(hidden_states, **ffn_inputs)
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         """Return the MoE layer indices; every AFD model overrides this."""
         raise NotImplementedError("AFD model must declare its MoE layer inventory")
-
-
-class AFDRoutedExpertsModelHooks(AFDModelHooks):
-    """Inner-model hooks for adapters that serve a routed-experts connector.
-
-    Adapters whose MoE layers keep vLLM's ``RoutedExperts`` at
-    ``layer.mlp.experts.routed_experts`` opt in (DeepSeek V2 family and Qwen3
-    MoE). CUDA DeepSeek V4 opts in too and overrides the lookup, because its MoE
-    block is ``layer.ffn``. Others do not expose the accessor,
-    so a routed-experts runner fails at the attribute lookup instead of walking
-    a layer that has no such module.
-    """
-
-    def get_routed_experts(self, layer_idx: int) -> RoutedExperts:
-        """Return the vLLM module holding one MoE layer's local experts.
-
-        Connectors that route on Attention run these experts themselves. The
-        FFN never applies ``routed_scaling_factor``: Attention does, on the
-        combined output, or in the router's top-k weights for DeepSeek V4.
-        """
-        return self.layers[layer_idx].mlp.experts.routed_experts
-
-
-class AFDRouterLogitsModelHooks(AFDModelHooks):
-    """Inner-model hooks for FFN experts driven by Attention-side router logits.
-
-    The GPU FFN runner uses them on a non-routed connector with
-    ``compute_gate_on_attention``: it sizes the router-logits receive from
-    ``get_experts_routing_spec`` and runs the layer's experts on the logits it
-    received. Only the DeepSeek V2 family opts in; the other adapters reject
-    that configuration or route on Attention through their own payload.
-    """
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run one layer's routed experts from Attention-side router logits."""
-        return self.layers[layer_idx].compute_experts_output(
-            hidden_states,
-            router_logits,
-        )
-
-    def get_experts_routing_spec(self, layer_idx: int) -> AFDExpertRoutingSpec:
-        """Return the static router width and dtype used for graph capture."""
-        raise NotImplementedError("AFD model must declare its native router contract")
 
 
 class AFDCausalLMHooks:
@@ -281,42 +216,3 @@ class AFDCausalLMHooks:
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return self.afd_inner_model().get_experts_layer_indices()
-
-
-class AFDRoutedExpertsCausalLMHooks(AFDCausalLMHooks):
-    """Outer-model hooks for adapters that serve a routed-experts connector."""
-
-    def get_routed_experts(self, layer_idx: int) -> RoutedExperts:
-        inner = self.afd_inner_model()
-        if not isinstance(inner, AFDRoutedExpertsModelHooks):
-            raise TypeError(
-                f"{type(inner).__name__} does not serve routed-experts connectors"
-            )
-        return inner.get_routed_experts(layer_idx)
-
-
-class AFDRouterLogitsCausalLMHooks(AFDCausalLMHooks):
-    """Outer-model hooks for FFN experts driven by Attention-side router logits."""
-
-    def _router_logits_model(self) -> AFDRouterLogitsModelHooks:
-        inner = self.afd_inner_model()
-        if not isinstance(inner, AFDRouterLogitsModelHooks):
-            raise TypeError(
-                f"{type(inner).__name__} does not take Attention-side router logits"
-            )
-        return inner
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self._router_logits_model().compute_experts_output(
-            hidden_states,
-            layer_idx,
-            router_logits,
-        )
-
-    def get_experts_routing_spec(self, layer_idx: int) -> AFDExpertRoutingSpec:
-        return self._router_logits_model().get_experts_routing_spec(layer_idx)

@@ -46,8 +46,7 @@ def _hands_off_combine_sms(connector: AFDRoutedExpertsConnector) -> bool:
 def _require_routed(connector: AFDConnectorBase) -> AFDRoutedExpertsConnector:
     if not isinstance(connector, AFDRoutedExpertsConnector):
         raise TypeError(
-            f"{type(connector).__name__} is not an AFDRoutedExpertsConnector; "
-            "use GPUFFNModelRunner",
+            f"{type(connector).__name__} is not an AFDRoutedExpertsConnector",
         )
     return connector
 
@@ -60,11 +59,8 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
     local experts, runs them on vLLM's experts kernel (``FFNRoutedExperts``)
     and sends the weighted rows back just before that stage's next receive.
     vLLM builds the model and loads the expert weights; its MoE layer forward
-    (router, all-to-all) never runs, so the P2P path's DP metadata setup is
-    skipped; an empty forward context is set for kernels that read it.
-
-    The worker selects this runner for an ``AFDRoutedExpertsConnector``
-    (DeepEP M2N).
+    (router, all-to-all) never runs, so it gets no DP metadata; an empty
+    forward context is set for kernels that read it.
     """
 
     def __init__(

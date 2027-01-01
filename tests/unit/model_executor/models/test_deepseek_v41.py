@@ -261,9 +261,7 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     """A platform, AFD config and vLLM config that the V4.1 check accepts."""
     return SimpleNamespace(
         platform=SimpleNamespace(is_cuda=lambda: True),
-        afd=SimpleNamespace(
-            connector=DEEPEP_M2N_CONNECTOR, is_attention_server=is_attention
-        ),
+        afd=SimpleNamespace(is_attention_server=is_attention),
         vllm=SimpleNamespace(
             kernel_config=SimpleNamespace(moe_backend="auto"),
             parallel_config=SimpleNamespace(enable_dbo=False, use_ubatching=False),
@@ -282,7 +280,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     ("setting", "value", "message"),
     [
         ("platform.is_cuda", lambda: False, "requires CUDA"),
-        ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.kernel_config.moe_backend", "deep_gemm_mega_moe", "MegaMoE"),
         ("vllm.parallel_config.enable_dbo", True, "DBO"),
         ("vllm.parallel_config.use_ubatching", True, "microbatching"),
@@ -331,7 +328,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     ],
     ids=[
         "not-cuda",
-        "p2p",
         "megamoe",
         "dbo",
         "ubatching",

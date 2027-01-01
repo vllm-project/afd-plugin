@@ -31,7 +31,7 @@ from vllm.models.deepseek_v41.nvidia import vl_model as native_vl
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
+from afd_plugin.config import AFDConfig, parse_afd_config
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
@@ -76,12 +76,6 @@ def _validate_supported_config(
     """Reject DeepSeek-V4.1 modes outside the first CUDA contract."""
     if not current_platform.is_cuda():
         raise RuntimeError("AFD DeepSeek-V4.1's GPU adapter requires CUDA")
-    # The native block routes on Attention, which a routed-experts connector
-    # serves; the FFN role then runs only the experts.
-    if afd_config.connector not in DEEPEP_M2N_CONNECTORS:
-        raise RuntimeError(
-            f"AFD DeepSeek-V4.1 on CUDA requires {' or '.join(DEEPEP_M2N_CONNECTORS)}",
-        )
     # MegaMoE builds its experts without the factory, so they would stay local.
     if vllm_config.kernel_config.moe_backend in MEGA_MOE_BACKENDS:
         raise RuntimeError("AFD DeepSeek-V4.1 does not support MegaMoE")

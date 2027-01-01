@@ -308,18 +308,11 @@ def test_supported_deployments_are_accepted(parallel_changes, speculative):
     adapter.require_supported_deployment(vllm_config, M2N_AFD_CONFIG)
 
 
-# The M2N, gate, TP, PP and sequence-parallel checks are shared by both roles;
-# the FFN tests below cover only the FFN's own checks.
+# The gate, TP, PP and sequence-parallel checks are shared by both roles; the
+# FFN tests below cover only the FFN's own checks.
 @pytest.mark.parametrize(
     "afd_changes, parallel_changes, speculative, match",
     [
-        pytest.param(
-            {"connector": "P2pNcclAFDConnector"},
-            {},
-            None,
-            "supports only",
-            id="p2p-connector",
-        ),
         pytest.param(
             {"compute_gate_on_attention": False},
             {},

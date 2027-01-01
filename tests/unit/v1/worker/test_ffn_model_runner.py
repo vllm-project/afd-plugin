@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -13,31 +12,17 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
-from vllm.forward_context import get_forward_context  # noqa: E402
 from vllm.v1.worker import gpu_worker as gpu_worker_module  # noqa: E402
 
 import afd_plugin.v1.worker.ffn_model_runner as ffn_model_runner_module  # noqa: E402
-from afd_plugin.connectors import (  # noqa: E402
-    AFDA2FTransferPayload,
-    AFDControlPayload,
-    AFDExpertRoutingSpec,
-    AFDTransferContext,
-    AFDTransferMetadata,
-)
+from afd_plugin.connectors import AFDControlPayload  # noqa: E402
 from afd_plugin.connectors.base import AFDControlPlaneClosedError  # noqa: E402
-from afd_plugin.model_executor.models.deepseek_v2 import (  # noqa: E402
-    AFDDeepseekV2ForCausalLM,
-)
 from afd_plugin.v1.worker.cuda_graph import make_ffn_graph_key  # noqa: E402
-from afd_plugin.v1.worker.ffn_model_runner import (  # noqa: E402
-    GPUFFNModelRunner,
-    _set_moe_layer_index,
-)
+from afd_plugin.v1.worker.ffn_model_runner import GPUFFNModelRunner  # noqa: E402
 from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
 from tests.unit.fakes.dp_metadata import (  # noqa: E402
     DPMetadataValues as _FakeDPMetadata,
 )
-from tests.unit.fakes.dp_metadata import dp_tokens as _tokens  # noqa: E402
 from tests.unit.fakes.graph import Graph as _FakeGraph  # noqa: E402
 from tests.unit.fakes.profiler import StepProfiler as _StepProfiler  # noqa: E402
 
@@ -223,449 +208,40 @@ def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
     assert worker.model_runner.lora_config is None
 
 
-class _FakeConnector:
-    def __init__(self):
-        self.attn_outputs: deque[AFDA2FTransferPayload] = deque()
-        self.ffn_outputs = []
-        self.expert_routing_specs = []
-        self.recv_input_ids = []
-        self.dp_metadata_updates = []
-        self.closed = False
-        self.attn_size = 1
-        self.ffn_size = 1
-        # The runners reach the control plane through connector.control_plane;
-        # the fake serves as both.
-        self.control_plane: _FakeConnector | None = self
+class _RecordingRunner(GPUFFNModelRunner):
+    """The shared runner lifecycle; records each step it runs eagerly."""
 
-    def update_state_from_dp_metadata(self, payload):
-        assert isinstance(payload, AFDControlPayload)
-        self.dp_metadata_updates.append(
-            (
-                dict(payload.dp_metadata_list),
-                payload.is_graph_capturing,
-                payload.is_warmup,
-            ),
-        )
-
-    def recv_attn_output(
-        self,
-        ubatch_idx=None,
-        routing_spec=None,
-        recv_input_ids=False,
-    ):
-        if routing_spec is not None:
-            self.expert_routing_specs.append(routing_spec)
-        self.recv_input_ids.append(recv_input_ids)
-        if ubatch_idx is None:
-            return self.attn_outputs.popleft()
-        for item in tuple(self.attn_outputs):
-            if item.context.metadata.stage_idx == ubatch_idx:
-                self.attn_outputs.remove(item)
-                return item
-        raise IndexError(ubatch_idx)
-
-    def send_ffn_output(self, ffn_output, context):
-        self.ffn_outputs.append((ffn_output, context.metadata))
-
-    def close(self):
-        self.closed = True
+    def _ffn_forward(self, *, dp_metadata_list, **_flags):
+        self.forward_steps.append(dp_metadata_list)
 
 
-class _ConnectorDrivenFakeConnector(_FakeConnector):
-    def __init__(self):
-        super().__init__()
-        self.control_plane = None
-
-
-class _FakeModel:
-    afd_requires_input_ids = False
-    afd_requires_attention_routing = False
-
-    def get_experts_layer_indices(self):
-        return ()
-
-    def compute_ffn_output(self, hidden_states, layer_idx):
-        return f"ffn({hidden_states}, layer={layer_idx})"
-
-
-def _metadata():
-    return AFDTransferMetadata.create_attention_metadata(
-        layer_idx=0,
-        stage_idx=0,
-        seq_len=1,
-    )
-
-
-def _metadata_for_stage(stage_idx):
-    return AFDTransferMetadata.create_attention_metadata(
-        layer_idx=0,
-        stage_idx=stage_idx,
-        seq_len=1,
-    )
-
-
-def _payload(hidden_states, metadata):
-    return AFDA2FTransferPayload(
-        hidden_states=hidden_states,
-        context=AFDTransferContext(metadata=metadata),
-    )
-
-
-def _runner_with_connector_and_model(model, *, num_layers=1):
-    runner = object.__new__(GPUFFNModelRunner)
+def _runner(**control_plane):
+    runner = object.__new__(_RecordingRunner)
     runner.vllm_config = SimpleNamespace(
-        # FFN keeps connector-driven execution within a GPU MRV2 deployment.
-        use_v2_model_runner=True,
-        # A real VllmConfig always carries a model config. The forward context asks
-        # it for the MX scale algorithm, which reads exactly two fields: the
-        # architecture list and the HF text config's model type. Supplying the two
-        # keeps this fixture honest about the contract instead of omitting the whole
-        # object; both default to "not MiniMax M3", which is what these tests are.
-        model_config=SimpleNamespace(architectures=None, hf_text_config=None),
-        parallel_config=SimpleNamespace(
-            data_parallel_size=1,
-            is_moe_model=True,
-            use_sequence_parallel_moe=False,
-        ),
-        compilation_config=SimpleNamespace(
-            fast_moe_cold_start=False,
-            static_forward_context={},
-        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
-    runner.connector = _FakeConnector()
-    runner.model = model
-    runner.afd_config = SimpleNamespace(compute_gate_on_attention=False)
-    runner.afd_cudagraph_policy = SimpleNamespace(enabled=False)
-    runner.num_layers = num_layers
+    runner.connector = SimpleNamespace(control_plane=SimpleNamespace(**control_plane))
+    runner.device = SimpleNamespace(type="cpu")
+    runner.model = object()
     runner.use_cuda_graph = False
     runner._cuda_graphs = {}
     runner.prof = None
+    runner.forward_steps = []
     return runner
 
 
-def test_ffn_runner_executes_model_compute_ffn_output():
-    runner = _runner_with_connector_and_model(_FakeModel())
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
-
-    runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
-
-    assert len(runner.connector.dp_metadata_updates) == 1
-    dp_metadata_update, is_graph_capturing, is_warmup = (
-        runner.connector.dp_metadata_updates[0]
-    )
-    assert sorted(dp_metadata_update) == [0]
-    assert _tokens(dp_metadata_update[0]) == [1]
-    assert is_graph_capturing is False
-    assert is_warmup is False
-    assert runner.connector.ffn_outputs == [
-        ("ffn(hidden, layer=0)", metadata),
-    ]
-    assert runner.connector.recv_input_ids == [False]
-    assert metadata.layer_idx == 0
-
-
-def test_v2_ffn_runner_keeps_hidden_state_only_connector_contract():
-    class _V2Backbone:
-        def __init__(self):
-            self.calls = []
-
-        def get_experts_layer_indices(self):
-            return ()
-
-        def compute_ffn_output(self, hidden_states, layer_idx, **kwargs):
-            self.calls.append((hidden_states, layer_idx, kwargs))
-            return hidden_states
-
-    backbone = _V2Backbone()
-    model = object.__new__(AFDDeepseekV2ForCausalLM)
-    torch.nn.Module.__init__(model)
-    model.model = backbone
-    runner = _runner_with_connector_and_model(model)
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("v2-hidden", metadata))
-
-    runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
-
-    assert runner.connector.recv_input_ids == [False]
-    assert runner.connector.ffn_outputs == [("v2-hidden", metadata)]
-
-
-def test_ffn_runner_forwards_payload_input_ids_to_model():
-    class _InputIdsModel:
-        get_experts_layer_indices = _FakeModel.get_experts_layer_indices
-        afd_requires_input_ids = True
-        afd_requires_attention_routing = False
-
-        def __init__(self):
-            self.calls = []
-
-        def compute_ffn_output(self, hidden_states, layer_idx, *, input_ids):
-            self.calls.append((hidden_states, layer_idx, input_ids))
-            return input_ids
-
-    model = _InputIdsModel()
-    runner = _runner_with_connector_and_model(model)
-    metadata = _metadata()
-    input_ids = torch.tensor([11], dtype=torch.int32)
-    runner.connector.attn_outputs.append(
-        AFDA2FTransferPayload(
-            hidden_states="hidden",
-            context=AFDTransferContext(metadata=metadata),
-            input_ids=input_ids,
-        ),
-    )
-
-    runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
-
-    assert runner.connector.ffn_outputs == [(input_ids, metadata)]
-    assert runner.connector.recv_input_ids == [True]
-
-
-def test_ffn_runner_processes_each_ubatch_for_each_layer():
-    runner = _runner_with_connector_and_model(_FakeModel(), num_layers=2)
-    metadata_0_layer_0 = _metadata_for_stage(0)
-    metadata_1_layer_0 = _metadata_for_stage(1)
-    metadata_0_layer_1 = _metadata_for_stage(0)
-    metadata_1_layer_1 = _metadata_for_stage(1)
-    runner.connector.attn_outputs.extend(
-        [
-            _payload("hidden-1-l0", metadata_1_layer_0),
-            _payload("hidden-0-l0", metadata_0_layer_0),
-            _payload("hidden-1-l1", metadata_1_layer_1),
-            _payload("hidden-0-l1", metadata_0_layer_1),
-        ],
-    )
-
-    runner.execute_model(
-        dp_metadata_list={
-            0: _FakeDPMetadata([1]),
-            1: _FakeDPMetadata([1]),
-        },
-    )
-
-    assert runner.connector.ffn_outputs == [
-        ("ffn(hidden-0-l0, layer=0)", metadata_0_layer_0),
-        ("ffn(hidden-1-l0, layer=0)", metadata_1_layer_0),
-        ("ffn(hidden-0-l1, layer=1)", metadata_0_layer_1),
-        ("ffn(hidden-1-l1, layer=1)", metadata_1_layer_1),
-    ]
-
-
-def test_ffn_runner_aggregates_each_ubatch_metadata_for_ffn_ranks():
-    class _MetadataModel(_FakeModel):
-        def __init__(self):
-            self.dp_counts = []
-
-        def compute_ffn_output(self, hidden_states, layer_idx):
-            metadata = get_forward_context().dp_metadata
-            self.dp_counts.append(metadata.num_tokens_across_dp_cpu.tolist())
-            return hidden_states
-
-    model = _MetadataModel()
-    runner = _runner_with_connector_and_model(model)
-    runner.connector.attn_size = 4
-    runner.connector.ffn_size = 2
-    runner.vllm_config.parallel_config.data_parallel_size = 2
-    runner.connector.attn_outputs.extend(
-        [
-            _payload("hidden-0", _metadata_for_stage(0)),
-            _payload("hidden-1", _metadata_for_stage(1)),
-        ],
-    )
-    dp_metadata_list = {
-        0: _FakeDPMetadata([10, 11, 12, 13]),
-        1: _FakeDPMetadata([1, 2, 3, 4]),
-    }
-
-    runner.execute_model(dp_metadata_list=dp_metadata_list)
-
-    assert model.dp_counts == [[21, 25], [3, 7]]
-    control_metadata = runner.connector.dp_metadata_updates[0][0]
-    assert _tokens(control_metadata[0]) == [10, 11, 12, 13]
-    assert _tokens(control_metadata[1]) == [1, 2, 3, 4]
-
-
-def test_ffn_side_gate_mixes_dense_and_experts_protocols():
-    class _MixedModel(_FakeModel):
-        def __init__(self):
-            self.calls = []
-
-        def get_experts_layer_indices(self):
-            return (1,)
-
-        def compute_ffn_output(self, hidden_states, layer_idx):
-            self.calls.append((hidden_states, layer_idx))
-            return f"ffn({hidden_states}, layer={layer_idx})"
-
-    model = _MixedModel()
-    runner = _runner_with_connector_and_model(model, num_layers=2)
-    dense_metadata = _metadata()
-    expert_context = AFDTransferContext(
-        metadata=AFDTransferMetadata.create_attention_metadata(
-            layer_idx=1,
-            stage_idx=0,
-            seq_len=1,
-        ),
-    )
-    runner.connector.attn_outputs.append(_payload("dense-hidden", dense_metadata))
-    runner.connector.attn_outputs.append(
-        AFDA2FTransferPayload(
-            hidden_states="moe-hidden",
-            context=expert_context,
-        ),
-    )
-
-    runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
-
-    assert runner.connector.ffn_outputs == [
-        ("ffn(dense-hidden, layer=0)", dense_metadata),
-        ("ffn(moe-hidden, layer=1)", expert_context.metadata),
-    ]
-
-
-def test_experts_graph_capture_passes_model_routing_spec():  # long-test: routing ABI
-    routing_spec = AFDExpertRoutingSpec(
-        router_logits_width=4,
-        router_logits_dtype=torch.float32,
-    )
-    router_logits = object()
-
-    class _GraphModel(_FakeModel):
-        def get_experts_layer_indices(self):
-            return (1,)
-
-        def get_experts_routing_spec(self, layer_idx):
-            assert layer_idx == 1
-            return routing_spec
-
-        def compute_experts_output(
-            self,
-            hidden_states,
-            layer_idx,
-            received_router_logits,
-        ):
-            assert (hidden_states, layer_idx, received_router_logits) == (
-                "moe-hidden",
-                1,
-                router_logits,
-            )
-            return "expert-output"
-
-    runner = _runner_with_connector_and_model(_GraphModel(), num_layers=2)
-    runner.afd_config.compute_gate_on_attention = True
-    runner.afd_cudagraph_policy.enabled = True
-    expert_context = AFDTransferContext(
-        metadata=AFDTransferMetadata.create_attention_metadata(
-            layer_idx=1,
-            stage_idx=0,
-            seq_len=1,
-        ),
-    )
-    runner.connector.attn_outputs.append(
-        AFDA2FTransferPayload(
-            hidden_states="moe-hidden",
-            context=expert_context,
-            router_logits=router_logits,
-        ),
-    )
-
-    runner._ffn_forward(
-        dp_metadata_list={0: _FakeDPMetadata([1])},
-        is_graph_capturing=True,
-    )
-
-    assert runner.connector.expert_routing_specs == [routing_spec]
-    assert runner.connector.ffn_outputs == [
-        ("expert-output", expert_context.metadata),
-    ]
-
-
-@pytest.mark.parametrize(
-    "is_warmup",
-    [False, True],
-    ids=["compiled-policy", "warmup"],
-)
-def test_experts_pass_static_routing_spec_for_each_stage(
-    is_warmup,
-):  # long-test: two stage payloads must retain their own routing data
-    routing_spec = AFDExpertRoutingSpec(
-        router_logits_width=4,
-        router_logits_dtype=torch.float32,
-    )
-
-    class _ExpertsModel(_FakeModel):
-        def get_experts_layer_indices(self):
-            return (1,)
-
-        def get_experts_routing_spec(self, layer_idx):
-            assert layer_idx == 1
-            return routing_spec
-
-        def compute_experts_output(
-            self,
-            hidden_states,
-            layer_idx,
-            received_router_logits,
-        ):
-            return f"experts({hidden_states}, {layer_idx}, {received_router_logits})"
-
-    runner = _runner_with_connector_and_model(_ExpertsModel(), num_layers=2)
-    runner.afd_config.compute_gate_on_attention = True
-    runner.afd_cudagraph_policy.enabled = True
-    contexts = []
-    for stage_idx in (1, 0):
-        context = AFDTransferContext(
-            metadata=AFDTransferMetadata.create_attention_metadata(
-                layer_idx=1,
-                stage_idx=stage_idx,
-                seq_len=1,
-            ),
-        )
-        contexts.append(context)
-        runner.connector.attn_outputs.append(
-            AFDA2FTransferPayload(
-                hidden_states=f"hidden-{stage_idx}",
-                context=context,
-                router_logits=f"router-{stage_idx}",
-            ),
-        )
-
-    runner.execute_model(
-        dp_metadata_list={
-            0: _FakeDPMetadata([1]),
-            1: _FakeDPMetadata([1]),
-        },
-        is_warmup=is_warmup,
-    )
-
-    assert len(runner.connector.dp_metadata_updates) == 1
-    dp_metadata_update, is_graph_capturing, reported_is_warmup = (
-        runner.connector.dp_metadata_updates[0]
-    )
-    assert sorted(dp_metadata_update) == [0, 1]
-    assert is_graph_capturing is False
-    assert reported_is_warmup is is_warmup
-    assert runner.connector.expert_routing_specs == [routing_spec, routing_spec]
-    assert runner.connector.ffn_outputs == [
-        ("experts(hidden-0, 1, router-0)", contexts[1].metadata),
-        ("experts(hidden-1, 1, router-1)", contexts[0].metadata),
-    ]
-
-
 def test_connector_driven_step_executes_the_received_payload():
-    runner = _runner_with_connector_and_model(_FakeModel())
-    runner.device = SimpleNamespace(type="cpu")
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
-    runner.connector.recv_dp_metadata_list = lambda: AFDControlPayload(
-        dp_metadata_list={0: _FakeDPMetadata([1])},
-        is_graph_capturing=False,
-        is_warmup=False,
+    dp_metadata = {0: _FakeDPMetadata([1])}
+    runner = _runner(
+        recv_dp_metadata_list=lambda: AFDControlPayload(
+            dp_metadata_list=dp_metadata,
+            is_graph_capturing=False,
+            is_warmup=False,
+        )
     )
 
     assert runner.execute_connector_driven_step(cancel_requested=lambda: False)
-    assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
+    assert runner.forward_steps == [dp_metadata]
 
 
 @pytest.mark.parametrize(
@@ -682,9 +258,7 @@ def test_connector_driven_step_reports_only_requested_cancellation(
     def receive():
         raise error
 
-    runner = _runner_with_connector_and_model(_FakeModel())
-    runner.device = SimpleNamespace(type="cpu")
-    runner.connector.recv_dp_metadata_list = receive
+    runner = _runner(recv_dp_metadata_list=receive)
 
     if returns_false:
         assert not runner.execute_connector_driven_step(
@@ -724,7 +298,7 @@ def test_ffn_runner_accepts_startup_mm_cache_reset():
 
 
 def test_ffn_runner_replays_cuda_graph_when_key_exists():
-    runner = _runner_with_connector_and_model(_FakeModel())
+    runner = _runner()
     runner.use_cuda_graph = True
     graph = _FakeGraph()
     dp_metadata = {0: _FakeDPMetadata([1])}
@@ -738,39 +312,32 @@ def test_ffn_runner_replays_cuda_graph_when_key_exists():
     )
 
     assert graph.replay_count == 1
-    assert runner.connector.ffn_outputs == []
+    assert runner.forward_steps == []
 
 
 def test_ffn_runner_skips_replay_when_attention_is_eager():
-    runner = _runner_with_connector_and_model(_FakeModel())
+    runner = _runner()
     runner.use_cuda_graph = True
     graph = _FakeGraph()
     dp_metadata = {0: _FakeDPMetadata([1])}
     runner._cuda_graphs = {
         make_ffn_graph_key(dp_metadata): {"graph": graph},
     }
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
 
     runner.execute_model(dp_metadata_list=dp_metadata)
 
     assert graph.replay_count == 0
-    assert runner.connector.ffn_outputs == [
-        ("ffn(hidden, layer=0)", metadata),
-    ]
+    assert runner.forward_steps == [dp_metadata]
 
 
 def test_ffn_runner_cuda_graph_miss_falls_back_to_eager():
-    runner = _runner_with_connector_and_model(_FakeModel())
+    runner = _runner()
     runner.use_cuda_graph = True
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
+    dp_metadata = {0: _FakeDPMetadata([1])}
 
-    runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
+    runner.execute_model(dp_metadata_list=dp_metadata, is_graph_replaying=True)
 
-    assert runner.connector.ffn_outputs == [
-        ("ffn(hidden, layer=0)", metadata),
-    ]
+    assert runner.forward_steps == [dp_metadata]
 
 
 def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
@@ -780,8 +347,7 @@ def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
     Why: captured graphs hold the old weights' and experts' workspace
     addresses, which the reload may free; a replay would read freed memory.
     """
-    model = _FakeModel()
-    runner = _runner_with_connector_and_model(model)
+    runner = _runner()
     runner.use_cuda_graph = True
     runner.load_config = SimpleNamespace()
     runner.model_config = SimpleNamespace()
@@ -801,16 +367,14 @@ def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
         "DeviceMemoryProfiler",
         lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
     )
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
 
     runner.reload_weights()
     runner.execute_model(dp_metadata_list=dp_metadata, is_graph_replaying=True)
 
-    assert reloaded == [model]
+    assert reloaded == [runner.model]
     assert graph.replay_count == 0
     assert graph.reset_count == 1
-    assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
+    assert runner.forward_steps == [dp_metadata]
 
 
 def test_ffn_runner_loads_weights_inside_the_worker_allocation_scope(monkeypatch):
@@ -819,7 +383,8 @@ def test_ffn_runner_loads_weights_inside_the_worker_allocation_scope(monkeypatch
     Why: vLLM places and accounts for weights (sleep mode) through that scope;
     the FFN runner builds no runtime state for the second scope.
     """
-    runner = _runner_with_connector_and_model(None)
+    runner = _runner()
+    runner.model = None
     runner.load_config = SimpleNamespace()
     runner.model_config = SimpleNamespace()
     events = []
@@ -832,7 +397,7 @@ def test_ffn_runner_loads_weights_inside_the_worker_allocation_scope(monkeypatch
 
     def load(**_kwargs):
         events.append("load")
-        return _FakeModel()
+        return object()
 
     monkeypatch.setattr(
         ffn_model_runner_module,
@@ -854,7 +419,9 @@ def test_ffn_runner_loads_weights_inside_the_worker_allocation_scope(monkeypatch
 
 
 def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
-    runner = _runner_with_connector_and_model(_FakeModel())
+    runner = _runner()
+    closed = []
+    runner.connector.close = lambda: closed.append(True)
     runner.prof = _StepProfiler()
     graph = _FakeGraph()
     runner._cuda_graphs = {("graph",): {"graph": graph}}
@@ -869,7 +436,7 @@ def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
         lambda: workspace_resets.append(True),
     )
     model = runner.model
-    unhooked: list[_FakeModel] = []
+    unhooked: list[object] = []
     cublas_clears: list[bool] = []
     monkeypatch.setattr(
         ffn_model_runner_module, "remove_bytecode_hooks", unhooked.append
@@ -897,39 +464,7 @@ def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
     assert rope_cache == {}
     assert workspace_resets == [True]
     assert runner.prof.stopped is True
-    assert runner.connector.closed is True
-
-
-def test_ffn_forward_can_skip_connector_state_update_for_capture():
-    runner = _runner_with_connector_and_model(_FakeModel())
-    metadata = _metadata()
-    runner.connector.attn_outputs.append(_payload("hidden", metadata))
-
-    runner._ffn_forward(
-        dp_metadata_list={0: _FakeDPMetadata([1])},
-        is_graph_capturing=True,
-        update_connector_state=False,
-    )
-
-    assert runner.connector.dp_metadata_updates == []
-    assert runner.connector.ffn_outputs == [
-        ("ffn(hidden, layer=0)", metadata),
-    ]
-
-
-def test_set_moe_layer_index_resets_for_current_layer():
-    forward_context = SimpleNamespace(
-        all_moe_layers=[
-            "model.layers.1.mlp.experts",
-            "model.layers.2.mlp.experts",
-            "model.layers.3.mlp.experts",
-        ],
-        moe_layer_index=99,
-    )
-
-    _set_moe_layer_index(forward_context, 2)
-
-    assert forward_context.moe_layer_index == 1
+    assert closed == [True]
 
 
 def test_ffn_worker_scheduler_execute_model_fails_fast():
@@ -955,7 +490,7 @@ def test_ffn_worker_loop_rejects_connector_without_control_plane():
     worker._ffn_shutdown_event = event
     worker.device = SimpleNamespace(type="cpu")
     worker.model_runner = object.__new__(GPUFFNModelRunner)
-    worker.model_runner.connector = _ConnectorDrivenFakeConnector()
+    worker.model_runner.connector = SimpleNamespace(control_plane=None)
 
     with pytest.raises(NotImplementedError, match="control-plane-driven"):
         worker._run_ffn_server_loop()

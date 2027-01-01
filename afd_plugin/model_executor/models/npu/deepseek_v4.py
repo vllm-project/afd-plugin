@@ -31,7 +31,6 @@ from afd_plugin.config import (
     MEGA_CONNECTOR,
     parse_afd_config,
 )
-from afd_plugin.connectors import AFDExpertRoutingSpec
 from afd_plugin.model_executor.ffn.npu.remote import local_hash_input_ids
 from afd_plugin.model_executor.ffn.remote import build_expert
 from afd_plugin.model_executor.models._weight_utils import (
@@ -670,19 +669,6 @@ class AFDDeepseekV4Model(AFDModelHooks, native.DeepseekV4Model):
             for layer in self.layers
             if isinstance(layer, AFDDeepseekV4DecoderLayer)
             and isinstance(layer.mlp, native.DeepseekV4MoE)
-        )
-
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        layer = self.layers[layer_idx]
-        if not isinstance(layer.mlp, native.DeepseekV4MoE):
-            raise RuntimeError("DSV4 layer does not own a native MoE")
-        gate = layer.mlp.gate
-        return AFDExpertRoutingSpec(
-            router_logits_width=int(layer.mlp.n_routed_experts),
-            router_logits_dtype=gate.out_dtype or gate.weight.dtype,
         )
 
 

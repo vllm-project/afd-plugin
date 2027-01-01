@@ -112,20 +112,6 @@ def test_make_ffn_graph_key_matches_original_shape():
     )
 
 
-def test_make_ffn_graph_key_can_aggregate_attention_counts_to_ffn_counts():
-    metadata = SimpleNamespace(num_tokens_across_dp_cpu=[12] * 8)
-
-    assert make_ffn_graph_key(
-        {0: metadata},
-        attention_size=8,
-        ffn_size=4,
-        fallback=24,
-    ) == ((0, (24, 24, 24, 24)),)
-
-
-# --- TP expansion tests ---
-
-
 @pytest.mark.parametrize(
     ("is_graph_replaying", "graph_exists", "expected"),
     [
@@ -149,19 +135,3 @@ def test_graph_run_mode_requires_attention_replaying(
         )
         is expected
     )
-
-
-@pytest.mark.parametrize(
-    "counts,attention,ffn,expected",
-    [
-        ([4], 2, 2, (4, 4)),
-        ([8], 2, 2, (8, 8)),
-        ([4, 8], 4, 4, (4, 4, 8, 8)),
-        ([8], 1, 1, (8,)),
-    ],
-)
-def test_graph_keys_expand_dp_counts_by_attention_tp(counts, attention, ffn, expected):
-    metadata = SimpleNamespace(num_tokens_across_dp_cpu=counts)
-    assert make_ffn_graph_key(
-        {0: metadata}, attention_size=attention, ffn_size=ffn, fallback=32
-    ) == ((0, expected),)

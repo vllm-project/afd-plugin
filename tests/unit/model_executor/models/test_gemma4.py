@@ -325,7 +325,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     ("setting", "value", "message"),
     [
         ("platform.is_cuda", lambda: False, "CUDA only"),
-        ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
         ("vllm.parallel_config.use_ubatching", True, "only with --enable-dbo"),
@@ -337,7 +336,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     ],
     ids=[
         "not-cuda",
-        "p2p",
         "dense-checkpoint",
         "attention-tp2",
         "ubatching-without-dbo",
@@ -351,11 +349,11 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
 def test_unsupported_modes_fail_closed(
     monkeypatch: pytest.MonkeyPatch, setting, value, message
 ):
-    """Why: these modes are outside the validated CUDA DeepEP M2N scope; P2P
-    and Attention TP > 1 would also return wrong outputs without an error.
-    Another draft model may hold experts that no role would run, and the FFN
-    role builds only the main model's experts. Microbatching without
-    --enable-dbo and DBO with MTP have no E2E case."""
+    """Why: these modes are outside the validated scope; Attention TP > 1 would
+    also return wrong outputs without an error. Another draft model may hold
+    experts that no role would run, and the FFN role builds only the main
+    model's experts. Microbatching without --enable-dbo and DBO with MTP have
+    no E2E case."""
     scope = _attention_with_mtp_scope()
     *parents, field = setting.split(".")
     target = scope

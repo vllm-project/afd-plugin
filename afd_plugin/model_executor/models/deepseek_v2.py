@@ -21,13 +21,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import deepseek_v2 as native
 
-from afd_plugin.config import (
-    CAMP2P_CONNECTOR,
-    DEEPEP_M2N_CONNECTORS,
-    AFDConfig,
-    parse_afd_config,
-)
-from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.config import CAMP2P_CONNECTOR, AFDConfig, parse_afd_config
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
@@ -48,10 +42,8 @@ from afd_plugin.model_executor.models._weight_utils import (
     layer_weight_path,
 )
 from afd_plugin.model_executor.models.model_utils import (
-    AFDRoutedExpertsCausalLMHooks,
-    AFDRoutedExpertsModelHooks,
-    AFDRouterLogitsCausalLMHooks,
-    AFDRouterLogitsModelHooks,
+    AFDCausalLMHooks,
+    AFDModelHooks,
     reject_unsupported_features,
 )
 
@@ -81,7 +73,6 @@ def _checkpoint_weight_roles(
     config: _DeepseekAdapterConfig,
     *,
     compute_gate_on_attention: bool,
-    attention_shared_experts: bool = False,
 ) -> frozenset[str]:
     """Classify one native checkpoint path by its AFD execution owner."""
     layer_path = layer_weight_path(name)
@@ -94,14 +85,11 @@ def _checkpoint_weight_roles(
     if stage != "mlp":
         return BOTH_ROLES
 
-    if not _is_moe_layer(config, layer_idx):
-        return ATTENTION_ROLE if compute_gate_on_attention else FFN_ROLE
-
-    if remainder and remainder[0] == "shared_experts" and attention_shared_experts:
+    if compute_gate_on_attention and (
+        not _is_moe_layer(config, layer_idx)
+        or (remainder and remainder[0] in ("gate", "shared_experts"))
+    ):
         return ATTENTION_ROLE
-    is_moe_gate = bool(remainder) and remainder[0] == "gate"
-    if is_moe_gate and compute_gate_on_attention:
-        return BOTH_ROLES
     return FFN_ROLE
 
 
@@ -266,11 +254,9 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
 
         # ### PATCH START: construct only the stage owned by this AFD role.
         self.is_moe_layer = is_moe_layer
-        self.compute_gate_on_attention = bool(
-            afd_config.compute_gate_on_attention,
-        )
+        compute_gate_on_attention = afd_config.compute_gate_on_attention
         device_type = native.current_platform.device_type
-        if self.compute_gate_on_attention and device_type != "cuda":
+        if compute_gate_on_attention and device_type != "cuda":
             raise RuntimeError(
                 "DeepSeekV2 compute_gate_on_attention requires CUDA",
             )
@@ -338,7 +324,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                     vllm_config=vllm_config,
                     prefix=f"{prefix}.mlp",
                 )
-            elif self.compute_gate_on_attention:
+            elif compute_gate_on_attention:
                 self.mlp = native.DeepseekV2MLP(
                     hidden_size=config.hidden_size,
                     intermediate_size=config.intermediate_size,
@@ -350,33 +336,23 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 self.mlp = RemoteFFNProxy(layer_idx=layer_idx)
 
         elif afd_role == "ffn":
+            # Ascend only: the CUDA FFN runs AFDDeepseekV2RoutedExperts.
             self.self_attn = native.PPMissingLayer()
-            if self.compute_gate_on_attention and not self.is_moe_layer:
-                self.mlp = native.PPMissingLayer()
-            elif self.is_moe_layer:
+            if self.is_moe_layer:
                 # vLLM models bind FusedMoEFactory at module import time. AFD
                 # can import native DeepSeek before vLLM-Ascend patches the
                 # package factory, so refresh that binding after platform
                 # initialization and before constructing the NPU FFN MoE.
                 if device_type == "npu":
                     native.FusedMoEFactory = fused_moe.FusedMoEFactory
-                moe_config = config
-                if afd_config.connector in DEEPEP_M2N_CONNECTORS:
-                    moe_config = _without_shared_experts(config)
                 self.mlp = native.DeepseekV2MoE(
-                    config=moe_config,
+                    config=config,
                     parallel_config=parallel_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.mlp",
                     # aiter applies routed_scaling_factor internally
                     routed_scale_mode=_routed_scale_mode(use_mha),
                 )
-                if self.compute_gate_on_attention:
-                    # Keep the gate weights loadable, but with the runner's
-                    # gate cleared it consumes the Attention-side router
-                    # logits instead of computing its own (gate is None means
-                    # external routing in the v0.32 runner contract).
-                    self.mlp.experts.gate = None
             else:
                 self.mlp = native.DeepseekV2MLP(
                     hidden_size=config.hidden_size,
@@ -399,15 +375,6 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        if self.compute_gate_on_attention and not self.is_moe_layer:
-            raise RuntimeError(
-                "Dense DeepSeek layers are computed on the Attention side "
-                "when compute_gate_on_attention=true",
-            )
-        if self.compute_gate_on_attention:
-            raise RuntimeError(
-                "GPU Attention-side gate must call compute_experts_output",
-            )
         hidden_states = self.mlp(hidden_states)
         if (
             isinstance(self.mlp, native.DeepseekV2MLP)
@@ -416,32 +383,10 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
             hidden_states *= 1.0 / self.routed_scaling_factor
         return hidden_states
 
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        """Execute the native external-router runner on the FFN role."""
-        if not self.compute_gate_on_attention or not self.is_moe_layer:
-            raise RuntimeError(
-                "compute_experts_output requires an Attention-side-gate MoE layer",
-            )
-        if not isinstance(self.mlp, native.DeepseekV2MoE):
-            raise RuntimeError("FFN role does not own a native DeepSeek MoE")
-        # v0.32 runner contract: gate is None means the runner consumes the
-        # router logits transported from Attention (external routing).
-        if self.mlp.experts.gate is not None:
-            raise RuntimeError("FFN native runner must use external routing")
-        return self.mlp.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-        )
-
 
 @native.support_torch_compile
 class AFDDeepseekV2Model(
-    AFDRoutedExpertsModelHooks,
-    AFDRouterLogitsModelHooks,
+    AFDModelHooks,
     native.DeepseekV2Model,
 ):
     """DeepSeek model wrapper that routes Attention outputs through AFD."""
@@ -565,22 +510,9 @@ class AFDDeepseekV2Model(
             if isinstance(layer, AFDDeepseekV2DecoderLayer) and layer.is_moe_layer
         )
 
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        """Return the static native-router contract for graph capture."""
-        layer = self.layers[layer_idx]
-        gate = layer.mlp.gate
-        return AFDExpertRoutingSpec(
-            router_logits_width=int(layer.mlp.n_routed_experts),
-            router_logits_dtype=gate.out_dtype or gate.weight.dtype,
-        )
-
 
 class AFDDeepseekV2ForCausalLM(
-    AFDRoutedExpertsCausalLMHooks,
-    AFDRouterLogitsCausalLMHooks,
+    AFDCausalLMHooks,
     native.DeepseekV2ForCausalLM,
 ):
     """DeepSeekV2 causal LM wrapper for AFD execution."""
@@ -601,8 +533,6 @@ class AFDDeepseekV2ForCausalLM(
                     _checkpoint_weight_roles,
                     config=self.config,
                     compute_gate_on_attention=self.afd_config.compute_gate_on_attention,
-                    attention_shared_experts=self.afd_config.connector
-                    in DEEPEP_M2N_CONNECTORS,
                 ),
             )
         )

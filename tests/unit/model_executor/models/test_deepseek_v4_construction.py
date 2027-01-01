@@ -14,7 +14,6 @@ from vllm.models.deepseek_v4.nvidia.flashmla import (  # noqa: E402
     DeepseekV4FlashMLAAttention,
 )
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v4 as adapter  # noqa: E402
 from tests.unit.fakes.deepseek_v4 import afd_stage_context  # noqa: E402
 
@@ -57,6 +56,7 @@ def _vllm_config(*, layer_count: int = 2):
         parallel_config=SimpleNamespace(
             enable_eplb=False,
             pipeline_parallel_size=1,
+            tensor_parallel_size=1,
             use_sequence_parallel_moe=False,
         ),
         quant_config=None,
@@ -108,14 +108,8 @@ def _make_model(
     *,
     role: str,
     vllm_config=None,
-    connector: str = "P2pNcclAFDConnector",
-    compute_gate_on_attention: bool = False,
 ):
-    afd_config = SimpleNamespace(
-        compute_gate_on_attention=compute_gate_on_attention,
-        connector=connector,
-        role=role,
-    )
+    afd_config = SimpleNamespace(role=role)
     monkeypatch.setattr(
         adapter,
         "parse_afd_config",
@@ -127,7 +121,7 @@ def _make_model(
 
 
 def _make_layer(monkeypatch, *, role: str, layer_idx: int):
-    afd_config = SimpleNamespace(connector="P2pNcclAFDConnector", role=role)
+    afd_config = SimpleNamespace(role=role)
     monkeypatch.setattr(
         adapter,
         "parse_afd_config",
@@ -151,8 +145,6 @@ def test_v4_model_constructs_only_role_owned_decoder_stages(
         if role == "attention":
             assert isinstance(layer.attn, DeepseekV4FlashMLAAttention)
             assert isinstance(layer.ffn, _FakeMoE)
-            assert isinstance(layer.ffn.gate, adapter._FFNOwnedGate)
-            assert layer.ffn.shared_experts is None
             assert hasattr(layer, "hc_attn_fn")
         else:
             assert isinstance(layer.attn, _FakeMissingLayer)
@@ -208,34 +200,15 @@ def test_v4_model_rejects_lora_before_construction(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])
-@pytest.mark.parametrize(
-    ("connector", "compute_gate_on_attention", "tp_size", "message"),
-    [
-        ("CAMP2pAFDConnector", False, 1, "P2pNcclAFDConnector or"),
-        ("P2pNcclAFDConnector", True, 1, "compute_gate_on_attention=true with"),
-        (DEEPEP_M2N_CONNECTOR, False, 1, "compute_gate_on_attention=true with"),
-        (DEEPEP_M2N_CONNECTOR, True, 2, "requires tensor_parallel_size=1"),
-    ],
-    ids=["other-connector", "p2p-attention-gate", "m2n-ffn-gate", "m2n-tp2"],
-)
 @pytest.mark.usefixtures("construction_env")
-def test_v4_model_rejects_unsupported_connector_settings(
-    monkeypatch, role, connector, compute_gate_on_attention, tp_size, message
-):
-    """Why: DeepEP M2N routes on Attention, so it needs the gate there, and
-    with AFD's V4 sequence parallelism off every Attention TP rank would send
-    all the tokens. P2P routes on the FFN."""
+def test_v4_model_rejects_tensor_parallelism(monkeypatch, role):
+    """Why: with AFD's V4 sequence parallelism off, every Attention TP rank
+    would send all the tokens."""
     vllm_config = _vllm_config()
-    vllm_config.parallel_config.tensor_parallel_size = tp_size
+    vllm_config.parallel_config.tensor_parallel_size = 2
 
-    with pytest.raises(RuntimeError, match=message):
-        _make_model(
-            monkeypatch,
-            role=role,
-            vllm_config=vllm_config,
-            connector=connector,
-            compute_gate_on_attention=compute_gate_on_attention,
-        )
+    with pytest.raises(RuntimeError, match="requires tensor_parallel_size=1"):
+        _make_model(monkeypatch, role=role, vllm_config=vllm_config)
 
 
 def test_v4_ffn_model_has_no_head_mhc_parameters(
