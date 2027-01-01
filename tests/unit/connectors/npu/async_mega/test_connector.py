@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,12 +15,16 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
-from torch import Tensor  # noqa: E402
 
+from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds  # noqa: E402
+
+from afd_plugin.config import AFDConfig  # noqa: E402
+from afd_plugin.connectors.npu import async_mega  # noqa: E402
 from afd_plugin.connectors.npu.async_mega import (  # noqa: E402
     connector as connector_module,
 )
 from afd_plugin.connectors.npu.async_mega.mega_layout import SplitLayout  # noqa: E402
+from tests.unit.fakes.vllm_config import npu_vllm_config  # noqa: E402
 
 
 def _host_connector():
@@ -26,16 +32,160 @@ def _host_connector():
     # build the connector without process groups or device buffers.
     connector = object.__new__(connector_module.CAMAsyncMegaAFDConnector)
     connector.lane = connector_module.MegaLane(group=object(), buffer=SimpleNamespace())
+    connector.lane.buffer.signal_attention_close = lambda: None
     connector.ubatch_tickets = []
     connector.layer_ids = [0]
     connector.layer_slots = {0: 0}
-    connector.layered_weights = (object(),)
+    connector.layered_weights = [object()]
     connector._step_lock = threading.Lock()
     connector._closed = False
     connector.world_rank = 0
     connector.attn_size, connector.ffn_size = 1, 0
     connector._shutdown_store = torch.distributed.HashStore()
     return connector
+
+
+SLOT_CAPACITY = 32768
+
+
+class _HcclBoundaryError(Exception):
+    """Stop the host-only startup after admission, before HCCL creation."""
+
+
+@pytest.fixture
+def startup_connector(monkeypatch):
+    def rendezvous(*, store_callback, **kwargs):
+        store_callback(torch.distributed.HashStore())
+        raise _HcclBoundaryError
+
+    ops = SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=lambda **kw: None)
+    monkeypatch.setattr(async_mega, "ops", ops, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        f"{async_mega.__name__}.ops.mega.async_mega",
+        SimpleNamespace(CAPACITY=SLOT_CAPACITY),
+    )
+    monkeypatch.setattr(connector_module, "init_afd_process_group", rendezvous)
+    connector = _host_connector()
+    connector.lane = None
+    connector.role_rank = 0
+    connector.afd_config = AFDConfig(role="attention")
+    connector.extra_info = connector_module.MegaExtraInfo()
+    return connector
+
+
+@pytest.mark.parametrize(
+    "prefill,decode,max_seqs,required",
+    [
+        (8, 2, 4, 32768),
+        (32769, 2, 4, 32768),
+        (32770, 2, 4, 32769),
+        (49152, 2, 4, 49151),
+        (8, 65536, 4, 32768),
+        (8, 65536, 32769, 32769),
+    ],
+)
+def test_dbo_slot_admission_covers_unsplit_dispatch(
+    startup_connector, prefill, decode, max_seqs, required
+):
+    config = npu_vllm_config(
+        enable_dbo=True,
+        use_ubatching=True,
+        num_ubatches=2,
+        dbo_prefill_token_threshold=prefill,
+        dbo_decode_token_threshold=decode,
+    )
+    config.scheduler_config.max_num_batched_tokens = 65536
+    config.scheduler_config.max_num_seqs = max_seqs
+    # The first row count that would overflow must split for every reachable mode.
+    assert all(
+        check_ubatch_thresholds(
+            config.parallel_config, SLOT_CAPACITY + 1, uniform_decode
+        )
+        for uniform_decode in (False, True)
+        if not uniform_decode or max_seqs > SLOT_CAPACITY
+    ) == (required <= SLOT_CAPACITY)
+
+    startup_connector.vllm_config = config
+    if required > SLOT_CAPACITY:
+        with pytest.raises(RuntimeError, match=f"slot needs {required} rows"):
+            startup_connector.init_afd_connector()
+    else:
+        with pytest.raises(_HcclBoundaryError):
+            startup_connector.init_afd_connector()
+
+
+@pytest.mark.parametrize(
+    "failed_rank,cp,phase,message",
+    [
+        (0, 1, "compile", "RuntimeError: compiler failed on 3510 CP1"),
+        (6, 2, "compile", "RuntimeError: compiler failed on 3510 CP2"),
+        (1, 1, "extension", "ImportError: extension unavailable"),
+        (6, 1, "capacity", "ImportError: capacity unavailable"),
+        (4, 1, "weights", "ValueError: weight conversion failed"),
+    ],
+    ids=["compile-a", "compile-f", "extension", "capacity", "weights"],
+)
+def test_preparation_failure_reaches_both_roles_before_hccl(
+    monkeypatch, failed_rank, cp, phase, message
+):  # long-test: eight ranks share a real store with rank-local import failures
+    store = torch.distributed.HashStore()
+    store.set_timeout(timedelta(seconds=5))
+    local = threading.local()
+
+    def precompile(*, arch, attn_ranks_per_dp):
+        if local.rank == failed_rank and phase == "compile":
+            raise RuntimeError(f"compiler failed on {arch} CP{attn_ranks_per_dp}")
+
+    def load_ops(name):
+        if name != "ops":
+            raise AttributeError(name)
+        if local.rank == failed_rank and phase in ("extension", "weights"):
+            raise ImportError("extension unavailable")
+        return SimpleNamespace(get_npu_arch=lambda: 3510, precompile_async=precompile)
+
+    class Layout:
+        def __getattr__(self, name):
+            if name != "CAPACITY":
+                raise AttributeError(name)
+            if local.rank == failed_rank and phase == "capacity":
+                raise ImportError("capacity unavailable")
+            return 4096
+
+    def rendezvous(*, store_callback, **kwargs):
+        store_callback(store)
+        pytest.fail("A rank entered HCCL after a peer failed preparation")
+
+    monkeypatch.delattr(async_mega, "ops", raising=False)
+    monkeypatch.setattr(async_mega, "__getattr__", load_ops)
+    monkeypatch.setitem(
+        sys.modules,
+        f"{async_mega.__name__}.ops.mega.async_mega",
+        Layout(),
+    )
+    monkeypatch.setattr(connector_module, "init_afd_process_group", rendezvous)
+    monkeypatch.setattr(connector_module, "STARTUP_TIMEOUT", timedelta(seconds=5))
+
+    def start(rank):
+        local.rank = rank
+        connector = _host_connector()
+        connector.lane = None
+        connector.attn_size = connector.ffn_size = 4
+        connector.world_rank, connector.role_rank = rank, rank % 4
+        connector.afd_config = AFDConfig(role="attention" if rank < 4 else "ffn")
+        connector.extra_info = connector_module.MegaExtraInfo()
+        connector.vllm_config = npu_vllm_config(
+            prefill_context_parallel_size=cp if rank < 4 else 1
+        )
+        error = None
+        if rank == failed_rank and phase == "weights":
+            error = ValueError("weight conversion failed")
+        with pytest.raises(RuntimeError, match=f"rank {failed_rank}: {message}"):
+            connector.init_afd_connector(preparation_error=error)
+        assert not connector.is_initialized
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(start, range(8)))
 
 
 class _CompletedEvent:
@@ -72,15 +222,12 @@ def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
     connector = _host_connector()
     connector.world_rank = connector.attn_size = 2
     connector.ffn_size = 1
-    stopped = threading.Event()
-    connector.lane.buffer.stop_idle_ffn = stopped.set
     store = connector._shutdown_store
     monkeypatch.setattr(connector_module, "ATTENTION_DRAIN_TIMEOUT_SECONDS", 0.01)
     store.set("drained/0", "1")
     if ready:
         store.set("drained/1", "1")
         connector.stop_after_attention()
-        assert stopped.is_set()
     else:
         with pytest.raises(RuntimeError, match="Attention did not drain"):
             connector.stop_after_attention()
@@ -88,26 +235,30 @@ def test_mega_stop_requires_every_attention_rank_to_drain(monkeypatch, ready):
         store.set("drained/1", "1")
         with pytest.raises(RuntimeError, match="Attention did not drain"):
             connector.stop_after_attention()
-        assert not stopped.is_set()
 
 
 def test_pending_receive_prevents_publication_of_drain(host_close):
     connector = _host_connector()
+    connector.num_ubatches = 2
     connector.ubatch_tickets = [None, object()]
     store = connector._shutdown_store
+    connector.lane.buffer.signal_attention_close = lambda: pytest.fail("early close")
 
     with pytest.raises(RuntimeError, match="receive is pending"):
         connector.close()
 
     assert not store.check(["drained/0"])
     assert connector.is_initialized
+    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=0, layer_idx=0))
+    with pytest.raises(RuntimeError, match="closed"):
+        connector.send_attn_output(None, context)
 
 
 def test_no_step_submits_after_close(host_close):
     connector = _host_connector()
-    connector.lane.buffer.destroy = lambda: None
+    connector.lane.buffer.finish = lambda: None
     submitted = []
-    connector.ops = SimpleNamespace(mega_ffn=lambda *args: submitted.append("op"))
+    connector.ops = SimpleNamespace(async_mega_ffn=lambda *args: submitted.append("op"))
 
     connector.execute_next_experts()
     connector.close()
@@ -121,14 +272,14 @@ def test_close_waits_for_the_in_flight_step(host_close):
     op_started = threading.Event()
     op_release = threading.Event()
     events = []
-    connector.lane.buffer.destroy = lambda: events.append("destroy")
+    connector.lane.buffer.finish = lambda: events.append("destroy")
 
     def mega_ffn(*_args):
         op_started.set()
         assert op_release.wait(5)
         events.append("op")
 
-    connector.ops = SimpleNamespace(mega_ffn=mega_ffn)
+    connector.ops = SimpleNamespace(async_mega_ffn=mega_ffn)
     step = threading.Thread(target=connector.execute_next_experts)
     step.start()
     assert op_started.wait(5)
@@ -151,13 +302,13 @@ def test_close_reports_a_step_that_does_not_return(host_close, monkeypatch):
     step_started = threading.Event()
     step_release = threading.Event()
     destroyed = []
-    connector.lane.buffer.destroy = lambda: destroyed.append("destroy")
+    connector.lane.buffer.finish = lambda: destroyed.append("destroy")
 
     def mega_ffn(*_args):
         step_started.set()
         assert step_release.wait(5)
 
-    connector.ops = SimpleNamespace(mega_ffn=mega_ffn)
+    connector.ops = SimpleNamespace(async_mega_ffn=mega_ffn)
     step = threading.Thread(target=connector.execute_next_experts)
     step.start()
     assert step_started.wait(5)
@@ -175,7 +326,7 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
     connector = _host_connector()
     monkeypatch.setattr(connector_module, "CLOSE_DEVICE_TIMEOUT_SECONDS", 0.05)
     destroyed = []
-    connector.lane.buffer.destroy = lambda: destroyed.append("destroy")
+    connector.lane.buffer.finish = lambda: destroyed.append("destroy")
 
     class _PendingEvent:
         def query(self):
@@ -190,128 +341,39 @@ def test_close_reports_device_work_that_never_completes(host_close, monkeypatch)
     assert connector.is_initialized
 
 
-class _FakeOps:
-    def __init__(self):
-        self.sent = []
-        self.received = []
-        self.sequence_calls = []
-        self._next_ticket = 0
-
-    @staticmethod
-    def split_sequence(iteration):
-        return (iteration - 1) % 32 + 1
-
-    def atten_send(self, _hidden, _ids, _weights, buffer, _members, sequence, **_kw):
-        self.sent.append((buffer, sequence))
-        self.sequence_calls.append(sequence)
-        self._next_ticket += 1
-        return SimpleNamespace(ticket=self._next_ticket)
-
-    def atten_recv(self, ticket, buffer):
-        self.received.append(ticket)
-        return SimpleNamespace(tensor=ticket.ticket, buffer=buffer)
-
-
-def _attention_connector(num_ubatches=2):
+def test_owning_ubatch_receives_after_both_sends(monkeypatch):
     connector = _host_connector()
-    connector.num_ubatches = num_ubatches
-    connector.ubatch_tickets = [None] * num_ubatches
-    connector.ubatch_outputs = [None] * num_ubatches
-    connector._recv_locks = [threading.Lock() for _ in range(num_ubatches)]
-    connector._send_lock = threading.Lock()
-    connector.attn_ranks_per_dp = 1
-    connector.role_rank = 0
-    connector.ops = _FakeOps()
-    return connector
+    connector.num_ubatches = 2
+    connector.ubatch_tickets = [None, None]
+    connector._recv_locks = [threading.Lock(), threading.Lock()]
+    events = []
 
+    def send(hidden, ids, weights, buffer, slot, layer):
+        events.append(("send", slot))
+        return slot, layer
 
-def _send(connector, stage):
-    context = SimpleNamespace(metadata=SimpleNamespace(stage_idx=stage, layer_idx=0))
-    connector.send_attn_output(
-        torch.zeros(2, 4),
-        context,
-        topk_ids=torch.zeros(2, 1, dtype=torch.int64),
-        topk_weights=torch.zeros(2, 1),
-    )
-    return context
+    def receive(buffer, ticket):
+        events.append(("recv", ticket[0]))
+        return ticket
 
-
-def test_both_ubatches_share_one_window_and_one_sequence_ring(monkeypatch):
-    connector = _attention_connector()
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", lambda: None)
-    hooks: list[Callable[[], Tensor]] = []
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", hooks.append)
-
-    _send(connector, 0)
-    _send(connector, 1)
-
-    assert connector.ops.sent == [
-        (connector.lane.buffer, 1),
-        (connector.lane.buffer, 2),
-    ]
-    assert len(hooks) == 2
-
-
-def test_receive_hook_and_owner_return_the_same_result_once(monkeypatch):
-    connector = _attention_connector()
-    hooks: list[Callable[[], Tensor]] = []
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", lambda: None)
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", hooks.append)
-
-    _send(connector, 0)
-    hooks[0]()
-
-    first = connector.recv_ffn_output(ubatch_idx=0)
-    second = connector.recv_ffn_output(ubatch_idx=0)
-
-    assert first is second
-    assert len(connector.ops.received) == 1
-
-
-def test_peer_result_is_taken_back_before_the_next_send(monkeypatch):
-    connector = _attention_connector()
-    order = []
-
-    class _Hooks:
-        def __init__(self):
-            self.registered = []
-
-    hooks = _Hooks()
-
-    def register(hook):
-        hooks.registered.append(hook)
-
-    def run_hook():
-        if hooks.registered:
-            order.append("take_back")
-            hooks.registered.pop(0)()
-
-    def send(*args, **kwargs):
-        order.append("send")
-        return _attention_connector_ops_send(connector, *args, **kwargs)
-
-    monkeypatch.setattr(connector_module, "dbo_enabled", lambda: True)
-    monkeypatch.setattr(connector_module, "dbo_maybe_run_recv_hook", run_hook)
-    monkeypatch.setattr(connector_module, "dbo_register_recv_hook", register)
-    connector.ops.atten_send = send
-
-    _send(connector, 0)
-    _send(connector, 1)
-
-    assert order == ["send", "take_back", "send"]
-
-
-def _attention_connector_ops_send(
-    connector, _hidden, _ids, _weights, buffer, _members, sequence, **_kw
-):
-    connector.ops.sent.append((buffer, sequence))
-    return SimpleNamespace(ticket=len(connector.ops.sent))
+    monkeypatch.setattr(connector_module, "atten_send", send)
+    connector.ops = SimpleNamespace(async_attn_recv=receive)
+    for stage in (0, 1):
+        context = SimpleNamespace(
+            metadata=SimpleNamespace(stage_idx=stage, layer_idx=0)
+        )
+        connector.send_attn_output(
+            torch.zeros(2, 4),
+            context,
+            topk_ids=torch.zeros(2, 1),
+            topk_weights=torch.ones(2, 1),
+        )
+    for stage in (0, 1):
+        assert connector.recv_ffn_output(ubatch_idx=stage) == (stage, 0)
+    assert events == [("send", 0), ("send", 1), ("recv", 0), ("recv", 1)]
 
 
 def test_factory_accepts_standard_mega_constructor_replacement(monkeypatch):
-    from afd_plugin.config import AFDConfig
     from afd_plugin.connectors.base import AFDConnectorBase
     from afd_plugin.connectors.factory import AFDConnectorFactory
     from tests.unit.fakes.vllm_config import camp2p_config as vllm_config

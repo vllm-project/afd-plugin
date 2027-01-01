@@ -614,6 +614,22 @@ class AFDDeepseekV41ForCausalLM(
             extract_mega_expert_weights,
         )
 
+        if self.afd_role == _ATTENTION_ROLE:
+            from afd_plugin.connectors.npu.async_mega.mega_weights import (
+                convert_shared_weights,
+            )
+
+            bank = {}
+            for layer in self.model.layers:
+                shared = layer.mlp.shared_experts
+                if shared is None:
+                    raise ValueError(
+                        "AsyncMega requires one shared expert on Attention"
+                    )
+                bank[layer.layer_idx] = convert_shared_weights(shared)
+                # Recv owns the packed projection from here on.
+                layer.mlp.shared_experts = None
+            return bank
         return extract_mega_expert_weights(
             self.model.layers,
             rank,

@@ -231,6 +231,19 @@ def test_ffn_execution_scope_is_explicit(contract, field, value, match):
         contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
 
 
+def test_attention_transfers_each_shared_expert_to_recv(contract, monkeypatch):
+    from afd_plugin.connectors.npu.async_mega import mega_weights
+
+    config = config_for_role("attention", small=True)
+    model = contract.adapter.AFDDeepseekV41ForCausalLM(vllm_config=config)
+    layers = model.model.layers
+    expected = {layer.layer_idx: layer.mlp.shared_experts for layer in layers}
+    assert all(expert is not None for expert in expected.values())
+    monkeypatch.setattr(mega_weights, "convert_shared_weights", lambda expert: expert)
+    assert model.get_mega_expert_weights(0) == expected
+    assert all(layer.mlp.shared_experts is None for layer in layers)
+
+
 def test_ffn_exports_rank_local_weights_by_checkpoint_layer(contract, monkeypatch):
     from afd_plugin.model_executor.models.npu import deepseek_v4_mega
 
@@ -241,7 +254,7 @@ def test_ffn_exports_rank_local_weights_by_checkpoint_layer(contract, monkeypatc
     monkeypatch.setattr(
         deepseek_v4_mega,
         "convert_expert_weights",
-        lambda w1, w2, s1, s2, **kw: ([w1], [w2], [s1], [s2]),
+        lambda w1, w2, s1, s2, **kw: ((w1, s1.contiguous()), (w2, s2.contiguous())),
     )
     weights = model.get_mega_expert_weights(1)
     assert {layer: int(bank[0][0].flatten()[0]) for layer, bank in weights.items()} == {

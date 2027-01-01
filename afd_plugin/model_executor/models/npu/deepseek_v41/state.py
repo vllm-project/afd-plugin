@@ -46,9 +46,12 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
         reqs = batch.idx_mapping_np[:n]
         starts = np.zeros_like(self.keeps_rows, dtype=np.int32)
         if pcp is None:
-            # Derive the prompt-tail floor before splitting a request. Native
-            # full-skip plans retain a fallback row for independent AFD DPs.
+            # Decide on the parent so a split request keeps the same tail in
+            # both stages. No peer DP can veto a local skip and need its fallback.
             plan = super()._build_replay_plan(inputs)
+            if plan.skip_all_local:
+                starts[reqs] = batch.seq_lens_np[:n]
+                return starts
             trimmed = plan.kept_lens < batch.num_scheduled_tokens[:n]
             starts[reqs] = np.where(trimmed, batch.seq_lens_np[:n] - plan.kept_lens, 0)
             if plan.decoder_replay_floor is not None:
@@ -87,16 +90,18 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
                 (self.global_kept < batch.num_scheduled_tokens[: batch.num_reqs]).any()
             )
         )
+        num_tokens = (
+            min(int(self.global_kept.sum()), inputs.batch.num_tokens_after_padding)
+            if compact
+            else inputs.batch.num_tokens_after_padding
+        )
         return _DecoderReplayPlan(
             kept_lens=local_kept,
             replay_inputs=inputs,
-            num_tokens=min(
-                int(self.global_kept.sum()), inputs.batch.num_tokens_after_padding
-            )
-            if compact
-            else inputs.batch.num_tokens_after_padding,
+            num_tokens=num_tokens,
             requires_compaction=compact,
             uses_pcp_replay=pcp is not None and compact,
+            skip_all_local=compact and num_tokens == 0,
             decoder_replay_floor=local_starts if has_floor else None,
         )
 
@@ -169,16 +174,17 @@ class AFDDeepseekV41ReplayState(DecoderReplayState):
             return
         # ### PATCH START: independent AFD replay batch
         plan = self._build_replay_plan(inputs)
+        if plan.skip_all_local:
+            # The native skip path still writes full-batch KV. DBO stages
+            # also hand off to their peer at each skipped Mega layer.
+            self.num_actual_tokens = self.num_tokens = 0
+            self.layers.skip_decoder = True
+            return
         self.num_actual_tokens = (
             0 if inputs.batch.is_dummy else int(plan.kept_lens.sum())
         )
         self.num_tokens = plan.num_tokens
         if plan.requires_compaction:
-            if self.num_tokens == 0:
-                # The native skip path writes full-batch KV. The stage writer
-                # also hands off zero rows to every remaining Mega layer.
-                self.layers.skip_decoder = True
-                return
             if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
                 torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
             self._prepare_compact_replay(inputs, plan)

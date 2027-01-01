@@ -1,5 +1,9 @@
 # AFD configuration
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> uses the [V4.1 Flash 4A4F path](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md).
+
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths
@@ -97,6 +101,15 @@ CAMP2P transport quantization.
 See [supported configurations](support.md) before combining graph, DBO,
 parallelism, or quantization settings.
 
+## Synthetic routing on Ascend
+
+For CAM with an Attention-side gate, set `"enable_force_eplb": true` in
+Attention's `--additional-config` alongside `afd`. Ascend's
+`force_eplb_peak_to_mean` defaults to `1.0` for balanced FFN load. Larger
+values request skew under Ascend's linear placement constraints. This
+benchmark mode replaces expert IDs and retains the gate weights. Leave it
+disabled for accuracy and serving. Keep `--enable-eplb` off.
+
 ## Environment variables
 
 This section is the single reference for AFD-owned and AFD-required environment
@@ -121,7 +134,7 @@ defaults.
 | --- | --- | --- | --- |
 | `AFD_ASYNC_MOE_LAYOUT_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs shape-only parent token extent, CAM-local slice, padding, and TP gather state on Attention without device sync. |
 | `AFD_CAM_OP_IO_LOG` | `0` | NPU | Boolean (`1`/`true`/`yes`/`on`). Logs tensor shape, dtype, and device around Async CAM operator calls without reading device values; disable for performance runs. |
-| `AFD_FORCE_BALANCED_TOPK_IDS` | `0` | Both | Boolean (`1`/`true`/`yes`/`on`). Diagnostic balanced top-k routing override; disable for accuracy and performance runs. |
+| `AFD_FORCE_BALANCED_TOPK_IDS` | `0` | Legacy | The CAM Attention gate ignores this variable. Use [Ascend synthetic routing](#synthetic-routing-on-ascend). |
 | `VLLM_MOE_ROUTING_SIMULATION_STRATEGY` | unset | CUDA | Set to `afd_balanced` to select AFD's deterministic balanced routing simulator registered via vLLM's `RoutingSimulator` interface. |
 | `AFD_BENCHMARK_FORCE_LB_TOPN_PER_RANK` | `0` | CUDA | Optional non-negative integer limiting each rank's active expert pool when `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=afd_balanced` (`0` uses all local experts). |
 
@@ -161,3 +174,38 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |
+
+## Ascend 950 MegaMoE operator settings
+
+The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+uses the following environment variables. Apply identical runtime settings
+on all eight ranks before creating the buffer.
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `AFD_MAX_MBT` | `32768` | Build-time token budget across both A slots. Accepts 1 to 131072. Each slot rounds half the budget up to a power of two, with a minimum of 4096 rows. Rebuild after changing the budget. |
+| `AFD_DG_MERGE_LIMIT` | `4` | CP1 can claim 1 to 8 ready slots for the same layer. Set 1 to disable merging. CP2 and CP4 use fixed groups. |
+| `AFD_DG_SOURCE_ORDER` | `interleaved` | Read routed rows in interleaved or `contiguous` order. |
+| `AFD_DG_DISPATCH_TRANSPORT` | `urma` | Read attention inputs with URMA READ or `mte`. |
+| `AFD_DG_COMBINE_TRANSPORT` | `urma` | Return directly to the originating A rank using URMA WRITE or `mte`. |
+| `AFD_DG_ROOTINFO` | `/etc/hccl_rootinfo.json` | Node inventory for explicit URMA plane selection. All ranks must see the same endpoint sets. |
+| `AFD_DG_DISPATCH_MESH_AIVS`, `AFD_DG_DISPATCH_P1_AIVS` | `10`, `6` for URMA | Assign Dispatch AIV1 cores to Mesh and switched P1. The remaining 16 use switched P2. |
+| `AFD_DG_COMBINE_MESH_AIVS`, `AFD_DG_COMBINE_P1_AIVS` | `10`, `6` for URMA | Assign the same 32 cores independently for Combine. |
+| `AFD_DG_SEND_BUCKET` | `1` | Bucket routes by expert for each A slot with at least 5120 input rows. The compiled slot must fit 20-bit route indices and 256 KiB of metadata per AIV. Reduce `AFD_MAX_MBT` at build time or set this flag to `0` for larger layouts. |
+| `AFD_DG_EARLY_REDUCE` | `1` | Reduce completed expert contributions on A while the shared expert runs. |
+| `AFD_DG_FFN_PROFILE` | `0` | In standalone tests, set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
+
+For each URMA direction, setting either AIV count replaces both defaults.
+An omitted count becomes zero. The sum must be at most 32. For three-way
+routing each card needs disjoint two-port P1 and six-port P2 EIDs in the
+layer-1 inventory. Before registering memory, every rank checks its local HCCL graph for
+the required UB_MEM and CTP links. All ranks must accept the configuration
+and link selection. They also verify the resulting mappings before exchanging
+URMA ports. P2, each Mesh pairing round and P1 exchange a zero port on
+local registration failure. All ranks confirm channel setup before entering
+the next round. Offline compilation only needs the settings.
+
+MTE Dispatch uses the original single mapping by default. Setting
+`AFD_DG_DISPATCH_MESH_AIVS` to 0 through 32 requests paired UB_MEM mappings
+for direct and switched links. Use a fresh communicator to switch mapping policies.
+MTE Combine uses the original mapping. Leave P1 counts unset for MTE.

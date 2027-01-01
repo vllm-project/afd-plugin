@@ -98,7 +98,16 @@ def extract_mega_expert_weights(
             hidden=hidden,
             intermediate=intermediate,
         )
-        owner.w13_weight.data = weights[0][0].transpose(1, 2)
-        owner.w2_weight.data = weights[1][0].transpose(1, 2)
+        # The connector is the sole consumer. Release each native layer as
+        # soon as it is packed; keeping both complete banks exceeds F memory.
+        for name, (weight, scale) in zip(("w13", "w2"), weights, strict=True):
+            native = getattr(owner, f"{name}_weight")
+            native_scale = getattr(owner, f"{name}_weight_scale")
+            native.data = (
+                weight.view(native.dtype)
+                .view_as(native.transpose(1, 2))
+                .transpose(1, 2)
+            )
+            native_scale.data = scale.view(native_scale.dtype).view_as(native_scale)
         result[layer.layer_idx] = weights
     return result

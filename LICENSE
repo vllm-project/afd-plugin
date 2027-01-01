@@ -210,6 +210,29 @@ below. The original sources include the following copyright notice.
 
 Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 
+AsyncMega operators and direct tests
+===================================
+
+The MIT permission notice below also applies to the Huawei additions
+and adaptations in the Ascend 950 AsyncMega operators and bindings.
+The original AFD contributor notice for the following MIT tests is
+retained here with their Huawei notice:
+
+    tests/npu/mega_common.py
+    tests/npu/mega_reference.py
+    tests/npu/mega_precision.py
+    tests/npu/mega_performance.py
+    tests/unit/package/test_mega_build_files.py
+
+Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+Copyright contributors to the AFD plugin project
+
+The original DeepSeek copyright and MIT permission notices for both
+unchanged and adapted sources are distributed separately in:
+
+    csrc/npu/ascend_kernels/mega_utils/LICENSE
+    csrc/npu/ascend_kernels/third_party/deep_jit/LICENSE
+
 The MIT License
 
 Copyright (c) 2025 Huawei Technologies Co., Ltd. All rights reserved.

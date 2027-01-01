@@ -87,7 +87,7 @@ The [950DT results](support.md#ascend-950dt-results) cover a single four-card ho
 | CANN / driver | `9.3.0.P036` / `25.6.rc3` |
 | PyTorch / torch-npu | `2.13.0+cpu` / `2.13.0.post1+dev20261216` |
 | Triton Ascend | `3.6.0+dev20261215` |
-| AFD operators | Bundled A2E/E2A and three async Mega operators for Ascend 950 |
+| AFD operators | Bundled A2E/E2A for Ascend 950 |
 
 ### Environment
 
@@ -117,6 +117,9 @@ python -m pip install -v --no-build-isolation --no-deps -e .
 python -m pip check
 ```
 
+The A5 build also packages the [DeepGEMM host extension and JIT headers](../csrc/npu/README.md#ascend-950-asynchronous-megamoe).
+Set `AFD_MAX_MBT` at build time for the desired capacity.
+
 The image toolchain's `ascend950dt_9582` setting targets the `ascend950`
 family. The device reported `Ascend950DT_9574`. Build both roles from the
 same AFD revision and rebuild the extension and vendor package whenever
@@ -142,17 +145,15 @@ import torch_npu
 import vllm_ascend
 
 from afd_plugin.compat.npu import ensure_afd_ascend_ops_loaded
-from afd_plugin.compat.npu.ops import ensure_mega_ops_available
 
 assert torch.npu.is_available(), "torch-npu cannot see an Ascend device"
 ensure_afd_ascend_ops_loaded()
-ensure_mega_ops_available()
 assert Path(os.environ["AFD_CUST_OPAPI_LIB_PATH"]).name == "libafd_cust_opapi.so"
 print("AFD_OPS_OK", torch.npu.device_count(), torch.npu.get_device_name(0))
 PY
 ```
 
-This verifies both 950 operator families. Continue with the
+This verifies the 950 A2E/E2A extension. Continue with the
 [four-card E2E commands](../tests/e2e/README.md#four-card-ascend-950dt)
 or choose a [deployment recipe](../recipe/README.md). The
 [NPU test guide](../tests/npu/README.md) covers separate operator checks.

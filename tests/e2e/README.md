@@ -6,7 +6,9 @@ MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
 builders. CI selects 15 node IDs across ready/merge (7) and weekly (8) gates,
 while the DSV4.1 watch is a manual/periodic gate.
 
-A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+The five [DSV4.1 AsyncMega cases](#deepseek-v41-asyncmega-local-a5-8-npus)
+use the current connector. The eight DSV4-Flash Mega cases require the
+legacy CANN runtime at `b5454a3a`. The legacy suite has an entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
 TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.
@@ -413,6 +415,54 @@ python -m pytest -q -s \
 Defaults: API ports `19380`/`19381`, AFD port `6456`, startup timeout `1800s`
 (override via `AFD_NPU_DSV4_SYNC_E2E_API_PORT`, `AFD_NPU_DSV4_SYNC_E2E_AFD_PORT`,
 `AFD_NPU_E2E_STARTUP_TIMEOUT`, `AFD_NPU_E2E_VLLM_BIN`).
+
+## DeepSeek-V4.1 AsyncMega (local A5, 8 NPUs)
+
+Use the [4A4F build and checkpoint](../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
+and the E2E dependencies above. Reserve one eight-device node. Each pytest
+ID launches two real `vllm serve` processes, runs one task and requires
+graceful shutdown. Worker, service and runner shutdown budgets are 120, 150
+and 180 seconds to allow shared Engram cleanup. Select IDs individually
+or run the file sequentially.
+These opt-in cases do not change the four-device CI gate.
+
+```bash
+export AFD_E2E_BACKEND=npu AFD_E2E_DEVICES=0,1,2,3,4,5,6,7
+export AFD_NPU_E2E_MODEL=/path/to/DeepSeek-V4.1-Flash
+entry=tests/e2e/models/deepseek_v41_flash/test_mega_npu.py
+python -m pytest -q -s "$entry"
+# One case
+python -m pytest -q -s "${entry}::test_deepseek_v41_flash_mega[mega-4a4f-dbo-chunked]"
+```
+
+Attention uses DP4CP1, FlashMLA, Engram, bounded replay and two eager DBO
+stages. FFN uses static EP4 with natural routing. The token budget is
+16,384. Prefix caching is off. The cases use normal service startup.
+
+| ID suffix after `mega-4a4f-dbo-` | Acceptance |
+| --- | --- |
+| `gsm8k` | Shared lm-eval GSM8K, 300 samples, 16 concurrent, exact match at least 0.85. |
+| `variable` | 384 prompts per DP with lengths drawn from 32–160 tokens. Require a live mixed-length batch of more than 64 requests with both stages active. |
+| `variable-merge` | Replay the same prompts with merge limit 4. Require at least one same-layer merge and one matching receipt from each FFN owner for every live ticket. |
+| `empty-decoder` | One 4,096-token request. Both stages run Encoder, only the second sends the final 128 rows to Decoder. |
+| `chunked` | One 131,072-token prompt. Both stages skip Decoder in the first seven chunks. The final chunk restores the 128-row tail. |
+
+The four prefill cases check the returned prompt IDs, completion count,
+finish reason, token accounting and observed dispatches. Each uses a fresh
+output directory. Inspect `run.json`, `<phase>/lengths.json` and
+`<phase>/steps/dp*.jsonl` for the scheduled lengths and per-stage
+`[layer, rows]` dispatches. GSM8K uses the shared evaluator without the
+prefill observer.
+
+Only `variable-merge` collects FFN receipts. The workers read them after
+drain. Before accepting the case, the runner matches lane and generation to
+the live Attention steps and verifies layer, row count and membership. Both
+CLI and pytest report `merge_observed` in the phase result in `run.json`. Inspect
+`variable-merge/steps/merge.json` for each owner's slot and distinct-DP
+width histograms and the number of claims using both slots of a DP.
+The other four cases set the merge limit to one. Use the
+[standalone checks](../../docs/npu/MEGA_QUALIFICATION.md#precision-and-merge-membership)
+for deterministic claim widths and CPU reference comparisons.
 
 ## DeepSeek-V4.1 sync CAMP2P watch (local A5, 8 NPUs)
 

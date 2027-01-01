@@ -41,6 +41,7 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_dspark_graph_checker.py"
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/deepseek_v41_flash/test_mega_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
@@ -100,6 +101,20 @@ generation, with Engram only on Attention. It is a liveness/plumbing and
 lifecycle gate, not an accuracy or graph-replay qualification, and CI does not
 select it.
 
+The five opt-in [DSV4.1 AsyncMega cases](../../../tests/e2e/README.md#deepseek-v41-asyncmega-local-a5-8-npus)
+use the shared eight-device service lifecycle and require graceful shutdown.
+The synchronous watch cannot observe AsyncMega dispatches. GSM8K uses the
+shared evaluator. Four model-local prefill cases use a test-only Attention
+worker extension to record the live parent schedule and each stage's
+layer and row count. An HTTP completion alone cannot establish a batch of
+more than 64 requests, an empty decoder stage or a skipped far chunk.
+The tests exclude startup and dummy steps and reject missing evidence.
+The merge case also collects FFN receipts through the worker extension.
+After shutdown, the runner invokes the task's optional `validate_after_shutdown`
+hook before accepting the case. The merge task matches live tickets by lane and
+generation on each owner and records whether a same-layer merge occurred.
+Online scheduling determines the widths. The tests measure functional behavior only.
+
 `deployment.py` owns topology/resource binding, commands, connector launch
 order, readiness, pre/post-evaluation liveness and cleanup. `runner.run_case`
 executes declared phases through the serializable Task interface and writes
@@ -134,9 +149,11 @@ sweeps FFN processes by run environment.
 `Deployment.dbo_for_role()` resolves this rule for commands, probe validation
 and role logging. A DBO check requires it on every named role, so Attention-only
 native DBO does not imply FFN DBO.
-NPU Async CAM and the A5 Mega pytest cases declare 60-second worker,
+NPU Async CAM and the legacy A5 V4-Flash Mega cases declare 60-second worker,
 90-second service and 120-second runner
-shutdown budgets. The worker budget is an environment default, independent of
+shutdown budgets. The five V4.1 AsyncMega cases allow 120/150/180 seconds
+respectively for shared Engram cleanup. Forced termination still fails.
+The worker budget is an environment default, independent of
 the service CLI timeout. Existing worker environment overrides are retained and
 recorded in the effective configuration. Other profiles keep their declared
 shutdown budgets and do not gain this worker default.

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from torch import Tensor
 
-    LayerWeights = tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]]
+    LayerWeights = tuple[tuple[Tensor, Tensor], tuple[Tensor, Tensor]]
 
 
 @dataclass(frozen=True)

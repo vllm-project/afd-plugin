@@ -30,6 +30,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState  # noqa:
 
 from afd_plugin.compat.patches.npu import mrv2_ubatching as patches  # noqa: E402
 from afd_plugin.v1.worker.npu import attention_model_runner_v2 as npu_v2  # noqa: E402
+from afd_plugin.v1.worker.npu import attention_worker as npu_worker  # noqa: E402
 from afd_plugin.v1.worker.npu import ubatch_runner as npu_ubatch  # noqa: E402
 
 Runner = npu_v2.AFDNPUAttentionModelRunnerV2
@@ -82,6 +83,76 @@ def test_kv_control_context_does_not_publish_afd_metadata():
     context.additional_kwargs, context.ubatch_slices = {}, None
     runner.install_afd_metadata_on_forward_context(context)
     assert context.additional_kwargs == {}
+
+
+@pytest.fixture
+def mega_attention_worker():
+    gib = 1 << 30
+    worker = object.__new__(npu_worker.AFDNPUAttentionWorker)
+    runner = worker.model_runner = _runner()
+    worker.parallel_config = SimpleNamespace(use_ubatching=True)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+    )
+    runner.afd_config = SimpleNamespace(
+        connector="CAMAsyncMegaAFDConnector", role="attention"
+    )
+    runner.model = SimpleNamespace(
+        use_flashmla=True,
+        model=SimpleNamespace(
+            shared_attention_state=SimpleNamespace(
+                index=torch.empty(gib // 4, dtype=torch.uint8, device="meta")
+            ),
+            config=SimpleNamespace(hidden_size=5120),
+            hc_mult=4,
+        ),
+    )
+    worker.requested_memory = 84 * gib
+    runner.dbo_cold_peak = 35 * gib
+    runner.dbo_slot_rows = 32768
+    return worker
+
+
+@pytest.mark.parametrize(
+    "native,explicit,cap", [(50, None, 42.5), (30, None, 30), (50, 50, 50)]
+)
+def test_dbo_caps_only_automatic_kv(
+    monkeypatch, mega_attention_worker, native, explicit, cap
+):
+    gib = 1 << 30
+    worker = mega_attention_worker
+    worker.cache_config = SimpleNamespace(
+        kv_cache_memory_bytes=explicit and explicit * gib, num_gpu_blocks_override=None
+    )
+    monkeypatch.setattr(
+        npu_worker.NPUWorker, "determine_available_memory", lambda _: native * gib
+    )
+    assert worker.determine_available_memory() == int(cap * gib)
+
+
+@pytest.mark.parametrize(
+    "connector,expected",
+    [
+        ("CAMAsyncMegaAFDConnector", ["drain", "native"]),
+        ("CAMAsyncAFDConnector", ["native"]),
+    ],
+)
+def test_mega_drain_precedes_native_engram_cleanup(
+    monkeypatch, mega_attention_worker, connector, expected
+):
+    worker = mega_attention_worker
+    runner = worker.model_runner
+    calls = []
+    runner.afd_config.connector = connector
+    runner.connector.is_initialized = True
+    runner.connector.close = lambda: calls.append("drain")
+    monkeypatch.setattr(
+        npu_worker.NPUWorker, "shutdown", lambda _: calls.append("native")
+    )
+    worker.shutdown()
+    assert calls == expected
 
 
 @pytest.mark.parametrize("failure", [None, "profiler", "abort", "native"])

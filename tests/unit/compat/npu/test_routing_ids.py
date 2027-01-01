@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("torch")
@@ -54,6 +57,46 @@ def test_explicit_force_balances_outside_profile(
     forced = _ids(5)
     _op(forced, NUM_EXPERTS, True)
     assert forced.flatten().tolist() == _balanced()
+
+
+def test_attention_force_eplb_uses_remote_experts_and_preserves_live_ids(
+    registered_routing_ids_op, monkeypatch
+):
+    from vllm.forward_context import get_forward_context
+
+    balance_op, op = registered_routing_ids_op
+    monkeypatch.setattr(balance_op, "_afd_in_profile_run", lambda: False)
+    connector = SimpleNamespace(ffn_size=2, role_rank=1)
+    extra = get_forward_context().additional_kwargs
+    extra["afd_metadata"] = SimpleNamespace(connector=connector)
+    config = SimpleNamespace(enable_force_eplb=True, force_eplb_peak_to_mean=1.0)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ascend_config",
+        SimpleNamespace(get_ascend_config=lambda: config),
+    )
+
+    def routes(*, ep_size, ep_rank, num_logical_experts, top_k, **kwargs):
+        # One complete expert cycle, with independent source offsets.
+        ids = torch.arange(num_logical_experts)
+        cycle = ids.view(ep_size, -1).T.flatten().roll(-ep_rank)
+        return cycle.view(-1, top_k)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.fused_moe.force_eplb",
+        SimpleNamespace(_build_round_robin_topk=routes),
+    )
+    ids = _ids(3)
+    op(ids, NUM_EXPERTS, False)
+    assert ids.tolist() == [[4, 1], [5, 2], [6, 3], [7, 0]]
+    connector.role_rank = 0
+    op(ids, NUM_EXPERTS, False)
+    assert ids.tolist() == [[0, 4], [1, 5], [2, 6], [3, 7]]
+    config.enable_force_eplb = False
+    live = _ids(3)
+    op(live, NUM_EXPERTS, False)
+    assert torch.equal(live, _ids(3))
 
 
 def test_opcheck_contract(registered_routing_ids_op, monkeypatch):

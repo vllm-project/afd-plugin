@@ -94,7 +94,7 @@ contract. File-level entries deliberately resolve mixed directories.
 | [Compatibility and patches](compatibility_and_patches.md) | `afd_plugin/compat/__init__.py`, `afd_plugin/compat/vllm.py`, `afd_plugin/compat/vllm_backport.py`, `afd_plugin/compat/npu/__init__.py`, `afd_plugin/compat/npu/feature_validation.py`, `afd_plugin/compat/npu/routing_ids.py`, `afd_plugin/compat/npu/runtime.py`, `afd_plugin/compat/npu/runtime_config.py`, `afd_plugin/compat/patches/**/*.py` |
 
 The routing inventory covers runtime and package code under `afd_plugin/**`,
-native sources under `csrc/**`, and packaging files that affect shipped
+native sources under `csrc/**` (including the A5 DeepGEMM target), and packaging files that affect shipped
 artifacts. Tests, development tools, recipes, generated files, user guides,
 and design documents are outside the production ownership inventory.
 The repository-level test contract is owned separately by

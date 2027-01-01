@@ -1,86 +1,84 @@
-# Mega source attribution
+# AsyncMega source attribution
 
-The three A5 operators are `afd_async_atten_send`, `afd_async_atten_recv`
-and `afd_async_mega_ffn`. They combine CANN-derived computation code with
-split-development protocol code and AFD integration. Their notices follow
-these source boundaries.
+These notes cover the Ascend 950 Send, FFN and Recv operators, their
+bindings and their direct tests. The original MIT notices remain with
+the two imported components and are included in the wheel and source
+distribution through [license-files](../../../pyproject.toml).
 
-## License and header boundaries
-
-| Source category | Files | Notice |
+| Source | Reference revision | Original notice |
 | --- | --- | --- |
-| CANN-derived host, tiling, computation and communication code | The three operator directories, except `op_api/` and `*_split_protocol.h`; `pybind/afd_async_mega/{aclnn_common.h,hccl_common.h,comm_context.cpp,atten_send.cpp,atten_recv.cpp,mega_ffn.cpp}` | Keep the original CANN notice verbatim. A separate UMDK-style MIT block covers the split/AFD adaptations and English-comment changes. Its `Note` explicitly identifies that scope. |
-| Split protocol and host/device compatibility helpers | The five `mega_utils/*.h` files and the three `*_split_protocol.h` files | MIT for this newly written split-development code; remove the CANN labels previously assigned to these helpers. |
-| Native API and module adapters | The six `op_api/aclnn_afd_async_*` declarations/forwarders and `pybind/afd_async_mega/module.cpp` | MIT for the split-operator ABI forwarding and module registration. These files contain the new adapters rather than imported computation implementations. |
-| Direct operator tests | `tests/unit/connectors/npu/test_mega_sequence_ring.py`, `tests/unit/package/test_mega_build_files.py` | MIT headers with Huawei copyright, description, creation date, note and history; retain the repository's test contributor attribution. |
-| AFD Python framework and build integration | Connector/model/runner code, remaining framework tests and build configuration | Existing Apache-2.0 notices remain in place. The CANN-derived schema/Meta adapter block in `compat/npu/ops.py` retains its scoped CANN notice. |
+| DeepGEMM-Ascend | [fd5d22d](https://github.com/deepseek-ai/DeepGEMM-Ascend/tree/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7) | [mega_utils/LICENSE](mega_utils/LICENSE) |
+| DeepJIT | [18fe520b](https://github.com/deepseek-ai/DeepJIT/tree/18fe520b0473fc45d32d2f0e86923da707de19ab), the submodule at that revision | [third_party/deep_jit/LICENSE](third_party/deep_jit/LICENSE) |
 
-An appended MIT block covers the adaptations identified in that block; it
-leaves the imported CANN code under its original notice. The CANN OSL v2
-text remains in [`LICENSE-CANN`](LICENSE-CANN). The MIT permission text and
-Huawei notices are included in the repository [`LICENSE`](../../../LICENSE).
-Both license texts are distributed by the existing `license-files` entries.
-Original CANN headers refer to a root `LICENSE`; `LICENSE-CANN` is the
-location of that retained text in this repository.
+Both original notices include `Copyright (c) 2026 DeepSeek`. They cover
+the upstream portions of adapted files as well as unchanged imports.
+The Huawei MIT headers identify local additions and adaptations. The
+[repository LICENSE](../../../LICENSE) includes the corresponding permission
+notice. `Create` records the first AFD import or creation of the file.
+`History` records the attribution update.
 
-The standard adaptation block contains `SPDX-License-Identifier: MIT`,
-Huawei copyright, `Description`, `Create`, `Note` and `History`. For imported
-files, `Create` records the first AFD import found in Git history; it does
-not replace the original source's creation date. Each adaptation block has one
-`History` entry dated 2026-11-30 for this upstream integration, including the
-notice and English-comment cleanup. File-level `\brief` text is
-merged into `Description`; detailed implementation and function documentation
-remain beside the corresponding code.
+## Unchanged imports
 
-`mega_utils` contains the five shared layer-selection, sequence-limit,
-sequence-ring, MTE-window and host-compatibility headers. MC2 common, OpBase,
-Blaze and Tensor API headers are consumed from the installed CANN SDK rather
-than vendored here.
+These headers retain their upstream contents byte for byte.
 
-## Reference revisions
+- Under `mega_utils/include/deep_gemm/` the nine headers are `ascend.hpp`,
+  `ascend/{copy,sync,tile_ptr}.hpp`, `common.hpp`, `layout/{mega_moe,sym_buffer}.hpp`,
+  `scheduler/mega_moe.hpp` and `simd/mega_moe.hpp`. The original root was
+  `deep_gemm/include/deep_gemm/`.
+- Under `third_party/deep_jit/include/deep_jit/` the fourteen headers are
+  `backend/ascend/{backend,device,driver}.hpp`, `cache/memory.hpp`,
+  `python_api.hpp`, `runtime/config.hpp` and
+  `utils/{command,env,filesystem,gil,json,lazy,parser,str}.hpp`.
 
-- Header format and source-boundary reference:
-  [UMDK `cam_feature`](https://gitcode.com/openeuler/umdk/tree/cam_feature),
-  revision `fee97356e28f9945b44ceb3372bac89f9332a515`.
-  `src/cam/comm_operator/ascend_kernels/fused_deep_moe_arch35/op_kernel/fused_deep_moe.cpp`
-  and `src/cam/comm_operator/pybind/fused_deep_moe.cpp` use MIT headers.
-  The same branch retains a CANN notice in
-  `fused_deep_moe_arch35/op_kernel/fused_deep_moe/gemm/block/block_mmad_mx_tla_with_callback.h`.
-  `test/cam/afd_async_precision.py` provides the operator-test MIT example.
-- Split-development source:
-  [ops-transformer](https://gitcode.com/lqy16/ops-transformer), revision
-  `b7dd23b2999cc5ea052ab92a033ba640395b6ee4`, under
-  `mc2/megamoe_dispatch_send`, `mc2/megamoe_combine_recv` and
-  `mc2/megamoe_fused_moe`. Commit `97c9a376d43c12fc41d461296b0c53c0fd70ce69`
-  introduced the role split and its `*_split_protocol.h` files. Earlier
-  CANN-derived MegaMoE implementations retain their original attribution.
-- Earlier migration reference:
-  [UMDK](https://gitcode.com/lqy16/umdk), revision
-  `ab039f0a384854a4d5f504b9c3425bc232186735`.
-  The layout/runtime wrappers were migrated through
-  `src/cam/comm_operator/pybind/umdk_cam_megamoe/`.
+## Adapted sources
 
-## Python interface and connector protocol
+The three directories `afd_async_atten_send_arch35`,
+`afd_async_mega_ffn_arch35` and `afd_async_atten_recv_arch35` share the
+following DeepGEMM-Ascend lineage. Commit
+[433e3126](https://github.com/lqy16/afd-plugin/commit/433e3126)
+records the renamed copies before the split.
 
-The layout and runtime wrappers were added during split development in
-ops-transformer commit `97c9a376d43c12fc41d461296b0c53c0fd70ce69` as
-`megamoe_split_layout.py` and `megamoe_split.py`. They were subsequently
-migrated through UMDK into AFD as `mega_layout.py` and `mega_runtime.py`.
-These newly written framework wrappers retain the AFD project's Apache-2.0
-headers. The sequence-ring test was migrated from
-`umdk/test/cam/megamoe/test_sequence_ring.py` and now shares the MIT notice
-of the split protocol helper it exercises.
+| AsyncMega path within each operator | Original DeepGEMM-Ascend source |
+| --- | --- |
+| `op_api/*.hpp` | `csrc/apis/mega_moe.hpp` |
+| `op_host/*.hpp` | `csrc/jit_kernels/mega_moe.hpp` |
+| `op_kernel/arch35/*.hpp` | `deep_gemm/include/deep_gemm/mega_moe.hpp` |
+| `op_kernel/arch35/comm/async_attn_send.hpp`, `async_mega_ffn.hpp` and `async_attn_recv.hpp` | `deep_gemm/include/deep_gemm/comm/mega_moe.hpp` |
 
-`afd_plugin/compat/npu/ops.py` loads `afd_plugin._C_afd_async_mega` and
-registers the three `afd_ascend` schemas, Meta implementations and native
-bindings. Window lifecycle, configuration, sequence validation and dispatch
-tickets belong to `connectors/npu/async_mega/mega_runtime.py`.
-`mega_layout.py` owns the Python window geometry. The connector submits
-fused FFN calls through one shared lane; the device operator reads PUBLISHED
-and selects a ready DP/layer. The earlier host PUBLISHED readback and its
-dedicated DMA stream have been removed.
+Additional DeepGEMM-Ascend adaptations include the following files.
 
-AFD adaptations include private OPP loading, the `afd_ascend` namespace,
-argument validation and draining HCCL warmup before channel creation.
-The migrated schema/Meta adapter block in `compat/npu/ops.py` retains its
-CANN notice. No duplicate connector-local CANN license is kept.
+- `mega_utils/csrc/` retains the upstream paths for `apis/runtime.hpp`,
+  `backends/{hccl,urma}.hpp` and `jit/jit.hpp`. The split buffer helpers
+  in `apis/buffer.hpp` come from `csrc/apis/mega_moe.hpp`.
+- `mega_utils/include/deep_gemm/comm/progress.hpp` extracts wait and
+  progress helpers from `comm/mega_moe.hpp`. The adjacent `urma.hpp`
+  adds completion error handling to the upstream URMA code.
+- `csrc/npu/pybind/afd_async_mega/module.cpp` adapts `csrc/python_api.cpp`.
+  In the [Python bindings](../../../afd_plugin/connectors/npu/async_mega/ops),
+  `__init__.py` adapts package initialization. The three operator wrappers
+  and `mega/weights.py` derive from `deep_gemm/mega/inference.py`.
+
+The Send helper `op_kernel/arch35/comm/async_attn_send_bucket.hpp` adapts
+[puxiaokun3721's dual_mte_bucket.patch](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/docs/megaffn-optimizations/mte/dual_mte_bucket.patch)
+under the [source repository's Apache-2.0 license](https://github.com/lqy16/afd-urma-a5-handoff/blob/55dc4a62844cb06087df28e79f449710cbcbe5ae/LICENSE).
+The Huawei MIT notice covers the local CP-aware inbox selection and
+integration with the independent Dispatch and Combine transports.
+
+Seven DeepJIT headers retain their original relative paths.
+`backend/ascend/{kernel,options}.hpp`, `cache/disk.hpp`, `runtime/runtime.hpp`
+and `utils/{exception,hash,uuid}.hpp` contain marked changes for offline
+compilation, bundled fmt or optional libdwfl support.
+
+## Local code and tests
+
+- Local native code includes `mega_utils/csrc/apis/{async_common,async_mega}.hpp`
+  and `mega_utils/include/deep_gemm/layout/{async_mega.hpp,async_capacity.hpp.in}`.
+  The slot manager `mega/async_mega.py`, settings in `mega/options.py` and exports in
+  `mega/__init__.py` are local to AsyncMega.
+- The Huawei MIT headers on the four direct runners and reference helpers
+  in `tests/npu/mega_{common,reference,precision,performance}.py` and the
+  build test `tests/unit/package/test_mega_build_files.py` use the same
+  format as the operator bindings. Their original AFD contributor attribution
+  is retained in the repository LICENSE.
+- The AFD framework, packaging and CMake integration, report and harness
+  infrastructure, and repository checks keep their Apache-2.0 notices.

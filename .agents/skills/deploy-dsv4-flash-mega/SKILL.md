@@ -5,6 +5,8 @@ description: 在单机 Ascend A5 上用 CAMAsyncMegaAFDConnector 拉起原生 MX
 
 # DSV4 Flash Async Mega 部署
 
+以下部署依赖 `b5454a3a` 的 CANN 实现。当前分支仅支持 [DeepGEMM 单算子验证](../../../docs/npu/MEGA_QUALIFICATION.md)，尚未接入模型。
+
 直接使用仓内 [Mega recipe](../../../recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md)，
 启动参数以 recipe 为唯一维护位置，不在 skill 下复制一套脚本。
 当前环境基线见 [安装说明](../../../docs/installation.md#ascend-npu-installation)，

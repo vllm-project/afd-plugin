@@ -7,18 +7,14 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-from vllm.v1.worker.ubatching import (
-    dbo_enabled,
-    dbo_maybe_run_recv_hook,
-    dbo_register_recv_hook,
-)
 
 from afd_plugin.connectors.base import AFDConnectorBase, ConnectorExtraInfo
 from afd_plugin.distributed.afd_process_group import (
@@ -27,6 +23,7 @@ from afd_plugin.distributed.afd_process_group import (
 )
 from afd_plugin.validation import is_v41_mega_attention
 
+from .mega_runtime import atten_send
 from .mega_startup import agree_layer_selection
 from .mega_weights import pack_layer_weights
 
@@ -39,7 +36,8 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.metadata import AFDTransferContext
 
     from .mega_layers import LayerWeights, MegaModelSpec
-    from .mega_runtime import DispatchTicket, SplitBuffer
+    from .ops import AsyncMegaBuffer, Ticket
+    from .ops.mega.async_mega import Inputs
 
 STARTUP_TIMEOUT = timedelta(minutes=30)
 POLL_SECONDS = 0.001
@@ -67,11 +65,10 @@ class MegaExtraInfo(ConnectorExtraInfo):
 
 @dataclass
 class MegaLane:
-    """The single fused-FFN lane shared by every ubatch."""
+    """One ordered FFN submission stream for both independent Attention slots."""
 
     group: dist.ProcessGroup
-    buffer: SplitBuffer
-    sequence: int = 0
+    buffer: AsyncMegaBuffer
     stream: Stream | None = None
     completions: deque[Event] = field(default_factory=deque)
     drain_failed: bool = False
@@ -88,22 +85,12 @@ def validate_mega_config(
     ):
         raise ValueError("Mega requires A5 with BF16 input")
     attn, ffn = afd.num_attention_ranks, afd.num_ffn_ranks
-    world = attn + ffn
-    experts = model.num_experts
-    # UMDK SplitLayout / arch35 tiling bound the union group and count table.
-    if not (
-        attn > 0
-        and ffn > 0
-        and world <= 768
-        and ffn <= experts <= 2048
-        and experts % ffn == 0
-        and experts // ffn <= 1024
-        and world * (experts // ffn) <= 16384
-    ):
-        raise ValueError(f"Invalid Mega split geometry: A={attn}, F={ffn}, E={experts}")
+    if (attn, ffn) != (4, 4) or model.num_experts != 384:
+        raise ValueError("AsyncMega requires DeepSeek-V4.1 Flash on one 4A4F node")
     p = config.parallel_config
     if (
-        p.data_parallel_size * p.tensor_parallel_size * p.prefill_context_parallel_size
+        p.tensor_parallel_size != 1
+        or p.data_parallel_size * p.prefill_context_parallel_size
         != (attn if afd.role == "attention" else ffn)
         or (
             p.pipeline_parallel_size,
@@ -122,14 +109,10 @@ def validate_mega_config(
         or p.enable_eplb
         or p.enable_elastic_ep
         or p.eplb_config.num_redundant_experts
-        or (
-            afd.role == "attention"
-            and config.scheduler_config.max_num_batched_tokens % p.tensor_parallel_size
-        )
     ):
         raise ValueError(
             "Mega requires role DP * TP * PCP equal to its rank count, PP/DCP=1, "
-            "TP-aligned Attention token capacity and static FFN EP without SP"
+            "TP1 and static FFN EP without SP"
         )
     if (p.enable_dbo or p.use_ubatching) and (
         afd.role != "attention" or p.num_ubatches != 2
@@ -183,20 +166,14 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             role_rank if afd_config.role == "attention" else self.attn_size + role_rank
         )
         self.lane: MegaLane | None = None
-        # One window serves every ubatch. Attention keeps one in-flight ticket
-        # and one cached result per ubatch, and serializes the sends through the
-        # native DBO receive hook so the shared window never holds two inputs.
         self.num_ubatches = 1
-        self.ubatch_tickets: list[DispatchTicket | None] = []
-        self.ubatch_outputs: list[torch.Tensor | None] = []
+        self.ubatch_tickets: list[Ticket | None] = []
         self._recv_locks: list[threading.Lock] = []
-        self._send_lock = threading.Lock()
         self.layer_ids: list[int] = []
-        self.layered_weights: LayerWeights | None = None
+        self.layered_weights: list[LayerWeights] = []
         self.layer_slots: dict[int, int] = {}
-        # The FFN loop and shutdown run on different threads. A step must finish
-        # before close destroys the windows it submits into, and no step may
-        # submit once close started.
+        # Each rank submits either Attention sends or FFN claims. Serialize
+        # those submissions with close while keeping Recv independent.
         self._step_lock = threading.Lock()
         self._closed = False
         self._shutdown_store: dist.Store | None = None
@@ -214,39 +191,13 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         if self.is_initialized:
             return
         self._closed = False
-        from . import mega_runtime as ops
-
-        self.ops = ops
+        stores: list[dist.Store] = []
+        attention = self.afd_config.role == "attention"
 
         def initialize_startup(store: dist.Store) -> None:
             self._shutdown_store = dist.PrefixStore("shutdown", store)
-            self.layer_slots = agree_layer_selection(
-                store,
-                self.attn_size,
-                self.ffn_size,
-                self.world_rank,
-                self.layer_ids,
-                timeout=STARTUP_TIMEOUT,
-                preparation_error=preparation_error,
-            )
-            store.set_timeout(STARTUP_TIMEOUT)
-            stores.append(store)
-
-        stores: list[dist.Store] = []
-        group = init_afd_process_group(
-            backend="hccl",
-            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
-            world_size=self.attn_size + self.ffn_size,
-            rank=self.world_rank,
-            group_name="afd_mega",
-            timeout=STARTUP_TIMEOUT,
-            store_callback=initialize_startup,
-        )
-        try:
-            store = stores[0]
             # FFN TP can differ from Attention TP. Share actual widths and check
             # all explicit declarations before anyone enters buffer collectives.
-            attention = self.afd_config.role == "attention"
             parallel = self.vllm_config.parallel_config
             width = (
                 parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
@@ -278,54 +229,116 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             use_ubatching = widths[0][2]
             if any(dbo != use_ubatching for _, _, dbo in widths[: self.attn_size]):
                 raise ValueError("All Attention ranks must agree on Mega ubatching")
-            # Only Attention schedulers own the token limit. All window offsets
-            # must be derived from the same capacity, including on FFN workers.
-            if self.afd_config.role == "attention":
-                store.set(
-                    f"capacity/{self.role_rank}",
-                    str(
-                        self.vllm_config.scheduler_config.max_num_batched_tokens
-                        // parallel.tensor_parallel_size
-                    ),
-                )
-            capacity = max(
-                int(store.get(f"capacity/{dp}")) for dp in range(self.attn_size)
+            self.num_ubatches = 1 + int(use_ubatching)
+            # Each Attention rank reports its largest possible single-slot dispatch.
+            if attention:
+                scheduler = self.vllm_config.scheduler_config
+                parent = scheduler.max_num_batched_tokens
+                rows = parent
+                if dbo:
+                    # MRV2 keeps batches below the threshold unsplit. Without
+                    # speculative decoding each decode request adds one row.
+                    prefill = min(parent, parallel.dbo_prefill_token_threshold - 1)
+                    decode = min(
+                        parent,
+                        scheduler.max_num_seqs,
+                        parallel.dbo_decode_token_threshold - 1,
+                    )
+                    rows = max((parent + 1) // 2, prefill, decode)
+                store.set(f"capacity/{self.role_rank}", str(rows))
+            self.capacity = max(
+                int(store.get(f"capacity/{i}")) for i in range(self.attn_size)
             )
-            model = self.model_spec
-            # One fused FFN operator serves every ubatch. Both ubatches share a
-            # single window and a single sequence ring; Attention serializes the
-            # two sends through the native DBO receive hook, so one window slot
-            # stays correct without a second buffer or HCCL domain.
+            # Weight conversion may already have failed loading the extension.
+            # Report the first error from each rank before entering HCCL.
+            error = preparation_error
+            if error is None:
+                try:
+                    from . import ops
+                    from .ops.mega.async_mega import CAPACITY
+
+                    if self.capacity > CAPACITY:
+                        raise ValueError(
+                            f"AsyncMega slot needs {self.capacity} rows, "
+                            f"built for {CAPACITY}"
+                        )
+                    ops.precompile_async(
+                        arch=ops.get_npu_arch(),
+                        attn_ranks_per_dp=self.attn_ranks_per_dp,
+                    )
+                    self.ops = ops
+                except Exception as exc:
+                    error = exc
+            self.layer_slots = agree_layer_selection(
+                store,
+                self.attn_size,
+                self.ffn_size,
+                self.world_rank,
+                self.layer_ids,
+                timeout=STARTUP_TIMEOUT,
+                preparation_error=error,
+            )
+            store.set_timeout(STARTUP_TIMEOUT)
+            stores.append(store)
+
+        group = init_afd_process_group(
+            backend="hccl",
+            init_method=f"tcp://{self.afd_config.host}:{self.afd_config.port}",
+            world_size=self.attn_size + self.ffn_size,
+            rank=self.world_rank,
+            group_name="afd_mega",
+            timeout=STARTUP_TIMEOUT,
+            store_callback=initialize_startup,
+        )
+        try:
+            store = stores[0]
             with DefaultProcessGroupSwitcher(dist.group.WORLD, group):
-                buffer = ops.create_mega_split_buffer(
+                buffer = self.ops.AsyncMegaBuffer(
                     group,
-                    self.attn_size,
-                    self.ffn_size,
-                    model.num_experts,
-                    capacity,
-                    model.hidden_size,
-                    model.intermediate_size,
-                    model.top_k,
                     attn_ranks_per_dp=self.attn_ranks_per_dp,
-                    shared_experts=0,
-                    combine_quant_mode=0,
-                    activation_parameters=model.activation_parameters,
+                    clamp=self.model_spec.activation_parameters[0],
+                    union_store=store,
                 )
+                buffer.bind_weights(self.layered_weights)
             lane = MegaLane(group, buffer)
             self.lane = lane
-            self.num_ubatches = 1 + int(use_ubatching)
             self.ubatch_tickets = [None] * self.num_ubatches
-            self.ubatch_outputs = [None] * self.num_ubatches
             self._recv_locks = [threading.Lock() for _ in range(self.num_ubatches)]
             if not attention:
                 lane.stream = torch.npu.Stream()
                 lane.stream.wait_stream(torch.npu.current_stream())
         except Exception:
-            if self.lane is not None:
-                self.lane.buffer.destroy()
-                self.lane = None
+            # An incomplete collective must never return a window to the pool.
+            self.lane = None
             dist.destroy_process_group(group)
             raise
+
+    @contextmanager
+    def direct_send(self, stage: int, layer: int, rows: int) -> Iterator[Inputs]:
+        """Borrow one DBO slot on the producer stream and publish after both writers."""
+        if not 0 <= stage < self.num_ubatches:
+            raise RuntimeError("Unexpected Mega Attention ubatch")
+        with self._step_lock:
+            if self._closed or self.lane is None:
+                raise RuntimeError("Mega connector is unavailable")
+            if self.ubatch_tickets[stage] is not None:
+                raise RuntimeError("Mega receive is pending for this stage")
+            buffer = self.lane.buffer
+            layer_slot = self.layer_slots[layer]
+            # acquire orders all writes after the previous Recv of this slot.
+            inputs = buffer.acquire(stage, rows)
+            try:
+                yield inputs
+            except BaseException:
+                # Do not publish a partially produced batch or reuse its storage
+                # on a different stream before the submitted writes retire.
+                state = buffer.attention_slot(stage)
+                state.last = torch.npu.current_stream().record_event()
+                state.rows = state.producer = None
+                raise
+            self.ubatch_tickets[stage] = self.ops.async_attn_send(
+                buffer, stage, layer_slot
+            )
 
     def send_attn_output(
         self,
@@ -336,62 +349,40 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
         stage = context.metadata.stage_idx
         if not 0 <= stage < self.num_ubatches:
             raise RuntimeError("Unexpected Mega Attention ubatch")
-        lane = self.lane
-        assert lane is not None
-        with self._send_lock:
+        with self._step_lock:
+            if self._closed:
+                raise RuntimeError("Cannot send on a closed Mega connector")
+            lane = self.lane
+            assert lane is not None
             if self.ubatch_tickets[stage] is not None:
                 raise RuntimeError(
                     "Mega eager supports one outstanding ticket per ubatch"
                 )
-            # Single-window ownership: take back the peer ubatch's result
-            # before writing this ubatch's input into the shared window.
-            overlapping = dbo_enabled()
-            if overlapping:
-                dbo_maybe_run_recv_hook()
-            dp = self.role_rank // self.attn_ranks_per_dp
-            members = self.dp_members(dp)
-            layer_slot = self.layer_slots[context.metadata.layer_idx]
-            sequence = self.ops.split_sequence(lane.sequence + 1)
-            ticket = self.ops.atten_send(
-                hidden_states.contiguous(),
-                kwargs["topk_ids"].int().contiguous(),
-                kwargs["topk_weights"].float().contiguous(),
+            # Do not run the other ubatch's receive here. Its result remains in
+            # its own slot until the owner resumes after dbo_yield().
+            ticket = atten_send(
+                hidden_states,
+                kwargs["topk_ids"],
+                kwargs["topk_weights"],
                 lane.buffer,
-                members,
-                sequence,
-                layer_index=layer_slot,
+                stage,
+                self.layer_slots[context.metadata.layer_idx],
             )
-            lane.sequence = sequence
             self.ubatch_tickets[stage] = ticket
-            self.ubatch_outputs[stage] = None
-            if overlapping:
-                dbo_register_recv_hook(lambda: self._receive(stage))
-
-    def dp_members(self, dp: int) -> list[int]:
-        start = dp * self.attn_ranks_per_dp
-        return list(range(start, start + self.attn_ranks_per_dp))
-
-    def _receive(self, ubatch_idx: int) -> torch.Tensor:
-        if not 0 <= ubatch_idx < self.num_ubatches:
-            raise RuntimeError("Unexpected Mega Attention ubatch")
-        with self._recv_locks[ubatch_idx]:
-            output = self.ubatch_outputs[ubatch_idx]
-            if output is None:
-                ticket = self.ubatch_tickets[ubatch_idx]
-                if ticket is None:
-                    raise RuntimeError(
-                        "Mega combine requires the matching ubatch ticket"
-                    )
-                assert self.lane is not None
-                output = self.ops.atten_recv(ticket, self.lane.buffer)
-                self.ubatch_tickets[ubatch_idx] = None
-                self.ubatch_outputs[ubatch_idx] = output
-        return output
 
     def recv_ffn_output(
         self, ref_tensor: torch.Tensor | None = None, ubatch_idx: int = 0, **kwargs
     ) -> torch.Tensor:
-        return self._receive(ubatch_idx)
+        if not 0 <= ubatch_idx < self.num_ubatches:
+            raise RuntimeError("Unexpected Mega Attention ubatch")
+        with self._recv_locks[ubatch_idx]:
+            ticket = self.ubatch_tickets[ubatch_idx]
+            if ticket is None:
+                raise RuntimeError("Mega combine requires the matching ubatch ticket")
+            assert self.lane is not None
+            output = self.ops.async_attn_recv(self.lane.buffer, ticket)
+            self.ubatch_tickets[ubatch_idx] = None
+            return output
 
     def execute_next_experts(self) -> None:
         with self._step_lock:
@@ -402,14 +393,12 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             # In stream order, the oldest event frees the next submission slot.
             full = len(lane.completions) == FFN_SUBMISSION_DEPTH
             if not full or lane.completions[0].query():
-                assert self.layered_weights is not None
-                args = (*self.layered_weights, lane.buffer)
                 if lane.stream is None:
-                    self.ops.mega_ffn(*args)
+                    self.ops.async_mega_ffn(lane.buffer)
                     torch.npu.synchronize()
                 else:
                     with torch.npu.stream(lane.stream):
-                        self.ops.mega_ffn(*args)
+                        self.ops.async_mega_ffn(lane.buffer)
                         completion = (
                             lane.completions.popleft() if full else torch.npu.Event()
                         )
@@ -451,7 +440,8 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             raise RuntimeError(
                 "Mega Attention did not drain; retain resources"
             ) from exc
-        lane.buffer.stop_idle_ffn()
+        # All producers have now signalled the device. Queued claims can
+        # retire immediately, including those posted before the daemon stops.
 
     def close(self) -> None:
         # Wait for an in-flight step and block later ones: this connector is
@@ -465,13 +455,17 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             if self.lane is not None:
                 if any(ticket is not None for ticket in self.ubatch_tickets):
                     raise RuntimeError("Mega receive is pending; retain resources")
+                if self.world_rank < self.attn_size:
+                    # Order the close signal after both Recvs. The stream
+                    # marker below fences it before publishing drained/<rank>.
+                    self.lane.buffer.signal_attention_close()
                 self._wait_device_idle()
                 self._wait_peer_drain()
-                self.lane.buffer.destroy()
+                self.lane.buffer.finish()
                 dist.destroy_process_group(self.lane.group)
                 self.lane = None
             self.layer_ids.clear()
-            self.layered_weights = None
+            self.layered_weights.clear()
             self.layer_slots.clear()
         finally:
             self._step_lock.release()

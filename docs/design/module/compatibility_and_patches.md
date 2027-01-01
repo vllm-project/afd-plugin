@@ -109,8 +109,9 @@ to the active graph or manager instance during capture and replay.
 For synthetic FFN routing in performance tests, configure vLLM-Ascend's
 native `additional_config.enable_force_eplb`. By default it distributes
 routes across EP ranks. `force_eplb_peak_to_mean` can request a skewed
-distribution. The Attention-side Async CAM `AFD_FORCE_BALANCED_TOPK_IDS`
-switch is a separate AFD routing path.
+distribution. CAM Attention gates use the same Ascend generator with
+the connector's FFN count and Attention source rank. The remote proxy
+has no local expert group. Each microbatch reuses its own route tables.
 
 Python module import provides process-level one-time execution in the ordinary
 path. Some patches also preserve originals or set explicit sentinels, but this

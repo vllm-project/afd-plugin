@@ -76,12 +76,40 @@ class MegaCliAndPlanningTests(unittest.TestCase):
                 self.assertEqual(payload["iterations"], expected_iters)
                 self.assertTrue(payload["dry_run"])
 
+    def test_flash_geometry_and_full_layer_table(self) -> None:
+        argv = [
+            "mega_precision",
+            "--hidden",
+            "4096",
+            "--intermediate",
+            "2048",
+            "--experts",
+            "256",
+            "--top-k",
+            "6",
+            "--layers",
+            "43",
+        ]
+        with patch.object(sys, "argv", argv):
+            args = mega_common.arguments(performance=False)
+        self.assertEqual(
+            (args.hidden, args.intermediate, args.experts, args.top_k, args.layers),
+            (4096, 2048, 256, 6, 43),
+        )
+
     def test_arguments_rejects_invalid_geometry_and_budgets(self) -> None:
         invalid_cases = (
             ["--attention-ranks", "3", "--tp", "2"],
+            ["--attention-ranks", "2"],
+            ["--ffn-ranks", "2"],
+            ["--check-merge", "--tp", "2"],
+            ["--check-merge", "--layers", "1"],
+            ["--check-merge", "--iterations", "3"],
             ["--tokens", "64", "--capacity", "32"],
             ["--tp", "1", "--empty-member"],
             ["--hidden", "1000"],
+            ["--experts", "260"],
+            ["--top-k", "0"],
             ["--intermediate", "300"],
             ["--experts", "10", "--ffn-ranks", "4"],
             ["--relative-l2", "0"],
@@ -96,6 +124,21 @@ class MegaCliAndPlanningTests(unittest.TestCase):
             ):
                 mega_common.arguments(performance=False)
             self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_merge_rejects_wrong_receipts_even_with_matching_total_routes(self) -> None:
+        # Two slots from DP0 and one slot from DP1, then a second layer.
+        posts = [[1, lane, layer, 2, 7, 5] for lane, layer in enumerate((0, 0, 0, 1))]
+        a, b, c, d = [post[:4] + [5] for post in posts]
+        mega_common.check_claims(posts, [[d], [c, a, b]], owner=1, limit=4)
+        for claims in (
+            [[a, b, b], [d]],
+            [[a, b, d], [c]],
+            [[a, b], [c], [d]],
+            [[a, b, [2, *c[1:]]], [d]],
+            [[a, b[:-1] + [4], c[:-1] + [6]], [d]],
+        ):
+            with self.subTest(claims=claims), self.assertRaises(ValueError):
+                mega_common.check_claims(posts, claims, owner=1, limit=4)
 
     def test_token_count_handles_uniform_uneven_and_empty_member(self) -> None:
         uniform = argparse.Namespace(tokens=16, tp=2, uneven=False, empty_member=False)
@@ -226,7 +269,7 @@ class MegaReportTests(unittest.TestCase):
     def _sample_result(
         *,
         status: str = "passed",
-        marker: str = "marker-1",
+        marker: str | None = "marker-1",
         measurement_mode: str = "unprofiled",
         include_warmup: bool = True,
     ) -> dict:
@@ -270,22 +313,24 @@ class MegaReportTests(unittest.TestCase):
             "rounds": rounds,
         }
 
-    def _run_report(self, result_data: dict, reservation_data: dict) -> tuple[int, str]:
+    def _run_report(
+        self, result_data: dict, reservation: dict | None = None
+    ) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             result_path = base / "result.json"
-            res_path = base / "reservation.json"
             out_path = base / "summary.md"
             result_path.write_text(json.dumps(result_data))
-            res_path.write_text(json.dumps(reservation_data))
             argv = [
                 "mega_report",
                 str(result_path),
-                "--reservation",
-                str(res_path),
                 "--output",
                 str(out_path),
             ]
+            if reservation is not None:
+                evidence = base / "reservation.json"
+                evidence.write_text(json.dumps(reservation))
+                argv.extend(["--reservation", str(evidence)])
             with (
                 patch.object(sys, "argv", argv),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -305,27 +350,27 @@ class MegaReportTests(unittest.TestCase):
             "| all | max host-to-completion | 2 | 6.500 | 6.500 | 7.000 |", markdown
         )
 
+    def test_report_without_reservation_is_diagnostic(self) -> None:
+        for marker in (None, "marker-1"):
+            with self.subTest(marker=marker):
+                code, markdown = self._run_report(self._sample_result(marker=marker))
+                self.assertEqual(code, 0)
+                self.assertIn("**diagnostic**", markdown)
+                self.assertIn("**no**", markdown)
+
     def test_report_rejects_invalid_unmatched_or_profiled_runs(self) -> None:
+        guard = {"status": "passed", "marker": "marker-1"}
         cases = (
-            (
-                "invalid_reservation",
-                self._sample_result(),
-                {"status": "invalid", "marker": "marker-1"},
-            ),
-            (
-                "mismatched_marker",
-                self._sample_result(marker="marker-1"),
-                {"status": "passed", "marker": "marker-2"},
-            ),
-            (
-                "profiled_run",
-                self._sample_result(measurement_mode="diagnostic_trace"),
-                {"status": "passed", "marker": "marker-1"},
-            ),
+            (self._sample_result(), dict(guard, status="invalid")),
+            (self._sample_result(), dict(guard, marker="marker-2")),
+            (self._sample_result(marker=None), guard),
+            (self._sample_result(marker=""), dict(guard, marker="")),
+            (self._sample_result(status="failed"), guard),
+            (self._sample_result(measurement_mode="diagnostic_trace"), guard),
         )
-        for label, result_data, res_data in cases:
-            with self.subTest(case=label):
-                code, markdown = self._run_report(result_data, res_data)
+        for result, evidence in cases:
+            with self.subTest(status=result["status"], evidence=evidence):
+                code, markdown = self._run_report(result, evidence)
                 self.assertEqual(code, 1)
                 self.assertIn("**no**", markdown)
 
@@ -333,12 +378,12 @@ class MegaReportTests(unittest.TestCase):
         missing = self._sample_result()
         missing["config"]["iterations"] = 3
         with self.assertRaisesRegex(ValueError, "missing formal timing rounds"):
-            self._run_report(missing, {"status": "passed", "marker": "marker-1"})
+            self._run_report(missing)
 
         unordered = self._sample_result()
         unordered["rounds"][-1]["ranks"].reverse()
         with self.assertRaisesRegex(ValueError, "missing or unordered ranks"):
-            self._run_report(unordered, {"status": "passed", "marker": "marker-1"})
+            self._run_report(unordered)
 
 
 class MegaE2EContractTests(unittest.TestCase):

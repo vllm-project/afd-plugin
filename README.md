@@ -39,8 +39,11 @@ modifying the vLLM source tree.
 See the [support matrix](docs/support.md) for models, connectors, tested
 configurations, and known accuracy/shutdown limits. For Ascend, start with the
 [four-card 950DT E2E commands](tests/e2e/README.md#four-card-ascend-950dt).
-The [DeepSeek V4.1 Flash A5 recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
-is an eight-NPU deployment template.
+On Ascend 950, use the [standalone DeepGEMM Mega tests](docs/npu/MEGA_QUALIFICATION.md).
+The [DeepSeek V4.1 Flash AsyncMega recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md)
+uses eight Ascend 950DT devices with DP4/PCP1 Attention and EP4 FFN.
+The [V4 Flash recipe](recipe/npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md)
+still requires the legacy runtime at `b5454a3a`.
 
 ## Documentation
 

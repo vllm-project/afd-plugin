@@ -386,6 +386,6 @@ target-device validation of completion, checkpoint accuracy and performance.
 
 To switch from FULL to layered eager, pass `--enforce-eager` before restarting
 FFN.
-For performance runs, disable `AFD_CAM_OP_IO_LOG` and
-`AFD_FORCE_BALANCED_TOPK_IDS`, retain the actual-path startup log, and measure
+For real routing, disable `AFD_CAM_OP_IO_LOG` and
+[synthetic routing](../configuration.md#synthetic-routing-on-ascend), retain the actual-path startup log, and measure
 the existing group synchronization separately.

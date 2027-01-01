@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Summarize formal Mega timing rounds and check their reservation evidence."""
+"""Summarize diagnostic or qualified timings from standalone Mega runs."""
 
 from __future__ import annotations
 
@@ -15,11 +15,12 @@ from tests.npu.mega_common import summarize
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
-    parser.add_argument("--reservation", type=Path, required=True)
+    parser.add_argument(
+        "--reservation", type=Path, help="Require successful matching guard evidence"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = json.loads(args.result.read_text())
-    reservation = json.loads(args.reservation.read_text())
     rounds = [step for step in result["rounds"] if step["phase"] == "timed"]
     config = result["config"]
     world = config["attention_ranks"] + config["ffn_ranks"]
@@ -29,19 +30,25 @@ def main() -> int:
         if [rank["rank"] for rank in step["ranks"]] != list(range(world)):
             raise ValueError("missing or unordered ranks")
     valid = (
-        result["status"] == "passed"
-        and reservation["status"] == "passed"
-        and bool(result.get("reservation"))
-        and result["reservation"] == reservation["marker"]
-        and result.get("measurement_mode") == "unprofiled"
+        result["status"] == "passed" and result.get("measurement_mode") == "unprofiled"
     )
+    qualified = False
+    if args.reservation is not None:
+        reservation = json.loads(args.reservation.read_text())
+        marker = result.get("reservation")
+        qualified = (
+            valid
+            and isinstance(marker, str)
+            and bool(marker.strip())
+            and reservation.get("status") == "passed"
+            and reservation.get("marker") == marker
+        )
     lines = [
-        "# Mega formal timing summary",
+        "# Mega timing summary",
         "",
         f"- Operator report: `{result['status']}`.",
-        f"- Reservation: `{reservation['status']}`.",
-        "- Measurement usable under its recorded numerical budgets: "
-        f"**{'yes' if valid else 'no'}**.",
+        f"- Timing classification: **{'qualified' if qualified else 'diagnostic'}**.",
+        f"- Qualified for formal timing: **{'yes' if qualified else 'no'}**.",
         f"- Numerical reference: `{result.get('accuracy_reference', 'legacy_fp32')}`; "
         f"relative L2 `{config['relative_l2']}`, peak `{config['peak_error']}`, "
         f"atol `{config['atol']}`.",
@@ -90,7 +97,9 @@ def main() -> int:
             )
     args.output.write_text("\n".join(lines) + "\n")
     print(args.output)
-    return 0 if valid else 1
+    # Direct runs can still produce a diagnostic report. An explicit request
+    # for qualification fails closed on missing, stale or invalid evidence.
+    return 0 if qualified or (valid and args.reservation is None) else 1
 
 
 if __name__ == "__main__":

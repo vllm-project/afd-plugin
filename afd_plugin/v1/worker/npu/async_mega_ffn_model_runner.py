@@ -23,8 +23,8 @@ class MegaNPUFFNModelRunner(AFDNPUFFNModelRunner):
 
     Mega receives Attention output, computes the routed experts and sends the
     combine inside one operator, so there is no DP metadata payload to receive
-    and no per-layer model forward to drive. Every ubatch shares one window and
-    one submission lane; each step submits the fused operator once, and the
+    and no per-layer model forward to drive. Both Attention slots share a single
+    submission lane; each step submits the fused operator once, and the
     driver does not fence steps on device completion.
 
     The base runner is inherited for FFN model ownership only: config parsing,
