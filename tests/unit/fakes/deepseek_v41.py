@@ -364,9 +364,14 @@ def load_adapter(monkeypatch):
         get_engram_dp_size=lambda: 1,
     )
     stub("vllm_ascend.models.deepseek_v41", model=native)
+    # The host adapter has no NPU execution path. Fail if one is entered.
+    stub("vllm_ascend.models.deepseek_v41.mega_mhc", mega_mhc_into=None)
+    stub("vllm_ascend.third_party.deepgemm", load_deepgemm=None)
+    stub("afd_plugin.v1.worker.dbo", maybe_apply_dbo_yield=None)
     stub(
         "afd_plugin.model_executor.ffn.remote",
         build_expert=lambda *a, **kw: nn.Identity(),
+        _current_afd_metadata=None,
     )
     mega = load_host_module(
         monkeypatch, "afd_plugin.model_executor.models.npu.deepseek_v41.mega_moe"

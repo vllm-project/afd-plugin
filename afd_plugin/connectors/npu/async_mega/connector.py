@@ -7,7 +7,8 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from .mega_layers import LayerWeights, MegaModelSpec
     from .ops import AsyncMegaBuffer, Ticket
+    from .ops.mega.async_mega import Inputs
 
 STARTUP_TIMEOUT = timedelta(minutes=30)
 POLL_SECONDS = 0.001
@@ -301,6 +303,33 @@ class CAMAsyncMegaAFDConnector(AFDConnectorBase):
             self.lane = None
             dist.destroy_process_group(group)
             raise
+
+    @contextmanager
+    def direct_send(self, stage: int, layer: int, rows: int) -> Iterator[Inputs]:
+        """Borrow one DBO slot on the producer stream and publish after both writers."""
+        if not 0 <= stage < self.num_ubatches:
+            raise RuntimeError("Unexpected Mega Attention ubatch")
+        with self._step_lock:
+            if self._closed or self.lane is None:
+                raise RuntimeError("Mega connector is unavailable")
+            if self.ubatch_tickets[stage] is not None:
+                raise RuntimeError("Mega receive is pending for this stage")
+            buffer = self.lane.buffer
+            layer_slot = self.layer_slots[layer]
+            # acquire orders all writes after the previous Recv of this slot.
+            inputs = buffer.acquire(stage, rows)
+            try:
+                yield inputs
+            except BaseException:
+                # Do not publish a partially produced batch or reuse its storage
+                # on a different stream before the submitted writes retire.
+                state = buffer.attention_slot(stage)
+                state.last = torch.npu.current_stream().record_event()
+                state.rows = state.producer = None
+                raise
+            self.ubatch_tickets[stage] = self.ops.async_attn_send(
+                buffer, stage, layer_slot
+            )
 
     def send_attn_output(
         self,
