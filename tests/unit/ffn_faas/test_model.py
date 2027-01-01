@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from afd_plugin.ffn_faas.platforms.npu.model import CAMRoutedModel
 from tests.unit.fakes.ffn_faas import MetadataModelAdapter

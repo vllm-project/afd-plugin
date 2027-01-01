@@ -274,7 +274,7 @@ class AFDAsyncExtraInfo(ConnectorExtraInfo):
             if result.window_count is not None:
                 if result.cam_v2_pd_role == "shared_ffn":
                     raise ValueError("window_count is a source-side setting")
-                limit = DA_MAX_WINDOWS if result.cam_v2_pd_role == "da" else 1
+                limit = DA_MAX_WINDOWS if result.cam_v2_pd_role == "da" else 2
                 if result.window_count > limit:
                     raise ValueError(f"CAM V2 source supports 1..{limit} windows")
             if result.dynamic_quant != 0:
@@ -459,6 +459,19 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 )
             from .async_cam_runtime.cam_v2_a5_pd_session import CamV2A5PDSession
 
+            cudagraph_mode = getattr(
+                getattr(self.vllm_config, "compilation_config", None),
+                "cudagraph_mode",
+                None,
+            )
+            cudagraph_mode_name = str(
+                getattr(cudagraph_mode, "name", cudagraph_mode) or "NONE"
+            ).upper()
+            use_graph_cam_ops = (
+                extra_info.cam_v2_pd_role in ("pa", "da")
+                and not self.vllm_config.model_config.enforce_eager
+                and cudagraph_mode_name in ("FULL", "FULL_DECODE_ONLY")
+            )
             return CamV2A5PDSession(
                 self.graph_startup,
                 self.topology,
@@ -473,6 +486,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                 pa_comm_round_tokens=extra_info.pa_comm_round_tokens,
                 attention_topology=extra_info.attention_topology,
                 num_pa_dps=extra_info.num_pa_dps,
+                use_graph_cam_ops=use_graph_cam_ops,
             )
         if backend is CAMBackend.REGISTERED_BUFFER:
             if extra_info.ffn_mega_moe or self.activation_dtype != torch.bfloat16:
@@ -609,7 +623,7 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
         geometry += self._session.allocation_signature(str(hccl_mib))
         signature = self._session.signature_prefix + repr(geometry)
         if self.extra_info.cam_v2_pd_role is not None:
-            _, da_sources = cam_v2_role_source_masks(
+            pa_sources, da_sources = cam_v2_role_source_masks(
                 self.attn_size,
                 self.extra_info.attention_topology,
                 self.extra_info.attn_ranks_per_dp,
@@ -617,6 +631,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             )
             if da_sources:
                 parallel = self.vllm_config.parallel_config
+                pa_count = 0
+                if self.extra_info.cam_v2_pd_role == "pa":
+                    pa_count = self.extra_info.window_count or 1
                 count = 0
                 if self.extra_info.cam_v2_pd_role == "da":
                     stages = int(parallel.num_ubatches) if parallel.use_ubatching else 1
@@ -629,7 +646,10 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
                         else:
                             count = stages
                 self.graph_startup.initialize(
-                    store, signature + ":da-mb", da_offer=(da_sources, count)
+                    store,
+                    signature + ":da-mb",
+                    da_offer=(da_sources, count),
+                    pa_offer=(pa_sources, pa_count),
                 )
             else:
                 self.graph_startup.initialize(store, signature)
@@ -646,6 +666,26 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
             try:
                 # Publish local failures after the store nonce is bound. Otherwise
                 # peers wait for a missing offer until the handshake times out.
+                if (
+                    self.extra_info.window_count == 2
+                    and self.extra_info.cam_v2_pd_role == "pa"
+                ):
+                    parallel = self.vllm_config.parallel_config
+                    mode = self.vllm_config.compilation_config.cudagraph_mode
+                    if (
+                        not da_sources
+                        or not parallel.use_ubatching
+                        or parallel.num_ubatches != 2
+                        or not self._session._use_graph_cam_ops()
+                        or str(getattr(mode, "name", mode)).upper() != "FULL"
+                    ):
+                        raise ValueError("Dual PA windows require mixed FULL Graph DBO2")
+                if getattr(self.graph_startup, "pa_window_count", 1) == 2 and (
+                    not self._session.persistent_pd or self._session.dp_width != 1
+                ):
+                    raise ValueError(
+                        "Dual PA windows require Persistent per-rank sources"
+                    )
                 if self.extra_info.cam_v2_pd_role == "da":
                     windows = self.graph_startup.da_window_count
                     if windows is not None and 1 < windows < stages:

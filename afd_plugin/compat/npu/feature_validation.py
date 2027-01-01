@@ -262,13 +262,37 @@ def _fail_if_unsupported_npu_afd_async_features(
             raise RuntimeError(
                 "DeepSeek-V4-Flash MXFP4 requires eager Push without draft models"
             )
+        v41_dbo = is_v41_attention(vllm_config)
         if not vllm_config.model_config.enforce_eager:
-            raise RuntimeError("Ascend 950 Async CAM requires eager execution")
+            # Only V4.1 PA/DA owns the graph transaction operators. The
+            # shared FFN and legacy attention roles still require eager mode.
+            if not v41_dbo or extra_info.cam_v2_pd_role not in ("pa", "da"):
+                raise RuntimeError("Ascend 950 Async CAM requires eager execution")
+            cudagraph_mode = str(
+                getattr(
+                    vllm_config.compilation_config.cudagraph_mode,
+                    "name",
+                    vllm_config.compilation_config.cudagraph_mode,
+                )
+                or "NONE"
+            ).upper()
+            if cudagraph_mode not in ("NONE", "FULL", "FULL_DECODE_ONLY"):
+                raise RuntimeError(
+                    "Ascend 950 Async CAM graph execution supports only NONE, "
+                    "FULL, or FULL_DECODE_ONLY cudagraph_mode; got "
+                    f"{cudagraph_mode}"
+                )
+            if (
+                parallel_config.tensor_parallel_size != 1
+                or parallel_config.prefill_context_parallel_size != 1
+            ):
+                raise RuntimeError(
+                    "Ascend 950 Async CAM graph execution requires TP=1 and PCP=1"
+                )
         cam_v2_da_dbo = (
             afd_config.is_attention_server
             and configured_da_window_count_enabled(afd_config)
         )
-        v41_dbo = is_v41_attention(vllm_config)
         if extra_info.dynamic_quant == 0 and (
             parallel_config.enable_dbo or parallel_config.use_ubatching
         ):

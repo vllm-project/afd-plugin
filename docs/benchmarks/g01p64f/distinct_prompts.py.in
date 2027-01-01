@@ -1,0 +1,95 @@
+"""Make one frozen synthetic hold-out set without importing torch or touching a device."""
+import hashlib, itertools, json, random, statistics
+from pathlib import Path
+from tokenizers import Tokenizer
+
+topics = """试运行归档,批次,记录,回放,缺少索引,核对归档
+仓储拣货,库区,订单,补货,货架调整,重排拣货路线
+图书流通,分馆,借阅,归还,预约拥堵,调拨热门图书
+网络转发,端口,报文,重发,队列积压,分时发送
+公交接驳,线路,乘客,换乘,车辆延迟,协调班次
+软件构建,仓库,任务,重试,缓存失效,分拆测试作业
+天文观测,观测站,图像,校准,云层遮挡,重新安排观测
+果园采收,地块,果筐,返选,分级标准变化,改进交接
+客服分单,坐席组,工单,转派,换班交接,调整技能队列
+物流中转,枢纽,包裹,改签,转运车次变化,复查到发顺序
+工厂装配,生产线,组件,返工,夹具更换,增加抽检
+展览预约,展厅,预约,改期,时段集中,开放错峰名额
+校园选课,学院,申请,候补,热门时段冲突,平衡教室余量
+翻译校审,编辑组,段落,复审,术语变更,同步词表
+开源协作,项目,补丁,回退,接口调整,追加兼容测试
+音乐节票务,场次,门票,换票,场地调整,细分入场时段
+气象归档,站点,样本,补录,观测中断,检查上报缺口
+文物数字化,馆区,扫描件,重扫,光源偏移,复核色彩校准
+印刷排产,车间,印单,改版,纸张到货推迟,调整设备队列
+道路调查,路段,车辆,绕行,临时施工,更新引导标识
+电商搜索,品类,查询,改写,新词涌入,更新同义词表
+会议组织,会场,报名,补签,议程变更,重新分配场次
+机器人巡检,区域,任务,复测,通道占用,重排巡检顺序
+视频转码,节点,片段,重编码,源格式切换,设置独立队列
+博物馆导览,展区,访客,问询,讲解时段变化,重绘导览图
+推理调度,计算组,请求,重新排队,长短任务混排,比较分配策略""".splitlines()
+
+def generate(index, spec, tokenizer):
+    rng = random.Random(26012310 + index)
+    topic, unit, obj, retry, issue, action = spec.split(",")
+    focus = rng.sample(["找出波动最大的三个时段", "对比不同单元的负担", "解释记录中的反例",
+                        "区分现象与可能的原因", "指出下一轮还缺的指标", "给出下周的验证方案",
+                        "检查描述和数字是否一致", "评估记录完整性"], 4)
+    header = f"为{topic}小组撰写一份复盘。以下为模拟台账，编号仅在本组内有效。重点是{focus[0]}和{focus[1]}。\n"
+    request = (f"\n台账结束。请根据{topic}的记录写中文复盘，引用具体{unit}、日期和数值，"
+               f"{'，'.join(focus)}。以{issue}为可能的原因，说明如何核验。"
+               f"把{action}作为待评估建议，指出适用条件和风险。用完整段落，总结后附复查清单。\n")
+    reports=[]
+    for row in range(720):
+        day = row//5+1
+        site = rng.choice("东南西北中") + str(rng.randrange(1,9))
+        n = rng.randint(240,18000)
+        shift = rng.choice(("早班","午间","晚班","全天","交接时","周末"))
+        high = rng.random()<.22
+        m = int(n*rng.uniform(*((.13,.27) if high else (.001,.06))))
+        note = rng.choice([issue+"待核实", action+"后需复查", "未明确具体原因",
+                           "同组另有记录，未做去重","暂未补充说明","正在比对原始记录",
+                           "值班人员记录了"+issue,"建议下次先"+action])
+        lines = [f"第{day}天{shift}，{site}{unit}登记的{obj}总数是{n}，{retry}数为{m}。{note}。",
+                 f"{unit}{site} / 第{day}日 / {shift} / {obj}量 {n} / {retry} {m} / {note}",
+                 f"记录号{row+1}。{shift}，第{day}天的{obj}量为{n}，归属{site}{unit}。备注为{note}，{retry}计{m}。",
+                 f"第{day}日{site}{unit}在{shift}的{retry}数为{m}，同一时段处理的{obj}总数是{n}。{note}。"]
+        reports.append(rng.choice(lines))
+    def enc(s):return tokenizer.encode(s,add_special_tokens=False).ids
+    head,tail=enc(header),enc(request)
+    # Keep complete rows. Fill the small remainder with a divider, never EOS/pad tokens.
+    body=[]
+    for line in reports:
+        r=enc(line+"\n")
+        if len(head)+len(body)+len(r)+len(tail)>16384: break
+        body.extend(r)
+    gap = 16384-len(head)-len(body)-len(tail)
+    assert 0<=gap<96
+    filler = enc(" -")
+    assert len(filler)==1
+    seq=head+body+filler*gap+tail
+    assert len(seq)==16384
+    return seq
+
+def main():
+    root=Path(__file__).resolve().parents[1]
+    assert __debug__ and len(topics)==26
+    tokpath=Path('@MODEL@/tokenizer.json')
+    tokenizer=Tokenizer.from_file(str(tokpath))
+    ids=[generate(i,s,tokenizer) for i,s in enumerate(topics)]
+    assert len(set(tuple(x[:32]) for x in ids))==26
+    distances=[sum(x!=y for x,y in zip(a,b)) for a,b in itertools.combinations(ids[1:],2)]
+    assert len(distances)==300 and min(distances)>14500
+    digest=lambda raw:hashlib.sha256(raw).hexdigest()
+    raw=json.dumps(ids).encode()
+    summary=dict(n=25,warmup=1,per_sequence=16384,
+                 pairwise_diff=[min(distances), statistics.median(distances),max(distances)],
+                 tokenizer=digest(tokpath.read_bytes()),ids_hash=digest(raw),
+                 generator=digest(Path(__file__).read_bytes()),topics=[t.split(',')[0] for t in topics])
+    dest=root/'diverse'
+    dest.mkdir(mode=0o700)
+    (dest/'ids.json').write_bytes(raw)
+    (dest/'manifest.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+    print(summary['pairwise_diff'],summary['ids_hash'])
+if __name__=='__main__':main()

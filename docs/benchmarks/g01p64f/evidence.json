@@ -1,0 +1,70 @@
+{
+  "afd_base": "cf718418f6ce305fc69cb92b560abea5267d48bc",
+  "afd_inherited_extension_sha256": "c4f25415b92012be874a79cfe0fddd5e9caba5b3dacde56f04ec918b3027cdf1",
+  "afd_native_base": "cf544707",
+  "build_options": {
+    "MK_CAM_CS_DEBUG_STOP_STAGE": 0,
+    "MK_CAM_CS_SCALAR_WQE": true,
+    "MK_CAM_SERVICE_ONLY": true,
+    "MK_CAM_V2_FFN": 4,
+    "MK_CAM_V2_HIDDEN": 5120,
+    "MK_CAM_V2_MXFP8": false,
+    "MK_CAM_V2_SLOTS": 4
+  },
+  "drain": {
+    "ffn": 4,
+    "kv": 26,
+    "workers": 8
+  },
+  "formal": {
+    "mixed_ms": 73.9139,
+    "out_tps": 355.48696257857875,
+    "p95_ms": 81.30706799784093,
+    "p99_ms": 96.87184934256948,
+    "pa_last_s": 30.020010688000184,
+    "pure25_ms": 43.74748,
+    "tpot_ms": 48.435924032101674,
+    "ttft_s": 11.35926542487985
+  },
+  "formal_json_sha256": "3b7957f5b3e2ece0388fd2b4d80aa001eb1826d68db51d653d38f4b7dede916f",
+  "gaps": 25575,
+  "identity": {
+    "build_script": "0deb754e26bb1e2c3ed80a44fc0c5d624c42ed9f64deab9a17e38edc91038129",
+    "config": "31e4ece383649473850690267470bf647e65e3457598c7bfed07383219548369",
+    "loaded": {
+      "_C_ascend.cpython-312-aarch64-linux-gnu.so": "99307f812a02994bb78ed42d801e2793dc95392a8ac7c42f02e0b7c5f8663280",
+      "libafd_async_opapi_v2.so": "fdb428fc84ae9c83c05b6ea64c2a76c6e8cd54e662faaf35c1404e2478326a25",
+      "libmega.so": "fa35382196a7b7401bcad6eb8b2a15cc5cec9735be3455c39be75b1e2c0de8a0",
+      "libmk_cam_service_ops.so": "b5d9bb264c35f2e7b8976b62bbd947d2cd2c8db845f60cc5ee636bac1ed1745b"
+    },
+    "manifest": {
+      "bench.py": "e0ce612f648f3b9a4d43b3690e0269865d5aaecf7dee48906d8fc608a25bd640",
+      "env.sh": "61fcdaf610fe7fd5b08f8d0eeed955b5200cf1a04237ee483e40c25ee2c13935",
+      "experiment.json": "7d0fc49f10d0c9656b6409dcebdad7dedc04bdbb0e29fdc5e21b370508864b76",
+      "launch.py": "b2eaa088ac603398a6938064f142315dbabfb2a59f7639bb828454e3d54201b3",
+      "parse_profile.py": "f9e83a5ea45b13e823a23a39ac527f8f400822b483a4cd1acc2aec5e2b8d6214",
+      "profile_phase.py": "2664088e6686be585a4dd198108fd90238a6da8d1ba15c751ad8d9413118644f",
+      "stage_client.py": "82716625c810ee74771822af590492e374672deee112d47086ad15c88f6b4368",
+      "watch.py": "e68c3ffa387572e794222f8d461094775c06d09596f5aed970373c984ea4970e"
+    },
+    "outputs": "2e1512b52722d3fa1c3e7c3d18fa8dfdeb761e547765ef75c10f663e038b0be3",
+    "pins": {
+      "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+      "vllm-ascend": "7dcdb690caf879a17ab07382880d5773f5202e20"
+    },
+    "source": "8f1c8c344ee340edbbb1cdca902a5880978be6b6",
+    "work": {
+      "aicpu/cam-service-deployment.json": "0a782e480588dc4d631a56ab463232d2ada00ca14f1b3030fd1dfc219777ec27",
+      "aicpu/compat/Ascend-aicpu_pk.tar.gz": "01533bb2042cda18fb71dc9c6450071ebed5b7ee779b2594925efb7a0cc2b3e4",
+      "aicpu/conf/ascend_package_load.ini": "b1dbfaaebf4502a45a490fcea2fbe2806f64d31da99c07d2ab15a709ed07f60e",
+      "build/CMakeCache.txt": "353989ae657c67696e450b2b1823af08c56c535fcf20502dcde567aacd11b43a"
+    }
+  },
+  "identity_sha256": "48226d31309998dcf159e5b0765b062dc43fc649e403ec247983660672c5e0fb",
+  "matching_texts": 25,
+  "mega_release": "4aa9e915209ea90b987b1d4b79c6d9e1c6d087a7",
+  "mega_tree": "29dbfe27037d78d37c78b83f40acbdbe17be36f4",
+  "precision_accepted": false,
+  "requests": 25,
+  "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+}

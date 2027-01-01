@@ -150,6 +150,9 @@ class AFDMetadataProviderMixin:
             stage.tokens_lens = [metadata.tokens_lens[stage_idx]]
             stage.tokens_unpadded_lens = [metadata.tokens_unpadded_lens[stage_idx]]
             context.additional_kwargs["afd_metadata"] = stage
+            context.additional_kwargs["afd_valid_rows"] = (
+                metadata.tokens_unpadded_lens[stage_idx]
+            )
         self._afd_pending_metadata = metadata
         self._afd_suppress_metadata_send = True
 

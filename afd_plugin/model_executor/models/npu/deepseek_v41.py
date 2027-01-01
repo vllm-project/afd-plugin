@@ -59,6 +59,9 @@ from afd_plugin.model_executor.models.npu.v41_numeric_policy import (
     SHORT_PREFILL_TILE,
     V41NumericPolicy,
 )
+from afd_plugin.model_executor.models.npu.v41_attn_overlap import (
+    install_attn_overlap,
+)
 from afd_plugin.model_executor.models.npu.v41_shared_experts import (
     AFDDeepseekV41SharedExperts,
     resolve_v41_routed_quant_type,
@@ -550,6 +553,17 @@ class AFDDeepseekV41Model(native.DeepseekV41Model):
         for layer in self.layers:
             if isinstance(layer, AFDDeepseekV41DecoderLayer):
                 layer._use_decode_graphs = use_graphs
+        # ### PATCH START: DA attention-stage overlap.
+        # Installs nothing unless this worker is an admitted DA.
+        install_attn_overlap(
+            vllm_config,
+            [
+                layer.self_attn
+                for layer in self.layers
+                if isinstance(layer, AFDDeepseekV41DecoderLayer)
+            ],
+        )
+        # ### PATCH END
         if self.uses_engram_dbo:
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
                 V41AttentionStates,

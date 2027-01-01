@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Admission for eager V4.1 AFD on vLLM 0.34.0."""
+"""Admission for V4.1 AFD eager and CAM V2 graph execution on vLLM 0.34.0."""
 
 from __future__ import annotations
 
@@ -68,6 +68,9 @@ def _transport_error(config: VllmConfig, afd: AFDConfig) -> str | None:
     parallel = config.parallel_config
     spec = config.speculative_config
     version = cam_version(extra, role="attention")
+    # Only the V2 PA/DA session binds the device-side graph transaction ops.
+    if not config.model_config.enforce_eager and version != "v2":
+        return "V4.1 graph execution requires CAM V2 PA/DA"
     placement = cam_v2_pd_placement(config, afd)
     ranks = placement.local_ranks if placement else afd.num_attention_ranks
     if (
@@ -121,6 +124,20 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
         and parallel.num_ubatches == _UBATCHES
     ):
         return "requires two DBO stages"
+    if plan.uses_graph:
+        cudagraph_mode = str(
+            getattr(
+                config.compilation_config.cudagraph_mode,
+                "name",
+                config.compilation_config.cudagraph_mode,
+            )
+            or "NONE"
+        ).upper()
+        if cudagraph_mode not in ("NONE", "FULL", "FULL_DECODE_ONLY"):
+            return (
+                "V4.1 Async CAM graph execution supports only NONE, FULL, or "
+                f"FULL_DECODE_ONLY cudagraph_mode; got {cudagraph_mode}"
+            )
     if not (
         parallel.tensor_parallel_size
         == parallel.pipeline_parallel_size
@@ -131,7 +148,7 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
     model = config.model_config
     mm = getattr(model, "multimodal_config", None)
     if (
-        not model.enforce_eager
+        (not model.enforce_eager and not plan.uses_graph)
         or model.is_encoder_decoder
         or model.enable_prompt_embeds
         or (mm is None and model.supports_multimodal_inputs)
@@ -139,9 +156,8 @@ def v41_ubatch_error(config: VllmConfig) -> str | None:
             mm is not None and (mm.get_limit_per_prompt("image") or mm.enable_mm_embeds)
         )
         or config.cache_config.enable_prefix_caching
-        or (not bool(getattr(config.model_config, "enforce_eager", False)) and str(getattr(config.compilation_config.cudagraph_mode, "name", config.compilation_config.cudagraph_mode) or "NONE").upper() not in ("NONE", "0"))
     ):
-        return "requires text-only eager execution without prefix caching"
+        return "requires text-only execution without prefix caching"
     from vllm.platforms import current_platform
 
     if current_platform.device_type != "npu" or "afd" not in os.getenv(

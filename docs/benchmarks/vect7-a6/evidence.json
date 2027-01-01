@@ -1,0 +1,100 @@
+{
+  "digest": "0d994e65873f17ee3098db48359d2e41c40ab50b4f0341638e691914c4241984",
+  "stop": true,
+  "exit": {
+    "ffn": 0,
+    "pa": 0,
+    "da": 0
+  },
+  "warmup": 1024,
+  "matched": 50,
+  "units": {
+    "tpot": "ms",
+    "pure": "ms",
+    "pd": "ms",
+    "p95": "ms",
+    "p99": "ms",
+    "ttft": "s",
+    "ttft95": "s",
+    "pa": "s",
+    "long": "gap count >100ms",
+    "out": "output tokens/s",
+    "rate": "requests/s",
+    "seconds": "s"
+  },
+  "runs": [
+    {
+      "tpot": 44.365805151984084,
+      "pure": 41.74044,
+      "pd": 57.27006,
+      "ttft": 11.283733990918845,
+      "out": 369.0841832933749,
+      "p95": 62.2670496974024,
+      "p99": 66.47263919847319,
+      "pa": 30.29929757899663,
+      "rate": 2.6000399245447943,
+      "seconds": 69.36086984700523,
+      "long": 0,
+      "ttft95": 20.264294461594545
+    },
+    {
+      "tpot": 44.62431008985276,
+      "pure": 42.3142,
+      "pd": 57.14469,
+      "ttft": 11.488867767800693,
+      "out": 366.01773569322233,
+      "p95": 62.6025949997711,
+      "p99": 66.52907880663406,
+      "pa": 30.64361475800979,
+      "rate": 2.6000023605820113,
+      "seconds": 69.94196593100787,
+      "long": 0,
+      "ttft95": 20.703806317190175
+    }
+  ],
+  "mean": {
+    "tpot": 44.49505762091842,
+    "pure": 42.02732,
+    "pd": 57.207375,
+    "ttft": 11.38630087935977,
+    "out": 367.5509594932986,
+    "p95": 62.43482234858675,
+    "p99": 66.50085900255363,
+    "pa": 30.47145616850321,
+    "rate": 2.6000211425634028,
+    "seconds": 69.65141788900655,
+    "long": 0,
+    "ttft95": 20.48405038939236
+  },
+  "pins": {
+    "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "vllm-ascend": "7dcdb690caf879a17ab07382880d5773f5202e20"
+  },
+  "env": {
+    "da": {},
+    "ffn": {
+      "MK_CAM_D_VECTOR_SPANS": "QS",
+      "MK_CAM_GMM_D_MIN_N_GROUP": "3,4",
+      "MK_CAM_GMM_P_MIN_N_GROUP": "4,10"
+    },
+    "pa": {}
+  },
+  "libraries": {
+    "_C_ascend.cpython-312-aarch64-linux-gnu.so": "99307f812a02994bb78ed42d801e2793dc95392a8ac7c42f02e0b7c5f8663280",
+    "libafd_async_opapi_v2.so": "fdb428fc84ae9c83c05b6ea64c2a76c6e8cd54e662faaf35c1404e2478326a25",
+    "libmega.so": "6fdfaf89ff832c7b62d9a14653341596a313a0b518780231a0284db813873f73",
+    "libmk_cam_service_ops.so": "c9d5f5f34a4ecf79c63bf6b4142b1b7d4ff2124dcd5843dd364093799f6b1cad"
+  },
+  "manifest": "5a0972f0ac4fe8c2d7f5b12a9f48ed7e0b6835bcd2a84ff14870b7699bd7736c",
+  "package_sha256": "afcf6ec884dceab3d3eba76b6cfcbc1178f6dd5127088433bebd7dd8ec75dd89",
+  "manager_sha256": "cedc2ef80e4dded6aeb7813960503cf6b511cdcf19ca887476a530c63cdc5078",
+  "callback_sha256": "a356cb4236e3ccbe722601b975b3de836dfc112ac5d8c87cdca247e6a7b7a4c5",
+  "files": 29,
+  "overlay_files": 3,
+  "afd_code": "baa0973a2f4485197443a44d0a9cb7db8aafc947",
+  "mega_code": "eda5dec3c644c68f7c7a05df4dea323fdfb83ba9",
+  "measured_mega_source": "05ef51b0d8a588509e17e4dec9788b383459f43c",
+  "measured_mega_tree": "0626129f84185b7092c44407e2fcc76c35184914",
+  "source_files": 177,
+  "device_objects": 19
+}

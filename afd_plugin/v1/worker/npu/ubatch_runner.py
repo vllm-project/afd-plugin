@@ -9,6 +9,7 @@ from copy import copy
 from functools import partial
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -34,7 +35,9 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, build_attn_sta
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from afd_plugin.compat.npu.forward_context import set_afd_parent_rows
+from afd_plugin.config import is_v41_attention, parse_afd_config
 from afd_plugin.compat.npu.runtime_config import uses_async_cam_dbo
+from afd_plugin.compat.npu.v41_prompt_tail import effective_prefill_mask
 from afd_plugin.execution_plan import resolve_execution_plan
 from afd_plugin.compat.patches.npu.mrv2_ubatching import (
     use_async_cam_child_dp_metadata,
@@ -90,6 +93,12 @@ class NPUUBatchRunner(UBatchRunner):
         )
         self._execution_plan = resolve_execution_plan(vllm_config)
         self._uses_dbo = self._execution_plan.uses_dbo
+        self._varlen_prefill_graphs = (
+            is_v41_attention(vllm_config)
+            and parse_afd_config(vllm_config).connector_extra_config.get("cam_v2_pd_role")
+            == "pa"
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+        )
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1, timeout=timeout_s)
         self._prepared_state: UBatchState | None = None
         hf_config = vllm_config.model_config.hf_text_config
@@ -104,6 +113,7 @@ class NPUUBatchRunner(UBatchRunner):
         self._stage_rope_buffers: list[dict[str, dict[str, torch.Tensor]]] = [
             {} for _ in range(self.num_ubatches)
         ]
+        self._capture_uniform_token_count: int | None = None
         self.stage_attn_groups: list[list[list[AttentionGroup]]] = []
         with set_current_vllm_config(vllm_config):
             for _ in range(self.num_ubatches):
@@ -209,6 +219,41 @@ class NPUUBatchRunner(UBatchRunner):
             if cudagraph_mode == CUDAGraphMode.FULL
             else input_batch.num_tokens
         )
+        query_start_loc = input_batch.query_start_loc
+        query_start_loc_np = input_batch.query_start_loc_np
+        seq_lens = input_batch.seq_lens
+        seq_lens_np = input_batch.seq_lens_np
+        seq_lens_upper = input_batch.seq_lens_cpu_upper_bound
+        # Native token-midpoint splits may put every request in either child.
+        # Fix BOTH capture and replay request extents to the native per-stage
+        # capacity; padding keeps zero query length and cannot touch real KV.
+        # Decode twins carry uniform_token_count and must keep their original
+        # metadata capacity: their stage token count can be as low as 1 while
+        # the request capacity is max_num_reqs (64), which would violate the
+        # attention metadata constraint if padded.
+        pad_prefill = (
+            self._varlen_prefill_graphs
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and self._capture_uniform_token_count is None
+        )
+        if pad_prefill:
+            capacity = self.ubatch_seq_lens[ubatch_idx].shape[0]
+            if num_reqs > capacity:
+                raise ValueError("PA graph child exceeds its request metadata capacity")
+            query_start_loc = self.ubatch_query_start_loc[ubatch_idx]
+            seq_lens = self.ubatch_seq_lens[ubatch_idx]
+            query_start_loc[num_reqs + 1 :].fill_(num_input_tokens)
+            seq_lens[num_reqs:].zero_()
+            query_start_loc_np = np.pad(
+                query_start_loc_np,
+                (0, capacity - num_reqs),
+                constant_values=num_input_tokens,
+            )
+            seq_lens_np = np.pad(seq_lens_np, (0, capacity - num_reqs))
+            padded_upper = torch.zeros(capacity, dtype=seq_lens_upper.dtype)
+            padded_upper[:num_reqs].copy_(seq_lens_upper)
+            seq_lens_upper = padded_upper
+            num_reqs = capacity
         if self._shares_mla_block_tables:
             # Native dummy and live tables share persistent input storage. The
             # target MLA task retains the table captured in its kwargs, so
@@ -230,10 +275,16 @@ class NPUUBatchRunner(UBatchRunner):
                     for table in block_tables
                 )
                 self._stage_block_tables[ubatch_idx] = buffers
-            stage_block_tables = tuple(
-                buffer[: table.shape[0]].copy_(table)
-                for buffer, table in zip(buffers, block_tables, strict=True)
-            )
+            if pad_prefill:
+                for buffer, table in zip(buffers, block_tables, strict=True):
+                    buffer.zero_()
+                    buffer[: table.shape[0]].copy_(table)
+                stage_block_tables = tuple(buffer[:num_reqs] for buffer in buffers)
+            else:
+                stage_block_tables = tuple(
+                    buffer[: table.shape[0]].copy_(table)
+                    for buffer, table in zip(buffers, block_tables, strict=True)
+                )
         extra = None
         if hasattr(self.model_state, "prepare_ubatch_views"):
             from afd_plugin.model_executor.models.npu.v41_microbatch import (
@@ -241,6 +292,13 @@ class NPUUBatchRunner(UBatchRunner):
             )
 
             extra = V41StageMetadata(input_batch.positions[:num_input_tokens])
+        # Reuse vLLM's prompt-tail decode admission rule. Padded request slots
+        # are decode-shaped (False), just as AscendModelState.prepare_attn
+        # already builds them in the non-ubatch path.
+        is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
+        is_prefilling_np[: input_batch.num_reqs] = effective_prefill_mask(
+            input_batch, input_batch.num_reqs
+        )
         metadata = build_attn_metadata(
             model_specific_attn_metadata=extra,
             attn_groups=self.stage_attn_groups[ubatch_idx],
@@ -249,12 +307,12 @@ class NPUUBatchRunner(UBatchRunner):
             num_tokens=num_input_tokens,
             num_actual_tokens=input_batch.num_tokens,
             num_input_tokens=num_input_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np),
+            query_start_loc_gpu=query_start_loc,
+            query_start_loc_cpu=torch.from_numpy(query_start_loc_np),
             max_query_len=int(input_batch.num_scheduled_tokens.max(initial=0)),
-            seq_lens=input_batch.seq_lens,
-            seq_lens_np=input_batch.seq_lens_np,
-            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+            seq_lens=seq_lens,
+            seq_lens_np=seq_lens_np,
+            seq_lens_cpu_upper_bound=seq_lens_upper,
             max_seq_len=self.model_state.max_model_len,
             block_tables=stage_block_tables,
             slot_mappings=slot_mappings,
@@ -273,7 +331,7 @@ class NPUUBatchRunner(UBatchRunner):
                     kv_cache_config,
                 )
             ),
-            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
+            is_prefilling=torch.from_numpy(is_prefilling_np),
             for_cudagraph_capture=for_capture,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
         )
@@ -312,6 +370,7 @@ class NPUUBatchRunner(UBatchRunner):
             and isinstance(input_batch, AscendInputBatch)
             and is_decode_pair(input_batch)
         )
+        self._capture_uniform_token_count = batch_desc.uniform_token_count
         self.model_state.prepare_attn = (
             self._prepare_decode_child if self._decode_pair else self._prepare_attn
         )

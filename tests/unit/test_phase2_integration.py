@@ -389,4 +389,3 @@ def test_private_engram_serial_microbatch_rejected() -> None:
     ):
         err = v41_dbo.v41_ubatch_error(cfg)
     assert err is not None
-

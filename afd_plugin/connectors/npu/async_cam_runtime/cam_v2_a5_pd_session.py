@@ -139,6 +139,7 @@ class CamV2A5PDSession(CamV2A5Session):
         num_pa_dps: int | None = None,
         dispatch_dtype: str = "mxfp8",
         pa_comm_round_tokens: int = PA_ROUND_LIMIT,
+        use_graph_cam_ops: bool = False,
     ) -> None:
         if not 1 <= da_window_count <= DA_MAX_WINDOWS:
             raise ValueError(
@@ -182,6 +183,7 @@ class CamV2A5PDSession(CamV2A5Session):
             tp,
             self.pa_rows,
             role_sources=max(pa_mask.bit_count(), da_mask.bit_count()),
+            use_graph_cam_ops=use_graph_cam_ops,
         )
         # Keep global rank IDs for startup and teardown. Independent role
         # owners may compact the DA sources into their own communication
@@ -199,6 +201,8 @@ class CamV2A5PDSession(CamV2A5Session):
         if (pd_role == "shared_ffn") != (topology.world_rank >= topology.attn_size):
             raise ValueError("CAM V2 PD role and FFN rank disagree")
         self._closing = False
+        self.pa_window_count = 1
+        self._pa_arenas: tuple[dict[str, torch.Tensor], ...] = ()
         self.da_window_count = da_window_count
         self.dispatch_fp8 = dispatch_dtype == "mxfp8"
         if pd_role == _DA:
@@ -218,7 +222,10 @@ class CamV2A5PDSession(CamV2A5Session):
         # The F endpoint consumes both layouts, never dispatches on either.
         if self.pd_role == _PA:
             self.dispatch_limits = DispatchLimits(
-                1, 1, min(self.capacity, CAM_V2_SOURCE_ROWS), self.pa_round_tokens
+                self.pa_window_count,
+                self.pa_window_count,
+                min(self.capacity, CAM_V2_SOURCE_ROWS),
+                self.pa_round_tokens,
             )
         elif self.pd_role == _DA:
             self.dispatch_limits = DispatchLimits(
@@ -244,8 +251,19 @@ class CamV2A5PDSession(CamV2A5Session):
             * EXPERT_ALIGNMENT
         )
 
+    @property
+    def persistent_da_rows(self) -> int:
+        """Bound the Persistent consumer, without shrinking registered DA windows."""
+        if os.getenv("AFD_V41_COMPACT_DA_FFN") != "1":
+            return self.da_rows
+        # BatchPoll::take_da checks per-expert padding before coalescing
+        # publications. One complete publication must always fit on its own.
+        member = DA_WINDOW_TOKENS * self.topk
+        reserve = self.topology.expert_per_rank * EXPERT_ALIGNMENT
+        return min(self.da_rows, member + reserve)
+
     def allocation_signature(self, hccl_mib: str) -> tuple[int | str, ...]:
-        # DA ranks negotiate their window count separately via da_offer.
+        # Each Attention role negotiates its own window count at startup.
         return (
             CAM_V2_SOURCE_ROWS,
             hccl_mib,
@@ -264,8 +282,9 @@ class CamV2A5PDSession(CamV2A5Session):
         )
 
     def initialize(self, device: str, group_name: str) -> None:
-        if self.startup.mode != "eager":
-            raise ValueError("CAM V2 PD requires eager execution")
+        mode = self.startup.mode.lower()
+        if mode not in ("eager", "full", "full_decode_only", "graph"):
+            raise ValueError(f"CAM V2 PD does not support startup mode {self.startup.mode!r}")
         from afd_plugin import _C_ascend
 
         _configure_provider()
@@ -285,9 +304,18 @@ class CamV2A5PDSession(CamV2A5Session):
         self.layer_slot = {layer: slot for slot, layer in enumerate(self.layers)}
         if self.startup.da_window_count is not None:
             self.da_window_count = self.startup.da_window_count
-            self._bind_source_limits()
+        self.pa_window_count = getattr(self.startup, "pa_window_count", 1)
+        if self.pa_window_count != 1 and (
+            self.pa_window_count != 2
+            or self.da_window_count > 2
+            or not self.persistent_pd
+            or self.dp_width != 1
+            or (self.pd_role == _PA and not self._use_graph_cam_ops())
+        ):
+            raise ValueError("Invalid CAM V2 dual PA owner plan")
+        self._bind_source_limits()
         t = self.topology
-        for path, windows in ((_PA, 1), (_DA, self.da_window_count)):
+        for path, windows in ((_PA, self.pa_window_count), (_DA, self.da_window_count)):
             mask = self._source_masks[path]
             if not mask or self.pd_role not in (path, "shared_ffn"):
                 continue
@@ -335,6 +363,10 @@ class CamV2A5PDSession(CamV2A5Session):
             self._arenas[path] = owner.tensors(slot=0)
             if path == _DA:
                 self._bind_da_arenas(owner, self._arenas[path], audit)
+            else:
+                self._pa_arenas = self._role_arenas(
+                    owner, self._arenas[path], audit, windows, "PA"
+                )
             cam_logger.info(
                 "CAM V2 PD transport registered path=%s role=%s rank=%d "
                 "physical_device=%d network_layer=%d windows=%d rows=%d",
@@ -389,9 +421,19 @@ class CamV2A5PDSession(CamV2A5Session):
         # Lazy import keeps V1 and native CAM independent of BlockRT.
         from blockrt.models.mega_ffn.cam_service import RegisteredPD, RegisteredRole
 
+        if self.pa_window_count == 2:
+            from blockrt.models.mega_ffn import cam_service
+
+            if getattr(cam_service, "PA_LANE_VERSION", None) != 1:
+                raise ValueError("MegaFFN does not support CAM V2 dual PA windows")
         self._check_owner()
         roles = []
-        for path, rows in ((_PA, self.pa_rows), (_DA, self.da_rows)):
+        da_rows = self.persistent_da_rows
+        if da_rows != self.da_rows:
+            cam_logger.info(
+                "Persistent CAM V2 DA rows=%d full=%d", da_rows, self.da_rows
+            )
+        for path, rows in ((_PA, self.pa_rows), (_DA, da_rows)):
             owner = self._owners[path]
             mask = self._source_masks[path]
             audit = owner.audit()
@@ -445,7 +487,14 @@ class CamV2A5PDSession(CamV2A5Session):
         if self.pd_role == "da":
             super().dispatch(context, x, indices, weights, valid_rows)
             return
-        if self.pd_role != "pa" or self._cam_v2_pending is not None:
+        stage = context.metadata.stage_idx
+        window = 0 if self.pa_window_count == 1 else stage
+        if (
+            self.pd_role != "pa"
+            or stage < 0
+            or window >= self.pa_window_count
+            or window in self._pa_pending
+        ):
             raise RuntimeError("CAM V2 PD cannot dispatch this PA source invocation")
         rows = x.size(0)
         if (
@@ -473,26 +522,69 @@ class CamV2A5PDSession(CamV2A5Session):
                 x_input = x.new_zeros((1, self.hidden))
                 topk = indices.new_full((1, self.topk), -1)
                 weights = weights.new_zeros((1, self.topk))
-            a = self.arena
+            a = self._pa_arenas[window] if self.pa_window_count > 1 else self.arena
             generation = 1 + self.sequence * self._pa_span
             wire = self.dispatch_operands(x_input)
-            scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
-                *wire,
-                topk,
-                weights,
-                a["buffer"],
-                a["workspace"],
-                a["device_context"],
-                a["control"],
-                a["slot_credit"],
-                self.transport_ranks,
-                self.transport_rank,
-                rows,
-                generation,
-                self.layer_slot[context.metadata.layer_idx],
-                self.pa_round_tokens,
-            )
-            self._cam_v2_pending = CamV2Source(
+            if self._use_graph_cam_ops():
+                if self.dispatch_fp8:
+                    raise RuntimeError(
+                        "CAM V2 graph ops currently require BF16 dispatch"
+                    )
+                self.ensure_graph_txn_state(
+                    self.device,
+                    num_windows=self.pa_window_count,
+                    num_stages=stage + 1,
+                )
+                if not torch.npu.is_current_stream_capturing():
+                    self._graph_valid_tokens[stage].fill_(valid_rows)
+                dispatch_op = getattr(
+                    self.ops,
+                    "afd_cam_v2_dispatch_send_graph",
+                    None,
+                )
+                if dispatch_op is None:
+                    raise RuntimeError(
+                        "afd_cam_v2_dispatch_send_graph is not loaded"
+                    )
+                scratch = dispatch_op(
+                    x_input,
+                    self.sf,
+                    topk,
+                    weights,
+                    a["buffer"],
+                    a["workspace"],
+                    a["device_context"],
+                    a["control"],
+                    self._graph_issue_domain,
+                    self._graph_txn_cells[window],
+                    self._graph_valid_tokens[stage],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    rows,
+                    0,
+                    0,
+                    1,
+                    self.layer_slot[context.metadata.layer_idx],
+                    self.pa_round_tokens,
+                )
+            else:
+                scratch = self.comm_ops.afd_async_dispatch_send_arch35_v2(
+                    *wire,
+                    topk,
+                    weights,
+                    a["buffer"],
+                    a["workspace"],
+                    a["device_context"],
+                    a["control"],
+                    a["slot_credit"],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    rows,
+                    generation,
+                    self.layer_slot[context.metadata.layer_idx],
+                    self.pa_round_tokens,
+                )
+            self._pa_pending[window] = CamV2Source(
                 context,
                 x_input,
                 topk,
@@ -501,6 +593,7 @@ class CamV2A5PDSession(CamV2A5Session):
                 generation,
                 valid_rows,
                 rows,
+                window=window,
                 wire=wire if self.dispatch_fp8 else None,
                 consumer_stream=current,
             )
@@ -509,33 +602,65 @@ class CamV2A5PDSession(CamV2A5Session):
     def combine(self, stage: int, context: AFDTransferContext | None) -> torch.Tensor:
         if self.pd_role == "da":
             return super().combine(stage, context)
-        pending = self._cam_v2_pending
+        window = 0 if self.pa_window_count == 1 else stage
+        pending = self._pa_pending.get(window)
         if (
             pending is None
+            or pending.window != window
             or pending.context.metadata.stage_idx != stage
             or (context is not None and pending.context is not context)
         ):
             raise RuntimeError("CAM V2 PD return has no matching PA source batch")
-        t, a = self.topology, self.arena
+        t = self.topology
+        a = self._pa_arenas[window] if self.pa_window_count > 1 else self.arena
         with torch.npu.stream(self.stream):
-            values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
-                pending.indices,
-                a["buffer"],
-                a["device_context"],
-                a["return_control"],
-                a["slot_credit"],
-                self.transport_ranks,
-                self.transport_rank,
-                pending.output_rows,
-                (1 << t.ffn_size) - 1,
-                pending.generation,
-                self.pa_round_tokens,
-            )
+            if self._use_graph_cam_ops():
+                self.ensure_graph_txn_state(
+                    self.device,
+                    num_windows=self.pa_window_count,
+                    num_stages=stage + 1,
+                )
+                combine_op = getattr(
+                    self.ops,
+                    "afd_cam_v2_combine_recv_graph",
+                    None,
+                )
+                if combine_op is None:
+                    raise RuntimeError(
+                        "afd_cam_v2_combine_recv_graph is not loaded"
+                    )
+                values, _ = combine_op(
+                    pending.indices,
+                    a["buffer"],
+                    a["device_context"],
+                    a["return_control"],
+                    self._graph_txn_cells[window],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.output_rows,
+                    (1 << t.ffn_size) - 1,
+                    0,
+                    self.pa_round_tokens,
+                )
+            else:
+                values, _ = self.comm_ops.afd_async_combine_recv_arch35_v2(
+                    pending.indices,
+                    a["buffer"],
+                    a["device_context"],
+                    a["return_control"],
+                    a["slot_credit"],
+                    self.transport_ranks,
+                    self.transport_rank,
+                    pending.output_rows,
+                    (1 << t.ffn_size) - 1,
+                    pending.generation,
+                    self.pa_round_tokens,
+                )
             output = pending.restore_output(values)
         # A DBO peer can submit CR to free the shared PA window. Fence the
         # stream that consumes the result, not the thread executing the hook.
         self._submit_attention_return(output, pending.consumer_stream)
-        self._cam_v2_pending = None
+        del self._pa_pending[window]
         return output
 
     def _select(self) -> tuple[str, int, torch.Tensor] | None:
@@ -776,8 +901,9 @@ class CamV2A5PDSession(CamV2A5Session):
             if not (self.persistent_pd and self.startup.failed_before_service_ready()):
                 raise RuntimeError("CAM V2 PD receiver must exit before owner shutdown")
             self.stream.synchronize()
-        for arena in self._da_arenas:
+        for arena in (*self._pa_arenas, *self._da_arenas):
             arena.clear()
+        self._pa_arenas = ()
         self._da_arenas = ()
         for arena in self._arenas.values():
             arena.clear()

@@ -36,6 +36,24 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+def _record_stop8_children(executor) -> None:
+    """Report inherited worker statuses after native shutdown, once per worker."""
+    import os
+
+    try:
+        for worker in executor.workers:
+            child = worker.proc
+            line = (
+                f"AFD_STOP8 parent={os.getpid()} child={child.pid} "
+                f"exitcode={child.exitcode}\n"
+            )
+            os.write(2, line.encode("ascii"))
+    except Exception as exc:
+        # Reject missing status in the external audit. Preserve server cleanup.
+        with suppress(Exception):
+            os.write(2, f"AFD_STOP8 error={type(exc).__name__}\n".encode("ascii"))
+
+
 # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
 # vllm/v1/engine/core.py::EngineCore.shutdown.
 # Patch reason: AFD FFN daemon engines skip scheduler/KV setup, so upstream
@@ -53,6 +71,7 @@ def shutdown(self):
         model_executor = getattr(self, "model_executor", None)
         if model_executor is not None:
             model_executor.shutdown()
+            _record_stop8_children(model_executor)
         with suppress(Exception):
             gc.unfreeze()
         core_module.cleanup_dist_env_and_memory()
@@ -63,6 +82,7 @@ def shutdown(self):
     self.structured_output_manager.clear_backend()
     if self.model_executor:
         self.model_executor.shutdown()
+        _record_stop8_children(self.model_executor)
     if self.scheduler:
         self.scheduler.shutdown()
 

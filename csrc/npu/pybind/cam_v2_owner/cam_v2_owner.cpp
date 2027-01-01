@@ -322,14 +322,14 @@ public:
 
         memory_ = std::make_unique<symmetric::SymmetricMemory>(num_bytes, use_huge1g_page);
         buffer = memory_->ptr;
-        if (pa_device_rounds_) {
+        for (int slot = 0; pa_device_rounds_ && slot < window_count_; ++slot) {
             afd::AfdPaDeviceRoundLedger ledger{};
             ledger.mode = afd::kAfdPaDeviceRoundMode;
-            ACL_CHECK(aclrtMemcpy(window_base(0) + kPaDeviceLedgerOffset, sizeof(ledger), &ledger, sizeof(ledger),
+            ACL_CHECK(aclrtMemcpy(window_base(slot) + kPaDeviceLedgerOffset, sizeof(ledger), &ledger, sizeof(ledger),
                 ACL_MEMCPY_HOST_TO_DEVICE));
             afd::PaIndependentRounds source_rounds{};
             source_rounds.enabled = (pa_independent_sources_ || dp_width_) ? afd::kPaIndependentRoundsMode : 0;
-            ACL_CHECK(aclrtMemcpy(window_base(0) + afd::kPaIndependentRoundsOffset, sizeof(source_rounds),
+            ACL_CHECK(aclrtMemcpy(window_base(slot) + afd::kPaIndependentRoundsOffset, sizeof(source_rounds),
                 &source_rounds, sizeof(source_rounds), ACL_MEMCPY_HOST_TO_DEVICE));
         }
         for (int group = 0; group < local_execution_count(); ++group) {
@@ -972,10 +972,11 @@ public:
             "Native AFD window_count must be between 1 and ", kMaxWindowCount);
         TORCH_CHECK(execution_groups == 1 || (execution_groups == kMaxExecutionGroups && window_count == 2),
             "Two Native execution groups require two registered windows");
+        const bool paired_pa = window_count == 2 && role_mask && dp_width == 1 && !fp8 && !pa_independent_sources;
         TORCH_CHECK(!pa_device_rounds ||
-            (window_count == 1 && execution_groups == 1 &&
+            ((window_count == 1 || paired_pa) && execution_groups == 1 &&
              kMaxTokensPerRank == AfdNativeCapacity::kPaCommunicationRoundTokens),
-            "Native AFD PA device rounds require one window, one execution group and the 32K dispatch build");
+            "Native AFD PA device rounds require one window or paired BF16 compact windows and the 32K build");
         const auto attention_mask = (1 << (SourceSlots(physical_ranks))) - 1;
         TORCH_CHECK(pa_member_mask >= 0 && (pa_member_mask & ~attention_mask) == 0 &&
             (pa_device_rounds || pa_member_mask == 0), "Invalid static PA source membership");
@@ -986,7 +987,7 @@ public:
             const auto sources = afd::CountRoleSources(role_mask);
             TORCH_CHECK((role_mask & ~static_cast<unsigned>(attention_mask)) == 0 &&
                 sources > 0 &&
-                execution_groups == 1 && (!pa_device_rounds || window_count == 1) &&
+                execution_groups == 1 &&
                 (rank >= SourceSlots(physical_ranks) || afd::RoleSourceOrdinal(role_mask, rank) >= 0) &&
                 (!pa_device_rounds || role_mask == static_cast<unsigned>(pa_member_mask)),
                 "Invalid CAM V2 compact role owner contract");

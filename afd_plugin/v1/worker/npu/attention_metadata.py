@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import torch
 from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata, AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
 from vllm_ascend.attention.mla_v1 import AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -91,6 +92,32 @@ def materialize_attention_metadata(
             )
             metadata.decode.sin = _own_rope(
                 metadata.decode.sin, "decode.sin", rope_buffers, rope_capacity
+            )
+        return
+
+    if isinstance(metadata, AscendDSAV41Metadata):
+        # V4.1 stores RoPE proxies directly on the metadata object and does
+        # not inherit AscendDSAMetadata. Keep the same stage-owned storage
+        # contract as the generic DSA path so captured pointers track replay.
+        if metadata.cos is None:
+            return
+        # Preserve the builder's exact per-config/group positions. Rebuilding
+        # from the flat batch positions can drop V4.1 compressor/SWA mappings.
+        cos = metadata.cos
+        if rope_buffers is None:
+            # RopeDataProxy has no clone(); materialize fresh tensors below.
+            owned_data = {
+                config_key: {
+                    group: (cos_value.clone(), sin_value.clone())
+                    for group, (cos_value, sin_value) in groups.items()
+                }
+                for config_key, groups in cos._data.items()
+            }
+            metadata.cos = RopeDataProxy(owned_data)
+            metadata.sin = RopeDataProxy(owned_data, is_cos=False)
+        else:
+            metadata.cos, metadata.sin = cos.copy_to_buffers(
+                rope_buffers, rope_capacity
             )
         return
 

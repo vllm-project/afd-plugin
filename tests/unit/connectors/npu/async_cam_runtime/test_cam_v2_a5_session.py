@@ -60,7 +60,9 @@ def cam_v2_attention(monkeypatch, request):
         torch,
         "npu",
         SimpleNamespace(
-            current_stream=lambda device: stream, stream=lambda stream: nullcontext()
+            current_stream=lambda device: stream,
+            stream=lambda stream: nullcontext(),
+            is_current_stream_capturing=lambda: False,
         ),
         raising=False,
     )
@@ -366,6 +368,60 @@ def test_window_returns_match_original_generation_and_context(cam_v2_attention):
 
 
 @pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_are_per_stage_with_one_window(cam_v2_attention):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.ops = SimpleNamespace(
+        afd_cam_v2_dispatch_send_graph=lambda *args: (
+            torch.empty(1),
+            torch.empty(1),
+        ),
+        afd_cam_v2_combine_recv_graph=lambda *args: (x, None),
+    )
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session._da_arenas = tuple(
+        {name: torch.empty_like(value) for name, value in session.arena.items()}
+        for _ in range(1)
+    )
+    second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
+    with session.attention_step():
+        session.dispatch(context, x.expand(3, -1), routes.expand(3, -1), weights.expand(3, -1), 3)
+        session.combine(0, context)
+        session.dispatch(second, x.expand(2, -1), routes.expand(2, -1), weights.expand(2, -1), 2)
+        session.combine(1, second)
+    assert len(session._graph_txn_cells) == 1
+    assert len(session._graph_valid_tokens) == 2
+    assert session._graph_valid_tokens[0].data_ptr() != session._graph_valid_tokens[1].data_ptr()
+    assert session._graph_valid_tokens[0].item() == 3
+    assert session._graph_valid_tokens[1].item() == 2
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_capture_guard_skips_overwrite(cam_v2_attention, monkeypatch):
+    torch = pytest.importorskip("torch")
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session.set_graph_valid_tokens(3, 0)
+    monkeypatch.setattr(
+        torch.npu, "is_current_stream_capturing", lambda: True, raising=False
+    )
+    session.set_graph_valid_tokens(2, 0)
+    assert session._graph_valid_tokens[0].item() == 3
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_graph_valid_tokens_default_stage_zero(cam_v2_attention):
+    session, context, x, routes, weights = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    session.set_graph_valid_tokens(7)
+    assert len(session._graph_valid_tokens) == 1
+    assert session._graph_valid_tokens[0].item() == 7
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
 def test_two_stages_can_reuse_one_retired_window(cam_v2_attention):
     session, first, x, routes, weights = cam_v2_attention
     second = SimpleNamespace(metadata=SimpleNamespace(stage_idx=1, layer_idx=1))
@@ -417,3 +473,124 @@ def test_da_contiguous_batch_and_padding(cam_v2_attention, rows, valid):
     assert result.shape == x.shape
     assert torch.equal(result[:valid], x[:valid])
     assert not torch.count_nonzero(result[valid:])
+
+
+class _FakeEvent:
+    """Minimal Event()/record()/synchronize() seam for CPU-only tests."""
+
+    def __init__(self, trace):
+        self._trace = trace
+
+    def record(self):
+        self._trace.append("record")
+
+    def synchronize(self):
+        self._trace.append("sync")
+
+
+def _trace_ring_copies(monkeypatch, torch):
+    """Append ('copy', values) / 'record' / 'sync' to a shared order trace."""
+    trace = []
+    monkeypatch.setattr(
+        torch.npu, "Event", lambda: _FakeEvent(trace), raising=False
+    )
+    original_copy = torch.Tensor.copy_
+
+    def copy(tensor, src, *args, **kwargs):
+        trace.append(("copy", tuple(src.tolist())))
+        return original_copy(tensor, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    return trace
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_ring_slot_overwrite_waits_for_previous_copy(cam_v2_attention, monkeypatch):
+    torch = pytest.importorskip("torch")
+    session, _, _, _, _ = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    trace = _trace_ring_copies(monkeypatch, torch)
+    for step in range(9):
+        counts = [step + 1, step + 101]
+        session.set_graph_valid_tokens_per_stage(counts)
+        assert session._graph_valid_tokens_packed[:2].tolist() == counts
+    # Eight slots fill without waiting; the ninth call reuses slot 0 and must
+    # synchronize its previous event before staging the new values.
+    assert trace == [
+        entry
+        for step in range(8)
+        for entry in (("copy", (step + 1, step + 101)), "record")
+    ] + ["sync", ("copy", (9, 109)), "record"]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_ring_growth_waits_all_events_and_keeps_packed_values(
+    cam_v2_attention, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    session, _, _, _, _ = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    trace = _trace_ring_copies(monkeypatch, torch)
+    session.set_graph_valid_tokens_per_stage([1, 101])
+    session.set_graph_valid_tokens_per_stage([2, 102])
+    # Growing to three stages carries the old packed values into the new
+    # device tensor, then retires both outstanding events before the old CPU
+    # ring is released, and only then stages the new copy.
+    session.set_graph_valid_tokens_per_stage([3, 103, 203])
+    assert trace[:4] == [
+        ("copy", (1, 101)),
+        "record",
+        ("copy", (2, 102)),
+        "record",
+    ]
+    assert trace[4] == ("copy", (2, 102))
+    assert trace[5:7] == ["sync", "sync"]
+    assert trace[7:] == [("copy", (3, 103, 203)), "record"]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 1, 32768, 512)], indirect=True)
+def test_capture_skips_ring_copy_and_event(cam_v2_attention, monkeypatch):
+    torch = pytest.importorskip("torch")
+    session, _, _, _, _ = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=1, max_inflight=2)
+    trace = _trace_ring_copies(monkeypatch, torch)
+    session.set_graph_valid_tokens_per_stage([5, 105])
+    settled = list(trace)
+    ring_index = session._graph_valid_tokens_ring_idx
+    monkeypatch.setattr(
+        torch.npu, "is_current_stream_capturing", lambda: True, raising=False
+    )
+    session.set_graph_valid_tokens_per_stage([6, 106])
+    assert trace == settled
+    assert session._graph_valid_tokens_ring_idx == ring_index
+    assert session._graph_valid_tokens_packed[:2].tolist() == [5, 105]
+
+
+@pytest.mark.parametrize("cam_v2_attention", [("da", 2, 32768, 512)], indirect=True)
+def test_set_graph_valid_tokens_per_stage_rotates_cpu_ring_slots(
+    cam_v2_attention, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    session, _, _, _, _ = cam_v2_attention
+    session._graph_cam_ops = True
+    session.dispatch_limits = SimpleNamespace(window_count=2, max_inflight=2)
+    _trace_ring_copies(monkeypatch, torch)
+    for step in range(10):
+        counts = [step + 1, step + 101]
+        session.set_graph_valid_tokens_per_stage(counts)
+        assert session._graph_valid_tokens_packed[:2].tolist() == counts
+    assert session._graph_valid_tokens_cpu is not None
+    assert session._graph_valid_tokens_cpu.ndim == 2
+    ring_slots = session._graph_valid_tokens_cpu.shape[0]
+    assert ring_slots == 8
+    assert session._graph_valid_tokens_ring_idx == 10 % ring_slots
+    # Steps 2..9 occupy distinct ring slots without overwriting prior active rows.
+    for step in range(2, 10):
+        expected_slot = step % ring_slots
+        assert session._graph_valid_tokens_cpu[expected_slot, :2].tolist() == [
+            step + 1,
+            step + 101,
+        ]
