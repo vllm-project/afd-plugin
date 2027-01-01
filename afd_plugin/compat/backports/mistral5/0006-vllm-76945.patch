@@ -1,0 +1,98 @@
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json
+index 87b842106b910b8f6758d460db90d013b64c54f8..0988ab499e57a7e57e0f3d0f858e8530c03e90ab 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json
+@@ -1,13 +1,13 @@
+ {
+     "1": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], true],
+     "2": [16, [[128, 16], [1, 1], false], [[128, 16], [1, 1], false], [8, 8], true],
+-    "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], false],
++    "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false],
+     "8": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false],
+-    "16": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], true],
+-    "32": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], true],
+-    "64": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], true],
+-    "128": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 4], true],
+-    "256": [16, [[512, 16], [2, 1], false], [[512, 16], [2, 1], false], [4, 4], true],
++    "16": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], true],
++    "32": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], true],
++    "64": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], true],
++    "128": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], true],
++    "256": [16, [[512, 16], [2, 1], false], [[512, 16], [2, 1], false], [8, 4], true],
+     "512": [32, [[512, 32], [2, 1], false], [[512, 32], [2, 1], false], [4, 4], true],
+     "1024": [32, [[512, 32], [2, 1], false], [[512, 32], [2, 1], false], [4, 4], true],
+     "2048": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true],
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json
+index d3ecf3aa6f8e90bd9c3e6e935e5c3d67c22647ba..2616a7d21cacadc5857d1dc0ba1fc36251b5af78 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json
+@@ -1,13 +1,13 @@
+ {
+-    "1": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 4], true],
++    "1": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], true],
+     "2": [16, [[128, 16], [1, 1], false], [[128, 16], [1, 1], false], [4, 8], false],
+     "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false],
+     "8": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false],
+     "16": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 8], false],
+-    "32": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], false],
+-    "64": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], false],
+-    "128": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 8], false],
+-    "256": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 4], true],
++    "32": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false],
++    "64": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false],
++    "128": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 8], false],
++    "256": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], true],
+     "512": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], true],
+     "1024": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], true],
+     "2048": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 4], true],
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json
+index 01a574539d2bbfb67d2750bcb28a358528038be1..354e512292fa4a13d1e99427d103fe1b652114bf 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json
+@@ -1,15 +1,15 @@
+ {
+     "1": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false],
+     "2": [16, [[128, 16], [1, 1], false], [[256, 16], [2, 1], false], [4, 8], false],
+-    "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 4], false],
++    "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false],
+     "8": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false],
+-    "16": [32, [[256, 32], [2, 1], false], [[128, 32], [1, 1], false], [8, 4], false],
++    "16": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false],
+     "32": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false],
+     "64": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false],
+     "128": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false],
+-    "256": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 4], false],
+-    "512": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 4], false],
+-    "768": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 4], false],
++    "256": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
++    "512": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
++    "768": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
+     "1024": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
+     "1280": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
+     "1536": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false],
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json
+index 347b37ba46efff0718a1817aac56c11b52995c83..453103f763a83b9a10120f35ff1dcc8b32f87ff0 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json
+@@ -1 +1 @@
+-{"1": [16, [[256, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 8], false], "2": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 8], false], "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false], "8": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [4, 4], false], "16": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [4, 4], false], "32": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "64": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "128": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false], "256": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "512": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "768": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "1024": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false], "1280": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 8], false], "1536": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 8], false], "1792": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "2048": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "2560": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 4], true], "3072": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "3584": [128, [[128, 128], [1, 1], false], [[256, 128], [2, 1], false], [4, 4], false], "4096": [128, [[128, 128], [1, 1], false], [[256, 128], [2, 1], false], [4, 4], false], "8192": [128, [[256, 128], [2, 1], false], [[256, 128], [2, 1], false], [4, 4], false]}
++{"1": [16, [[256, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 8], false], "2": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 8], false], "4": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false], "8": [16, [[256, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false], "16": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "32": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "64": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "128": [16, [[512, 16], [2, 1], false], [[128, 16], [1, 1], false], [8, 4], false], "256": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "512": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "768": [16, [[512, 16], [2, 1], false], [[256, 16], [2, 1], false], [8, 4], false], "1024": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 4], false], "1280": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 8], false], "1536": [32, [[512, 32], [2, 1], false], [[256, 32], [2, 1], false], [4, 8], false], "1792": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "2048": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "2560": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 4], true], "3072": [64, [[512, 64], [2, 1], false], [[256, 64], [2, 1], false], [4, 8], true], "3584": [128, [[128, 128], [1, 1], false], [[256, 128], [2, 1], false], [4, 4], false], "4096": [128, [[128, 128], [1, 1], false], [[256, 128], [2, 1], false], [4, 4], false], "8192": [128, [[256, 128], [2, 1], false], [[256, 128], [2, 1], false], [4, 4], false]}
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
+index 4254d0ce75fb9e7fd94ef1f4bf10d2572fe67685..4f2741c6a8a1d02d38bb2900d2f05ce6964fc50d 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
+@@ -9,7 +9,13 @@ the FlashInfer `cute_dsl_fused_moe` tactic. A call takes the smallest bucket
+ holding its token count, or the largest. A shape without a table runs
+ FlashInfer's default tactic.
+ 
+-The B300 tables were tuned on GB300. Where ranks tuned different picks, the
++Leave out the tactics that can hang FlashInfer < 0.7.8
++([flashinfer#10950](https://github.com/flashinfer-ai/flashinfer/issues/10950)): route
++tile 16 with a `[2, 1]` FC1 cluster and FC1 `k_steps` 4, for example
++`[16, [[256, 16], [2, 1], false], ..., [4, 4], false]`.
++
++The B300 tables were tuned on GB300, before those tactics were known: such picks have
++FC1 `k_steps` 8 here instead of the tuned 4. Where ranks tuned different picks, the
+ table holds rank 0's.
+ 
+ FlashInfer 0.7.7's FC1 can hang when other kernels compete for SMs if the route tile

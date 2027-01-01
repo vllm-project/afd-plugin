@@ -1,0 +1,113 @@
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a4d773d0ccadddf1a7d5424b2424612624..687e033601ccabecbc970a4b5c2fc2bd62388197 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -94,6 +94,9 @@ class LogitsProcessor(PluggableLayer):
+         # required for RL training-inference consistency.
+         model_config = get_current_vllm_config().model_config
+         self.head_dtype = model_config.head_dtype if model_config is not None else None
++        # Whether a quantized head may compute in its own dtype and be cast to
++        # head_dtype. Only for drafters, whose logits need not be exact.
++        self.allow_quantized_head = False
+ 
+     def forward(
+         self,
+@@ -155,10 +158,14 @@ class LogitsProcessor(PluggableLayer):
+         if not isinstance(
+             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+         ):
+-            raise ValueError(
+-                "A head_dtype different from the model dtype is only "
+-                "supported for an unquantized lm_head."
+-            )
++            if not self.allow_quantized_head:
++                raise ValueError(
++                    "A head_dtype different from the model dtype is only "
++                    "supported for an unquantized lm_head."
++                )
++            return lm_head.quant_method.apply(
++                lm_head, hidden_states, bias=embedding_bias
++            ).to(self.head_dtype)
+         if (
+             self.head_dtype == torch.float32
+             and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/config.py b/vllm/v1/worker/gpu/spec_decode/dspark/config.py
+index 716582d1526b32e809dfe26c5bee35bb94dfc6ac..e20ca5d6753e4335dc70d46f0d7b27fce1aad85c 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/config.py
+@@ -9,9 +9,6 @@ from vllm.config.speculative import (
+ )
+ from vllm.platforms import current_platform
+ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+-from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+-    check_draft_lm_head_quantization,
+-)
+ 
+ if TYPE_CHECKING:
+     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+@@ -190,7 +187,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
+                     "DeepSeek-V4/V4.1 DSpark drafters, and as 'fp8' by the Muse "
+                     "Spark DSpark drafter on ROCm"
+                 )
+-            check_draft_lm_head_quantization(spec)
+ 
+         assert spec.target_model_config is not None
+         _validate_qwen3_omni_dspark(
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/config.py b/vllm/v1/worker/gpu/spec_decode/eagle/config.py
+index 03baf8007ae52b0ae02bf6bce979ee341e3f46b6..bf2b0f019e1410b81623be7ee9dbb634bd5a8138 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/config.py
+@@ -18,19 +18,6 @@ def wrap_eagle_hf_config(spec: SpeculativeConfig, method: str) -> None:
+     spec.update_arch_()
+ 
+ 
+-def check_draft_lm_head_quantization(spec: SpeculativeConfig) -> None:
+-    draft = spec.draft_model_config
+-    if (
+-        spec.draft_lm_head_quantization is not None
+-        and draft is not None
+-        and draft.head_dtype != draft.dtype
+-    ):
+-        raise ValueError(
+-            "draft_lm_head_quantization needs the lm_head to run in the "
+-            f"model dtype, got head_dtype={draft.head_dtype}."
+-        )
+-
+-
+ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
+     base_method = "eagle"
+     speculator_class = "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator"
+@@ -53,10 +40,6 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
+         assert cls.base_method is not None
+         wrap_eagle_hf_config(spec, cls.base_method)
+ 
+-    @classmethod
+-    def apply_options(cls, spec: SpeculativeConfig) -> None:
+-        check_draft_lm_head_quantization(spec)
+-
+     @classmethod
+     def supports_draft_eplb(cls, draft_model_config: ModelConfig) -> bool:
+         return draft_model_config.is_moe
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+index 229c5e299f97fb9caa0f1a158b27492fc60661e7..31d379034c17426c58c652ebb5c97243e3daa602 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -7,6 +7,7 @@ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig, replace
+ from vllm.lora.layers.base import BaseLayerWithLoRA
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization.online.lm_head import (
+     quantized_lm_head_copy,
+ )
+@@ -50,6 +51,10 @@ def share_target_lm_head(
+     """Install the target lm_head, or its quantized copy, on a drafter that
+     shares it. Returns the installed head, or None if the drafter keeps its own.
+     """
++    if quantization is not None:
++        for module in draft_model.modules():
++            if isinstance(module, LogitsProcessor):
++                module.allow_quantized_head = True
+     if quantization is not None and getattr(
+         draft_model, "quantizes_own_lm_head", False
+     ):

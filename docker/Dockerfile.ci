@@ -22,7 +22,7 @@ RUN ln -sf /usr/bin/python3 /usr/bin/python
 RUN mkdir -p afd_plugin && touch afd_plugin/__init__.py
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git jq && \
+    apt-get install -y --no-install-recommends git jq patch && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
