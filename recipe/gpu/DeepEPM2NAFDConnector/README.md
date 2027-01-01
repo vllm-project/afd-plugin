@@ -19,8 +19,9 @@ Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. DeepSeek-V4-Flash and Gemma 4 26B-A4B (its text
 model) provide `2a2f_{eager,graph}_dp2tp1.sh`. GLM-5.3 provides
-block-128 FP8 multi-pod prefill/decode recipes with an AFD decode. Each model README lists
-its exact filenames and defaults.
+block-128 FP8 multi-pod prefill/decode recipes with an AFD decode, and
+DeepSeek-V4.1-Flash `multipod_8p2a4f_graph.sh`, the same with its 2A4F decode
+(not run on GPUs yet). Each model README lists its exact filenames and defaults.
 
 ```text
 .
@@ -39,9 +40,10 @@ pod. The `prefill_decode_disaggregation` scripts run on the shared
 [disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
 see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
-GLM-5.3's run one role per pod on the
+GLM-5.3's and DeepSeek-V4.1-Flash's run one role per pod on the
 [multi-pod launcher](../common/README.md#multi-pod-prefilldecode); see the
-[GLM-5.3 README](glm_5_3/README.md).
+[GLM-5.3 README](glm_5_3/README.md) and the
+[DeepSeek-V4.1-Flash README](deepseek_v41_flash/README.md#prefilldecode-disaggregation).
 
 The recipes run the FFN on the
 [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md) by

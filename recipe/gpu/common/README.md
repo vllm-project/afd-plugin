@@ -8,8 +8,8 @@ flags), the `afd` additional config, the decode-only benchmark hook, the
 override variables, and the two role processes (see [FFN launch](#ffn-launch)).
 The single-host `prefill_decode_disaggregation` recipes hand over to
 [`afd_disaggregation.sh`](afd_disaggregation.sh) the same way; see
-[Prefill/decode disaggregation](#prefilldecode-disaggregation). The GLM-5.3
-recipes that place one role per pod hand over to
+[Prefill/decode disaggregation](#prefilldecode-disaggregation). The GLM-5.3 and
+DeepSeek-V4.1-Flash recipes that place one role per pod hand over to
 [`pd_multipod.sh`](pd_multipod.sh); see
 [Multi-pod prefill/decode](#multi-pod-prefilldecode).
 
@@ -218,7 +218,9 @@ several pods, one role per pod, for models too large for one host. The GLM-5.3
 FP8 recipes use it:
 [native](../baseline/glm_5_3/prefill_decode_disaggregation/README.md) and
 [AFD decode](../DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md).
-`ROLE` selects the pod's process:
+So does the
+[DeepSeek-V4.1-Flash](../DeepEPM2NAFDConnector/deepseek_v41_flash/README.md#prefilldecode-disaggregation)
+one. `ROLE` selects the pod's process:
 
 | `ROLE` | Process | HTTP port |
 | --- | --- | ---: |

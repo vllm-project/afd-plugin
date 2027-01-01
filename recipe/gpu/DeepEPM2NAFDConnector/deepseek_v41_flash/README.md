@@ -10,7 +10,13 @@ prefill_decode_colocation/
 ├── 2a4f_eager_dp2tp1.sh          # eager, FFN DP4/TP1, Attention DP2/TP1
 ├── 2a4f_graph_dp2tp1.sh          # graph, FFN DP4/TP1, Attention DP2/TP1
 └── 2a4f_graph_dspark_dp2tp1.sh   # graph + DSpark speculative decoding
+prefill_decode_disaggregation/
+└── multipod_8p2a4f_graph.sh      # native prefill on 8 GPUs + the 2A4F graph decode
 ```
+
+The defaults and notes below are for the colocation recipes; see
+[Prefill/decode disaggregation](#prefilldecode-disaggregation) for what the
+8P2A4F recipe changes.
 
 ## Defaults
 
@@ -73,6 +79,74 @@ with the E2E budget (8 sequences, one 48-token graph) on the experts kernels
 vLLM's `auto` picks, and checks that every Attention rank keeps a share of its
 drafts
 ([`tests/e2e`](../../../../tests/e2e/README.md#dsv41-flash-cuda-qualification)).
+
+## Prefill/decode disaggregation
+
+> Not run on GPUs yet: only dry runs and the launcher's unit tests cover this
+> recipe. No test here or in vLLM 0.36.0's NIXL integration tests moves V4.1's
+> KV; vLLM's NIXL accuracy test lists DeepSeek-V4-Flash.
+
+`multipod_8p2a4f_graph.sh` runs a native vLLM prefill and the decode of
+`2a4f_graph_dp2tp1.sh` on 14 GPUs, one role per pod, on the
+[multi-pod launcher](../../common/README.md#multi-pod-prefilldecode). Attention
+takes the KV over NIXL; the FFN holds none.
+
+| `ROLE` | Process | GPUs | Port |
+| --- | --- | ---: | ---: |
+| `prefill` | native `vllm serve`, DP8/TP1, eager, experts on Marlin | 8 | 18301 |
+| `afd` | FFN DP4 on GPUs 0-3, Attention DP2 on GPUs 4,5 | 6 | 18000 (Attention) |
+| `proxy` | vLLM's NIXL proxy, the client endpoint | – | 18305 |
+
+| Setting | Prefill | Attention |
+| --- | --- | --- |
+| `--max-model-len` | `MAX_MODEL_LEN` (262144) | the same |
+| `--max-num-seqs` per DP rank | `MAX_NUM_SEQS_PREFILL` (8) | `MAX_NUM_SEQS_ATTN` (64) |
+| `--max-num-batched-tokens` per DP rank | `MAX_NUM_BATCHED_TOKENS_PREFILL` (8192) | `MAX_NUM_BATCHED_TOKENS_DECODE` (4096) |
+| Mode | eager | graph, `CUDAGRAPH_CAPTURE_SIZES` (8,16,32,64) |
+| Prefix caching | on | on |
+
+```bash
+R=recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/prefill_decode_disaggregation/multipod_8p2a4f_graph.sh
+export MODEL_PATH=/models/DeepSeek-V4.1-Flash   # the same path on both sides
+ROLE=prefill NIXL_HOST=<this pod> bash "$R"     # pod with 8 GPUs
+ROLE=afd NIXL_HOST=<this pod> bash "$R"         # pod with 6 GPUs
+ROLE=proxy PREFILL_HOSTS=<prefill pod> DECODE_HOSTS=<afd pod> bash "$R"
+```
+
+Start the proxy once `prefill.log` and `attn.log` print `Application startup
+complete`, and send requests to port 18305 for the model `deepseek-v4.1-flash`
+(`SERVED_MODEL_NAME`).
+
+- NIXL compares both sides when they connect and refuses a mismatch: use the same
+  `MODEL_PATH`, vLLM version, KV cache type and GPU generation (SM100 stores
+  V4.1's KV in another format than SM90). Keep the prefill at TP1, as Attention.
+- The prefill holds the Engram tables too, so its pods need the same `/dev/shm`
+  and memory as the Attention pod.
+- On hosts with 4 GPUs, run the prefill over two pods (`GPUS_PER_POD=4
+  PODS_PER_INSTANCE=2`, `POD_INDEX=0` and `1`, `LEADER_HOST=<prefill pod 0>`) and
+  the decode over two pods with 3 GPUs each (`LAYOUT=1A2F,1A2F`, `POD_INDEX=0` and
+  `1`, `FFN_HEAD_HOST` and `ATTN_HEAD_HOST` both `<afd pod 0>`). The connector
+  rejects `0A4F,2A0F`, whose pods differ in size.
+- If an answer looks wrong, first rule out prefix caching: add
+  `--no-enable-prefix-caching` to `VLLM_ARGS` in both roles.
+- No DSpark: NIXL needs the same drafter on the prefill, which this recipe does
+  not set up.
+
+To benchmark it with [AgentX](../../../../tools/benchmarks/agentx/README.md), set
+what differs from that benchmark's GLM-5.3 defaults. 262144 tokens of context
+need the `_256k` traces (run `setup.sh` once with `DATASETS` naming them):
+
+```bash
+PRESET=inferencex-fast CONFIG=tools/benchmarks/agentx/configs/afd-low.env HW=h100 \
+DATASET=semianalysis_cc_traces_weka_062126_256k MAX_CONTEXT_LENGTH=262144 \
+SERVED_MODEL_NAME=deepseek-v4.1-flash MODEL_PREFIX=dsv41flash PRECISION=fp4 \
+SPEC_DECODING=none SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
+PREFILL_GPUS=8 DECODE_GPUS=6 DECODE_EP=4 \
+AGENTX_VENV=/models/.agentx-venv HF_HOME=/models/.hf_home \
+URL=http://<proxy pod>:18305 TOKENIZER=/models/DeepSeek-V4.1-Flash \
+METRICS_PREFILL="http://<prefill pod>:18301" METRICS_DECODE="http://<afd pod>:18000" \
+    tools/benchmarks/agentx/run_agentx.sh
+```
 
 ## Limitations
 

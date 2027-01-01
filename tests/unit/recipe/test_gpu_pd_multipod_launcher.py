@@ -7,8 +7,10 @@ Dry runs (``AFD_DRY_RUN=1``) of the GLM-5.3 FP8 recipes check what
 across its pods, which role produces and which consumes KV, which ``LAYOUT``
 entry an AFD pod runs, what the proxy lists, and which pods it refuses. The
 recipes' vLLM settings are not checked here, except that the prefill and
-decode token budgets stay separate. Real runs (fake servers) check that an AFD
-pod stops its servers on SIGTERM and fails when one of them does.
+decode token budgets stay separate, and that DeepSeek-V4.1-Flash's two sides
+agree on their KV caches and keep the 2A4F recipe's decode. Real runs (fake
+servers) check that an AFD pod stops its servers on SIGTERM and fails when one
+of them does.
 """
 
 from __future__ import annotations
@@ -31,6 +33,9 @@ AFD = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_pd_afd_fp8.sh"
 NATIVE_MTP = RECIPES / "baseline" / STAGE / "multipod_pd_mtp_fp8.sh"
 AFD_MTP = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_pd_afd_mtp_fp8.sh"
 AFD_2P = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_2p_afd_mtp_fp8.sh"
+V41 = RECIPES / "DeepEPM2NAFDConnector" / "deepseek_v41_flash"
+V41_PD = V41 / "prefill_decode_disaggregation" / "multipod_8p2a4f_graph.sh"
+V41_2A4F = V41 / "prefill_decode_colocation" / "2a4f_graph_dp2tp1.sh"
 
 POD = {"LEADER_HOST": "lead", "NIXL_HOST": "10.0.0.5"}
 AFD_POD = {"NIXL_HOST": "10.0.0.5", "FFN_HEAD_HOST": "ffn0", "ATTN_HEAD_HOST": "attn0"}
@@ -148,6 +153,43 @@ def test_afd_pods_run_their_layout_entry_and_attention_takes_the_kv() -> None:
     assert "--port 18000" in attention["attn.log"]
     assert "--kv-transfer-config" not in ffn["ffn.log"]
     assert "--served-model-name" not in ffn["ffn.log"]
+
+
+def test_v41_prefill_and_attention_agree_on_their_kv_caches() -> None:
+    nixl = {"NIXL_HOST": "10.0.0.5"}
+    prefill = commands(V41_PD, ROLE="prefill", **nixl)["prefill.log"]
+    attention = commands(V41_PD, ROLE="afd", **nixl)["attn.log"]
+
+    assert "--tensor-parallel-size 1 --data-parallel-size 8 " in prefill
+    assert _kv_role("kv_producer") in prefill
+    assert '\\"kv_role\\":\\"kv_consumer\\"' in attention
+    for flag in (
+        "serve /models/m ",
+        "--no-swa-bounded-replay ",
+        "--language-model-only ",
+        "--max-model-len 262144 ",
+        "--tensor-parallel-size 1 ",
+    ):
+        assert flag in prefill
+        assert flag in attention
+    for command in (prefill, attention):
+        assert "--no-enable-prefix-caching" not in command
+
+
+def test_v41_decode_is_the_2a4f_recipe() -> None:
+    decode = commands(V41_PD, ROLE="afd", NIXL_HOST="10.0.0.5")
+    recipe = commands(V41_2A4F, POD="AFD_0", SERVE_HOST="0.0.0.0")
+
+    # Only the context length, prefix caching and the P/D flags differ.
+    def shared(command: str) -> str:
+        return command.replace("--no-enable-prefix-caching ", "").replace(
+            "--max-model-len 4096 ", "--max-model-len 262144 "
+        )
+
+    assert decode["ffn.log"] == shared(recipe["ffn.log"])
+    attention, _, pd_flags = decode["attn.log"].partition("--served-model-name ")
+    assert attention + "--port 18000 " == shared(recipe["attn.log"])
+    assert pd_flags.startswith("deepseek-v4.1-flash --kv-transfer-config ")
 
 
 @pytest.mark.parametrize(
