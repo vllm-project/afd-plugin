@@ -282,8 +282,8 @@ is `baseline-eager` and `baseline-graph`. Multi-pod IDs are the pytest IDs,
 | GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash | 2A2F | V | V | – | V | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | 2A4F | V | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-{eager,graph}-2a4f`, `2a4f_{eager,graph}_dp2tp1.sh` |
-| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | DeepSeek-V4.1-Flash | P/D: native DP8 prefill + AFD decode 2A4F (not run on GPUs yet) | – | R | – | – | `multipod_8p2a4f_graph.sh` |
+| DeepSeek-V4.1-Flash, DSpark on Attention | 2A4F | – | V | – | – | `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f`, `2a4f_graph_dspark_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
