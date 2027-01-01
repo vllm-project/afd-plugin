@@ -509,6 +509,85 @@ def test_engine_core_patch_runs_and_stops_ffn_loop(monkeypatch, engine_type):
     ]
 
 
+@pytest.mark.parametrize("fail", [None, RuntimeError, TimeoutError])
+def test_mp_ffn_health_rpc_collects_result_before_stop(monkeypatch, fail):
+    core = _install_fake_vllm_core(monkeypatch, device_type="npu")
+    patch = _load_patch_module()
+    calls = []
+
+    def collect():
+        calls.append("result")
+        if fail:
+            raise fail("worker failed")
+
+    class Executor(_Executor):
+        def collective_rpc(self, method, **kwargs):
+            calls.append(method)
+            if method == "wait_for_ffn_loop_error":
+                assert kwargs == {"args": (0.5,), "non_block": True, "timeout": 5.0}
+                return SimpleNamespace(result=collect)
+            if method == "stop_ffn_server_loop":
+                assert kwargs == {"timeout": 70.0}
+                if fail:
+                    raise TimeoutError("cleanup timeout")
+                return
+            assert not kwargs
+
+    engine = core.EngineCoreProc(
+        _config("ffn", device_type="npu"), Executor, collect_stats=False
+    )
+    engine.shutdown_state = _EngineShutdownState.RUNNING
+
+    def sleep(seconds):
+        assert seconds == 0.5
+        calls.append("sleep")
+        engine.shutdown_state = _EngineShutdownState.REQUESTED
+
+    monkeypatch.setattr(patch, "_use_mp_ffn_health_wait", lambda _: True)
+    monkeypatch.setattr(patch.time, "sleep", sleep)
+    with pytest.raises(fail or SystemExit, match="worker failed" if fail else None):
+        engine.run_busy_loop()
+    assert calls == [
+        "start_ffn_server_loop",
+        "wait_for_ffn_loop_error",
+        "sleep",
+        "result",
+        "stop_ffn_server_loop",
+    ]
+
+
+@pytest.mark.parametrize(
+    "device,backend,tp,model,ffn,expected",
+    [
+        ("A2", "mp", 1, True, True, True),
+        ("A3", "mp", 1, True, True, False),
+        ("A5", "mp", 1, True, True, False),
+        ("A2", "ray", 1, True, True, False),
+        ("A2", "mp", 2, True, True, False),
+        ("A2", "mp", 1, False, True, False),
+        ("A2", "mp", 1, True, False, False),
+    ],
+)
+def test_mp_ffn_health_wait_scope(
+    monkeypatch, device, backend, tp, model, ffn, expected
+):
+    from afd_plugin import validation
+
+    _install_fake_vllm_core(monkeypatch, device_type="npu")
+    patch = _load_patch_module()
+    config = _config("ffn", device_type="npu")
+    parallel = config.parallel_config
+    parallel.distributed_executor_backend = backend
+    parallel.tensor_parallel_size = tp
+    parallel.worker_cls = validation.NPU_FFN_WORKER_FQCN if ffn else "other.Worker"
+    monkeypatch.setattr(validation, "is_v2_lite_bf16", lambda _: model)
+    utils = SimpleNamespace(
+        AscendDeviceType=SimpleNamespace(A2="A2"), get_ascend_device_type=lambda: device
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
+    assert patch._use_mp_ffn_health_wait(config) is expected
+
+
 def test_ffn_connector_loop_replies_to_startup_utility_requests(monkeypatch):
     core_module = _install_fake_vllm_core(monkeypatch)
     _load_patch_module()

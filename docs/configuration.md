@@ -84,7 +84,13 @@ Each guide owns its extra fields, topology rules and launch examples:
   `compute_gate_on_attention` may be `false`, or `true` for DeepSeek-V4 at TP=1
   (omit the legacy connector-local `compute_gate_on_attention` key).
 - [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#afd-configuration): NPU;
-  requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1`.
+  requires `async_dp=true`, `compute_gate_on_attention=true`, and `dynamicQuant=1` for V4.
+  Experimental V2-Lite BF16 requires an A2 build, Ascend910B3 hardware,
+  `dynamicQuant=0` and TP1 on both roles.
+  Set the same `HCCL_BUFFSIZE` on both roles and match any `hccl_buffer_size`
+  override to it. BF16 Push checks both window layouts before HCCL startup.
+  For graceful shutdown, configure both the vLLM server and MP worker
+  [shutdown timeouts](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#stopping-a-910b3-bf16-push-deployment).
 - [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md#configuration-contract): experimental
   Ascend A5; requires `async_dp=true`, `compute_gate_on_attention=true`, and
   `enable_fused_mc2=0` with optional `attn_ranks_per_dp`.
@@ -161,3 +167,11 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |
+
+## Experimental Ascend 910B synchronous CAMP2P
+
+The `ascend910b` synchronous build adds A2E and E2A only. Use one HCCS
+domain, at most eight ranks in total, and an integral Attention/FFN ratio.
+Configure the same padded per-source row bound and HCCL buffer on both roles.
+A fresh process is required after shutdown because graphs retain window pointers.
+The prototype ran on 910B3. Build support alone does not qualify other devices.

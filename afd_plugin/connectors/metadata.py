@@ -9,12 +9,16 @@ import json
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
+from threading import Event
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from vllm.forward_context import DPMetadata
 
 if TYPE_CHECKING:
+    from torch.distributed import Store
     from torch.distributed.distributed_c10d import ProcessGroup
 
     from afd_plugin.connectors.base import AFDConnectorBase
@@ -594,6 +598,93 @@ def decode_control_payload(payload_bytes: bytes) -> AFDControlPayload:
         # An older peer does not declare a mode, and its only mode is BF16.
         quant_mode=int(payload.get("quant_mode", 0)),
     )
+
+
+class CancellableGlooControl:
+    """A2 CAMP2P control frames with a wakeable size header.
+
+    Each FFN has one Attention sender. The rendezvous store queues headers
+    in order. Gloo carries the JSON body and supplies backpressure. The
+    shutdown thread uses an independent TCPStore connection to wake
+    the receiver without waiting for the reader's client lock.
+    """
+
+    # Keep active exchanges responsive and back off on long idle periods.
+    _INITIAL_POLL_SECONDS = 0.00005
+    _MAX_POLL_SECONDS = 0.005
+
+    # Keep a stalled body transfer below the FFN worker's five-second join.
+    _BODY_TIMEOUT = timedelta(seconds=3)
+    _STOP = b"stop"
+
+    def __init__(self, store: Store, rank: int) -> None:
+        self.store = store
+        self.waker = store.clone()
+        self.waker.set_timeout(self._BODY_TIMEOUT)
+        self.key = self._key(rank)
+        self._draining: Event | None = None
+
+    @staticmethod
+    def _key(rank: int) -> str:
+        return f"camp2p/control/{rank}"
+
+    def drain(self) -> None:
+        """Let the DP coordinator finish dummy batches after the last reply.
+
+        FFN stop RPCs arrive independently. Stopping one rank during the
+        last sequence of dummy batches can strand its peers in HCCL.
+        Keep serving until a full health interval passes without a header.
+        The subsequent join and device fence still guard resource release.
+        """
+        activity = Event()
+        self._draining = activity
+        quiet_seconds = 0.5
+        deadline = monotonic() + 2.0
+        try:
+            while monotonic() + quiet_seconds <= deadline:
+                if not activity.wait(quiet_seconds):
+                    return
+                activity.clear()
+            raise RuntimeError("CAMP2P control traffic is active; retain resources")
+        finally:
+            self._draining = None
+
+    def wake(self) -> None:
+        self.waker.queue_push(self.key, self._STOP)
+
+    def send(
+        self, payload: AFDControlPayload, dst: list[int], group: ProcessGroup
+    ) -> None:
+        data = bytearray(encode_control_payload(payload))
+        body = torch.frombuffer(data, dtype=torch.uint8)
+        for peer in dst:
+            # Post the body first, so the receiver never times out waiting
+            # for an idle peer to begin its next forward.
+            work = group.send([body], peer, 0)
+            self.store.queue_push(self._key(peer), str(len(data)).encode())
+            work.wait()
+
+    def receive(self, src: int, group: ProcessGroup) -> AFDControlPayload:
+        # A blocking pop inherits the rendezvous deadline. Only an empty
+        # queue is normal inactivity. Let connection and store failures escape.
+        delay = self._INITIAL_POLL_SECONDS
+        while True:
+            try:
+                header = self.store.queue_pop(self.key, block=False)
+                break
+            except torch.distributed.QueueEmptyError:
+                sleep(delay)
+                delay = min(delay * 2, self._MAX_POLL_SECONDS)
+        if header == self._STOP:
+            from afd_plugin.connectors.base import AFDControlPlaneClosedError
+
+            raise AFDControlPlaneClosedError("CAMP2P control receiver stopped")
+        activity = self._draining
+        if activity is not None:
+            activity.set()
+        body = torch.empty(int(header), dtype=torch.uint8, device="cpu")
+        group.recv([body], src, 0).wait(self._BODY_TIMEOUT)
+        return decode_control_payload(body.numpy().tobytes())
 
 
 def send_control_payload(

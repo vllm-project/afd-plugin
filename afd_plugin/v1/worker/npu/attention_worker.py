@@ -23,6 +23,7 @@ from afd_plugin.compat.npu import (
     fix_all2all_backend_for_afd,
     npu_afd_num_ubatches,
 )
+from afd_plugin.compat.npu.feature_validation import require_bf16_push_device
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.compat.npu.runtime_config import configure_async_cam_dbo
 from afd_plugin.config import AFD_ASYNC_CONNECTOR
@@ -36,6 +37,7 @@ from afd_plugin.v1.worker.npu.attention_model_runner_v2 import (
 from afd_plugin.validation import (
     NPU_ATTENTION_WORKER_FQCN,
     assert_compatible_afd_stack,
+    is_v2_lite_bf16,
     validate_npu_model_runner_v2_config,
 )
 
@@ -72,6 +74,8 @@ class AFDNPUAttentionWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
+            if is_v2_lite_bf16(self.vllm_config):
+                require_bf16_push_device(self.local_rank)
             ensure_afd_async_ops_available()
         super().init_device()
 

@@ -49,13 +49,11 @@ aclnnStatus aclnnE2a(
     aclOpExecutor *executor,
     aclrtStream stream)
 {
+#ifndef AFD_ARCH_A2
     if (NnopbaseSetHcclServerType) {
-        if (op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND910B) {
-            NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_AICPU);
-        } else {
-            NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
-        }
+        NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
     }
+#endif
     return aclnnInnerE2a(workspace, workspaceSize, executor, stream);
 }
 

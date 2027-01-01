@@ -47,6 +47,7 @@ from afd_plugin.connectors.metadata import (
     AFDTransferContext,
     AFDTransferMetadata,
     AFDTransferState,
+    CancellableGlooControl,
     recv_control_payload,
     send_control_payload,
 )
@@ -570,6 +571,7 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         self.afd_pg_list: list[ProcessGroup] = []
         self.afd_pg: ProcessGroup | None = None
         self.p2p_pg: ProcessGroup | None = None
+        self.a2_control: CancellableGlooControl | None = None
         self.ffn_pg: ProcessGroup | None = None
         self.hccl_comm_name = ""
         self.hccl_comm_name2 = ""
@@ -661,6 +663,21 @@ class CAMP2pAFDConnector(AFDConnectorBase):
         if self._initialized:
             return
         import torch_npu  # noqa: F401
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+        self.a2_windows = get_ascend_device_type() == AscendDeviceType.A2
+        if self.a2_windows:
+            from .a2_windows import reserve_windows
+
+            reserve_windows(
+                self.attn_size,
+                self.ffn_size,
+                self.max_num_batched_tokens,
+                self.hidden_size,
+                self.num_experts_per_tok,
+                self.vllm_config.model_config.dtype.itemsize,
+                self.hccl_buffer_size_mb,
+            )
 
         ensure_cam_p2p_ops_available()
 
@@ -780,17 +797,31 @@ class CAMP2pAFDConnector(AFDConnectorBase):
                 world_size=self.topology.p2p_world_size,
                 rank=self.p2p_rank,
                 group_name="p2p",
+                store_callback=self._init_a2_control if self.a2_windows else None,
                 timeout=timedelta(minutes=30),
             )
 
         self._initialized = True
 
+    def _init_a2_control(self, store: dist.Store) -> None:
+        self.a2_control = CancellableGlooControl(store, self.p2p_rank)
+
+    def drain_control_receiver(self) -> None:
+        if self.a2_control is not None:
+            self.a2_control.drain()
+
+    def wake_control_receiver(self) -> None:
+        if self.a2_control is not None:
+            self.a2_control.wake()
+
     def close(self) -> None:
         """Close all communication groups created by this connector.
 
         The method also clears saved HCCL group names and marks the connector as
-        uninitialized. It is safe to initialize the connector again afterward.
+        uninitialized. A2 requires a fresh process before reconnecting.
         """
+        if getattr(self, "a2_windows", False) and self.afd_pg_list:
+            torch.npu.synchronize()
         groups = [self.p2p_pg, self.ffn_pg, *self.afd_pg_list]
         if self.afd_pg is not None and not self.afd_pg_list:
             groups.append(self.afd_pg)
@@ -803,6 +834,7 @@ class CAMP2pAFDConnector(AFDConnectorBase):
                 destroyed_group_ids.add(group_id)
                 dist.destroy_process_group(group)
         self.p2p_pg = None
+        self.a2_control = None
         self.ffn_pg = None
         self.afd_pg = None
         self.afd_pg_list = []
@@ -1197,8 +1229,14 @@ class CAMP2pAFDControlPlane(AFDControlPlane):
         # Declare this role's A2E mode on every payload: both ends read their own
         # configuration, so the FFN side can only notice a mismatch if the
         # Attention side states which mode produced its packets.
+        payload = replace(
+            self._physical_payload(payload), quant_mode=connector.quant_mode
+        )
+        if connector.a2_control is not None:
+            connector.a2_control.send(payload, connector.dst_list, connector.p2p_pg)
+            return
         send_control_payload(
-            replace(self._physical_payload(payload), quant_mode=connector.quant_mode),
+            payload,
             dst=connector.dst_list,
             group=connector.p2p_pg,
             device=device,
@@ -1228,11 +1266,14 @@ class CAMP2pAFDControlPlane(AFDControlPlane):
         if connector.p2p_pg is None:
             raise RuntimeError("CAMP2P metadata process group is not initialized")
         src = connector.p2p_rank % connector.min_size + connector.ffn_size
-        payload = recv_control_payload(
-            src=src,
-            group=connector.p2p_pg,
-            device=torch.device("cpu"),
-        )
+        if connector.a2_control is not None:
+            payload = connector.a2_control.receive(src, connector.p2p_pg)
+        else:
+            payload = recv_control_payload(
+                src=src,
+                group=connector.p2p_pg,
+                device=torch.device("cpu"),
+            )
         # Refuse a mixed pair before the first transfer. The two modes differ in
         # the A2E packet layout and the activation width, so the FFN rank would
         # otherwise read the peer's bytes as its own mode and hand the experts a

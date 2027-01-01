@@ -24,10 +24,15 @@ from afd_plugin.connectors.npu.async_cam import (
     CAMAsyncAFDConnector,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_layered import (
+    AsyncCAMBF16Executor,
+    AsyncCAMLayeredBF16Executor,
     AsyncCAMLayeredExecutor,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_mega import (
     AsyncCAMMegaExecutor,
+)
+from afd_plugin.connectors.npu.async_cam_runtime.async_cam_session import (
+    BF16PushCAMSession,
 )
 from afd_plugin.connectors.npu.async_cam_runtime.async_cam_startup import (
     GRAPH_STARTUP_TIMEOUT_SECONDS,
@@ -76,7 +81,12 @@ class AsyncNPUFFNModelRunner:
         self.draft_model: FFNModel | None = None
         self.model_memory_usage = 0
         self.layer_ids: tuple[int, ...] = ()
-        self._layered_executor: AsyncCAMLayeredExecutor | None = None
+        self._layered_executor: (
+            AsyncCAMLayeredExecutor
+            | AsyncCAMBF16Executor
+            | AsyncCAMLayeredBF16Executor
+            | None
+        ) = None
         self._mega_executor: AsyncCAMMegaExecutor | None = None
         self.session = self.connector.ffn_session()
         self._first_step = True
@@ -228,6 +238,9 @@ class AsyncNPUFFNModelRunner:
                 done.record()
                 self._wait_graph_device(done)
                 self.connector.graph_startup.phase("warmup")
+            if isinstance(self.session, BF16PushCAMSession):
+                self.session.enable_service()
+            if self.effective_mode == "full":
                 stream = torch.npu.Stream(device=self.device)
                 stream.wait_stream(torch.npu.current_stream(self.device))
                 self._initialize_graph(stream)
@@ -310,8 +323,8 @@ class AsyncNPUFFNModelRunner:
         if not self._graph_pending:
             raise RuntimeError("Async FFN has no pending replay")
         try:
-            # One fence per bounded batch. The original DR cannot be cancelled;
-            # a blocked batch retains its graph, model and communication buffers.
+            # One fence per batch. Even a bounded idle receive must finish
+            # before the shutdown handshake can release graph resources.
             torch.npu.synchronize()
             self.session.after_step()
         except Exception as exc:
@@ -338,6 +351,28 @@ class AsyncNPUFFNModelRunner:
 
     def _initialize_ffn_executor(self) -> str:
         assert self.model is not None
+        get_bf16_owners = getattr(self.model, "get_bf16_expert_owners", None)
+        if get_bf16_owners is not None:
+            owners = get_bf16_owners()
+            from pathlib import Path
+
+            capacity = cam_receive_capacity()
+            library = Path(__file__).resolve().parents[3] / "_layered_bf16.so"
+            use_layered = (
+                (1 <= capacity <= 256 or capacity == 4096)
+                and len(owners) == 26
+                and owners[0].w13_weight.shape[0] == 16
+                and library.is_file()
+                and torch.npu.get_device_name() == "Ascend910B3"
+            )
+            executor: AsyncCAMLayeredBF16Executor | AsyncCAMBF16Executor = (
+                AsyncCAMLayeredBF16Executor(self.layer_ids, owners, capacity)
+                if use_layered
+                else AsyncCAMBF16Executor(self.layer_ids, owners, capacity)
+            )
+            self._layered_executor = executor
+            logger.info("Async CAM BF16 layered GMM: %s", executor.signature)
+            return executor.signature
         layers, reason = self.model.get_quantized_expert_weights()
         if not layers:
             raise ValueError(f"layered GMM target weights are unsupported: {reason}")

@@ -25,6 +25,9 @@ extern "C" __global__ __aicore__ void afd_async_dispatch_recv(
     TPipe pipe;
     int32_t isCamComm = 1;
     GET_TILING_DATA_WITH_STRUCT(AfdAsyncDispatchRecvTilingData, tilingData, tilingGM);
+#ifdef AFD_ARCH_A2
+    AfdA2::FinishControl<AfdAsyncDispatchRecvTilingData>(tilingGM);
+#endif
 
     int dynamicQuant = tilingData.moeDistributeDispatchInfo.dynamicQuant;
 

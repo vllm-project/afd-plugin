@@ -171,15 +171,14 @@ M2N_CHECKPOINT_NAMES = (
         ("ffn", M2N_CHECKPOINT_NAMES[1:2] + M2N_CHECKPOINT_NAMES[3:]),
     ],
 )
-def test_deepep_m2n_loads_shared_experts_on_attention(
-    monkeypatch: pytest.MonkeyPatch, role: str, expected: tuple[str, ...]
+@pytest.mark.parametrize("connector", ["DeepEPM2NAFDConnector", "CAMAsyncAFDConnector"])
+def test_routed_only_loads_shared_experts_on_attention(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    expected: tuple[str, ...],
+    connector: str,
 ) -> None:
-    """Under DeepEP M2N, Attention loads the dense MLP, the gate and the
-    shared experts; the FFN loads the gate and the routed experts only.
-
-    Why: the DeepEP M2N FFN runs routed experts only, and Attention adds the
-    shared experts' output to the combined routed output.
-    """
+    """Both roles load the gate. Only Attention loads the shared experts."""
     seen: list[str] = []
     monkeypatch.setattr(
         native.DeepseekV2ForCausalLM,
@@ -191,9 +190,7 @@ def test_deepep_m2n_loads_shared_experts_on_attention(
     object.__setattr__(
         model,
         "afd_config",
-        SimpleNamespace(
-            compute_gate_on_attention=True, connector="DeepEPM2NAFDConnector"
-        ),
+        SimpleNamespace(compute_gate_on_attention=True, connector=connector),
     )
     object.__setattr__(model, "config", _config())
 

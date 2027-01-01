@@ -96,7 +96,7 @@ def test_async_connector_factory_creates_import_safe_connector():
     connector = AFDConnectorFactory.create_connector(
         0,
         0,
-        _vllm_config(extra_config={"attn_ranks_per_dp": 2}),
+        _vllm_config(extra_config={"attn_ranks_per_dp": 2, "dynamicQuant": 1}),
         _afd_config(role="attention"),
     )
 
@@ -115,7 +115,7 @@ def test_async_connector_uses_attn_ranks_per_dp_for_cam_tp_size():
         _vllm_config(
             tp_size=4,
             pcp_size=2,
-            extra_config={"attn_ranks_per_dp": "4"},
+            extra_config={"attn_ranks_per_dp": "4", "dynamicQuant": 1},
         ),
         _afd_config(role="attention"),
         0,
@@ -211,7 +211,7 @@ def test_async_receive_anchor_uses_model_dtype(monkeypatch, dtype):
     monkeypatch.setattr(
         async_cam_module, "create_hccl_process_group_options", lambda _: None
     )
-    config = _vllm_config()
+    config = _vllm_config(extra_config={"attn_ranks_per_dp": 4, "dynamicQuant": 1})
     config.model_config.dtype = dtype
     connector = CAMAsyncAFDConnector(0, 0, config, _afd_config(role="ffn"), 0)
     connector.graph_startup.mode = "eager"

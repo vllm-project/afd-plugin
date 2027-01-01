@@ -563,9 +563,13 @@ def _mxfp8_config(*, attention=4, ffn=4, gate=True):
 
 @pytest.fixture
 def on_a5(monkeypatch):
-    """Stand in for the device check so the remaining gate rules stay covered."""
+    """Select A5 consistently for mode admission and window setup."""
 
-    monkeypatch.setattr(mxfp8_module, "_require_a5_device", lambda: None)
+    utils = ModuleType("vllm_ascend.utils")
+    devices = SimpleNamespace(A2="A2", A5="A5")
+    vars(utils)["AscendDeviceType"] = devices
+    vars(utils)["get_ascend_device_type"] = lambda: devices.A5
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
 
 
 def test_mxfp8_requires_an_a5_device(monkeypatch):
