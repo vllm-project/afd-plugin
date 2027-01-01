@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING
 
 from afd_plugin.connectors.base import FFNExecutionSession
@@ -142,15 +142,22 @@ class BF16PushCAMSession(PushCAMSession):
         if self.startup.world_rank >= self.startup.attn_size:
             self.validate_shutdown()
             return
-        if self.has_pending_attention:
-            raise RuntimeError("BF16 Push combine is pending; retain resources")
-        import torch
+        try:
+            if self.has_pending_attention:
+                raise RuntimeError("BF16 Push combine is pending; retain resources")
+            import torch
 
-        # The pending queue records submissions. Only the device fence proves
-        # every dispatched chunk has received its matching CombineSend.
-        torch.npu.synchronize()
-        self.startup._publish("push_quiet")
-        self.startup.phase("push_stopped")
+            # Queued combines can still be running on the device. Never
+            # advertise quiet before every outstanding reply has arrived.
+            torch.npu.synchronize()
+            self.startup._publish("push_quiet")
+            self.startup.phase("push_stopped")
+        except Exception as exc:
+            # A local failure must also break peers out of the service loop
+            # or the stop barrier. A lost Store must not mask the first error.
+            with suppress(Exception):
+                self.startup.fail(exc)
+            raise
 
 
 class PullCAMSession(FFNExecutionSession):

@@ -26,6 +26,7 @@ import torch
 from torch import Tensor
 from vllm.logger import init_logger
 
+from afd_plugin.compat.npu.feature_validation import require_bf16_push_device
 from afd_plugin.config import AFDConfig
 from afd_plugin.config_utils import (
     coerce_extra_bool,
@@ -318,10 +319,9 @@ class CAMAsyncAFDConnector(AFDConnectorBase):
 
     def _push_session(self) -> PushCAMSession:
         if self.dynamic_quant == 0 and is_v2_lite_bf16(self.vllm_config):
-            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-
-            if get_ascend_device_type() == AscendDeviceType.A2:
-                return BF16PushCAMSession(self.activation_dtype, self.graph_startup)
+            # Standalone callers can construct a connector without a Worker.
+            require_bf16_push_device(self.local_rank)
+            return BF16PushCAMSession(self.activation_dtype, self.graph_startup)
         return PushCAMSession(self.activation_dtype)
 
     @property

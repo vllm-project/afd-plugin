@@ -51,36 +51,73 @@ def test_bf16_push_waits_for_all_producers_and_receivers(cam):
     assert first._store.check(first._keys("push_stopped", range(4)))
 
 
-def test_bf16_push_quiet_requires_completed_combine_and_device_fence(cam):
+def test_bf16_push_close_publishes_quiet_after_device_fence(cam):
     producer, receiver = startup_world(1, 1)
     session = cam.connector_module.BF16PushCAMSession("bf16", producer)
     quiet = producer._keys("push_quiet", range(1))
     session.prepare_close(False)
-    session.pending[0] = [object()]
-    with pytest.raises(RuntimeError, match="combine is pending"):
-        session.prepare_close(True)
     assert not producer._store.check(quiet)
-    fence = sys.modules["torch"].npu.synchronize
-    fence.assert_not_called()
-    session.pending.clear()
-    fence.side_effect = RuntimeError("device failure")
-    with pytest.raises(RuntimeError, match="device failure"):
-        session.prepare_close(True)
-    assert not producer._store.check(quiet)
-    fence.side_effect = None
-    receiver._publish("push_stopped")
+
+    def fence():
+        assert not producer._store.check(quiet)
+        receiver._publish("push_stopped")
+
+    sys.modules["torch"].npu.synchronize.side_effect = fence
     session.prepare_close(True)
     assert producer._store.check(quiet)
 
 
-def test_bf16_push_propagates_peer_failure_during_shutdown(cam):
+@pytest.mark.parametrize("failure", ["pending", "device", "quiet"])
+def test_bf16_push_failed_close_notifies_waiting_peer(cam, monkeypatch, failure):
+    h = cam.create(tp_size=1)
     producer, receiver = startup_world(1, 1)
-    session = cam.connector_module.BF16PushCAMSession("bf16", receiver)
-    producer.fail(RuntimeError("producer failed"))
-    with pytest.raises(RuntimeError, match="producer failed"):
-        session.keep_serving(True)
+    session_type = cam.connector_module.BF16PushCAMSession
+    session = session_type("bf16", producer)
+    peer = session_type("bf16", receiver)
+    h.connector._session = session
+    session.comm_args = window = object()
+    quiet = producer._keys("push_quiet", range(1))
+
+    if failure == "pending":
+        session.pending[0] = [object()]
+        message = "combine is pending"
+    elif failure == "device":
+        message = "device fence failed"
+
+        def fail_fence():
+            raise RuntimeError(message)
+
+        monkeypatch.setattr(h.torch.npu, "synchronize", fail_fence)
+    else:
+        message = "quiet publication failed"
+        publish = producer._store.set
+
+        def fail_quiet(key, value):
+            if key in quiet:
+                raise RuntimeError(message)
+            publish(key, value)
+
+        monkeypatch.setattr(producer._store, "set", fail_quiet)
+
+    with pytest.raises(RuntimeError, match=message):
+        h.connector.close()
+    assert h.connector.is_initialized and h.connector.comm_args is window
+    assert not producer._store.check(quiet)
+    with pytest.raises(RuntimeError, match=message):
+        peer.keep_serving(True)
     with pytest.raises(RuntimeError, match="retain resources"):
-        session.validate_shutdown()
+        peer.validate_shutdown()
+
+
+def test_bf16_push_close_preserves_original_error_if_store_is_lost(cam):
+    producer, _ = startup_world(1, 1)
+    session = cam.connector_module.BF16PushCAMSession("bf16", producer)
+    producer._store.closed = True
+    original = RuntimeError("device fence failed")
+    sys.modules["torch"].npu.synchronize.side_effect = original
+    with pytest.raises(RuntimeError) as raised:
+        session.prepare_close(True)
+    assert raised.value is original
 
 
 def test_async_connector_calls_cam_shaped_ops(cam):

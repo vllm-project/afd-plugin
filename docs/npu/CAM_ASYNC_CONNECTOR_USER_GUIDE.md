@@ -394,7 +394,11 @@ the existing group synchronization separately.
 
 The local 910B3 target uses the four Push operators with the A2 HCCL combined
 window layout and the AICPU control-task lifecycle. Build with
-`SOC_VERSION=ascend910b`. The DeepSeek-V2-Lite adapter requires BF16, TP1,
+`SOC_VERSION=ascend910b`. Before distributed initialization, both workers
+check for an A2 build and a visible `Ascend910B3` device. Other hardware
+is rejected for BF16 Push. The quantized V4 path on A3 is unchanged.
+
+The DeepSeek-V2-Lite adapter requires BF16, TP1,
 static EP, `dynamicQuant=0`, no draft, and `ffn_mega_moe=false`. It keeps
 layer 0, routing, and shared experts on Attention. Only the 26 routed expert
 blocks run on FFN. The BF16 executor uses the received device layer ID to
@@ -427,3 +431,8 @@ serving until all Attention ranks have announced this, then finishes its
 current batch. All ranks rendezvous before releasing the communication
 windows. Stopping only FFN while leaving Attention running can exhaust the
 grace period.
+
+If a combine is pending or device synchronization fails, Attention retains
+its communication resources and reports the error through the shared Store
+without announcing quiet. If the Store itself is down, the original error
+remains visible locally and peer notification cannot be guaranteed.

@@ -21,6 +21,7 @@ from tests.unit.fakes.vllm_config import (
     async_moe_config as _async_moe_config,
 )
 from tests.unit.fakes.vllm_config import (  # noqa: E402
+    configure_v2_lite_bf16,
     npu_async_cam_target_graph_config,
     npu_dspark_config,
 )
@@ -613,22 +614,8 @@ def test_async_cam_v2_lite_bf16_admission(
         enable_expert_parallel=True,
         extra_config={"dynamicQuant": dynamic_quant, "attn_ranks_per_dp": width},
     )
+    configure_v2_lite_bf16(config)
     model = config.model_config
-    model.dtype = "torch.bfloat16"
-    model.quantization = None
-    vars(model.hf_text_config).update(
-        hidden_size=2048,
-        moe_intermediate_size=1408,
-        num_hidden_layers=27,
-        n_routed_experts=64,
-        n_shared_experts=2,
-        num_experts_per_tok=6,
-        first_k_dense_replace=1,
-        moe_layer_freq=1,
-        scoring_func="softmax",
-        hidden_act="silu",
-        routed_scaling_factor=1.0,
-    )
     config.scheduler_config.max_num_batched_tokens = rows
     monkeypatch.setattr(
         "afd_plugin.compat.npu.feature_validation.cam_receive_capacity", lambda: 65536

@@ -174,8 +174,10 @@ The worker fences each eager or FULL batch. The session checks the Store
 between batches, at most once per 100 ms during normal service and after each
 batch during local shutdown. A local stop keeps FFN serving outstanding
 requests. Attention publishes `push_quiet` only after all combines and a
-device fence. Once every Attention rank is quiet, all workers rendezvous
-at `push_stopped` before releasing resources. See the
+device fence. If the close fails, Attention attempts to publish the original
+exception through the session error channel. Receivers check this channel
+during service and at the stop barrier. All ranks must reach `push_stopped`
+before releasing resources. See the
 [shutdown procedure](../../npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md#stopping-a-910b3-bf16-push-deployment).
 
 ### Opt-in Pull execution session

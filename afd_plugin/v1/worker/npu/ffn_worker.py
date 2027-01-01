@@ -32,6 +32,7 @@ from afd_plugin.compat.npu import (
     fix_all2all_backend_for_afd,
     npu_afd_num_ubatches,
 )
+from afd_plugin.compat.npu.feature_validation import require_bf16_push_device
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR, parse_afd_config
 from afd_plugin.connectors import AFDConnectorFactory
@@ -116,10 +117,9 @@ class AFDNPUFFNWorker(NPUWorker):
         configure_afd_dspark(self.vllm_config)
 
         if afd_config.connector == AFD_ASYNC_CONNECTOR:
-            if get_ascend_device_type() != AscendDeviceType.A3 and not (
-                get_ascend_device_type() == AscendDeviceType.A2
-                and is_v2_lite_bf16(self.vllm_config)
-            ):
+            if is_v2_lite_bf16(self.vllm_config):
+                require_bf16_push_device(self.local_rank)
+            elif get_ascend_device_type() != AscendDeviceType.A3:
                 raise ValueError("layered GMM requires Ascend 910C/A3")
             ensure_afd_async_ops_available()
         super().init_device()

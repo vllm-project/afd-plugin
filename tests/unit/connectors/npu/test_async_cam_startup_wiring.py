@@ -33,7 +33,11 @@ from tests.unit.fakes.async_ffn import (
     load_host_module,
 )
 from tests.unit.fakes.graph import Graph
-from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
+from tests.unit.fakes.vllm_config import (
+    configure_v2_lite_bf16,
+    npu_dspark_config,
+    npu_vllm_config,
+)
 
 
 @pytest.fixture
@@ -744,6 +748,38 @@ def test_worker_rejects_deployment_before_device_initialization(
     with pytest.raises((RuntimeError, ValueError), match=error):
         npu_worker.worker.init_device()
     assert npu_worker.events == []
+
+
+@pytest.mark.parametrize(
+    "family,chip,allowed",
+    [
+        ("A2", "Ascend910B3", True),
+        ("A2", "Ascend910B1", False),
+        ("A3", "Ascend910_9391", False),
+        ("A5", "Ascend950", False),
+        ("A3", "Ascend910B3", False),
+    ],
+)
+def test_bf16_push_checks_device_before_native_startup(
+    npu_worker, monkeypatch, family, chip, allowed
+):
+    worker = npu_worker.worker
+    worker.local_rank = 0
+    config = worker.vllm_config
+    configure_v2_lite_bf16(config)
+    config.additional_config["afd"]["connector_extra_config"] = {"dynamicQuant": 0}
+    utils = sys.modules["vllm_ascend.utils"]
+    monkeypatch.setattr(utils, "AscendDeviceType", SimpleNamespace(A2="A2", A3="A3"))
+    monkeypatch.setattr(utils, "get_ascend_device_type", lambda: family)
+    monkeypatch.setattr(sys.modules["torch"].npu, "get_device_name", lambda rank: chip)
+
+    if allowed:
+        worker.init_device()
+        assert npu_worker.events == ["ops", "device", "workspace", "runner"]
+    else:
+        with pytest.raises(ValueError, match="requires Ascend910B3"):
+            worker.init_device()
+        assert npu_worker.events == []
 
 
 def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):

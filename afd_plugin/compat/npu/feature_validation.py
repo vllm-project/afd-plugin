@@ -25,6 +25,18 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.base import ConnectorExtraInfo
 
 
+def require_bf16_push_device(local_rank: int) -> None:
+    """Check the plugin build and the visible NPU before distributed setup."""
+    import torch
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+    if (
+        get_ascend_device_type() != AscendDeviceType.A2
+        or torch.npu.get_device_name(local_rank) != "Ascend910B3"
+    ):
+        raise ValueError("Async CAM BF16 Push requires Ascend910B3 and an A2 build")
+
+
 def fail_if_unsupported_npu_afd_features(
     vllm_config: VllmConfig,
     *,
